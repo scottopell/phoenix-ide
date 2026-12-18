@@ -118,6 +118,37 @@ async fn edit(
     }
     Ok(Json(wire(&project)))
 }
+async fn list(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let projects = state
+        .db
+        .list_project_blueprints()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        json!({"projects": projects.iter().map(wire).collect::<Vec<_>>() }),
+    ))
+}
+
+async fn archive(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let archived = state.db.archive_project_blueprint(&id).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?;
+    if archived {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Project not found"})),
+        ))
+    }
+}
+
 async fn read(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -202,8 +233,9 @@ async fn project_blueprint_real_browser() {
             "/api/test/projects/capability",
             get(|| async { Json(json!({"enabled": true})) }),
         )
-        .route("/api/test/projects/blueprints", post(save))
+        .route("/api/test/projects/blueprints", post(save).get(list))
         .route("/api/test/projects/blueprints/{id}", get(read).put(edit))
+        .route("/api/test/projects/blueprints/{id}/archive", post(archive))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::api::auth::auth_middleware,
@@ -272,20 +304,36 @@ async fn project_blueprint_real_browser() {
         serde_json::from_slice(&output.stdout).expect("browser receipt");
     let id = receipt["projectId"].as_str().unwrap();
     let rejected_name = receipt["rejectedName"].as_str().unwrap();
-    let saved = db.get_project_blueprint(id).await.unwrap().unwrap();
-    assert_eq!(saved.roots.len(), 2);
-    assert_eq!(saved.roots[0].location, git.to_str().unwrap());
-    assert_eq!(saved.roots[1].location, replacement.to_str().unwrap());
+    assert!(db.get_project_blueprint(id).await.unwrap().is_none());
+    let archived: i64 = sqlx::query_scalar("SELECT archived FROM named_projects WHERE id = ?1")
+        .bind(id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(archived, 1);
+    let locations: Vec<String> = sqlx::query_scalar(
+        "SELECT location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal",
+    )
+    .bind(id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        locations,
+        vec![git.to_str().unwrap(), replacement.to_str().unwrap()]
+    );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM named_projects WHERE name = ?1")
         .bind(rejected_name)
         .fetch_one(db.pool())
         .await
         .unwrap();
     assert_eq!(count, 0);
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM named_project_roots")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM named_project_roots WHERE project_id = ?1")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(count, 2);
     assert_eq!(
         std::fs::read_to_string(git.join("keep")).unwrap(),

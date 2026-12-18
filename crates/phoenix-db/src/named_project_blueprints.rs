@@ -91,11 +91,12 @@ impl Database {
             return Err(sqlx::Error::Protocol("invalid Project roots".into()).into());
         }
         let mut tx = self.pool.begin().await?;
-        let updated = sqlx::query("UPDATE named_projects SET name = name WHERE id = ?1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        let updated =
+            sqlx::query("UPDATE named_projects SET name = name WHERE id = ?1 AND archived = 0")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
         if updated == 0 {
             return Ok(false);
         }
@@ -113,16 +114,61 @@ impl Database {
         Ok(true)
     }
 
+    /// Lists active Projects with their ordered roots from one database snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if persistence or row decoding fails.
+    pub async fn list_project_blueprints(&self) -> DbResult<Vec<ProjectBlueprint>> {
+        let rows = sqlx::query("SELECT p.id, p.name, r.kind, r.location FROM named_projects p JOIN named_project_roots r ON r.project_id = p.id WHERE p.archived = 0 ORDER BY p.id, r.ordinal")
+            .fetch_all(&self.pool).await?;
+        let mut projects: Vec<ProjectBlueprint> = Vec::new();
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            if projects.last().is_none_or(|project| project.id != id) {
+                projects.push(ProjectBlueprint {
+                    id,
+                    name: row.try_get("name")?,
+                    roots: Vec::new(),
+                });
+            }
+            projects
+                .last_mut()
+                .expect("project just inserted")
+                .roots
+                .push(ProjectBlueprintRoot {
+                    kind: ProjectRootKind::parse(row.try_get("kind")?)?,
+                    location: row.try_get("location")?,
+                });
+        }
+        Ok(projects)
+    }
+
+    /// Archives an active Project without changing its roots.
+    ///
+    /// # Errors
+    /// Returns an error on persistence failure; missing or archived identities return false.
+    pub async fn archive_project_blueprint(&self, id: &str) -> DbResult<bool> {
+        Ok(
+            sqlx::query("UPDATE named_projects SET archived = 1 WHERE id = ?1 AND archived = 0")
+                .bind(id)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                == 1,
+        )
+    }
+
     /// Reads a Project and its roots in insertion order from one database snapshot.
     ///
     /// # Errors
     /// Returns an error if persistence or row decoding fails.
     pub async fn get_project_blueprint(&self, id: &str) -> DbResult<Option<ProjectBlueprint>> {
         let mut tx = self.pool.begin().await?;
-        let Some(row) = sqlx::query("SELECT id, name FROM named_projects WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
+        let Some(row) =
+            sqlx::query("SELECT id, name FROM named_projects WHERE id = ?1 AND archived = 0")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
         else {
             return Ok(None);
         };
@@ -224,6 +270,40 @@ mod tests {
         assert_eq!(after.id, "one");
         assert_eq!(after.name, "One");
         assert_eq!(after.roots, replacement);
+    }
+
+    #[tokio::test]
+    async fn archive_preserves_roots_and_blocks_stale_edits() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.insert_project_blueprint("one", "One", &roots())
+            .await
+            .unwrap();
+        db.insert_project_blueprint("two", "Two", &roots())
+            .await
+            .unwrap();
+        assert_eq!(db.list_project_blueprints().await.unwrap().len(), 2);
+        assert!(db.archive_project_blueprint("one").await.unwrap());
+        assert!(!db.archive_project_blueprint("one").await.unwrap());
+        assert!(!db
+            .replace_project_blueprint_roots("one", &roots())
+            .await
+            .unwrap());
+        assert!(db.get_project_blueprint("one").await.unwrap().is_none());
+        let active = db.list_project_blueprints().await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "two");
+        let archived: i64 =
+            sqlx::query_scalar("SELECT archived FROM named_projects WHERE id = 'one'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let retained: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM named_project_roots WHERE project_id = 'one'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(archived, 1);
+        assert_eq!(retained, 2);
     }
 
     #[tokio::test]
