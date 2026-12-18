@@ -577,7 +577,7 @@ async fn verify_persisted_workspace(
         let lifecycle: String = sqlx::query_scalar(
             "SELECT ordinary_lifecycle FROM product_conversations WHERE id=?1 AND kind='ordinary'",
         )
-        .bind(product)
+        .bind(field("productConversationId"))
         .fetch_one(&mut *tx)
         .await
         .unwrap();
