@@ -464,3 +464,67 @@ export async function qualifyDesktopPlacement({ page, out, version }) {
     page.off('request', recordMutation);
   }
 }
+
+export async function qualifyCoordinatorLayout({ page, request, marker, setQuestions }) {
+  const mobile = page.viewportSize().width <= 768;
+  const composer = page.locator('#message-input');
+  const recap = page.locator('.ember-recap__toggle');
+  const back = page.getByRole('button', { name: 'Return to conversation' });
+  const refresh = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  // Sample before Playwright can scroll a clipped composer into view on focus.
+  const checkConversation = async stage => {
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#messages');
+      return el && Math.abs(el.scrollHeight - el.scrollTop - el.clientHeight) < 2;
+    });
+    const geometry = await page.evaluate(() => {
+      const shell = document.querySelector('.coordinator-page');
+      const transcript = document.querySelector('#messages').getBoundingClientRect();
+      const editor = document.querySelector('#message-input');
+      const input = editor.getBoundingClientRect();
+      return {
+        covered: !editor.contains(document.elementFromPoint(input.x + input.width / 2, input.y + input.height / 2)),
+        clipped: transcript.top < 0 || transcript.bottom > input.top || input.bottom > innerHeight,
+        usable: transcript.height >= innerHeight / 5,
+        outerScroll: scrollY !== 0 || shell.scrollTop !== 0 || shell.scrollHeight > shell.clientHeight + 1,
+      };
+    });
+    assert.deepEqual(geometry, { covered: false, clipped: false, usable: true, outerScroll: false }, stage);
+  };
+  await page.getByText(marker, { exact: true }).waitFor();
+  await composer.waitFor();
+  await recap.click();
+  await page.locator('.ember-recap__card').last().waitFor();
+  await checkConversation('recap alone');
+  await recap.click();
+  const first = request.questions[0];
+  const options = first.options.map(option => ({ ...option, preview: `${option.label} preview. `.repeat(80) }));
+  setQuestions([{ ...request, questions: [{ ...first, options }] }]);
+  await refresh();
+  const panel = page.locator('.question-panel');
+  await panel.waitFor();
+  if (mobile) await back.click();
+  await checkConversation('incoming question');
+  await recap.click();
+  await page.locator('.ember-recap__card').last().scrollIntoViewIfNeeded();
+  assert.ok(await page.locator('.ember-recap__body').evaluate(el => el.scrollTop > 0));
+  await checkConversation('stacked panels');
+  await composer.fill('Retained draft');
+  if (mobile) await page.locator('.coordinator-question-dock__launcher').click();
+  await page.locator('.question-option').first().click();
+  await page.locator('.question-notes-toggle').click();
+  const notes = page.getByLabel('Optional notes for the agent');
+  await notes.click();
+  await notes.fill('Synthetic note');
+  await panel.getByRole('button', { name: 'Submit', exact: true }).click({ trial: true });
+  await panel.getByRole('button', { name: 'Dismiss', exact: true }).click();
+  await panel.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(await notes.inputValue(), 'Synthetic note');
+  if (mobile) await back.click();
+  await checkConversation('after editing');
+  assert.equal(await composer.inputValue(), 'Retained draft');
+  setQuestions([]);
+  await refresh();
+  await page.locator('.coordinator-question-dock').waitFor({ state: 'detached' });
+  await checkConversation('question withdrawn');
+}
