@@ -241,6 +241,7 @@ mod tests {
         old.pool().close().await;
         drop(old);
         let db = Database::open(path).await.unwrap();
+        assert_eq!(crate::run_pending_migrations(db.pool()).await.unwrap(), 1);
         let legacy: (String, String, String, String) = sqlx::query_as(
             "SELECT id, canonical_path, main_ref, created_at FROM projects WHERE id='legacy'",
         )
@@ -262,6 +263,12 @@ mod tests {
         db.pool().close().await;
         drop(db);
         let reopened = Database::open(path).await.unwrap();
+        assert_eq!(
+            crate::run_pending_migrations(reopened.pool())
+                .await
+                .unwrap(),
+            0
+        );
         assert_eq!(
             reopened
                 .get_project_blueprint("new")
