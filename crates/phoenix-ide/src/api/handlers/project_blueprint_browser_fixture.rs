@@ -15,6 +15,10 @@ struct Input {
     roots: Vec<InputRoot>,
 }
 #[derive(Deserialize)]
+struct EditInput {
+    roots: Vec<InputRoot>,
+}
+#[derive(Deserialize)]
 struct InputRoot {
     kind: String,
     location: String,
@@ -66,17 +70,75 @@ async fn save(
         .map_err(|e| bad(e.to_string()))?;
     Ok((StatusCode::CREATED, Json(wire(&project))))
 }
+async fn edit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<EditInput>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let error = |status, message: String| (status, Json(json!({"error": message})));
+    let mut project = state
+        .db
+        .get_project_blueprint(&id)
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Project not found".into()))?;
+    project.roots = input
+        .roots
+        .into_iter()
+        .map(|r| {
+            Ok(ProjectBlueprintRoot {
+                kind: match r.kind.as_str() {
+                    "git_checkout" => ProjectRootKind::GitCheckout,
+                    "directory" => ProjectRootKind::Directory,
+                    _ => {
+                        return Err(error(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "invalid root kind".into(),
+                        ))
+                    }
+                },
+                location: r.location,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let validation_project = project.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::project_root_observation::validate_blueprint(&validation_project)
+    })
+    .await
+    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:?}")))?;
+    let replaced = state
+        .db
+        .replace_project_blueprint_roots(&id, &project.roots)
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !replaced {
+        return Err(error(StatusCode::NOT_FOUND, "Project not found".into()));
+    }
+    Ok(Json(wire(&project)))
+}
 async fn read(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     state
         .db
         .get_project_blueprint(&id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?
         .map(|p| Json(wire(&p)))
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "Project not found"})),
+            )
+        })
 }
 
 #[tokio::test]
@@ -93,8 +155,10 @@ async fn project_blueprint_real_browser() {
     let temp = tempfile::tempdir().unwrap();
     let git = temp.path().join("git");
     let shared = temp.path().join("shared");
+    let replacement = temp.path().join("replacement");
     std::fs::create_dir(&git).unwrap();
     std::fs::create_dir(&shared).unwrap();
+    std::fs::create_dir(&replacement).unwrap();
     assert!(phoenix_core::git::test_command(&[])
         .args(["init", "-q"])
         .arg(&git)
@@ -103,6 +167,7 @@ async fn project_blueprint_real_browser() {
         .success());
     std::fs::write(git.join("keep"), "git-content").unwrap();
     std::fs::write(shared.join("keep"), "shared-content").unwrap();
+    std::fs::write(replacement.join("keep"), "replacement-content").unwrap();
     let before = phoenix_core::git::test_command(&[])
         .args(["status", "--porcelain=v1", "--untracked-files=all"])
         .current_dir(&git)
@@ -138,7 +203,7 @@ async fn project_blueprint_real_browser() {
             get(|| async { Json(json!({"enabled": true})) }),
         )
         .route("/api/test/projects/blueprints", post(save))
-        .route("/api/test/projects/blueprints/{id}", get(read))
+        .route("/api/test/projects/blueprints/{id}", get(read).put(edit))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::api::auth::auth_middleware,
@@ -173,12 +238,24 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let missing = reqwest::Client::new()
+        .put(format!(
+            "{base}/api/test/projects/blueprints/{}",
+            uuid::Uuid::new_v4()
+        ))
+        .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+        .json(&json!({"roots": [{"kind": "directory", "location": shared}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
     let output = tokio::process::Command::new("node")
         .arg("scripts/project-blueprint-journey.mjs")
         .current_dir(workspace.join("ui"))
         .env("PHOENIX_PROJECT_BASE_URL", &base)
         .env("PHOENIX_PROJECT_GIT_ROOT", &git)
         .env("PHOENIX_PROJECT_SHARED_ROOT", &shared)
+        .env("PHOENIX_PROJECT_REPLACEMENT_ROOT", &replacement)
         .env(
             "PHOENIX_PROJECT_PASSWORD",
             crate::api::federation::gate::TEST_OWNER_PASSWORD,
@@ -198,7 +275,7 @@ async fn project_blueprint_real_browser() {
     let saved = db.get_project_blueprint(id).await.unwrap().unwrap();
     assert_eq!(saved.roots.len(), 2);
     assert_eq!(saved.roots[0].location, git.to_str().unwrap());
-    assert_eq!(saved.roots[1].location, shared.to_str().unwrap());
+    assert_eq!(saved.roots[1].location, replacement.to_str().unwrap());
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM named_projects WHERE name = ?1")
         .bind(rejected_name)
         .fetch_one(db.pool())
@@ -219,6 +296,11 @@ async fn project_blueprint_real_browser() {
         "shared-content"
     );
     assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(replacement.join("keep")).unwrap(),
+        "replacement-content"
+    );
     let after = phoenix_core::git::test_command(&[])
         .args(["status", "--porcelain=v1", "--untracked-files=all"])
         .current_dir(&git)
