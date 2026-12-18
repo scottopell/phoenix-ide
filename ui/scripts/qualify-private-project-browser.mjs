@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { writeFile, rename, access } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { runProjectsOwnedJourney } from './projects-owned-journey.mjs';
 
@@ -14,7 +14,19 @@ for (;;) {
 }
 const browser = await chromium.launch({ headless: true });
 try {
-  const result = await runProjectsOwnedJourney({ browser, baseURL, gitRoot, sharedRoot, env: process.env });
+  const replaceAfterAccepted = async (ids) => {
+    const request = process.env.PROJECT_BROWSER_RESTART_REQUEST;
+    const ready = process.env.PROJECT_BROWSER_RESTART_READY;
+    if (!request || !ready) throw new Error('missing restart handshake paths');
+    await writeFile(`${request}.tmp`, JSON.stringify(ids), { mode: 0o600, flag: 'wx' });
+    await rename(`${request}.tmp`, request);
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline) {
+      try { await access(ready); return; } catch { await new Promise(resolve => setTimeout(resolve, 100)); }
+    }
+    throw new Error('replacement server readiness timed out');
+  };
+  const result = await runProjectsOwnedJourney({ browser, baseURL, gitRoot, sharedRoot, env: process.env, replaceAfterAccepted });
   if (!process.env.PROJECT_BROWSER_RECEIPT) throw new Error('missing private receipt path');
   await writeFile(process.env.PROJECT_BROWSER_RECEIPT, JSON.stringify(result), { mode: 0o600, flag: 'wx' });
 } finally {
