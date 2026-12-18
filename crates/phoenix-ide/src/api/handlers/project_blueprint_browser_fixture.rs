@@ -116,7 +116,12 @@ async fn project_blueprint_real_browser() {
     let state = super::hard_delete_cascade_tests::make_federated_test_state_with_db(db.clone());
     let mut ungated_state = state.clone();
     ungated_state.password = None;
-    let absent = super::create_router(ungated_state)
+    let (production_router, inventory) = super::create_router_with_inventory(ungated_state);
+    for path in inventory.owner_layer.iter().chain(&inventory.peer_layer) {
+        assert!(!path.starts_with("/api/test/projects"));
+        assert!(!(path.starts_with("/api/") && path.contains("{*")));
+    }
+    let absent = production_router
         .oneshot(
             axum::http::Request::builder()
                 .uri("/api/test/projects/capability")
@@ -125,7 +130,7 @@ async fn project_blueprint_real_browser() {
         )
         .await
         .unwrap();
-    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+    assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
     let production = super::create_router(state.clone());
     let test_routes = axum::Router::new()
         .route(
