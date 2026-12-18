@@ -104,10 +104,12 @@ pub fn validate_blueprint(
                 reason,
             });
         }
-        let resolved_path = resolved.ok_or_else(|| BlueprintValidationError::Root {
-            root: diagnostic(),
-            reason: "could not resolve root".into(),
-        })?;
+        let resolved_path = resolved
+            .clone()
+            .ok_or_else(|| BlueprintValidationError::Root {
+                root: diagnostic(),
+                reason: "could not resolve root".into(),
+            })?;
         let current = ValidatedRoot {
             configured_kind: configured.kind,
             configured_location: configured.location.clone(),
@@ -158,6 +160,8 @@ fn physical_relationship(first: &Path, second: &Path) -> Result<Option<&'static 
         }
         Ok((metadata.dev(), metadata.ino()))
     }
+    #[cfg(target_os = "linux")]
+    check_mount_relationship(first, second)?;
     let a = identity(first)?;
     let b = identity(second)?;
     if a == b {
@@ -174,6 +178,78 @@ fn physical_relationship(first: &Path, second: &Path) -> Result<Option<&'static 
         }
     }
     Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn check_mount_relationship(first: &Path, second: &Path) -> Result<(), String> {
+    let mountinfo = std::fs::read("/proc/self/mountinfo")
+        .map_err(|e| format!("cannot inspect mount relationships: {e}"))?;
+    check_mountinfo(&mountinfo, first, second)
+}
+
+#[cfg(target_os = "linux")]
+fn check_mountinfo(bytes: &[u8], first: &Path, second: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStringExt;
+    fn unescape(bytes: &[u8]) -> Result<PathBuf, String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 3 >= bytes.len()
+                    || !(b'0'..=b'7').contains(&bytes[i + 1])
+                    || !(b'0'..=b'7').contains(&bytes[i + 2])
+                    || !(b'0'..=b'7').contains(&bytes[i + 3])
+                {
+                    return Err("invalid mountinfo escape".into());
+                }
+                let n = u16::from(bytes[i + 1] - b'0') * 64
+                    + u16::from(bytes[i + 2] - b'0') * 8
+                    + u16::from(bytes[i + 3] - b'0');
+                out.push(u8::try_from(n).map_err(|_| "invalid mountinfo escape")?);
+                i += 4;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+    let mut mounts = Vec::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let fields: Vec<_> = line.split(|b| *b == b' ').collect();
+        if fields.len() < 7 || !fields.contains(&b"-".as_slice()) {
+            return Err("invalid mountinfo record".into());
+        }
+        mounts.push((
+            fields[2].to_vec(),
+            unescape(fields[3])?,
+            unescape(fields[4])?,
+        ));
+    }
+    if mounts.is_empty() {
+        return Err("empty mountinfo".into());
+    }
+    for path in [first, second] {
+        let relevant = mounts
+            .iter()
+            .filter(|(_, _, point)| path.starts_with(point))
+            .max_by_key(|(_, _, point)| point.components().count())
+            .ok_or("root has no mount record")?;
+        if relevant.1 != Path::new("/")
+            || mounts
+                .iter()
+                .any(|(_, _, point)| point != path && point.starts_with(path))
+            || mounts
+                .iter()
+                .any(|(device, _, point)| device == &relevant.0 && point != &relevant.2)
+        {
+            return Err(format!(
+                "cannot establish physical ancestry across mount aliases for {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -217,6 +293,7 @@ fn inspect_with_command(path: &Path, mut command: Command) -> Result<RootObserva
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
         .env("LC_ALL", "C");
     let output = command
         .args(["rev-parse", "--show-toplevel"])
@@ -494,6 +571,53 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(result.len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_aliases_and_nested_mounts_fail_closed() {
+        let clean =
+            b"1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 8:2 / /other rw - ext4 /dev/other rw\n";
+        assert!(check_mountinfo(clean, Path::new("/parent"), Path::new("/other/folder")).is_ok());
+        let bind = b"1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 8:1 /parent/child /alias rw - ext4 /dev/root rw\n";
+        assert!(check_mountinfo(bind, Path::new("/parent"), Path::new("/alias")).is_err());
+        let nested = b"1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 8:2 / /parent/mount rw - ext4 /dev/other rw\n";
+        assert!(check_mountinfo(nested, Path::new("/parent"), Path::new("/elsewhere")).is_err());
+        assert!(check_mountinfo(b"malformed", Path::new("/a"), Path::new("/b")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_git_directory_across_filesystem_boundary() {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(temp) = tempfile::Builder::new()
+            .prefix("phoenix-observe-")
+            .tempdir_in("/dev/shm")
+        else {
+            return;
+        };
+        if std::fs::metadata(temp.path()).unwrap().dev() == std::fs::metadata("/").unwrap().dev() {
+            return;
+        }
+        assert_eq!(
+            inspect(temp.path()).unwrap(),
+            RootObservation::NonGitDirectory
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arbitrary_git_failure_text_is_not_a_non_git_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("fake-git");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'fatal: corruption: not a git repository' >&2\nexit 128\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(inspect_with_command(temp.path(), Command::new(script)).is_err());
     }
 
     #[test]
