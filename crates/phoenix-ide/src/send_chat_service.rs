@@ -503,6 +503,87 @@ impl SendChatApplicationService {
         Box::pin(self.send_with_admission_guard(req, None, &mut SendChatReplay::New, None)).await
     }
 
+    pub(crate) async fn accept_ember_liveness(
+        &self,
+        candidate: phoenix_db::ember_liveness::LivenessCandidate,
+        now: phoenix_core::domain::reminder::ReminderTimestampUs,
+    ) -> Result<Result<(), crate::db::DbError>, SendChatServiceError> {
+        let guard = self
+            .runtime
+            .lock_message_acceptance(candidate.transcript_id())
+            .await;
+        if self
+            .runtime
+            .effective_conversation_state(candidate.transcript_id())
+            .await
+            .is_some_and(|state| !matches!(state, ConvState::Idle))
+        {
+            return Ok(Err(crate::db::DbError::EmberLivenessBlocked(
+                phoenix_db::ember_liveness::LivenessBlocker::NotIdle,
+            )));
+        }
+        let text = crate::ember_liveness::RECONCILIATION_INPUT.to_owned();
+        let message_id = candidate.input_id();
+        let req = SendChatRequest {
+            conversation_id: candidate.transcript_id().to_owned(),
+            origin: InputOrigin::SystemGenerated,
+            text: text.clone(),
+            message_id: message_id.clone(),
+            images: Vec::new(),
+            files: Vec::new(),
+            user_agent: None,
+            expansion_policy: MessageExpansionPolicy::LiteralText,
+        };
+        let prepared = PreparedDirectTurnPayload::from_parts(
+            submitted_identity_from_request(&req),
+            PreparedDirectTurnDelivery {
+                text,
+                llm_text: None,
+                images: Vec::new(),
+                files: Vec::new(),
+                user_agent: None,
+                skill_invocation: None,
+            },
+        )
+        .to_exact_bytes()
+        .map_err(|error| SendChatServiceError::Internal(error.to_string()))?;
+        let input = AcceptAuthoritativeTurn {
+            client_key: ClientTurnKey::new(message_id)
+                .ok_or(SendChatServiceError::IdempotencyConflict)?,
+            prepared: PreparedTurn::from_exact_payload(
+                &ConversationAuthority(req.conversation_id),
+                prepared,
+            ),
+            disposition: AcceptedDisposition::Runtime,
+            accepted_at: now_timestamp(),
+        };
+        let pass = DirectTurnAcceptancePass::new(&self.runtime)?;
+        let repo = self.db.workflow_repository();
+        let runtime = self.runtime.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let result = pass.complete(
+                repo.accept_ember_liveness_turn(
+                    &input,
+                    &candidate,
+                    now,
+                    runtime.federation().is_some(),
+                )
+                .await,
+            )?;
+            if result.is_ok() {
+                runtime.kick_direct_turn_worker();
+            }
+            Ok::<_, SendChatServiceError>(result.map(|_| ()))
+        })
+        .await
+        .map_err(|error| {
+            self.runtime
+                .signal_fatal_local_authority("ember_liveness_acceptance_worker");
+            SendChatServiceError::Internal(error.to_string())
+        })?
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn send_with_admission_guard(
         &self,
@@ -613,6 +694,12 @@ impl SendChatApplicationService {
         {
             *replay = SendChatReplay::Steering;
             return Ok(outcome);
+        }
+        if phoenix_db::ember_liveness::is_reserved_input_id(&req.message_id) {
+            return Ok(SendChatOutcome::Rejected {
+                message: "message_id is reserved for Ember runtime reconciliation".into(),
+                code: "reserved_message_id",
+            });
         }
         if is_reserved_reminder_message_id(&req.message_id)
             && !validated_continuation_opening
@@ -1502,6 +1589,8 @@ fn map_conversation_load_error(error: crate::db::DbError) -> SendChatServiceErro
         | crate::db::DbError::CurrentCoordinatorRequired
         | crate::db::DbError::NamedCoordinatorStaleHead
         | crate::db::DbError::NamedCoordinatorOpeningPending
+        | crate::db::DbError::EmberLivenessBlocked(_)
+        | crate::db::DbError::EmberLivenessStale
         | crate::db::DbError::NamedCoordinatorInputRejected
         | crate::db::DbError::ProductCreationIntentInvalid(_)
         | crate::db::DbError::Serialization(_)
@@ -1570,6 +1659,8 @@ fn map_direct_turn_accept_error(error: crate::db::DbError) -> SendChatServiceErr
         | crate::db::DbError::CurrentCoordinatorRequired
         | crate::db::DbError::NamedCoordinatorStaleHead
         | crate::db::DbError::NamedCoordinatorOpeningPending
+        | crate::db::DbError::EmberLivenessBlocked(_)
+        | crate::db::DbError::EmberLivenessStale
         | crate::db::DbError::NamedCoordinatorInputRejected
         | crate::db::DbError::ProductCreationIntentInvalid(_)
         | crate::db::DbError::Serialization(_)

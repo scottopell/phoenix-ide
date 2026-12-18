@@ -236,6 +236,12 @@ impl AppState {
             .await
             .map_err(std::io::Error::other)?;
         runtime.require_startup_local_authority()?;
+        if password.is_some() {
+            let _ = runtime
+                .ember_liveness
+                .set(crate::ember_liveness::Discovery::default());
+            runtime.kick_direct_turn_worker();
+        }
         startup.enter("start_coordinator_scanner_and_index_reconcile");
         runtime.start_coordinator_scanner();
         runtime.start_ember_topics();

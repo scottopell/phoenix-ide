@@ -1,0 +1,223 @@
+-- allium: 3
+-- Global Ember reconciliation: REQ-GR-025–028 in requirements.md.
+-- This model refines existing authoritative input and settlement; it is not a
+-- scheduler or a second owner of direct turns, steering, watches or reminders.
+
+enum EmberWorkDisposition { unearned | working | available | spent | done | waiting | stopped | failed }
+enum QuiescenceDeclaration { done | wait }
+enum AdmissionFence { recovery | question | approval | paused | disabled | unconfigured | not_direct_ready | authority_closed }
+enum ReconciliationReason { no_allowance | declared_done | declared_wait | stopped | failed | normal_input_owed | covered | admission_blocked | stale | accepted }
+
+entity GlobalEmber {
+    product_id: String
+    head: String
+    work_key: String?
+    disposition: EmberWorkDisposition
+}
+
+value CommitFacts {
+    fence: AdmissionFence?
+    normal_input_owed: Boolean
+    covered: Boolean
+}
+
+-- REQ-GR-025: only trusted binding of fresh genuine input to owned work can
+-- move a stable Global Ember to working. This event is not emitted for a replay
+-- of an old input. Newly accepted steering takes precedence as owed input until
+-- incorporated or otherwise settled by its owning path. Several inputs folded
+-- into one owned execution cannot each settle independently and earn allowances.
+rule GenuineInputDefinesWork {
+    when: FreshGenuineInputBound(ember, work_key)
+    requires: work_key != ember.work_key
+    ensures: ember.work_key = work_key
+    ensures: ember.disposition = working
+    @guidance
+        -- Derive the key from the authoritative execution and genuine input it
+        -- owns. New genuine steering supersedes the exact earlier declaration
+        -- once handled. Provider requests, tool completions, generated openings,
+        -- reconciliation and discovery cannot originate this event.
+}
+
+rule SuccessfulWorkEarnsOneAllowance {
+    when: GenuineWorkSuccessfullySettled(ember, work_key)
+    requires: ember.work_key = work_key
+    requires: ember.disposition = working
+    ensures: ember.disposition = available
+    @guidance
+        -- Record with committed successful settlement, not Idle or a callback
+        -- before settlement. The triggering work includes settled steering.
+}
+
+rule ExactStopSuppressesWork {
+    when: ExactWorkStopped(ember, work_key)
+    requires: ember.work_key = work_key
+    requires: ember.disposition in { working, available, done, waiting }
+    ensures: ember.disposition = stopped
+}
+
+rule FailedWorkDoesNotEarn {
+    when: ExactWorkFailed(ember, work_key)
+    requires: ember.work_key = work_key
+    requires: ember.disposition in { working, available, done, waiting }
+    ensures: ember.disposition = failed
+}
+
+rule HeadMovesWithoutChangingWork {
+    when: GlobalHeadCommitted(ember, head)
+    ensures: ember.head = head
+    @guidance
+        -- Keep the work key and disposition on the stable product. A generated
+        -- opening does not qualify as new input. Startup may read retained
+        -- dispositions but shall not infer one from idle or historical work.
+}
+
+-- REQ-GR-026: exact_call_owns_work(ember, call) checks at commitment that the
+-- trusted invocation belongs to this current head, active execution and latest
+-- work key, with no newer genuine input that would make the declaration stale.
+-- The declaration is not a targetable mutation or a pause/resume operation.
+rule ExactDeclarationDone {
+    when: DeclareQuiescence(ember, call, choice)
+    requires: choice = done
+    requires: exact_call_owns_work(ember, call)
+    ensures: ember.disposition = done
+}
+
+rule ExactDeclarationWait {
+    when: DeclareQuiescence(ember, call, choice)
+    requires: choice = wait
+    requires: exact_call_owns_work(ember, call)
+    ensures: ember.disposition = waiting
+}
+
+rule StaleDeclarationRefused {
+    when: DeclareQuiescence(ember, call, choice)
+    requires: not exact_call_owns_work(ember, call)
+    ensures: QuiescenceRefused(ember, stale)
+}
+
+-- REQ-GR-027/028: CommitFacts is a server-owned observation at the normal
+-- acceptance boundary, not an earlier discovery snapshot. Ordinary precedence
+-- includes direct/steering obligations, authorized local watch delivery,
+-- authenticated staged deliverable remote facts or gap notifications,
+-- due-but-unaccepted reminders, answers and opening intent. A scheduled Ember
+-- reminder strictly in the future or a watched local product's current owned
+-- runnable execution is coverage. A source blocked on input or recovery, a
+-- failed/idle/historical execution or unknown remote activity is not coverage.
+-- Existing discovery reads committed work and source changes on its ordinary
+-- kicks and bounded rescan; startup reads the same durable facts. No separate
+-- scheduler or peer probe is implied.
+-- unavailable_reason(disposition) maps done/waiting/stopped/failed to their
+-- typed reasons; unearned/working/spent map to no_allowance. It is used only
+-- when the disposition is not available.
+-- reserved_input(product_id, work_key) is the server-only direct input key for
+-- this allowance; a successor changes the receiving head but not this key.
+rule RejectStaleReconciliation {
+    when: ConsiderReconciliation(ember, head, work_key, facts)
+    requires: ember.head != head or ember.work_key != work_key
+    ensures: ReconciliationDecided(ember, stale)
+}
+
+rule SuppressUnavailableAllowance {
+    when: ConsiderReconciliation(ember, head, work_key, facts)
+    requires: ember.head = head and ember.work_key = work_key
+    requires: ember.disposition != available
+    ensures: ReconciliationDecided(ember, unavailable_reason(ember.disposition))
+}
+
+rule DeferWhileFenced {
+    when: ConsiderReconciliation(ember, head, work_key, facts)
+    requires: ember.head = head and ember.work_key = work_key
+    requires: ember.disposition = available
+    requires: facts.fence != null
+    ensures: ReconciliationFenced(ember, admission_blocked, facts.fence)
+}
+
+rule DeferToNormalInput {
+    when: ConsiderReconciliation(ember, head, work_key, facts)
+    requires: ember.head = head and ember.work_key = work_key
+    requires: ember.disposition = available
+    requires: facts.fence = null
+    requires: facts.normal_input_owed
+    ensures: ReconciliationDecided(ember, normal_input_owed)
+}
+
+rule DeferToCoverage {
+    when: ConsiderReconciliation(ember, head, work_key, facts)
+    requires: ember.head = head and ember.work_key = work_key
+    requires: ember.disposition = available
+    requires: facts.fence = null
+    requires: not facts.normal_input_owed
+    requires: facts.covered
+    ensures: ReconciliationDecided(ember, covered)
+}
+
+rule SpendAllowanceWithDirectAcceptance {
+    when: ConsiderReconciliation(ember, head, work_key, facts)
+    requires: ember.head = head and ember.work_key = work_key
+    requires: ember.disposition = available
+    requires: facts.fence = null
+    requires: not facts.normal_input_owed
+    requires: not facts.covered
+    ensures: ember.disposition = spent
+    ensures: ReconciliationDirectAccepted(ember, head, reserved_input(ember.product_id, work_key), SystemGenerated)
+    ensures: ReconciliationDecided(ember, accepted)
+    @guidance
+        -- Commit both effects through the direct-turn acceptance authority or
+        -- neither. After commit, dispatch/replay only the exact durable input.
+        -- If the write is refused, rolled back or loses its guard, it does not
+        -- spend the allowance. Classify uncertainty under existing fail-stop and
+        -- recovery rules; a lost acknowledgement does not erase a commit.
+        -- Do not queue reconciliation as steering or block ordinary later input.
+}
+
+invariant ExactWorkForEveryDisposition {
+    for ember in GlobalEmber:
+        ember.disposition != unearned implies ember.work_key != null
+}
+
+surface TrustedWorkLifecycle {
+    facing ember: GlobalEmber
+    context work_key: String
+    context head: String
+    provides:
+        FreshGenuineInputBound(ember, work_key)
+        GenuineWorkSuccessfullySettled(ember, work_key)
+        ExactWorkStopped(ember, work_key)
+        ExactWorkFailed(ember, work_key)
+        GlobalHeadCommitted(ember, head)
+}
+
+surface CurrentEmberDeclaration {
+    facing ember: GlobalEmber
+    context call: String
+    context choice: QuiescenceDeclaration
+    provides:
+        DeclareQuiescence(ember, call, choice)
+}
+
+surface EmberReconciliation {
+    facing ember: GlobalEmber
+    context head: String
+    context work_key: String?
+    context facts: CommitFacts
+    provides:
+        ConsiderReconciliation(ember, head, work_key, facts)
+    exposes:
+        ReconciliationReason
+
+    @guarantee StableGlobalOnly
+        -- Only an existing Global Ember has this state; initial state is
+        -- unearned with no work key. Discovery never creates a Coordinator or
+        -- treats a predecessor or named Coordinator as eligible.
+    @guarantee TrustAndVisibility
+        -- The reserved occurrence is distinct from caller, watch, reminder and
+        -- handoff identities. Fixed model-bound text asks about existing work,
+        -- with SystemGenerated attribution retained in history and rendering.
+        -- This is not user authority or evidence of a worker event. Typed
+        -- reasons carry no message content or repeated unchanged idle reports.
+    @guarantee SeparateNormalDelivery
+        -- Stop, failure, recovery, done and wait cannot authorize bypassing an
+        -- existing gate or alter ordinary notification, message or reminder
+        -- delivery. A consumed allowance cannot rearm from source changes,
+        -- restart, a successor opening or settlement of its own system input.
+}
