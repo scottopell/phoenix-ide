@@ -527,12 +527,6 @@ async fn exercise(sc: &Scenario) {
                 );
                 return;
             }
-            // Known TOCTOU behavior: parent state machine rejects UserCancel in Idle or CancellingTool
-            Err(e)
-                if e.contains(
-                    "Invalid transition: no arm for state=CancellingTool event=UserCancel",
-                ) || e
-                    .contains("Invalid transition: no arm for state=Idle event=UserCancel") => {}
             other => panic!("unexpected Stop outcome: {other:?}"),
         }
     }
@@ -565,11 +559,6 @@ async fn exercise(sc: &Scenario) {
         let (_g, retry_stop) = send_ack(&ack_sender, user_cancel()).await;
         match retry_stop.await.unwrap() {
             Ok(AcknowledgedEventOutcome::Settled) => {}
-            Err(e)
-                if e.contains(
-                    "Invalid transition: no arm for state=CancellingTool event=UserCancel",
-                ) || e
-                    .contains("Invalid transition: no arm for state=Idle event=UserCancel") => {}
             other => panic!("explicit retry Stop failed unexpectedly: {other:?}"),
         }
     }
