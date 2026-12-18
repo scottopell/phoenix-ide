@@ -1102,8 +1102,8 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 210,
-        name: "named_project_blueprints",
-        sql: include_str!("migrations/named_project_blueprints.sql"),
+        name: "named_project_storage",
+        sql: include_str!("migrations/named_project_storage.sql"),
     },
 ];
 
@@ -17599,7 +17599,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
-        (210, "named_project_blueprints"),
+        (210, "named_project_storage"),
         (209, "mcp_oauth_grant_lineage"),
         (208, "ember_topic_shadow_recap"),
         (207, "named_coordinators"),

@@ -50,6 +50,13 @@ impl Database {
         if roots.is_empty() {
             return Err(sqlx::Error::Protocol("Project requires at least one root".into()).into());
         }
+        let invalid = |value: &str| value.trim().is_empty() || value.contains('\0');
+        if invalid(id) || invalid(name) || roots.iter().any(|root| invalid(&root.location)) {
+            return Err(sqlx::Error::Protocol(
+                "invalid Project identity, name, or root location".into(),
+            )
+            .into());
+        }
         let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES (?1, ?2, ?3)")
             .bind(id)
@@ -149,6 +156,24 @@ mod tests {
     #[tokio::test]
     async fn invalid_insert_rolls_back_all_rows() {
         let db = Database::open_in_memory().await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_second_root BEFORE INSERT ON named_project_roots WHEN NEW.ordinal = 1 BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+            .execute(db.pool()).await.unwrap();
+        assert!(db
+            .insert_project_blueprint("rollback", "Rollback", &roots())
+            .await
+            .is_err());
+        assert_eq!(db.get_project_blueprint("rollback").await.unwrap(), None);
+        let rolled_back: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM named_project_roots WHERE project_id='rollback'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(rolled_back, 0);
+        sqlx::query("DROP TRIGGER reject_second_root")
+            .execute(db.pool())
+            .await
+            .unwrap();
         let mut invalid = roots();
         invalid[1].location = " ".into();
         assert!(db
@@ -174,6 +199,35 @@ mod tests {
             .insert_project_blueprint("invalid", " ", &roots())
             .await
             .is_err());
+        for value in ["\t\n", "\u{2003}", "bad\0value"] {
+            assert!(db
+                .insert_project_blueprint(value, "Valid", &roots())
+                .await
+                .is_err());
+            assert!(db
+                .insert_project_blueprint("valid", value, &roots())
+                .await
+                .is_err());
+            let mut invalid_roots = roots();
+            invalid_roots[1].location = value.into();
+            assert!(db
+                .insert_project_blueprint("valid", "Valid", &invalid_roots)
+                .await
+                .is_err());
+        }
+        let mut unnormalized = roots();
+        unnormalized[1].location = "  /path with spaces  ".into();
+        db.insert_project_blueprint("valid", "Valid", &unnormalized)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_project_blueprint("valid")
+                .await
+                .unwrap()
+                .unwrap()
+                .roots,
+            unnormalized
+        );
     }
 
     #[tokio::test]
