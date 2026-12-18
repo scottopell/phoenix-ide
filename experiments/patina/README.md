@@ -1,0 +1,84 @@
+# Patina + Ephyra Experimental Harnesses
+
+Experimental Linux-only deterministic simulation testing (DST) harnesses used to stress-test Phoenix IDE with [Patina](https://github.com/JacobHayes/patina) and [Ephyra](https://github.com/JacobHayes/ephyra). Not wired into `Cargo.toml` or CI because they require Linux (`x86_64` or `aarch64` — use a Lima VM on macOS) and unmerged development branches for the `ephyra-patina` bridge.
+
+Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-testing.md`](../../tasks/09009-p2-done--trial-patina-testing.md).
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `stop.rs` | `phoenix_ide` runtime harness for concurrent tool execution (2–12 tools, fast/fail/slow/stubborn/wait), held/failing commits, Stop modes, queued steering, and concurrent follow-up messages. |
+| `phoenix_hunt.rs` | Ephyra+Patina `check_joint` driver that generates and shrinks `stop.rs` scenarios across parallel `patina batch` workers. |
+| `build.sh` | Temporarily splices `stop.rs` into `concurrent_tools_tests`, builds the test binary (`OUT_BIN`, default `$HOME/guest`), and restores the tree on exit. |
+| `sqlite_crash.rs` | `phoenix-db` real-SQLite harnesses on `/work/phoenix.db`: pre-migrated seed builder, multi-surface SIGKILL/power-loss workload, fresh-DB migration crash workload, disk-fault workload, and clean post-run verifier. |
+| `sqlite_hunt.rs` | Ephyra+Patina `check_joint` driver varying 10 SQLite operation types jointly with Patina `--faults disk` rates. |
+| `build_sqlite.sh` | Temporarily splices `sqlite_crash.rs` into `phoenix-db`, builds the test binary (`OUT_BIN`, default `$HOME/db_guest`), and restores the tree on exit. |
+| `check_kill_durability.py` | Patina `--check` oracle verifying every `ACK` emitted before SIGKILL is present in `RECOVERED` on boot 2. |
+| `check_disk_integrity.sh` | Patina `--check` oracle that materializes `boot-1` via `patina inspect tree` and runs `sqlite_verify_db_only` cleanly out-of-band (avoiding `fs-short` read false positives inside the faulted guest). |
+
+## Pinned Tool Versions (tested on Debian 13 arm64)
+
+- **Patina + `ephyra-patina` bridge:** `JacobHayes/patina` @ `cd6dea012` (PR #23), built with Rust `1.99.1` and target `aarch64-unknown-none-softfloat` (or `x86_64-unknown-none` on x86_64):
+  ```sh
+  cargo +1.99.1 build --locked --release -p patina-cli --bin patina
+  ```
+- **Ephyra fork:** `JacobHayes/ephyra` @ `94d583ec5` (pinned automatically by `ephyra-patina/Cargo.toml`).
+- **Phoenix test binaries:** built with Phoenix's pinned toolchain (`rust-toolchain.toml`).
+
+## Quickstart (inside a Linux host or Lima VM)
+
+### 1. Concurrent Stop joint fuzz hunt
+
+```sh
+./experiments/patina/build.sh
+cp experiments/patina/phoenix_hunt.rs "$PATINA_REPO/crates/ephyra-patina/tests/phoenix_hunt.rs"
+cd "$PATINA_REPO"
+PATINA_BIN="$PWD/target/release/patina" GUEST_BIN="$HOME/guest" \
+  HUNT_RANDOM=200 HUNT_TARGET=800 HUNT_JOBS=4 HUNT_SEED=1337 \
+  cargo +1.99.1 test --locked -p ephyra-patina --test phoenix_hunt -- --nocapture
+```
+
+### 2. SQLite SIGKILL, power-loss, migration, and disk-fault sweeps
+
+```sh
+./experiments/patina/build_sqlite.sh
+mkdir -p "$HOME/sqlite-seed"
+PHOENIX_PATINA_DB="$HOME/sqlite-seed/phoenix.db" "$HOME/db_guest" \
+  --exact sqlite_crash::sqlite_seed_db --ignored --nocapture
+
+# SIGKILL durability sweep
+"$PATINA_BIN" sweep --seeds 1..2 --faults kill --crash-points=120 -j 4 \
+  --disk "$HOME/sqlite-seed" --timeout 30 \
+  --check "python3 $PWD/experiments/patina/check_kill_durability.py" \
+  -- "$HOME/db_guest" --exact sqlite_crash::sqlite_workload_crash --ignored --nocapture
+
+# Power-loss sweep (use --fault fs-model=posix-strict for strict POSIX)
+"$PATINA_BIN" sweep --seeds 1..2 --faults crash --crash-points=120 -j 4 \
+  --disk "$HOME/sqlite-seed" --timeout 30 \
+  -- "$HOME/db_guest" --exact sqlite_crash::sqlite_workload_crash --ignored --nocapture
+
+# Mid-migration crash sweep (fresh DB, 210+ migrations)
+"$PATINA_BIN" sweep --seeds 1..1 --faults crash --crash-points=50 -j 4 --timeout 45 \
+  -- "$HOME/db_guest" --exact sqlite_crash::sqlite_migration_crash --ignored --nocapture
+
+# Disk-fault sweep with clean out-of-band verifier
+"$PATINA_BIN" sweep --seeds 1..100 --faults disk \
+  --fault fs-error-permille=0..25 --fault fs-short-permille=0..40 --fault fsync-error-permille=0..25 \
+  -j 4 --disk "$HOME/sqlite-seed" --timeout 20 \
+  --check "$PWD/experiments/patina/check_disk_integrity.sh" \
+  -- "$HOME/db_guest" --exact sqlite_crash::sqlite_disk_fault_workload --ignored --nocapture \
+  --skip=ops:CCMSDRPWTCMSDKWTC
+
+# Ephyra+Patina coverage-guided disk-fault hunt
+cp experiments/patina/sqlite_hunt.rs "$PATINA_REPO/crates/ephyra-patina/tests/sqlite_hunt.rs"
+cd "$PATINA_REPO"
+PATINA_BIN="$PWD/target/release/patina" GUEST_BIN="$HOME/db_guest" SEED_DIR="$HOME/sqlite-seed" \
+  HUNT_RANDOM=100 HUNT_TARGET=300 HUNT_JOBS=4 HUNT_SEED=4242 \
+  cargo +1.99.1 test --locked -p ephyra-patina --test sqlite_hunt -- --nocapture
+```
+
+## Known Notes
+
+- `stop.rs` and `sqlite_crash.rs` are not compiled by workspace `cargo test`; internal runtime/db test-helper refactors may require small updates before re-running.
+- Always run `PRAGMA integrity_check` on a fresh SQLite connection (not a reused `sqlx` pool connection after cross-connection FTS5 writes) and outside `--faults disk` guests (`check_disk_integrity.sh`).
