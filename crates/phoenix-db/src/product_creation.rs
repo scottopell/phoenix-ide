@@ -1510,9 +1510,7 @@ impl Database {
                 },
             );
         }
-        let normalized_intent = normalize_product_creation_intent(intent)?;
-        let intent = &normalized_intent;
-        ensure_no_retained_workflow_terminal_identity_on(&mut tx, request_id).await?;
+        normalize_product_creation_intent(intent)?;
         if !matches!(&intent.origin, ProductCreationOrigin::UserApi) || roots.is_empty() {
             return Err(DbError::Serialization(
                 "invalid Project creation intent".into(),
