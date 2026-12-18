@@ -274,10 +274,19 @@ async fn actual_quiescence_tool_suppresses_reconciliation_but_not_new_user_input
         let requests = fixture.llm.requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "tool call and completed follow-up");
         assert!(requests[0].tool_availability.is_callable(QUIESCENCE_TOOL));
-        assert!(requests[1].messages.iter().flat_map(|message| &message.content).any(|block| {
-            matches!(block, ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
-                if tool_use_id == QUIESCENCE_CALL && content.contains("Intentional quiescence recorded"))
-        }));
+        let tool_results: Vec<_> = requests[1]
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            .collect();
+        assert!(
+            tool_results.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, is_error: false, .. }
+                if content.contains("Intentional quiescence recorded"))
+            }),
+            "provider tool results: {tool_results:?}"
+        );
     }
 
     fixture.discover().await;

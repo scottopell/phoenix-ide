@@ -81,14 +81,14 @@ impl Discovery {
         match service.accept_ember_liveness(candidate, now).await {
             Ok(Ok(())) => self.observe(Decision::Accepted),
             Ok(Err(DbError::EmberLivenessBlocked(reason))) => {
-                self.observe(Decision::Deferred(reason))
+                self.observe(Decision::Deferred(reason));
             }
             Ok(Err(DbError::EmberLivenessStale | DbError::ProductConversationUnavailable(_))) => {
-                self.observe(Decision::ChangedBeforeAdmission)
+                self.observe(Decision::ChangedBeforeAdmission);
             }
             Ok(Err(error)) => tracing::warn!(%error, "Ember liveness direct admission failed"),
             Err(error) => {
-                tracing::warn!(%error, "Ember liveness could not admit system reconciliation")
+                tracing::warn!(%error, "Ember liveness could not admit system reconciliation");
             }
         }
     }

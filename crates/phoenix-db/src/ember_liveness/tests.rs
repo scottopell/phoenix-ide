@@ -533,6 +533,10 @@ async fn commit_summary(db: &Database, ember: &Conversation, input_seq: i64) -> 
         .await
         .unwrap();
     assert_eq!(outcome, crate::ContinuationCommitOutcome::Applied);
+    rotate_head(db, ember).await
+}
+
+async fn rotate_head(db: &Database, ember: &Conversation) -> Conversation {
     let (outcome, _) = db
         .continue_conversation_with_intent(
             &ember.id,
@@ -558,7 +562,15 @@ async fn continuation_keeps_the_allowance_but_fences_the_old_head_and_defers_to_
     let db = Database::open_in_memory().await.unwrap();
     let ember = global_ember(&db).await;
     let prior = earn(&db, &ember.id).await;
-    let successor = commit_summary(&db, &ember, 3).await;
+    db.update_conversation_state(
+        &ember.id,
+        &ConvState::ContextExhausted {
+            summary: "Outstanding work".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let successor = rotate_head(&db, &ember).await;
     let repo = db.workflow_repository();
     assert!(matches!(
         reconcile(&repo, &reconciliation_input(&prior), &prior, DISCOVERY_TIME).await,
@@ -583,16 +595,21 @@ async fn continuation_keeps_the_allowance_but_fences_the_old_head_and_defers_to_
 }
 
 #[tokio::test]
-async fn committing_summary_before_any_success_does_not_earn_an_allowance() {
-    let db = Database::open_in_memory().await.unwrap();
-    let ember = global_ember(&db).await;
-    commit_summary(&db, &ember, 1).await;
-    assert!(matches!(
-        db.observe_ember_liveness(time(DISCOVERY_TIME), true)
-            .await
-            .unwrap(),
-        LivenessObservation::Suppressed(LivenessSuppression::NoAllowance)
-    ));
+async fn newer_genuine_work_exhaustion_neither_leaves_nor_earns_an_allowance() {
+    for previously_earned in [false, true] {
+        let db = Database::open_in_memory().await.unwrap();
+        let ember = global_ember(&db).await;
+        if previously_earned {
+            earn(&db, &ember.id).await;
+        }
+        commit_summary(&db, &ember, 3).await;
+        assert!(matches!(
+            db.observe_ember_liveness(time(DISCOVERY_TIME), true)
+                .await
+                .unwrap(),
+            LivenessObservation::Suppressed(LivenessSuppression::Failed)
+        ));
+    }
 }
 
 #[tokio::test]

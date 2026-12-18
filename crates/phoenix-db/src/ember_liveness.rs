@@ -330,6 +330,21 @@ async fn live_work_source_tx(
     }))
 }
 
+pub(crate) async fn settle_compacted_work_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    transcript: &str,
+) -> DbResult<()> {
+    let Some(product) = current_product(tx, transcript).await? else {
+        return Ok(());
+    };
+    if let Some(work) = live_work_source_tx(tx, transcript).await? {
+        if is_genuine_origin(&work.origin) {
+            write_disposition(tx, &product, &work.message_id, "failed", false).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn write_disposition(
     tx: &mut Transaction<'_, Sqlite>,
     product: &str,
