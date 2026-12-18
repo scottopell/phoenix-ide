@@ -20,6 +20,10 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `codex_auth_crash.rs` | `phoenix-llm` crash and disk-fault harnesses for `codex-auth.json` atomic writes and token rotation (`posix-strict` power loss and mode `0600` preservation). |
 | `build_file_persistence.sh` | Temporarily splices `patch_crash.rs` and `codex_auth_crash.rs` into `phoenix-tools` and `phoenix-llm`, builds both test binaries (`OUT_TOOLS_BIN`, `OUT_LLM_BIN`), and restores the tree on exit. |
 | `check_file_durability.py` | Patina `--check` oracle verifying every `ACK <version>` emitted before crash/kill is recovered at version `>= ACK` on boot 2. |
+| `fts_crash.rs` | `phoenix-db` FTS5 retrieval harnesses: immediate searchability (REQ-RET-003), concurrent hide/delete/reconcile under SIGKILL & power loss, locator-corruption repair, and disk-fault workload. |
+| `fts_hunt.rs` | Ephyra+Patina `check_joint` driver varying 10 FTS5/message operations jointly with Patina `--faults disk` rates. |
+| `build_fts.sh` | Temporarily splices `fts_crash.rs` into `phoenix-db`, builds `fts_guest`, and restores the tree on exit. |
+| `check_fts_convergence.sh` | Patina `--check` oracle that materializes `boot-1`, runs `reconcile()`, and asserts exact message-to-FTS parity and non-resurfacing of hidden/deleted rows. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 
