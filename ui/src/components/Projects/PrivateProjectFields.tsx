@@ -1,0 +1,121 @@
+import { useRef, useState } from 'react';
+import type { PrivateProject, PrivateProjectRoot } from './privateProjectsApi';
+import { MANAGED_WORKTREE_LABEL } from '../WorkspaceChoice';
+import './ProjectBlueprintEditor.css';
+
+interface PrivateProjectFieldsProps {
+  projects: readonly PrivateProject[];
+  selected: PrivateProject | null;
+  onSelect: (project: PrivateProject | null) => void;
+  onSave: (name: string, roots: PrivateProjectRoot[]) => Promise<void>;
+  disabled: boolean;
+}
+
+export function PrivateProjectFields({ projects, selected, onSelect, onSave, disabled }: PrivateProjectFieldsProps) {
+  const [showForm, setShowForm] = useState(false);
+  return (
+    <section aria-label="Project creation">
+      <label className="settings-field">
+        <span className="settings-field-label">Project</span>
+        <select
+          className="settings-select"
+          value={selected?.id ?? ''}
+          disabled={disabled}
+          onChange={event => onSelect(projects.find(project => project.id === event.target.value) ?? null)}
+        >
+          <option value="">No Project (choose a directory)</option>
+          {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+        </select>
+      </label>
+      {selected && (
+        <fieldset className="workspace-choice" aria-label="Workspace" disabled={disabled}>
+          <label>
+            <input type="radio" checked readOnly />{' '}{MANAGED_WORKTREE_LABEL}
+          </label>
+          <p className="settings-section__hint">Git roots use managed worktrees; other directories are shared. Direct checkout is unavailable on this test server.</p>
+        </fieldset>
+      )}
+      {showForm ? (
+        <PrivateProjectForm onSave={onSave} onClose={() => setShowForm(false)} disabled={disabled} />
+      ) : (
+        <button type="button" className="btn-secondary" disabled={disabled} onClick={() => setShowForm(true)}>New Project</button>
+      )}
+    </section>
+  );
+}
+
+function PrivateProjectForm({ onSave, onClose, disabled }: {
+  onSave: PrivateProjectFieldsProps['onSave'];
+  onClose: () => void;
+  disabled: boolean;
+}) {
+  const [name, setName] = useState('');
+  const [roots, setRoots] = useState<(PrivateProjectRoot & { draftId: number })[]>([
+    { draftId: 0, kind: 'git_checkout', location: '' },
+  ]);
+  const nextId = useRef(1);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const saving = useRef(false);
+  const valid = name.trim().length > 0 && roots.length > 0 && roots.every(root => root.location.trim().length > 0);
+
+  return (
+    <form onSubmit={async event => {
+      event.preventDefault();
+      if (!valid || disabled || saving.current) return;
+      saving.current = true;
+      setPending(true);
+      setError(null);
+      try {
+        await onSave(name, roots.map(({ kind, location }) => ({ kind, location })));
+        onClose();
+      } catch (error) {
+        setError(error instanceof Error ? error.message : 'Unable to save Project.');
+      } finally {
+        saving.current = false;
+        setPending(false);
+      }
+    }}>
+      <fieldset className="project-blueprint" disabled={pending || disabled}>
+        <legend className="settings-field-label">New Project blueprint</legend>
+        <label className="settings-field">
+          <span className="settings-field-label">Project name</span>
+          <input className="settings-input" required value={name} onChange={event => setName(event.target.value)} />
+        </label>
+        <ol>
+          {roots.map(({ draftId, kind, location }, index) => (
+            <li key={draftId}>
+              <label className="settings-field">
+                <span className="settings-field-label">Root {index + 1} type</span>
+                <select className="settings-select" value={kind} onChange={event => {
+                  const kind = event.target.value === 'directory' ? 'directory' : 'git_checkout';
+                  setRoots(current => current.map(root => root.draftId === draftId ? { ...root, kind } : root));
+                }}>
+                  <option value="git_checkout">Git checkout</option>
+                  <option value="directory">Shared directory</option>
+                </select>
+              </label>
+              <label className="settings-field">
+                <span className="settings-field-label">Root {index + 1} path</span>
+                <input className="settings-input" required value={location} onChange={event => {
+                  const location = event.target.value;
+                  setRoots(current => current.map(root => root.draftId === draftId ? { ...root, location } : root));
+                }} />
+              </label>
+              <button type="button" className="btn-secondary" aria-label={`Remove root ${index + 1}`} onClick={() => setRoots(current => current.filter(root => root.draftId !== draftId))}>Remove</button>
+            </li>
+          ))}
+        </ol>
+        {error && <p className="new-conv-error" role="alert">{error}</p>}
+        <div className="project-blueprint__actions">
+          <button type="button" className="btn-secondary" onClick={() => {
+            const draftId = nextId.current++;
+            setRoots(current => [...current, { draftId, kind: 'directory', location: '' }]);
+          }}>Add root</button>
+          <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
+          <button type="submit" className="btn-primary" disabled={!valid}>Save Project</button>
+        </div>
+      </fieldset>
+    </form>
+  );
+}

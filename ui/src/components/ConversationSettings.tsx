@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { LlmStatusBanner } from './LlmStatusBanner';
 import { SettingsFields } from './SettingsFields';
 import type { DirStatus } from './SettingsFields';
@@ -12,6 +13,7 @@ interface ConversationSettingsProps {
   setSelectedLanguage: (language: string) => void;
   languageError: string | null;
   languageDisabled: boolean;
+  directorySlot?: ReactNode;
   cwd: string;
   setCwd: (v: string) => void;
   dirStatus: DirStatus;
@@ -38,7 +40,7 @@ interface ConversationSettingsProps {
 
 export function ConversationSettings({
   languages, selectedLanguage, setSelectedLanguage, languageError, languageDisabled,
-  cwd,
+  directorySlot, cwd,
   setCwd,
   onDirStatusChange,
   onGitStatusChange,
@@ -72,6 +74,7 @@ export function ConversationSettings({
         <div className="new-conversation-status">Using cached default branch while the remote is unavailable.</div>
       )}
       <SettingsFields
+        directorySlot={directorySlot}
         cwd={cwd}
         setCwd={setCwd}
         onDirStatusChange={onDirStatusChange}

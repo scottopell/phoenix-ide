@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { authenticateOwnedContext } from './history-joint-telemetry.mjs';
+
+// The disposable server owner supplies only auth and real input directories.
+// No request routing, storage seeding, or fixtures for Projects or members.
+export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, sharedRoot, env = process.env }) {
+  const origin = new URL(baseURL);
+  assert.ok(gitRoot.startsWith('/') && sharedRoot.startsWith('/') && gitRoot !== sharedRoot,
+    'distinct absolute server directories required');
+  const context = await browser.newContext({ baseURL, viewport: { width: 1440, height: 1000 } });
+  try {
+    await authenticateOwnedContext(context, baseURL, env);
+    const page = await context.newPage();
+    page.setDefaultTimeout(15000);
+    const projectName = `Browser Project ${randomUUID()}`;
+    const objective = 'Verify the Project member uses its saved workspace.';
+    await page.goto('/new');
+    const scope = page.getByRole('region', { name: 'Project creation' });
+    await scope.getByRole('button', { name: 'New Project', exact: true }).click();
+    await scope.getByRole('textbox', { name: 'Project name' }).fill(projectName);
+    await scope.getByRole('textbox', { name: 'Root 1 path' }).fill(gitRoot);
+    await scope.getByRole('button', { name: 'Add root' }).click();
+    await scope.getByRole('combobox', { name: 'Root 2 type' }).selectOption('directory');
+    await scope.getByRole('textbox', { name: 'Root 2 path' }).fill(sharedRoot);
+    await scope.getByRole('button', { name: 'Save Project' }).click();
+    const option = scope.getByRole('option', { name: projectName, exact: true });
+    await option.waitFor();
+    const projectId = await option.getAttribute('value');
+    assert.ok(projectId, 'server-assigned Project identity');
+    await page.reload();
+    await option.waitFor();
+    assert.equal(await option.getAttribute('value'), projectId, 'saved Project survives a new app load');
+    await scope.getByRole('combobox', { name: 'Project', exact: true }).selectOption(projectId);
+    const managed = scope.getByRole('radio', { name: /Create a managed worktree/ });
+    await managed.waitFor();
+    assert.equal(await managed.isChecked(), true, 'managed applies to the Git root by default');
+
+    await page.locator('textarea.new-conv-textarea:visible').fill(objective);
+    const receiptResponse = page.waitForResponse(response =>
+      new URL(response.url()).origin === origin.origin
+      && new URL(response.url()).pathname === `/api/private-projects/${encodeURIComponent(projectId)}/conversations`
+      && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    const accepted = await receiptResponse;
+    assert.equal(accepted.status(), 202, 'durable acceptance receipt');
+    const receipt = await accepted.json();
+    assert.ok(receipt.product_conversation_id && receipt.request_id, 'receipt carries both identities');
+
+    async function inspectPublishedMember() {
+      const membership = page.getByRole('region', { name: 'Project membership' });
+      await membership.getByText(projectName, { exact: true }).waitFor({ timeout: 45000 });
+      await page.getByText(objective, { exact: true }).first().waitFor();
+      assert.equal(await membership.getAttribute('data-project-id'), projectId);
+      assert.equal(await membership.getAttribute('data-product-conversation-id'), receipt.product_conversation_id);
+      const cwd = await membership.getByTestId('project-workspace-cwd').innerText();
+      assert.ok(cwd.startsWith('/'), 'persisted workspace cwd');
+      const roots = membership.getByRole('listitem');
+      assert.equal(await roots.count(), 2, 'persisted ordered roots');
+      const readRoot = async (index) => ({
+        configured: await roots.nth(index).getByTestId('project-configured-root').innerText(),
+        exposed: await roots.nth(index).getByTestId('project-exposed-root').innerText(),
+        kind: await roots.nth(index).getByTestId('project-root-kind').innerText(),
+      });
+      const git = await readRoot(0);
+      const shared = await readRoot(1);
+      assert.equal(git.configured, gitRoot);
+      assert.equal(git.kind, 'Managed worktree');
+      assert.ok(git.exposed.startsWith('/') && git.exposed !== gitRoot, 'Git root has a realized managed location');
+      assert.deepEqual(shared, { configured: sharedRoot, exposed: sharedRoot, kind: 'Shared directory' });
+      assert.equal(new URL(page.url()).origin, origin.origin);
+      return { route: new URL(page.url()).pathname, cwd, git, shared };
+    }
+
+    const before = await inspectPublishedMember();
+    assert.notEqual(before.route, '/new', 'opened the ordinary published conversation');
+    await page.reload();
+    assert.deepEqual(await inspectPublishedMember(), before, 'reload reads the same member and realized workspace');
+    return { projectId, productConversationId: receipt.product_conversation_id, route: before.route };
+  } finally {
+    await context.close();
+  }
+}

@@ -2,6 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, KeyboardEvent
 import { useNavigate } from 'react-router-dom';
 import { ImageAttachments } from '../components/ImageAttachments';
 import { ConversationSettings } from '../components/ConversationSettings';
+import { PrivateProjectFields } from '../components/Projects/PrivateProjectFields';
+import { listPrivateProjects, privateProjectsEnabled, savePrivateProject, type PrivateProject, type PrivateProjectRoot } from '../components/Projects/privateProjectsApi';
 import { VoiceRecorder } from '../components/VoiceInput/VoiceRecorder';
 import { PaneDivider } from '../components/PaneDivider';
 import { SUPPORTED_IMAGE_TYPES } from '../utils/images';
@@ -164,7 +166,40 @@ interface NewConversationPageProps {
 
 export function NewConversationPage({ desktopMode }: NewConversationPageProps = {}) {
   const navigate = useNavigate();
-  const conv = useCreateConversation(navigate);
+  const [projects, setProjects] = useState<PrivateProject[] | null>(null);
+  const [projectLoadError, setProjectLoadError] = useState<string | null>(null);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const selectedProject = projects?.find(project => project.id === projectId) ?? null;
+  const conv = useCreateConversation(navigate, selectedProject?.id ?? null);
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      if (!await privateProjectsEnabled(controller.signal)) return;
+      try {
+        const rows = await listPrivateProjects(controller.signal);
+        if (!controller.signal.aborted) setProjects(rows);
+      } catch (error) {
+        if (!controller.signal.aborted) setProjectLoadError(error instanceof Error ? error.message : 'Unable to load Projects.');
+      }
+    })().catch(() => { /* No capability: leave the ordinary form unchanged. */ });
+    return () => controller.abort();
+  }, []);
+  const saveProject = async (name: string, roots: PrivateProjectRoot[]) => {
+    const saved = await savePrivateProject(name, roots);
+    setProjects(current => [...(current ?? []).filter(project => project.id !== saved.id), saved]);
+  };
+  const projectFields = projects !== null && (
+    <PrivateProjectFields
+      projects={projects}
+      selected={selectedProject}
+      onSelect={project => {
+        setProjectId(project?.id ?? null);
+        if (project) conv.setSelectedAccessPlan(null);
+      }}
+      onSave={saveProject}
+      disabled={conv.creating || conv.activeCreationRequestId !== null}
+    />
+  );
   const [languages, setLanguages] = useState<LlmLanguageCatalogEntry[]>([]);
   const [languageError, setLanguageError] = useState<string | null>(null);
   useEffect(() => {
@@ -183,7 +218,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   // `inlineRefTextarea` tracks whichever is focused so trigger detection reads
   // the right caret.
   const inlineRefTextarea = useRef<HTMLTextAreaElement | null>(null);
-  const inlineReferenceRootReady = conv.dirStatus === 'exists' && conv.isGitDir !== null;
+  const inlineReferenceRootReady = selectedProject === null && conv.dirStatus === 'exists' && conv.isGitDir !== null;
   const ir = useInlineReferences({
     cwd: conv.cwd,
     discoveryReady: inlineReferenceRootReady,
@@ -344,13 +379,13 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
     }
     if (imageFiles.length > 0) {
       e.preventDefault();
-      await conv.addImages(imageFiles);
+      if (selectedProject === null) await conv.addImages(imageFiles);
     }
   };
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
-    if (files.length > 0) await conv.addFiles(files);
+    if (selectedProject === null && files.length > 0) await conv.addFiles(files);
     e.target.value = '';
   };
 
@@ -359,11 +394,11 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
     e.preventDefault();
     conv.setIsDragOver(false);
     const dropped = Array.from(e.dataTransfer.files);
-    if (dropped.length > 0) await conv.addFiles(dropped);
+    if (selectedProject === null && dropped.length > 0) await conv.addFiles(dropped);
   };
 
   const handleDragEnter = (e: DragEvent) => {
-    if (Array.from(e.dataTransfer.types).includes('Files')) {
+    if (selectedProject === null && Array.from(e.dataTransfer.types).includes('Files')) {
       e.preventDefault();
       conv.setIsDragOver(true);
     }
@@ -372,7 +407,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   const handleDragOver = (e: DragEvent) => {
     if (Array.from(e.dataTransfer.types).includes('Files')) {
       e.preventDefault();
-      e.dataTransfer.dropEffect = 'copy';
+      e.dataTransfer.dropEffect = selectedProject === null ? 'copy' : 'none';
     }
   };
 
@@ -406,6 +441,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   ) => {
     if (action === 'start_over') {
       if (!('cwd' in row)) return;
+      setProjectId(null);
       conv.startOverFromCreation(row.request_id, {
         cwd: row.cwd,
         objective: row.objective,
@@ -520,6 +556,9 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
       <main className="new-conv-main" data-app-scroll-owner>
         {/* Desktop: workbench card */}
         <div className="new-conv-card desktop-only">
+          {projectFields}
+          {projectLoadError && <p role="alert">{projectLoadError}</p>}
+          {selectedProject && conv.images.length > 0 && <p role="status">Remove image attachments before creating a Project conversation.</p>}
           {exactRecovery}
           <ProductCreationRecoveryList
             rows={visibleRecoveryRows}
@@ -531,12 +570,13 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             onLoadMore={() => void loadMoreRecoveryRows()}
           />
           <ConversationSettings
+            directorySlot={selectedProject ? false : null}
             cwd={conv.cwd}
             setCwd={conv.setCwd}
             dirStatus={conv.dirStatus}
             onDirStatusChange={conv.setDirStatus}
             onGitStatusChange={conv.setIsGitDir}
-            isGitDir={conv.isGitDir}
+            isGitDir={selectedProject ? null : conv.isGitDir}
             workspace={conv.workspace}
             setWorkspace={conv.setWorkspace}
             workspaceDisabled={conv.creating}
@@ -545,7 +585,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             selectedEffort={conv.selectedEffort}
             setSelectedEffort={conv.setSelectedEffort}
             selectedAccessPlan={conv.selectedAccessPlan}
-            setSelectedAccessPlan={conv.setSelectedAccessPlan}
+            {...(selectedProject ? {} : { setSelectedAccessPlan: conv.setSelectedAccessPlan })}
             models={conv.models}
             showAllModels={conv.showAllModels}
             setShowAllModels={conv.setShowAllModels}
@@ -601,7 +641,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
               {/* Actions row: send group */}
               <div className="new-conv-actions">
                 <div className="new-conv-send-group">
-                  <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating}>+</button>
+                  <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating || selectedProject !== null}>+</button>
                   {conv.voiceSupported && <VoiceRecorder onSpeech={conv.handleVoiceFinal} onInterim={conv.handleVoiceInterim} disabled={conv.creating} />}
                   <button className="new-conv-send" onClick={handleSend} disabled={!conv.canSend || !!ir.expansionError}>Send</button>
                 </div>
@@ -612,6 +652,9 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
 
         {/* Mobile: keep existing layout */}
         <div className="new-conv-content mobile-only">
+          {projectFields}
+          {projectLoadError && <p role="alert">{projectLoadError}</p>}
+          {selectedProject && conv.images.length > 0 && <p role="status">Remove image attachments before creating a Project conversation.</p>}
           {exactRecovery}
           <ProductCreationRecoveryList
             rows={visibleRecoveryRows}
@@ -623,12 +666,13 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             onLoadMore={() => void loadMoreRecoveryRows()}
           />
           <ConversationSettings
+            directorySlot={selectedProject ? false : null}
             cwd={conv.cwd}
             setCwd={conv.setCwd}
             dirStatus={conv.dirStatus}
             onDirStatusChange={conv.setDirStatus}
             onGitStatusChange={conv.setIsGitDir}
-            isGitDir={conv.isGitDir}
+            isGitDir={selectedProject ? null : conv.isGitDir}
             workspace={conv.workspace}
             setWorkspace={conv.setWorkspace}
             workspaceDisabled={conv.creating}
@@ -637,7 +681,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             selectedEffort={conv.selectedEffort}
             setSelectedEffort={conv.setSelectedEffort}
             selectedAccessPlan={conv.selectedAccessPlan}
-            setSelectedAccessPlan={conv.setSelectedAccessPlan}
+            {...(selectedProject ? {} : { setSelectedAccessPlan: conv.setSelectedAccessPlan })}
             models={conv.models}
             showAllModels={conv.showAllModels}
             setShowAllModels={conv.setShowAllModels}
@@ -753,7 +797,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
           />
           <div className="new-conv-input-row">
             <div className="new-conv-input-left">
-              <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating}>+</button>
+              <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating || selectedProject !== null}>+</button>
               {conv.voiceSupported && <VoiceRecorder onSpeech={conv.handleVoiceFinal} onInterim={conv.handleVoiceInterim} disabled={conv.creating} />}
             </div>
             <button className="new-conv-send" onClick={handleSend} disabled={!conv.canSend || !!ir.expansionError}>Send</button>

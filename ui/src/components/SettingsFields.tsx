@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { useId, type ReactNode } from 'react';
 import type { EffortCapabilities, ModelEffort, ModelsResponse, ModelInfo } from '../api';
 import { DirectoryPicker } from './DirectoryPicker';
 import { defaultAccessPlan, modelPlanNames, resolvePlanRoute } from '../accessPlans';
@@ -39,8 +39,9 @@ export function SettingsFields({
   cwd, setCwd, onDirStatusChange, onGitStatusChange,
   selectedModel, setSelectedModel, selectedEffort, setSelectedEffort, models,
   showAllModels, setShowAllModels, recentPaths = [],
-  selectedAccessPlan = null, setSelectedAccessPlan,
+  selectedAccessPlan = null, setSelectedAccessPlan, directorySlot,
 }: {
+  directorySlot?: ReactNode;
   cwd: string;
   setCwd: (v: string) => void;
   onDirStatusChange: (status: DirStatus) => void;
@@ -84,7 +85,7 @@ export function SettingsFields({
 
   return (
     <>
-      <div className="settings-field">
+      {directorySlot ?? <div className="settings-field">
         <label className="settings-field-label" htmlFor={directoryId}>Directory</label>
         <DirectoryPicker
           inputId={directoryId}
@@ -95,7 +96,7 @@ export function SettingsFields({
           recentPaths={recentPaths}
           className="settings-input"
         />
-      </div>
+      </div>}
       <label className="settings-field">
         <span className="settings-field-label">Model</span>
         <select
