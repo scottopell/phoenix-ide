@@ -3130,6 +3130,8 @@ fn map_db_not_found(e: DbError) -> AppError {
         | DbError::SteeringQueueFull
         | DbError::NamedCoordinatorStaleHead
         | DbError::NamedCoordinatorOpeningPending
+        | DbError::EmberLivenessBlocked(_)
+        | DbError::EmberLivenessStale
         | DbError::NamedCoordinatorInputRejected
         | DbError::ProductCreationClaimLost
         | DbError::ProductCreationRequestConflict

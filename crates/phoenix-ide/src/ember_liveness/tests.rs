@@ -43,7 +43,7 @@ impl LlmService for ScriptedLlm {
             ContentBlock::tool_use(
                 QUIESCENCE_CALL,
                 QUIESCENCE_TOOL,
-                json!({"disposition": "waiting"}),
+                json!({"disposition": "wait"}),
             )
         } else {
             ContentBlock::text("Checked the current work.")

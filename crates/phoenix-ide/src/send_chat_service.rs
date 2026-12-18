@@ -560,7 +560,7 @@ impl SendChatApplicationService {
         let pass = DirectTurnAcceptancePass::new(&self.runtime)?;
         let repo = self.db.workflow_repository();
         let runtime = self.runtime.clone();
-        let accepted = tokio::spawn(async move {
+        tokio::spawn(async move {
             let _guard = guard;
             let result = pass.complete(
                 repo.accept_ember_liveness_turn(
@@ -581,8 +581,7 @@ impl SendChatApplicationService {
             self.runtime
                 .signal_fatal_local_authority("ember_liveness_acceptance_worker");
             SendChatServiceError::Internal(error.to_string())
-        })?;
-        accepted
+        })?
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1590,6 +1589,8 @@ fn map_conversation_load_error(error: crate::db::DbError) -> SendChatServiceErro
         | crate::db::DbError::CurrentCoordinatorRequired
         | crate::db::DbError::NamedCoordinatorStaleHead
         | crate::db::DbError::NamedCoordinatorOpeningPending
+        | crate::db::DbError::EmberLivenessBlocked(_)
+        | crate::db::DbError::EmberLivenessStale
         | crate::db::DbError::NamedCoordinatorInputRejected
         | crate::db::DbError::ProductCreationIntentInvalid(_)
         | crate::db::DbError::Serialization(_)
@@ -1658,6 +1659,8 @@ fn map_direct_turn_accept_error(error: crate::db::DbError) -> SendChatServiceErr
         | crate::db::DbError::CurrentCoordinatorRequired
         | crate::db::DbError::NamedCoordinatorStaleHead
         | crate::db::DbError::NamedCoordinatorOpeningPending
+        | crate::db::DbError::EmberLivenessBlocked(_)
+        | crate::db::DbError::EmberLivenessStale
         | crate::db::DbError::NamedCoordinatorInputRejected
         | crate::db::DbError::ProductCreationIntentInvalid(_)
         | crate::db::DbError::Serialization(_)

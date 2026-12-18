@@ -1,8 +1,10 @@
-use super::{LivenessBlocker, LivenessCandidate, Quiescence};
+use super::{
+    observe_allowance, LivenessBlocker, LivenessCandidate, LivenessObservation, Quiescence,
+};
 use crate::workflow::{
-    AcceptAuthoritativeTurn, ClaimAuthoritativeTurnInput, MaterializeAuthoritativeTurnInput,
-    MaterializeAuthoritativeTurnOutcome, PersistedConversationProjection,
-    TerminalizeAuthoritativeTurnInput, WorkflowRepository,
+    AcceptAuthoritativeTurn, AtomicContinuationSettlementInput, ClaimAuthoritativeTurnInput,
+    MaterializeAuthoritativeTurnInput, MaterializeAuthoritativeTurnOutcome,
+    PersistedConversationProjection, TerminalizeAuthoritativeTurnInput, WorkflowRepository,
 };
 use crate::{
     ContinueOutcome, CreateReminderInput, Database, DbError, DbResult, ExecutionOccurrenceTerminal,
@@ -45,8 +47,8 @@ async fn discover(db: &Database, now: i64) -> Option<(LivenessCandidate, Option<
                 .await
                 .unwrap()
             {
-                LivenessObservation::Eligible(candidate) => Some((candidate, Some(blocker))),
-                _ => panic!("fixture lost its allowance without executing work"),
+                Ok(candidate) => Some((candidate, Some(blocker))),
+                Err(_) => panic!("fixture lost its allowance without executing work"),
             }
         }
     }
@@ -305,7 +307,7 @@ async fn quiescence_from_a_still_owned_turn_cannot_override_newer_materialized_s
         .unwrap()
         .owns_conversation());
     assert!(!declare(&db, &ember.id, "delayed-call", Quiescence::Done).await);
-    assistant_call(&db, &ember.id, "current-call", 4, "waiting").await;
+    assistant_call(&db, &ember.id, "current-call", 4, "wait").await;
     assert!(declare(&db, &ember.id, "current-call", Quiescence::Waiting).await);
     repo.terminalize_authoritative_turn_with_occurrence(
         &TerminalizeAuthoritativeTurnInput {
@@ -465,15 +467,55 @@ async fn reminder_created_after_discovery_wins_both_before_and_at_its_due_time()
 async fn continuation_keeps_the_allowance_but_fences_the_old_head_and_defers_to_opening() {
     let db = Database::open_in_memory().await.unwrap();
     let ember = global_ember(&db).await;
-    let prior = earn(&db, &ember.id).await;
+    let repo = db.workflow_repository();
+    let (turn_id, source) = begin_genuine(&repo, &ember.id, "before-compaction", 1).await;
+    let summary = "Outstanding work";
+    let operation_id = "ember-checkpoint";
     db.update_conversation_state(
         &ember.id,
-        &ConvState::ContextExhausted {
-            summary: "Outstanding work".into(),
+        &ConvState::AwaitingContinuation {
+            request: phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+                operation_id: operation_id.into(),
+                rejected_tool_calls: Vec::new(),
+                attempt: 1,
+            },
         },
     )
     .await
     .unwrap();
+    let content = MessageContent::continuation(summary);
+    let now = phoenix_time::utc_now();
+    let outcome = repo
+        .settle_continuation_direct_turn_atomically(&AtomicContinuationSettlementInput {
+            conversation_id: ember.id.clone(),
+            operation_id: operation_id.into(),
+            message: Message {
+                origin: InputOrigin::SystemGenerated,
+                message_id: format!("continuation-{}-{operation_id}", ember.id),
+                conversation_id: ember.id.clone(),
+                sequence_id: 2,
+                message_type: content.message_type(),
+                content,
+                display_data: None,
+                usage_data: None,
+                created_at: now,
+            },
+            completed_state: ConvState::ContextExhausted {
+                summary: summary.into(),
+            },
+            state_updated_at: now,
+            command: TurnCommand::Fail {
+                turn_id,
+                expected_generation: 0,
+                reason: "context exhausted".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, crate::ContinuationCommitOutcome::Applied);
+    let (prior, blocker) = discover(&db, DISCOVERY_TIME).await.unwrap();
+    assert_eq!(prior.source_message_id, source.message_id);
+    assert_eq!(blocker, Some(LivenessBlocker::NotIdle));
     let (outcome, _) = db
         .continue_conversation_with_intent(
             &ember.id,

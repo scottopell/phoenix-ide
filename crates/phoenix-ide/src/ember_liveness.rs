@@ -108,21 +108,25 @@ struct QuiescenceInput {
 
 #[async_trait::async_trait]
 impl Tool for QuiescenceTool {
+    fn foreground_execution(&self) -> phoenix_tools::ForegroundExecution {
+        phoenix_tools::ForegroundExecution::Serial
+    }
+
     fn name(&self) -> &'static str {
         "set_ember_quiescence"
     }
 
     fn description(&self) -> String {
-        "Suppress Ember's one-time runtime reconciliation for this work: choose done when no follow-through is owed, or waiting when a user or external dependency must act first. Does not cancel timers or watches, stop other work, suppress real input, or change authority. Only the current Global Ember execution may declare it.".into()
+        "Suppress Ember's one-time runtime reconciliation for this work: choose done when no follow-through is owed, or wait when a user or external dependency must act first. Does not cancel timers or watches, stop other work, suppress real input, or change authority. Only the current Global Ember execution may declare it.".into()
     }
 
     fn input_schema(&self) -> Value {
-        json!({"type":"object", "properties":{"disposition":{"type":"string", "enum":["done","waiting"]}}, "required":["disposition"], "additionalProperties":false})
+        json!({"type":"object", "properties":{"disposition":{"type":"string", "enum":["done","wait"]}}, "required":["disposition"], "additionalProperties":false})
     }
 
     async fn run(&self, input: Value, ctx: ToolContext) -> ToolOutput {
         let Ok(input) = serde_json::from_value::<QuiescenceInput>(input) else {
-            return ToolOutput::error("Expected disposition: done or waiting");
+            return ToolOutput::error("Expected disposition: done or wait");
         };
         let Some(call) = ctx.source_tool_call() else {
             return ToolOutput::error("An exact executing Ember tool call is required");

@@ -511,6 +511,7 @@ impl WorkflowRepository {
         crate::workflow::LocalAuthorityResult::DurableFactEstablished(Ok(step))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn accept_authoritative_turn_tx(
         &self,
         tx: &mut super::WorkflowTx<'_>,
@@ -2370,7 +2371,11 @@ impl WorkflowRepository {
                     crate::ContinuationCommitOutcome::Duplicate => None,
                     crate::ContinuationCommitOutcome::Stale => return Ok(outcome),
                 };
-                self.terminalize_authoritative_turn_in_tx(
+                let (turn_id, generation, _) = terminal_command_parts(&input.command)?;
+                let response = crate::coordinator_watches::ending_evidence::capture_turn_response_tx(
+                    &mut tx.tx, turn_id.0, generation,
+                ).await?;
+                self.terminalize_authoritative_turn_with_response_in_tx(
                     &mut tx,
                     &TerminalizeAuthoritativeTurnInput {
                         command: input.command.clone(),
@@ -2380,6 +2385,8 @@ impl WorkflowRepository {
                             &input.completed_state,
                         ),
                     },
+                    &response,
+                    true,
                 )
                 .await?;
                 Ok(outcome)
@@ -2884,12 +2891,13 @@ impl WorkflowRepository {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn terminalize_authoritative_turn_with_response_in_tx(
         &self,
         tx: &mut super::WorkflowTx<'_>,
         input: &TerminalizeAuthoritativeTurnInput,
         ending_response: &crate::EndingResponse,
-        captured_occurrence_owns_settlement: bool,
+        liveness_settled_separately: bool,
     ) -> DbResult<TurnStep> {
         let command = input.command.clone();
         let (turn_id, expected_generation, terminal) = terminal_command_parts(&command)?;
@@ -2994,13 +3002,10 @@ impl WorkflowRepository {
         if let Some(projection) = &input.projection {
             update_conversation_projection_tx(tx, &turn.conversation, projection).await?;
         }
-        if !captured_occurrence_owns_settlement {
+        if !liveness_settled_separately {
             use crate::ember_liveness::Settlement;
             let settlement = match (&terminal, input.projection.as_ref().map(|p| &p.state)) {
                 (TurnTerminal::Completed, Some(ConvState::Idle)) => Some(Settlement::Completed),
-                (TurnTerminal::Completed, Some(ConvState::HandedOff { .. })) => {
-                    Some(Settlement::HandedOff)
-                }
                 (TurnTerminal::Completed, _) => None,
                 (
                     TurnTerminal::Cancelled
