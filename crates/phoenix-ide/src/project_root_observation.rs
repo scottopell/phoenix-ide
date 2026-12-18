@@ -33,6 +33,230 @@ pub fn observe_blueprint(project: &ProjectBlueprint) -> Vec<ObservedRoot> {
         .collect()
 }
 
+/// A read-only result, not a reservation or permission to provision.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValidatedRoot {
+    pub configured_kind: ProjectRootKind,
+    pub configured_location: String,
+    pub resolved_path: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RootDiagnostic {
+    pub configured_location: String,
+    pub resolved_path: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BlueprintValidationError {
+    Empty,
+    Root {
+        root: RootDiagnostic,
+        reason: String,
+    },
+    Relationship {
+        first: RootDiagnostic,
+        second: RootDiagnostic,
+        reason: String,
+    },
+}
+
+/// Validate ordered saved roots without changing or reserving their targets.
+///
+/// # Errors
+/// Returns the configured and resolved paths and a reason for any invalid root or relationship.
+pub fn validate_blueprint(
+    project: &ProjectBlueprint,
+) -> Result<Vec<ValidatedRoot>, BlueprintValidationError> {
+    if project.roots.is_empty() {
+        return Err(BlueprintValidationError::Empty);
+    }
+    let mut roots: Vec<ValidatedRoot> = Vec::new();
+    for configured in &project.roots {
+        let path = Path::new(&configured.location);
+        let resolved = std::fs::canonicalize(path).ok();
+        let diagnostic = || RootDiagnostic {
+            configured_location: configured.location.clone(),
+            resolved_path: resolved.clone(),
+        };
+        let observation = inspect(path).map_err(|reason| BlueprintValidationError::Root {
+            root: diagnostic(),
+            reason,
+        })?;
+        let reason = match (configured.kind, observation) {
+            (ProjectRootKind::GitCheckout, RootObservation::GitCheckout { .. })
+            | (ProjectRootKind::Directory, RootObservation::NonGitDirectory) => None,
+            (_, RootObservation::DirectoryInsideCheckout { checkout_root }) => Some(format!(
+                "root is inside checkout {}, not a checkout root",
+                checkout_root.display()
+            )),
+            (ProjectRootKind::GitCheckout, RootObservation::NonGitDirectory) => {
+                Some("configured Git checkout is a non-Git directory".into())
+            }
+            (ProjectRootKind::Directory, RootObservation::GitCheckout { .. }) => {
+                Some("configured non-Git directory is a Git checkout".into())
+            }
+            (_, RootObservation::Error(reason)) => Some(reason),
+        };
+        if let Some(reason) = reason {
+            return Err(BlueprintValidationError::Root {
+                root: diagnostic(),
+                reason,
+            });
+        }
+        let resolved_path = resolved
+            .clone()
+            .ok_or_else(|| BlueprintValidationError::Root {
+                root: diagnostic(),
+                reason: "could not resolve root".into(),
+            })?;
+        let current = ValidatedRoot {
+            configured_kind: configured.kind,
+            configured_location: configured.location.clone(),
+            resolved_path,
+        };
+        for previous in &roots {
+            let first = || RootDiagnostic {
+                configured_location: previous.configured_location.clone(),
+                resolved_path: Some(previous.resolved_path.clone()),
+            };
+            let second = || RootDiagnostic {
+                configured_location: current.configured_location.clone(),
+                resolved_path: Some(current.resolved_path.clone()),
+            };
+            let relation = physical_relationship(&previous.resolved_path, &current.resolved_path)
+                .map_err(|reason| BlueprintValidationError::Relationship {
+                first: first(),
+                second: second(),
+                reason,
+            })?;
+            if let Some(reason) = relation {
+                return Err(BlueprintValidationError::Relationship {
+                    first: first(),
+                    second: second(),
+                    reason: format!(
+                        "{reason}; each Project root must be a distinct, non-overlapping directory"
+                    ),
+                });
+            }
+        }
+        roots.push(current);
+    }
+    Ok(roots)
+}
+
+#[cfg(unix)]
+fn physical_relationship(first: &Path, second: &Path) -> Result<Option<&'static str>, String> {
+    use std::os::unix::fs::MetadataExt;
+    fn identity(path: &Path) -> Result<(u64, u64), String> {
+        let metadata = std::fs::metadata(path).map_err(|e| {
+            format!(
+                "cannot inspect physical identity of {}: {e}",
+                path.display()
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(target_os = "linux")]
+    check_mount_relationship(first, second)?;
+    let a = identity(first)?;
+    let b = identity(second)?;
+    if a == b {
+        return Ok(Some("physical alias"));
+    }
+    for ancestor in first.ancestors().skip(1) {
+        if identity(ancestor)? == b {
+            return Ok(Some("ancestor/descendant overlap"));
+        }
+    }
+    for ancestor in second.ancestors().skip(1) {
+        if identity(ancestor)? == a {
+            return Ok(Some("ancestor/descendant overlap"));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn check_mount_relationship(first: &Path, second: &Path) -> Result<(), String> {
+    let mountinfo = std::fs::read("/proc/self/mountinfo")
+        .map_err(|e| format!("cannot inspect mount relationships: {e}"))?;
+    check_mountinfo(&mountinfo, first, second)
+}
+
+#[cfg(target_os = "linux")]
+fn check_mountinfo(bytes: &[u8], first: &Path, second: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStringExt;
+    fn unescape(bytes: &[u8]) -> Result<PathBuf, String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 3 >= bytes.len()
+                    || !(b'0'..=b'7').contains(&bytes[i + 1])
+                    || !(b'0'..=b'7').contains(&bytes[i + 2])
+                    || !(b'0'..=b'7').contains(&bytes[i + 3])
+                {
+                    return Err("invalid mountinfo escape".into());
+                }
+                let n = u16::from(bytes[i + 1] - b'0') * 64
+                    + u16::from(bytes[i + 2] - b'0') * 8
+                    + u16::from(bytes[i + 3] - b'0');
+                out.push(u8::try_from(n).map_err(|_| "invalid mountinfo escape")?);
+                i += 4;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+    let mut mounts = Vec::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let fields: Vec<_> = line.split(|b| *b == b' ').collect();
+        if fields.len() < 7 || !fields.contains(&b"-".as_slice()) {
+            return Err("invalid mountinfo record".into());
+        }
+        mounts.push((
+            fields[2].to_vec(),
+            unescape(fields[3])?,
+            unescape(fields[4])?,
+        ));
+    }
+    if mounts.is_empty() {
+        return Err("empty mountinfo".into());
+    }
+    for path in [first, second] {
+        let relevant = mounts
+            .iter()
+            .filter(|(_, _, point)| path.starts_with(point))
+            .max_by_key(|(_, _, point)| point.components().count())
+            .ok_or("root has no mount record")?;
+        if relevant.1 != Path::new("/")
+            || mounts
+                .iter()
+                .any(|(_, _, point)| point != path && point.starts_with(path))
+            || mounts
+                .iter()
+                .any(|(device, _, point)| device == &relevant.0 && point != &relevant.2)
+        {
+            return Err(format!(
+                "cannot establish physical ancestry across mount aliases for {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn physical_relationship(_first: &Path, _second: &Path) -> Result<Option<&'static str>, String> {
+    Err("physical directory identity is unavailable on this platform".into())
+}
+
 fn inspect(path: &Path) -> Result<RootObservation, String> {
     inspect_with_command(path, phoenix_core::git::command())
 }
@@ -69,6 +293,7 @@ fn inspect_with_command(path: &Path, mut command: Command) -> Result<RootObserva
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
         .env("LC_ALL", "C");
     let output = command
         .args(["rev-parse", "--show-toplevel"])
@@ -77,7 +302,12 @@ fn inspect_with_command(path: &Path, mut command: Command) -> Result<RootObserva
         .map_err(|e| format!("run git: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("not a git repository") && !has_git_marker(&resolved)? {
+        if output.status.code() == Some(128)
+            && output.stdout.is_empty()
+            && stderr.trim_end()
+                == "fatal: not a git repository (or any of the parent directories): .git"
+            && !has_git_marker(&resolved)?
+        {
             return Ok(RootObservation::NonGitDirectory);
         }
         return Err(format!("git inspection failed: {}", stderr.trim()));
@@ -187,6 +417,243 @@ mod tests {
             inspect_with_command(&folder, poisoned).unwrap(),
             RootObservation::NonGitDirectory
         );
+    }
+
+    fn blueprint(roots: Vec<ProjectBlueprintRoot>) -> ProjectBlueprint {
+        ProjectBlueprint {
+            id: "id".into(),
+            name: "name".into(),
+            roots,
+        }
+    }
+
+    fn root(kind: ProjectRootKind, path: &Path) -> ProjectBlueprintRoot {
+        ProjectBlueprintRoot {
+            kind,
+            location: path.to_str().unwrap().into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_reopened_blueprint_validates_in_order_and_rejects_bad_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let folder = temp.path().join("folder");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("kept"), "unchanged").unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        let dbpath = temp.path().join("db");
+        let db = Database::open_migrated_for_test(dbpath.to_str().unwrap())
+            .await
+            .unwrap();
+        let roots = vec![
+            root(ProjectRootKind::GitCheckout, &checkout),
+            root(ProjectRootKind::Directory, &folder),
+        ];
+        db.insert_project_blueprint("validation", "name", &roots)
+            .await
+            .unwrap();
+        drop(db);
+        let db = Database::open_migrated_for_test(dbpath.to_str().unwrap())
+            .await
+            .unwrap();
+        let loaded = db
+            .get_project_blueprint("validation")
+            .await
+            .unwrap()
+            .unwrap();
+        let validated = validate_blueprint(&loaded).unwrap();
+        assert_eq!(
+            validated
+                .iter()
+                .map(|r| &r.configured_location)
+                .collect::<Vec<_>>(),
+            roots.iter().map(|r| &r.location).collect::<Vec<_>>()
+        );
+        assert_eq!(validated[0].resolved_path, checkout.canonicalize().unwrap());
+        assert_eq!(validated[1].resolved_path, folder.canonicalize().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("kept")).unwrap(),
+            "unchanged"
+        );
+        for bad in [
+            root(ProjectRootKind::Directory, &checkout),
+            root(ProjectRootKind::GitCheckout, &folder),
+            root(ProjectRootKind::Directory, &temp.path().join("missing")),
+        ] {
+            assert!(matches!(
+                validate_blueprint(&blueprint(vec![bad])),
+                Err(BlueprintValidationError::Root { .. })
+            ));
+        }
+        let nested = checkout.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(matches!(
+            validate_blueprint(&blueprint(vec![root(
+                ProjectRootKind::GitCheckout,
+                &nested
+            )])),
+            Err(BlueprintValidationError::Root { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reopened_unreadable_root_is_rejected_when_access_is_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("unreadable");
+        std::fs::create_dir(&directory).unwrap();
+        let dbpath = temp.path().join("db");
+        let db = Database::open_migrated_for_test(dbpath.to_str().unwrap())
+            .await
+            .unwrap();
+        db.insert_project_blueprint(
+            "unreadable",
+            "name",
+            &[root(ProjectRootKind::Directory, &directory)],
+        )
+        .await
+        .unwrap();
+        drop(db);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let inaccessible = std::fs::read_dir(&directory).is_err();
+        let db = Database::open_migrated_for_test(dbpath.to_str().unwrap())
+            .await
+            .unwrap();
+        let saved = db
+            .get_project_blueprint("unreadable")
+            .await
+            .unwrap()
+            .unwrap();
+        let result = validate_blueprint(&saved);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if inaccessible {
+            assert!(matches!(result, Err(BlueprintValidationError::Root { .. })));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relationships_report_both_paths_and_physical_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        let child = parent.join("child");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir_all(&child).unwrap();
+        std::os::unix::fs::symlink(&parent, &alias).unwrap();
+        for (second, reason) in [
+            (&alias, "physical alias"),
+            (&child, "ancestor/descendant overlap"),
+        ] {
+            let result = validate_blueprint(&blueprint(vec![
+                root(ProjectRootKind::Directory, &parent),
+                root(ProjectRootKind::Directory, second),
+            ]));
+            let Err(BlueprintValidationError::Relationship {
+                first,
+                second: other,
+                reason: actual,
+            }) = result
+            else {
+                panic!("expected relationship error");
+            };
+            assert_eq!(first.configured_location, parent.to_str().unwrap());
+            assert_eq!(other.configured_location, second.to_str().unwrap());
+            assert_eq!(first.resolved_path.unwrap(), parent.canonicalize().unwrap());
+            assert_eq!(other.resolved_path.unwrap(), second.canonicalize().unwrap());
+            assert!(actual.contains(reason));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn distinct_worktrees_of_one_repository_are_not_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let worktree = temp.path().join("worktree");
+        std::fs::create_dir(&checkout).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        assert!(phoenix_core::git::test_command(&[
+            ("user.name", "Test"),
+            ("user.email", "test@example.invalid")
+        ])
+        .args(["commit", "--allow-empty", "-qm", "initial"])
+        .current_dir(&checkout)
+        .status()
+        .unwrap()
+        .success());
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["worktree", "add", "-q", "-b", "other"])
+            .arg(&worktree)
+            .current_dir(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        let result = validate_blueprint(&blueprint(vec![
+            root(ProjectRootKind::GitCheckout, &checkout),
+            root(ProjectRootKind::GitCheckout, &worktree),
+        ]))
+        .unwrap();
+        assert_eq!(result.len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_aliases_and_nested_mounts_fail_closed() {
+        let clean =
+            b"1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 8:2 / /other rw - ext4 /dev/other rw\n";
+        assert!(check_mountinfo(clean, Path::new("/parent"), Path::new("/other/folder")).is_ok());
+        let bind = b"1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 8:1 /parent/child /alias rw - ext4 /dev/root rw\n";
+        assert!(check_mountinfo(bind, Path::new("/parent"), Path::new("/alias")).is_err());
+        let nested = b"1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 8:2 / /parent/mount rw - ext4 /dev/other rw\n";
+        assert!(check_mountinfo(nested, Path::new("/parent"), Path::new("/elsewhere")).is_err());
+        assert!(check_mountinfo(b"malformed", Path::new("/a"), Path::new("/b")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_git_directory_across_filesystem_boundary() {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(temp) = tempfile::Builder::new()
+            .prefix("phoenix-observe-")
+            .tempdir_in("/dev/shm")
+        else {
+            return;
+        };
+        if std::fs::metadata(temp.path()).unwrap().dev() == std::fs::metadata("/").unwrap().dev() {
+            return;
+        }
+        assert_eq!(
+            inspect(temp.path()).unwrap(),
+            RootObservation::NonGitDirectory
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arbitrary_git_failure_text_is_not_a_non_git_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("fake-git");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'fatal: corruption: not a git repository' >&2\nexit 128\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(inspect_with_command(temp.path(), Command::new(script)).is_err());
     }
 
     #[test]
