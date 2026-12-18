@@ -17635,7 +17635,7 @@ pub(crate) mod tests {
         .unwrap();
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 2);
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
         assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
