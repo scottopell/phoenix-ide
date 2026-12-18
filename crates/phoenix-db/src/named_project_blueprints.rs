@@ -1,0 +1,226 @@
+//! Storage for named Project blueprints, independent of legacy repository projects.
+use crate::{Database, DbResult};
+use sqlx::Row;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectRootKind {
+    GitCheckout,
+    Directory,
+}
+
+impl ProjectRootKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::GitCheckout => "git_checkout",
+            Self::Directory => "directory",
+        }
+    }
+    fn parse(value: &str) -> Result<Self, sqlx::Error> {
+        match value {
+            "git_checkout" => Ok(Self::GitCheckout),
+            "directory" => Ok(Self::Directory),
+            _ => Err(sqlx::Error::Decode("invalid Project root kind".into())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectBlueprintRoot {
+    pub kind: ProjectRootKind,
+    pub location: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectBlueprint {
+    pub id: String,
+    pub name: String,
+    pub roots: Vec<ProjectBlueprintRoot>,
+}
+
+impl Database {
+    /// Inserts a new Project and its ordered roots atomically; an existing identity is never replaced.
+    ///
+    /// # Errors
+    /// Returns an error for invalid data, duplicate identity, or a persistence failure.
+    pub async fn insert_project_blueprint(
+        &self,
+        id: &str,
+        name: &str,
+        roots: &[ProjectBlueprintRoot],
+    ) -> DbResult<()> {
+        if roots.is_empty() {
+            return Err(sqlx::Error::Protocol("Project requires at least one root".into()).into());
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES (?1, ?2, ?3)")
+            .bind(id)
+            .bind(name)
+            .bind(phoenix_time::utc_now().timestamp_micros())
+            .execute(&mut *tx)
+            .await?;
+        for (ordinal, root) in roots.iter().enumerate() {
+            let ordinal = i64::try_from(ordinal)
+                .map_err(|_| sqlx::Error::Protocol("too many Project roots".into()))?;
+            sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES (?1, ?2, ?3, ?4)")
+                .bind(id).bind(ordinal).bind(root.kind.as_str()).bind(&root.location).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Reads a Project and its roots in insertion order from one database snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if persistence or row decoding fails.
+    pub async fn get_project_blueprint(&self, id: &str) -> DbResult<Option<ProjectBlueprint>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query("SELECT id, name FROM named_projects WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut roots = Vec::new();
+        for root in sqlx::query(
+            "SELECT kind, location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?
+        {
+            roots.push(ProjectBlueprintRoot {
+                kind: ProjectRootKind::parse(root.try_get("kind")?)?,
+                location: root.try_get("location")?,
+            });
+        }
+        let project = ProjectBlueprint {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            roots,
+        };
+        tx.commit().await?;
+        Ok(Some(project))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roots() -> Vec<ProjectBlueprintRoot> {
+        vec![
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: "/repo".into(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: "/docs".into(),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn insert_round_trip_preserves_identity_order_and_rejects_duplicates() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.insert_project_blueprint("one", "One", &roots())
+            .await
+            .unwrap();
+        let expected = ProjectBlueprint {
+            id: "one".into(),
+            name: "One".into(),
+            roots: roots(),
+        };
+        assert_eq!(
+            db.get_project_blueprint("one").await.unwrap(),
+            Some(expected.clone())
+        );
+        assert!(db
+            .insert_project_blueprint("one", "Changed", &roots()[..1])
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_project_blueprint("one").await.unwrap(),
+            Some(expected)
+        );
+        assert_eq!(db.get_project_blueprint("missing").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn invalid_insert_rolls_back_all_rows() {
+        let db = Database::open_in_memory().await.unwrap();
+        let mut invalid = roots();
+        invalid[1].location = " ".into();
+        assert!(db
+            .insert_project_blueprint("bad", "Bad", &invalid)
+            .await
+            .is_err());
+        assert_eq!(db.get_project_blueprint("bad").await.unwrap(), None);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM named_project_roots WHERE project_id='bad'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        assert!(db
+            .insert_project_blueprint("empty", "Empty", &[])
+            .await
+            .is_err());
+        assert!(db
+            .insert_project_blueprint(" ", "Invalid", &roots())
+            .await
+            .is_err());
+        assert!(db
+            .insert_project_blueprint("invalid", " ", &roots())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn upgrade_from_209_preserves_legacy_project_and_reopens_new_blueprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upgrade.db");
+        let path = path.to_str().unwrap();
+        let old = Database::open_prefix_for_test(path, 209).await.unwrap();
+        sqlx::query("INSERT INTO projects (id, canonical_path, main_ref, created_at) VALUES ('legacy', '/legacy', 'main', 1735689600000000)")
+            .execute(old.pool()).await.unwrap();
+        old.pool().close().await;
+        drop(old);
+        let db = Database::open(path).await.unwrap();
+        let legacy: (String, String, String, i64) = sqlx::query_as(
+            "SELECT id, canonical_path, main_ref, created_at FROM projects WHERE id='legacy'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy,
+            (
+                "legacy".into(),
+                "/legacy".into(),
+                "main".into(),
+                1735689600000000
+            )
+        );
+        db.insert_project_blueprint("new", "New", &roots())
+            .await
+            .unwrap();
+        db.pool().close().await;
+        drop(db);
+        let reopened = Database::open(path).await.unwrap();
+        assert_eq!(
+            reopened
+                .get_project_blueprint("new")
+                .await
+                .unwrap()
+                .unwrap()
+                .roots,
+            roots()
+        );
+        let legacy_count: i64 = sqlx::query_scalar("SELECT count(*) FROM projects")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+        assert_eq!(legacy_count, 1);
+    }
+}
