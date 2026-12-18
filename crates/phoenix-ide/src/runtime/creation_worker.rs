@@ -600,7 +600,6 @@ async fn observe_ready_managed_project_root(
     })
 }
 
-#[cfg(test)]
 async fn observe_ready_managed_project_root_with_lock(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
@@ -1897,6 +1896,9 @@ fn build_product_creation_conversation(
 }
 
 trait ProjectCreationPublicationHandler {
+    fn admit(&self, _accepted: &crate::db::AcceptedProjectWorkspace) -> Result<(), String> {
+        Ok(())
+    }
     fn publish<'a>(
         &'a self,
         manager: &'a Arc<RuntimeManager>,
@@ -1906,19 +1908,319 @@ trait ProjectCreationPublicationHandler {
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
-struct ProductionProjectCreationPublicationHandler;
+enum ProjectPublicationAuthority {
+    Disabled,
+    #[cfg(test)]
+    Isolated,
+}
 
+#[cfg(test)]
+fn admit_isolated_mixed_project(
+    accepted: &crate::db::AcceptedProjectWorkspace,
+) -> Result<(), String> {
+    use crate::db::ProjectRootIntent::{ManagedGit, SharedDirectory};
+    if accepted.roots.len() == 2
+        && accepted
+            .roots
+            .iter()
+            .filter(|r| matches!(r, ManagedGit { .. }))
+            .count()
+            == 1
+        && accepted
+            .roots
+            .iter()
+            .filter(|r| matches!(r, SharedDirectory { .. }))
+            .count()
+            == 1
+    {
+        Ok(())
+    } else {
+        Err("isolated publication requires one managed Git root and one shared directory".into())
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn publish_claimed_mixed_project(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    accepted: &crate::db::AcceptedProjectWorkspace,
+    initial_readiness: &CompleteProjectReadiness,
+    publication_authority: ProjectPublicationAuthority,
+    #[cfg(test)] sentinel: Option<&Path>,
+) -> Result<(), String> {
+    if matches!(publication_authority, ProjectPublicationAuthority::Disabled) {
+        return Err("Project workspace realization is not ready; publication is blocked".into());
+    }
+
+    let db = manager.db();
+    let request_id = &claimed.job.request_id;
+    let plan = db
+        .load_or_create_project_workspace_plan(request_id, &claimed.claim, |_, _| {
+            Err(crate::db::DbError::ProductCreationIntentInvalid(
+                "publication handler requires the worker's persisted plan".into(),
+            ))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let authority = db
+        .claimed_project_composition_authority(request_id, &claimed.claim)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "installed composition has no durable authority".to_string())?;
+    let stage_identity = db
+        .project_composition_stage_identity(request_id, &claimed.claim, &authority)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "installed composition has no persisted stage identity".to_string())?;
+    let parent = Path::new(&authority.workspace_path)
+        .parent()
+        .ok_or_else(|| "owned composition workspace has no parent".to_string())?
+        .to_path_buf();
+    let (managed_ordinal, managed_root) = accepted
+        .roots
+        .iter()
+        .enumerate()
+        .find_map(|(ordinal, root)| match root {
+            crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
+                Some((ordinal, resolved.clone()))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| "mixed fixture has no managed Project root".to_string())?;
+    if accepted
+        .roots
+        .iter()
+        .filter(|root| matches!(root, crate::db::ProjectRootIntent::ManagedGit { .. }))
+        .count()
+        != 1
+    {
+        return Err("mixed publication fixture requires exactly one managed root".into());
+    }
+    let repo_lock =
+        RepositoryMutationLock::acquire(Path::new(&managed_root)).map_err(|error| error.0)?;
+    let workspace_lock =
+        super::project_workspace_composition::acquire_workspace_effect_lock(&authority, &parent)
+            .map_err(|error| error.to_string())?;
+    let pins = resolve_project_root_pins(manager, claimed, accepted).await?;
+    let managed_path = plan.roots[managed_ordinal]
+        .managed_checkout_path
+        .as_deref()
+        .ok_or_else(|| "managed root has no durable checkout path".to_string())?;
+    if managed_root == managed_path {
+        return Err("managed checkout must differ from source".into());
+    }
+    let (expected_oid, _) = pins[managed_ordinal]
+        .as_ref()
+        .ok_or_else(|| "managed root has no resolved pin".to_string())?;
+    let (managed_ready, observed_managed) = observe_ready_managed_project_root_with_lock(
+        manager,
+        claimed,
+        managed_ordinal,
+        &managed_root,
+        managed_path,
+        expected_oid,
+        &repo_lock,
+    )
+    .await?;
+    let mut roots = Vec::with_capacity(accepted.roots.len());
+    for (ordinal, root) in accepted.roots.iter().enumerate() {
+        if ordinal == managed_ordinal {
+            roots.push(managed_ready.clone());
+        } else {
+            roots.push(
+                observe_ready_project_root(
+                    manager,
+                    claimed,
+                    accepted,
+                    ordinal,
+                    root,
+                    pins[ordinal].as_ref(),
+                    plan.roots[ordinal].managed_checkout_path.as_deref(),
+                )
+                .await?,
+            );
+        }
+    }
+    let readiness = verify_complete_project_readiness(manager, claimed, accepted, roots).await?;
+    if &readiness != initial_readiness {
+        return Err("locked readiness differs from worker readiness".into());
+    }
+    let entries = project_composition_link_entries(&plan, &readiness)?;
+    let receipts = db
+        .project_composition_link_receipts(request_id, &claimed.claim, &authority, &stage_identity)
+        .await
+        .map_err(|error| error.to_string())?
+        .receipts()
+        .to_vec();
+    if receipts.len() != entries.len()
+        || receipts
+            .iter()
+            .map(|receipt| (&receipt.entry_path, &receipt.target_path))
+            .ne(entries.iter().map(|(entry, target)| (entry, target)))
+    {
+        return Err("composition link receipts differ from ready entries".into());
+    }
+    super::project_workspace_composition::validate_project_composition_link_inventory(
+        &authority,
+        &parent,
+        &stage_identity,
+        &receipts,
+    )?;
+    let mut managed_roots = Vec::new();
+    for ((planned, ready), (_, target)) in plan.roots.iter().zip(&readiness.roots).zip(&entries) {
+        let target_path =
+            planned
+                .managed_checkout_path
+                .as_deref()
+                .unwrap_or_else(|| match &planned.intent {
+                    crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
+                    | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
+                    | crate::db::ProjectRootIntent::SharedDirectory { resolved, .. } => resolved,
+                });
+        if target != target_path {
+            return Err("composition entry differs from its planned root".into());
+        }
+        verify_project_composition_target_witness(planned, ready, target_path)?;
+        if matches!(ready, ReadyProjectRoot::Managed { .. }) {
+            // Independently observed from the checkout under these same locks.
+            validate_project_managed_retirement_target(&repo_lock, &observed_managed)?;
+            managed_roots.push((planned.ordinal, observed_managed.clone()));
+        }
+    }
+    for stage in [
+        phoenix_db::ProductCreationProvisioningStage::ResolveRepository,
+        phoenix_db::ProductCreationProvisioningStage::ResolveStartingPin,
+        phoenix_db::ProductCreationProvisioningStage::MaterializeWorktree,
+        phoenix_db::ProductCreationProvisioningStage::FinalizeAttachments,
+        phoenix_db::ProductCreationProvisioningStage::CommitMetadata,
+    ] {
+        if !db
+            .advance_product_creation_provisioning_stage(request_id, &claimed.claim, stage)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err("Project claim expired during metadata advancement".into());
+        }
+    }
+    let published_cwd = plan
+        .owned_workspace_path
+        .as_ref()
+        .ok_or_else(|| "mixed composition has no owned workspace".to_string())?
+        .clone();
+    if !Path::new(&published_cwd).is_dir() {
+        return Err("composed workspace is not present".into());
+    }
+    let target = ProductCreationTarget {
+        cwd: published_cwd.clone(),
+        conv_mode: ConvMode::Direct,
+        authority_kind: AuthorityKind::Direct,
+        environment: EnvironmentContext::ProjectComposition {
+            cwd: published_cwd.clone(),
+        },
+        logical_base: None,
+        staging_repo: None,
+        staging_oid: None,
+    };
+    let conversation = build_product_creation_conversation(
+        &claimed.job,
+        &target,
+        uuid::Uuid::new_v4().to_string(),
+        WorkScopeId::new(),
+        phoenix_time::utc_now(),
+    );
+    let snapshot = crate::db::ProjectCreationPublicationSnapshot {
+        accepted: accepted.clone(),
+        plan,
+        managed_roots,
+        composition_authority: Some(authority),
+        composition_stage_identity: Some(stage_identity),
+        link_receipts: receipts,
+    };
+    let input = ProductCreationPublishInput {
+        request_id: request_id.clone(),
+        claim: claimed.claim.clone(),
+        conversation,
+        authority_kind: AuthorityKind::Direct,
+        environment: target.environment,
+        git_publication: None,
+    };
+    #[cfg(test)]
+    if let Some(path) = sentinel {
+        std::fs::write(path, b"unrelated original").map_err(|error| error.to_string())?;
+    }
+    let published = match publication_authority {
+        ProjectPublicationAuthority::Disabled => false,
+        #[cfg(test)]
+        ProjectPublicationAuthority::Isolated => db
+            .publish_project_creation_atomically(&input, &snapshot)
+            .await
+            .map_err(|error| error.to_string())?,
+    };
+    if !published {
+        return Err("Project publication did not publish the claimed job".into());
+    }
+    #[cfg(test)]
+    println!("PRIVATE_PROJECT_SHARED_CLAIMED_PUBLISHER_COMMITTED");
+    drop(workspace_lock);
+    drop(repo_lock);
+    let delivery_job = db
+        .get_product_creation_job(request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "published Project creation job disappeared".to_string())?;
+    let delivery_claim = crate::db::ClaimedProductCreationJob {
+        claim: claimed.claim.clone(),
+        job: delivery_job,
+    };
+    deliver_published_product_creation(manager, &delivery_claim).await
+}
+
+#[cfg(test)]
+struct IsolatedMixedProjectPublication {
+    sentinel: Option<PathBuf>,
+}
+
+#[cfg(test)]
+impl ProjectCreationPublicationHandler for IsolatedMixedProjectPublication {
+    fn admit(&self, accepted: &crate::db::AcceptedProjectWorkspace) -> Result<(), String> {
+        admit_isolated_mixed_project(accepted)
+    }
+    fn publish<'a>(
+        &'a self,
+        manager: &'a Arc<RuntimeManager>,
+        claimed: &'a crate::db::ClaimedProductCreationJob,
+        accepted: &'a crate::db::AcceptedProjectWorkspace,
+        readiness: &'a CompleteProjectReadiness,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(publish_claimed_mixed_project(
+            manager,
+            claimed,
+            accepted,
+            readiness,
+            ProjectPublicationAuthority::Isolated,
+            self.sentinel.as_deref(),
+        ))
+    }
+}
+
+struct ProductionProjectCreationPublicationHandler;
 impl ProjectCreationPublicationHandler for ProductionProjectCreationPublicationHandler {
     fn publish<'a>(
         &'a self,
-        _manager: &'a Arc<RuntimeManager>,
-        _claimed: &'a crate::db::ClaimedProductCreationJob,
-        _workspace: &'a crate::db::AcceptedProjectWorkspace,
-        _readiness: &'a CompleteProjectReadiness,
+        manager: &'a Arc<RuntimeManager>,
+        claimed: &'a crate::db::ClaimedProductCreationJob,
+        workspace: &'a crate::db::AcceptedProjectWorkspace,
+        readiness: &'a CompleteProjectReadiness,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async {
-            Err("Project workspace realization is not ready; publication is blocked".into())
-        })
+        Box::pin(publish_claimed_mixed_project(
+            manager,
+            claimed,
+            workspace,
+            readiness,
+            ProjectPublicationAuthority::Disabled,
+            #[cfg(test)]
+            None,
+        ))
     }
 }
 
@@ -1931,9 +2233,7 @@ async fn process_claimed_product_creation(
         return process_claimed_product_creation_inner(
             manager,
             claimed,
-            &product_creation_delivery_replay_tests::MixedProjectPublicationForTest {
-                unrelated_path: None,
-            },
+            &IsolatedMixedProjectPublication { sentinel: None },
         )
         .await;
     }
@@ -1975,6 +2275,7 @@ async fn process_claimed_product_creation_inner<H: ProjectCreationPublicationHan
             .await
             .map_err(|e| e.to_string())?
             .ok_or("Project claim expired before realization")?;
+        project_handler.admit(&accepted_workspace)?;
         let readiness =
             observe_complete_project_readiness(manager, claimed, accepted_workspace.clone())
                 .await?;
@@ -6199,6 +6500,13 @@ mod product_creation_delivery_replay_tests {
                 .await
                 .unwrap()
                 .unwrap();
+            assert!(admit_isolated_mixed_project(&accepted).is_ok());
+            let mut unsupported = accepted.clone();
+            unsupported.roots.pop();
+            assert!(admit_isolated_mixed_project(&unsupported).is_err());
+            unsupported = accepted.clone();
+            unsupported.roots[1] = unsupported.roots[0].clone();
+            assert!(admit_isolated_mixed_project(&unsupported).is_err());
             let ready = observe_complete_project_readiness(manager, claimed, accepted.clone())
                 .await
                 .unwrap();
@@ -10051,260 +10359,6 @@ mod product_creation_delivery_replay_tests {
         state.verify_managed_root_ownership_and_replay().await;
     }
 
-    pub(super) struct MixedProjectPublicationForTest {
-        pub(super) unrelated_path: Option<PathBuf>,
-    }
-
-    impl ProjectCreationPublicationHandler for MixedProjectPublicationForTest {
-        #[allow(clippy::too_many_lines)]
-        fn publish<'a>(
-            &'a self,
-            manager: &'a Arc<RuntimeManager>,
-            claimed: &'a crate::db::ClaimedProductCreationJob,
-            accepted: &'a crate::db::AcceptedProjectWorkspace,
-            initial_readiness: &'a CompleteProjectReadiness,
-        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-            Box::pin(async move {
-                let db = manager.db();
-                let request_id = &claimed.job.request_id;
-                let plan = db
-                    .load_or_create_project_workspace_plan(request_id, &claimed.claim, |_, _| {
-                        Err(crate::db::DbError::ProductCreationIntentInvalid(
-                            "publication handler requires the worker's persisted plan".into(),
-                        ))
-                    })
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let authority = db
-                    .claimed_project_composition_authority(request_id, &claimed.claim)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| "installed composition has no durable authority".to_string())?;
-                let stage_identity = db
-                    .project_composition_stage_identity(request_id, &claimed.claim, &authority)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| {
-                        "installed composition has no persisted stage identity".to_string()
-                    })?;
-                let parent = Path::new(&authority.workspace_path)
-                    .parent()
-                    .ok_or_else(|| "owned composition workspace has no parent".to_string())?
-                    .to_path_buf();
-                let (managed_ordinal, managed_root) = accepted
-                    .roots
-                    .iter()
-                    .enumerate()
-                    .find_map(|(ordinal, root)| match root {
-                        crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
-                            Some((ordinal, resolved.clone()))
-                        }
-                        _ => None,
-                    })
-                    .ok_or_else(|| "mixed fixture has no managed Project root".to_string())?;
-                if accepted
-                    .roots
-                    .iter()
-                    .filter(|root| matches!(root, crate::db::ProjectRootIntent::ManagedGit { .. }))
-                    .count()
-                    != 1
-                {
-                    return Err(
-                        "mixed publication fixture requires exactly one managed root".into(),
-                    );
-                }
-                let repo_lock = RepositoryMutationLock::acquire(Path::new(&managed_root))
-                    .map_err(|error| error.0)?;
-                let workspace_lock =
-                    super::super::project_workspace_composition::acquire_workspace_effect_lock(
-                        &authority, &parent,
-                    )
-                    .map_err(|error| error.to_string())?;
-                let pins = resolve_project_root_pins(manager, claimed, accepted).await?;
-                let managed_path = plan.roots[managed_ordinal]
-                    .managed_checkout_path
-                    .as_deref()
-                    .ok_or_else(|| "managed root has no durable checkout path".to_string())?;
-                if managed_root == managed_path {
-                    return Err("managed checkout must differ from source".into());
-                }
-                let (expected_oid, _) = pins[managed_ordinal]
-                    .as_ref()
-                    .ok_or_else(|| "managed root has no resolved pin".to_string())?;
-                let (managed_ready, observed_managed) =
-                    observe_ready_managed_project_root_with_lock(
-                        manager,
-                        claimed,
-                        managed_ordinal,
-                        &managed_root,
-                        managed_path,
-                        expected_oid,
-                        &repo_lock,
-                    )
-                    .await?;
-                let mut roots = Vec::with_capacity(accepted.roots.len());
-                for (ordinal, root) in accepted.roots.iter().enumerate() {
-                    if ordinal == managed_ordinal {
-                        roots.push(managed_ready.clone());
-                    } else {
-                        roots.push(
-                            observe_ready_project_root(
-                                manager,
-                                claimed,
-                                accepted,
-                                ordinal,
-                                root,
-                                pins[ordinal].as_ref(),
-                                plan.roots[ordinal].managed_checkout_path.as_deref(),
-                            )
-                            .await?,
-                        );
-                    }
-                }
-                let readiness =
-                    verify_complete_project_readiness(manager, claimed, accepted, roots).await?;
-                if &readiness != initial_readiness {
-                    return Err("locked readiness differs from worker readiness".into());
-                }
-                let entries = project_composition_link_entries(&plan, &readiness)?;
-                let receipts = db
-                    .project_composition_link_receipts(
-                        request_id,
-                        &claimed.claim,
-                        &authority,
-                        &stage_identity,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .receipts()
-                    .to_vec();
-                if receipts.len() != entries.len()
-                    || receipts
-                        .iter()
-                        .map(|receipt| (&receipt.entry_path, &receipt.target_path))
-                        .ne(entries.iter().map(|(entry, target)| (entry, target)))
-                {
-                    return Err("composition link receipts differ from ready entries".into());
-                }
-                super::super::project_workspace_composition::validate_project_composition_link_inventory(
-                    &authority,
-                    &parent,
-                    &stage_identity,
-                    &receipts,
-                )?;
-                let mut managed_roots = Vec::new();
-                for ((planned, ready), (_, target)) in
-                    plan.roots.iter().zip(&readiness.roots).zip(&entries)
-                {
-                    let target_path =
-                        planned
-                            .managed_checkout_path
-                            .as_deref()
-                            .unwrap_or_else(|| match &planned.intent {
-                                crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
-                                | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
-                                | crate::db::ProjectRootIntent::SharedDirectory {
-                                    resolved, ..
-                                } => resolved,
-                            });
-                    if target != target_path {
-                        return Err("composition entry differs from its planned root".into());
-                    }
-                    verify_project_composition_target_witness(planned, ready, target_path)?;
-                    if matches!(ready, ReadyProjectRoot::Managed { .. }) {
-                        // Independently observed from the checkout under these same locks.
-                        validate_project_managed_retirement_target(&repo_lock, &observed_managed)?;
-                        managed_roots.push((planned.ordinal, observed_managed.clone()));
-                    }
-                }
-                for stage in [
-                    phoenix_db::ProductCreationProvisioningStage::ResolveRepository,
-                    phoenix_db::ProductCreationProvisioningStage::ResolveStartingPin,
-                    phoenix_db::ProductCreationProvisioningStage::MaterializeWorktree,
-                    phoenix_db::ProductCreationProvisioningStage::FinalizeAttachments,
-                    phoenix_db::ProductCreationProvisioningStage::CommitMetadata,
-                ] {
-                    if !db
-                        .advance_product_creation_provisioning_stage(
-                            request_id,
-                            &claimed.claim,
-                            stage,
-                        )
-                        .await
-                        .map_err(|error| error.to_string())?
-                    {
-                        return Err("Project claim expired during metadata advancement".into());
-                    }
-                }
-                if let Some(path) = &self.unrelated_path {
-                    std::fs::write(path, b"unrelated original")
-                        .map_err(|error| error.to_string())?;
-                }
-                let published_cwd = plan
-                    .owned_workspace_path
-                    .as_ref()
-                    .ok_or_else(|| "mixed composition has no owned workspace".to_string())?
-                    .clone();
-                if !Path::new(&published_cwd).is_dir() {
-                    return Err("composed workspace is not present".into());
-                }
-                let target = ProductCreationTarget {
-                    cwd: published_cwd.clone(),
-                    conv_mode: ConvMode::Direct,
-                    authority_kind: AuthorityKind::Direct,
-                    environment: EnvironmentContext::ProjectComposition {
-                        cwd: published_cwd.clone(),
-                    },
-                    logical_base: None,
-                    staging_repo: None,
-                    staging_oid: None,
-                };
-                let conversation = build_product_creation_conversation(
-                    &claimed.job,
-                    &target,
-                    uuid::Uuid::new_v4().to_string(),
-                    WorkScopeId::new(),
-                    phoenix_time::utc_now(),
-                );
-                let snapshot = crate::db::ProjectCreationPublicationSnapshot {
-                    accepted: accepted.clone(),
-                    plan,
-                    managed_roots,
-                    composition_authority: Some(authority),
-                    composition_stage_identity: Some(stage_identity),
-                    link_receipts: receipts,
-                };
-                let input = ProductCreationPublishInput {
-                    request_id: request_id.clone(),
-                    claim: claimed.claim.clone(),
-                    conversation,
-                    authority_kind: AuthorityKind::Direct,
-                    environment: target.environment,
-                    git_publication: None,
-                };
-                if !db
-                    .publish_project_creation_atomically(&input, &snapshot)
-                    .await
-                    .map_err(|error| error.to_string())?
-                {
-                    return Err("Project publication did not publish the claimed job".into());
-                }
-                drop(workspace_lock);
-                drop(repo_lock);
-                let delivery_job = db
-                    .get_product_creation_job(request_id)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| "published Project creation job disappeared".to_string())?;
-                let delivery_claim = crate::db::ClaimedProductCreationJob {
-                    claim: claimed.claim.clone(),
-                    job: delivery_job,
-                };
-                deliver_published_product_creation(manager, &delivery_claim).await
-            })
-        }
-    }
-
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn fixture_tree_snapshot(root: &Path) -> Vec<(PathBuf, u32, u64, Vec<u8>)> {
         use std::os::unix::fs::MetadataExt;
@@ -10569,8 +10623,8 @@ mod product_creation_delivery_replay_tests {
         process_claimed_product_creation_with_test_handler(
             manager,
             active_claim,
-            &MixedProjectPublicationForTest {
-                unrelated_path: Some(unrelated),
+            &IsolatedMixedProjectPublication {
+                sentinel: Some(unrelated),
             },
         )
         .await
