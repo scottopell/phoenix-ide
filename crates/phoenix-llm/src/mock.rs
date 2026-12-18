@@ -814,7 +814,7 @@ fn build_response(scenario: &Scenario) -> (Vec<ContentBlock>, String) {
                         id: tool_use_id(),
                         name: "patch".to_string(),
                         input: serde_json::json!({
-                            "path": "checkout/project-archive-follow-up.txt",
+                            "path": "root-0/project-archive-follow-up.txt",
                             "patches": [{"operation":"overwrite", "newText":"archived project follow-up\n"}],
                         }),
                     },

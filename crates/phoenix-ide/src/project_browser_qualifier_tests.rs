@@ -69,7 +69,11 @@ async fn actual_server_private_project_browser() {
     }
     let source_snapshot: Vec<_> = disabled_fixture_snapshot(&git_root)
         .into_iter()
-        .filter(|(p, _, _)| !p.starts_with(".git"))
+        .filter(|(p, _, _)| {
+            !p.starts_with(".git")
+                && p != std::path::Path::new(".phoenix")
+                && !p.starts_with(".phoenix/worktrees")
+        })
         .collect();
     let shared_snapshot = disabled_fixture_snapshot(&shared_root);
     let future_snapshot = disabled_fixture_snapshot(&future_shared_root);
@@ -263,7 +267,9 @@ async fn actual_server_private_project_browser() {
     assert_eq!(
         disabled_fixture_snapshot(&git_root)
             .into_iter()
-            .filter(|(p, _, _)| !p.starts_with(".git"))
+            .filter(|(p, _, _)| !p.starts_with(".git")
+                && p != std::path::Path::new(".phoenix")
+                && !p.starts_with(".phoenix/worktrees"))
             .collect::<Vec<_>>(),
         source_snapshot
     );
@@ -738,6 +744,30 @@ async fn verify_persisted_workspace(
             std::path::Path::new(&exposures[0]).canonicalize().unwrap(),
         ));
     }
+    for identity in &identities {
+        let entries: std::collections::BTreeSet<_> = std::fs::read_dir(&identity.1)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            std::collections::BTreeSet::from(["root-0".into(), "root-1".into()]),
+            "composition contains only its two exposures"
+        );
+    }
+    let infrastructure: std::collections::BTreeSet<_> =
+        std::fs::read_dir(git_root.join(".phoenix/worktrees"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().canonicalize().unwrap())
+            .collect();
+    let managed: std::collections::BTreeSet<_> = identities
+        .iter()
+        .map(|identity| identity.2.clone())
+        .collect();
+    assert_eq!(
+        infrastructure, managed,
+        "only registered managed checkouts occupy source infrastructure"
+    );
     for i in 0..identities.len() {
         for j in i + 1..identities.len() {
             assert_ne!(members[i]["requestId"], members[j]["requestId"]);
@@ -797,7 +827,7 @@ async fn verify_persisted_workspace(
                         assert_eq!(block["name"], "patch");
                         assert_eq!(
                             block["input"]["path"],
-                            "checkout/project-archive-follow-up.txt"
+                            "root-0/project-archive-follow-up.txt"
                         );
                         assert_eq!(
                             block["input"]["patches"][0]["newText"],
