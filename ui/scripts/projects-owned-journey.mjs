@@ -340,8 +340,9 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     const openRow = member => sidebar.locator(`li[data-product-conversation-id="${member.productConversationId}"]`);
     const tabs = page.locator('.sidebar-lifecycle-tabs:visible');
     await tabs.getByRole('button', { name: /^Open/ }).click();
+    await tabs.getByRole('button', { name: /^Open/, pressed: true }).waitFor();
     for (const [member, objective, expectedRoot] of memberCases) {
-      await openRow(member).getByRole('button', { name: /^Open conversation/ }).click();
+      await openRow(member).locator('button.conv-item-main').click();
       const membership = await inspectPublishedMember(member.productConversationId, objective, expectedRoot, true);
       assert.deepEqual(membership, { ...member.membership, archived: true },
         'archive leaves the ordinary Open member and realized workspace intact');
