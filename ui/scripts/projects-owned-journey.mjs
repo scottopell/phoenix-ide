@@ -350,12 +350,42 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
         'archive leaves the ordinary Open member and realized workspace intact');
       member.membership = membership;
     }
+    const followUp = '[[scenario:project-managed-git-patch]] Verify tool execution in the archived member workspace.';
+    // The qualifier verifies the fixed target independently; the compact tool card may truncate long paths.
+    const patchCall = page.getByRole('button', { name: /^patch: .* — expand tool detail$/ });
+    const completedPatch = patchCall.and(page.getByRole('button', { name: /\(done\) —/ }));
+    const followUpMessage = page.getByText(followUp, { exact: true });
+    const goToOpenMember = async ([member, objective, expectedRoot]) => {
+      await openRow(member).locator('button.conv-item-main').click();
+      assert.deepEqual(await inspectPublishedMember(member.productConversationId, objective, expectedRoot, true), member.membership);
+    };
+
+    await goToOpenMember(memberCases[0]);
+    assert.equal(await followUpMessage.count(), 0, 'A has not received the follow-up yet');
+    assert.equal(await patchCall.count(), 0, 'A has not run the follow-up patch yet');
+    await page.locator('textarea#message-input:visible').fill(followUp);
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await followUpMessage.waitFor();
+    await completedPatch.waitFor({ timeout: 45000 });
+    const toolId = await completedPatch.locator('..').getAttribute('data-tool-id');
+    assert.ok(toolId, 'the completed patch has a durable tool ID');
+
+    await page.reload();
+    await inspectPublishedMember(memberA.productConversationId, objectiveA, sharedRoot, true);
+    await followUpMessage.waitFor();
+    await completedPatch.waitFor({ timeout: 45000 });
+    assert.equal(await completedPatch.locator('..').getAttribute('data-tool-id'), toolId, 'A reload preserved the completed patch result');
+
+    await goToOpenMember(memberCases[1]);
+    assert.equal(await followUpMessage.count(), 0, 'B has no copy of A’s follow-up');
+    assert.equal(await patchCall.count(), 0, 'B has no copy of A’s patch call or result');
+
     await page.goto('/new');
     await tabs.getByRole('button', { name: /^History/ }).click();
     await tabs.locator('button[aria-pressed="true"]').filter({ hasText: 'History' }).waitFor();
     for (const member of members) await openRow(member).waitFor({ state: 'detached' });
     assert.equal(await page.getByText('(archived Project)', { exact: true }).count(), 0, 'no archived header outside member context');
-    return { projectId, members, rejectedRequestId };
+    return { projectId, members, rejectedRequestId, toolId };
   } finally {
     await context.close();
   }

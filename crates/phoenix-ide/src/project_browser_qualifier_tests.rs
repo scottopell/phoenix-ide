@@ -67,6 +67,12 @@ async fn actual_server_private_project_browser() {
             .unwrap()
             .success());
     }
+    let source_snapshot: Vec<_> = disabled_fixture_snapshot(&git_root)
+        .into_iter()
+        .filter(|(p, _, _)| !p.starts_with(".git"))
+        .collect();
+    let shared_snapshot = disabled_fixture_snapshot(&shared_root);
+    let future_snapshot = disabled_fixture_snapshot(&future_shared_root);
     let password = uuid::Uuid::new_v4().to_string();
     let credential = home.join("qualification-password");
     let receipt = home.join("listener");
@@ -254,6 +260,18 @@ async fn actual_server_private_project_browser() {
     .expect("browser qualification timed out");
     println!("PRIVATE_PROJECT_PENDING_SERVER_REPLACEMENT_PASSED");
     assert!(status.success(), "browser qualification failed: {status}");
+    assert_eq!(
+        disabled_fixture_snapshot(&git_root)
+            .into_iter()
+            .filter(|(p, _, _)| !p.starts_with(".git"))
+            .collect::<Vec<_>>(),
+        source_snapshot
+    );
+    assert_eq!(disabled_fixture_snapshot(&shared_root), shared_snapshot);
+    assert_eq!(
+        disabled_fixture_snapshot(&future_shared_root),
+        future_snapshot
+    );
     verify_persisted_workspace(
         &database,
         &browser_receipt,
@@ -517,6 +535,9 @@ async fn verify_persisted_workspace(
         .as_str()
         .expect("rejected request id");
     let members = evidence["members"].as_array().expect("browser members");
+    let tool_id = evidence["toolId"]
+        .as_str()
+        .expect("follow-up tool identity");
     assert_eq!(members.len(), 3);
     assert_ne!(members[0]["requestId"], members[1]["requestId"]);
     assert_ne!(
@@ -729,6 +750,73 @@ async fn verify_persisted_workspace(
             assert_ne!(identities[i].2, identities[j].2);
         }
     }
+    assert_eq!(
+        std::fs::read(identities[0].2.join("project-archive-follow-up.txt")).unwrap(),
+        b"archived project follow-up\n"
+    );
+    for (index, identity) in identities.iter().enumerate() {
+        let output = phoenix_core::git::command()
+            .current_dir(&identity.2)
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let expected = if index == 0 {
+            "?? project-archive-follow-up.txt\n"
+        } else {
+            ""
+        };
+        assert_eq!(
+            std::str::from_utf8(&output.stdout).unwrap(),
+            expected,
+            "only A checkout changes"
+        );
+    }
+    let conversation: String = sqlx::query_scalar(
+        "SELECT published_conversation_id FROM product_creation_jobs WHERE published_product_id=?1",
+    )
+    .bind(members[0]["productConversationId"].as_str().unwrap())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT message_type, content FROM messages WHERE conversation_id=?1 ORDER BY sequence_id",
+    )
+    .bind(&conversation)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let mut calls = 0;
+    let mut results = 0;
+    for (kind, content) in stored {
+        let value: serde_json::Value = serde_json::from_str(&content).unwrap();
+        if kind == "agent" {
+            if let Some(blocks) = value.as_array() {
+                for block in blocks {
+                    if block["type"] == "tool_use" && block["id"] == tool_id {
+                        assert_eq!(block["name"], "patch");
+                        assert_eq!(
+                            block["input"]["path"],
+                            "checkout/project-archive-follow-up.txt"
+                        );
+                        assert_eq!(
+                            block["input"]["patches"][0]["newText"],
+                            "archived project follow-up\n"
+                        );
+                        calls += 1;
+                    }
+                }
+            }
+        } else if kind == "tool" && value["tool_use_id"] == tool_id {
+            assert_eq!(value["is_error"], false);
+            results += 1;
+        }
+    }
+    assert_eq!(
+        (calls, results),
+        (1, 1),
+        "persisted tool invocation and successful result"
+    );
     let output = phoenix_core::git::command()
         .current_dir(git_root)
         .args(["worktree", "list", "--porcelain", "-z"])
