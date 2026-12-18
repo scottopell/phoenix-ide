@@ -45,6 +45,15 @@ try {
   await ordinary.close();
   assert.deepEqual(qualificationRequests, [], 'ordinary /new made no Project qualification requests');
 
+  const ordinaryCreationPosts = [];
+  context.on('request', request => {
+    const url = new URL(request.url());
+    if (url.origin === origin.origin && request.method() === 'POST'
+      && ['/api/product-conversations/new', '/api/conversations/new', '/api/conversations/new/with-attachments'].includes(url.pathname)) {
+      ordinaryCreationPosts.push(url.pathname);
+    }
+  });
+
   const page = await newPage();
   await page.goto('/new?qualify-project-blueprint=1');
   const panel = panelOf(page);
@@ -230,10 +239,77 @@ try {
   await activeLink(name).click();
   await assertSavedView(discovery, changedRoots);
 
-  // Reopen the previously rejected editor's saved state, then hold an otherwise valid edit open.
+  const memberPath = `${projectPath}/members`;
+  const memberRegion = tab => panelOf(tab).getByRole('region', { name: 'Project member requests', exact: true });
+  const submitMember = tab => Promise.all([
+    tab.waitForResponse(response => matches(response, 'POST', memberPath)),
+    memberRegion(tab).getByRole('button', { name: 'Request Project member', exact: true }).click(),
+  ]).then(([response]) => response);
+  const accepted = await submitMember(discovery);
+  assert.equal(accepted.status(), 202, 'mixed-root member request was durably accepted');
+  const acceptedMember = await accepted.json();
+  const { id: memberId, requestId } = acceptedMember;
+  const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+  assert.match(memberId, uuid, 'server reserved a product identity');
+  assert.notEqual(memberId, projectId);
+  assert.match(requestId, uuid, 'browser supplied a durable request identity');
+  assert.deepEqual(accepted.request().postDataJSON(), { requestId }, 'the server captures roots from the saved Project');
+  assert.deepEqual(acceptedMember, {
+    id: memberId,
+    requestId,
+    status: 'pending',
+    roots: [
+      { kind: 'managed_git', location: gitRoot },
+      { kind: 'shared_folder', location: replacementRoot },
+    ],
+  });
+  async function assertPendingMember(tab) {
+    const region = memberRegion(tab);
+    const member = region.locator(`[data-member-id="${memberId}"]`);
+    const status = member.getByRole('status');
+    await status.waitFor();
+    assert.equal(await status.textContent(), 'Pending — conversation not available yet');
+    assert.deepEqual(await member.getByRole('list', { name: 'Captured workspace roots' }).getByRole('listitem').allTextContents(), [
+      `Managed Git: ${gitRoot}`,
+      `Shared folder: ${replacementRoot}`,
+    ]);
+    assert.equal(await region.getByRole('link').count(), 0, 'a pending member has no usable conversation link');
+    const url = new URL(tab.url());
+    assert.equal(url.pathname, '/new', 'pending acceptance does not navigate to a conversation');
+    assert.equal(url.searchParams.get('qualify-project-blueprint'), '1');
+    assert.equal(url.searchParams.get('project-blueprint'), projectId);
+  }
+  await assertPendingMember(discovery);
+
   await editorPanel.getByRole('button', { name: 'Cancel edit', exact: true }).click();
   await editButton.click();
   await rootPath(2).fill(sharedRoot);
+  const postAcceptEdit = await replace();
+  assert.equal(postAcceptEdit.status(), 200, 'the blueprint can be edited after member acceptance');
+  assert.deepEqual(postAcceptEdit.request().postDataJSON(), { roots });
+  assert.deepEqual(await postAcceptEdit.json(), { id: projectId, name, roots });
+  await assertSavedView(editor, roots);
+
+  // Replay the exact accepted request through the authenticated browser context, not a second UI click with a new UUID.
+  const replayed = await context.request.post(memberPath, {
+    data: accepted.request().postDataJSON(), maxRedirects: 0, timeout: 5000,
+  });
+  assert.equal(replayed.status(), 202, 'identical request replays acceptance after a blueprint edit');
+  assert.deepEqual(await replayed.json(), acceptedMember, 'replay keeps the reserved identity and original capture');
+
+  const staleMemberView = await newPage();
+  const [memberRead] = await Promise.all([
+    staleMemberView.waitForResponse(response => matches(response, 'GET', memberPath)),
+    staleMemberView.goto(savedURL.href),
+  ]);
+  assert.equal(memberRead.status(), 200, 'fresh Project page gets the pending request from the server');
+  assert.deepEqual(await memberRead.json(), { members: [acceptedMember] }, 'fresh read sees one request with the unchanged capture');
+  await assertSavedView(staleMemberView, roots);
+  await assertPendingMember(staleMemberView);
+
+  // Hold an otherwise valid draft changing the folder back while another tab archives the Project.
+  await editButton.click();
+  await rootPath(2).fill(replacementRoot);
   await archiveButton.click();
   const confirm = dialog.getByRole('button', { name: 'Archive Project blueprint', exact: true });
   await assertLoadedList(async () => {
@@ -245,14 +321,28 @@ try {
   }, false);
   assert.equal(archivePosts, 1, 'only the confirmed archive reached the server');
 
+  const staleMember = await submitMember(staleMemberView);
+  assert.equal(staleMember.status(), 404, 'a new member request from a stale tab is refused after archive');
+  const staleDraft = staleMember.request().postDataJSON();
+  assert.match(staleDraft.requestId, uuid);
+  assert.notEqual(staleDraft.requestId, requestId, 'stale submission was a new request, not a replay');
+  assert.deepEqual(staleDraft, { requestId: staleDraft.requestId });
+  const { error: staleMemberError } = await staleMember.json();
+  assert.ok(typeof staleMemberError === 'string' && staleMemberError.trim());
+  const staleMemberAlert = memberRegion(staleMemberView).getByRole('alert');
+  await staleMemberAlert.waitFor();
+  assert.equal(await staleMemberAlert.textContent(), staleMemberError);
+  await assertPendingMember(staleMemberView);
+  assert.equal(await memberRegion(staleMemberView).locator('[data-member-id]').count(), 1, 'refusal did not show another pending member');
+
   const staleEdit = await replace();
   assert.equal(staleEdit.status(), 404, 'stale valid replacement cannot resurrect the archived Project');
-  assert.deepEqual(staleEdit.request().postDataJSON(), { roots });
+  assert.deepEqual(staleEdit.request().postDataJSON(), { roots: changedRoots });
   const { error: staleError } = await staleEdit.json();
   assert.ok(typeof staleError === 'string' && staleError.trim());
   await editAlert.waitFor();
   assert.equal(await editAlert.textContent(), staleError);
-  assert.equal(await rootPath(2).inputValue(), sharedRoot, 'stale edit keeps its draft');
+  assert.equal(await rootPath(2).inputValue(), replacementRoot, 'stale edit keeps its draft');
   await assertLoadedList(() => discovery.reload(), false);
 
   const archivedView = await newPage();
@@ -268,7 +358,9 @@ try {
   await archivedAlert.waitFor();
   assert.equal(await archivedAlert.textContent(), archivedError);
   assert.equal(await archivedPanel.getByRole('button', { name: 'Edit Project blueprint', exact: true }).count(), 0);
-  console.log(JSON.stringify({ projectId, rejectedName }));
+  assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');
+  assert.equal(await archivedPanel.getByRole('region', { name: 'Project member requests', exact: true }).count(), 0);
+  console.log(JSON.stringify({ projectId, rejectedName, memberId, requestId }));
 } finally {
   await browser.close();
 }

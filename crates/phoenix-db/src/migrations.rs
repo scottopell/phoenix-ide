@@ -1115,6 +1115,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_creation_capture",
         sql: include_str!("migrations/project_creation_capture.sql"),
     },
+    Migration {
+        version: 213,
+        name: "project_capture_resolved_paths",
+        sql: "ALTER TABLE product_creation_project_roots ADD COLUMN resolved_path TEXT NOT NULL DEFAULT '' CHECK (length(resolved_path) > 0);",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17635,7 +17640,7 @@ pub(crate) mod tests {
         .unwrap();
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 2);
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 3);
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
         assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
@@ -17678,6 +17683,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (213, "project_capture_resolved_paths"),
         (212, "project_creation_capture"),
         (211, "direct_turn_cancellation_sources"),
         (210, "named_project_storage"),

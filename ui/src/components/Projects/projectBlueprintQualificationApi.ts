@@ -12,6 +12,13 @@ export interface ProjectBlueprint extends ProjectBlueprintDraft {
   id: string;
 }
 
+export interface PendingProjectMember {
+  id: string;
+  requestId: string;
+  status: 'pending';
+  roots: { kind: 'managed_git' | 'shared_folder'; location: string }[];
+}
+
 const base = '/api/test/projects';
 
 async function readJson<T>(response: Response): Promise<T> {
@@ -55,4 +62,20 @@ export async function listProjectBlueprints(signal: AbortSignal): Promise<{ proj
 export async function archiveProjectBlueprint(id: string): Promise<void> {
   const response = await fetch(`${base}/blueprints/${encodeURIComponent(id)}/archive`, { method: 'POST' });
   if (!response.ok) await readJson(response);
+}
+
+function membersPath(projectId: string): string {
+  return `${base}/blueprints/${encodeURIComponent(projectId)}/members`;
+}
+
+export async function listProjectMembers(projectId: string, signal: AbortSignal): Promise<{ members: PendingProjectMember[] }> {
+  return readJson(await fetch(membersPath(projectId), { signal }));
+}
+
+export async function requestProjectMember(projectId: string, requestId: string): Promise<PendingProjectMember> {
+  return readJson(await fetch(membersPath(projectId), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requestId }),
+  }));
 }
