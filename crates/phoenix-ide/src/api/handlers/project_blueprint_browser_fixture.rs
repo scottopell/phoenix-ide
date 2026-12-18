@@ -156,7 +156,7 @@ struct MemberInput {
 }
 
 type FixtureError = (StatusCode, Json<serde_json::Value>);
-fn fixture_error(status: StatusCode, message: impl ToString) -> FixtureError {
+fn fixture_error(status: StatusCode, message: &(impl ToString + ?Sized)) -> FixtureError {
     (status, Json(json!({"error": message.to_string()})))
 }
 
@@ -170,10 +170,10 @@ async fn member_receipt(
     .bind(request_id)
     .fetch_optional(state.db.pool())
     .await
-    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
     .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
     let roots: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal")
-        .bind(request_id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .bind(request_id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let roots: Vec<_> = roots.into_iter().map(|(kind, location)| json!({"kind": if kind == "git_checkout" { "managed_git" } else { "shared_folder" }, "location": location})).collect();
     Ok(json!({"id": product_id, "requestId": request_id, "status": "pending", "roots": roots}))
 }
@@ -186,13 +186,13 @@ async fn list_members(
         .db
         .get_project_blueprint(&id)
         .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
         .is_none()
     {
         return Err(fixture_error(StatusCode::NOT_FOUND, "Project not found"));
     }
     let ids: Vec<String> = sqlx::query_scalar("SELECT request_id FROM product_creation_projects WHERE project_id = ?1 ORDER BY request_id")
-        .bind(id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .bind(id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let mut members = Vec::new();
     for request_id in ids {
         members.push(member_receipt(&state, &request_id).await?);
@@ -207,28 +207,28 @@ async fn accept_member(
 ) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
     use phoenix_db::{ProductCreationAcceptOutcome, ProductCreationIntent, ProductCreationOrigin};
     uuid::Uuid::parse_str(&input.request_id)
-        .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
     let existing: Option<String> = sqlx::query_scalar(
         "SELECT project_id FROM product_creation_projects WHERE request_id = ?1",
     )
     .bind(&input.request_id)
     .fetch_optional(state.db.pool())
     .await
-    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let mut roots = Vec::new();
     if existing.is_none() {
         let project = state
             .db
             .get_project_blueprint(&id)
             .await
-            .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
             .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Project not found"))?;
         let observations = tokio::task::spawn_blocking(move || {
             crate::project_root_observation::validate_blueprint(&project)
         })
         .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:?}")))?;
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{e:?}")))?;
         for observation in observations {
             let kind = match observation.configured_kind {
                 ProjectRootKind::GitCheckout => "git_checkout",
@@ -249,14 +249,14 @@ async fn accept_member(
         model: None,
         effort: None,
         images: Vec::new(),
-        llm_language: Default::default(),
-        workspace: Default::default(),
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+        workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
     };
     match state
         .db
         .accept_project_member(&input.request_id, &id, &intent, &roots)
         .await
-        .map_err(|e| fixture_error(StatusCode::CONFLICT, e))?
+        .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?
     {
         ProductCreationAcceptOutcome::Accepted(_) | ProductCreationAcceptOutcome::Replayed(_) => {
             Ok((
