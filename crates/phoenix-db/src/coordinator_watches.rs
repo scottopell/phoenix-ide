@@ -511,10 +511,10 @@ pub(crate) async fn record_steering_event_with_response_tx(
         tx,
         transcript_id,
         Some(message_id),
-        if category == "Completed" {
-            Settlement::Completed
-        } else {
-            Settlement::Stopped
+        match category {
+            "Completed" => Settlement::Completed,
+            "Cancelled" => Settlement::Stopped,
+            _ => Settlement::Failed,
         },
     )
     .await?;

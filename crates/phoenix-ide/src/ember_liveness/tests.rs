@@ -205,7 +205,17 @@ async fn due_reminder_precedes_the_single_system_reconciliation_provider_entry()
 
     crate::reminder_delivery::deliver_pass(&fixture.runtime, due_at()).await;
     let reminder_input = fixture.finish(&reminder.input_message_id()).await;
-    let safety_key = format!("{INPUT_PREFIX}{reminder_input}");
+    let LivenessObservation::Eligible(candidate) = fixture
+        .runtime
+        .db()
+        .observe_ember_liveness(due_at(), false)
+        .await
+        .unwrap()
+    else {
+        panic!("settled reminder should have earned one allowance")
+    };
+    let safety_key = candidate.input_id();
+    assert_ne!(safety_key, reminder.input_message_id());
     fixture.discover().await;
     fixture.discover().await;
     let safety_message = fixture.finish(&safety_key).await;

@@ -69,6 +69,7 @@ impl Quiescence {
 pub(crate) enum Settlement {
     Completed,
     Stopped,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +78,7 @@ pub enum LivenessSuppression {
     Done,
     Waiting,
     Stopped,
+    Failed,
     Spent,
 }
 
@@ -174,6 +176,7 @@ impl Database {
 async fn observe_allowance(
     conn: &mut SqliteConnection,
 ) -> DbResult<Result<LivenessCandidate, LivenessSuppression>> {
+    use LivenessSuppression::{Done, Failed, NoAllowance, Spent, Stopped, Waiting};
     let row = sqlx::query_as(
         "SELECT c.id, a.product_conversation_id, a.source_message_id, a.input_nonce, c.model, c.access_plan, a.disposition
          FROM ember_liveness_allowances a
@@ -184,7 +187,6 @@ async fn observe_allowance(
     )
     .fetch_optional(conn)
     .await?;
-    use LivenessSuppression::{Done, NoAllowance, Spent, Stopped, Waiting};
     let Some((
         transcript_id,
         product_id,
@@ -210,6 +212,7 @@ async fn observe_allowance(
         "waiting" => Err(Waiting),
         "spent" => Err(Spent),
         "stopped" => Err(Stopped),
+        "failed" => Err(Failed),
         other => {
             return Err(DbError::Serialization(format!(
                 "unknown Ember liveness allowance disposition {other}"
@@ -263,7 +266,7 @@ async fn quiesce(
     .bind(transcript)
     .fetch_optional(&mut **tx)
     .await?;
-    if !assistant_sequence.is_some_and(|sequence| work.sequence < sequence) {
+    if assistant_sequence.is_none_or(|sequence| work.sequence >= sequence) {
         return Ok(false);
     }
     let WorkSource {
@@ -272,7 +275,7 @@ async fn quiesce(
         ..
     } = work;
     if is_genuine_origin(&origin) {
-        write_disposition(tx, &product, &source, disposition.as_sql()).await?;
+        write_disposition(tx, &product, &source, disposition.as_sql(), false).await?;
     } else {
         sqlx::query(
             "UPDATE ember_liveness_allowances SET disposition = ?2
@@ -327,32 +330,26 @@ async fn live_work_source_tx(
     }))
 }
 
-pub(crate) async fn carry_through_summary_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    transcript: &str,
-) -> DbResult<()> {
-    let Some(product) = current_product(tx, transcript).await? else {
-        return Ok(());
-    };
-    if let Some(work) = live_work_source_tx(tx, transcript).await? {
-        if is_genuine_origin(&work.origin) {
-            earn_tx(tx, &product, &work.message_id).await?;
-        }
-    }
-    Ok(())
-}
-
 async fn write_disposition(
     tx: &mut Transaction<'_, Sqlite>,
     product: &str,
     source: &str,
     disposition: &str,
+    preserve_same_work: bool,
 ) -> DbResult<()> {
     sqlx::query("INSERT INTO ember_liveness_allowances(product_conversation_id, source_message_id, input_nonce, disposition)
                  VALUES (?1, ?2, lower(hex(randomblob(16))), ?3) ON CONFLICT(product_conversation_id) DO UPDATE SET
                     input_nonce = CASE WHEN source_message_id = excluded.source_message_id THEN input_nonce ELSE excluded.input_nonce END,
-                    source_message_id = excluded.source_message_id, disposition = excluded.disposition")
-        .bind(product).bind(source).bind(disposition).execute(&mut **tx).await?;
+                    source_message_id = excluded.source_message_id, disposition = excluded.disposition
+                 WHERE (NOT ?4 OR source_message_id <> excluded.source_message_id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM messages retained JOIN messages settling
+                         ON settling.message_id = excluded.source_message_id
+                           AND settling.conversation_id = retained.conversation_id
+                       WHERE retained.message_id = ember_liveness_allowances.source_message_id
+                         AND retained.sequence_id > settling.sequence_id
+                   )")
+        .bind(product).bind(source).bind(disposition).bind(preserve_same_work).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -365,21 +362,20 @@ pub(crate) async fn settle_tx(
     let Some(product) = current_product(tx, transcript).await? else {
         return Ok(());
     };
-    if settlement == Settlement::Stopped {
-        let count = sqlx::query(
-            "UPDATE ember_liveness_allowances SET disposition = 'stopped'
-                     WHERE product_conversation_id = ?1 AND disposition = 'available'",
-        )
-        .bind(&product)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
-        if count != 0 {
-            tracing::debug!("Ember liveness suppressed by non-successful execution settlement");
+    match settlement {
+        Settlement::Completed => earn_from_source_tx(tx, &product, transcript, source).await,
+        Settlement::Stopped | Settlement::Failed => {
+            if let Some(source) = source {
+                let disposition = if settlement == Settlement::Stopped {
+                    "stopped"
+                } else {
+                    "failed"
+                };
+                write_disposition(tx, &product, source, disposition, false).await?;
+            }
+            Ok(())
         }
-        return Ok(());
     }
-    earn_from_source_tx(tx, &product, transcript, source).await
 }
 
 async fn earn_from_source_tx(
@@ -399,17 +395,7 @@ async fn earn_from_source_tx(
     .fetch_optional(&mut **tx)
     .await?;
     if origin.as_deref().is_some_and(is_genuine_origin) {
-        earn_tx(tx, product, source).await?;
+        write_disposition(tx, product, source, "available", true).await?;
     }
-    Ok(())
-}
-
-async fn earn_tx(tx: &mut Transaction<'_, Sqlite>, product: &str, source: &str) -> DbResult<()> {
-    // A declaration for this exact work must survive its settlement.
-    sqlx::query("INSERT INTO ember_liveness_allowances(product_conversation_id, source_message_id, input_nonce, disposition)
-                 VALUES (?1, ?2, lower(hex(randomblob(16))), 'available') ON CONFLICT(product_conversation_id) DO UPDATE SET
-                    source_message_id = excluded.source_message_id, input_nonce = excluded.input_nonce, disposition = excluded.disposition
-                 WHERE ember_liveness_allowances.source_message_id <> excluded.source_message_id")
-        .bind(product).bind(source).execute(&mut **tx).await?;
     Ok(())
 }

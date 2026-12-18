@@ -729,7 +729,6 @@ pub(crate) async fn commit_continuation_tx(
     }
     crate::list_write::query("UPDATE coordinator_watch_events SET delivery_state = 'suppressed', continuation_state = 'suppressed' WHERE source_transcript_id = ?1 AND delivery_state = 'pending' AND terminal_kind = 'failed' AND terminal_reason = 'continuation summary failed'")
         .bind(conversation_id).execute(&mut **tx).await?;
-    ember_liveness::carry_through_summary_tx(tx, conversation_id).await?;
     admit_automatic_continuation_tx(
         tx,
         conversation_id,

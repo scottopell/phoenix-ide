@@ -3,7 +3,7 @@ CREATE TABLE ember_liveness_allowances (
         REFERENCES product_conversations(id) ON DELETE CASCADE,
     source_message_id TEXT NOT NULL CHECK (length(source_message_id) > 0),
     input_nonce TEXT NOT NULL UNIQUE CHECK (length(input_nonce) = 32),
-    disposition TEXT NOT NULL CHECK (disposition IN ('available', 'done', 'waiting', 'spent', 'stopped'))
+    disposition TEXT NOT NULL CHECK (disposition IN ('available', 'done', 'waiting', 'spent', 'stopped', 'failed'))
 ) STRICT;
 
 CREATE INDEX ember_liveness_conversation_product ON conversations(product_conversation_id);

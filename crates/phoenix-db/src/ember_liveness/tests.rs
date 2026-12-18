@@ -1,5 +1,6 @@
 use super::{
-    observe_allowance, LivenessBlocker, LivenessCandidate, LivenessObservation, Quiescence,
+    observe_allowance, LivenessBlocker, LivenessCandidate, LivenessObservation,
+    LivenessSuppression, Quiescence,
 };
 use crate::workflow::{
     AcceptAuthoritativeTurn, AtomicContinuationSettlementInput, ClaimAuthoritativeTurnInput,
@@ -33,7 +34,7 @@ fn time(us: i64) -> ReminderTimestampUs {
 }
 
 async fn global_ember(db: &Database) -> Conversation {
-    db.get_or_create_coordinator(None, Default::default())
+    db.get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
         .await
         .unwrap()
 }
@@ -48,7 +49,9 @@ async fn discover(db: &Database, now: i64) -> Option<(LivenessCandidate, Option<
                 .unwrap()
             {
                 Ok(candidate) => Some((candidate, Some(blocker))),
-                Err(_) => panic!("fixture lost its allowance without executing work"),
+                Err(reason) => {
+                    panic!("fixture lost its allowance without executing work: {reason:?}")
+                }
             }
         }
     }
@@ -115,7 +118,7 @@ async fn reconcile(
         .expect("DB must classify reconciliation acceptance")
 }
 
-fn created(step: TurnStep) -> TurnAuthorityId {
+fn created(step: &TurnStep) -> TurnAuthorityId {
     let TurnOutcome::Created { turn_id, .. } = step.outcome else {
         panic!("expected fresh direct acceptance, got {step:?}");
     };
@@ -171,7 +174,8 @@ async fn begin_genuine(
 ) -> (TurnAuthorityId, Message) {
     let input = input(transcript, key, InputOrigin::UserApi);
     let turn_id = created(
-        repo.accept_authoritative_turn(&input)
+        &repo
+            .accept_authoritative_turn(&input)
             .await
             .established()
             .unwrap()
@@ -360,7 +364,11 @@ async fn subsequent_stop_or_failure_does_not_leave_an_earlier_allowance() {
         let ember = global_ember(&db).await;
         let prior = earn(&db, &ember.id).await;
         let repo = db.workflow_repository();
-        let (turn_id, _) = begin_genuine(&repo, &ember.id, "later-work", 2).await;
+        let (turn_id, source) = begin_genuine(&repo, &ember.id, "later-work", 2).await;
+        if !stop {
+            assistant_call(&db, &ember.id, "before-failure", 3, "wait").await;
+            assert!(declare(&db, &ember.id, "before-failure", Quiescence::Waiting).await);
+        }
         let (command, state) = if stop {
             (
                 TurnCommand::CancelWithSource {
@@ -386,6 +394,21 @@ async fn subsequent_stop_or_failure_does_not_leave_an_earlier_allowance() {
         };
         settle(&repo, command, state).await;
         assert!(discover(&db, DISCOVERY_TIME).await.is_none(), "stop={stop}");
+        let reason = if stop {
+            LivenessSuppression::Stopped
+        } else {
+            LivenessSuppression::Failed
+        };
+        assert!(
+            matches!(db.observe_ember_liveness(time(DISCOVERY_TIME), true).await.unwrap(),
+            LivenessObservation::Suppressed(actual) if actual == reason)
+        );
+        let recorded_source: String =
+            sqlx::query_scalar("SELECT source_message_id FROM ember_liveness_allowances")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(recorded_source, source.message_id);
         assert!(matches!(
             reconcile(&repo, &reconciliation_input(&prior), &prior, DISCOVERY_TIME).await,
             Err(DbError::EmberLivenessStale)
@@ -460,15 +483,12 @@ async fn reminder_created_after_discovery_wins_both_before_and_at_its_due_time()
         .await
         .unwrap();
     assert_eq!(ready(&db).await, prior);
-    created(reconcile(&repo, &input, &prior, 110).await.unwrap());
+    created(&reconcile(&repo, &input, &prior, 110).await.unwrap());
 }
 
-#[tokio::test]
-async fn continuation_keeps_the_allowance_but_fences_the_old_head_and_defers_to_opening() {
-    let db = Database::open_in_memory().await.unwrap();
-    let ember = global_ember(&db).await;
+async fn commit_summary(db: &Database, ember: &Conversation, input_seq: i64) -> Conversation {
     let repo = db.workflow_repository();
-    let (turn_id, source) = begin_genuine(&repo, &ember.id, "before-compaction", 1).await;
+    let (turn_id, _) = begin_genuine(&repo, &ember.id, "before-compaction", input_seq).await;
     let summary = "Outstanding work";
     let operation_id = "ember-checkpoint";
     db.update_conversation_state(
@@ -493,7 +513,7 @@ async fn continuation_keeps_the_allowance_but_fences_the_old_head_and_defers_to_
                 origin: InputOrigin::SystemGenerated,
                 message_id: format!("continuation-{}-{operation_id}", ember.id),
                 conversation_id: ember.id.clone(),
-                sequence_id: 2,
+                sequence_id: input_seq + 1,
                 message_type: content.message_type(),
                 content,
                 display_data: None,
@@ -513,9 +533,6 @@ async fn continuation_keeps_the_allowance_but_fences_the_old_head_and_defers_to_
         .await
         .unwrap();
     assert_eq!(outcome, crate::ContinuationCommitOutcome::Applied);
-    let (prior, blocker) = discover(&db, DISCOVERY_TIME).await.unwrap();
-    assert_eq!(prior.source_message_id, source.message_id);
-    assert_eq!(blocker, Some(LivenessBlocker::NotIdle));
     let (outcome, _) = db
         .continue_conversation_with_intent(
             &ember.id,
@@ -533,6 +550,15 @@ async fn continuation_keeps_the_allowance_but_fences_the_old_head_and_defers_to_
         successor.product_conversation_id,
         ember.product_conversation_id
     );
+    successor
+}
+
+#[tokio::test]
+async fn continuation_keeps_the_allowance_but_fences_the_old_head_and_defers_to_opening() {
+    let db = Database::open_in_memory().await.unwrap();
+    let ember = global_ember(&db).await;
+    let prior = earn(&db, &ember.id).await;
+    let successor = commit_summary(&db, &ember, 3).await;
     let repo = db.workflow_repository();
     assert!(matches!(
         reconcile(&repo, &reconciliation_input(&prior), &prior, DISCOVERY_TIME).await,
@@ -553,6 +579,19 @@ async fn continuation_keeps_the_allowance_but_fences_the_old_head_and_defers_to_
         Err(DbError::EmberLivenessBlocked(
             LivenessBlocker::ContinuationOpening
         ))
+    ));
+}
+
+#[tokio::test]
+async fn committing_summary_before_any_success_does_not_earn_an_allowance() {
+    let db = Database::open_in_memory().await.unwrap();
+    let ember = global_ember(&db).await;
+    commit_summary(&db, &ember, 1).await;
+    assert!(matches!(
+        db.observe_ember_liveness(time(DISCOVERY_TIME), true)
+            .await
+            .unwrap(),
+        LivenessObservation::Suppressed(LivenessSuppression::NoAllowance)
     ));
 }
 
@@ -605,7 +644,7 @@ async fn acceptance_rolls_back_the_allowance_and_direct_turn_together() {
         .await
         .unwrap();
     created(
-        reconcile(&repo, &input, &candidate, DISCOVERY_TIME)
+        &reconcile(&repo, &input, &candidate, DISCOVERY_TIME)
             .await
             .unwrap(),
     );
@@ -627,7 +666,7 @@ async fn concurrent_acceptance_commits_once_and_restart_dispatches_only_that_tur
     );
     let turn_id = match (left, right) {
         (Ok(winner), Err(DbError::EmberLivenessStale))
-        | (Err(DbError::EmberLivenessStale), Ok(winner)) => created(winner),
+        | (Err(DbError::EmberLivenessStale), Ok(winner)) => created(&winner),
         outcomes => panic!("expected one committed acceptance and one stale attempt: {outcomes:?}"),
     };
     drop(repo);

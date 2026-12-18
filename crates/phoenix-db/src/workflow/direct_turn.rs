@@ -2897,7 +2897,7 @@ impl WorkflowRepository {
         tx: &mut super::WorkflowTx<'_>,
         input: &TerminalizeAuthoritativeTurnInput,
         ending_response: &crate::EndingResponse,
-        liveness_settled_separately: bool,
+        skip_direct_input_liveness: bool,
     ) -> DbResult<TurnStep> {
         let command = input.command.clone();
         let (turn_id, expected_generation, terminal) = terminal_command_parts(&command)?;
@@ -3002,23 +3002,31 @@ impl WorkflowRepository {
         if let Some(projection) = &input.projection {
             update_conversation_projection_tx(tx, &turn.conversation, projection).await?;
         }
-        if !liveness_settled_separately {
+        if !skip_direct_input_liveness {
             use crate::ember_liveness::Settlement;
             let settlement = match (&terminal, input.projection.as_ref().map(|p| &p.state)) {
                 (TurnTerminal::Completed, Some(ConvState::Idle)) => Some(Settlement::Completed),
                 (TurnTerminal::Completed, _) => None,
-                (
-                    TurnTerminal::Cancelled
-                    | TurnTerminal::CancelledWithSource { .. }
-                    | TurnTerminal::Failed { .. },
-                    _,
-                ) => Some(Settlement::Stopped),
+                (TurnTerminal::Cancelled | TurnTerminal::CancelledWithSource { .. }, _) => {
+                    Some(Settlement::Stopped)
+                }
+                (TurnTerminal::Failed { .. }, _) => Some(Settlement::Failed),
             };
             if let Some(settlement) = settlement {
+                let unmaterialized;
+                let source = if settlement == Settlement::Completed
+                    || canonical_message_id.is_some()
+                {
+                    canonical_message_id.as_deref()
+                } else {
+                    unmaterialized =
+                        qualify_direct_message_id(&turn.conversation.0, turn.client_key.as_str());
+                    Some(unmaterialized.as_str())
+                };
                 crate::ember_liveness::settle_tx(
                     &mut tx.tx,
                     &turn.conversation.0,
-                    canonical_message_id.as_deref(),
+                    source,
                     settlement,
                 )
                 .await?;

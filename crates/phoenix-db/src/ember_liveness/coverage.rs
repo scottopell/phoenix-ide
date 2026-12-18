@@ -77,20 +77,12 @@ static COVERAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                 )
                 AND (
                     (a.kind = 'fact' AND a.through_cursor > s.admitted_cursor
+                     AND a.authorization_id IS NOT NULL
                      AND EXISTS (SELECT 1 FROM federation_received_facts f WHERE f.admission_id = a.admission_id)
-                     AND (
-                         (s.state = 'active' AND s.enrolled = 1 AND EXISTS (
-                             SELECT 1 FROM federation_peer_connections peer
-                             WHERE peer.peer_instance_id = s.destination_instance_id
-                         ))
-                         OR (s.state = 'failed_gap' AND (
-                             a.authorization_id IS NOT NULL
-                             OR EXISTS (
-                                 SELECT 1 FROM federation_peer_connections peer
-                                 WHERE peer.peer_instance_id = s.destination_instance_id
-                             )
-                         ))
-                     ))
+                     AND (s.state = 'failed_gap' OR (s.state = 'active' AND s.enrolled = 1 AND EXISTS (
+                         SELECT 1 FROM federation_peer_connections peer
+                         WHERE peer.peer_instance_id = s.destination_instance_id
+                     ))))
                     OR (a.kind = 'gap' AND s.state = 'failed_gap'
                         AND EXISTS (SELECT 1 FROM federation_received_gaps g WHERE g.admission_id = a.admission_id))
                 )
@@ -129,7 +121,7 @@ static COVERAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                         SELECT 1 FROM durable_turns t
                         WHERE t.conversation_id = c.id AND t.owns_conversation = 1
                           AND (c.state_kind IN ('llm_requesting', 'seeded_llm_requesting',
-                                'server_overload_retrying', 'tool_executing', 'awaiting_sub_agents')
+                                'server_overload_retrying', 'tool_executing', 'awaiting_sub_agents', 'awaiting_continuation')
                                OR (c.state_kind = 'idle' AND t.materialized = 0))
                           AND NOT EXISTS (
                               SELECT 1 FROM direct_turn_terminal_obligations stop
@@ -139,7 +131,7 @@ static COVERAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                         SELECT 1 FROM steering_execution_occurrences o
                         WHERE o.conversation_id = c.id
                           AND c.state_kind IN ('llm_requesting', 'seeded_llm_requesting',
-                               'server_overload_retrying', 'tool_executing', 'awaiting_sub_agents')
+                               'server_overload_retrying', 'tool_executing', 'awaiting_sub_agents', 'awaiting_continuation')
                           AND o.source_kind IN ('steering', 'seeded_fork', 'interaction_response')
                     )
                 )
@@ -199,7 +191,7 @@ mod tests {
     async fn ember_fixture() -> (Database, Conversation) {
         let db = Database::open_in_memory().await.unwrap();
         let ember = db
-            .get_or_create_coordinator(None, Default::default())
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
             .await
             .unwrap();
         (db, ember)
@@ -332,6 +324,11 @@ mod tests {
             blocker(&db, &ember, 20).await,
             Some(LivenessBlocker::WatchedExecution)
         );
+        project("awaiting_continuation").await.unwrap();
+        assert_eq!(
+            blocker(&db, &ember, 20).await,
+            Some(LivenessBlocker::WatchedExecution)
+        );
         for state in [
             "idle",
             "awaiting_task_approval",
@@ -420,15 +417,21 @@ mod tests {
             .bind(&peer).bind(uuid::Uuid::new_v4().to_string()).execute(db.pool()).await.unwrap();
         assert_eq!(
             blocker(&db, &ember, 20).await,
+            None,
+            "staged is not yet authorized"
+        );
+        sqlx::query("INSERT INTO federation_remote_navigation (admission_id, stable_path, source_path)
+                     VALUES ('federation:coverage-fact', '/c/coverage-remote-worker', '/c/coverage-remote-worker?source_transcript=remote-transcript')")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE federation_remote_admissions SET authorization_requested = 1, authorization_id = ?1
+                    WHERE admission_id = 'federation:coverage-fact'")
+            .bind(uuid::Uuid::new_v4().to_string()).execute(db.pool()).await.unwrap();
+        assert_eq!(
+            blocker(&db, &ember, 20).await,
             Some(LivenessBlocker::RemoteWatchInput)
         );
-        sqlx::query(
-            "UPDATE federation_remote_admissions SET suppression_reason = 'evidence_expired'
-                     WHERE admission_id = 'federation:coverage-fact'",
-        )
-        .execute(db.pool())
-        .await
-        .unwrap();
+        sqlx::query("UPDATE federation_remote_subscriptions SET enrolled = 0 WHERE subscription_id = 'coverage-subscription'")
+            .execute(db.pool()).await.unwrap();
         assert_eq!(blocker(&db, &ember, 20).await, None);
     }
 }

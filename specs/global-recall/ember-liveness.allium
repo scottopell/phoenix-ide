@@ -103,8 +103,9 @@ rule StaleDeclarationRefused {
 -- reminder strictly in the future or a watched local product's current owned
 -- runnable execution is coverage. A source blocked on input or recovery, a
 -- failed/idle/historical execution or unknown remote activity is not coverage.
--- Existing discovery is kicked by committed work and source changes, and startup
--- reads the same durable facts. No separate scheduler or peer probe is implied.
+-- Existing discovery reads committed work and source changes on its ordinary
+-- kicks and bounded rescan; startup reads the same durable facts. No separate
+-- scheduler or peer probe is implied.
 -- unavailable_reason(disposition) maps done/waiting/stopped/failed to their
 -- typed reasons; unearned/working/spent map to no_allowance. It is used only
 -- when the disposition is not available.
