@@ -27,6 +27,7 @@ mod coordinator_wait_coverage;
 mod coordinator_watch_delivery;
 mod discovery;
 pub mod drive_turn;
+mod ember_liveness;
 mod ember_topics;
 pub(crate) mod git_ops;
 mod mcp_broker;

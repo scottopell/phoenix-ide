@@ -1115,6 +1115,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_creation_capture",
         sql: include_str!("migrations/project_creation_capture.sql"),
     },
+    Migration {
+        version: 213,
+        name: "ember_runtime_liveness",
+        sql: include_str!("migrations/ember_runtime_liveness.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17610,10 +17615,12 @@ pub(crate) mod tests {
     async fn cancellation_sources_upgrade_a_populated_application_database() {
         use phoenix_workflow::CancellationSource;
 
+        const PREDECESSOR: u32 = 210;
+
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cancellation-upgrade.db");
         let path = path.to_str().unwrap();
-        let db = crate::Database::open_prefix_for_test(path, 210)
+        let db = crate::Database::open_prefix_for_test(path, PREDECESSOR)
             .await
             .unwrap();
         db.create_conversation("legacy", "legacy", "/tmp", true, None, None)
@@ -17635,7 +17642,14 @@ pub(crate) mod tests {
         .unwrap();
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 2);
+        let pending = MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version > PREDECESSOR)
+            .count();
+        assert_eq!(
+            run_pending_migrations(db.pool()).await.unwrap(),
+            u32::try_from(pending).unwrap()
+        );
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
         assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
@@ -17678,6 +17692,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (213, "ember_runtime_liveness"),
         (212, "project_creation_capture"),
         (211, "direct_turn_cancellation_sources"),
         (210, "named_project_storage"),

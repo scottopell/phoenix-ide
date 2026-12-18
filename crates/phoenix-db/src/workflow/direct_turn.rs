@@ -37,6 +37,16 @@ const DIRECT_TURN_TERMINAL_TRANSITION_ID: u64 = 3;
 const DIRECT_TURN_REARMED_TRANSITION_ID: u64 = 4;
 const DIRECT_TURN_EFFECT_ID: u64 = 1;
 
+enum TurnAdmission<'a> {
+    Ordinary,
+    Federated(&'a crate::FederationSendAuthority),
+    EmberLiveness {
+        candidate: &'a crate::ember_liveness::LivenessCandidate,
+        now: phoenix_core::domain::reminder::ReminderTimestampUs,
+        remote_enabled: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptAuthoritativeTurn {
     pub client_key: ClientTurnKey,
@@ -403,8 +413,12 @@ impl WorkflowRepository {
         &self,
         input: &AcceptAuthoritativeTurn,
     ) -> super::LocalAuthorityResult<DbResult<TurnStep>> {
-        self.accept_authoritative_turn_with_federation_authority(input, TransactionCut::None, None)
-            .await
+        self.accept_authoritative_turn_with_admission(
+            input,
+            TransactionCut::None,
+            TurnAdmission::Ordinary,
+        )
+        .await
     }
 
     pub async fn accept_federated_authoritative_turn(
@@ -412,10 +426,10 @@ impl WorkflowRepository {
         input: &AcceptAuthoritativeTurn,
         authority: &crate::FederationSendAuthority,
     ) -> super::LocalAuthorityResult<DbResult<TurnStep>> {
-        self.accept_authoritative_turn_with_federation_authority(
+        self.accept_authoritative_turn_with_admission(
             input,
             TransactionCut::None,
-            Some(authority),
+            TurnAdmission::Federated(authority),
         )
         .await
     }
@@ -426,15 +440,34 @@ impl WorkflowRepository {
         input: &AcceptAuthoritativeTurn,
         cut: TransactionCut,
     ) -> super::LocalAuthorityResult<DbResult<TurnStep>> {
-        self.accept_authoritative_turn_with_federation_authority(input, cut, None)
+        self.accept_authoritative_turn_with_admission(input, cut, TurnAdmission::Ordinary)
             .await
     }
 
-    async fn accept_authoritative_turn_with_federation_authority(
+    pub async fn accept_ember_liveness_turn(
+        &self,
+        input: &AcceptAuthoritativeTurn,
+        candidate: &crate::ember_liveness::LivenessCandidate,
+        now: phoenix_core::domain::reminder::ReminderTimestampUs,
+        remote_enabled: bool,
+    ) -> super::LocalAuthorityResult<DbResult<TurnStep>> {
+        self.accept_authoritative_turn_with_admission(
+            input,
+            TransactionCut::None,
+            TurnAdmission::EmberLiveness {
+                candidate,
+                now,
+                remote_enabled,
+            },
+        )
+        .await
+    }
+
+    async fn accept_authoritative_turn_with_admission(
         &self,
         input: &AcceptAuthoritativeTurn,
         cut: TransactionCut,
-        authority: Option<&crate::FederationSendAuthority>,
+        admission: TurnAdmission<'_>,
     ) -> super::LocalAuthorityResult<DbResult<TurnStep>> {
         let mut tx = match self.begin_immediate_tx().await {
             Ok(tx) => tx,
@@ -443,7 +476,7 @@ impl WorkflowRepository {
             }
         };
         let result = self
-            .accept_authoritative_turn_tx(&mut tx, input, authority)
+            .accept_authoritative_turn_tx(&mut tx, input, admission)
             .await;
         let step = match result {
             Ok(step) => step,
@@ -482,8 +515,26 @@ impl WorkflowRepository {
         &self,
         tx: &mut super::WorkflowTx<'_>,
         input: &AcceptAuthoritativeTurn,
-        authority: Option<&crate::FederationSendAuthority>,
+        admission: TurnAdmission<'_>,
     ) -> DbResult<TurnStep> {
+        let authority = match &admission {
+            TurnAdmission::Federated(authority) => Some(*authority),
+            TurnAdmission::Ordinary | TurnAdmission::EmberLiveness { .. } => None,
+        };
+        if let TurnAdmission::EmberLiveness {
+            candidate,
+            now,
+            remote_enabled,
+        } = &admission
+        {
+            if candidate.transcript_id() != input.conversation().0
+                || candidate.input_id() != input.client_key.as_str()
+                || input.disposition != AcceptedDisposition::Runtime
+            {
+                return Err(DbError::EmberLivenessStale);
+            }
+            crate::ember_liveness::spend_tx(&mut tx.tx, candidate, *now, *remote_enabled).await?;
+        }
         if authority.is_some() {
             crate::federation_enrollment::require_federation_send_identity_owner_tx(
                 &mut tx.tx,
@@ -517,6 +568,11 @@ impl WorkflowRepository {
                 owed_effects: Vec::new(),
             });
         }
+        if !matches!(admission, TurnAdmission::EmberLiveness { .. })
+            && crate::ember_liveness::is_reserved_input_id(input.client_key.as_str())
+        {
+            return Err(DbError::EmberLivenessStale);
+        }
         if let Some(authority) = authority {
             crate::federation_enrollment::require_federation_send_authority_tx(
                 &mut tx.tx, authority,
@@ -538,6 +594,16 @@ impl WorkflowRepository {
             ))
         })?;
         let submitted_message_id = prepared_payload.message_id();
+        if matches!(admission, TurnAdmission::EmberLiveness { .. }) {
+            if submitted_message_id != input.client_key.as_str()
+                || prepared_payload.submitted.origin
+                    != phoenix_core::domain::db_schema::InputOrigin::SystemGenerated
+            {
+                return Err(DbError::EmberLivenessStale);
+            }
+        } else if crate::ember_liveness::is_reserved_input_id(submitted_message_id) {
+            return Err(DbError::EmberLivenessStale);
+        }
         if crate::named_coordinators::fence_named_coordinator_admission_tx(
             &mut tx.tx,
             &input.conversation().0,
@@ -2729,6 +2795,7 @@ impl WorkflowRepository {
                     &mut tx,
                     input,
                     &ending_response,
+                    occurrence.is_some(),
                 ),
             )
             .await
@@ -2813,7 +2880,7 @@ impl WorkflowRepository {
             &mut tx.tx, turn_id.0, generation,
         )
         .await?;
-        self.terminalize_authoritative_turn_with_response_in_tx(tx, input, &response)
+        self.terminalize_authoritative_turn_with_response_in_tx(tx, input, &response, false)
             .await
     }
 
@@ -2822,6 +2889,7 @@ impl WorkflowRepository {
         tx: &mut super::WorkflowTx<'_>,
         input: &TerminalizeAuthoritativeTurnInput,
         ending_response: &crate::EndingResponse,
+        captured_occurrence_owns_settlement: bool,
     ) -> DbResult<TurnStep> {
         let command = input.command.clone();
         let (turn_id, expected_generation, terminal) = terminal_command_parts(&command)?;
@@ -2925,6 +2993,31 @@ impl WorkflowRepository {
         }
         if let Some(projection) = &input.projection {
             update_conversation_projection_tx(tx, &turn.conversation, projection).await?;
+        }
+        if !captured_occurrence_owns_settlement {
+            use crate::ember_liveness::Settlement;
+            let settlement = match (&terminal, input.projection.as_ref().map(|p| &p.state)) {
+                (TurnTerminal::Completed, Some(ConvState::Idle)) => Some(Settlement::Completed),
+                (TurnTerminal::Completed, Some(ConvState::HandedOff { .. })) => {
+                    Some(Settlement::HandedOff)
+                }
+                (TurnTerminal::Completed, _) => None,
+                (
+                    TurnTerminal::Cancelled
+                    | TurnTerminal::CancelledWithSource { .. }
+                    | TurnTerminal::Failed { .. },
+                    _,
+                ) => Some(Settlement::Stopped),
+            };
+            if let Some(settlement) = settlement {
+                crate::ember_liveness::settle_tx(
+                    &mut tx.tx,
+                    &turn.conversation.0,
+                    canonical_message_id.as_deref(),
+                    settlement,
+                )
+                .await?;
+            }
         }
         if let Some(canonical_message_id) = canonical_message_id {
             sqlx::query(

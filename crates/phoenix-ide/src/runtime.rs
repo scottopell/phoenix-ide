@@ -862,6 +862,7 @@ pub struct RuntimeManager {
     direct_turn_kick_rx: RwLock<Option<tokio::sync::watch::Receiver<u64>>>,
     coordinator_scanner: crate::coordinator_scanner::ScannerWake,
     ember_topics: crate::coordinator_scanner::ScannerWake,
+    pub(crate) ember_liveness: std::sync::OnceLock<crate::ember_liveness::Discovery>,
     fatal_local_authority_fence: Arc<FatalLocalAuthorityFence>,
 }
 
@@ -2705,6 +2706,31 @@ impl RuntimeManager {
             .is_ok_and(|model| self.llm_registry.output_token_limit(&model).is_some())
     }
 
+    pub(crate) async fn has_ember_liveness_route(
+        &self,
+        candidate: &phoenix_db::ember_liveness::LivenessCandidate,
+    ) -> Result<bool, String> {
+        let model = candidate
+            .model()
+            .map_or_else(|| self.llm_registry.default_model_id(), str::to_owned);
+        let model = self.llm_registry.resolve_model_id(&model)?;
+        let plan = match candidate.access_plan() {
+            Some(plan) => Some(plan.to_owned()),
+            None => {
+                self.unpinned_access_plan_choice(candidate.transcript_id(), &model)
+                    .await?
+            }
+        };
+        Ok(plan
+            .as_deref()
+            .and_then(|plan| phoenix_llm::AccessPlanName::parse(plan).ok())
+            .is_some_and(|plan| {
+                self.llm_registry
+                    .output_token_limit_for_route(&phoenix_llm::RouteId::new(model, plan))
+                    .is_some()
+            }))
+    }
+
     /// Whether the operator enabled this exact name in the startup snapshot.
     pub(crate) fn named_coordinator_enabled(&self, name: &str) -> bool {
         self.coordinator_extensions
@@ -2939,6 +2965,7 @@ impl RuntimeManager {
             direct_turn_kick_rx: RwLock::new(Some(direct_turn_kick_rx)),
             coordinator_scanner: crate::coordinator_scanner::ScannerWake::default(),
             ember_topics: crate::coordinator_scanner::ScannerWake::default(),
+            ember_liveness: std::sync::OnceLock::new(),
             fatal_local_authority_fence,
         }
     }
@@ -6056,6 +6083,7 @@ impl RuntimeManager {
         coordinator_tools.extend(crate::coordinator_tools::goal_tools(self));
         coordinator_tools.extend(crate::coordinator_tools::authority_tools(self));
         coordinator_tools.push(crate::coordinator_tools::tracking_tool(self));
+        coordinator_tools.push(crate::ember_liveness::tool(self));
         coordinator_tools.push(crate::reminder_service::tool(
             self,
             conversation_id.to_owned(),
