@@ -16,6 +16,8 @@ pub use pool_observer::{operation, ConnectionHolder, PoolObserver, PoolWindow, P
 pub use settlement_acquire::{reads_before_the_save, settling, SettlementWait};
 mod slack_gateway;
 pub use slack_gateway::*;
+mod project_composition_parent_binding;
+pub use project_composition_parent_binding::ProjectCompositionParentBinding;
 mod coordinator_authority;
 mod coordinator_query;
 mod coordinator_questions;
@@ -43,6 +45,11 @@ pub use coordinator_watches::{
 };
 pub use federation_peers::FederationPeerConnection;
 mod ddl;
+mod named_project_blueprints;
+pub use named_project_blueprints::{
+    archive_project_blueprint_tx, capture_active_project_blueprint_tx, put_project_blueprint_tx,
+    read_project_blueprint_tx, ProjectBlueprint, ProjectBlueprintRoot, ProjectRootKind,
+};
 mod in_memory_template;
 mod reminders;
 mod request_capacity;
@@ -61,6 +68,7 @@ pub use svg_artifacts::SvgArtifact;
 mod lineage;
 mod migrations;
 mod product_creation;
+pub mod project_root_capture;
 mod provider_replay;
 mod question_resolutions;
 pub use question_resolutions::{QuestionSettlementInput, QuestionSettlementOutcome};
@@ -111,6 +119,8 @@ pub use product_conversation_read_state::{
 };
 mod rerunnable_close;
 pub mod retrieval;
+#[cfg(any(test, feature = "test-support"))]
+pub use rerunnable_close::ManagedRootRetirementReceipt;
 pub use rerunnable_close::{
     RerunnableCloseFinish, RerunnableCloseLookup, RerunnableCloseScope, RerunnableCloseTarget,
 };
@@ -2537,6 +2547,9 @@ impl Database {
             ),
             EnvironmentContext::CoordinatorHome { cwd } => {
                 ("coordinator_home", Some(cwd), None, None, None)
+            }
+            EnvironmentContext::ProjectComposition { cwd } => {
+                ("project_composition", Some(cwd), None, None, None)
             }
             EnvironmentContext::UnownedCwd { cwd } => ("unowned_cwd", Some(cwd), None, None, None),
             EnvironmentContext::None => ("none", None, None, None, None),
@@ -9435,6 +9448,11 @@ impl Database {
             "coordinator_home" => EnvironmentContext::CoordinatorHome {
                 cwd: cwd.ok_or_else(|| {
                     DbError::CoordinatorWorkScope("Coordinator home is missing cwd".to_string())
+                })?,
+            },
+            "project_composition" => EnvironmentContext::ProjectComposition {
+                cwd: cwd.ok_or_else(|| {
+                    DbError::Serialization("composed project WorkScope is missing cwd".to_string())
                 })?,
             },
             "unowned_cwd" => EnvironmentContext::UnownedCwd {

@@ -1,0 +1,852 @@
+-- allium: 3
+-- Private Project Composition Installation and Cleanup
+--
+-- Requirement traceability: REQ-CCR-016.
+-- This contract covers private composition preparation, ordered root exposure,
+-- publication, cancellation recovery, and the bounded Close boundary. It does not
+-- define privilege elevation or same-UID isolation behavior.
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+entity Composition {
+    request_id: String
+    product_conversation_id: String
+    plan_fingerprint: String
+    ownership_token: String
+    destination: String
+    parent_identity: String
+    stage_identity: String?
+    install_authorization: InstallAuthorization?
+    state: CompositionState
+}
+
+enum CompositionState {
+    planned | stage_created_unrecorded | staged | install_authorized
+    | renamed_unvalidated | installed
+}
+
+entity WorkerClaim {
+    worker: String
+    token: String
+    generation: Integer
+    lease_until: Integer
+}
+
+entity WorkspaceLock {
+    destination: String
+    held_by: String
+}
+
+entity InstallAuthorization {
+    worker: String
+    destination: String
+    lock: String
+    request_id: String
+    product_conversation_id: String
+    plan_fingerprint: String
+    ownership_token: String
+    parent_identity: String
+    stage_identity: String
+    claim_generation: Integer
+}
+
+entity LinkCreationAuthorization {
+    worker: String
+    destination: String
+    lock: String
+    request_id: String
+    product_conversation_id: String
+    plan_fingerprint: String
+    ownership_token: String
+    parent_identity: String
+    stage_identity: String
+    claim_generation: Integer
+    ordinal: Integer
+    entry_path: String
+    target_path: String
+    receipt_prefix_fingerprint: String
+    consumed: Boolean
+}
+
+entity LinkCreationReceipt {
+    request_id: String
+    plan_fingerprint: String
+    stage_identity: String
+    ordinal: Integer
+    entry_path: String
+    target_path: String
+    link_identity: String
+    authorization: LinkCreationAuthorization
+}
+
+entity CleanupIntent {
+    request_id: String
+    product_conversation_id: String
+    plan_fingerprint: String
+    ownership_token: String
+    destination: String
+    parent_identity: String
+    stage_identity: String?
+    completed: Boolean
+}
+
+------------------------------------------------------------
+-- Helpers
+------------------------------------------------------------
+
+-- Exact immutable accepted identity and persisted plan authorize this composition.
+-- exact_marker_matches(composition, intent) -> Boolean
+--   The marker exists and exactly matches the composition's immutable authority.
+-- exact_marker_matches_or_intent_predates_missing_marker(composition, intent) -> Boolean
+--   A present marker matches exactly, or the exact durable cleanup intent predates
+--   observation of its absence; the latter exception is cleanup-recovery only.
+-- CompositionAuthorityMatches(composition, intent) -> Boolean
+--   Exact immutable accepted identity and persisted plan authorize this composition.
+-- DestinationBelowRecordedParent(composition) -> Boolean
+--   True only if the recorded path is below the runtime-owned parent whose
+--   observed physical identity equals composition.parent_identity.
+-- StageIdentityWasRecordedAfterCreate(composition) -> Boolean
+--   The invocation created the private stage directory with create-new semantics,
+--   then wrote the exact marker and durably persisted its observed identity.
+-- ExactOwnedTargetExists(composition, target) -> Boolean
+--   The named stage or destination is a real directory whose physical identity is
+--   persisted and whose exact owner marker/contents are acceptable.
+-- ExactInstalledReplay(composition) -> Boolean
+--   The exact destination matches persisted identity, marker and expected contents,
+--   and there is no unexpected simultaneous stage.
+-- ExactLiveInstallAuthorityTransaction(composition, claim, worker, lock) -> Boolean
+--   The SQLite transaction binds install authorization to this worker and its held
+--   lock, observes a live matching claim at its final time sample, and CAS-matches
+--   request/product/plan/token/path/parent/stage data.
+-- ExactLiveLinkCreationAuthorizationTransaction(composition, claim, worker, lock,
+--                                                ordinal, entry_path, target_path) -> Boolean
+--   Immediate transaction under the exact destination lock checks the live claim and
+--   exact request/plan/composition/stage, next ordinal, expected path/target, and
+--   durable receipt-prefix fingerprint, then persists one unrepeatable authorization
+--   bound to this worker and lock. It is distinct from InstallAuthorization.
+-- RecordExactLinkReceipt(authorization, observed_link_identity) -> Boolean
+--   Atomically consumes that authorization and persists the exact observed link-object
+--   identity after successful I/O; it does not require the creation claim to remain live.
+-- DurableLinkReceiptMatches(composition, ordinal) -> Boolean
+--   The exact durable receipt matches the immutable plan, stage, ordinal, entry/target,
+--   and inspected no-follow link-object identity.
+-- AcceptedWorkspaceAndClaimStillCurrent(composition, claim) -> Boolean
+--   Exact accepted workspace and current live claim still match after install.
+-- CleanupIntentMatches(composition, intent) -> Boolean
+--   intent.request_id = composition.request_id and
+--   intent.product_conversation_id = composition.product_conversation_id and
+--   intent.plan_fingerprint = composition.plan_fingerprint and
+--   intent.ownership_token = composition.ownership_token and
+--   intent.destination = composition.destination and
+--   intent.parent_identity = composition.parent_identity and
+--   intent.stage_identity = composition.stage_identity; it contains no
+--   marker-unlinked or target-absent progress fields.
+-- CleanupTargetIsAbsent(composition, intent) -> Boolean
+--   Under the destination lock, the authorized target path is physically absent,
+--   with no replacement or ambiguity. This is an observation, not persisted state.
+-- RemoveExactOwnedComposition(composition, intent) -> Boolean
+--   Under the destination lock, unlink the exact marker and remove only the exact
+--   owned empty target relative to the verified parent; fail on unknown entries or
+--   replacements. Marker unlink is a physical observation, not persisted progress.
+-- CleanupIntentPredatesObservation(intent, observation) -> Boolean
+--   The exact durable cleanup intent was recorded before the physical observation.
+-- SuccessorMayInspectBeforeReauthorization(composition, successor_claim, lock) -> Boolean
+--   The successor holds the destination lock and performs read-only inspection;
+--   it grants no authority to mutate or resume.
+-- successful_transaction_authorization(composition, worker, lock) -> InstallAuthorization
+--   Exact ephemeral authorization value produced by the successful SQLite
+--   authorization transaction while this worker holds the destination lock.
+-- SuccessorInstallAuthorization(composition, claim, worker, lock) -> Boolean
+--   The successor's own live-claim authorization transaction succeeds under its
+--   held destination lock before any filesystem mutation.
+-- CurrentWorkerHoldsInstallAuthorization(composition, authorization, worker, lock) -> Boolean
+--   composition.install_authorization is an ephemeral InstallAuthorization held
+--   only by this worker while it holds this exact destination lock; its worker,
+--   destination, lock, request/product/plan/token/parent/stage and claim_generation
+--   match the successful transaction. It is not persisted or transferable.
+-- NoUncontrolledSameUidMutationGuarantee() -> Boolean
+--   The protocol coordinates Phoenix workers and detects observed replacement; it
+--   does not promise atomic safety against uncontrolled processes with the same UID.
+-- CompositionCreatedForThisRequest(composition) -> Boolean
+--   This lifecycle's composition, not other shared or independently configured
+--   workspace roots, is subject to the pre-publication non-exposure rule.
+-- NoAuthorityCancellationReturnsBeforeLockOrFilesystem(request_id) -> Boolean
+--   If composition authority is absent, cancellation does not acquire the lock or
+--   inspect, create, or delete composition paths.
+-- PriorIntentAuthorizesMissingMarker(intent, observation) -> Boolean
+--   Only the exact durable intent committed before the missing-marker observation
+--   permits that marker absence to be treated as interrupted owned cleanup.
+-- observation -> PhysicalObservation
+--   A read-only result obtained under the destination lock; not durable authority.
+
+-- State predicates used by rules are declared here as helpers as well; they are
+-- observations or outcomes, not database fields unless explicitly modeled above.
+-- CompositionStageRequested(composition, claim, lock) -> Event
+-- ExactLiveStageAuthorityTransaction(composition, claim, worker, lock) -> Boolean
+--   Immediate transaction confirms exact accepted authority and live claim while the
+--   worker holds the destination lock, immediately before creating a new stage.
+-- StageIdentityObservedAndPersisted(composition, lock) -> Event
+-- WorkerCrashes(composition) -> Event
+-- CompositionInstallRequested(composition, claim, lock) -> Event
+-- AuthorizedNoReplaceRename(composition, lock) -> Event
+-- InstallReplayValidated(composition, claim, lock) -> Event
+-- InstallValidationOrRenameFails(composition, cause) -> Event
+-- InstalledCompositionValidationSucceeded(composition) -> Event
+-- InstalledCompositionValidationFailed(composition) -> Event
+-- SuccessorRequestsResume(composition, claim, lock) -> Event
+-- PostInstallReadinessOrPublicationCheck(composition, claim) -> Event
+-- CancellationCancelsBeforeAuthority(request_id) -> Event
+--   Cancellation revokes the live creation claim before authority creation commits.
+-- CompositionAuthorityAbsent(request_id) -> Boolean
+--   No composition authority was persisted for the request.
+-- CancellationRequestsCompositionCleanup(composition, intent) -> Event
+-- CleanupRemovesTargetOrObservesAbsence(composition, intent, lock) -> Event
+-- CleanupCompletionPersisted(composition, intent) -> Event
+-- CleanupWorkerCrashesOrRetries(composition, intent) -> Event
+-- CleanupRequested(composition, intent, lock) -> Event
+-- current_worker() -> String; lock and authorization are bound to this worker.
+-- exact_parent_identity_matches(composition) -> Boolean
+--   The physical parent identity equals the identity persisted in the composition.
+-- immutable_plan_and_request_match(composition) -> Boolean
+--   Accepted request and immutable plan fingerprint match the persisted authority.
+-- no_stage_or_destination_occupant(composition) -> Boolean
+--   Both names are observed unoccupied under the destination lock. A known occupant
+--   that does not match exact persisted authority fails closed and remains untouched.
+-- private_create_new_stage_succeeds(composition) -> Boolean
+-- exact_owner_marker_written_and_synced(composition) -> Boolean
+-- durable_stage_identity_recorded(composition) -> Boolean
+-- observed_stage_identity(composition) -> String
+-- stage_is_not_adoptable_or_removable(composition) -> Boolean
+-- no_unknown_entries_or_occupants(composition) -> Boolean
+-- destination_is_unoccupied(composition) -> Boolean
+-- exact_persisted_composition_identity_matches(composition) -> Boolean
+-- live_claim_matches(claim, composition) -> Boolean
+-- durable_cleanup_intent_inserted(intent) -> Boolean
+-- immutable_cleanup_authority_matches(composition, intent) -> Boolean
+-- exact_target_identity_matches_or_intent_predates_absence(composition, intent) -> Boolean
+-- exact_marker_matches_or_intent_predates_missing_marker(composition, intent) -> Boolean
+-- marker_unlink_and_target_removal_or_authorized_absence_is_confirmed(composition, intent) -> Boolean
+-- no_replacement_or_ambiguity_exists(composition) -> Boolean
+-- exact_durable_cleanup_intent_exists(intent) -> Boolean
+-- cleanup_remains_unresolved_without_persisting_physical_observation(intent) -> Boolean
+-- durable_cleanup_completion_recorded(composition, intent) -> Boolean
+-- no_filesystem_mutation_precedes_successor_authorization(composition) -> Boolean
+-- authorization_bound_to_worker_and_lock(composition, worker, lock) -> Boolean
+-- filesystem_work_is_outside_database_transaction() -> Boolean
+-- owner_marker_matches_immutable_authority(composition) -> Boolean
+-- no_replace_rename_succeeds(composition) -> Boolean
+-- no_filesystem_rename_is_attempted(composition) -> Boolean
+-- exact_prior_install_is_verified(composition) -> Boolean
+-- creation_does_not_report_ready_or_publish(composition) -> Boolean
+-- successor_may_continue_creation(composition) -> Boolean
+-- prior_worker_authorization_is_not_reused(composition) -> Boolean
+-- composition_remains_private_until_publication(composition) -> Boolean
+-- project_or_conversation_cancellation_not_implied_complete(composition) -> Boolean
+-- durable_cleanup_completion_not_recorded(composition) -> Boolean
+-- unknown_or_replaced_path_is_untouched(composition) -> Boolean
+-- cleanup_intent_precedes_marker_or_target_removal(intent) -> Boolean
+-- composition_exists(composition) -> Boolean
+-- published(composition) -> Boolean
+-- exposed_as_conversation_root(composition) -> Boolean
+-- exposed_as_child_working_directory(composition) -> Boolean
+-- published_as_project_root(composition) -> Boolean
+-- claims_isolation_from_hostile_same_uid_process(composition) -> Boolean
+-- RootComposition -> RootEntryIntent is the immutable accepted root plan, in
+-- contiguous ordinal order. An intent separately records source identity,
+-- managed checkout witness (path and physical identity) or shared resolved target
+-- (path and captured physical identity), and exact persisted exposure-link path.
+-- ConstructionRequested(composition, claim, lock) -> Event
+-- LinkCreationAuthorized(composition, authorization, claim, lock) -> Event
+-- RootLinkCreateNewSucceeded(composition, authorization, observed_identity) -> Event
+-- RootLinkCreateOrReceiptPersistenceFailed(composition, authorization) -> Event
+-- RootEntryReplayInspected(composition, ordinal, lock) -> Event
+-- RootLinkReceiptInspected(composition, ordinal, observed_identity) -> Event
+-- RootCompositionValidationFails(composition) -> Event
+-- PublishCompleteProjectComposition(composition, claim) -> Event
+-- ClosePublishedComposedConversation(product) -> Event
+-- PublishedCompositionCloseBlocked(product) -> Event
+-- exact_root_entry_intent(composition, ordinal) -> RootEntryIntent
+-- exact_direct_child_inventory(composition) -> Boolean
+--   Direct children exactly equal the owner marker and exposure-link entries at the
+--   stage-relative mapped paths before rename, or at persisted exposure paths after.
+--   Inspect link objects without following them. Directly inspect authorized target
+--   paths separately; this includes managed checkout witnesses, not link traversal.
+-- each_prior_root_entry_is_exact_or_absent(composition) -> Boolean
+--   A partial build can continue only where every existing item matches its own
+--   persisted intent and physical identity; missing authorized items may be created.
+-- all_managed_checkouts_usable(composition) -> Boolean
+-- publication_transaction_revalidates_live_claim_plan_and_workspace(composition, claim) -> Boolean
+-- publication_atomically_registers_all_managed_workscopes(composition) -> Boolean
+-- published_product_has_exact_persisted_exposure_and_managed_ownership(product) -> Boolean
+-- close_uses_registered_managed_targets_and_wl_stages(product) -> Boolean
+-- close_preserves_shared_targets_and_composition(product) -> Boolean
+-- retry_reinspects_exact_authority_and_reconciles_partial_effects(product) -> Boolean
+-- composition_of(product) -> Composition
+-- product_of(composition) -> ProductConversation
+-- composition_is_published(composition) -> Boolean
+-- no_root_subset_is_exposed(composition) -> Boolean
+-- close_may_be_interrupted_with_wl_defined_partial_state(product) -> Boolean
+-- unknown_or_replaced_composition_entry_untouched(composition) -> Boolean
+-- construction_live_claim_authorized_under_lock(composition, claim, lock) -> Boolean
+-- link_authorization_is_exact_one_shot_for_worker_lock_ordinal_and_prefix(composition, authorization, lock) -> Boolean
+-- link_receipt_is_durably_committed_for_exact_authorization(composition, authorization) -> Boolean
+-- link_authorization_is_not_reissued_or_replayed(composition, authorization) -> Boolean
+-- no_new_link_operation_after_claim_revocation(composition, authorization) -> Boolean
+-- authorized_worker_may_finish_exact_receipt_after_revocation(composition, authorization) -> Boolean
+-- link_without_durable_receipt_is_untouched_and_unresolved(composition, ordinal) -> Boolean
+-- link_creation_failure_without_durable_receipt_is_not_retried(composition, ordinal) -> Boolean
+-- durable_receipt_without_link_is_untouched_and_unresolved(composition, ordinal) -> Boolean
+-- database_writer_not_held_during_filesystem_io() -> Boolean
+-- authorization_is_for_exact_create_new_link_operation(authorization) -> Boolean
+-- authorization_was_committed_while_creation_claim_was_live(authorization) -> Boolean
+-- receipt_link_identity(composition, ordinal) -> String
+-- transaction_contains_no_filesystem_io() -> Boolean
+-- no_replace_install_succeeds(composition) -> Boolean
+-- exact_creation_lock_held(composition, lock) -> Boolean
+-- stage_relative_exposure_mapping_matches_persisted_paths(composition) -> Boolean
+--   Each entry is built at the stage-relative path derived from its exact persisted
+--   final exposure path; its link target is computed so the persisted exposure path
+--   has the accepted target after the stage is renamed to the destination.
+-- complete_staged_composition_validates(composition) -> Boolean
+--   Exact marker and direct-child inventory, persisted paths and targets, entry kinds,
+--   root count/order, and authorized physical identities validate without following
+--   links; only authorized target paths are directly inspected.
+-- complete_installed_composition_validates(composition) -> Boolean
+--   The same complete composition validation succeeds after the no-replace rename.
+-- composition_links_target(composition, target) -> Boolean
+-- composition_owns(target) -> Boolean
+-- staged_directory(composition) -> String
+-- authority_creation_and_cancellation_serialize_under_live_claim(request_id) -> Boolean
+-- composition_setup_did_not_begin(request_id) -> Boolean
+-- no_composition_filesystem_inspection_or_deletion(request_id) -> Boolean
+-- cancellation_may_finalize_without_composition_cleanup_completion(request_id) -> Boolean
+-- InstanceCompositionParentBootstrapSucceeded() -> Event
+-- InstanceCompositionParentBootstrapFailed() -> Event
+-- instance_parent_reserved_before_create_new() -> Boolean
+-- instance_parent_identity_persisted_before_ready() -> Boolean
+-- exact_instance_parent_binding_verified() -> Boolean
+-- exact_instance_parent_binding_available_to_new_compositions() -> Boolean
+-- instance_parent_bootstrap_failed() -> Boolean
+-- bootstrap_failure_logged() -> Boolean
+-- startup_continues_for_unrelated_and_legacy_single_root_work() -> Boolean
+-- new_multi_root_composition_refused_without_ready_parent() -> Boolean
+-- existing_authority_recovery_uses_its_recorded_parent_identity() -> Boolean
+-- CancellationRevokesCreationClaim(request_id) -> Event
+-- cancellation_revocation_commits_before_cleanup(request_id) -> Boolean
+-- cancellation_does_not_wait_for_composition_cleanup(request_id) -> Boolean
+-- CompositionNoStageCleanupRequested(composition, lock) -> Event
+-- NoStageCleanupAuthorityRechecked(composition, lock) -> Boolean
+-- both_exact_stage_and_destination_names_are_absent(composition) -> Boolean
+-- no_composition_filesystem_mutation_occurs(composition) -> Boolean
+-- no_stage_cleanup_completion_committed(composition) -> Boolean
+-- cleanup_claim_is_live(composition) -> Boolean
+-- resource_reservation_and_aggregate_guards_remain_required(request_id) -> Boolean
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+-- REQ-CCR-016: Creation stages only beneath the exact recorded parent.
+rule CompositionStageCreated {
+    when: CompositionStageRequested(composition, claim, lock)
+
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: DestinationBelowRecordedParent(composition)
+    requires: composition.stage_identity = null
+    requires: no_stage_or_destination_occupant(composition)
+    requires: ExactLiveStageAuthorityTransaction(composition, claim,
+                                                 current_worker(), lock)
+    requires: private_create_new_stage_succeeds(composition)
+
+    ensures: composition.state = stage_created_unrecorded
+}
+
+rule CompositionStageIdentityPersisted {
+    when: StageIdentityObservedAndPersisted(composition, lock)
+
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: composition.state = stage_created_unrecorded
+    requires: exact_owner_marker_written_and_synced(composition)
+    requires: durable_stage_identity_recorded(composition)
+
+    ensures: composition.stage_identity = observed_stage_identity(composition)
+    ensures: composition.state = staged
+}
+
+rule CrashBeforeStageIdentityPersistence {
+    when: WorkerCrashes(composition)
+
+    requires: composition.state = stage_created_unrecorded
+
+    ensures: stage_is_not_adoptable_or_removable(composition)
+    ensures: composition.state != staged
+}
+
+-- REQ-CCR-016: A missing durable stage identity never authorizes adoption.
+rule CompositionInstallAuthorized {
+    when: CompositionInstallRequested(composition, claim, lock)
+
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: DestinationBelowRecordedParent(composition)
+    requires: immutable_plan_and_request_match(composition)
+    requires: exact_parent_identity_matches(composition)
+    requires: no_unknown_entries_or_occupants(composition)
+    requires: (StageIdentityWasRecordedAfterCreate(composition)
+              and ExactOwnedTargetExists(composition, staged_directory(composition))
+              and destination_is_unoccupied(composition))
+             or ExactInstalledReplay(composition)
+    requires: ExactLiveInstallAuthorityTransaction(composition, claim,
+                                                   current_worker(), lock)
+
+    ensures: composition.state = install_authorized
+    ensures: composition.install_authorization = successful_transaction_authorization(composition, current_worker(), lock)
+    ensures: authorization_bound_to_worker_and_lock(composition, current_worker(), lock)
+    ensures: filesystem_work_is_outside_database_transaction()
+}
+
+rule CompositionInstallRename {
+    when: AuthorizedNoReplaceRename(composition, lock)
+
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: composition.state = install_authorized
+    requires: CurrentWorkerHoldsInstallAuthorization(composition, composition.install_authorization, current_worker(), lock)
+    requires: ExactOwnedTargetExists(composition, staged_directory(composition))
+    requires: stage_relative_exposure_mapping_matches_persisted_paths(composition)
+    requires: complete_staged_composition_validates(composition)
+    requires: destination_is_unoccupied(composition)
+    requires: no_replace_rename_succeeds(composition)
+
+    ensures: composition.state = renamed_unvalidated
+    ensures: installed_identity = composition.stage_identity
+}
+
+rule InstalledCompositionValidationSucceeds {
+    when: InstalledCompositionValidationSucceeded(composition)
+
+    requires: composition.state = renamed_unvalidated
+    requires: complete_installed_composition_validates(composition)
+
+    ensures: composition.state = installed
+    ensures: owner_marker_matches_immutable_authority(composition)
+}
+
+rule InstalledCompositionValidationFails {
+    when: InstalledCompositionValidationFailed(composition)
+
+    requires: composition.state = renamed_unvalidated
+    requires: not complete_installed_composition_validates(composition)
+    requires: not published(composition)
+
+    ensures: composition.state = renamed_unvalidated
+    ensures: unknown_or_replaced_composition_entry_untouched(composition)
+    ensures: creation_does_not_report_ready_or_publish(composition)
+}
+rule ExactInstalledCompositionReplay {
+    when: InstallReplayValidated(composition, claim, lock)
+
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: composition.state = install_authorized
+    requires: CurrentWorkerHoldsInstallAuthorization(composition, composition.install_authorization, current_worker(), lock)
+    requires: ExactInstalledReplay(composition)
+    requires: authorization_bound_to_worker_and_lock(composition, current_worker(), lock)
+
+    ensures: composition.state = installed
+    ensures: no_filesystem_rename_is_attempted(composition)
+}
+
+
+rule InstallFailureFailsClosed {
+    when: InstallValidationOrRenameFails(composition, cause)
+
+    requires: cause in { missing_identity, identity_changed, marker_mismatch,
+                         replaced_parent, occupied_destination, unknown_entry,
+                         unsafe_filesystem_operation, claim_not_live,
+                         authority_mismatch, rename_failure }
+
+    ensures: no_unverified_path_is_adopted_or_removed(composition)
+    ensures: composition.state != installed or exact_prior_install_is_verified(composition)
+    ensures: creation_does_not_report_ready_or_publish(composition)
+}
+
+-- A claim is sampled inside the authorization transaction; the subsequent
+-- rename may complete after later cancellation/takeover, but stale work cannot
+-- report readiness or publish. A later worker must serialize on the same lock.
+rule SuccessorInspectsAndReauthorizesBeforeMutation {
+    when: SuccessorRequestsResume(composition, successor_claim, lock)
+
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: SuccessorMayInspectBeforeReauthorization(composition, successor_claim, lock)
+    requires: exact_persisted_composition_identity_matches(composition)
+    requires: SuccessorInstallAuthorization(composition, successor_claim,
+                                            current_worker(), lock)
+    requires: AcceptedWorkspaceAndClaimStillCurrent(composition, successor_claim)
+
+    ensures: successor_may_continue_creation(composition)
+    ensures: prior_worker_authorization_is_not_reused(composition)
+    ensures: no_filesystem_mutation_precedes_successor_authorization(composition)
+}
+
+rule InstalledCompositionCannotPublishAfterRevocation {
+    when: PostInstallReadinessOrPublicationCheck(composition, claim)
+
+    requires: composition.state = installed
+    requires: not AcceptedWorkspaceAndClaimStillCurrent(composition, claim)
+    requires: not published(composition)
+
+    ensures: creation_does_not_report_ready_or_publish(composition)
+    ensures: composition_remains_private_until_publication(composition)
+}
+
+rule CancellationBeforeCompositionAuthorityDoesNotTouchFilesystem {
+    when: CancellationCancelsBeforeAuthority(request_id)
+
+    requires: CompositionAuthorityAbsent(request_id)
+    requires: NoCompositionFilesystemOperationIncludingLock(request_id)
+    requires: authority_creation_and_cancellation_serialize_under_live_claim(request_id)
+    requires: NoAuthorityCancellationReturnsBeforeLockOrFilesystem(request_id)
+
+    ensures: composition_setup_did_not_begin(request_id)
+    ensures: NoAuthorityCancellationReturnsBeforeLockOrFilesystem(request_id)
+    ensures: no_composition_filesystem_inspection_or_deletion(request_id)
+    ensures: cancellation_may_finalize_without_composition_cleanup_completion(request_id)
+    ensures: resource_reservation_and_aggregate_guards_remain_required(request_id)
+}
+
+-- Instance bootstrap is optional to overall startup, but mandatory for new compositions.
+rule InstanceCompositionParentBootstrapSucceeds {
+    when: InstanceCompositionParentBootstrapSucceeded()
+
+    requires: instance_parent_reserved_before_create_new()
+    requires: instance_parent_identity_persisted_before_ready()
+
+    ensures: exact_instance_parent_binding_verified()
+    ensures: exact_instance_parent_binding_available_to_new_compositions()
+}
+
+rule CompositionBootstrapFailureFailsClosed {
+    when: InstanceCompositionParentBootstrapFailed()
+
+    requires: instance_parent_bootstrap_failed()
+
+    ensures: bootstrap_failure_logged()
+    ensures: startup_continues_for_unrelated_and_legacy_single_root_work()
+    ensures: new_multi_root_composition_refused_without_ready_parent()
+    ensures: existing_authority_recovery_uses_its_recorded_parent_identity()
+}
+
+rule CancellationRevocationPrecedesCompositionCleanup {
+    when: CancellationRevokesCreationClaim(request_id)
+
+    requires: cancellation_revocation_commits_before_cleanup(request_id)
+
+    ensures: cancellation_does_not_wait_for_composition_cleanup(request_id)
+}
+
+rule CompositionCancellationWithoutRecordedStageUsesAbsenceProof {
+    when: CompositionNoStageCleanupRequested(composition, lock)
+
+    requires: composition.stage_identity = null
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: cleanup_claim_is_live(composition)
+    requires: NoStageCleanupAuthorityRechecked(composition, lock)
+    requires: exact_parent_identity_matches(composition)
+    requires: both_exact_stage_and_destination_names_are_absent(composition)
+
+    ensures: no_stage_cleanup_completion_committed(composition)
+    ensures: no_composition_filesystem_mutation_occurs(composition)
+    ensures: unknown_or_replaced_path_is_untouched(composition)
+    ensures: project_or_conversation_cancellation_not_implied_complete(composition)
+}
+
+-- Intent follows locked read-only validation; completion is only the cleanup
+-- sub-operation result, not overall cancellation completion.
+rule CompositionCleanupIntentRecorded {
+    when: CancellationRequestsCompositionCleanup(composition, intent, lock)
+
+    requires: composition.state in { staged, install_authorized, installed }
+    requires: composition.stage_identity != null
+    requires: immutable_cleanup_authority_matches(composition, intent)
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: CleanupReadOnlyValidationSucceeded(composition, intent, lock)
+    requires: ExactLiveCleanupIntentTransaction(composition, intent,
+                                                current_worker(), lock)
+
+    ensures: exact_durable_cleanup_intent_exists(intent)
+    ensures: CleanupIntentMatches(composition, intent)
+    ensures: cleanup_intent_precedes_marker_or_target_removal(intent)
+    ensures: CleanupIntentCommittedAfterReadOnlyValidation(intent)
+}
+
+rule CompositionCleanupReadOnlyValidation {
+    when: CleanupValidatesBeforeIntent(composition, intent, lock)
+
+    requires: CompositionAuthorityExists(composition)
+    requires: composition.stage_identity != null
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: exact_durable_authority_matches(composition, intent)
+    requires: exact_parent_identity_matches(composition)
+    requires: exact_target_identity_and_marker_match(composition)
+             or (intent_was_already_durably_committed(intent)
+                 and PriorIntentAllowsMissingMarkerOrTarget(intent)
+                 and no_replacement_or_ambiguity_exists(composition))
+    requires: no_filesystem_mutation_occurs(composition)
+
+    ensures: CleanupReadOnlyValidationSucceeded(composition, intent, lock)
+    ensures: CleanupValidationPrecedesIntentCommit(intent)
+}
+
+rule CompositionCleanupRemovesVerifiedTarget {
+    when: CleanupRemovesTarget(composition, intent, lock)
+
+    requires: composition.stage_identity != null
+    requires: CleanupIntentMatches(composition, intent)
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: CleanupReadOnlyValidationSucceeded(composition, intent, lock)
+    requires: ExactLiveCleanupIntentTransactionSucceeded(composition, intent,
+                                                          current_worker(), lock)
+    requires: exact_target_identity_and_marker_match_or_prior_intent_missing_evidence(
+                 composition, intent)
+    requires: marker_unlink_and_target_removal_or_authorized_absence_is_confirmed(
+                 composition, intent)
+    requires: no_replacement_or_ambiguity_exists(composition)
+
+    ensures: authorized_target_is_physically_absent(composition)
+    ensures: marker_and_target_absence_are_not_persisted(intent)
+}
+
+rule CompositionCleanupCompletionRecorded {
+    when: CleanupCompletionPersisted(composition, intent)
+
+    requires: composition.stage_identity != null
+    requires: CleanupIntentMatches(composition, intent)
+    requires: CleanupTargetIsAbsent(composition, intent)
+    requires: not intent.completed
+    requires: durable_cleanup_completion_recorded(composition, intent)
+
+    ensures: intent.completed = true
+    ensures: project_or_conversation_cancellation_not_implied_complete(composition)
+}
+
+rule CleanupCrashRetryRetainsOnlyDurableIntent {
+    when: CleanupWorkerCrashesOrRetries(composition, intent)
+
+    requires: composition.stage_identity != null
+    requires: CleanupIntentMatches(composition, intent)
+
+    ensures: durable_cleanup_intent_is_retained(intent)
+    ensures: marker_unlink_and_target_absence_are_reobserved_after_crash(intent)
+    ensures: retry_uses_same_destination_lock_and_exact_authority(composition, intent)
+}
+
+rule AmbiguousCompositionCleanupFailsClosed {
+    when: CleanupRequested(composition, intent, lock)
+
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: not RemoveExactOwnedComposition(composition, intent)
+    requires: not CleanupTargetIsAbsent(composition, intent)
+
+    ensures: cleanup_remains_unresolved_without_persisting_physical_observation(intent)
+    ensures: unknown_or_replaced_path_is_untouched(composition)
+    ensures: durable_cleanup_completion_not_recorded(composition)
+}
+
+rule CompositionLinkCreationAuthorizedOnce {
+    when: LinkCreationAuthorized(composition, authorization, claim, lock)
+
+    requires: CompositionAuthorityExists(composition)
+    requires: exact_creation_lock_held(composition, lock)
+    requires: lock.destination = composition.destination
+    requires: composition.state = staged
+    requires: StageIdentityWasRecordedAfterCreate(composition)
+    requires: exact_owner_marker_written_and_synced(composition)
+    requires: stage_relative_exposure_mapping_matches_persisted_paths(composition)
+    requires: ExactLiveLinkCreationAuthorizationTransaction(
+                 composition, claim, current_worker(), lock,
+                 authorization.ordinal, authorization.entry_path,
+                 authorization.target_path)
+    requires: link_authorization_is_exact_one_shot_for_worker_lock_ordinal_and_prefix(
+                 composition, authorization, lock)
+    requires: database_writer_not_held_during_filesystem_io()
+
+    ensures: authorization.worker = current_worker()
+    ensures: link_authorization_is_not_reissued_or_replayed(composition, authorization)
+    ensures: transaction_contains_no_filesystem_io()
+}
+
+rule AuthorizedLinkCreationPersistsExactReceipt {
+    when: RootLinkCreateNewSucceeded(composition, authorization, observed_identity)
+
+    requires: exact_creation_lock_held(composition, authorization.lock)
+    requires: authorization.worker = current_worker()
+    requires: link_authorization_is_exact_one_shot_for_worker_lock_ordinal_and_prefix(
+                 composition, authorization, authorization.lock)
+    requires: authorization_is_for_exact_create_new_link_operation(authorization)
+    requires: RecordExactLinkReceipt(authorization, observed_identity)
+    requires: database_writer_not_held_during_filesystem_io()
+
+    ensures: link_receipt_is_durably_committed_for_exact_authorization(
+                 composition, authorization)
+    ensures: authorization.consumed = true
+}
+
+rule LinkAuthorizationWinnerMayFinishReceiptAfterRevocation {
+    when: RootLinkCreateNewSucceeded(composition, authorization, observed_identity)
+
+    requires: authorization_was_committed_while_creation_claim_was_live(authorization)
+    requires: authorization.worker = current_worker()
+    requires: exact_creation_lock_held(composition, authorization.lock)
+    requires: authorized_worker_may_finish_exact_receipt_after_revocation(
+                 composition, authorization)
+    requires: RecordExactLinkReceipt(authorization, observed_identity)
+
+    ensures: link_receipt_is_durably_committed_for_exact_authorization(
+                 composition, authorization)
+    ensures: no_new_link_operation_after_claim_revocation(composition, authorization)
+}
+
+rule LinkCreationFailureWithoutReceiptFailsClosed {
+    when: RootLinkCreateOrReceiptPersistenceFailed(composition, authorization)
+
+    requires: not link_receipt_is_durably_committed_for_exact_authorization(
+                  composition, authorization)
+
+    ensures: link_authorization_is_not_reissued_or_replayed(composition, authorization)
+    ensures: link_creation_failure_without_durable_receipt_is_not_retried(
+                 composition, authorization.ordinal)
+    ensures: link_without_durable_receipt_is_untouched_and_unresolved(
+                 composition, authorization.ordinal)
+    ensures: creation_does_not_report_ready_or_publish(composition)
+}
+
+rule RootLinkReplayRequiresExactDurableReceipt {
+    when: RootLinkReceiptInspected(composition, ordinal, observed_identity)
+
+    requires: exact_creation_lock_held(composition, composition.destination)
+    requires: DurableLinkReceiptMatches(composition, ordinal)
+    requires: observed_identity = receipt_link_identity(composition, ordinal)
+
+    ensures: exact_root_entry_intent(composition, ordinal)
+    ensures: unknown_or_replaced_composition_entry_untouched(composition)
+}
+
+rule RootCompositionEntryReplayFailsClosedWithoutReceipt {
+    when: RootEntryReplayInspected(composition, ordinal, lock)
+
+    requires: exact_creation_lock_held(composition, lock)
+    requires: not DurableLinkReceiptMatches(composition, ordinal)
+
+    ensures: link_without_durable_receipt_is_untouched_and_unresolved(composition, ordinal)
+    ensures: creation_does_not_report_ready_or_publish(composition)
+}
+
+rule DurableLinkReceiptWithMissingEntryFailsClosed {
+    when: RootLinkReceiptInspected(composition, ordinal, observed_identity)
+
+    requires: DurableLinkReceiptMatches(composition, ordinal)
+    requires: observed_identity = "absent"
+
+    ensures: durable_receipt_without_link_is_untouched_and_unresolved(composition, ordinal)
+    ensures: creation_does_not_report_ready_or_publish(composition)
+}
+
+rule CompositionRootEntrySafelyReplayed {
+    when: ConstructionRequested(composition, claim, lock)
+
+    requires: CompositionAuthorityExists(composition)
+    requires: exact_creation_lock_held(composition, lock)
+    requires: construction_live_claim_authorized_under_lock(composition, claim, lock)
+    requires: composition.state = staged
+    requires: StageIdentityWasRecordedAfterCreate(composition)
+    requires: exact_owner_marker_written_and_synced(composition)
+    requires: stage_relative_exposure_mapping_matches_persisted_paths(composition)
+    requires: each_prior_root_entry_is_exact_or_absent(composition)
+    requires: RootEntryReplayInspected(composition, ordinal, lock)
+    requires: DurableLinkReceiptMatches(composition, ordinal)
+
+    ensures: exact_root_entry_intent(composition, ordinal)
+    ensures: unknown_or_replaced_composition_entry_untouched(composition)
+    ensures: composition.state != installed
+}
+
+rule RootCompositionValidationFailureRetainsUnresolvedState {
+    when: RootCompositionValidationFails(composition)
+
+    requires: not published(composition)
+    requires: not exact_direct_child_inventory(composition)
+             or not all_managed_checkouts_usable(composition)
+
+    ensures: unknown_or_replaced_composition_entry_untouched(composition)
+    ensures: not composition_is_published(composition)
+}
+
+rule CompleteCompositionPublicationRegistersExactExposure {
+    when: PublishCompleteProjectComposition(composition, claim)
+
+    requires: composition.state = installed
+    requires: exact_direct_child_inventory(composition)
+    requires: all_managed_checkouts_usable(composition)
+    requires: publication_transaction_revalidates_live_claim_plan_and_workspace(composition, claim)
+
+    ensures: publication_atomically_registers_all_managed_workscopes(composition)
+    ensures: published_product_has_exact_persisted_exposure_and_managed_ownership(product_of(composition))
+    ensures: no_root_subset_is_exposed(composition)
+    ensures: composition_is_published(composition)
+}
+
+rule PublishedCompositionCloseUsesWorkLifecycleStages {
+    when: ClosePublishedComposedConversation(product)
+
+    requires: published_product_has_exact_persisted_exposure_and_managed_ownership(product)
+    requires: close_uses_registered_managed_targets_and_wl_stages(product)
+
+    ensures: close_preserves_shared_targets_and_composition(product)
+    ensures: close_may_be_interrupted_with_wl_defined_partial_state(product)
+}
+
+rule PublishedCompositionCloseBlockerPreservesWorktrees {
+    when: PublishedCompositionCloseBlocked(product)
+
+    requires: close_uses_registered_managed_targets_and_wl_stages(product)
+
+    ensures: close_preserves_shared_targets_and_composition(product)
+}
+
+rule PublishedCompositionCloseRetryReconcilesExactPartialState {
+    when: ClosePublishedComposedConversation(product)
+
+    requires: retry_reinspects_exact_authority_and_reconciles_partial_effects(product)
+
+    ensures: close_preserves_shared_targets_and_composition(product)
+}
+
+invariant ThisCreationCompositionIsPrivateBeforePublication {
+    CompositionCreatedForThisRequest(composition)
+        and composition_exists(composition) and not published(composition) implies
+        not exposed_as_conversation_root(composition)
+        and not exposed_as_child_working_directory(composition)
+        and not published_as_project_root(composition)
+}
+
+invariant SameUidIsNotAnIsolationBoundary {
+    composition_exists(composition) implies
+        NoUncontrolledSameUidMutationGuarantee()
+        and not claims_isolation_from_hostile_same_uid_process(composition)
+}
+
+invariant LinkedTargetsRemainUnowned {
+    composition_links_target(composition, target) implies
+        not composition_owns(target)
+}

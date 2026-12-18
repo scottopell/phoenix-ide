@@ -46,7 +46,8 @@ impl ResolvedResourceAuthority {
             Some(
                 EnvironmentContext::None
                 | EnvironmentContext::UnownedCwd { .. }
-                | EnvironmentContext::CoordinatorHome { .. },
+                | EnvironmentContext::CoordinatorHome { .. }
+                | EnvironmentContext::ProjectComposition { .. },
             )
             | None => None,
         }
@@ -62,6 +63,7 @@ impl ResolvedResourceAuthority {
                 Some(WorkScopeLifecycle::Active),
                 Some(
                     EnvironmentContext::AllocatedWorktree { .. }
+                    | EnvironmentContext::ProjectComposition { .. }
                     | EnvironmentContext::UnownedCwd { .. },
                 ),
             ) => TaskApprovalAuthority::ActiveWorkScope,
@@ -184,6 +186,16 @@ pub(crate) mod tests {
                     worktree_path: "/tmp/worktree".into(),
                     branch_name: Some("task-1".into()),
                     base_branch: Some("main".into()),
+                },
+            )
+            .task_approval_authority(),
+            TaskApprovalAuthority::ActiveWorkScope
+        );
+        assert_eq!(
+            resolved(
+                WorkScopeLifecycle::Active,
+                EnvironmentContext::ProjectComposition {
+                    cwd: "/tmp/project".into(),
                 },
             )
             .task_approval_authority(),

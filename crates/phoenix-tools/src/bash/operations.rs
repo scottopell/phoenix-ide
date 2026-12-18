@@ -732,6 +732,10 @@ async fn run_run_with_identity_probe_mode(
         let ctx = &ctx;
         match launched {
             Ok((handle, spawned)) => {
+                #[cfg(feature = "test-support")]
+                registry
+                    .probe_reserved(&spawn_context.lifecycle_scope)
+                    .await;
                 let gated_launch = spawned.launch_gate.is_some();
                 let commit = async {
                     if gated_launch {

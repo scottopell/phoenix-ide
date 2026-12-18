@@ -7,6 +7,10 @@
 #[path = "opening_qualifier_tests.rs"]
 mod opening_qualifier;
 
+#[cfg(all(test, unix))]
+#[path = "project_browser_qualifier_tests.rs"]
+mod project_browser_qualifier;
+
 mod analytics;
 mod api;
 mod automatic_continuation_settings;
@@ -706,6 +710,12 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     coordinator_home::initialize(&db, &runtime_env)
         .await
         .map_err(std::io::Error::other)?;
+    startup.enter("project_composition_parent");
+    if let Err(error) =
+        runtime::project_composition_parent::initialize(&db, runtime_env.home()).await
+    {
+        tracing::warn!(%error, "Project composition parent bootstrap unavailable; Phoenix startup and legacy creation continue");
+    }
     startup.enter("clear_direct_turn_retirements");
     db.clear_direct_turn_retirements().await?;
     startup.enter("load_terminal_obligations");
@@ -875,6 +885,13 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let listener = hot_restart::get_listener(fallback_addr).await?;
     let socket_activated = hot_restart::is_socket_activated();
     let bind_address = listener.local_addr().unwrap_or(fallback_addr);
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("PHOENIX_TEST_LISTENER_RECEIPT") {
+        let path = std::path::PathBuf::from(path);
+        let pending = path.with_extension("pending");
+        std::fs::write(&pending, bind_address.to_string())?;
+        std::fs::rename(pending, path)?;
+    }
 
     // Fail closed: a Phoenix reachable from outside this host MUST require auth.
     // The prod systemd socket binds all interfaces, so without a password anyone

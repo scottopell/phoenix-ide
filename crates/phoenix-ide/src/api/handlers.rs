@@ -878,6 +878,37 @@ pub(crate) fn create_router_with_inventory(
         super::auth::peer_auth_middleware,
     ));
 
+    #[cfg(test)]
+    let router = if std::env::var("PHOENIX_TEST_PRIVATE_PROJECTS").as_deref() == Ok("1") {
+        router
+            .route(
+                "/api/private-projects/capability",
+                get(super::private_projects::capability),
+            )
+            .route(
+                "/api/private-projects",
+                get(super::private_projects::list).post(super::private_projects::create),
+            )
+            .route(
+                "/api/private-projects/{project_id}/archive",
+                axum::routing::post(super::private_projects::archive),
+            )
+            .route(
+                "/api/private-projects/{project_id}/blueprint",
+                axum::routing::put(super::private_projects::edit),
+            )
+            .route(
+                "/api/private-projects/{project_id}/conversations",
+                post(super::private_projects::create_member),
+            )
+            .route(
+                "/api/private-projects/membership/{product_id}",
+                get(super::private_projects::membership),
+            )
+    } else {
+        router
+    };
+
     let (router, owner_layer) = super::spa_routes::SPA_ROUTES
         .iter()
         .fold(router, |router, route| {
@@ -15129,7 +15160,7 @@ pub(crate) mod hard_delete_cascade_tests {
                  failed_at, cancelled_at, deletion_requested_at, created_at, updated_at
              ) VALUES (
                  'chat-close-live-job', 'chat-close-subordinate', NULL, 'accepted',
-                 'validate_intent', 0, 0, '{}', NULL, '2025-01-01T00:00:00Z',
+                 'validate_intent', 0, 0, '{\"cwd\":\"/tmp\",\"text\":\"\"}', NULL, '2025-01-01T00:00:00Z',
                  NULL, NULL, NULL, NULL, NULL,
                  '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'
              )",
@@ -15160,15 +15191,34 @@ pub(crate) mod hard_delete_cascade_tests {
             Some(phoenix_core::domain::product_conversation::OrdinaryProductConversationLifecycle::Open)
         );
 
-        sqlx::query(
-            "UPDATE conversation_creation_jobs
-             SET status = 'cancelled', cancelled_at = '2025-01-01T00:00:01Z',
-                 updated_at = '2025-01-01T00:00:01Z'
-             WHERE id = 'chat-close-live-job'",
-        )
-        .execute(state.db.pool())
-        .await
-        .unwrap();
+        let now = phoenix_time::utc_now();
+        state
+            .db
+            .cancel_conversation_creation("chat-close-subordinate", now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            state.db.get_conversation("chat-close-subordinate").await.unwrap().state,
+            ConvState::CreationCancelled { ref job_id } if job_id == "chat-close-live-job"
+        ));
+        let cleanup = state
+            .db
+            .claim_next_conversation_creation_cleanup(
+                "chat-close-cleanup",
+                "chat-close-cleanup-token",
+                now,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .expect("cancelled subordinate has cleanup work");
+        assert_eq!(cleanup.job_id, "chat-close-live-job");
+        assert!(cleanup.reservations.is_empty());
+        state
+            .db
+            .finish_conversation_creation_cleanup(&cleanup, now)
+            .await
+            .unwrap();
         assert!(
             archive_conversation(State(state.clone()), Path(root.id.clone()))
                 .await

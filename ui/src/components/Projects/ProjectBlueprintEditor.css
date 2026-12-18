@@ -1,0 +1,18 @@
+.project-blueprint {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.project-blueprint ol {
+  display: grid;
+  gap: 0.75rem;
+  padding-inline-start: 1.5rem;
+}
+
+.project-blueprint__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}

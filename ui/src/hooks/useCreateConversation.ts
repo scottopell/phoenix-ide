@@ -64,7 +64,7 @@ function isDefiniteCreationRejection(error: unknown): boolean {
 
 function immutableCreationIntent(request: Omit<CreateProductConversationRequest, 'request_id'>): string {
   return JSON.stringify({
-    cwd: request.cwd,
+    ...(request.project_id === undefined ? { cwd: request.cwd } : { project_id: request.project_id }),
     objective: request.objective,
     model: request.model,
     effort: request.effort,
@@ -75,7 +75,7 @@ function immutableCreationIntent(request: Omit<CreateProductConversationRequest,
   });
 }
 
-export function useCreateConversation(navigate: (path: string) => void) {
+export function useCreateConversation(navigate: (path: string) => void, projectId: string | null = null) {
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -363,8 +363,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const canSend = hasMessageContent
     && observedRequest === null
     && !creating
-    && dirStatus !== 'invalid'
-    && dirStatus !== 'checking';
+    && (projectId !== null ? images.length === 0 && files.length === 0
+      : dirStatus !== 'invalid' && dirStatus !== 'checking');
 
   const addImages = async (files: File[]) => {
     try {
@@ -427,14 +427,18 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const trimmed = draft.trim();
     if (!trimmed && images.length === 0 && files.length === 0) return;
     if (activeRequestRef.current || submissionInFlightRef.current || creating
-      || dirStatus === 'invalid' || dirStatus === 'checking') return;
+      || (projectId === null && (dirStatus === 'invalid' || dirStatus === 'checking'))) return;
 
     submissionInFlightRef.current = true;
     setError(null);
     setCreating(true);
 
     try {
-      const trimmedCwd = cwd.trim();
+      if (projectId !== null && images.length > 0) {
+        setError('Remove image attachments before creating a Project conversation.');
+        setCreating(false);
+        return;
+      }
       if (files.length > 0) {
         setError('File attachments are not available for this conversation flow yet.');
         setCreating(false);
@@ -445,34 +449,28 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setCreating(false);
         return;
       }
-      const accessPlanOverride = createAccessPlanOverride(findModel(models, selectedModel), selectedAccessPlan);
-      const immutableIntent = immutableCreationIntent({
-        cwd: trimmedCwd,
+      const common = {
         objective: trimmed,
         model: selectedModel,
         effort: selectedEffort,
-        ...(accessPlanOverride ? { access_plan: accessPlanOverride } : {}),
-        workspace,
         llm_language: selectedLlmLanguage,
-        images,
-      });
+      };
+      const accessPlanOverride = createAccessPlanOverride(findModel(models, selectedModel), selectedAccessPlan);
+      const intent = projectId === null ? {
+        ...common,
+        cwd: cwd.trim(),
+        ...(accessPlanOverride ? { access_plan: accessPlanOverride } : {}),
+        ...(workspace === 'use_this_checkout' ? { workspace } : {}),
+        ...(images.length > 0 ? { images: images.map((image) => ({ ...image })) } : {}),
+      } : { ...common, project_id: projectId };
+      const immutableIntent = immutableCreationIntent(intent);
       let activeRequestId = requestId;
       if (replayIntentRef.current !== null && replayIntentRef.current !== immutableIntent) {
         activeRequestId = generateUUID();
         setRequestId(activeRequestId);
       }
       replayIntentRef.current = immutableIntent;
-      const createRequest: CreateProductConversationRequest = {
-        request_id: activeRequestId,
-        cwd: trimmedCwd,
-        objective: trimmed,
-        model: selectedModel,
-        effort: selectedEffort,
-        ...(accessPlanOverride ? { access_plan: accessPlanOverride } : {}),
-        ...(workspace === 'use_this_checkout' ? { workspace } : {}),
-        llm_language: selectedLlmLanguage,
-        ...(images.length > 0 ? { images: images.map((image) => ({ ...image })) } : {}),
-      };
+      const createRequest: CreateProductConversationRequest = { ...intent, request_id: activeRequestId };
       const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest };
       await storeProductCreationRequest(uncertain);
       if (!mountedRef.current) {

@@ -158,6 +158,7 @@ async fn no_schema_object_mentions_the_dropped_tables() {
 async fn close_finishes_over_an_unfinished_attempt() {
     for phase in PHASES {
         let db = migrated(phase).await;
+        super::run_pending_migrations(db.pool()).await.unwrap();
         let product = db
             .get_conversation("root")
             .await

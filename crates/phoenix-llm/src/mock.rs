@@ -82,6 +82,7 @@ enum Scenario {
     /// overwrites `e2e-mock-patch-out.txt` in the conversation's cwd.
     /// Authored for E2E tests; see `[[scenario:patch]]` callers.
     PatchToolCall,
+    ProjectManagedGitPatch,
     PresentSvg {
         path: String,
     },
@@ -110,6 +111,11 @@ impl Scenario {
         }
         // Explicit selection via `[[scenario:NAME]]` marker wins over hashing.
         if let Some(s) = parse_scenario(request) {
+            if matches!(s, Self::ProjectManagedGitPatch)
+                && prior_tool_call_count(request, "patch") > 0
+            {
+                return Self::PlainText;
+            }
             if matches!(s, Self::Reminder { .. }) && prior_tool_call_count(request, "reminders") > 0
             {
                 return Self::PlainText;
@@ -247,6 +253,7 @@ fn parse_scenario_text(text: &str) -> Option<Scenario> {
         "ask_user_question" => Some(Scenario::AskUserQuestion { ordinal: 0 }),
         "long" => Some(Scenario::LongStreaming),
         "patch" => Some(Scenario::PatchToolCall),
+        "project-managed-git-patch" => Some(Scenario::ProjectManagedGitPatch),
         "present_svg" => {
             let path = text.split_once("[[svg_path:")?.1.split_once("]]")?.0;
             Some(Scenario::PresentSvg {
@@ -798,6 +805,23 @@ fn build_response(scenario: &Scenario) -> (Vec<ContentBlock>, String) {
             LONG_TEXT.to_string(),
         ),
 
+        Scenario::ProjectManagedGitPatch => {
+            let text = "I'll update the managed checkout.".to_string();
+            (
+                vec![
+                    ContentBlock::Text { text: text.clone() },
+                    ContentBlock::ToolUse {
+                        id: tool_use_id(),
+                        name: "patch".to_string(),
+                        input: serde_json::json!({
+                            "path": "root-0/project-archive-follow-up.txt",
+                            "patches": [{"operation":"overwrite", "newText":"archived project follow-up\n"}],
+                        }),
+                    },
+                ],
+                text,
+            )
+        }
         Scenario::PatchToolCall => {
             let text = "I'll create the file via patch overwrite.".to_string();
             (

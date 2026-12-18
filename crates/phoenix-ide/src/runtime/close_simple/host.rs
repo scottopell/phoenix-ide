@@ -2,23 +2,29 @@
 //! process registries and the host writer detectors, runs the core, and moves
 //! a closed aggregate to History (REQ-WL-002b, REQ-WL-002f, REQ-BED-029).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use phoenix_core::domain::close::ProductConversationId;
 use phoenix_core::domain::work_scope_inventory::{BrowserSessionLiveness, TmuxServerStatus};
 use phoenix_core::work_scope::{
-    EffectiveResourceAccess, ResourceScopeKey, WorkScopeRetirementOutcome,
-    WorkScopeRetirementPrecondition,
+    EffectiveResourceAccess, ResourceScopeKey, WorkScopeId, WorkScopeRetirementPrecondition,
 };
-use phoenix_db::{RerunnableCloseFinish, RerunnableCloseLookup, RerunnableCloseTarget};
-use phoenix_tools::bash::registry::BashTeardownGeneration;
+use phoenix_db::{
+    ProjectManagedRetirementTarget, RerunnableCloseFinish, RerunnableCloseLookup,
+    RerunnableCloseTarget,
+};
+use phoenix_tools::bash::registry::{BashRetirementOutcome, BashTeardownGeneration};
 
 use super::{
     Blocker, BlockerKind, CloseOutcome, OwnedProcesses, RunningOwnedProcess, WorktreeTarget,
     WriterEvidence, WriterProbe,
 };
 use crate::db::Conversation;
+use crate::runtime::creation_worker::{
+    validate_project_managed_retirement_target, RepositoryMutationLock,
+};
 use crate::runtime::RuntimeManager;
 
 /// The success text recorded in the transcript and returned to the caller.
@@ -60,15 +66,58 @@ struct ScopeExecution {
     conversation: Conversation,
 }
 
+enum CloseFinish<'a> {
+    Normal,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    Fixture(&'a [phoenix_db::ManagedRootRetirementReceipt]),
+    #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+    _Lifetime(std::marker::PhantomData<&'a ()>),
+}
+
+enum CloseAdmission {
+    Normal,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    Fixture(PathBuf),
+}
+
 impl RuntimeManager {
     /// Run one complete Close for `product`. `caller_transcript_id` is the
     /// transcript whose running tool call requested Close; its own turn is not
     /// treated as work that blocks Close.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn close_product_conversation(
         self: &Arc<Self>,
         caller_transcript_id: &str,
         product: &ProductConversationId,
     ) -> Result<CloseResult, CloseError> {
+        self.close_product_conversation_inner(caller_transcript_id, product, CloseAdmission::Normal)
+            .await
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) async fn close_product_conversation_fixture(
+        self: &Arc<Self>,
+        caller_transcript_id: &str,
+        product: &ProductConversationId,
+        temp: &tempfile::TempDir,
+    ) -> Result<CloseResult, CloseError> {
+        self.close_product_conversation_inner(
+            caller_transcript_id,
+            product,
+            CloseAdmission::Fixture(temp.path().to_path_buf()),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn close_product_conversation_inner(
+        self: &Arc<Self>,
+        caller_transcript_id: &str,
+        product: &ProductConversationId,
+        admission: CloseAdmission,
+    ) -> Result<CloseResult, CloseError> {
+        #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+        let _ = &admission;
         let gate = self.conversation_admission(product.as_str()).await;
         let _serialized = gate.lock().await;
         let target = match self.db().rerunnable_close_target(product).await {
@@ -100,19 +149,48 @@ impl RuntimeManager {
         }));
         let scopes = self.scope_executions(&target, &participants).await?;
         let mut worktrees = Vec::new();
+        let mut managed_targets = Vec::new();
         for scope in &target.scopes {
-            let Some(original) = &scope.worktree_path else {
-                continue;
-            };
-            match worktree_target(scope.scope.as_str(), original) {
-                Ok(worktree) => worktrees.push(worktree),
-                Err(blocker) => blockers.push(blocker),
+            if scope.managed_roots.is_empty() {
+                if let Some(original) = &scope.worktree_path {
+                    match worktree_target(scope.scope.as_str(), original) {
+                        Ok(worktree) => worktrees.push(worktree),
+                        Err(blocker) => blockers.push(blocker),
+                    }
+                }
+            }
+            for (ordinal, witness) in &scope.managed_roots {
+                let original = PathBuf::from(&witness.destination);
+                match worktree_target(scope.scope.as_str(), &original) {
+                    Ok(worktree) => {
+                        if let Some(existing) =
+                            worktrees.iter().find(|item| item.original == original)
+                        {
+                            if existing.scope != worktree.scope {
+                                blockers.push(managed_target_blocker(scope.scope.as_str(), &original,
+                                    format!("managed root ordinal {ordinal} conflicts with another scope")));
+                            }
+                        } else {
+                            worktrees.push(worktree);
+                        }
+                        managed_targets.push(ManagedCloseTarget {
+                            scope: scope.scope.clone(),
+                            ordinal: *ordinal,
+                            witness: witness.clone(),
+                        });
+                    }
+                    Err(blocker) => blockers.push(blocker),
+                }
             }
         }
         let processes = Arc::new(HostProcesses {
             runtime: Arc::clone(self),
             handle: tokio::runtime::Handle::current(),
             scopes,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            fixture_retirement: matches!(&admission, CloseAdmission::Fixture(_)),
+            #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+            fixture_retirement: false,
             stopped: Mutex::new(Vec::new()),
         });
         if !blockers.is_empty() {
@@ -122,6 +200,68 @@ impl RuntimeManager {
                     .await
                     .map_err(|error| CloseError::Storage(error.to_string()))?;
             blockers.append(&mut inspected);
+            return Ok(CloseResult::Blocked {
+                blockers,
+                running_owned_processes: processes.running_async().await,
+            });
+        }
+        // Never pass managed roots to ordinary Close. Repository locks alone do not
+        // pin checkout identity through the move/delete boundary.
+        if !managed_targets.is_empty() {
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            if let CloseAdmission::Fixture(temp) = &admission {
+                require_fixture_scope_exclusion()?;
+                if managed_targets.len() != 1
+                    || worktrees.len() != 1
+                    || !processes.running_async().await.is_empty()
+                {
+                    return Err(CloseError::Storage(
+                        "fixture requires one managed root and no live owned resources".into(),
+                    ));
+                }
+                let temp = temp.clone();
+                let core_processes = Arc::clone(&processes);
+                let result = tokio::task::spawn_blocking(move || {
+                    let plan = ValidatedManagedPlan::acquire(managed_targets).map_err(|error| {
+                        fixture_retirement::RetirementFailure {
+                            error: std::io::Error::other(format!("{error:?}")),
+                            effect_possible: false,
+                        }
+                    })?;
+                    let receipt =
+                        fixture_retirement::retire_fresh(&plan, &temp, core_processes.as_ref())?;
+                    Ok::<_, fixture_retirement::RetirementFailure>((plan, receipt))
+                })
+                .await
+                .map_err(|error| CloseError::Storage(error.to_string()))?;
+                let (plan, receipt) = match result {
+                    Ok(result) => result,
+                    Err(failure) => {
+                        if !failure.effect_possible {
+                            processes
+                                .reopen_bash_admission_after_fixture_pre_effect()
+                                .await;
+                        }
+                        return Err(CloseError::Storage(failure.error.to_string()));
+                    }
+                };
+                self.finish_close_fixture(product, &target, &processes, &[receipt])
+                    .await?;
+                drop(plan);
+                drop(acceptance);
+                return Ok(CloseResult::Closed {
+                    deleted_worktrees: 1,
+                });
+            }
+            let blockers =
+                tokio::task::spawn_blocking(move || {
+                    match ValidatedManagedPlan::acquire(managed_targets) {
+                        Ok(plan) => plan.retirement_blockers(),
+                        Err(blocker) => vec![blocker],
+                    }
+                })
+                .await
+                .map_err(|error| CloseError::Storage(error.to_string()))?;
             return Ok(CloseResult::Blocked {
                 blockers,
                 running_owned_processes: processes.running_async().await,
@@ -151,8 +291,13 @@ impl RuntimeManager {
                 })
             }
             CloseOutcome::Closed { deleted_worktrees } => {
-                self.finish_close(product, &target, deleted_worktrees)
-                    .await?;
+                if let Err(error) = self
+                    .finish_close(product, &target, deleted_worktrees, &processes)
+                    .await
+                {
+                    processes.reopen_after_blocked().await;
+                    return Err(error);
+                }
                 drop(acceptance);
                 Ok(CloseResult::Closed { deleted_worktrees })
             }
@@ -242,40 +387,112 @@ impl RuntimeManager {
         product: &ProductConversationId,
         target: &RerunnableCloseTarget,
         deleted_worktrees: usize,
+        processes: &HostProcesses,
     ) -> Result<(), CloseError> {
-        let finish = self
-            .db()
-            .finish_rerunnable_close(
-                product,
-                &target.latest_transcript_id,
-                &closed_message(deleted_worktrees),
+        self.finish_close_inner(
+            product,
+            target,
+            deleted_worktrees,
+            processes,
+            CloseFinish::Normal,
+        )
+        .await
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    async fn finish_close_fixture(
+        &self,
+        product: &ProductConversationId,
+        target: &RerunnableCloseTarget,
+        processes: &HostProcesses,
+        receipts: &[phoenix_db::ManagedRootRetirementReceipt],
+    ) -> Result<(), CloseError> {
+        self.finish_close_inner(
+            product,
+            target,
+            1,
+            processes,
+            CloseFinish::Fixture(receipts),
+        )
+        .await
+    }
+
+    async fn finish_close_inner(
+        &self,
+        product: &ProductConversationId,
+        target: &RerunnableCloseTarget,
+        deleted_worktrees: usize,
+        processes: &HostProcesses,
+        finish_mode: CloseFinish<'_>,
+    ) -> Result<(), CloseError> {
+        let mut proofs = Vec::with_capacity(target.scopes.len());
+        for scope in &target.scopes {
+            let resource_scope = ResourceScopeKey::Work(scope.scope.clone());
+            let inventory = phoenix_tools::work_scope_inventory::assemble_inventory(
+                &resource_scope,
+                None,
+                true,
+                self.bash_handles(),
+                self.tmux_registry(),
+                self.browser_sessions(),
             )
-            .await
-            .map_err(|error| CloseError::Storage(error.to_string()))?;
+            .await;
+            let terminal_live = self.terminals.get(&resource_scope).is_some();
+            let bash_live = inventory.bash.iter().any(|handle| handle.state.is_live());
+            let tmux_live = inventory
+                .tmux
+                .is_some_and(|tmux| tmux.status != TmuxServerStatus::Gone);
+            let browser_live = inventory
+                .browser
+                .is_some_and(|browser| browser.state != BrowserSessionLiveness::TornDown);
+            if bash_live || tmux_live || terminal_live || browser_live {
+                if matches!(&finish_mode, CloseFinish::Normal) {
+                    processes.reopen_after_blocked().await;
+                }
+                return Err(CloseError::Storage(format!(
+                    "runtime resource remains live in WorkScope {} after Close stop",
+                    scope.scope
+                )));
+            }
+            proofs.push(
+                WorkScopeRetirementPrecondition::after_runtime_inventory_found_no_live_resource(
+                    scope.scope.clone(),
+                ),
+            );
+        }
+        let finish = match finish_mode {
+            #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+            CloseFinish::_Lifetime(_) => unreachable!(),
+            CloseFinish::Normal => {
+                self.db()
+                    .finish_rerunnable_close_with_retirement(
+                        product,
+                        target,
+                        proofs,
+                        &closed_message(deleted_worktrees),
+                    )
+                    .await
+            }
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            CloseFinish::Fixture(receipts) => {
+                self.db()
+                    .finish_rerunnable_close_with_managed_receipts_for_fixture(
+                        product,
+                        target,
+                        proofs,
+                        receipts,
+                        &closed_message(deleted_worktrees),
+                    )
+                    .await
+            }
+        }
+        .map_err(|error| CloseError::Storage(error.to_string()))?;
         let RerunnableCloseFinish::Closed {
             archived_conversation_ids,
         } = finish
         else {
             return Ok(());
         };
-        for scope in &target.scopes {
-            let proof =
-                WorkScopeRetirementPrecondition::after_runtime_inventory_found_no_live_resource(
-                    scope.scope.clone(),
-                );
-            match self.db().retire_work_scope(proof, "closed").await {
-                Ok(
-                    WorkScopeRetirementOutcome::Retired
-                    | WorkScopeRetirementOutcome::AlreadyRetired,
-                ) => {}
-                Ok(WorkScopeRetirementOutcome::Blocked(blocker)) => {
-                    tracing::warn!(scope = %scope.scope, ?blocker, "closed conversation's WorkScope was not retired");
-                }
-                Err(error) => {
-                    tracing::warn!(scope = %scope.scope, %error, "closed conversation's WorkScope retirement failed");
-                }
-            }
-        }
         let mut broadcasters = Vec::new();
         for id in archived_conversation_ids {
             if let Some(broadcaster) = self.existing_conversation_broadcaster(&id).await {
@@ -284,6 +501,281 @@ impl RuntimeManager {
         }
         publish_archived(broadcasters);
         Ok(())
+    }
+}
+
+fn managed_target_blocker(scope: &str, path: &Path, detail: String) -> Blocker {
+    Blocker {
+        scope: scope.to_string(),
+        kind: BlockerKind::InspectionIncomplete,
+        item: path.display().to_string(),
+        detail: Some(detail),
+    }
+}
+
+struct ManagedCloseTarget {
+    scope: WorkScopeId,
+    ordinal: i64,
+    witness: ProjectManagedRetirementTarget,
+}
+
+impl ManagedCloseTarget {
+    fn canonical_repository(&self) -> Result<PathBuf, Blocker> {
+        std::fs::canonicalize(&self.witness.repository).map_err(|error| {
+            managed_target_blocker(
+                self.scope.as_str(),
+                Path::new(&self.witness.repository),
+                format!(
+                    "managed root ordinal {} repository cannot be resolved: {error}",
+                    self.ordinal
+                ),
+            )
+        })
+    }
+}
+
+/// Owns every guard used to validate these witnesses. This is not retirement authority.
+struct ValidatedManagedPlan {
+    roots: Vec<(ManagedCloseTarget, PathBuf)>,
+    locks: BTreeMap<PathBuf, RepositoryMutationLock>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct FreshManagedRetirementWitness {
+    scope: WorkScopeId,
+    ordinal: i64,
+    root: ProjectManagedRetirementTarget,
+    guard: PathBuf,
+    admin: PathBuf,
+    admin_identity: phoenix_db::project_root_capture::DirectoryIdentity,
+    backlink: String,
+}
+
+impl ValidatedManagedPlan {
+    fn acquire(targets: Vec<ManagedCloseTarget>) -> Result<Self, Blocker> {
+        let plan = Self::acquire_locks(targets)?;
+        plan.validate_originals()?;
+        Ok(plan)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    fn acquire_moved_state(targets: Vec<ManagedCloseTarget>) -> Result<Self, Blocker> {
+        let plan = Self::acquire_locks(targets)?;
+        plan.validate_moved_state()?;
+        Ok(plan)
+    }
+
+    fn acquire_locks(targets: Vec<ManagedCloseTarget>) -> Result<Self, Blocker> {
+        // Bind each root before acquiring locks; drifting to *another* repository
+        // in this same plan must fail just like drifting to an unlocked repository.
+        let mut roots = Vec::with_capacity(targets.len());
+        for target in targets {
+            let repository = target.canonical_repository()?;
+            roots.push((target, repository));
+        }
+        let repositories: BTreeSet<_> = roots.iter().map(|(_, repository)| repository).collect();
+        let mut locks = BTreeMap::new();
+        for repository in repositories {
+            let lock = RepositoryMutationLock::acquire(repository)
+                .map_err(|(error, _)| managed_target_blocker("", repository, error))?;
+            locks.insert(repository.clone(), lock);
+        }
+        let plan = Self { roots, locks };
+        for (target, repository, _) in plan.locked_targets() {
+            if target.canonical_repository()? != repository {
+                return Err(managed_target_blocker(
+                    target.scope.as_str(),
+                    Path::new(&target.witness.repository),
+                    format!(
+                        "managed root ordinal {} repository changed while Close acquired locks",
+                        target.ordinal
+                    ),
+                ));
+            }
+        }
+        Ok(plan)
+    }
+
+    fn validate_originals(&self) -> Result<(), Blocker> {
+        for (target, _, lock) in self.locked_targets() {
+            validate_project_managed_retirement_target(lock, &target.witness).map_err(|error| {
+                managed_target_blocker(
+                    target.scope.as_str(),
+                    Path::new(&target.witness.destination),
+                    format!(
+                        "managed root ordinal {} ownership check failed: {error}",
+                        target.ordinal
+                    ),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    fn validate_moved_state(&self) -> Result<(), Blocker> {
+        let fail = |target: &ManagedCloseTarget, detail: String| {
+            managed_target_blocker(
+                target.scope.as_str(),
+                Path::new(&target.witness.destination),
+                format!(
+                    "managed root ordinal {} moved-state check failed: {detail}",
+                    target.ordinal
+                ),
+            )
+        };
+        if self.roots.len() != 1 {
+            let (target, _) = self.roots.first().ok_or_else(|| Blocker {
+                scope: String::new(),
+                kind: BlockerKind::InspectionIncomplete,
+                item: "managed checkout".into(),
+                detail: Some("expected exactly one reobserved moved checkout".into()),
+            })?;
+            return Err(fail(
+                target,
+                "expected exactly one reobserved moved checkout".into(),
+            ));
+        }
+        for (target, _, lock) in self.locked_targets() {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let original = Path::new(&target.witness.destination);
+            let worktree = worktree_target(target.scope.as_str(), original)
+                .map_err(|b| fail(target, format!("{b:?}")))?;
+            if super::path_exists(original).map_err(|e| fail(target, e.to_string()))? {
+                return Err(fail(target, "original checkout is still present".into()));
+            }
+            let moved = &worktree.retirement;
+            let identity = phoenix_db::project_root_capture::DirectoryIdentity::observe(moved)
+                .map_err(|e| fail(target, e.to_string()))?;
+            if identity != target.witness.identity {
+                return Err(fail(
+                    target,
+                    "moved checkout identity differs from durable witness".into(),
+                ));
+            }
+            let registration =
+                target.witness.registration.as_ref().ok_or_else(|| {
+                    fail(target, "durable registration witness is missing".into())
+                })?;
+            let admin = worktree
+                .admin_dir
+                .as_ref()
+                .ok_or_else(|| fail(target, "Git administrative directory is missing".into()))?;
+            let common = lock
+                .common_directory()
+                .ok_or_else(|| fail(target, "repository lock has no common directory".into()))?;
+            let canonical_common =
+                std::fs::canonicalize(common).map_err(|e| fail(target, e.to_string()))?;
+            let expected = canonical_common
+                .join("worktrees")
+                .join(registration.admin_name());
+            if admin.as_os_str() != expected.as_os_str() {
+                return Err(fail(
+                    target,
+                    "administrative directory path differs from durable slot".into(),
+                ));
+            }
+            let common_dir = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&canonical_common)
+                .map_err(|e| fail(target, e.to_string()))?;
+            let worktrees =
+                fixture_retirement::directory(&common_dir, std::ffi::OsStr::new("worktrees"))
+                    .map_err(|e| fail(target, e.to_string()))?;
+            let admin_dir = fixture_retirement::directory(
+                &worktrees,
+                std::ffi::OsStr::new(registration.admin_name()),
+            )
+            .map_err(|e| fail(target, e.to_string()))?;
+            let admin_identity = fixture_retirement::identity(&admin_dir)
+                .map_err(|e| fail(target, e.to_string()))?;
+            if &admin_identity != registration.identity() {
+                return Err(fail(
+                    target,
+                    "administrative directory identity differs from durable pair".into(),
+                ));
+            }
+            let (_, backlink) =
+                phoenix_core::git::read_worktree_registration_file(&admin.join("gitdir"))
+                    .map_err(|e| fail(target, e.to_string()))?;
+            let backlink = std::str::from_utf8(&backlink)
+                .map_err(|e| fail(target, e.to_string()))?
+                .trim_end_matches(['\r', '\n']);
+            if Path::new(backlink) != original.join(".git") {
+                return Err(fail(
+                    target,
+                    "administrative backlink differs from durable checkout pair".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn locked_targets(
+        &self,
+    ) -> impl Iterator<Item = (&ManagedCloseTarget, &Path, &RepositoryMutationLock)> {
+        // `acquire` populates `locks` from exactly these immutable repository keys.
+        self.roots
+            .iter()
+            .map(|(target, repository)| (target, repository.as_path(), &self.locks[repository]))
+    }
+
+    #[cfg(test)]
+    fn fresh_retirement_witnesses(&self) -> Result<Vec<FreshManagedRetirementWitness>, Blocker> {
+        self.locked_targets()
+            .map(|(target, _, lock)| {
+                let original = Path::new(&target.witness.destination);
+                let fail = |detail: String| {
+                    managed_target_blocker(target.scope.as_str(), original, detail)
+                };
+                validate_project_managed_retirement_target(lock, &target.witness).map_err(&fail)?;
+                let worktree = worktree_target(target.scope.as_str(), original)?;
+                if super::path_exists(&worktree.retirement).map_err(|e| fail(e.to_string()))? {
+                    return Err(fail("managed retirement path is occupied".into()));
+                }
+                let admin = worktree
+                    .admin_dir
+                    .ok_or_else(|| fail("managed registration is missing".into()))?;
+                let metadata =
+                    std::fs::symlink_metadata(&admin).map_err(|e| fail(e.to_string()))?;
+                if !metadata.file_type().is_dir() {
+                    return Err(fail("managed registration is not a directory".into()));
+                }
+                let identity = phoenix_db::project_root_capture::DirectoryIdentity::observe(&admin)
+                    .map_err(|e| fail(e.to_string()))?;
+                let (_, backlink) =
+                    phoenix_core::git::read_worktree_registration_file(&admin.join("gitdir"))
+                        .map_err(|e| fail(e.to_string()))?;
+                let backlink = std::str::from_utf8(&backlink)
+                    .map_err(|e| fail(e.to_string()))?
+                    .trim_end_matches(['\r', '\n']);
+                if Path::new(backlink) != original.join(".git") {
+                    return Err(fail("managed registration backlink changed".into()));
+                }
+                Ok(FreshManagedRetirementWitness {
+                    scope: target.scope.clone(),
+                    ordinal: target.ordinal,
+                    root: target.witness.clone(),
+                    guard: worktree.retirement,
+                    admin,
+                    admin_identity: identity,
+                    backlink: backlink.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    fn retirement_blockers(&self) -> Vec<Blocker> {
+        self.locked_targets().map(|(target, _, _)| {
+            managed_target_blocker(
+                target.scope.as_str(),
+                Path::new(&target.witness.destination),
+                format!("managed root ordinal {} cannot be retired safely: physical identity is not protected at the move/delete boundary", target.ordinal),
+            )
+        }).collect()
     }
 }
 
@@ -485,10 +977,29 @@ fn registration_naming(original: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn require_fixture_scope_exclusion() -> Result<(), CloseError> {
+    Err(CloseError::Storage(
+        "fixture scope exclusion is not established".into(),
+    ))
+}
+
+fn fixture_teardown_report(
+    outcome: BashRetirementOutcome,
+) -> Result<phoenix_tools::bash::registry::CascadeBashReport, ()> {
+    match outcome {
+        BashRetirementOutcome::Retired(report) | BashRetirementOutcome::AbsenceVerified(report) => {
+            Ok(report)
+        }
+        BashRetirementOutcome::StaleGeneration(_) => Err(()),
+    }
+}
+
 struct HostProcesses {
     runtime: Arc<RuntimeManager>,
     handle: tokio::runtime::Handle,
     scopes: Vec<ScopeExecution>,
+    fixture_retirement: bool,
     stopped: Mutex<Vec<(ResourceScopeKey, Option<BashTeardownGeneration>)>>,
 }
 
@@ -545,17 +1056,43 @@ impl HostProcesses {
         let runtime = &self.runtime;
         let mut failures = Vec::new();
         for scope in &self.scopes {
-            let bash = crate::tools::bash::registry::cascade_bash_on_delete(
-                runtime.bash_handles(),
-                &scope.key,
-                &scope.actor,
-                None,
-            )
-            .await;
-            self.stopped
-                .lock()
-                .expect("Close stop record poisoned")
-                .push((scope.key.clone(), bash.teardown_generation));
+            let bash = if self.fixture_retirement {
+                let Some(fence) = runtime.bash_handles().try_begin_teardown(&scope.key).await
+                else {
+                    return Err(format!(
+                        "bash in {}: another retirement already owns admission",
+                        scope.key
+                    ));
+                };
+                let generation = fence.generation();
+                self.stopped
+                    .lock()
+                    .expect("Close stop record poisoned")
+                    .push((scope.key.clone(), Some(generation)));
+                let outcome = runtime.bash_handles().complete_teardown(&fence).await;
+                match fixture_teardown_report(outcome) {
+                    Ok(report) => report,
+                    Err(()) => {
+                        return Err(format!(
+                            "bash in {}: fixture teardown fence was superseded",
+                            scope.key
+                        ));
+                    }
+                }
+            } else {
+                let bash = crate::tools::bash::registry::cascade_bash_on_delete(
+                    runtime.bash_handles(),
+                    &scope.key,
+                    &scope.actor,
+                    None,
+                )
+                .await;
+                self.stopped
+                    .lock()
+                    .expect("Close stop record poisoned")
+                    .push((scope.key.clone(), bash.teardown_generation));
+                bash
+            };
             if bash.has_failures() {
                 failures.push(format!(
                     "bash in {}: {:?} {:?}",
@@ -593,6 +1130,22 @@ impl HostProcesses {
             Ok(())
         } else {
             Err(failures.join("; "))
+        }
+    }
+
+    /// Fixture admission is reopened only for bash generations recorded by this attempt.
+    /// Tmux exposes no attempt-owned fence token here, so that fence remains closed.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    async fn reopen_bash_admission_after_fixture_pre_effect(&self) {
+        let stopped =
+            std::mem::take(&mut *self.stopped.lock().expect("Close stop record poisoned"));
+        for (key, generation) in stopped {
+            if let Some(generation) = generation {
+                self.runtime
+                    .bash_handles()
+                    .reopen_spawn_admission(&key, generation)
+                    .await;
+            }
         }
     }
 
@@ -681,6 +1234,11 @@ fn publish_archived(broadcasters: Vec<crate::runtime::SseBroadcaster>) {
         });
     }
 }
+
+// No effect API exists in production or on platforms without exclusive rename.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "host_fixture_retirement.rs"]
+mod fixture_retirement;
 
 #[cfg(test)]
 #[path = "host_tests.rs"]

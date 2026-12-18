@@ -34,6 +34,9 @@ pub use handle::{exact_stop_supported, BashLaunchIdentity, BASH_LAUNCH_UUID_ENV_
 pub use operations::native_launcher_available;
 pub use operations::{stop_exact_handle_for_scope, BashError};
 pub use reaper::{install_reaper, shutdown_kill_tree, shutdown_kill_tree_until};
+#[cfg(feature = "test-support")]
+pub use registry::BashAdmissionProbe;
+
 pub use registry::{
     BashHandleError, BashHandleRegistry, BashLifecycleEvent, BashLifecyclePhase, BashLifecycleSink,
     BashTerminalEffect, ResourceScopeKeyHandles,

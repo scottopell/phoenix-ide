@@ -31,6 +31,8 @@ mod question_resolutions;
 mod retire_commission_review;
 mod settle_historical_continuation;
 
+mod project_composition_environment;
+
 mod drop_close_attempts;
 
 #[cfg(test)]
@@ -1099,6 +1101,56 @@ const MIGRATIONS: &[Migration] = &[
         version: 209,
         name: "mcp_oauth_grant_lineage",
         sql: include_str!("migrations/mcp_oauth_grant_lineage.sql"),
+    },
+    Migration {
+        version: 210,
+        name: "named_project_blueprints",
+        sql: include_str!("migrations/named_project_blueprints.sql"),
+    },
+    Migration {
+        version: 211,
+        name: "product_creation_project_capture",
+        sql: include_str!("migrations/product_creation_project_capture.sql"),
+    },
+    Migration {
+        version: 212,
+        name: "project_workspace_plans",
+        sql: include_str!("migrations/project_workspace_plans.sql"),
+    },
+    Migration {
+        version: 213,
+        name: "project_workspace_composition_authority",
+        sql: include_str!("migrations/project_workspace_composition_authority.sql"),
+    },
+    Migration {
+        version: 214,
+        name: "project_workspace_composition_cleanup_intent",
+        sql: include_str!("migrations/project_workspace_composition_cleanup_intent.sql"),
+    },
+    Migration {
+        version: 215,
+        name: "project_composition_parent_binding",
+        sql: include_str!("migrations/project_composition_parent_binding.sql"),
+    },
+    Migration {
+        version: 216,
+        name: "project_composition_no_stage_cleanup",
+        sql: include_str!("migrations/project_composition_no_stage_cleanup.sql"),
+    },
+    Migration {
+        version: 217,
+        name: "project_composition_link_receipts",
+        sql: include_str!("migrations/project_composition_link_receipts.sql"),
+    },
+    Migration {
+        version: 218,
+        name: "project_composition_work_scope_environment",
+        sql: include_str!("migrations/project_composition_work_scope_environment.sql"),
+    },
+    Migration {
+        version: 219,
+        name: "project_managed_registration_witness",
+        sql: include_str!("migrations/project_managed_registration_witness.sql"),
     },
 ];
 
@@ -13053,6 +13105,11 @@ async fn apply_pending_migration(
         return Ok(());
     }
 
+    if migration.version == 218 {
+        project_composition_environment::run(pool, migration).await?;
+        return Ok(());
+    }
+
     if migration.version == 181 {
         native_close_retry_dispatch::run(pool, migration).await?;
         return Ok(());
@@ -17593,7 +17650,92 @@ pub(crate) mod tests {
         .is_err());
     }
 
+    #[tokio::test]
+    async fn main_209_populated_database_upgrades_through_project_migrations() {
+        let db = crate::Database::open_in_memory_prefix_for_test(209)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO product_conversations (id, kind) VALUES ('synthetic-coordinator', 'coordinator')")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO coordinator_identities (name, product_conversation_id) VALUES ('synthetic', 'synthetic-coordinator')")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE ember_topic_settings SET mode=1, revision=7 WHERE singleton=1")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO mcp_oauth_tokens (server_name, resource_uri, scopes, access_token, expires_at, grant_id) VALUES ('synthetic', 'https://example.invalid', 'read', 'synthetic', 42, zeroblob(16))").execute(db.pool()).await.unwrap();
+        run_through_for_test(db.pool(), 219).await.unwrap();
+        let coordinator: String = sqlx::query_scalar(
+            "SELECT product_conversation_id FROM coordinator_identities WHERE name='synthetic'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(coordinator, "synthetic-coordinator");
+        let settings: (i64, i64) =
+            sqlx::query_as("SELECT mode, revision FROM ember_topic_settings WHERE singleton=1")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(settings, (1, 7));
+        let token: String = sqlx::query_scalar(
+            "SELECT access_token FROM mcp_oauth_tokens WHERE server_name='synthetic'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(token, "synthetic");
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM _migrations WHERE version BETWEEN 207 AND 219 ORDER BY version",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(names.len(), 13);
+        assert_eq!(names[0], "named_coordinators");
+        assert_eq!(names[1], "ember_topic_shadow_recap");
+        assert_eq!(names[2], "mcp_oauth_grant_lineage");
+        assert_eq!(names[3], "named_project_blueprints");
+        assert_eq!(names[12], "project_managed_registration_witness");
+        let violations = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert!(violations.is_empty());
+        assert_eq!(run_through_for_test(db.pool(), 219).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn migration_214_adds_durable_project_composition_cleanup_state() {
+        let db = crate::Database::open_in_memory_prefix_for_test(213)
+            .await
+            .unwrap();
+        assert_eq!(run_through_for_test(db.pool(), 214).await.unwrap(), 1);
+
+        let columns: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT name, dflt_value FROM pragma_table_info('project_workspace_composition_stage_claims')",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        for name in ["cleanup_intent", "cleanup_completed"] {
+            assert!(columns
+                .iter()
+                .any(|(column, default)| column == name && default.as_deref() == Some("0")));
+        }
+    }
+
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (219, "project_managed_registration_witness"),
+        (218, "project_composition_work_scope_environment"),
+        (217, "project_composition_link_receipts"),
+        (216, "project_composition_no_stage_cleanup"),
+        (215, "project_composition_parent_binding"),
+        (214, "project_workspace_composition_cleanup_intent"),
+        (213, "project_workspace_composition_authority"),
+        (212, "project_workspace_plans"),
+        (211, "product_creation_project_capture"),
+        (210, "named_project_blueprints"),
         (209, "mcp_oauth_grant_lineage"),
         (208, "ember_topic_shadow_recap"),
         (207, "named_coordinators"),

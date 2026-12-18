@@ -4,6 +4,7 @@ import { Ellipsis } from 'lucide-react';
 import { useLocation, useParams } from 'react-router-dom';
 import { decodedRouteReference } from '../transcriptReference';
 import { ConversationNavStack } from '../components/ConversationNavStack';
+import { PrivateProjectMembershipView } from '../components/Projects/PrivateProjectMembershipView';
 import { ChainWorkIdentityBlock } from '../components/ChainWorkIdentityBlock';
 import { AutomaticContinuationControl } from '../components/AutomaticContinuationControl';
 import { PendingContinuationOpening } from '../components/PendingContinuationOpening';
@@ -1702,6 +1703,9 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
         messages={messages}
         recallDisabled={!liveControlsEnabled}
       />}
+      {ordinarySnapshot?.ordinary_lifecycle === 'open' && (
+        <PrivateProjectMembershipView key={snapshot.product_conversation_id} productConversationId={snapshot.product_conversation_id} />
+      )}
       {(readerSelection.kind === 'unavailable' || transcriptTargetExhausted) && (
         <div className="error-message" role="alert">Original source transcript unavailable.</div>
       )}

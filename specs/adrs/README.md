@@ -57,6 +57,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [379](379_native-launchd-restart-command-in-the-installed-executable.md) | Restart the launchd production service from a native command of the installed executable | Accepted; supersedes the helper location in ADR-050 | REQ-LDD-004, REQ-LDD-014 through REQ-LDD-016, REQ-LDD-036; `RestartTransaction` |
 | [378](378_qualify-astra-lineage-for-parallel-work.md) | Qualify the GPT Astra lineage for parallel Work | Accepted; partially supersedes ADR-060 and ADR-365 | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |
 | [373](373_coordinators-review-task-proposals-through-guarded-inspect-and-decide-actions.md) | Coordinators review task proposals through guarded inspect and decide actions | Accepted; supersedes 287 | REQ-TAT-001–007, REQ-BW-001–005, REQ-FED-031 |
+| [388](388_project-composition-publishes-ordered-roots-and-close-preserves-composition.md) | Project composition publishes ordered roots; Close preserves the composition | Accepted | REQ-CCR-016, REQ-WL-002/002b |
 | [293](293_native-close-requires-positive-external-writer-evidence.md) | Require positive external writer evidence to block admitted native physical Close on a process | Accepted | REQ-WL-002e |
 | [294](294_defer-browser-tools-with-a-discoverable-names-hint.md) | Defer browser tools, and name deferred tools where the model cannot see them | Accepted | REQ-LLM-004n, REQ-LLM-004o, REQ-AUQ-008 |
 | [295](295_unpadded-read-file-line-numbers.md) | Number read_file lines without padding | Accepted | read_file output |
@@ -593,3 +594,17 @@ The Coordinator's decision tool puts feedback only in a closed request-changes b
 Ember’s opt-in recap uses a separate disposable topic index, exact cited evidence and durable source-bound feedback without changing chat or tracking: [382](382_ember-recap-is-a-separate-opt-in-index.md), implementing REQ-ETR-001–006.
 
 The opt-in local MCP broker pins a saved OAuth grant per client and exposes only approved read tools through a separate Unix socket: [383](383_bind-local-mcp-capabilities-to-saved-grants.md), implementing REQ-MCPB-001–007 and affecting REQ-MCP-012/013.
+
+
+Fresh multi-root Projects install a Phoenix-runtime-owned composition directory from a private stage only after an exact stage-checkpoint claim CAS; this is crash-safe ownership bookkeeping, not a security boundary or isolation from trusted host writers: [384](384_project-composition-install-authority-is-claim-cas.md), affecting REQ-CCR-001, REQ-CCR-003 and REQ-CCR-013.
+
+
+The successor decision retains claim-CAS install authority and defines exact private installation and cancellation cleanup under one destination lock; the composition created by this lifecycle remains unexposed before publication (without restricting other shared roots), ordinary Close has no composition cleanup role, and same-UID hostile processes are outside the isolation boundary: [385](385_private-project-composition-install-and-cleanup.md), superseding ADR-384 and affecting REQ-CCR-001, REQ-CCR-003, and REQ-CCR-016.
+
+
+A singleton durable reservation binds the instance-owned Project composition parent before directory creation; interrupted or mismatched bindings fail closed, and identity checks are replacement detection rather than same-UID security: [386](386_instance-composition-parent-reservation-is-durable-and-fail-closed.md), affecting REQ-CCR-001.
+
+
+Composition-parent bootstrap failure does not block unrelated startup or legacy/single-root creation; new compositions require a verified ready parent, while existing authority remains bound to its persisted parent identity. Cancellation with no recorded stage has a separate locked absence-proof completion and performs no deletion: [387](387_composition-bootstrap-recovery-and-no-stage-cleanup.md), implementing REQ-CCR-016 and refining ADR-385/381.
+
+A multi-root composition is built under its destination lock with live-claim authorization, exact persisted exposure paths, safe partial replay, and a publication transaction registering all managed WorkScopes; Close follows the staged inspection/move/recheck/retry procedure and preserves shared roots and the published composition: [388](388_project-composition-publishes-ordered-roots-and-close-preserves-composition.md), refining ADR-385 and implementing REQ-CCR-016 with REQ-WL-002/002b.

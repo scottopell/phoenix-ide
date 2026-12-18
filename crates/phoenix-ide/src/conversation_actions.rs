@@ -17,6 +17,114 @@ use crate::db::{
 };
 use crate::runtime::{AdmittedOperation, RuntimeManager};
 
+/// Internal-only entry point; Project jobs remain unavailable to public creation surfaces.
+#[allow(dead_code)]
+pub(crate) async fn accept_project_creation(
+    db: &crate::db::Database,
+    request_id: &str,
+    project_id: &str,
+    intent: &ProductCreationIntent,
+) -> Result<ProductCreationAcceptOutcome, DbError> {
+    use crate::db::project_root_capture::RootCapture;
+    use crate::db::ProjectCreationCapture;
+
+    if db.get_product_creation_job(request_id).await?.is_some() {
+        return db
+            .accept_project_product_creation(
+                request_id,
+                &ProjectCreationCapture::replay(project_id.to_owned()),
+                |_| Ok(intent.clone()),
+            )
+            .await;
+    }
+    let blueprint = db.get_project_blueprint(project_id).await?.ok_or_else(|| {
+        DbError::ProductCreationIntentInvalid("Project is missing or archived".into())
+    })?;
+    let paths = blueprint
+        .roots
+        .iter()
+        .map(|root| std::path::PathBuf::from(&root.location))
+        .collect::<Vec<_>>();
+    let validated = RootCapture::new(&paths)
+        .map_err(|error| DbError::ProductCreationIntentInvalid(error.to_string()))?;
+    let capture = ProjectCreationCapture::from_validated_roots(project_id.to_owned(), &validated)?;
+    db.accept_project_product_creation(request_id, &capture, |_| Ok(intent.clone()))
+        .await
+}
+
+#[cfg(test)]
+pub(crate) async fn accept_private_project_create(
+    runtime: &RuntimeManager,
+    project_id: &str,
+    mut req: CreateProductConversationRequest,
+) -> Result<CreateAccepted, AppError> {
+    use crate::db::{project_root_capture::RootCapture, ProjectCreationCapture};
+
+    let owner = runtime.acquire_local_authority_pass().map_err(|()| {
+        AppError::Internal("runtime admission closed after fatal local authority loss".to_owned())
+    })?;
+    uuid::Uuid::parse_str(&req.request_id)
+        .map_err(|_| AppError::BadRequest("request_id must be a UUID".to_owned()))?;
+    let db = runtime.db();
+    let existing = db
+        .get_product_creation_job(&req.request_id)
+        .await
+        .map_err(product_creation_db_to_app)?;
+    let capture = if let Some(job) = &existing {
+        req.cwd = job.intent.cwd.clone();
+        ProjectCreationCapture::replay(project_id.to_owned())
+    } else {
+        let blueprint = db
+            .get_project_blueprint(project_id)
+            .await
+            .map_err(db_to_app)?
+            .filter(|project| !project.archived)
+            .ok_or_else(|| AppError::BadRequest("Project is missing or archived".into()))?;
+        let paths = blueprint
+            .roots
+            .iter()
+            .map(|root| std::path::PathBuf::from(&root.location))
+            .collect::<Vec<_>>();
+        req.cwd = blueprint
+            .roots
+            .first()
+            .ok_or_else(|| AppError::BadRequest("Project has no roots".into()))?
+            .location
+            .clone();
+        let roots =
+            RootCapture::new(&paths).map_err(|error| AppError::BadRequest(error.to_string()))?;
+        ProjectCreationCapture::from_validated_roots(project_id.to_owned(), &roots)
+            .map_err(product_creation_db_to_app)?
+    };
+    let cwd_preparation = if existing.is_some() {
+        CreationCwdPreparation {
+            new: Err("creation receipt disappeared during acceptance".into()),
+            replay: Ok(req.cwd.clone()),
+        }
+    } else {
+        prepare_new_creation_cwd(runtime, &req, false, validate_new_creation_cwd).await?
+    };
+    let instance_id = db.instance_id().await.map_err(db_to_app)?;
+    let result = db
+        .accept_project_product_creation_classified(&req.request_id, &capture, |resolution| {
+            resolve_intent(
+                runtime,
+                &req,
+                &CreateSource::UserApi,
+                instance_id,
+                resolution,
+                &cwd_preparation,
+            )
+        })
+        .await;
+    let outcome = LocalAuthorityPass::new(owner).complete(
+        result,
+        product_creation_db_to_app,
+        local_authority_unclassified,
+    )?;
+    finish_create_acceptance(runtime, outcome)
+}
+
 fn normalized_product_conversation_title(
     title: &str,
 ) -> Result<NormalizedConversationTitle, AppError> {

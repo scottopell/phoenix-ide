@@ -837,19 +837,26 @@ function applyResolutionOpts(params: URLSearchParams, opts?: ProductCreationReso
   params.set('kind', opts?.kind ?? 'direct');
 }
 
-export interface CreateProductConversationRequest {
+interface ProductCreationCommonRequest {
   request_id: string;
-  cwd: string;
   objective: string;
   model: string;
   effort?: ModelEffort | null;
-  /** Sent only when overriding the model's routing default plan. */
-  access_plan?: string;
-  /** Sent only for `use_this_checkout`; omission means `managed_worktree`. */
-  workspace?: ProductCreationWorkspace;
   llm_language?: string | null;
-  images?: ImageData[];
 }
+
+export type CreateProductConversationRequest = ProductCreationCommonRequest & (
+  | {
+    project_id?: never;
+    cwd: string;
+    /** Sent only when overriding the model's routing default plan. */
+    access_plan?: string;
+    /** Sent only for `use_this_checkout`; omission means `managed_worktree`. */
+    workspace?: ProductCreationWorkspace;
+    images?: ImageData[];
+  }
+  | { project_id: string; cwd?: never; access_plan?: never; workspace?: never; images?: never }
+);
 
 export type CreateProductConversationResponse = ProductConversationCreateAcceptedResponse;
 
@@ -1836,10 +1843,14 @@ export const api = {
   async createProductConversation(
     request: CreateProductConversationRequest,
   ): Promise<CreateProductConversationResponse> {
-    const resp = await fetch('/api/product-conversations/new', {
+    const { project_id, ...body } = request;
+    const path = project_id === undefined
+      ? '/api/product-conversations/new'
+      : `/api/private-projects/${encodeURIComponent(project_id)}/conversations`;
+    const resp = await fetch(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
+      body: JSON.stringify(body),
     });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({})) as { error?: string; error_type?: string };

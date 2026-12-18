@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 pub(crate) use host::tests::accept_live_turn;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use host::tests::{FixtureBashCheckpoints, FixtureBashSeal};
 pub(crate) use host::{closed_message, CloseError, CloseResult};
 pub(crate) use inspect::inspect_worktree;
 

@@ -26,6 +26,8 @@ mod installation_ownership;
 pub(crate) mod lifecycle_handlers;
 mod local_reveal;
 pub(crate) mod pr_monitoring;
+#[cfg(test)]
+mod private_projects;
 mod process_sample;
 pub(crate) mod product_conversations;
 mod release_updates;
