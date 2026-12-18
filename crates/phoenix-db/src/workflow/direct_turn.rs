@@ -2511,17 +2511,7 @@ impl WorkflowRepository {
                 .bind(expected_conversation_id(evidence))
                 .fetch_one(&mut *tx)
                 .await?;
-        let row = sqlx::query(
-            "SELECT turn_id, expected_generation, terminal_kind, terminal_reason, cancellation_source,
-                    target_state, target_state_updated_at_us, response_message_id
-             FROM direct_turn_terminal_obligations WHERE turn_id = ?1",
-        )
-        .bind(to_i64(expected.turn_id.0, "turn_id")?)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let obligation = row
-            .map(|row| parse_terminal_obligation_row(&row))
-            .transpose()?;
+        let obligation = load_terminal_obligation_for_turn_tx(&mut tx, expected.turn_id).await?;
         let settled_row = sqlx::query(
             "SELECT t.generation, t.terminal_kind, t.terminal_reason, t.cancellation_source, t.owns_conversation,
                     c.state, c.state_updated_at, c.transcript_generation
@@ -2858,6 +2848,19 @@ impl WorkflowRepository {
             .await?;
             return Ok(step);
         }
+        let obligation = load_terminal_obligation_for_turn_tx(&mut tx.tx, turn_id).await?;
+        if obligation.is_some_and(|obligation| {
+            obligation.expected_generation != expected_generation
+                || obligation.terminal != terminal
+                || !input
+                    .projection
+                    .as_ref()
+                    .is_some_and(|projection| projections_match(projection, &obligation.projection))
+        }) {
+            return Err(DbError::Serialization(
+                "direct-turn settlement conflicts with established terminal obligation".to_string(),
+            ));
+        }
         let (terminal_kind, reason) = terminal_sql(&terminal);
         let next_generation = expected_generation.saturating_add(1);
         let snapshot = direct_turn_profile::DirectTurnSnapshot { turn_id: turn_id.0 };
@@ -2897,22 +2900,6 @@ impl WorkflowRepository {
             return Err(conflict(TurnConflict::StaleGeneration {
                 actual: turn.generation,
             }));
-        }
-        if input.projection.is_none() {
-            let obligation_exists: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(
-                    SELECT 1 FROM direct_turn_terminal_obligations WHERE turn_id = ?1
-                 )",
-            )
-            .bind(to_i64(turn_id.0, "turn_id")?)
-            .fetch_one(&mut *tx.tx)
-            .await?;
-            if obligation_exists != 0 {
-                return Err(DbError::Serialization(
-                    "projection-less terminalization cannot consume an established obligation"
-                        .to_string(),
-                ));
-            }
         }
         let updated = sqlx::query(
             "UPDATE durable_turns
@@ -3280,6 +3267,21 @@ fn canonical_message_id_for_turn(
     ))
 }
 
+async fn load_terminal_obligation_for_turn_tx(
+    tx: &mut sqlx::SqliteConnection,
+    turn_id: TurnAuthorityId,
+) -> DbResult<Option<DirectTurnTerminalObligation>> {
+    let row = sqlx::query(
+        "SELECT turn_id, expected_generation, terminal_kind, terminal_reason, cancellation_source,
+                target_state, target_state_updated_at_us, response_message_id
+         FROM direct_turn_terminal_obligations WHERE turn_id = ?1",
+    )
+    .bind(to_i64(turn_id.0, "turn_id")?)
+    .fetch_optional(tx)
+    .await?;
+    row.as_ref().map(parse_terminal_obligation_row).transpose()
+}
+
 async fn persist_terminal_obligation_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     input: &DirectTurnTerminalObligationInput,
@@ -3319,20 +3321,11 @@ async fn persist_terminal_obligation_tx(
     .execute(&mut **tx)
     .await?;
     if updated.rows_affected() != 1 {
-        let row = sqlx::query(
-            "SELECT turn_id, expected_generation, terminal_kind, terminal_reason, cancellation_source,
-                    target_state, target_state_updated_at_us, response_message_id
-             FROM direct_turn_terminal_obligations WHERE turn_id = ?1",
-        )
-        .bind(to_i64(input.turn_id.0, "turn_id")?)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some(existing) = row else {
+        let Some(existing) = load_terminal_obligation_for_turn_tx(tx, input.turn_id).await? else {
             return Err(conflict(TurnConflict::StaleGeneration {
                 actual: input.expected_generation,
             }));
         };
-        let existing = parse_terminal_obligation_row(&existing)?;
         if existing.expected_generation != input.expected_generation
             || existing.terminal != input.terminal
             || !projections_match(&existing.projection, &input.projection)
@@ -7772,6 +7765,108 @@ mod tests {
             workflow_status_version_generation_transition_count(&repo, workflow_id).await,
             ("Failed".to_string(), 2, 1, 2)
         );
+    }
+
+    #[tokio::test]
+    async fn competing_projected_settlement_cannot_consume_sourced_stop_obligation() {
+        use phoenix_workflow::CancellationSource;
+
+        let repo = repo().await;
+        let (turn_id, workflow_id) = created_turn(&repo, "protected-stop", 14).await;
+        let source = CancellationSource::OwnerAuthenticatedStop;
+        let terminal = TurnTerminal::CancelledWithSource { source };
+        let projection = PersistedConversationProjection {
+            state: ConvState::Idle,
+            state_updated_at: phoenix_time::utc_now(),
+        };
+        repo.persist_terminal_obligation(&DirectTurnTerminalObligationInput {
+            turn_id,
+            expected_generation: 0,
+            terminal: terminal.clone(),
+            projection: projection.clone(),
+            response_message_id: None,
+        })
+        .await
+        .unwrap();
+        let before = workflow_status_version_generation_transition_count(&repo, workflow_id).await;
+        let conversation = ConversationAuthority("conv-a".into());
+        let matching = TurnCommand::CancelWithSource {
+            turn_id,
+            expected_generation: 0,
+            source,
+        };
+        for (command, projection) in [
+            (
+                TurnCommand::Complete {
+                    turn_id,
+                    expected_generation: 0,
+                },
+                Some(projection.clone()),
+            ),
+            (
+                TurnCommand::CancelWithSource {
+                    turn_id,
+                    expected_generation: 0,
+                    source: CancellationSource::OwnerChannelStop,
+                },
+                Some(projection.clone()),
+            ),
+            (matching.clone(), None),
+            (
+                matching.clone(),
+                Some(PersistedConversationProjection {
+                    state: projection.state.clone(),
+                    state_updated_at: projection.state_updated_at + chrono::Duration::seconds(1),
+                }),
+            ),
+        ] {
+            let result = repo
+                .terminalize_authoritative_turn(&TerminalizeAuthoritativeTurnInput {
+                    command,
+                    projection,
+                    provider_replay_settlement:
+                        phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
+                })
+                .await;
+            assert!(
+                matches!(result, Err(DbError::Serialization(message)) if message.contains("conflicts with established terminal obligation"))
+            );
+            assert_eq!(
+                workflow_status_version_generation_transition_count(&repo, workflow_id).await,
+                before
+            );
+        }
+        let owed = repo
+            .load_active_terminal_obligation(&conversation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owed.turn_id, turn_id);
+        assert_eq!(owed.terminal, terminal);
+        assert_eq!(owed.expected_generation, 0);
+        assert!(projections_match(&owed.projection, &projection));
+        let result = repo
+            .terminalize_authoritative_turn(&TerminalizeAuthoritativeTurnInput {
+                command: matching,
+                projection: Some(owed.projection.clone()),
+                provider_replay_settlement:
+                    phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcome, TurnOutcome::Terminal { terminal: actual, generation: 1, .. } if actual == terminal)
+        );
+        assert_eq!(
+            repo.probe_terminal_projection(&owed).await.unwrap(),
+            TerminalProjectionProbe::Current
+        );
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM direct_turn_terminal_obligations")
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
     }
 
     #[tokio::test]

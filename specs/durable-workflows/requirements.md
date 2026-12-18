@@ -568,6 +568,10 @@ WHEN a completed provider result has not yet committed its terminal-obligation r
 THE SYSTEM SHALL retain the exact process-owned response transition and SHALL NOT replace it with database reconstruction
 AND after the terminal-obligation record commits, bounded settlement retry exhaustion SHALL actively rematerialize the owning runtime from that durable record without requiring client or SSE activity.
 
+WHEN terminal settlement encounters a committed terminal obligation for the turn
+THE SYSTEM SHALL consume the obligation only if the settlement matches its generation, terminal outcome (including cancellation source), and conversation projection
+AND SHALL reject a conflicting settlement without applying terminal effects.
+
 ### REQ-DWF-CHAT-016: Active Direct Turn Is the Restart Baton
 
 WHEN startup finds a materialized runtime direct turn that still owns its conversation
