@@ -615,6 +615,7 @@ try {
   assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');
   console.log(JSON.stringify({
     projectId, rejectedName, memberId, requestId, exchangeMemberId, exchangeRequestId,
+    archivedAttemptRequestId: staleDraft.requestId,
     slug: second.published.slug, runtimeId: second.runtimeId,
     messageId: secondExchange.messageId, assistantMessageId: secondExchange.assistantMessageId,
     userSequence: secondExchange.userSequence, assistantSequence: secondExchange.assistantSequence,

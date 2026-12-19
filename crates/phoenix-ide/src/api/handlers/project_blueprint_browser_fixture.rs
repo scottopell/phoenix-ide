@@ -1368,6 +1368,21 @@ async fn project_blueprint_real_browser() {
         let cwd = std::path::Path::new(&conversation.cwd);
         let managed = std::fs::canonicalize(cwd.join("0-managed")).unwrap();
         assert_ne!(managed, std::fs::canonicalize(&git).unwrap());
+        let source_identity = crate::project_root_observation::checkout_identity(&git).unwrap();
+        let managed_identity =
+            crate::project_root_observation::checkout_identity(&managed).unwrap();
+        assert_eq!(managed_identity.common_dir, source_identity.common_dir);
+        assert!(phoenix_core::git::observe_linked_worktree_fingerprint(&managed).is_some());
+        let pin: String = sqlx::query_scalar("SELECT exact_checkout_oid FROM product_creation_project_root_starts WHERE request_id=?1 AND ordinal=0")
+            .bind(request).fetch_one(db.pool()).await.unwrap();
+        let head = phoenix_core::git::test_command(&[])
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&managed)
+            .output()
+            .unwrap();
+        assert!(head.status.success());
+        assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), pin);
+        assert_eq!(std::fs::read(managed.join("keep")).unwrap(), b"git-content");
         managed_paths.push(managed);
         assert_eq!(
             std::fs::canonicalize(cwd.join("1-shared")).unwrap(),
@@ -1385,6 +1400,16 @@ async fn project_blueprint_real_browser() {
         assert_eq!(count, 2);
     }
     assert_ne!(managed_paths[0], managed_paths[1]);
+    let refused: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM product_creation_jobs WHERE request_id=?1")
+            .bind(receipt["archivedAttemptRequestId"].as_str().unwrap())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        refused, 0,
+        "archived Project must not accept the attempted request"
+    );
     let accepted_members: i64 =
         sqlx::query_scalar("SELECT count(*) FROM product_creation_projects WHERE project_id=?1")
             .bind(id)
