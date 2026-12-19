@@ -290,12 +290,15 @@ try {
   assert.deepEqual(await postAcceptEdit.json(), { id: projectId, name, roots });
   await assertSavedView(editor, roots);
 
-  // Replay the exact accepted request through the authenticated browser context, not a second UI click with a new UUID.
-  const replayed = await context.request.post(memberPath, {
-    data: accepted.request().postDataJSON(), maxRedirects: 0, timeout: 5000,
-  });
-  assert.equal(replayed.status(), 202, 'identical request replays acceptance after a blueprint edit');
-  assert.deepEqual(await replayed.json(), acceptedMember, 'replay keeps the reserved identity and original capture');
+  // Replay from the authenticated same-origin page without generating a new UUID.
+  const replayed = await editor.evaluate(async ({ path, data }) => {
+    const response = await fetch(path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+    });
+    return { status: response.status, body: await response.json() };
+  }, { path: memberPath, data: accepted.request().postDataJSON() });
+  assert.equal(replayed.status, 202, 'identical request replays acceptance after a blueprint edit');
+  assert.deepEqual(replayed.body, acceptedMember, 'replay keeps the reserved identity and original capture');
 
   const staleMemberView = await newPage();
   const [memberRead] = await Promise.all([
