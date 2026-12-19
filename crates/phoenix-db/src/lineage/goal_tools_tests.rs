@@ -17,16 +17,21 @@ async fn seed_legacy_goal(db: &Database) -> String {
     owner
 }
 
-async fn seed_real_145_receipt(db: &Database, owner: &str, coordinator: &crate::Conversation) -> String {
+async fn seed_real_145_receipt(
+    db: &Database,
+    owner: &str,
+    coordinator_id: &str,
+    product_id: &str,
+) -> String {
     sqlx::query("INSERT INTO workflows(workflow_id,profile_kind,profile_version,runtime_acceptance_enabled,external_acceptance_enabled,version,generation,status,snapshot_codec_family,snapshot_codec_version,snapshot_payload,created_at,updated_at) VALUES (1,'direct_turn',1,0,1,1,0,'Active','direct_turn.snapshot',1,X'01',1,1)")
         .execute(db.pool()).await.unwrap();
     sqlx::query("INSERT INTO durable_turns(turn_id,workflow_id,conversation_id,client_turn_key,prepared_fingerprint,prepared_payload,disposition,generation,owns_conversation,origin_kind,canonical_message_id,materialized) VALUES (1,1,?,'migration-turn','migration-fingerprint',X'01','Runtime',0,1,'user_api',NULL,0)")
-        .bind(&coordinator.id).execute(db.pool()).await.unwrap();
+        .bind(coordinator_id).execute(db.pool()).await.unwrap();
     sqlx::query("INSERT INTO messages(message_id,conversation_id,sequence_id,message_type,content,created_at) VALUES ('migration-agent',?,1,'agent','{}','2026-10-31T00:00:00Z')")
-        .bind(&coordinator.id).execute(db.pool()).await.unwrap();
-    let source = coordinator.product_conversation_id.to_string();
+        .bind(coordinator_id).execute(db.pool()).await.unwrap();
+    let source = product_id.to_string();
     sqlx::query("INSERT INTO conversation_goal_actors(actor_id,owner_id,kind,source_product_id,transcript_id,workflow_id,turn_id,message_id,tool_use_id) VALUES (2,?,'coordinator',?,?,1,1,'migration-agent','migration-tool')")
-        .bind(owner).bind(&source).bind(&coordinator.id).execute(db.pool()).await.unwrap();
+        .bind(owner).bind(&source).bind(coordinator_id).execute(db.pool()).await.unwrap();
     let has_source_kind: bool = sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1 FROM pragma_table_info('conversation_goal_preparations')
@@ -43,7 +48,7 @@ async fn seed_real_145_receipt(db: &Database, owner: &str, coordinator: &crate::
     };
     sqlx::query(preparation_insert)
         .bind(owner)
-        .bind(&coordinator.id)
+        .bind(coordinator_id)
         .bind(&source)
         .execute(db.pool())
         .await
@@ -155,7 +160,15 @@ async fn assert_canonical_goal_tools_prefix_upgrades_reopens_and_remains_idempot
     let owner = seed_legacy_goal(&db).await;
     let source = if through >= 145 {
         let ember = crate::migrations::tests::seed_legacy_ember(&db).await;
-        Some(seed_real_145_receipt(&db, &owner, &ember).await)
+        Some(
+            seed_real_145_receipt(
+                &db,
+                &owner,
+                &ember.id,
+                ember.product_conversation_id.as_str(),
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -176,12 +189,11 @@ async fn assert_canonical_goal_tools_prefix_upgrades_reopens_and_remains_idempot
         expected_pending
     );
     assert_goal_rows(&db, &owner, source.is_some()).await;
-    let tail: Vec<i64> = sqlx::query_scalar(
-        "SELECT version FROM _migrations WHERE version>=143 ORDER BY version",
-    )
-    .fetch_all(db.pool())
-    .await
-    .unwrap();
+    let tail: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _migrations WHERE version>=143 ORDER BY version")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
     assert_eq!(
         tail.iter()
             .copied()
@@ -273,21 +285,66 @@ macro_rules! canonical_goal_tools_prefix_test {
     };
 }
 
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_142_upgrades_reopens_and_remains_idempotent, 142);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_143_upgrades_reopens_and_remains_idempotent, 143);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_144_upgrades_reopens_and_remains_idempotent, 144);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_145_upgrades_reopens_and_remains_idempotent, 145);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_146_upgrades_reopens_and_remains_idempotent, 146);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_147_upgrades_reopens_and_remains_idempotent, 147);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_148_upgrades_reopens_and_remains_idempotent, 148);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_149_upgrades_reopens_and_remains_idempotent, 149);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_150_upgrades_reopens_and_remains_idempotent, 150);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_151_upgrades_reopens_and_remains_idempotent, 151);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_152_upgrades_reopens_and_remains_idempotent, 152);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_153_upgrades_reopens_and_remains_idempotent, 153);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_155_upgrades_reopens_and_remains_idempotent, 155);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_156_upgrades_reopens_and_remains_idempotent, 156);
-canonical_goal_tools_prefix_test!(canonical_goal_tools_prefix_158_upgrades_reopens_and_remains_idempotent, 158);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_142_upgrades_reopens_and_remains_idempotent,
+    142
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_143_upgrades_reopens_and_remains_idempotent,
+    143
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_144_upgrades_reopens_and_remains_idempotent,
+    144
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_145_upgrades_reopens_and_remains_idempotent,
+    145
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_146_upgrades_reopens_and_remains_idempotent,
+    146
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_147_upgrades_reopens_and_remains_idempotent,
+    147
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_148_upgrades_reopens_and_remains_idempotent,
+    148
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_149_upgrades_reopens_and_remains_idempotent,
+    149
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_150_upgrades_reopens_and_remains_idempotent,
+    150
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_151_upgrades_reopens_and_remains_idempotent,
+    151
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_152_upgrades_reopens_and_remains_idempotent,
+    152
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_153_upgrades_reopens_and_remains_idempotent,
+    153
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_155_upgrades_reopens_and_remains_idempotent,
+    155
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_156_upgrades_reopens_and_remains_idempotent,
+    156
+);
+canonical_goal_tools_prefix_test!(
+    canonical_goal_tools_prefix_158_upgrades_reopens_and_remains_idempotent,
+    158
+);
 
 #[tokio::test]
 async fn fresh_goal_tools_database_applies_complete_registry() {
@@ -307,8 +364,17 @@ async fn fresh_goal_tools_database_applies_complete_registry() {
         0
     );
     let owner = seed_legacy_goal(&db).await;
-    let ember = db.get_or_create_coordinator(None, LlmLanguage::default()).await.unwrap();
-    seed_real_145_receipt(&db, &owner, &ember).await;
+    let ember = db
+        .get_or_create_coordinator(None, LlmLanguage::default())
+        .await
+        .unwrap();
+    seed_real_145_receipt(
+        &db,
+        &owner,
+        &ember.id,
+        ember.product_conversation_id.as_str(),
+    )
+    .await;
     assert_goal_rows(&db, &owner, true).await;
 }
 
@@ -351,7 +417,13 @@ async fn real_145_provenance_and_tools_retention_survive_upgrade_delete_and_reop
         1
     );
     let ember = crate::migrations::tests::seed_legacy_ember(&db).await;
-    seed_real_145_receipt(&db, &owner, &ember).await;
+    seed_real_145_receipt(
+        &db,
+        &owner,
+        &ember.id,
+        ember.product_conversation_id.as_str(),
+    )
+    .await;
     crate::migrations::run_pending_migrations(db.pool())
         .await
         .unwrap();

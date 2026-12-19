@@ -17386,7 +17386,13 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) async fn seed_legacy_ember(db: &crate::Database) -> crate::Conversation {
+    pub(crate) struct LegacyEmber {
+        pub(crate) id: String,
+        pub(crate) product_conversation_id:
+            phoenix_core::domain::product_conversation::ProductConversationId,
+    }
+
+    pub(crate) async fn seed_legacy_ember(db: &crate::Database) -> LegacyEmber {
         sqlx::raw_sql(
             "INSERT INTO product_conversations (id, kind, ordinary_lifecycle)
                  VALUES ('legacy-ember-product', 'coordinator', NULL);
@@ -17400,7 +17406,18 @@ pub(crate) mod tests {
         .execute(db.pool())
         .await
         .unwrap();
-        db.get_conversation("legacy-ember-root").await.unwrap()
+        let (id, product_id): (String, String) = sqlx::query_as(
+            "SELECT id, product_conversation_id FROM conversations WHERE id = 'legacy-ember-root'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        LegacyEmber {
+            id,
+            product_conversation_id:
+                phoenix_core::domain::product_conversation::ProductConversationId::parse(product_id)
+                    .unwrap(),
+        }
     }
 
     #[tokio::test]

@@ -1694,9 +1694,9 @@ async fn project_blueprint_real_browser() {
         .publish_prepared_project_for_qualification(&input)
         .await
         .is_err());
-    let partial: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE id=?1), (SELECT count(*) FROM work_scopes WHERE id=?2)")
-        .bind(&member_id).bind(scope.as_str()).fetch_one(restarted.pool()).await.unwrap();
-    assert_eq!(partial, (0, 0));
+    let partial: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE id=?1), (SELECT count(*) FROM work_scopes WHERE id=?2), (SELECT count(*) FROM product_conversations WHERE id=?3)")
+        .bind(&member_id).bind(scope.as_str()).bind(&product_id).fetch_one(restarted.pool()).await.unwrap();
+    assert_eq!(partial, (0, 0, 0));
     assert_eq!(
         restarted
             .get_product_creation_job(&original_request_id)
@@ -1710,16 +1710,42 @@ async fn project_blueprint_real_browser() {
         .execute(restarted.pool())
         .await
         .unwrap();
-    let ordinary_deadline = restarted.next_product_creation_deadline().await.unwrap();
-    assert!(ordinary_deadline.is_some());
+    let ordinary_deadline = restarted
+        .next_product_creation_deadline()
+        .await
+        .unwrap()
+        .expect("ordinary wake deadline");
     assert!(restarted
         .publish_prepared_project_for_qualification(&input)
         .await
         .unwrap());
+    let project_deadline: i64 = sqlx::query_scalar(
+        "SELECT delivery_retry_at_unix_micros FROM product_creation_jobs WHERE request_id = ?1",
+    )
+    .bind(&original_request_id)
+    .fetch_one(restarted.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = 1 WHERE request_id = ?1",
+    )
+    .bind(&original_request_id)
+    .execute(restarted.pool())
+    .await
+    .unwrap();
+    assert!(ordinary_deadline.timestamp_micros() > 1);
     assert_eq!(
         restarted.next_product_creation_deadline().await.unwrap(),
-        ordinary_deadline
+        Some(ordinary_deadline)
     );
+    sqlx::query(
+        "UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = ?1 WHERE request_id = ?2",
+    )
+    .bind(project_deadline)
+    .bind(&original_request_id)
+    .execute(restarted.pool())
+    .await
+    .unwrap();
     let verified = phoenix_db::Database::open(dbpath.to_str().unwrap())
         .await
         .unwrap();
