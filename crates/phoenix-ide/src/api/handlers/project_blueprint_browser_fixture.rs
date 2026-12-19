@@ -561,12 +561,17 @@ async fn publish_exchange_member(
     )
     .await
     .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
-    let mut lifecycle = state.db.pool().begin().await.map_err(fixture_db_error)?;
+    let mut lifecycle = state
+        .db
+        .pool()
+        .begin()
+        .await
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let archived = sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
         .bind(staged_id)
         .execute(&mut *lifecycle)
         .await
-        .map_err(fixture_db_error)?;
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     if archived.rows_affected() != 1 {
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -577,7 +582,7 @@ async fn publish_exchange_member(
         .bind(&claimed.job.published_product_id)
         .execute(&mut *lifecycle)
         .await
-        .map_err(fixture_db_error)?;
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     if sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
         .bind(staged_id)
         .execute(&mut *lifecycle)
@@ -589,7 +594,10 @@ async fn publish_exchange_member(
             "History member was directly unarchived",
         ));
     }
-    lifecycle.rollback().await.map_err(fixture_db_error)?;
+    lifecycle
+        .rollback()
+        .await
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     isolated
         .runtime
         .wake_published_project_qualification(finalized)
