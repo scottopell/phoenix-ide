@@ -546,7 +546,7 @@ async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, OAuthR
     response
         .json()
         .await
-        .map_err(|e| OAuthRequestError::Permanent(format!("metadata invalid JSON: {e}")))
+        .map_err(|_| OAuthRequestError::Permanent("metadata invalid JSON".into()))
 }
 
 fn origin_from_url(url: &str) -> Option<String> {
@@ -880,7 +880,7 @@ pub async fn register_client(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("dynamic client registration failed: {}", e.without_url()))?;
+        .map_err(|_| "dynamic client registration request failed".to_owned())?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!(
@@ -1047,18 +1047,20 @@ impl OAuthRequestError {
             error.without_url(),
             "OAuth request",
         ) {
-            crate::TransportError::Protocol(detail) => Self::Permanent(detail),
-            other
-            @ (crate::TransportError::Disconnected(_) | crate::TransportError::Timeout(_)) => {
-                Self::Transport(other.to_string())
+            crate::TransportError::Timeout(_) => Self::Transport("OAuth request timed out".into()),
+            crate::TransportError::Disconnected(_) => {
+                Self::Transport("OAuth request did not complete".into())
             }
-            other @ (crate::TransportError::Unauthorized { .. }
+            crate::TransportError::Protocol(_)
+            | crate::TransportError::Unauthorized { .. }
             | crate::TransportError::InsufficientScope { .. }
             | crate::TransportError::SessionExpired
             | crate::TransportError::RetryableHttp { .. }
             | crate::TransportError::Quiescence(_)
             | crate::TransportError::NotDispatched(_)
-            | crate::TransportError::Rpc { .. }) => Self::Permanent(other.to_string()),
+            | crate::TransportError::Rpc { .. } => {
+                Self::Permanent("OAuth request could not be completed under the HTTP policy".into())
+            }
         }
     }
 
@@ -1136,9 +1138,10 @@ async fn token_grant(
             "token endpoint rejected the grant (HTTP {status})"
         )));
     }
-    let doc = response
-        .json::<Value>()
-        .await
+    let body = response.bytes().await.map_err(|_| {
+        OAuthRequestError::Transport("token response body could not be read".into())
+    })?;
+    let doc: Value = serde_json::from_slice(&body)
         .map_err(|_| OAuthRequestError::Permanent("token endpoint returned invalid JSON".into()))?;
     let access_token = doc
         .get("access_token")

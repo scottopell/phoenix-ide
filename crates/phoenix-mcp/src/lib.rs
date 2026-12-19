@@ -1866,10 +1866,7 @@ async fn discover_refresh_target(
         // Without a client identity the grant can never succeed; treat as
         // a rejection so the dead token is discarded and a fresh flow
         // (which registers a client) takes over.
-        RefreshFailure::Rejected(format!(
-            "no client registration for authorization server '{}'",
-            metadata.issuer
-        ))
+        RefreshFailure::Rejected("no client registration for the authorization server".into())
     })?;
     let credentials = registration.credentials().clone();
     Ok((
@@ -2034,8 +2031,6 @@ async fn acquire_client_registration(
         oauth_rt.store().upsert_registration(&registration).await?;
         tracing::info!(
             server = %name,
-            auth_server = %metadata.issuer,
-            client_id = %registration.client_id,
             "Seeded pre-configured OAuth client (authorization server disables DCR)"
         );
         return Ok(Registration::Shared(registration));
@@ -2046,19 +2041,17 @@ async fn acquire_client_registration(
             Some(cached) if !dynamic_loopback => {
                 tracing::warn!(
                     server = %name,
-                    auth_server = %metadata.issuer,
                     "OAuth redirect base changed but the authorization server advertises no \
                      registration endpoint; reusing the existing client (its registered \
                      redirect_uri may no longer match)"
                 );
                 Ok(Registration::Shared(cached))
             }
-            _ => Err(format!(
-                "authorization server '{}' has no matching client registration for Phoenix and does not \
+            _ => Err(
+                "The authorization server has no matching client registration for Phoenix and does not \
                  advertise a registration endpoint (RFC 7591); configure a pre-registered OAuth \
-                 client for it",
-                metadata.issuer
-            )),
+                 client for it".into(),
+            ),
         };
     };
 
@@ -2075,14 +2068,11 @@ async fn acquire_client_registration(
     if cached.is_some() {
         tracing::info!(
             server = %name,
-            auth_server = %metadata.issuer,
             "Re-registered OAuth client after a redirect base change"
         );
     } else {
         tracing::info!(
             server = %name,
-            auth_server = %metadata.issuer,
-            client_id = %registration.client_id,
             "Registered OAuth client via dynamic client registration"
         );
     }
@@ -4372,7 +4362,12 @@ impl McpClientManager {
             return None;
         }
         binding.native_grant = Some(grant);
-        self.verify_native_binding(&binding).await.ok()?;
+        let actor = self.native_binding_server(&binding).await.ok()?;
+        if actor.installed_grant() != Some(grant) {
+            self.recover_pinned_binding(&binding, PinnedRecoveryStep::Refresh)
+                .await;
+            return None;
+        }
         Some(binding)
     }
 

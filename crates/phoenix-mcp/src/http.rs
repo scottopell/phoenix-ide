@@ -385,8 +385,7 @@ impl Drop for HttpTransport {
 }
 
 /// The `Authorization: Bearer` header value for an OAuth bearer cell, when one
-/// applies and currently holds a token. Shared by the request path and the
-/// server-initiated GET stream so both attach the live, rotated token.
+/// applies and currently holds a token.
 fn bearer_header(oauth_bearer: Option<&SharedBearer>) -> Option<HeaderValue> {
     token_header(oauth_bearer?.read().unwrap().as_ref()?)
 }
@@ -400,7 +399,10 @@ fn request_bearer(shared: Option<&SharedBearer>) -> Option<(OAuthBearer, HeaderV
 fn mark_rejected(shared: Option<&SharedBearer>, sent: Option<&OAuthBearer>) -> bool {
     if let (Some(shared), Some(sent)) = (shared, sent) {
         let mut installed = shared.write().unwrap();
-        if let Some(current) = installed.as_mut().filter(|current| *current == sent) {
+        if let Some(current) = installed
+            .as_mut()
+            .filter(|current| !current.rejected && *current == sent)
+        {
             current.rejected = true;
             return true;
         }
@@ -938,16 +940,18 @@ impl ServerStream {
             .get(&self.url)
             .headers(self.base_headers.clone())
             .header(ACCEPT, ACCEPT_EVENT_STREAM);
-        let (sent, header) = if let Some(guard) = &self.guard {
-            let (sent, header) = guarded_bearer(self.oauth_bearer.as_ref(), guard)
-                .await
-                .map_err(|_| {
-                    "pinned native MCP stream authorization is no longer current".to_owned()
-                })?;
-            (Some(sent), Some(header))
+        let bearer = if let Some(guard) = &self.guard {
+            Some(
+                guarded_bearer(self.oauth_bearer.as_ref(), guard)
+                    .await
+                    .map_err(|_| {
+                        "pinned native MCP stream authorization is no longer current".to_owned()
+                    })?,
+            )
         } else {
-            (None, bearer_header(self.oauth_bearer.as_ref()))
+            request_bearer(self.oauth_bearer.as_ref())
         };
+        let (sent, header) = bearer.unzip();
         if let Some(header) = header {
             builder = builder.header(AUTHORIZATION, header);
         }
@@ -964,14 +968,20 @@ impl ServerStream {
                 builder = builder.header(LAST_EVENT_ID, value);
             }
         }
-        let response = builder
-            .send()
+        let request = builder
+            .build()
+            .map_err(|e| format!("GET stream request failed: {}", e.without_url()))?;
+        let endpoint = request.url().clone();
+        let response = self
+            .client
+            .execute(request)
             .await
             .map_err(|e| format!("GET stream request failed: {}", e.without_url()))?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            && mark_rejected(self.oauth_bearer.as_ref(), sent.as_ref())
-        {
-            self.sink.on_session_reset();
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && response.url() == &endpoint {
+            let newly_rejected = mark_rejected(self.oauth_bearer.as_ref(), sent.as_ref());
+            if newly_rejected && self.guard.is_some() {
+                self.sink.on_session_reset();
+            }
         }
         Ok(response)
     }
@@ -4101,6 +4111,66 @@ mod tests {
             client_secret: None,
             token_endpoint_auth_method: "none".to_string(),
             redirect_uri: None,
+        }
+    }
+
+    #[test]
+    fn stale_bearer_rejection_does_not_reject_the_rotated_token() {
+        let sent = OAuthBearer::for_test("previous");
+        let rotated = OAuthBearer::new("replacement".into(), sent.grant_id);
+        let shared = Arc::new(std::sync::RwLock::new(Some(rotated.clone())));
+        assert!(!mark_rejected(Some(&shared), Some(&sent)));
+        assert!(!shared.read().unwrap().as_ref().unwrap().rejected);
+        assert!(mark_rejected(Some(&shared), Some(&rotated)));
+        assert!(!mark_rejected(Some(&shared), Some(&rotated)));
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_distinguishes_incomplete_body_from_invalid_json() {
+        const MARKER: &str = "synthetic-provider-token-body";
+        let client = crate::oauth::pinned_oauth_http_client().unwrap();
+        for incomplete in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let registration = none_registration(&base);
+            let fixture = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert_ne!(stream.read(&mut request).await.unwrap(), 0);
+                let length = MARKER.len() + usize::from(incomplete);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Connection: close\r\nContent-Length: {length}\r\n\r\n{MARKER}"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+                tokio::io::copy(&mut stream, &mut tokio::io::sink())
+                    .await
+                    .unwrap();
+            });
+            let error = crate::oauth::refresh_grant(
+                &client,
+                &format!("{base}/token"),
+                &registration,
+                "fixture-refresh",
+                &base,
+            )
+            .await
+            .err()
+            .expect("synthetic response did not contain a token");
+            fixture.await.unwrap();
+            assert!(!error.to_string().contains(MARKER));
+            if incomplete {
+                assert!(matches!(
+                    error,
+                    crate::oauth::OAuthRequestError::Transport(_)
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    crate::oauth::OAuthRequestError::Permanent(_)
+                ));
+            }
         }
     }
 
