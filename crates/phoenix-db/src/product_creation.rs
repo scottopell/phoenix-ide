@@ -1874,8 +1874,8 @@ impl Database {
         ordinal: i64,
         claim: &ProductCreationClaim,
     ) -> DbResult<(String, crate::project_root_observation::CheckoutIdentity)> {
-        let now = self.product_creation_fence_now();
         type IdentityRow = (String, Option<String>, Option<String>, Option<String>);
+        let now = self.product_creation_fence_now();
         let row: Option<IdentityRow> = sqlx::query_as(
             "SELECT r.resolved_path, r.checkout_identity, r.git_dir_identity, r.common_dir_identity FROM product_creation_project_roots r
             JOIN product_creation_projects p ON p.request_id = r.request_id
