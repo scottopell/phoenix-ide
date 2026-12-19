@@ -2361,7 +2361,7 @@ async fn project_blueprint_real_browser() {
         .unwrap());
     assert!(
         sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
-            .bind(&runtime_id)
+            .bind(&member_id)
             .execute(restarted.pool())
             .await
             .is_err()
