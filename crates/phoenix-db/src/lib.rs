@@ -5680,14 +5680,18 @@ impl Database {
              )
              SELECT e.cwd
              FROM work_scope_environments e
+             JOIN work_scopes s ON s.id = e.work_scope_id
              JOIN conversations c ON c.work_scope_id = e.work_scope_id
                WHERE e.cwd IS NOT NULL AND e.cwd != ''
+                 AND s.project_mapping_request_id IS NULL
                  AND c.id NOT IN (SELECT id FROM coordinator_chain)
              UNION
              SELECT e.worktree_path
              FROM work_scope_environments e
+             JOIN work_scopes s ON s.id = e.work_scope_id
              JOIN conversations c ON c.work_scope_id = e.work_scope_id
                WHERE e.environment_kind = 'allocated_worktree'
+                 AND s.project_mapping_request_id IS NULL
                  AND c.id NOT IN (SELECT id FROM coordinator_chain)",
         )
         .fetch_all(&self.pool)

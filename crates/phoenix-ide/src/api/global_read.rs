@@ -2378,6 +2378,14 @@ async fn resolve_current_member_and_work_scope(
     })
 }
 
+#[cfg(all(test, unix))]
+pub(crate) async fn resolve_fixture_work_scope(
+    service: &GlobalReadService,
+    conversation: &Conversation,
+) -> ResolvedWorkScope {
+    resolve_work_scope(service, conversation).await
+}
+
 async fn resolve_work_scope(
     service: &GlobalReadService,
     conversation: &Conversation,

@@ -479,8 +479,13 @@ async fn assert_replaced_checkout_refused(
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
+    use phoenix_core::domain::llm_types::ServiceTier;
+    use phoenix_core::domain::product_conversation::ProductConversationId;
+    use phoenix_core::domain::product_creation::ProductCreationProvisioningStage as Stage;
+    use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
+    use phoenix_db::{ConvMode, ConvState, Conversation, ProductCreationPublishInput};
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -1436,17 +1441,17 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap()
         .is_none());
-    assert!(db
+    let ordinary_claim = db
         .claim_product_creation(
             "single-root-control",
             "ordinary-worker",
             "ordinary-token",
             deadline,
-            chrono::Duration::minutes(10)
+            chrono::Duration::minutes(10),
         )
         .await
         .unwrap()
-        .is_some());
+        .expect("ordinary control claim");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM named_projects WHERE name = ?1")
         .bind(rejected_name)
         .fetch_one(db.pool())
@@ -1618,11 +1623,6 @@ async fn project_blueprint_real_browser() {
         .is_err());
     std::fs::remove_file(&link).unwrap();
     std::fs::rename(&saved_link, &link).unwrap();
-    use phoenix_core::domain::llm_types::ServiceTier;
-    use phoenix_core::domain::product_conversation::ProductConversationId;
-    use phoenix_core::domain::product_creation::ProductCreationProvisioningStage as Stage;
-    use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
-    use phoenix_db::{ConvMode, ConvState, Conversation, ProductCreationPublishInput};
     for stage in [
         Stage::ResolveRepository,
         Stage::ResolveStartingPin,
@@ -1669,7 +1669,7 @@ async fn project_blueprint_real_browser() {
         seed_parent_id: None,
         seed_label: None,
         continued_in_conv_id: None,
-        llm_language: Default::default(),
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
         spawned_from_conversation_id: None,
     };
     let input = ProductCreationPublishInput {
@@ -1727,12 +1727,12 @@ async fn project_blueprint_real_browser() {
         verified.clone(),
         state.message_retriever.clone(),
     );
-    let resolved = resolver
+    let reference = resolver
         .resolve_reference(&format!("@conv:{product_id}"))
         .await
         .unwrap();
     assert!(
-        matches!(resolved.work_scope, crate::api::global_read::ResolvedWorkScope::Available {
+        matches!(reference.work_scope, crate::api::global_read::ResolvedWorkScope::Available {
         environment_kind: crate::api::global_read::ResolvedEnvironmentKind::ProjectWorkspace,
         ref cwd, worktree_path: None, ref effective_path, ..
     } if cwd.as_deref() == Some(destination.as_str()) && effective_path.as_deref() == Some(destination.as_str()))
@@ -1743,9 +1743,31 @@ async fn project_blueprint_real_browser() {
         .is_err());
     let member = verified.get_conversation(&member_id).await.unwrap();
     assert_eq!(member.cwd, destination);
+    assert!(matches!(
+        crate::api::global_read::resolve_fixture_work_scope(&resolver, &member).await,
+        crate::api::global_read::ResolvedWorkScope::Available {
+            environment_kind: crate::api::global_read::ResolvedEnvironmentKind::ProjectWorkspace,
+            ..
+        }
+    ));
     assert_eq!(member.attached_work_scope_id.as_ref(), Some(&scope));
     assert!(member.archived);
     let member_cwd = std::path::Path::new(&member.cwd);
+    let witnesses: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT exposure, target_identity, link_identity FROM project_workspace_preparation_roots WHERE request_id=?1 ORDER BY ordinal",
+    ).bind(&original_request_id).fetch_all(verified.pool()).await.unwrap();
+    assert_eq!(witnesses.len(), 2);
+    for (name, target_identity, link_identity) in &witnesses {
+        let path = member_cwd.join(name);
+        let target = std::fs::metadata(&path).unwrap();
+        let link = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            *target_identity,
+            format!("{}:{}", target.dev(), target.ino())
+        );
+        assert_eq!(*link_identity, format!("{}:{}", link.dev(), link.ino()));
+    }
+
     assert_eq!(
         std::fs::read(member_cwd.join("0-managed/keep")).unwrap(),
         b"git-content"
@@ -1753,6 +1775,54 @@ async fn project_blueprint_real_browser() {
     assert_eq!(
         std::fs::read(member_cwd.join("1-shared/keep")).unwrap(),
         b"replacement-content"
+    );
+    let managed = member_cwd.join("0-managed");
+    let previous_head = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&managed)
+        .output()
+        .unwrap();
+    assert!(previous_head.status.success());
+    let moved = phoenix_core::git::test_command(&[])
+        .args([
+            "-c",
+            "user.name=Project Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Move staged Project HEAD",
+        ])
+        .current_dir(&managed)
+        .output()
+        .unwrap();
+    assert!(
+        moved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    let new_head = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&managed)
+        .output()
+        .unwrap();
+    assert!(new_head.status.success());
+    assert_ne!(previous_head.stdout, new_head.stdout);
+    assert!(matches!(
+        resolver
+            .resolve_reference(&format!("@conv:{product_id}"))
+            .await
+            .unwrap()
+            .work_scope,
+        crate::api::global_read::ResolvedWorkScope::Available {
+            environment_kind: crate::api::global_read::ResolvedEnvironmentKind::ProjectWorkspace,
+            ..
+        }
+    ));
+    assert_eq!(
+        verified.get_conversation(&member_id).await.unwrap().cwd,
+        destination
     );
     let bound_project: String =
         sqlx::query_scalar("SELECT project_id FROM product_creation_projects WHERE request_id=?1")
@@ -1784,16 +1854,64 @@ async fn project_blueprint_real_browser() {
         )
         .await
         .unwrap();
+    let preview_roots = verified.preview_roots().await.unwrap();
+    assert!(!preview_roots.contains(&destination));
+    assert!(preview_roots
+        .iter()
+        .any(|root| root == git.to_str().unwrap()));
     assert!(verified
         .get_conversation_work_scope_context(&member_id)
         .await
         .is_err());
+    for stage in [
+        Stage::ResolveRepository,
+        Stage::ResolveStartingPin,
+        Stage::MaterializeWorktree,
+        Stage::FinalizeAttachments,
+        Stage::CommitMetadata,
+    ] {
+        assert!(verified
+            .advance_product_creation_provisioning_stage(
+                "single-root-control",
+                &ordinary_claim.claim,
+                stage,
+            )
+            .await
+            .unwrap());
+    }
+    let mut ordinary_input = input.clone();
+    ordinary_input.request_id = "single-root-control".into();
+    ordinary_input.claim = ordinary_claim.claim.clone();
+    ordinary_input.conversation.id = uuid::Uuid::new_v4().to_string();
+    ordinary_input.conversation.slug = Some(ordinary_input.conversation.id.clone());
+    ordinary_input.conversation.product_conversation_id =
+        ordinary_claim.job.product_conversation_id.clone();
+    ordinary_input.conversation.cwd = git.to_str().unwrap().to_owned();
+    ordinary_input.conversation.attached_work_scope_id = Some(WorkScopeId::new());
+    ordinary_input.environment = EnvironmentContext::UnownedCwd {
+        cwd: git.to_str().unwrap().to_owned(),
+    };
     assert!(verified
+        .publish_product_creation_atomically(&ordinary_input)
+        .await
+        .unwrap());
+    let delivery = verified
         .claim_next_product_creation_delivery(
             "delivery",
             "delivery-token",
             deadline + chrono::Duration::hours(2),
-            chrono::Duration::minutes(10)
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .expect("ordinary delivery remains claimable after expiry");
+    assert_eq!(delivery.job.request_id, "single-root-control");
+    assert!(verified
+        .claim_next_product_creation_delivery(
+            "delivery-other",
+            "delivery-other-token",
+            deadline + chrono::Duration::hours(2),
+            chrono::Duration::minutes(10),
         )
         .await
         .unwrap()
@@ -1803,6 +1921,15 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap());
     assert!(verified.get_conversation(&member_id).await.is_err());
+    assert!(matches!(
+        crate::api::global_read::resolve_fixture_work_scope(&resolver, &member).await,
+        crate::api::global_read::ResolvedWorkScope::Unavailable { .. }
+    ));
+    let preview_roots = verified.preview_roots().await.unwrap();
+    assert!(!preview_roots.contains(&destination));
+    assert!(preview_roots
+        .iter()
+        .any(|root| root == git.to_str().unwrap()));
     let resolved_after = resolver
         .resolve_reference(&format!("@conv:{product_id}"))
         .await;
