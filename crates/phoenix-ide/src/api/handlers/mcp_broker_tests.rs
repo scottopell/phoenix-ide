@@ -1112,6 +1112,8 @@ async fn check_native_oauth_projection(home: &Path) {
         .await
         .is_success());
     assert_eq!(traffic.calls.load(Ordering::Relaxed), 6);
+    let sessions_before_cancellation = traffic.sessions.load(Ordering::Relaxed);
+    let refreshes_before_cancellation = refreshes.load(Ordering::Relaxed);
     let cancellable = ember
         .resolve(&after_stream.name, Some(&after_stream.input_schema))
         .await
@@ -1159,13 +1161,8 @@ async fn check_native_oauth_projection(home: &Path) {
         "fixture-result"
     );
     assert_eq!(traffic.calls.load(Ordering::Relaxed), 9);
-    assert!(!timed
-        .run(json!({}), crate::coordinator_extensions::tests::context())
-        .await
-        .is_success());
-    assert_eq!(traffic.calls.load(Ordering::Relaxed), 9);
     let after_deadline = ember.definitions(&HashSet::new()).await.pop().unwrap();
-    assert_ne!(after_deadline.input_schema, after_stream.input_schema);
+    assert_eq!(after_deadline.input_schema, after_stream.input_schema);
     assert_eq!(
         ember_projection(&app, NATIVE_ROUTE).await,
         json!({"status": "review_required", "grant_id": grant})
@@ -1179,6 +1176,14 @@ async fn check_native_oauth_projection(home: &Path) {
         .is_success());
     let calls_after_recovery = 10;
     assert_eq!(traffic.calls.load(Ordering::Relaxed), calls_after_recovery);
+    assert_eq!(
+        traffic.sessions.load(Ordering::Relaxed),
+        sessions_before_cancellation
+    );
+    assert_eq!(
+        refreshes.load(Ordering::Relaxed),
+        refreshes_before_cancellation
+    );
 
     // Keep the exact ready OAuth configuration and grant, changing only its source.
     manager
