@@ -9446,6 +9446,22 @@ impl Database {
         Ok(())
     }
 
+    /// Returns whether a conversation is attached to a mapped Project workspace.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the query fails.
+    pub async fn conversation_has_project_mapping(&self, conversation_id: &str) -> DbResult<bool> {
+        let mapped: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversations conversation
+             JOIN work_scopes scope ON scope.id = conversation.work_scope_id
+             WHERE conversation.id = ?1 AND scope.project_mapping_request_id IS NOT NULL)",
+        )
+        .bind(conversation_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(mapped != 0)
+    }
+
     /// Load the non-null context persisted on a conversation's attached `WorkScope`.
     ///
     /// # Errors

@@ -1887,6 +1887,22 @@ async fn project_blueprint_real_browser() {
         )
         .await
         .unwrap();
+    for (conversation, expected) in [
+        (member_id.as_str(), StatusCode::FORBIDDEN),
+        ("ordinary-read-control", StatusCode::SWITCHING_PROTOCOLS),
+    ] {
+        let response = reqwest::Client::new()
+            .get(format!("{base}/api/conversations/{conversation}/terminal"))
+            .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+            .header("Connection", "upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
     let preview_roots = verified.preview_roots().await.unwrap();
     assert!(!preview_roots.contains(&destination));
     assert!(preview_roots
