@@ -2777,10 +2777,39 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap()
         .is_none());
+    let reservation_before: (i64, String) = sqlx::query_as(
+        "SELECT generation, status FROM product_creation_resource_reservations WHERE request_id=?1 AND id=(SELECT reservation_id FROM project_workspace_preparations WHERE request_id=?1)",
+    )
+    .bind(&original_request_id)
+    .fetch_one(verified.pool())
+    .await
+    .unwrap();
+    assert_eq!(reservation_before.1, "present");
     assert!(verified
         .cancel_product_creation(&original_request_id, deadline + chrono::Duration::hours(2))
         .await
         .unwrap());
+    let cancellation: (i64, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT claim_generation, status, published_product_id, published_conversation_id FROM product_creation_jobs WHERE request_id=?1",
+    )
+    .bind(&original_request_id)
+    .fetch_one(verified.pool())
+    .await
+    .unwrap();
+    let reservation_after: (i64, String) = sqlx::query_as(
+        "SELECT generation, status FROM product_creation_resource_reservations WHERE request_id=?1 AND id=(SELECT reservation_id FROM project_workspace_preparations WHERE request_id=?1)",
+    )
+    .bind(&original_request_id)
+    .fetch_one(verified.pool())
+    .await
+    .unwrap();
+    assert_eq!(cancellation.1, "cancelling");
+    assert!(cancellation.2.is_none() && cancellation.3.is_none());
+    assert_eq!(
+        reservation_after,
+        (cancellation.0, "cleanup_required".into())
+    );
+    assert!(cancellation.0 > reservation_before.0);
     assert!(verified
         .verify_project_workspace_for_delivery(&original_request_id, &qualification_claim.claim)
         .await

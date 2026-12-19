@@ -420,7 +420,7 @@ try {
     assert.match(denial.error, /Project workspace is not an executable WorkScope environment/);
     const afterDenial = await readRuntimeState();
     assert.deepEqual(afterDenial, beforeDenial,
-      'denied follow-up changes no persisted messages, durable turns, workflow effects, steering state, or runtime handle');
+      'denied follow-up leaves observed messages, turn and effect identities, steering records, and runtime handle unchanged');
     const [afterDenialRead] = await Promise.all([
       reopened.waitForResponse(response => matches(response, 'POST', snapshotPath)),
       reopened.reload(),
