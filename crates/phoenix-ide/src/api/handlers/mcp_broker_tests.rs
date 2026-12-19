@@ -22,6 +22,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 const OWNER: &str = "fixture-owner-password";
@@ -242,6 +243,8 @@ const CODE: &str = "fixture-authorization-code-private";
 const ACCESS: &str = "fixture-access-token-private";
 const ROTATED_ACCESS: &str = "fixture-rotated-access-token-private";
 const LIST_REFRESH_ACCESS: &str = "fixture-list-refresh-access-token-private";
+const LIST_RETRY_ACCESS: &str = "fixture-list-retry-access-token-private";
+const LIST_RETRY_REFRESH: &str = "fixture-list-retry-refresh-token-private";
 const INITIAL_STREAM_ACCESS: &str = "fixture-initial-stream-access-private";
 const INITIAL_STREAM_REFRESH: &str = "fixture-initial-stream-refresh-private";
 const ISSUER_MARKER: &str = "fixture-provider-issuer-marker";
@@ -265,12 +268,37 @@ struct FixtureTraffic {
     reject_get_on: AtomicUsize,
     release_get: tokio::sync::Notify,
     recovered_get: tokio::sync::Notify,
+    bound_refresh_started: tokio::sync::Notify,
+    release_bound_refresh: tokio::sync::Notify,
+    list_retry_started: tokio::sync::Notify,
+    release_list_retry: tokio::sync::Notify,
+    list_refresh_handshakes: AtomicUsize,
+    next_tool_reply: Mutex<Option<HeldToolReply>>,
     calls: AtomicUsize,
     lists: AtomicUsize,
     sessions: AtomicUsize,
     initialized: AtomicUsize,
     expired_list_session: AtomicUsize,
     metadata: AtomicUsize,
+}
+
+struct HeldToolReply {
+    received: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+impl FixtureTraffic {
+    fn hold_next_tool_reply(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (received, arrived) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        assert!(self
+            .next_tool_reply
+            .lock()
+            .unwrap()
+            .replace(HeldToolReply { received, release })
+            .is_none());
+        (arrived, resume)
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -299,6 +327,7 @@ async fn oauth_fixture(
     let issued_refreshes = refreshes.clone();
     let metadata_traffic = Arc::clone(&traffic);
     let stream_traffic = Arc::clone(&traffic);
+    let token_traffic = Arc::clone(&traffic);
     let router = Router::new()
         .route(
             &format!("/.well-known/oauth-authorization-server/{ISSUER_MARKER}"),
@@ -329,6 +358,7 @@ async fn oauth_fixture(
             "/token",
             post(move |Form(form): Form<HashMap<String, String>>| {
                 assert_eq!(form["client_id"], CLIENT_ID);
+                let token_traffic = Arc::clone(&token_traffic);
                 let (access, refresh) = match form["grant_type"].as_str() {
                     "authorization_code" => {
                         assert_eq!(form["code"], CODE);
@@ -354,29 +384,67 @@ async fn oauth_fixture(
                         }
                         3 => {
                             assert_eq!(form["refresh_token"], LIST_REFRESH);
+                            (LIST_RETRY_ACCESS, LIST_RETRY_REFRESH)
+                        }
+                        4 => {
+                            assert_eq!(form["refresh_token"], LIST_RETRY_REFRESH);
                             (STREAM_REFRESH_ACCESS, STREAM_REFRESH)
                         }
                         _ => panic!("unexpected repeated fixture refresh"),
                     },
                     other => panic!("unexpected fixture grant type: {other}"),
                 };
-                std::future::ready(Json(json!({
-                    "access_token": access, "refresh_token": refresh,
-                    "token_type": "Bearer", "expires_in": 3600, "scope": "example.read"
-                })))
+                async move {
+                    let hold = match access {
+                        ROTATED_ACCESS => Some((
+                            &token_traffic.bound_refresh_started,
+                            &token_traffic.release_bound_refresh,
+                        )),
+                        LIST_RETRY_ACCESS => Some((
+                            &token_traffic.list_retry_started,
+                            &token_traffic.release_list_retry,
+                        )),
+                        _ => None,
+                    };
+                    if let Some((started, release)) = hold {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    let expires_in = if access == LIST_REFRESH_ACCESS {
+                        3
+                    } else {
+                        3600
+                    };
+                    Json(json!({
+                        "access_token": access, "refresh_token": refresh,
+                        "token_type": "Bearer", "expires_in": expires_in, "scope": "example.read"
+                    }))
+                }
             }),
         )
         .route(
             "/mcp",
-            post(move |headers, body| {
-                std::future::ready(fixture_mcp(
+            post(move |headers, body: Json<Value>| {
+                let held = if body["method"] == "tools/call" {
+                    traffic.next_tool_reply.lock().unwrap().take()
+                } else {
+                    None
+                };
+                let response = fixture_mcp(
                     &headers,
                     body,
                     &traffic,
                     refreshes.load(Ordering::Relaxed),
                     reject_original.load(Ordering::Relaxed),
                     reject_list_original.load(Ordering::Relaxed),
-                ))
+                );
+                async move {
+                    if let Some(held) = held {
+                        let _ = held.received.send(());
+                        let _ = held.release.await;
+                    }
+                    response
+                }
             })
             .get(move |headers| fixture_stream(headers, Arc::clone(&stream_traffic))),
         )
@@ -403,7 +471,7 @@ async fn fixture_stream(headers: HeaderMap, traffic: Arc<FixtureTraffic>) -> Sta
     }
     let session = |n| format!("fixture-session-{n}");
     match bearer {
-        Some(LIST_REFRESH_ACCESS) if header("mcp-session-id") == Some(session(target).as_str()) => {
+        Some(LIST_RETRY_ACCESS) if header("mcp-session-id") == Some(session(target).as_str()) => {
             assert_eq!(traffic.initialized.load(Ordering::Relaxed), target);
             traffic.release_get.notified().await;
             StatusCode::UNAUTHORIZED
@@ -442,7 +510,8 @@ fn fixture_mcp(
         1 if !reject_original => Some(INITIAL_STREAM_ACCESS),
         2 => Some(ROTATED_ACCESS),
         3 => Some(LIST_REFRESH_ACCESS),
-        4 => Some(STREAM_REFRESH_ACCESS),
+        4 => Some(LIST_RETRY_ACCESS),
+        5 => Some(STREAM_REFRESH_ACCESS),
         _ => None,
     };
     let bearer = headers
@@ -454,6 +523,21 @@ fn fixture_mcp(
         .and_then(|id| id.to_str().ok());
     if message["method"] == "initialize" {
         assert_eq!(incoming_session, None);
+        if bearer == Some(LIST_REFRESH_ACCESS) {
+            return if traffic
+                .list_refresh_handshakes
+                .fetch_add(1, Ordering::Relaxed)
+                == 0
+            {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "8")],
+                )
+                    .into_response()
+            } else {
+                StatusCode::UNAUTHORIZED.into_response()
+            };
+        }
     } else {
         let session_count = traffic.sessions.load(Ordering::Relaxed);
         let session = format!("fixture-session-{session_count}");
@@ -590,7 +674,7 @@ fn ember_grant_inspection_returns_only_the_authoritative_native_slot_without_act
         .unwrap()
         .block_on(async {
             phoenix_time::timer::timeout(
-                Duration::from_secs(20),
+                Duration::from_secs(45),
                 check_native_oauth_projection(Path::new(&home)),
             )
             .await
@@ -629,7 +713,7 @@ async fn check_native_oauth_projection(home: &Path) {
     let db = state.db.clone();
     let config = format!(
         "version = 1\n[mcp_servers.{NATIVE_SLOT}]\ntype = 'http'\nurl = '{endpoint}'\n\
-         oauth = {{clientId = '{CLIENT_ID}', scopes = 'example.read'}}\n"
+         timeoutSeconds = 3\noauth = {{clientId = '{CLIENT_ID}', scopes = 'example.read'}}\n"
     );
     let native = home.join("phoenix-ide/config.toml");
     let parent = native.parent().unwrap();
@@ -639,16 +723,13 @@ async fn check_native_oauth_projection(home: &Path) {
         home,
         vec![home.metadata().unwrap().uid()],
     );
-    let ordinary_config = McpClientManager::parse_native_mcp_config(&config, &native)
-        .unwrap()
-        .remove(NATIVE_SLOT)
-        .unwrap();
+    let read_path = native.clone();
     manager.set_native_oauth_config_reader(Arc::new(move || {
-        let directory = trust.resolve_dir(native.parent()?).ok()?;
+        let directory = trust.resolve_dir(read_path.parent()?).ok()?;
         let contents = trust
             .read_file(&directory, "config.toml", 1024 * 1024)
             .ok()?;
-        McpClientManager::parse_native_mcp_config(&contents, &native).ok()
+        McpClientManager::parse_native_mcp_config(&contents, &read_path).ok()
     }));
     manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
         db.clone(),
@@ -763,16 +844,51 @@ async fn check_native_oauth_projection(home: &Path) {
         .await
         .unwrap();
     reject_original.store(true, Ordering::Relaxed);
-    let rejected = tool
-        .run(json!({}), crate::coordinator_extensions::tests::context())
-        .await;
+    let (rejected, ()) = phoenix_time::timer::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            tool.run(json!({}), crate::coordinator_extensions::tests::context()),
+            traffic.bound_refresh_started.notified(),
+        )
+    })
+    .await
+    .expect("the call must fail while the started token refresh is still blocked");
     assert!(!rejected.is_success());
     assert_eq!(
         traffic.calls.load(Ordering::Relaxed),
         2,
         "bound call was not replayed"
     );
+    assert_eq!(traffic.sessions.load(Ordering::Relaxed), 3);
+    let original_config = manager.connected_config(NATIVE_SLOT).await.unwrap();
+    let config = config.replace("timeoutSeconds = 3", "timeoutSeconds = 5");
+    std::fs::write(&native, &config).unwrap();
+    let ordinary_config = McpClientManager::parse_native_mcp_config(&config, &native)
+        .unwrap()
+        .remove(NATIVE_SLOT)
+        .unwrap();
+    let reload = manager.reload();
+    tokio::pin!(reload);
+    assert!(futures::poll!(&mut reload).is_pending());
+    assert_eq!(
+        manager.connected_config(NATIVE_SLOT).await,
+        Some(original_config)
+    );
+    let predecessor = db.get_mcp_oauth_token(NATIVE_SLOT).await.unwrap().unwrap();
+    assert_eq!(predecessor.grant_id, grant);
+    assert!(predecessor.token.refresh_token.as_deref() == Some(INITIAL_STREAM_REFRESH));
+    traffic.release_bound_refresh.notify_one();
+    let reloaded = reload.await.unwrap();
+    assert_eq!(reloaded.restarted, [NATIVE_SLOT]);
+    assert!(reloaded.failed.is_empty());
+    manager.wait_for_servers_settled().await;
+    assert_eq!(
+        manager.connected_config(NATIVE_SLOT).await.as_ref(),
+        Some(&ordinary_config)
+    );
     assert_eq!(refreshes.load(Ordering::Relaxed), 2);
+    let rotated = db.get_mcp_oauth_token(NATIVE_SLOT).await.unwrap().unwrap();
+    assert_eq!(rotated.grant_id, grant);
+    assert!(rotated.token.refresh_token.as_deref() == Some(ROTATED_REFRESH));
     assert_eq!(
         ember_projection(&app, NATIVE_ROUTE).await,
         json!({"status": "review_required", "grant_id": grant})
@@ -814,17 +930,57 @@ async fn check_native_oauth_projection(home: &Path) {
     // The successful call delivered an in-band list change before its reply.
     let previous_lists = traffic.lists.load(Ordering::Relaxed);
     assert!(ember.definitions(&HashSet::new()).await.is_empty());
-    assert_eq!(
-        traffic.lists.load(Ordering::Relaxed),
-        previous_lists + 2,
-        "expected the rejected list and the fresh handshake list"
-    );
+    assert_eq!(traffic.lists.load(Ordering::Relaxed), previous_lists + 1);
+    assert_eq!(traffic.sessions.load(Ordering::Relaxed), 4);
+    assert_eq!(refreshes.load(Ordering::Relaxed), 3);
+    let next_retry = manager
+        .status()
+        .await
+        .iter()
+        .find(|slot| slot.name == NATIVE_SLOT)
+        .and_then(|slot| slot.next_retry_at)
+        .expect("handshake retry must be scheduled");
+    let short_lived = db.get_mcp_oauth_token(NATIVE_SLOT).await.unwrap().unwrap();
+    assert_eq!(short_lived.grant_id, grant);
+    assert!(short_lived.token.refresh_token.as_deref() == Some(LIST_REFRESH));
+    assert!(short_lived.token.expires_at < next_retry);
+    assert_eq!(traffic.list_refresh_handshakes.load(Ordering::Relaxed), 1);
+    db.disable_mcp_server(NATIVE_SLOT).await.unwrap();
+    manager.disable_server(NATIVE_SLOT).await;
+    phoenix_time::timer::timeout(
+        Duration::from_secs(12),
+        traffic.list_retry_started.notified(),
+    )
+    .await
+    .expect("owned retry must refresh the expired grant while disabled");
+    assert!(short_lived.token.expires_at <= phoenix_time::utc_now().timestamp());
+    assert_eq!(traffic.sessions.load(Ordering::Relaxed), 4);
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
+    db.enable_mcp_server(NATIVE_SLOT).await.unwrap();
+    manager.enable_server(NATIVE_SLOT).await;
+    db.disable_mcp_server(NATIVE_SLOT).await.unwrap();
+    manager.disable_server(NATIVE_SLOT).await;
+    traffic.release_list_retry.notify_one();
+    manager.wait_for_servers_settled().await;
+    assert_eq!(traffic.list_refresh_handshakes.load(Ordering::Relaxed), 1);
+    assert_eq!(refreshes.load(Ordering::Relaxed), 4);
+    assert_eq!(traffic.lists.load(Ordering::Relaxed), previous_lists + 2);
     assert_eq!(traffic.sessions.load(Ordering::Relaxed), 5);
-    assert_eq!(
-        refreshes.load(Ordering::Relaxed),
-        3,
-        "guarded listing must refresh on its upstream 401"
-    );
+    assert!(manager
+        .status()
+        .await
+        .iter()
+        .any(|slot| slot.name == NATIVE_SLOT
+            && !slot.enabled
+            && slot.state == phoenix_mcp::McpConnState::Ready));
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
+    db.enable_mcp_server(NATIVE_SLOT).await.unwrap();
+    manager.enable_server(NATIVE_SLOT).await;
+    assert!(manager
+        .tool_definitions()
+        .await
+        .iter()
+        .any(|(server, tool)| server == NATIVE_SLOT && tool.name == "example_read"));
     let fresh = ember.definitions(&HashSet::new()).await;
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh[0].name, advertised.name);
@@ -849,6 +1005,15 @@ async fn check_native_oauth_projection(home: &Path) {
         .resolve(&fresh[0].name, Some(&fresh[0].input_schema))
         .await
         .unwrap();
+    db.disable_mcp_server(NATIVE_SLOT).await.unwrap();
+    assert!(manager.bind_connection(NATIVE_SLOT).await.is_ok());
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
+    assert!(!expiring
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await
+        .is_success());
+    assert_eq!(traffic.calls.load(Ordering::Relaxed), 3);
+    db.enable_mcp_server(NATIVE_SLOT).await.unwrap();
     let expiring_session = traffic.sessions.load(Ordering::Relaxed);
     traffic
         .expired_list_session
@@ -873,7 +1038,7 @@ async fn check_native_oauth_projection(home: &Path) {
         traffic.initialized.load(Ordering::Relaxed),
         expiring_session + 1
     );
-    assert_eq!(refreshes.load(Ordering::Relaxed), 3);
+    assert_eq!(refreshes.load(Ordering::Relaxed), 4);
     assert_eq!(traffic.metadata.load(Ordering::Relaxed), discovery_count);
     assert_eq!(
         ember_projection(&app, NATIVE_ROUTE).await,
@@ -910,7 +1075,7 @@ async fn check_native_oauth_projection(home: &Path) {
         traffic.sessions.load(Ordering::Relaxed),
         expiring_session + 2
     );
-    assert_eq!(refreshes.load(Ordering::Relaxed), 4);
+    assert_eq!(refreshes.load(Ordering::Relaxed), 5);
     assert_eq!(traffic.metadata.load(Ordering::Relaxed), discovery_count);
     assert_eq!(
         ember_projection(&app, NATIVE_ROUTE).await,
@@ -931,7 +1096,54 @@ async fn check_native_oauth_projection(home: &Path) {
         .run(json!({}), crate::coordinator_extensions::tests::context())
         .await
         .is_success());
-    let calls_after_recovery = 6;
+    assert_eq!(traffic.calls.load(Ordering::Relaxed), 6);
+    let cancellable = ember
+        .resolve(&after_stream.name, Some(&after_stream.input_schema))
+        .await
+        .unwrap();
+    let (arrived, resume) = traffic.hold_next_tool_reply();
+    let context = crate::coordinator_extensions::tests::context();
+    let cancel = context.cancel.clone();
+    let (cancelled, ()) = phoenix_time::timer::timeout(Duration::from_secs(3), async {
+        tokio::join!(cancellable.run(json!({}), context), async {
+            arrived
+                .await
+                .expect("upstream must receive the call before cancellation");
+            cancel.cancel();
+        })
+    })
+    .await
+    .expect("bound invocation must finish after cancellation without an upstream reply");
+    assert!(!cancelled.is_success());
+    assert_eq!(traffic.calls.load(Ordering::Relaxed), 7);
+    let _ = resume.send(());
+    assert!(cancelled.output().contains("cancelled"));
+    let timed = ember
+        .resolve(&after_stream.name, Some(&after_stream.input_schema))
+        .await
+        .unwrap();
+    let (arrived, resume) = traffic.hold_next_tool_reply();
+    let (timed_out, observed) = phoenix_time::timer::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            timed.run(json!({}), crate::coordinator_extensions::tests::context()),
+            arrived,
+        )
+    })
+    .await
+    .expect("bound invocation must time out without an upstream reply");
+    observed.expect("upstream must receive the call before its deadline");
+    assert!(!timed_out.is_success());
+    assert!(timed_out.output().contains("timed out"));
+    assert_eq!(traffic.calls.load(Ordering::Relaxed), 8);
+    let _ = resume.send(());
+    assert_eq!(
+        manager
+            .call_tool(NATIVE_SLOT, "example_read", json!({}))
+            .await
+            .unwrap(),
+        "fixture-result"
+    );
+    let calls_after_recovery = 9;
     assert_eq!(traffic.calls.load(Ordering::Relaxed), calls_after_recovery);
 
     // Keep the exact ready OAuth configuration and grant, changing only its source.
@@ -1081,6 +1293,8 @@ async fn check_native_oauth_projection(home: &Path) {
         ("client id", CLIENT_ID),
         ("rotated access", ROTATED_ACCESS),
         ("list refresh access", LIST_REFRESH_ACCESS),
+        ("list retry access", LIST_RETRY_ACCESS),
+        ("list retry refresh", LIST_RETRY_REFRESH),
         ("provider RPC message", RPC_ERROR_MESSAGE),
         ("provider RPC data", RPC_ERROR_DATA),
         ("provider notification detail", NOTIFICATION_DETAIL),

@@ -158,6 +158,21 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())
     }
 
+    async fn native_maintenance_candidate(
+        &self,
+        server_name: &str,
+        resource: &str,
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
+        self.db
+            .native_mcp_oauth_maintenance_candidate(
+                server_name,
+                resource,
+                phoenix_time::utc_now().timestamp(),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn replace_token(&self, record: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
         self.db
             .replace_mcp_oauth_token(&token_write(record))

@@ -2522,9 +2522,14 @@ pub struct McpClientManager {
 struct NativeSlotAccess {
     servers: std::sync::Weak<RwLock<ServerMap>>,
     oauth: std::sync::Weak<OAuthRuntime>,
-    disabled: Arc<RwLock<HashSet<String>>>,
     pending_urls: Arc<RwLock<HashMap<String, String>>>,
     config_reader: Arc<std::sync::RwLock<Option<NativeOAuthConfigReader>>>,
+}
+
+#[derive(Clone, Copy)]
+enum NativeSlotPurpose {
+    Dispatch,
+    Maintenance,
 }
 
 impl NativeSlotAccess {
@@ -2535,9 +2540,10 @@ impl NativeSlotAccess {
         grant: McpOAuthGrantId,
         incarnation: uuid::Uuid,
         epoch: u64,
+        purpose: NativeSlotPurpose,
     ) -> Option<supervisor::Snapshot> {
         let (candidate, snapshot) = self
-            .current_candidate(name, config, incarnation, epoch)
+            .current_candidate(name, config, incarnation, epoch, purpose)
             .await?;
         (candidate == NativeOAuthGrantCandidate::RefreshBound(grant)).then_some(snapshot)
     }
@@ -2548,6 +2554,7 @@ impl NativeSlotAccess {
         config: &McpServerConfig,
         incarnation: uuid::Uuid,
         epoch: u64,
+        purpose: NativeSlotPurpose,
     ) -> Option<(NativeOAuthGrantCandidate, supervisor::Snapshot)> {
         let McpServerConfig::Http {
             url,
@@ -2558,13 +2565,16 @@ impl NativeSlotAccess {
             return None;
         };
         let oauth = self.oauth.upgrade()?;
-        let candidate = oauth
-            .store()
-            .native_grant_candidate(name, &oauth::canonical_resource(url))
-            .await
-            .ok()??;
-        if self.disabled.read().await.contains(name)
-            || self.pending_urls.read().await.contains_key(name)
+        let store = oauth.store();
+        let resource = oauth::canonical_resource(url);
+        let candidate = match purpose {
+            NativeSlotPurpose::Dispatch => store.native_grant_candidate(name, &resource).await,
+            NativeSlotPurpose::Maintenance => {
+                store.native_maintenance_candidate(name, &resource).await
+            }
+        }
+        .ok()??;
+        if self.pending_urls.read().await.contains_key(name)
             || oauth.pending.lock().unwrap().contains_key(name)
         {
             return None;
@@ -2586,7 +2596,7 @@ impl NativeSlotAccess {
             .then_some((candidate, snapshot))
     }
 
-    fn guard(
+    fn maintenance_guard(
         self,
         name: &str,
         config: &McpServerConfig,
@@ -2604,7 +2614,14 @@ impl NativeSlotAccess {
                 let config = Arc::clone(&config);
                 Box::pin(async move {
                     access
-                        .current_slot(&name, &config, grant, incarnation, epoch)
+                        .current_slot(
+                            &name,
+                            &config,
+                            grant,
+                            incarnation,
+                            epoch,
+                            NativeSlotPurpose::Maintenance,
+                        )
                         .await
                         .is_some_and(|snapshot| {
                             matches!(
@@ -3643,9 +3660,13 @@ impl McpClientManager {
     ) -> Result<McpServer, ConnectFailure> {
         let unavailable = || "Verified native MCP OAuth grant is no longer eligible".to_owned();
         let (handle, epoch) = fence.owner.as_ref().ok_or_else(unavailable)?;
-        let guard =
-            self.native_slot_access()
-                .guard(name, config, grant, handle.incarnation, *epoch);
+        let guard = self.native_slot_access().maintenance_guard(
+            name,
+            config,
+            grant,
+            handle.incarnation,
+            *epoch,
+        );
         let url = oauth_resource_url(config).ok_or_else(unavailable)?;
         if !guard.is_current().await {
             return Err(unavailable().into());
@@ -3661,71 +3682,83 @@ impl McpClientManager {
                 stored.grant_id == grant && stored.token.resource == oauth::canonical_resource(url)
             })
             .ok_or_else(unavailable)?;
-        let (bearer, handshake_step) = if matches!(step, PinnedRecoveryStep::Refresh) {
-            let retained = self
-                .oauth
-                .unpersisted_refresh_tokens
-                .lock()
-                .unwrap()
-                .get(name)
-                .filter(|refresh| refresh.predecessor == grant)
-                .cloned();
-            let refreshed = if let Some(refresh) = retained {
-                if refresh.token.refresh_target != token.token.refresh_target {
+        let step = if token.is_expired() && token.token.refresh_token.is_some() {
+            PinnedRecoveryStep::Refresh
+        } else {
+            step
+        };
+        let (bearer, expires_at, refreshable, handshake_step) =
+            if matches!(step, PinnedRecoveryStep::Refresh) {
+                let retained = self
+                    .oauth
+                    .unpersisted_refresh_tokens
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .filter(|refresh| refresh.predecessor == grant)
+                    .cloned();
+                let refreshed = if let Some(refresh) = retained {
+                    if refresh.token.refresh_target != token.token.refresh_target {
+                        return Err(unavailable().into());
+                    }
+                    Ok(refresh)
+                } else {
+                    // The slot mutation lock also covers the rotating token exchange.
+                    exchange_refresh(&self.oauth, &token, RefreshRoute::Pinned(&guard)).await
+                };
+                let result = match refreshed {
+                    Ok(refresh) => {
+                        let expires_at = refresh.token.expires_at;
+                        let refreshable = refresh.token.refresh_token.is_some();
+                        self.oauth.retain_refresh(name, &refresh);
+                        self.oauth
+                            .persist_refreshed_token(refresh)
+                            .await
+                            .map(|bearer| (bearer, expires_at, refreshable))
+                    }
+                    Err(error) => Err(error),
+                };
+                if !guard.is_current().await {
                     return Err(unavailable().into());
                 }
-                Ok(refresh)
+                let (bearer, expires_at, refreshable) = match result {
+                    Ok(bearer) => bearer,
+                    Err(RefreshFailure::Rejected(_)) => {
+                        self.invalidate_pinned_grant(name, grant).await;
+                        return Err("Pinned native MCP OAuth grant was rejected"
+                            .to_owned()
+                            .into());
+                    }
+                    Err(RefreshFailure::Permanent(_)) => {
+                        return Err("Pinned native MCP OAuth refresh failed".to_owned().into());
+                    }
+                    Err(RefreshFailure::Transient(_, minimum)) => {
+                        return Err(ConnectFailure {
+                            message: "Pinned native MCP OAuth refresh is temporarily unavailable"
+                                .into(),
+                            teardown_retry: None,
+                            retry: Some(ConnectRetry {
+                                minimum,
+                                action: OAuthHandshakeAction::Pinned(grant, step),
+                                plan: None,
+                            }),
+                        });
+                    }
+                };
+                (
+                    bearer,
+                    expires_at,
+                    refreshable,
+                    PinnedRecoveryStep::VerifyRefreshed,
+                )
             } else {
-                match fence
-                    .network(exchange_refresh(
-                        &self.oauth,
-                        &token,
-                        RefreshRoute::Pinned(&guard),
-                    ))
-                    .await
-                {
-                    ConnectionIo::Current(result) => result,
-                    ConnectionIo::Superseded(_) => return Err(unavailable().into()),
-                }
+                (
+                    OAuthBearer::new(token.token.access_token, grant),
+                    token.token.expires_at,
+                    token.token.refresh_token.is_some(),
+                    step,
+                )
             };
-            if !guard.is_current().await {
-                return Err(unavailable().into());
-            }
-            let result = match refreshed {
-                Ok(refresh) => {
-                    self.oauth.retain_refresh(name, &refresh);
-                    self.oauth.persist_refreshed_token(refresh).await
-                }
-                Err(error) => Err(error),
-            };
-            let bearer = match result {
-                Ok(bearer) => bearer,
-                Err(RefreshFailure::Rejected(_)) => {
-                    self.invalidate_pinned_grant(name, grant).await;
-                    return Err("Pinned native MCP OAuth grant was rejected"
-                        .to_owned()
-                        .into());
-                }
-                Err(RefreshFailure::Permanent(_)) => {
-                    return Err("Pinned native MCP OAuth refresh failed".to_owned().into());
-                }
-                Err(RefreshFailure::Transient(_, minimum)) => {
-                    return Err(ConnectFailure {
-                        message: "Pinned native MCP OAuth refresh is temporarily unavailable"
-                            .into(),
-                        teardown_retry: None,
-                        retry: Some(ConnectRetry {
-                            minimum,
-                            action: OAuthHandshakeAction::Pinned(grant, step),
-                            plan: None,
-                        }),
-                    });
-                }
-            };
-            (bearer, PinnedRecoveryStep::VerifyRefreshed)
-        } else {
-            (OAuthBearer::new(token.token.access_token, grant), step)
-        };
         let server = McpServer::connect_with_routing(
             name,
             config.clone(),
@@ -3762,7 +3795,9 @@ impl McpClientManager {
             return Err(unavailable().into());
         }
         if let HandshakeFailure::Unauthorized { message, .. } = &failure {
-            if matches!(handshake_step, PinnedRecoveryStep::Reconnect) {
+            if matches!(handshake_step, PinnedRecoveryStep::Reconnect)
+                || (refreshable && phoenix_time::utc_now().timestamp() >= expires_at)
+            {
                 return Err(ConnectFailure {
                     message: message.clone(),
                     teardown_retry: None,
@@ -4319,6 +4354,7 @@ impl McpClientManager {
                 &binding.config,
                 binding.handle.incarnation,
                 binding.epoch,
+                NativeSlotPurpose::Dispatch,
             )
             .await
         else {
@@ -4335,7 +4371,10 @@ impl McpClientManager {
                 (id, NativeOAuthGrantReview::ReauthorizationRequired)
             }
         };
-        if transport.installed_grant() == Some(id) {
+        if transport.is_alive()
+            && transport.installed_grant() == Some(id)
+            && !self.disabled_servers.read().await.contains(server)
+        {
             review
         } else {
             NativeOAuthGrantReview::Unavailable
@@ -4362,7 +4401,7 @@ impl McpClientManager {
             return None;
         }
         binding.native_grant = Some(grant);
-        let actor = self.native_binding_server(&binding).await.ok()?;
+        let actor = self.visible_native_binding_server(&binding).await.ok()?;
         if actor.installed_grant() != Some(grant) {
             self.recover_pinned_binding(&binding, PinnedRecoveryStep::Refresh)
                 .await;
@@ -4429,7 +4468,7 @@ impl McpClientManager {
         &self,
         binding: &McpConnectionBinding,
     ) -> Result<(), McpOneShotError> {
-        let server = self.native_binding_server(binding).await?;
+        let server = self.visible_native_binding_server(binding).await?;
         if server.installed_grant() == binding.native_grant {
             Ok(())
         } else {
@@ -4439,9 +4478,31 @@ impl McpClientManager {
         }
     }
 
+    async fn visible_native_binding_server(
+        &self,
+        binding: &McpConnectionBinding,
+    ) -> Result<Arc<McpServer>, McpOneShotError> {
+        let server = self
+            .native_binding_server(binding, NativeSlotPurpose::Dispatch)
+            .await?;
+        if !server.is_alive()
+            || self
+                .disabled_servers
+                .read()
+                .await
+                .contains(&binding.server_name)
+        {
+            return Err(McpOneShotError::NotDispatched(
+                "Verified native MCP connection is retired or disabled".into(),
+            ));
+        }
+        Ok(server)
+    }
+
     async fn native_binding_server(
         &self,
         binding: &McpConnectionBinding,
+        purpose: NativeSlotPurpose,
     ) -> Result<Arc<McpServer>, McpOneShotError> {
         let unavailable = || {
             McpOneShotError::NotDispatched(
@@ -4457,6 +4518,7 @@ impl McpClientManager {
                 grant,
                 binding.handle.incarnation,
                 binding.epoch,
+                purpose,
             )
             .await
             .ok_or_else(unavailable)?;
@@ -4471,7 +4533,6 @@ impl McpClientManager {
         NativeSlotAccess {
             servers: Arc::downgrade(&self.servers),
             oauth: Arc::downgrade(&self.oauth),
-            disabled: Arc::clone(&self.disabled_servers),
             pending_urls: Arc::clone(&self.pending_oauth_urls),
             config_reader: Arc::clone(&self.native_oauth_config_reader),
         }
@@ -4614,10 +4675,7 @@ impl McpClientManager {
                 return Err(failure.error);
             }
         };
-        if binding.native_grant.is_some() {
-            self.recover_one_shot_connection(binding, outcome.epoch, outcome.recovery)
-                .await;
-        } else if !matches!(outcome.recovery, CallRecovery::None) {
+        if !matches!(outcome.recovery, CallRecovery::None) {
             let manager = Arc::clone(self);
             let binding = binding.clone();
             let epoch = outcome.epoch;
@@ -4650,7 +4708,10 @@ impl McpClientManager {
         let name = &binding.server_name;
         let gate = self.oauth.mutation_gate(name);
         let serial = gate.lock().await;
-        let Ok(server) = self.native_binding_server(binding).await else {
+        let Ok(server) = self
+            .native_binding_server(binding, NativeSlotPurpose::Maintenance)
+            .await
+        else {
             return;
         };
         let rejected = server

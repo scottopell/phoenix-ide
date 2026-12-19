@@ -687,12 +687,22 @@ impl McpTransport for HttpTransport {
         sink: &dyn ServerMessageSink,
         guard: &NativeDispatchGuard,
     ) -> Result<Value, TransportError> {
-        self.while_active(async {
-            let (bearer, header) = guarded_bearer(self.oauth_bearer.as_ref(), guard).await?;
-            self.request_active(method, params, timeout, sink, Some((bearer, header)))
-                .await
-        })
-        .await
+        let result = self
+            .while_active(async {
+                let (bearer, header) = guarded_bearer(self.oauth_bearer.as_ref(), guard).await?;
+                self.request_active(method, params, timeout, sink, Some((bearer, header)))
+                    .await
+            })
+            .await;
+        if matches!(
+            result,
+            Err(TransportError::SessionExpired
+                | TransportError::Timeout(_)
+                | TransportError::Disconnected(_))
+        ) {
+            self.retired.cancel();
+        }
+        result
     }
 
     async fn notify(&self, notification: &Value) -> Result<(), TransportError> {

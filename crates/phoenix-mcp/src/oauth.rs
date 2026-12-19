@@ -113,6 +113,13 @@ pub trait OAuthStore: Send + Sync {
         server_name: &str,
         resource: &str,
     ) -> Result<Option<NativeOAuthGrantCandidate>, String>;
+    async fn native_maintenance_candidate(
+        &self,
+        server_name: &str,
+        resource: &str,
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
+        self.native_grant_candidate(server_name, resource).await
+    }
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
     async fn refresh_token(
         &self,

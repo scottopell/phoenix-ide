@@ -4437,20 +4437,47 @@ impl Database {
         resource_uri: &str,
         now: i64,
     ) -> DbResult<Option<NativeOAuthGrantCandidate>> {
+        self.native_mcp_oauth_candidate(server_name, resource_uri, now, true)
+            .await
+    }
+
+    /// Find the same saved grant for connection maintenance, even while its tools
+    /// are disabled. A pending credential removal still excludes it.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if the database operation fails.
+    pub async fn native_mcp_oauth_maintenance_candidate(
+        &self,
+        server_name: &str,
+        resource_uri: &str,
+        now: i64,
+    ) -> DbResult<Option<NativeOAuthGrantCandidate>> {
+        self.native_mcp_oauth_candidate(server_name, resource_uri, now, false)
+            .await
+    }
+
+    async fn native_mcp_oauth_candidate(
+        &self,
+        server_name: &str,
+        resource_uri: &str,
+        now: i64,
+        require_enabled: bool,
+    ) -> DbResult<Option<NativeOAuthGrantCandidate>> {
         let candidate: Option<(Vec<u8>, bool)> = sqlx::query_as(
             "SELECT grant_id, refresh_client_id IS NOT NULL FROM mcp_oauth_tokens
              WHERE server_name = ?1 AND resource_uri = ?2
                  AND NOT EXISTS (
                      SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1
                  )
-                 AND NOT EXISTS (
+                 AND (NOT ?4 OR NOT EXISTS (
                      SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1
-                 )
+                 ))
                  AND (expires_at > ?3 OR refresh_token IS NOT NULL)",
         )
         .bind(server_name)
         .bind(resource_uri)
         .bind(now)
+        .bind(require_enabled)
         .fetch_optional(&self.pool)
         .await?;
         let Some((bytes, refresh_bound)) = candidate else {
