@@ -2951,6 +2951,7 @@ impl Database {
         .map_err(DbError::from)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn complete_product_creation_delivery(
         &self,
         request_id: &str,

@@ -525,6 +525,7 @@ async fn assert_replaced_checkout_refused(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 async fn publish_exchange_member(
     State(state): State<AppState>,
     Path((project_id, request_id)): Path<(String, String)>,
