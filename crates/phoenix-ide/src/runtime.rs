@@ -750,6 +750,19 @@ pub(crate) struct PrivateQualificationRuntime {
 
 #[cfg(all(test, unix))]
 impl PrivateQualificationRuntime {
+    pub(crate) async fn cancel(self) -> Result<(), String> {
+        let Self {
+            handle,
+            _guard,
+            finished,
+        } = self;
+        drop(_guard);
+        drop(handle);
+        finished
+            .await
+            .map_err(|_| "qualification runtime cancellation failed".to_string())
+    }
+
     pub(crate) async fn retire(self) -> Result<(), String> {
         self.handle
             .event_tx
@@ -6132,8 +6145,6 @@ impl RuntimeManager {
         conversation_id: &str,
     ) -> Result<ConversationHandle, String> {
         self.require_local_authority_admission()?;
-        #[cfg(all(test, unix))]
-        self.reject_mapped_project_runtime(conversation_id).await?;
         if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
             return Ok(handle);
         }
@@ -6177,16 +6188,6 @@ impl RuntimeManager {
                 .await;
         }
         self.get_or_create_inner(conversation_id, true).await
-    }
-
-    #[cfg(all(test, unix))]
-    async fn reject_mapped_project_runtime(&self, conversation_id: &str) -> Result<(), String> {
-        let mapped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations c JOIN work_scopes s ON s.id = c.work_scope_id WHERE c.id = ?1 AND s.project_mapping_request_id IS NOT NULL)")
-            .bind(conversation_id).fetch_one(self.db().pool()).await.map_err(|e| e.to_string())?;
-        if mapped {
-            return Err("Project workspace is not an executable WorkScope environment".into());
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8786,14 +8787,6 @@ impl RuntimeManager {
     /// about to be deleted would be wasted work (the executor would
     /// observe the row gone seconds later).
     pub async fn try_get_handle(&self, conversation_id: &str) -> Option<ConversationHandle> {
-        #[cfg(all(test, unix))]
-        if self
-            .reject_mapped_project_runtime(conversation_id)
-            .await
-            .is_err()
-        {
-            return None;
-        }
         let runtimes = self.runtimes.read().await;
         runtimes.get(conversation_id).cloned()
     }

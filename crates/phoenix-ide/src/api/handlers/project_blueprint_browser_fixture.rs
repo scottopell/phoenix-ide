@@ -17,6 +17,7 @@ struct ProjectQualificationLlm {
 struct QualificationGate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
+    provider_dropped: tokio::sync::Notify,
 }
 
 impl Default for QualificationGate {
@@ -24,7 +25,15 @@ impl Default for QualificationGate {
         Self {
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Semaphore::new(0),
+            provider_dropped: tokio::sync::Notify::new(),
         }
+    }
+}
+
+struct ProviderDropNotice(std::sync::Arc<QualificationGate>);
+impl Drop for ProviderDropNotice {
+    fn drop(&mut self) {
+        self.0.provider_dropped.notify_one();
     }
 }
 
@@ -39,6 +48,7 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
             && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Project member")))),
             "qualification provider did not receive the initial objective");
         if let Some(gate) = &self.gate {
+            let _notice = ProviderDropNotice(gate.clone());
             gate.entered.notify_one();
             gate.release
                 .acquire()
@@ -1162,6 +1172,179 @@ async fn project_blueprint_real_browser() {
         locations,
         vec![git.to_str().unwrap(), shared.to_str().unwrap()]
     );
+    // A distinct member loses its claim after the physical composition, before settlement.
+    let lease_project = uuid::Uuid::new_v4().to_string();
+    let lease_request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(
+        &lease_project,
+        "lease-loss",
+        &[
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: git.to_string_lossy().into_owned(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: replacement.to_string_lossy().into_owned(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    accept_member(
+        State(state.clone()),
+        Path(lease_project.clone()),
+        Json(MemberInput {
+            request_id: lease_request.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let cancelled_exchange = uuid::Uuid::new_v4().to_string();
+    accept_member(
+        State(state.clone()),
+        Path(lease_project.clone()),
+        Json(MemberInput {
+            request_id: cancelled_exchange.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let cancel_claim = prepare_exchange_member(&state, &lease_project, &cancelled_exchange)
+        .await
+        .unwrap();
+    let cancel_gate = std::sync::Arc::new(QualificationGate::default());
+    let cancel_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm {
+            gate: Some(cancel_gate.clone()),
+        }),
+    );
+    let finalized = crate::runtime::creation_worker::stage_project_qualification_objective(
+        &cancel_state.runtime,
+        &cancel_claim,
+    )
+    .await
+    .unwrap();
+    let (_, private) = cancel_state
+        .runtime
+        .wake_published_project_qualification(finalized)
+        .await
+        .unwrap();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        cancel_gate.entered.notified(),
+    )
+    .await
+    .expect("cancel provider entered");
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), private.cancel())
+        .await
+        .expect("private cancellation completed")
+        .unwrap();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        cancel_gate.provider_dropped.notified(),
+    )
+    .await
+    .expect("provider task was terminated");
+    let cancelled_runtime_id = cancel_claim
+        .job
+        .published_conversation_id
+        .as_deref()
+        .unwrap();
+    let cancelled_messages = db.get_messages(cancelled_runtime_id).await.unwrap();
+    assert!(
+        !cancelled_messages
+            .iter()
+            .any(|message| message.message_type
+                == phoenix_core::domain::db_schema::MessageType::Agent)
+    );
+    assert!(cancel_state
+        .runtime
+        .try_get_handle(cancelled_runtime_id)
+        .await
+        .is_none());
+
+    let lease_now = phoenix_time::utc_now();
+    let lease_claim = db
+        .claim_project_product_creation(
+            &lease_request,
+            "lease-test",
+            "lease-token",
+            lease_now,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let start = crate::runtime::creation_worker::prepare_project_root_start(&db, &lease_claim, 0)
+        .await
+        .unwrap();
+    let (checkout, git_dir, common_dir): (String, String, String) = sqlx::query_as("SELECT checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0").bind(&lease_request).fetch_one(db.pool()).await.unwrap();
+    let source_identity = crate::project_root_observation::CheckoutIdentity {
+        checkout,
+        git_dir,
+        common_dir,
+    };
+    let parents = FixtureParents {
+        private: fixture_dir_identity(&git.join(".phoenix")).unwrap(),
+        worktrees: fixture_dir_identity(&git.join(".phoenix/worktrees")).unwrap(),
+    };
+    assert!(db
+        .admit_project_creation_effect(&lease_request, 0, &lease_claim.claim, "lease-effect")
+        .await
+        .unwrap());
+    let evidence = fixture_materialize(
+        &git,
+        std::path::Path::new(&start.2),
+        &start.0,
+        "lease-owned",
+        &source_identity,
+        &parents,
+    )
+    .unwrap();
+    let physical = phoenix_db::ProjectCreationPhysicalEvidence {
+        ownership_token: "lease-owned",
+        exact_checkout_oid: &start.0,
+        checkout_identity: &evidence.checkout,
+        registration_identity: &evidence.registration,
+        common_identity: &evidence.common,
+    };
+    assert!(db
+        .settle_project_creation_effect(
+            &lease_request,
+            0,
+            &lease_claim.claim,
+            "lease-effect",
+            &physical
+        )
+        .await
+        .unwrap());
+    let lease_destination = git
+        .join(".phoenix/compositions")
+        .join(&lease_claim.job.product_conversation_id);
+    let result = db
+        .test_prepare_project_workspace_after_compose(
+            &lease_request,
+            &lease_claim.claim,
+            &lease_destination,
+            || db.test_set_product_creation_now(lease_now + chrono::Duration::minutes(11)),
+        )
+        .await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("preparation claim lost"));
+    assert!(lease_destination.is_dir());
+    let stored: (Option<String>, i64) = sqlx::query_as("SELECT directory_identity, (SELECT count(*) FROM project_workspace_preparation_roots r WHERE r.request_id=p.request_id) FROM project_workspace_preparations p WHERE request_id=?1").bind(&lease_request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(stored, (None, 0));
+    assert!(db
+        .prepare_project_workspace(&lease_request, &lease_claim.claim, &lease_destination)
+        .await
+        .is_err());
+    assert!(lease_destination.is_dir());
+    db.test_set_product_creation_now(phoenix_time::utc_now());
+
     let request_id = receipt["requestId"].as_str().unwrap();
     let member_id = receipt["memberId"].as_str().unwrap();
     let (product_id, status): (String, String) = sqlx::query_as(

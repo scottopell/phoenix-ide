@@ -468,6 +468,31 @@ impl Database {
         claim: &ProductCreationClaim,
         destination: &std::path::Path,
     ) -> DbResult<()> {
+        self.prepare_project_workspace_inner(request_id, claim, destination, || {})
+            .await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn test_prepare_project_workspace_after_compose(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        destination: &std::path::Path,
+        after_compose: impl FnOnce(),
+    ) -> DbResult<()> {
+        self.prepare_project_workspace_inner(request_id, claim, destination, after_compose)
+            .await
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    async fn prepare_project_workspace_inner(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        destination: &std::path::Path,
+        after_compose: impl FnOnce(),
+    ) -> DbResult<()> {
         let destination_str = destination
             .to_str()
             .ok_or_else(|| DbError::Serialization("non UTF-8 destination".into()))?;
@@ -571,6 +596,7 @@ impl Database {
             source_identity,
             exact_checkout_oid,
         )?;
+        after_compose();
         if !self
             .finish_project_workspace_preparation(request_id, claim, verified)
             .await?
