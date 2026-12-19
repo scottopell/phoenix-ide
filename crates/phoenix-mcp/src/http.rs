@@ -177,7 +177,6 @@ impl HttpTransport {
     }
 
     pub(crate) fn with_pinned_handshake(mut self, guard: NativeDispatchGuard) -> Self {
-        self.client = self.exact_endpoint_client.clone();
         self.pinned_handshake = Some(guard);
         self
     }
@@ -198,8 +197,13 @@ impl HttpTransport {
         if slot.is_some() || self.retired.is_cancelled() {
             return;
         }
+        let client = if self.pinned_handshake.is_some() {
+            &self.exact_endpoint_client
+        } else {
+            &self.client
+        };
         let stream = ServerStream {
-            client: self.client.clone(),
+            client: client.clone(),
             url: self.url.clone(),
             base_headers: self.base_headers.clone(),
             oauth_bearer: self.oauth_bearer.clone(),
@@ -1909,6 +1913,42 @@ mod tests {
             Some("Bearer access-token")
         );
         assert_eq!(requests[0].rpc_method(), "tools/list");
+    }
+
+    #[tokio::test]
+    async fn ordinary_requests_keep_redirect_policy_on_a_pinned_session() {
+        let server = TestServer::start(vec![]).await;
+        server.route("/mcp", status_response(307, &[("location", "/redirected")]));
+        let expected = serde_json::json!({"tools": []});
+        server.route("/redirected", echo_id_response(&expected));
+        let grant = crate::McpOAuthGrantId::generate();
+        let bearer: crate::SharedBearer = Arc::default();
+        *bearer.write().unwrap() = Some(OAuthBearer::new("access-token".into(), grant));
+        let sink = discard_sink();
+        let transport = HttpTransport::connect(
+            "remote",
+            &server.url,
+            &HashMap::new(),
+            &HttpAuth::None,
+            bearer,
+            Arc::clone(&sink),
+        )
+        .unwrap()
+        .with_pinned_handshake(NativeDispatchGuard {
+            grant,
+            verify: Arc::new(|| Box::pin(async { true })),
+        });
+        let result = transport
+            .request(
+                "tools/list",
+                serde_json::json!({}),
+                Duration::from_secs(2),
+                sink.as_ref(),
+            )
+            .await
+            .expect("ordinary requests still follow the ordinary redirect policy");
+        assert_eq!(result, expected);
+        assert_eq!(server.recorded_for_path("/redirected").len(), 1);
     }
 
     #[tokio::test]
