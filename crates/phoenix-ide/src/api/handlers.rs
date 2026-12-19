@@ -9186,9 +9186,13 @@ async fn mcp_status(
     let direct_local = peer.is_some_and(|axum::Extension(axum::extract::ConnectInfo(peer))| {
         let direct_loopback =
             peer.ip().is_loopback() && state.deployment.bind_address.ip().is_loopback();
-        !headers
-            .keys()
-            .any(|name| name == "forwarded" || name.as_str().starts_with("x-forwarded-"))
+        let forwarded = headers.keys().any(|name| {
+            let name = name.as_str();
+            name == "forwarded"
+                || name.starts_with("x-forwarded-")
+                || (name == "x-real-ip" && matches!(&inspection, McpGrantInspection::Ember(_)))
+        });
+        !forwarded
             && super::local_reveal::client_is_local(peer.ip(), &headers)
             && (direct_loopback || (state.deployment.tls.enabled && state.password.is_some()))
     });

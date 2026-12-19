@@ -195,6 +195,12 @@ async fn ember_grant_inspection_denies_nonlocal_or_unauthenticated_requests_with
             Some("x-forwarded-proto"),
             StatusCode::FORBIDDEN,
         ),
+        (
+            Some(OWNER),
+            Some(LOOPBACK),
+            Some("x-real-ip"),
+            StatusCode::FORBIDDEN,
+        ),
     ] {
         let response = request(&app, EMBER_ROUTE, auth, peer, forwarding_header).await;
         assert_eq!(response.status(), expected);
