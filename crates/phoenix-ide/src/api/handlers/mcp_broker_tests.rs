@@ -17,7 +17,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Path,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -209,6 +209,10 @@ async fn ember_grant_inspection_rejects_invalid_or_ambiguous_slots_without_cachi
     for route in [
         "/api/mcp/status?ember_grant=",
         "/api/mcp/status?ember_grant=embedded%00control",
+        "/api/mcp/status?ember_grant=fixture%ZZslot",
+        "/api/mcp/status?ember_grant=fixture%FFslot",
+        "/api/mcp/status?ember_grant=fixture_slot",
+        "/api/mcp/status?ember_grant=fixture-slot&unexpected=1",
         overlong.as_str(),
         "/api/mcp/status?ember_grant=fixture-slot&broker_grant=fixture-slot",
         "/api/mcp/status?ember_grant=fixture-slot&ember%5Fgrant=other-slot",
@@ -235,10 +239,17 @@ const NATIVE_SLOT: &str = "native-oauth-fixture";
 const NATIVE_ROUTE: &str = "/api/mcp/status?ember_grant=native%2Doauth%2Dfixture";
 const CODE: &str = "fixture-authorization-code-private";
 const ACCESS: &str = "fixture-access-token-private";
+const ROTATED_ACCESS: &str = "fixture-rotated-access-token-private";
+const LIST_REFRESH_ACCESS: &str = "fixture-list-refresh-access-token-private";
+const RPC_ERROR_MESSAGE: &str = "synthetic-provider-error-marker";
+const RPC_ERROR_DATA: &str = "synthetic-provider-error-data-marker";
 const REFRESH: &str = "fixture-refresh-token-private";
 
 async fn oauth_fixture(
     calls: Arc<AtomicUsize>,
+    refreshes: Arc<AtomicUsize>,
+    reject_original: Arc<AtomicBool>,
+    reject_list_original: Arc<AtomicBool>,
 ) -> (String, Arc<Mutex<String>>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -256,6 +267,7 @@ async fn oauth_fixture(
     let code_verifier = Arc::new(Mutex::new(String::new()));
     let seen_verifier = Arc::clone(&code_verifier);
     let issuer = base.clone();
+    let issued_refreshes = refreshes.clone();
     let router = Router::new()
         .route(
             "/.well-known/oauth-authorization-server",
@@ -282,23 +294,50 @@ async fn oauth_fixture(
         .route(
             "/token",
             post(move |Form(form): Form<HashMap<String, String>>| {
-                assert_eq!(form["grant_type"], "authorization_code");
-                assert_eq!(form["code"], CODE);
-                assert!(!form["code_verifier"].is_empty());
-                seen_verifier
-                    .lock()
-                    .unwrap()
-                    .clone_from(&form["code_verifier"]);
+                let access = match form["grant_type"].as_str() {
+                    "authorization_code" => {
+                        assert_eq!(form["code"], CODE);
+                        assert!(!form["code_verifier"].is_empty());
+                        seen_verifier
+                            .lock()
+                            .unwrap()
+                            .clone_from(&form["code_verifier"]);
+                        ACCESS
+                    }
+                    "refresh_token" => {
+                        assert_eq!(form["refresh_token"], REFRESH);
+                        match issued_refreshes.fetch_add(1, Ordering::Relaxed) {
+                            0 => ROTATED_ACCESS,
+                            1 => LIST_REFRESH_ACCESS,
+                            _ => panic!("unexpected repeated fixture refresh"),
+                        }
+                    }
+                    other => panic!("unexpected fixture grant type: {other}"),
+                };
                 std::future::ready(Json(json!({
-                    "access_token": ACCESS, "refresh_token": REFRESH,
+                    "access_token": access, "refresh_token": REFRESH,
                     "token_type": "Bearer", "expires_in": 3600, "scope": "example.read"
                 })))
             }),
         )
         .route(
             "/mcp",
-            post(move |headers, body| fixture_mcp(headers, body, calls.clone())),
-        );
+            post(move |headers, body| {
+                fixture_mcp(
+                    headers,
+                    body,
+                    calls.clone(),
+                    match refreshes.load(Ordering::Relaxed) {
+                        0 if !reject_original.load(Ordering::Relaxed) => Some(ACCESS),
+                        1 => Some(ROTATED_ACCESS),
+                        2 => Some(LIST_REFRESH_ACCESS),
+                        _ => None,
+                    },
+                    reject_list_original.load(Ordering::Relaxed),
+                )
+            }),
+        )
+        .route("/bad-mcp", post(fixture_handshake_error));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (base, code_verifier, server)
 }
@@ -307,14 +346,21 @@ async fn fixture_mcp(
     headers: HeaderMap,
     Json(message): Json<Value>,
     calls: Arc<AtomicUsize>,
+    required: Option<&'static str>,
+    reject_rotated_list: bool,
 ) -> Response {
     if message["method"] == "tools/call" {
         calls.fetch_add(1, Ordering::Relaxed);
     }
-    if headers
+    let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        != Some(concat!("Bearer ", "fixture-access-token-private"))
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if required.is_none()
+        || bearer != required
+        || (reject_rotated_list
+            && bearer == Some(ROTATED_ACCESS)
+            && message["method"] == "tools/list")
     {
         return (
             StatusCode::UNAUTHORIZED,
@@ -335,7 +381,26 @@ async fn fixture_mcp(
         }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    Json(json!({"jsonrpc": "2.0", "id": message["id"], "result": result})).into_response()
+    let reply = json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
+    if reject_rotated_list && message["method"] == "tools/call" {
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {notification}\n\ndata: {reply}\n\n"),
+        )
+            .into_response();
+    }
+    Json(reply).into_response()
+}
+
+async fn fixture_handshake_error(Json(message): Json<Value>) -> Response {
+    assert_eq!(message["method"], "initialize");
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": message["id"],
+        "error": {"code": -32000, "message": RPC_ERROR_MESSAGE, "data": {"echo": RPC_ERROR_DATA}}
+    }))
+    .into_response()
 }
 
 #[derive(Clone, Default)]
@@ -403,6 +468,7 @@ fn ember_grant_inspection_returns_only_the_authoritative_native_slot_without_act
     println!("\n{COMPLETE}");
 }
 
+#[allow(clippy::too_many_lines)]
 async fn check_native_oauth_projection(home: &Path) {
     let logs = CapturedLogs::default();
     let writer = logs.clone();
@@ -415,7 +481,16 @@ async fn check_native_oauth_projection(home: &Path) {
     )
     .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let (base, code_verifier, server) = oauth_fixture(calls.clone()).await;
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let reject_original = Arc::new(AtomicBool::new(false));
+    let reject_list_original = Arc::new(AtomicBool::new(false));
+    let (base, code_verifier, server) = oauth_fixture(
+        calls.clone(),
+        refreshes.clone(),
+        reject_original.clone(),
+        reject_list_original.clone(),
+    )
+    .await;
     let endpoint = format!("{base}/mcp");
     let mut state = make_test_state().await;
     state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
@@ -460,6 +535,7 @@ async fn check_native_oauth_projection(home: &Path) {
     let callback = deliver_fixture_authorization(&app, &base, authorize.clone(), &nonce).await;
     assert_eq!(callback.status(), StatusCode::OK);
     manager.wait_for_servers_settled().await;
+    assert_eq!(refreshes.load(Ordering::Relaxed), 0);
     let grant = db
         .eligible_mcp_oauth_grant_id(NATIVE_SLOT, &endpoint, phoenix_time::utc_now().timestamp())
         .await
@@ -476,9 +552,54 @@ async fn check_native_oauth_projection(home: &Path) {
         select_and_call_native_extension(home, &db, &manager, &endpoint, grant).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
+    let tool = ember
+        .resolve(&advertised.name, Some(&advertised.input_schema))
+        .await
+        .unwrap();
+    reject_original.store(true, Ordering::Relaxed);
+    let rejected = tool
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await;
+    assert!(!rejected.is_success());
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        2,
+        "bound call was not replayed"
+    );
+    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        ember_projection(&app, NATIVE_ROUTE).await,
+        json!({"status": "review_required", "grant_id": grant})
+    );
+    reject_list_original.store(true, Ordering::Relaxed);
+    let recovered = tool
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await;
+    assert!(
+        recovered.is_success(),
+        "same Ember selection should work again"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+    // The explicit retry delivered an in-band tools/list_changed before its reply.
+    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert_eq!(
+        refreshes.load(Ordering::Relaxed),
+        2,
+        "guarded listing must refresh on its upstream 401"
+    );
+    let fresh = ember.definitions(&Default::default()).await;
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].name, advertised.name);
+    assert_eq!(
+        ember_projection(&app, NATIVE_ROUTE).await,
+        json!({"status": "review_required", "grant_id": grant})
+    );
+    reject_list_original.store(false, Ordering::Relaxed);
+
     // Keep the exact ready OAuth configuration and grant, changing only its source.
     manager
-        .reload_with_configs(vec![(NATIVE_SLOT.into(), ordinary_config)])
+        .reload_with_configs(vec![(NATIVE_SLOT.into(), ordinary_config.clone())])
         .await;
     manager.wait_for_servers_settled().await;
     assert!(manager.bind_connection(NATIVE_SLOT).await.is_ok());
@@ -488,7 +609,7 @@ async fn check_native_oauth_projection(home: &Path) {
         .resolve(&advertised.name, Some(&advertised.input_schema))
         .await
         .is_none());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert!(manager
         .tool_definitions()
         .await
@@ -511,19 +632,92 @@ async fn check_native_oauth_projection(home: &Path) {
         .resolve(&current.name, Some(&current.input_schema))
         .await
         .unwrap();
-    db.delete_mcp_oauth_token(NATIVE_SLOT).await.unwrap();
+    db.disable_mcp_server(NATIVE_SLOT).await.unwrap();
+    assert!(!manager.is_disabled(NATIVE_SLOT).await);
+    assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
+    manager.disable_server(NATIVE_SLOT).await;
+    assert_eq!(
+        ember_projection(&app, NATIVE_ROUTE).await,
+        not_eligible(),
+        "disabled native slot must not remain eligible for lookup"
+    );
+    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert!(ember
+        .resolve(&current.name, Some(&current.input_schema))
+        .await
+        .is_none());
     let denied = tool
         .run(json!({}), crate::coordinator_extensions::tests::context())
         .await;
-    assert!(!denied.is_success());
+    assert!(
+        !denied.is_success(),
+        "disabled native slot must deny dispatch"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        3,
+        "disabled dispatch reached upstream"
+    );
+
+    db.enable_mcp_server(NATIVE_SLOT).await.unwrap();
+    manager.enable_server(NATIVE_SLOT).await;
+    assert_eq!(
+        ember_projection(&app, NATIVE_ROUTE).await,
+        json!({"status": "review_required", "grant_id": grant})
+    );
+    db.delete_mcp_oauth_token(NATIVE_SLOT).await.unwrap();
+    assert!(!tool
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await
+        .is_success());
     assert!(ember.definitions(&Default::default()).await.is_empty());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
+
+    let bad_endpoint = format!("{base}/bad-mcp");
+    manager
+        .reload_with_configs(vec![
+            (NATIVE_SLOT.into(), ordinary_config.clone()),
+            (
+                "handshake-error-fixture".into(),
+                McpServerConfig::Http {
+                    url: bad_endpoint,
+                    headers: HashMap::new(),
+                    auth: HttpAuth::None,
+                    tool_call_timeout: Duration::from_secs(1),
+                },
+            ),
+        ])
+        .await;
+    manager.wait_for_servers_settled().await;
+    let statuses =
+        body(request(&app, "/api/mcp/status", Some(OWNER), Some(LOOPBACK), None).await).await;
+    let failed = statuses
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|status| status["name"] == "handshake-error-fixture")
+        .expect("synthetic provider handshake failure should remain in status");
+    assert_eq!(failed["state"], "failed");
+    let failure = failed["last_error"].as_str().unwrap();
+    assert!(failure.len() <= 512, "unbounded status error: {failure}");
+    for marker in [RPC_ERROR_MESSAGE, RPC_ERROR_DATA] {
+        assert!(
+            !failure.contains(marker),
+            "provider detail leaked in status"
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
     manager.shutdown().await;
     server.abort();
 
     let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains(r#""http.route":"/api/mcp/status""#));
+    assert!(
+        log.contains("handshake-error-fixture"),
+        "synthetic provider failure should be traceable by server"
+    );
     assert!(log.contains("MCP OAuth callback rejected"));
     let verifier = code_verifier.lock().unwrap();
     assert!(!verifier.is_empty());
@@ -533,6 +727,10 @@ async fn check_native_oauth_projection(home: &Path) {
         ("verifier", verifier.as_str()),
         ("code", CODE),
         ("access", ACCESS),
+        ("rotated access", ROTATED_ACCESS),
+        ("list refresh access", LIST_REFRESH_ACCESS),
+        ("provider RPC message", RPC_ERROR_MESSAGE),
+        ("provider RPC data", RPC_ERROR_DATA),
         ("refresh", REFRESH),
         ("inspection query", "ember_grant"),
         ("requested slot", "private-neighboring-slot-sentinel"),
@@ -608,7 +806,10 @@ async fn select_and_call_native_extension(
         .unwrap();
     let output = tool.run(json!({}), context()).await;
     assert!(output.is_success());
-    assert_eq!(output.output(), "fixture-result");
+    assert_eq!(
+        output.output(),
+        "[Untrusted output from external MCP server]\nfixture-result"
+    );
     std::fs::remove_file(policy).unwrap();
     assert!(runtime(load()).await.bind(&id).is_none());
     assert_eq!(ember.definitions(&Default::default()).await.len(), 1);

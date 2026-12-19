@@ -407,7 +407,6 @@ impl EffectiveExtensionPolicy {
         self.servers.get(server).map(|activated| &activated.config)
     }
 
-    #[must_use]
     pub fn native_oauth_servers(&self) -> impl Iterator<Item = (&str, &NativeOAuthServer)> {
         self.native_oauth
             .iter()
@@ -473,8 +472,10 @@ mod native_oauth_policy_tests {
 
     fn data(native_oauth: BTreeMap<String, NativeOAuthServer>) -> LoadedScope {
         let identity = ProductConversationId::parse("coord-1").unwrap();
-        let mut activation = super::super::config::ScopeActivation::default();
-        activation.native_oauth = native_oauth;
+        let activation = super::super::config::ScopeActivation {
+            native_oauth,
+            ..Default::default()
+        };
         LoadedScope {
             declared_server_names: BTreeSet::new(),
             servers: BTreeMap::new(),
@@ -517,6 +518,7 @@ mod native_oauth_policy_tests {
     fn system_extension_name_collision_fails_closed_for_native_oauth() {
         let identity = ProductConversationId::parse("coord-1").unwrap();
         let mut system = data(BTreeMap::new());
+        system.declared_server_names.insert("same".into());
         system.servers.insert(
             "same".into(),
             crate::tools::mcp::McpServerConfig::Stdio {

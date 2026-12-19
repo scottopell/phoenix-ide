@@ -9,8 +9,8 @@
 //! independent HTTP exchange correlated by the JSON-RPC id.
 
 use crate::{
-    HttpAuth, McpTransport, NativeDispatchGuard, ServerMessageSink, SharedBearer, StaticCred,
-    TransportError,
+    HttpAuth, McpTransport, NativeDispatchGuard, OAuthBearer, ServerMessageSink, SharedBearer,
+    StaticCred, TransportError,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -380,7 +380,10 @@ impl Drop for HttpTransport {
 /// applies and currently holds a token. Shared by the request path and the
 /// server-initiated GET stream so both attach the live, rotated token.
 fn bearer_header(oauth_bearer: Option<&SharedBearer>) -> Option<HeaderValue> {
-    let token = oauth_bearer?.read().unwrap().clone()?;
+    token_header(oauth_bearer?.read().unwrap().as_ref()?)
+}
+
+fn token_header(token: &OAuthBearer) -> Option<HeaderValue> {
     let mut header = HeaderValue::from_str(&format!("Bearer {}", token.access_token)).ok()?;
     header.set_sensitive(true);
     Some(header)
@@ -484,17 +487,24 @@ impl HttpTransport {
         params: Value,
         timeout: Duration,
         sink: &dyn ServerMessageSink,
-        bound_bearer: Option<HeaderValue>,
+        bound_bearer: Option<(OAuthBearer, HeaderValue)>,
     ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json_rpc_request(id, method, params);
 
-        let (builder, sent_session_id) = match bound_bearer {
-            Some(header) => {
-                self.post_with_bearer(&self.exact_endpoint_client, timeout, Some(header))
+        let (client, bearer, header) = match bound_bearer {
+            Some((bearer, header)) => (&self.exact_endpoint_client, Some(bearer), Some(header)),
+            None => {
+                let bearer = self
+                    .oauth_bearer
+                    .as_ref()
+                    .and_then(|cell| cell.read().unwrap().clone());
+                let header = bearer.as_ref().and_then(token_header);
+                (&self.client, bearer, header)
             }
-            None => self.post(timeout),
         };
+        let sent_bearer = bearer.filter(|_| header.is_some());
+        let (builder, sent_session_id) = self.post_with_bearer(client, timeout, header);
         let response = builder
             .json(&body)
             .send()
@@ -512,6 +522,14 @@ impl HttpTransport {
             }
         }
 
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let (Some(shared), Some(sent)) = (&self.oauth_bearer, &sent_bearer) {
+                let mut installed = shared.write().unwrap();
+                if let Some(current) = installed.as_mut().filter(|current| *current == sent) {
+                    current.rejected = true;
+                }
+            }
+        }
         let response = Self::classify_status(response, sent_session_id.as_deref())?;
 
         let content_type = response
@@ -631,28 +649,13 @@ impl McpTransport for HttpTransport {
                     "native MCP bearer does not match the authorized grant".into(),
                 ));
             };
-            let mut header = HeaderValue::from_str(&format!("Bearer {}", bearer.access_token))
-                .map_err(|_| {
-                    TransportError::NotDispatched(
-                        "native MCP bearer cannot be encoded as an HTTP header".into(),
-                    )
-                })?;
-            header.set_sensitive(true);
-            let result = self
-                .request_active(method, params, timeout, sink, Some(header))
-                .await;
-            if matches!(&result, Err(TransportError::Unauthorized { .. })) {
-                if let Some(shared) = &self.oauth_bearer {
-                    let mut installed = shared.write().unwrap();
-                    if installed.as_ref() == Some(&bearer) {
-                        installed
-                            .as_mut()
-                            .expect("matched installed bearer")
-                            .rejected = true;
-                    }
-                }
-            }
-            result
+            let header = token_header(&bearer).ok_or_else(|| {
+                TransportError::NotDispatched(
+                    "native MCP bearer cannot be encoded as an HTTP header".into(),
+                )
+            })?;
+            self.request_active(method, params, timeout, sink, Some((bearer, header)))
+                .await
         })
         .await
     }
@@ -1823,41 +1826,6 @@ mod tests {
         );
         assert_eq!(requests[0].rpc_method(), "tools/list");
     }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(500))]
-
-        #[test]
-        fn matches_model_under_any_chunking(
-            script in proptest::collection::vec(arb_line(), 0..24),
-            cuts in proptest::collection::vec(any::<prop::sample::Index>(), 0..12),
-        ) {
-            let r = render(&script);
-            let mut points: Vec<usize> =
-                cuts.iter().map(|i| i.index(r.bytes.len() + 1)).collect();
-            points.sort_unstable();
-            let mut chunks: Vec<&[u8]> = Vec::new();
-            let mut prev = 0;
-            for p in points {
-                chunks.push(&r.bytes[prev..p]);
-                prev = p;
-            }
-            chunks.push(&r.bytes[prev..]);
-            prop_assert_eq!(run(&chunks), (r.events, r.last_id, r.retry));
-        }
-
-        #[test]
-        fn byte_at_a_time_matches_model(script in proptest::collection::vec(arb_line(), 0..24)) {
-            let r = render(&script);
-            let chunks: Vec<&[u8]> = r.bytes.chunks(1).collect();
-            prop_assert_eq!(run(&chunks), (r.events, r.last_id, r.retry));
-        }
-    }
-}
-
-#[cfg(test)]
-mod sse_framer_limit_tests {
-    use super::*;
 
     #[tokio::test]
     async fn http_initialize_negotiates_session_and_protocol_version() {
@@ -8090,6 +8058,41 @@ mod sse_framer_model_tests {
         let events = chunks.iter().flat_map(|c| f.push_ok(c)).collect();
         (events, f.last_id().cloned(), f.retry())
     }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(500))]
+
+        #[test]
+        fn matches_model_under_any_chunking(
+            script in proptest::collection::vec(arb_line(), 0..24),
+            cuts in proptest::collection::vec(any::<prop::sample::Index>(), 0..12),
+        ) {
+            let r = render(&script);
+            let mut points: Vec<usize> =
+                cuts.iter().map(|i| i.index(r.bytes.len() + 1)).collect();
+            points.sort_unstable();
+            let mut chunks: Vec<&[u8]> = Vec::new();
+            let mut prev = 0;
+            for p in points {
+                chunks.push(&r.bytes[prev..p]);
+                prev = p;
+            }
+            chunks.push(&r.bytes[prev..]);
+            prop_assert_eq!(run(&chunks), (r.events, r.last_id, r.retry));
+        }
+
+        #[test]
+        fn byte_at_a_time_matches_model(script in proptest::collection::vec(arb_line(), 0..24)) {
+            let r = render(&script);
+            let chunks: Vec<&[u8]> = r.bytes.chunks(1).collect();
+            prop_assert_eq!(run(&chunks), (r.events, r.last_id, r.retry));
+        }
+    }
+}
+
+#[cfg(test)]
+mod sse_framer_limit_tests {
+    use super::*;
 
     #[test]
     fn oversized_line_fails_and_stays_failed() {

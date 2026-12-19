@@ -293,6 +293,7 @@ impl SupervisorHandle {
         .map_err(|failure| failure.error)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_bound_retaining_completion(
         &self,
         config: McpServerConfig,
@@ -2470,6 +2471,7 @@ mod epoch_tests {
             .mailbox
             .send(Command::Reconfigure {
                 config: http_config(),
+                source: None,
                 reply,
             })
             .await

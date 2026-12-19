@@ -4406,6 +4406,9 @@ impl Database {
                  AND NOT EXISTS (
                      SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1
                  )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1
+                 )
                  AND (expires_at > ?3 OR refresh_token IS NOT NULL)",
         )
         .bind(server_name)

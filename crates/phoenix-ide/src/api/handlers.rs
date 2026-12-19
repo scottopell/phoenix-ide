@@ -9168,6 +9168,7 @@ async fn mcp_status(
     State(state): State<AppState>,
     _owner: super::auth::OwnerAuthenticated,
     Query(query): Query<McpStatusQuery>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
@@ -9200,6 +9201,11 @@ async fn mcp_status(
                     .into_response()
             }
             McpGrantInspection::Ember(slot) => {
+                if !raw_query.is_some_and(|raw| !raw.contains('&'))
+                    || !phoenix_skills::external::is_valid_extension_name(&slot)
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
                 let projection = match state.mcp_manager.review_native_oauth_grant(&slot).await {
                     Some(grant_id) => serde_json::json!({
                         "status": "review_required",
