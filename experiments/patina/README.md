@@ -34,6 +34,9 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `federation_cluster.rs` | Two-machine Phoenix Federation harness (`peer-b` receiver + `peer-a` caller) exercising bearer-authenticated `send-conversation-message` (with deliberate duplicate replays), `subscriptions/v2/create`+`replay`, and `query-database`. |
 | `fed_patina.toml` / `fed_patina_net.toml` | Two-machine Patina configs (`peer-b` + `main`) for server-kill+clock vs full network/partition/clock/pause sweeps. |
 | `build_federation.sh` | Temporarily splices `federation_cluster.rs` into `api/federation_two_instance`, builds `fed_guest`, and restores the tree on exit. |
+| `pool_contention.rs` | Real-SQLite 10-slot pool contention probe running concurrent writers, readers, FTS reconcilers, and a high-priority Stop-write latency probe. |
+| `pool_hunt.rs` | Experimental Ephyra+Patina targeted performance search using `ephyra::target(resp.wall_ms as f64)` to evolve worst-case SQLite contention workloads. |
+| `build_pool_contention.sh` | Temporarily splices `pool_contention.rs` into `phoenix-db`, builds `pool_guest`, and restores the tree on exit. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 
