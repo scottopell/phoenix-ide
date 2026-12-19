@@ -1,0 +1,79 @@
+# Patina + Ephyra 7-Rung Bug-Hunt & Perf Ladder
+
+Tracked progress and verified BEFORE/AFTER evidence across all 7 rungs stacked on PR #1606 (`research/patina-09009`).
+
+## Rung 2: Non-SQLite file persistence (`patch` + `codex-auth.json`)
+
+**Bugs found & fixed (verified via deterministic `patina replay`):**
+
+1. **`phoenix-tools/src/patch/executor.rs` (`execute_effects`)** — used in-place `fs::write` (`O_TRUNC`), which truncated user source files to 0 bytes or partial torn content on SIGKILL, power loss, or `EIO`/`EDQUOT`/`fs-short` write failures.
+   - **Fix:** Atomic write via unique sibling temp file (`O_CREAT | O_EXCL`), permission preservation, symlink-target resolution, `sync_all`, `rename`, parent/new-ancestor directory `fsync`, and drop-guard cleanup on error.
+2. **`phoenix-llm/src/codex_credential.rs` & `codex_login.rs` (`write_auth_file`)** — duplicated auth-file writers used a fixed `json.tmp` filename, leaked temp files on error, and omitted parent-directory `fsync` after `rename`, losing single-use rotated OAuth refresh tokens on `posix-strict` power loss.
+   - **Fix:** Consolidated into shared `write_auth_bytes_atomic` using unique `O_EXCL` mode-`0600` temp file, cleanup drop guard, `sync_all`, `rename`, and parent-directory `fsync`.
+
+| Sweep | Before | After |
+| --- | --- | --- |
+| `patch` SIGKILL (`--faults kill --crash-points`) | 6/20 zero-byte truncations (`len=0`) | **56/56 ok** (54/54 crash points) |
+| `patch` power loss `ext4-ordered` (`--faults crash --crash-points`) | 9/20 findings (6 truncations + 3 lost acked edits) | **56/56 ok** (54/54 crash points) |
+| `patch` power loss `posix-strict` (`--faults crash --crash-points`) | — | **56/56 ok** (54/54 crash points) |
+| `patch` disk faults (`100‰` error/short/fsync) | 9/30 corruptions (7 zero-byte + 2 torn writes) | **100/100 ok** |
+| `codex-auth.json` power loss `posix-strict` (`--crash-points`) | 17/38 lost acked refresh tokens | **50/50 ok** (48/48 crash points) |
+| `codex-auth.json` disk faults (`100‰` error/short/fsync) | — | **60/60 ok** |
+
+## Rung 5: FTS5 retrieval reconciliation & index drift
+
+Exercised `phoenix-db/src/retrieval.rs` (`Fts5Retriever::reconcile`, `retrieve`, `fts_hide_message_tx`, `repair_locator_rows`) and `insert_message_tx` (both ordinary `add_message_with_seq` and `commit_steering_drain`) under SIGKILL, `ext4-ordered` & `posix-strict` power loss, simulated locator-row corruption, concurrent `reconcile()` + `delete_conversation()` + `update_message_display_data({"hidden": true})`, and Ephyra+Patina coverage-guided `--faults disk`.
+
+**Result:** **0 bugs found across 806 runs.** Verified that `insert_message_tx` upserts FTS inside the same transaction (so drained steering messages are immediately searchable without restart per REQ-RET-003), hidden-message empty-text tombstones never resurface after crashes or concurrent reconcile, deleted conversations leave zero orphan rows, and `reconcile()` repairs both `message_fts` and `message_fts_rows` locator mismatches cleanly.
+
+| Sweep | Volume | Result |
+| --- | --- | ---: |
+| Immediate searchability without restart (ordinary + drained steer) | 1 baseline | **1/1 ok** |
+| SIGKILL (`--faults kill --crash-points=60` × 2 seeds, hide+delete+reconcile) | 122 runs (120/792 pts) | **122/122 ok** |
+| Power loss `ext4-ordered` (`--faults crash --crash-points=60` × 2 seeds) | 122 runs (120/792 pts) | **122/122 ok** |
+| Power loss `posix-strict` (`--faults crash --crash-points=60`) | 61 runs (60/395 pts) | **61/61 ok** |
+| Disk faults + locator corruption + clean `reconcile()` oracle (`check_fts_convergence.sh`) | 100 seeds | **100/100 ok** |
+| Ephyra+Patina coverage-guided disk-fault FTS hunt (4 workers, 58.8s) | 400 evals (266,442 ELF edges) | **400/400 ok** |
+
+## Rung 1: Full runtime + startup recovery across SIGKILL & power loss
+
+Exercised the real `RuntimeManager` + `ConversationRuntime` + `Database` (`/work/phoenix.db`) + `think` tool rounds + durable steering (`enqueue_steer_message`) + production startup recovery (`clear_direct_turn_retirements`, `abandon_all_unactivated_sub_agent_batches`, `reset_all_to_idle`, `set_startup_obligated_conversations`, `start_direct_turn_worker`, `settle_persisted_llm_requests`) followed by a live post-recovery turn verifying zero wedged conversations and well-formed `ToolUse`/`ToolResult` pairing in every `LlmRequest`.
+
+**Result:** **0 bugs found across 586 runs.** Every acknowledged user message and durable steering message survived SIGKILL (`check_kill_durability.py`), zero orphan `ToolUse` blocks reached the provider after mid-tool-round crashes, zero conversations wedged on restart, and restart recovery proved idempotent across multi-turn sequences.
+
+| Sweep | Volume | Result |
+| --- | --- | ---: |
+| Baseline Boot 1 (2 turns + tool round + concurrent durable steering) | 1 baseline | **1/1 ok** |
+| SIGKILL (`--faults kill --crash-points=80` × 2 seeds + ACK durability oracle) | 162 runs (160/1,182 pts) | **162/162 ok** (0 acked writes lost) |
+| Power loss `ext4-ordered` (`--faults crash --crash-points=80` × 2 seeds) | 162 runs (160/1,182 pts) | **162/162 ok** |
+| Power loss `posix-strict` (`--faults crash --crash-points=60`) | 61 runs (60/592 pts) | **61/61 ok** |
+| Ephyra+Patina multi-turn runtime sequence hunt (plain/tool/multi-tool/steer/cancel + restart recovery, 4 workers, 73.1s) | 200 evals (157,573 ELF edges, 35 targeted improvements) | **200/200 ok** |
+
+## Rung 4: Live HTTP/SSE streaming, reconnect & replay parity (2-machine Patina)
+
+Ran the real Axum HTTP/SSE server (`create_router` + real SQLite `/work/phoenix.db` + `RuntimeManager` + scripted `think`-tool LLM) on `[machine.server]` (`10.0.0.2:8080`) and a live SSE reconnect client (`sse_client.py`) on `[machine.main]` across Patina's multi-machine network, pause, and server-kill fault engine. The client posted 6 idempotent `/chat` turns (exercising both direct turns and concurrent durable steering), alternated incremental cursor reconnects (`?after_event_sequence=...&transcript_generation=...`) and full reconnects, called `patina ctl settle`, and asserted exact message-by-message payload & sequence parity against `GET /api/conversations/sse-conv`.
+
+**Result:** **0 bugs found across 122 runs.** Under extreme TCP chunking (24 bytes), resets, connection refusals, 1,920 machine pauses, and 32 live server SIGKILL+reboots, SSE replay delivered 100% of persisted messages with zero duplicates, zero malformed frames, and zero sequence regressions.
+
+| Sweep | Faults injected | Volume | Result |
+| --- | --- | --- | ---: |
+| Baseline (2-machine, no faults) | none | 1 run | **1/1 ok** (`msgs=15, events=43`) |
+| Sample `--faults net` (`seed 7`, `net-chunk-max=24`, `net-reset=60‰`) | **47,426 faults** (20,736 chunks, 26,628 delays, 39 refuses, 23 resets; **88 SSE reconnects**: 59 cursor + 30 full) | 1 run | **1/1 ok** (`msgs=24`) |
+| `--faults net` (`net-chunk-max=24`, `net-reset-permille=40`) | active chunk/reset/delay/refuse on both machines | 30 seeds | **30/30 ok** |
+| `--faults net,pause` (`pause-ms=100..800`, `net-chunk-max=32`, `net-reset=35‰`) | **1,920 pauses** (12.6M ms paused), **2,834 held frames** | 30 seeds | **30/30 ok** |
+| `--faults kill` (`crash-gap-ms=250..1200`, `max-boots=4`, 2 sweeps) | **32 live server SIGKILLs & restarts** mid-stream | 60 seeds | **60/60 ok** |
+
+## Rung 3: Multi-machine Federation (`peer-b` + `peer-a`)
+
+Ran two separate Phoenix instances across Patina's multi-machine fault engine (`[machine.peer-b]` at `10.0.0.2:8443` with real SQLite `/work/phoenix.db` + `RuntimeManager` + scripted `think`-tool LLM + `PeerAuthenticated` bearer enrollment; `[machine.main]` acting as `peer-a`). Exercised `/api/federation/peer/query-database`, `/api/federation/peer/subscriptions/v2/create` + `/replay`, and `/api/federation/peer/send-conversation-message` (6 distinct `operation_id`s with deliberate duplicate replays + retries across faults, triggering both direct turns and federated steering).
+
+**Result:** **0 bugs found across 91 runs.** Across 15 live network partitions (isolate, one-way, and split), 1,714 machine pauses, clock skews up to 1.91s, TCP chunking/resets, and 5 live `peer-b` SIGKILL+reboots, every federated message landed **exactly once** on `peer-b` with monotonic `sequence_id`s, empty post-settle `steering_messages`, and strictly monotonic v2 subscription replay cursors.
+
+**Notable Patina + `aws-lc-rs` finding:** Serving TLS via `rustls`/`aws-lc-rs` under Patina on ARM64 triggers `SIGABRT` inside `aws-lc-rs`'s FIPS jitter-entropy self-test because Patina emulates `mrs cntvct_el0` with a constant deterministic stride (`+1003`), yielding zero hardware timing jitter. Serving Phoenix's real Axum federation router over plain HTTP on Patina's virtual network retains full `PeerAuthenticated` bearer verification and all federation handlers without hitting the jitter RNG abort.
+
+| Sweep | Faults injected | Volume | Result |
+| --- | --- | --- | ---: |
+| Baseline (2-machine, no faults) | none | 1 run | **1/1 ok** (`total_msgs=12, markers=6, sub_facts=2`) |
+| `--faults net` (`net-chunk-max=64`, `net-reset-permille=35`) | active TCP chunking, resets, delays, connection refusals | 30 seeds | **30/30 ok** |
+| `--faults net,partition,clock,pause` | **15 partitions** (2 isolate, 4 one-way, 9 split; 12 cutting traffic), **1,714 pauses** (913s), **clock skews up to 1,911 ms** | 30 seeds | **30/30 ok** |
+| `--faults kill,clock` (`crash-gap-ms=300..1200`, `max-boots=4`) | **5 live `peer-b` SIGKILLs & restarts**, **clock skews up to 1,893 ms** | 30 seeds | **30/30 ok** |

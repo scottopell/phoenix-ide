@@ -16,6 +16,24 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `build_sqlite.sh` | Temporarily splices `sqlite_crash.rs` into `phoenix-db`, builds the test binary (`OUT_BIN`, default `$HOME/db_guest`), and restores the tree on exit. |
 | `check_kill_durability.py` | Patina `--check` oracle verifying every `ACK` emitted before SIGKILL is present in `RECOVERED` on boot 2. |
 | `check_disk_integrity.sh` | Patina `--check` oracle that materializes `boot-1` via `patina inspect tree` and runs `sqlite_verify_db_only` cleanly out-of-band (avoiding `fs-short` read false positives inside the faulted guest). |
+| `patch_crash.rs` | `phoenix-tools` crash and disk-fault harnesses for `patch::executor::execute_effects` (SIGKILL, `ext4-ordered` & `posix-strict` power loss, and aggressive `fs-error`/`fs-short`/`fsync-error` atomicity). |
+| `codex_auth_crash.rs` | `phoenix-llm` crash and disk-fault harnesses for `codex-auth.json` atomic writes and token rotation (`posix-strict` power loss and mode `0600` preservation). |
+| `build_file_persistence.sh` | Temporarily splices `patch_crash.rs` and `codex_auth_crash.rs` into `phoenix-tools` and `phoenix-llm`, builds both test binaries (`OUT_TOOLS_BIN`, `OUT_LLM_BIN`), and restores the tree on exit. |
+| `check_file_durability.py` | Patina `--check` oracle verifying every `ACK <version>` emitted before crash/kill is recovered at version `>= ACK` on boot 2. |
+| `fts_crash.rs` | `phoenix-db` FTS5 retrieval harnesses: immediate searchability (REQ-RET-003), concurrent hide/delete/reconcile under SIGKILL & power loss, locator-corruption repair, and disk-fault workload. |
+| `fts_hunt.rs` | Ephyra+Patina `check_joint` driver varying 10 FTS5/message operations jointly with Patina `--faults disk` rates. |
+| `build_fts.sh` | Temporarily splices `fts_crash.rs` into `phoenix-db`, builds `fts_guest`, and restores the tree on exit. |
+| `check_fts_convergence.sh` | Patina `--check` oracle that materializes `boot-1`, runs `reconcile()`, and asserts exact message-to-FTS parity and non-resurfacing of hidden/deleted rows. |
+| `runtime_crash.rs` | Full `phoenix_ide` `RuntimeManager` + real SQLite `/work/phoenix.db` crash-recovery & multi-turn sequence harnesses running production startup recovery + post-recovery turn validation. |
+| `runtime_hunt.rs` | Ephyra+Patina `check_joint` driver generating multi-turn runtime sequences (plain/tool/multi-tool/durable-steer/cancel) against real SQLite + restart recovery. |
+| `build_runtime_crash.sh` | Temporarily splices `runtime_crash.rs` into `phoenix_ide`, builds `runtime_guest`, and restores the tree on exit. |
+| `sse_server.rs` | Axum HTTP/SSE server test entrypoint serving real `create_router(state)` + `/work/phoenix.db` on `0.0.0.0:8080` for Patina multi-machine runs. |
+| `sse_client.py` | Live HTTP/SSE client alternating `?after_event_sequence` cursor reconnects and full reconnects across faults, asserting exact transcript parity against `GET /api/conversations/{id}`. |
+| `sse_patina.toml` / `sse_patina_net.toml` | Two-machine Patina configs (`server` + `main`) for server-kill vs bidirectional network/pause sweeps. |
+| `build_sse.sh` | Temporarily splices `sse_server.rs` into `api/handlers.rs`, builds `sse_guest`, and restores the tree on exit. |
+| `federation_cluster.rs` | Two-machine Phoenix Federation harness (`peer-b` receiver + `peer-a` caller) exercising bearer-authenticated `send-conversation-message` (with deliberate duplicate replays), `subscriptions/v2/create`+`replay`, and `query-database`. |
+| `fed_patina.toml` / `fed_patina_net.toml` | Two-machine Patina configs (`peer-b` + `main`) for server-kill+clock vs full network/partition/clock/pause sweeps. |
+| `build_federation.sh` | Temporarily splices `federation_cluster.rs` into `api/federation_two_instance`, builds `fed_guest`, and restores the tree on exit. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 
