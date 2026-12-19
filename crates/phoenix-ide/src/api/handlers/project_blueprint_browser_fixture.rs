@@ -74,7 +74,7 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
         })
     }
 
-    fn model_id(&self) -> &str {
+    fn model_id(&self) -> &'static str {
         "claude-sonnet-5-5"
     }
 }
@@ -623,7 +623,7 @@ async fn publish_exchange_member(
                 .job
                 .published_product_id
                 .as_ref()
-                .map(|id| id.as_str()),
+                .map(phoenix_core::domain::close::ProductConversationId::as_str),
         )
         .execute(&mut *lifecycle)
         .await
@@ -643,11 +643,13 @@ async fn publish_exchange_member(
         .rollback()
         .await
         .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let (outcome, private_runtime) = isolated
-        .runtime
-        .wake_published_project_qualification(finalized)
-        .await
-        .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    let (outcome, private_runtime) = Box::pin(
+        isolated
+            .runtime
+            .wake_published_project_qualification(finalized),
+    )
+    .await
+    .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
     if !matches!(
         outcome,
         crate::runtime::SteeringWakeOutcome::Applied
@@ -761,6 +763,7 @@ async fn publish_exchange_member(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 async fn prepare_exchange_member(
     state: &AppState,
     project_id: &str,
@@ -918,7 +921,7 @@ async fn prepare_exchange_member(
         .ok_or("staged Project job missing")?;
     if let Some(retry_at) = job.delivery_retry_at {
         if let Ok(delay) = (retry_at - phoenix_time::utc_now()).to_std() {
-            tokio::time::sleep(delay).await;
+            phoenix_time::timer::sleep(delay).await;
         }
     }
     db.claim_project_delivery_for_qualification(
@@ -1004,10 +1007,7 @@ async fn project_blueprint_real_browser() {
             .unwrap();
         std::fs::write(git.join(".git/info/exclude"), b"/.phoenix/\n").unwrap();
     }
-    let parents = FixtureParents {
-        private: fixture_dir_identity(&git.join(".phoenix")).unwrap(),
-        worktrees: fixture_dir_identity(&git.join(".phoenix/worktrees")).unwrap(),
-    };
+
     let before = phoenix_core::git::test_command(&[])
         .args(["status", "--porcelain=v1", "--untracked-files=all"])
         .current_dir(&git)
@@ -1203,7 +1203,7 @@ async fn project_blueprint_real_browser() {
     )
     .await
     .unwrap();
-    accept_member(
+    let _ = accept_member(
         State(state.clone()),
         Path(lease_project.clone()),
         Json(MemberInput {
@@ -1213,7 +1213,7 @@ async fn project_blueprint_real_browser() {
     .await
     .unwrap();
     let cancelled_exchange = uuid::Uuid::new_v4().to_string();
-    accept_member(
+    let _ = accept_member(
         State(state.clone()),
         Path(lease_project.clone()),
         Json(MemberInput {
@@ -1238,11 +1238,13 @@ async fn project_blueprint_real_browser() {
     )
     .await
     .unwrap();
-    let (_, private) = cancel_state
-        .runtime
-        .wake_published_project_qualification(finalized)
-        .await
-        .unwrap();
+    let (_, private) = Box::pin(
+        cancel_state
+            .runtime
+            .wake_published_project_qualification(finalized),
+    )
+    .await
+    .unwrap();
     phoenix_time::timer::timeout(
         std::time::Duration::from_secs(60),
         cancel_gate.entered.notified(),
@@ -2395,7 +2397,7 @@ async fn project_blueprint_real_browser() {
         .delivery_retry_at
     {
         if let Ok(delay) = (retry_at - phoenix_time::utc_now()).to_std() {
-            tokio::time::sleep(delay).await;
+            phoenix_time::timer::sleep(delay).await;
         }
     }
     let qualification_claim = restarted

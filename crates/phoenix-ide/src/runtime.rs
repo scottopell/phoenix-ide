@@ -744,7 +744,7 @@ enum RuntimeMaterializationAdmission {
 #[cfg(all(test, unix))]
 pub(crate) struct PrivateQualificationRuntime {
     pub(crate) handle: ConversationHandle,
-    _guard: tokio_util::sync::DropGuard,
+    guard: tokio_util::sync::DropGuard,
     finished: tokio::sync::oneshot::Receiver<()>,
 }
 
@@ -753,10 +753,10 @@ impl PrivateQualificationRuntime {
     pub(crate) async fn cancel(self) -> Result<(), String> {
         let Self {
             handle,
-            _guard,
+            guard,
             finished,
         } = self;
-        drop(_guard);
+        drop(guard);
         drop(handle);
         finished
             .await
@@ -8193,17 +8193,16 @@ impl RuntimeManager {
         let cancellation = tokio_util::sync::CancellationToken::new();
         let guard = cancellation.clone().drop_guard();
         let (finished_tx, finished) = tokio::sync::oneshot::channel();
-        let handle = self
-            .materialize_runtime(
-                &conversation_id,
-                false,
-                RuntimeMaterializationAdmission::PublishedProjectQualification {
-                    request_id: request_id.clone(),
-                    cancellation,
-                    finished: finished_tx,
-                },
-            )
-            .await?;
+        let handle = Box::pin(self.materialize_runtime(
+            &conversation_id,
+            false,
+            RuntimeMaterializationAdmission::PublishedProjectQualification {
+                request_id: request_id.clone(),
+                cancellation,
+                finished: finished_tx,
+            },
+        ))
+        .await?;
         self.db()
             .verify_published_project_workspace_for_qualification(&request_id)
             .await
@@ -8232,7 +8231,7 @@ impl RuntimeManager {
             outcome,
             PrivateQualificationRuntime {
                 handle,
-                _guard: guard,
+                guard,
                 finished,
             },
         ))
