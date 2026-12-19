@@ -246,6 +246,11 @@ fn not_eligible() -> Value {
 const NATIVE_SLOT: &str = "native-oauth-fixture";
 const NATIVE_ROUTE: &str = "/api/mcp/status?ember_grant=native%2Doauth%2Dfixture";
 const CODE: &str = "fixture-authorization-code-private";
+const STEP_UP_CODE: &str = "fixture-step-up-code-private";
+const STEP_UP_ACCESS: &str = "fixture-step-up-access-private";
+const STEP_UP_REFRESH: &str = "fixture-step-up-refresh-private";
+const STEP_UP_SCOPE: &str = "example.extra";
+const DENIAL_DETAIL: &str = "synthetic-callback-denial-detail-marker";
 const ACCESS: &str = "fixture-access-token-private";
 const ROTATED_ACCESS: &str = "fixture-rotated-access-token-private";
 const LIST_REFRESH_ACCESS: &str = "fixture-list-refresh-access-token-private";
@@ -286,6 +291,8 @@ struct FixtureTraffic {
     initialized: AtomicUsize,
     expired_list_session: AtomicUsize,
     metadata: AtomicUsize,
+    step_up: AtomicBool,
+    anonymous_catalog: AtomicBool,
 }
 
 struct HeldToolReply {
@@ -313,7 +320,7 @@ async fn oauth_fixture(
     refreshes: Arc<AtomicUsize>,
     reject_original: Arc<AtomicBool>,
     reject_list_original: Arc<AtomicBool>,
-) -> (String, Arc<Mutex<String>>, tokio::task::JoinHandle<()>) {
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let issuer = format!("{base}/{ISSUER_MARKER}");
@@ -328,7 +335,7 @@ async fn oauth_fixture(
         "resource": format!("{base}/mcp"),
         "authorization_servers": [issuer],
     });
-    let code_verifier = Arc::new(Mutex::new(String::new()));
+    let code_verifier = Arc::new(Mutex::new(Vec::new()));
     let seen_verifier = Arc::clone(&code_verifier);
     let issued_refreshes = refreshes.clone();
     let metadata_traffic = Arc::clone(&traffic);
@@ -352,10 +359,18 @@ async fn oauth_fixture(
                 assert_eq!(params["code_challenge_method"], "S256");
                 assert!(!params["code_challenge"].is_empty());
                 let mut callback = reqwest::Url::parse(&params["redirect_uri"]).unwrap();
+                let code = if params["scope"]
+                    .split_whitespace()
+                    .any(|s| s == STEP_UP_SCOPE)
+                {
+                    STEP_UP_CODE
+                } else {
+                    CODE
+                };
                 callback
                     .query_pairs_mut()
                     .append_pair("state", &params["state"])
-                    .append_pair("code", CODE)
+                    .append_pair("code", code)
                     .append_pair("iss", &issuer);
                 std::future::ready(axum::response::Redirect::to(callback.as_str()))
             }),
@@ -367,13 +382,16 @@ async fn oauth_fixture(
                 let token_traffic = Arc::clone(&token_traffic);
                 let (access, refresh) = match form["grant_type"].as_str() {
                     "authorization_code" => {
-                        assert_eq!(form["code"], CODE);
                         assert!(!form["code_verifier"].is_empty());
                         seen_verifier
                             .lock()
                             .unwrap()
-                            .clone_from(&form["code_verifier"]);
-                        (ACCESS, REFRESH)
+                            .push(form["code_verifier"].clone());
+                        match form["code"].as_str() {
+                            CODE => (ACCESS, REFRESH),
+                            STEP_UP_CODE => (STEP_UP_ACCESS, STEP_UP_REFRESH),
+                            other => panic!("unexpected fixture authorization code: {other}"),
+                        }
                     }
                     "refresh_token" => match issued_refreshes.fetch_add(1, Ordering::Relaxed) {
                         0 => {
@@ -421,9 +439,14 @@ async fn oauth_fixture(
                     } else {
                         3600
                     };
+                    let scope = if access == STEP_UP_ACCESS {
+                        "example.read example.extra"
+                    } else {
+                        "example.read"
+                    };
                     Json(json!({
                         "access_token": access, "refresh_token": refresh,
-                        "token_type": "Bearer", "expires_in": expires_in, "scope": "example.read"
+                        "token_type": "Bearer", "expires_in": expires_in, "scope": scope
                     }))
                 }
             }),
@@ -517,6 +540,7 @@ fn fixture_mcp(
         2 => Some(ROTATED_ACCESS),
         3 => Some(LIST_REFRESH_ACCESS),
         4 => Some(LIST_RETRY_ACCESS),
+        5 if traffic.step_up.load(Ordering::Relaxed) => Some(STEP_UP_ACCESS),
         5 => Some(STREAM_REFRESH_ACCESS),
         _ => None,
     };
@@ -551,6 +575,26 @@ fn fixture_mcp(
         if message["method"] != "notifications/initialized" {
             assert_eq!(traffic.initialized.load(Ordering::Relaxed), session_count);
         }
+    }
+    if bearer.is_none()
+        && traffic.anonymous_catalog.load(Ordering::Relaxed)
+        && message["method"] != "tools/call"
+    {
+        return fixture_mcp_reply(&message, traffic, false);
+    }
+    if traffic.step_up.load(Ordering::Relaxed)
+        && bearer == Some(STREAM_REFRESH_ACCESS)
+        && message["method"] == "tools/call"
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            [(
+                header::WWW_AUTHENTICATE,
+                "Bearer error=\"insufficient_scope\", scope=\"example.extra\"",
+            )],
+            RPC_ERROR_MESSAGE,
+        )
+            .into_response();
     }
     if required.is_none()
         || bearer != required
@@ -1185,32 +1229,85 @@ async fn check_native_oauth_projection(home: &Path) {
         refreshes_before_cancellation
     );
 
-    // Keep the exact ready OAuth configuration and grant, changing only its source.
-    manager
-        .reload_with_configs(vec![(NATIVE_SLOT.into(), ordinary_config.clone())])
-        .await;
+    // On-disk equal definitions keep the ordinary connection usable but ambiguous for Ember.
+    let before_shadow = ember
+        .resolve(&after_deadline.name, Some(&after_deadline.input_schema))
+        .await
+        .unwrap();
+    let legacy = home.join(".claude.json");
+    let entry = json!({
+        "type": "http", "url": endpoint, "timeoutSeconds": 5,
+        "oauth": {"clientId": CLIENT_ID, "scopes": "example.read"}
+    });
+    assert_eq!(
+        McpClientManager::parse_server_entry(NATIVE_SLOT, &entry),
+        Some(ordinary_config.clone())
+    );
+    std::fs::write(
+        &legacy,
+        json!({"mcpServers": {(NATIVE_SLOT): entry}}).to_string(),
+    )
+    .unwrap();
+    manager.reload().await.unwrap();
     manager.wait_for_servers_settled().await;
-    assert!(manager.bind_connection(NATIVE_SLOT).await.is_ok());
+    assert_eq!(
+        manager.connected_config(NATIVE_SLOT).await.as_ref(),
+        Some(&ordinary_config)
+    );
+    assert_eq!(
+        db.get_mcp_oauth_token(NATIVE_SLOT)
+            .await
+            .unwrap()
+            .unwrap()
+            .grant_id,
+        grant
+    );
+    assert_eq!(
+        manager
+            .call_tool(NATIVE_SLOT, "example_read", json!({}))
+            .await
+            .unwrap(),
+        "fixture-result"
+    );
+    assert_eq!(
+        traffic.calls.load(Ordering::Relaxed),
+        calls_after_recovery + 1
+    );
+    let previous_posts = traffic.mcp_posts.load(Ordering::Relaxed);
     assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
     assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert!(ember
-        .resolve(&advertised.name, Some(&advertised.input_schema))
+        .resolve(&after_deadline.name, Some(&after_deadline.input_schema))
         .await
         .is_none());
-    assert_eq!(traffic.calls.load(Ordering::Relaxed), calls_after_recovery);
+    assert!(!before_shadow
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await
+        .is_success());
+    assert_eq!(traffic.mcp_posts.load(Ordering::Relaxed), previous_posts);
     assert!(manager
         .tool_definitions()
         .await
         .iter()
         .any(|(name, tool)| name == NATIVE_SLOT && tool.name == "example_write"));
 
+    std::fs::remove_file(legacy).unwrap();
     manager.reload().await.unwrap();
     manager.wait_for_servers_settled().await;
+    assert_eq!(
+        ember_projection(&app, NATIVE_ROUTE).await,
+        json!({"status": "review_required", "grant_id": grant})
+    );
     let current = ember
         .definitions(&HashSet::new())
         .await
         .pop()
         .expect("current allowlisted tool");
+    assert_ne!(current.input_schema, after_deadline.input_schema);
+    assert!(ember
+        .resolve(&after_deadline.name, Some(&after_deadline.input_schema))
+        .await
+        .is_none());
     assert_ne!(current.input_schema, advertised.input_schema);
     assert!(ember
         .resolve(&advertised.name, Some(&advertised.input_schema))
@@ -1229,6 +1326,14 @@ async fn check_native_oauth_projection(home: &Path) {
         not_eligible(),
         "disabled native slot must not remain eligible for lookup"
     );
+    assert!(manager
+        .status()
+        .await
+        .iter()
+        .any(|slot| slot.name == NATIVE_SLOT
+            && !slot.enabled
+            && slot.state == phoenix_mcp::McpConnState::Ready));
+    let disabled_posts = traffic.mcp_posts.load(Ordering::Relaxed);
     assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert!(ember
         .resolve(&current.name, Some(&current.input_schema))
@@ -1242,8 +1347,8 @@ async fn check_native_oauth_projection(home: &Path) {
         "disabled native slot must deny dispatch"
     );
     assert_eq!(
-        traffic.calls.load(Ordering::Relaxed),
-        calls_after_recovery,
+        traffic.mcp_posts.load(Ordering::Relaxed),
+        disabled_posts,
         "disabled dispatch reached upstream"
     );
 
@@ -1253,11 +1358,116 @@ async fn check_native_oauth_projection(home: &Path) {
         ember_projection(&app, NATIVE_ROUTE).await,
         json!({"status": "review_required", "grant_id": grant})
     );
+    assert!(tool
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await
+        .is_success());
+    let before_step_up_calls = calls_after_recovery + 2;
+    assert_eq!(traffic.calls.load(Ordering::Relaxed), before_step_up_calls);
     let available = ember.definitions(&HashSet::new()).await.pop().unwrap();
     let retained = ember
         .resolve(&available.name, Some(&available.input_schema))
         .await
         .expect("native selection is current after re-enable");
+
+    let ordinary = crate::tools::mcp::create_mcp_tool_by_name(&manager, &available.name)
+        .await
+        .expect("ordinary tool before step-up");
+    traffic.step_up.store(true, Ordering::Relaxed);
+    let (step_up_error, denied_url, denied_state, denial_page) =
+        phoenix_time::timer::timeout(Duration::from_secs(10), async {
+            let call = ordinary.run(json!({}), crate::coordinator_extensions::tests::context());
+            tokio::pin!(call);
+            let (url, state) = tokio::select! {
+                biased;
+                _ = &mut call => panic!("ordinary invocation returned before step-up denial"),
+                pending = fixture_step_up_url(&app) => pending,
+            };
+            assert_ne!(state, nonce);
+            assert!(db.get_mcp_oauth_token(NATIVE_SLOT).await.unwrap().is_none());
+            assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
+            let query = reqwest::Url::parse_with_params(
+                &format!("{base}/api/mcp/oauth/callback"),
+                [
+                    ("state", state.as_str()),
+                    ("error", "access_denied"),
+                    ("error_description", DENIAL_DETAIL),
+                ],
+            )
+            .unwrap();
+            let response = request(
+                &app,
+                &format!("{}?{}", query.path(), query.query().unwrap()),
+                None,
+                Some(LOOPBACK),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let page = to_bytes(response.into_body(), 32 * 1024).await.unwrap();
+            (call.await, url, state, page)
+        })
+        .await
+        .expect("step-up denial releases the parked ordinary tool");
+    assert!(!step_up_error.is_success());
+    assert!(step_up_error
+        .output()
+        .contains("The authorization server denied sign-in"));
+    let denied_status = fixture_native_status(&app).await;
+    assert_eq!(denied_status["state"], "failed");
+    assert!(denied_status["pending_oauth_url"].is_null());
+    assert_eq!(
+        traffic.calls.load(Ordering::Relaxed),
+        before_step_up_calls + 1
+    );
+    manager.reload().await.unwrap();
+    let (step_up_url, step_up_state) =
+        phoenix_time::timer::timeout(Duration::from_secs(10), fixture_step_up_url(&app))
+            .await
+            .expect("unchanged reload starts a new step-up flow");
+    assert_ne!(step_up_state, nonce);
+    assert_ne!(step_up_state, denied_state);
+    assert_eq!(
+        deliver_fixture_authorization(&app, &base, step_up_url.clone(), &step_up_state)
+            .await
+            .status(),
+        StatusCode::OK,
+    );
+    manager.wait_for_servers_settled().await;
+    let replacement = db.get_mcp_oauth_token(NATIVE_SLOT).await.unwrap().unwrap();
+    assert_ne!(replacement.grant_id, grant);
+    assert!(replacement.token.access_token == STEP_UP_ACCESS);
+    assert!(replacement.token.refresh_token.as_deref() == Some(STEP_UP_REFRESH));
+    assert_eq!(
+        ember_projection(&app, NATIVE_ROUTE).await,
+        json!({"status": "review_required", "grant_id": replacement.grant_id}),
+    );
+    assert_eq!(
+        manager
+            .call_tool(NATIVE_SLOT, "example_read", json!({}))
+            .await
+            .unwrap(),
+        "fixture-result"
+    );
+    let previous_posts = traffic.mcp_posts.load(Ordering::Relaxed);
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
+    assert!(ember
+        .resolve(&available.name, Some(&available.input_schema))
+        .await
+        .is_none());
+    assert!(!retained
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await
+        .is_success());
+    assert_eq!(traffic.mcp_posts.load(Ordering::Relaxed), previous_posts);
+
+    let (repinned, advertised) =
+        select_and_call_native_extension(home, &db, &manager, &endpoint, replacement.grant_id)
+            .await;
+    let retained = repinned
+        .resolve(&advertised.name, Some(&advertised.input_schema))
+        .await
+        .unwrap();
     let before_revocation = traffic.mcp_posts.load(Ordering::Relaxed);
     db.delete_mcp_oauth_token(NATIVE_SLOT).await.unwrap();
     let after_grant_deletion = retained
@@ -1265,9 +1475,40 @@ async fn check_native_oauth_projection(home: &Path) {
         .await;
     assert!(!after_grant_deletion.is_success());
     assert_eq!(traffic.mcp_posts.load(Ordering::Relaxed), before_revocation);
-    assert!(ember.definitions(&HashSet::new()).await.is_empty());
-    assert_eq!(traffic.calls.load(Ordering::Relaxed), calls_after_recovery);
+    assert!(repinned.definitions(&HashSet::new()).await.is_empty());
+    assert!(manager.bind_connection(NATIVE_SLOT).await.is_ok());
+    let expected_calls = before_step_up_calls + 3;
+    assert_eq!(traffic.calls.load(Ordering::Relaxed), expected_calls);
     assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
+
+    std::fs::remove_file(&native).unwrap();
+    let removed = manager.reload().await.unwrap();
+    assert_eq!(removed.removed, [NATIVE_SLOT]);
+    assert!(manager.connected_config(NATIVE_SLOT).await.is_none());
+    assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
+
+    traffic.anonymous_catalog.store(true, Ordering::Relaxed);
+    std::fs::write(&native, &config).unwrap();
+    manager.reload().await.unwrap();
+    manager.wait_for_servers_settled().await;
+    assert!(db.get_mcp_oauth_token(NATIVE_SLOT).await.unwrap().is_none());
+    assert!(manager
+        .tool_definitions()
+        .await
+        .iter()
+        .any(|(name, tool)| name == NATIVE_SLOT && tool.name == "example_read"));
+    let previous_posts = traffic.mcp_posts.load(Ordering::Relaxed);
+    assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
+    assert!(repinned.definitions(&HashSet::new()).await.is_empty());
+    assert!(repinned
+        .resolve(&advertised.name, Some(&advertised.input_schema))
+        .await
+        .is_none());
+    assert!(!retained
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await
+        .is_success());
+    assert_eq!(traffic.mcp_posts.load(Ordering::Relaxed), previous_posts);
 
     let bad_endpoint = format!("{base}/bad-mcp");
     manager
@@ -1302,7 +1543,7 @@ async fn check_native_oauth_projection(home: &Path) {
             "provider detail leaked in status"
         );
     }
-    assert_eq!(traffic.calls.load(Ordering::Relaxed), calls_after_recovery);
+    assert_eq!(traffic.calls.load(Ordering::Relaxed), expected_calls);
     assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
     manager.shutdown().await;
     server.abort();
@@ -1318,13 +1559,27 @@ async fn check_native_oauth_projection(home: &Path) {
     assert!(log.contains("MCP OAuth callback rejected"));
     assert!(log.contains("Seeded pre-configured OAuth client"));
     assert!(log.contains("Skipping server notification"));
-    let verifier = code_verifier.lock().unwrap();
-    assert!(!verifier.is_empty());
+    assert!(log.contains("Tool call needs additional scopes; awaiting re-authorization"));
+    let verifiers = code_verifier.lock().unwrap();
+    let [initial_verifier, step_up_verifier] = verifiers.as_slice() else {
+        panic!("expected two verifier-bearing code exchanges");
+    };
+    assert_ne!(initial_verifier, step_up_verifier);
+    let denial_page = std::str::from_utf8(&denial_page).unwrap();
     for (field, marker) in [
         ("authorization URL", authorize.as_str()),
         ("state", nonce.as_str()),
-        ("verifier", verifier.as_str()),
+        ("verifier", initial_verifier.as_str()),
         ("code", CODE),
+        ("denied URL", denied_url.as_str()),
+        ("denied state", denied_state.as_str()),
+        ("denial description", DENIAL_DETAIL),
+        ("step-up URL", step_up_url.as_str()),
+        ("step-up state", step_up_state.as_str()),
+        ("step-up verifier", step_up_verifier.as_str()),
+        ("step-up code", STEP_UP_CODE),
+        ("step-up access", STEP_UP_ACCESS),
+        ("step-up refresh", STEP_UP_REFRESH),
         ("access", ACCESS),
         ("initial stream recovery access", INITIAL_STREAM_ACCESS),
         ("initial stream recovery refresh", INITIAL_STREAM_REFRESH),
@@ -1346,7 +1601,8 @@ async fn check_native_oauth_projection(home: &Path) {
         ("requested slot", "private-neighboring-slot-sentinel"),
     ] {
         assert!(!log.contains(marker), "{field} leaked to fixture tracing");
-        for failure in [&rejected, &denied, &after_grant_deletion] {
+        assert!(!denial_page.contains(marker), "callback leaked {field}");
+        for failure in [&rejected, &denied, &step_up_error, &after_grant_deletion] {
             assert!(
                 !failure.output().contains(marker),
                 "{field} leaked to model-visible tool output"
@@ -1355,6 +1611,7 @@ async fn check_native_oauth_projection(home: &Path) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn select_and_call_native_extension(
     home: &Path,
     db: &phoenix_db::Database,
@@ -1374,6 +1631,27 @@ async fn select_and_call_native_extension(
         .await
         .unwrap()
         .product_conversation_id;
+    let named_id = db
+        .provision_named_coordinator(
+            "fixture-helper",
+            "fixture-model",
+            crate::llm_language::LlmLanguage::default(),
+            "fixture-plan",
+        )
+        .await
+        .unwrap();
+    let named = || {
+        let config = "version = 1\n\
+                      [coordinators.fixture-helper]\n\
+                      enabled = true\n\
+                      instructions = 'Fixture helper.'\n";
+        crate::named_coordinators::NamedCoordinators::parse(config).unwrap()
+    };
+    assert!(named()
+        .bound_products(db)
+        .await
+        .unwrap()
+        .contains(&named_id));
     let user = home.join("phoenix-ide");
     let roots = ExtensionRoots {
         system: None,
@@ -1381,29 +1659,50 @@ async fn select_and_call_native_extension(
     };
     let trust = PathTrust::anchored(home, vec![home.metadata().unwrap().uid()]);
     let load = || ExtensionSnapshot::load(&roots, &trust);
-    let runtime = |snapshot| async move {
-        ExtensionRuntime::for_provisioned_coordinators(
-            db,
-            snapshot,
-            crate::named_coordinators::NamedCoordinators::default(),
-        )
-        .await
-        .unwrap()
-        .with_native_manager(manager.clone())
+    let runtime = |snapshot| {
+        let named = named();
+        async move {
+            ExtensionRuntime::for_provisioned_coordinators(db, snapshot, named)
+                .await
+                .unwrap()
+                .with_native_manager(manager.clone())
+        }
     };
     let no_activation = runtime(load()).await;
     assert!(no_activation.bind(&id).is_none());
 
     let policy = user.join("coordinator-extensions.toml");
-    let pin = format!(
-        "endpoint = {endpoint:?}\ngrant_id = {grant:?}\ntools = ['example_read']\n",
-        grant = grant.to_string()
-    );
-    std::fs::write(&policy, format!(
-        "version = 1\n[extensions.{:?}.native_http_oauth.{NATIVE_SLOT}]\n{pin}\n[extensions.'not-ember'.native_http_oauth.{NATIVE_SLOT}]\n{pin}",
-        id.as_str(),
-    )).unwrap();
-    let active = runtime(load()).await;
+    let write_policy = |endpoint: &str, grant: phoenix_mcp::McpOAuthGrantId| {
+        let pin = format!(
+            "endpoint = {endpoint:?}\ngrant_id = {grant:?}\ntools = ['example_read']\n",
+            grant = grant.to_string()
+        );
+        std::fs::write(&policy, format!(
+            "version = 1\n[extensions.{:?}.native_http_oauth.{NATIVE_SLOT}]\n{pin}\n[extensions.{:?}.native_http_oauth.{NATIVE_SLOT}]\n{pin}\n[extensions.'not-ember'.native_http_oauth.{NATIVE_SLOT}]\n{pin}",
+            id.as_str(), named_id.as_str(),
+        )).unwrap();
+    };
+    let tool_name = format!("{NATIVE_SLOT}__example_read");
+    for (wrong_endpoint, wrong_grant) in [
+        (format!("{endpoint}/"), grant),
+        (
+            endpoint.to_owned(),
+            phoenix_mcp::McpOAuthGrantId::generate(),
+        ),
+    ] {
+        write_policy(&wrong_endpoint, wrong_grant);
+        let mismatched = runtime(load()).await.bind(&id).unwrap();
+        assert!(mismatched.definitions(&HashSet::new()).await.is_empty());
+    }
+    write_policy(endpoint, grant);
+    let snapshot = load();
+    assert!(snapshot
+        .policy_for(&named_id)
+        .unwrap()
+        .native_oauth_server(NATIVE_SLOT)
+        .is_some());
+    let active = runtime(snapshot).await;
+    assert!(active.bind(&named_id).is_none());
     assert!(active
         .bind(&ProductConversationId::parse("not-ember").unwrap())
         .is_none());
@@ -1412,12 +1711,24 @@ async fn select_and_call_native_extension(
     let [advertised] = definitions.as_slice() else {
         panic!("expected exactly one advertised native tool")
     };
-    assert_eq!(advertised.name, format!("{NATIVE_SLOT}__example_read"));
+    assert_eq!(advertised.name, tool_name);
+    let forbidden_name = format!("{NATIVE_SLOT}__example_write");
+    let ordinary_catalog = manager.tool_definitions().await;
+    let ordinary_schema = |tool_name: &str| {
+        ordinary_catalog
+            .iter()
+            .find_map(|(name, tool)| {
+                (name == NATIVE_SLOT && tool.name == tool_name).then_some(&tool.input_schema)
+            })
+            .expect("expected tool in the ordinary catalog")
+    };
     assert!(ember
-        .resolve(
-            &format!("{NATIVE_SLOT}__example_write"),
-            Some(&advertised.input_schema)
-        )
+        .resolve(&forbidden_name, Some(ordinary_schema("example_write")))
+        .await
+        .is_none());
+    assert!(ember.resolve(&advertised.name, None).await.is_none());
+    assert!(ember
+        .resolve(&advertised.name, Some(ordinary_schema("example_read")))
         .await
         .is_none());
     let tool = ember
@@ -1444,6 +1755,40 @@ async fn fixture_authorization_url(app: &Router) -> reqwest::Url {
         .as_str()
         .expect("owned pending authorization URL");
     reqwest::Url::parse(authorize).unwrap()
+}
+
+async fn fixture_native_status(app: &Router) -> Value {
+    let status =
+        body(request(app, "/api/mcp/status", Some(OWNER), Some(LOOPBACK), None).await).await;
+    status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == NATIVE_SLOT)
+        .unwrap()
+        .clone()
+}
+
+async fn fixture_step_up_url(app: &Router) -> (reqwest::Url, String) {
+    let (status, authorize) = loop {
+        let mut status = fixture_native_status(app).await;
+        if status["state"] == "unauthorized" {
+            let url = status["pending_oauth_url"].take();
+            if let Some(url) = url.as_str() {
+                break (status, reqwest::Url::parse(url).unwrap());
+            }
+        }
+        tokio::task::yield_now().await;
+    };
+    let params: HashMap<_, _> = authorize.query_pairs().collect();
+    let scopes: HashSet<_> = params["scope"].split_whitespace().collect();
+    assert_eq!(scopes, HashSet::from(["example.read", STEP_UP_SCOPE]));
+    let state = params["state"].to_string();
+    let remaining = status.to_string();
+    assert!(!remaining.contains(authorize.as_str()));
+    assert!(!remaining.contains(&state));
+    assert!(!remaining.contains(RPC_ERROR_MESSAGE));
+    (authorize, state)
 }
 
 async fn deliver_fixture_authorization(
