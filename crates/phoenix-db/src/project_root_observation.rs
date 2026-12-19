@@ -155,28 +155,22 @@ pub(crate) fn directory_identity(_path: &Path) -> Result<String, String> {
     Err("directory identity unavailable".into())
 }
 
+type CapturedRoot = (
+    String,
+    String,
+    String,
+    Option<CheckoutIdentity>,
+    Option<String>,
+);
+
 /// Ordered root capture issued only after filesystem validation.
 #[derive(Debug)]
 pub struct ValidatedProjectCapture {
-    roots: Vec<(
-        String,
-        String,
-        String,
-        Option<CheckoutIdentity>,
-        Option<String>,
-    )>,
+    roots: Vec<CapturedRoot>,
 }
 
 impl ValidatedProjectCapture {
-    pub(crate) fn roots(
-        &self,
-    ) -> &[(
-        String,
-        String,
-        String,
-        Option<CheckoutIdentity>,
-        Option<String>,
-    )] {
+    pub(crate) fn roots(&self) -> &[CapturedRoot] {
         &self.roots
     }
 }
@@ -201,11 +195,14 @@ pub fn validate_project_capture(
                 ProjectRootKind::GitCheckout => "git_checkout",
                 ProjectRootKind::Directory => "directory",
             };
+            #[cfg(unix)]
             let directory_identity = if root.configured_kind == ProjectRootKind::Directory {
                 Some(directory_identity(&root.resolved_path)?)
             } else {
                 None
             };
+            #[cfg(not(unix))]
+            let directory_identity = None;
             let identity = if root.configured_kind == ProjectRootKind::GitCheckout {
                 Some(checkout_identity(&root.resolved_path)?)
             } else {

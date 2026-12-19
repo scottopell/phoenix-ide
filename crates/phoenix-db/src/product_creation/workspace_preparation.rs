@@ -2,6 +2,7 @@ use super::*;
 
 struct VerifiedWorkspace {
     directory_identity: String,
+    parent_identity: String,
     identities: [String; 2],
     links: [String; 2],
     destination: String,
@@ -9,6 +10,7 @@ struct VerifiedWorkspace {
     registration: String,
     common: String,
     source: String,
+    source_identity: crate::project_root_observation::CheckoutIdentity,
 }
 
 fn open_directory_nofollow(path: &std::path::Path) -> DbResult<std::os::fd::OwnedFd> {
@@ -47,10 +49,29 @@ fn open_directory_nofollow(path: &std::path::Path) -> DbResult<std::os::fd::Owne
                 }
                 current = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
             }
-            _ => return Err(DbError::Serialization("invalid parent path".into())),
+            std::path::Component::Prefix(_)
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => {
+                return Err(DbError::Serialization("invalid parent path".into()))
+            }
         }
     }
     Ok(current)
+}
+
+fn require_private_directory(path: &std::path::Path) -> DbResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let fd = open_directory_nofollow(path)?;
+    let file = std::fs::File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|e| DbError::Serialization(e.to_string()))?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err(DbError::Serialization(
+            "workspace parent is not private".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn fd_identity(fd: &std::os::fd::OwnedFd) -> DbResult<String> {
@@ -67,6 +88,7 @@ fn fd_identity(fd: &std::os::fd::OwnedFd) -> DbResult<String> {
 
 #[allow(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "verify the entire one-shot composition"
 )]
 fn compose_workspace(
@@ -77,6 +99,7 @@ fn compose_workspace(
     registration: String,
     common: String,
     source: String,
+    source_identity: crate::project_root_observation::CheckoutIdentity,
 ) -> DbResult<VerifiedWorkspace> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -187,11 +210,17 @@ fn compose_workspace(
     {
         return Err(DbError::Serialization("checkout witness changed".into()));
     }
+    crate::project_root_observation::verify_checkout_identity(
+        std::path::Path::new(&source),
+        &source_identity,
+    )
+    .map_err(DbError::Serialization)?;
     let links: [String; 2] = links
         .try_into()
         .map_err(|_| DbError::Serialization("incomplete workspace".into()))?;
     Ok(VerifiedWorkspace {
         directory_identity: directory,
+        parent_identity: parent_identity.to_owned(),
         identities,
         links,
         destination: destination
@@ -202,11 +231,15 @@ fn compose_workspace(
         registration,
         common,
         source,
+        source_identity,
     })
 }
 
 impl Database {
     /// Prepare a mixed managed/shared workspace once; uncertain effects remain blocked.
+    ///
+    /// # Errors
+    /// Returns an error if admission, filesystem verification, or settlement fails.
     #[cfg(unix)]
     #[allow(
         clippy::too_many_lines,
@@ -224,6 +257,12 @@ impl Database {
         let parent = destination
             .parent()
             .ok_or_else(|| DbError::Serialization("missing parent".into()))?;
+        require_private_directory(
+            parent
+                .parent()
+                .ok_or_else(|| DbError::Serialization("missing private root".into()))?,
+        )?;
+        require_private_directory(parent)?;
         let parent_identity = crate::project_root_observation::directory_identity(parent)
             .map_err(DbError::Serialization)?;
         if destination.file_name().is_none()
@@ -239,6 +278,18 @@ impl Database {
         let facts: (String, String, String, String, String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity, x.resolved_path, x.directory_identity, e.registration_identity, e.common_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots x ON x.request_id=s.request_id AND x.ordinal=1 WHERE s.request_id=?1 AND s.ordinal=0 AND r.status='present' AND x.directory_identity IS NOT NULL")
             .bind(request_id).fetch_one(&self.pool).await?;
         let source: String = sqlx::query_scalar("SELECT resolved_path FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0").bind(request_id).fetch_one(&self.pool).await?;
+        let captured_source: (String, String, String) = sqlx::query_as("SELECT checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0 AND kind='git_checkout'")
+            .bind(request_id).fetch_one(&self.pool).await?;
+        let source_identity = crate::project_root_observation::CheckoutIdentity {
+            checkout: captured_source.0,
+            git_dir: captured_source.1,
+            common_dir: captured_source.2,
+        };
+        crate::project_root_observation::verify_checkout_identity(
+            std::path::Path::new(&source),
+            &source_identity,
+        )
+        .map_err(DbError::Serialization)?;
         if parent != std::path::Path::new(&source).join(".phoenix/compositions") {
             return Err(DbError::Serialization(
                 "composition parent is not private".into(),
@@ -267,7 +318,12 @@ impl Database {
             }
         }
         if !self
-            .admit_project_workspace_preparation(request_id, claim, destination_str)
+            .admit_project_workspace_preparation(
+                request_id,
+                claim,
+                destination_str,
+                &parent_identity,
+            )
             .await?
         {
             return Err(DbError::Serialization(
@@ -298,6 +354,7 @@ impl Database {
             admitted.5,
             admitted.6,
             admitted.7,
+            source_identity,
         )?;
         if !self
             .finish_project_workspace_preparation(request_id, claim, verified)
@@ -311,6 +368,9 @@ impl Database {
     }
 
     /// Read and verify a complete preparation against the accepted capture and live claim.
+    ///
+    /// # Errors
+    /// Returns an error if the claim, mapping, or physical witnesses no longer match.
     #[cfg(unix)]
     #[allow(
         clippy::too_many_lines,
@@ -323,7 +383,7 @@ impl Database {
     ) -> DbResult<String> {
         use std::os::unix::fs::MetadataExt;
         let now = self.product_creation_fence_now();
-        let facts: (String, String, String, String, String, String, String, String, String) = sqlx::query_as("SELECT p.destination, p.directory_identity, r.resource_identity, e.checkout_identity, x.resolved_path, x.directory_identity, e.registration_identity, e.common_identity, g.resolved_path FROM project_workspace_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 AND s.reservation_id=p.reservation_id JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=p.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' WHERE (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2 AND p.request_id=?1 AND p.directory_identity IS NOT NULL AND j.status='claimed' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?5 AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4")
+        let facts: (String, String, String, String, String, String, String, String, String, String) = sqlx::query_as("SELECT p.destination, p.directory_identity, r.resource_identity, e.checkout_identity, x.resolved_path, x.directory_identity, e.registration_identity, e.common_identity, g.resolved_path, p.parent_identity FROM project_workspace_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 AND s.reservation_id=p.reservation_id JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=p.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' WHERE (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2 AND p.request_id=?1 AND p.directory_identity IS NOT NULL AND j.status='claimed' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?5 AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4")
             .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(now).fetch_one(&self.pool).await?;
         let destination = std::path::Path::new(&facts.0);
         let parent = destination
@@ -332,10 +392,29 @@ impl Database {
         if parent != std::path::Path::new(&facts.8).join(".phoenix/compositions") {
             return Err(DbError::Serialization("workspace parent changed".into()));
         }
+        let captured_source: (String, String, String) = sqlx::query_as("SELECT checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0 AND kind='git_checkout'")
+            .bind(request_id).fetch_one(&self.pool).await?;
+        let source_identity = crate::project_root_observation::CheckoutIdentity {
+            checkout: captured_source.0,
+            git_dir: captured_source.1,
+            common_dir: captured_source.2,
+        };
+        crate::project_root_observation::verify_checkout_identity(
+            std::path::Path::new(&facts.8),
+            &source_identity,
+        )
+        .map_err(DbError::Serialization)?;
+        require_private_directory(
+            parent
+                .parent()
+                .ok_or_else(|| DbError::Serialization("missing private root".into()))?,
+        )?;
+        require_private_directory(parent)?;
         let parent_fd = open_directory_nofollow(parent)?;
-        if fd_identity(&parent_fd)?
-            != crate::project_root_observation::directory_identity(parent)
-                .map_err(DbError::Serialization)?
+        if fd_identity(&parent_fd)? != facts.9
+            || fd_identity(&parent_fd)?
+                != crate::project_root_observation::directory_identity(parent)
+                    .map_err(DbError::Serialization)?
         {
             return Err(DbError::Serialization("workspace parent changed".into()));
         }
@@ -368,7 +447,7 @@ impl Database {
             let path = std::path::Path::new(&facts.0).join(names[n]);
             let m = std::fs::symlink_metadata(&path)
                 .map_err(|e| DbError::Serialization(e.to_string()))?;
-            if *ordinal != i64::try_from(n).expect("two roots")
+            if *ordinal != i64::try_from(n).map_err(|e| DbError::Serialization(e.to_string()))?
                 || exposure != names[n]
                 || target_id != identities[n]
                 || *link_id != format!("{}:{}", m.dev(), m.ino())
@@ -399,7 +478,7 @@ impl Database {
         claim: &ProductCreationClaim,
         destination: &str,
     ) -> DbResult<bool> {
-        self.admit_project_workspace_preparation(request_id, claim, destination)
+        self.admit_project_workspace_preparation(request_id, claim, destination, "test-parent")
             .await
     }
 
@@ -409,11 +488,12 @@ impl Database {
         request_id: &str,
         claim: &ProductCreationClaim,
         destination: &str,
+        parent_identity: &str,
     ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = self.product_creation_fence_now();
-        let result = sqlx::query("INSERT INTO project_workspace_preparations (request_id, reservation_id, destination, generation, worker_id, claim_token)
-            SELECT j.request_id, s.reservation_id, ?5, ?2, ?3, ?4
+        let result = sqlx::query("INSERT INTO project_workspace_preparations (request_id, reservation_id, destination, generation, worker_id, claim_token, parent_identity)
+            SELECT j.request_id, s.reservation_id, ?5, ?2, ?3, ?4, ?7
             FROM product_creation_jobs j
             JOIN product_creation_projects p ON p.request_id = j.request_id AND p.git_policy = 'managed'
             JOIN product_creation_project_root_starts s ON s.request_id = j.request_id AND s.ordinal = 0
@@ -426,7 +506,7 @@ impl Database {
               AND EXISTS (SELECT 1 FROM product_creation_project_roots x WHERE x.request_id = j.request_id AND x.ordinal = 1 AND x.kind = 'directory')
               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id)
             ON CONFLICT DO NOTHING")
-            .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(destination).bind(now)
+            .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(destination).bind(now).bind(parent_identity)
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(result.rows_affected() == 1)
@@ -454,10 +534,11 @@ impl Database {
         ];
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = self.product_creation_fence_now();
-        let matches: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_workspace_preparations p JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 AND s.reservation_id=p.reservation_id JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=p.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' WHERE p.request_id=?1 AND p.destination=?2 AND r.resource_identity=?3 AND e.checkout_identity=?4 AND x.resolved_path=?5 AND x.directory_identity=?6 AND e.registration_identity=?7 AND e.common_identity=?8 AND g.resolved_path=?9 AND (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2)")
+        let matches: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_workspace_preparations p JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 AND s.reservation_id=p.reservation_id JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=p.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' WHERE p.request_id=?1 AND p.destination=?2 AND r.resource_identity=?3 AND e.checkout_identity=?4 AND x.resolved_path=?5 AND x.directory_identity=?6 AND e.registration_identity=?7 AND e.common_identity=?8 AND g.resolved_path=?9 AND g.checkout_identity=?10 AND g.git_dir_identity=?11 AND g.common_dir_identity=?12 AND p.parent_identity=?13 AND (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2)")
             .bind(request_id).bind(&verified.destination).bind(verified.targets[0].to_str())
             .bind(roots[0].1).bind(verified.targets[1].to_str()).bind(roots[1].1)
-            .bind(&verified.registration).bind(&verified.common).bind(&verified.source).fetch_one(&mut *tx).await?;
+            .bind(&verified.registration).bind(&verified.common).bind(&verified.source)
+            .bind(&verified.source_identity.checkout).bind(&verified.source_identity.git_dir).bind(&verified.source_identity.common_dir).bind(&verified.parent_identity).fetch_one(&mut *tx).await?;
         if !matches {
             tx.rollback().await?;
             return Ok(false);
@@ -506,7 +587,12 @@ mod tests {
             &expected,
             String::new(),
             String::new(),
-            String::new()
+            String::new(),
+            crate::project_root_observation::CheckoutIdentity {
+                checkout: String::new(),
+                git_dir: String::new(),
+                common_dir: String::new()
+            },
         )
         .is_err());
         assert_eq!(std::fs::read(outside.join("sentinel")).unwrap(), b"intact");
@@ -529,7 +615,12 @@ mod tests {
             &expected,
             String::new(),
             String::new(),
-            String::new()
+            String::new(),
+            crate::project_root_observation::CheckoutIdentity {
+                checkout: String::new(),
+                git_dir: String::new(),
+                common_dir: String::new()
+            },
         )
         .is_err());
         assert_eq!(

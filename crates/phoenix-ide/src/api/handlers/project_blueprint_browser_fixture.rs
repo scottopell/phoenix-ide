@@ -1098,6 +1098,17 @@ async fn project_blueprint_real_browser() {
         .await
         .is_err());
     assert!(!composed.exists());
+    let shared_identity: String = sqlx::query_scalar("SELECT directory_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=1")
+        .bind(request_id).fetch_one(db.pool()).await.unwrap();
+    sqlx::query("UPDATE product_creation_project_roots SET directory_identity=NULL WHERE request_id=?1 AND ordinal=1")
+        .bind(request_id).execute(db.pool()).await.unwrap();
+    assert!(db
+        .prepare_project_workspace(request_id, &original_claim, &composed)
+        .await
+        .is_err());
+    assert!(!composed.exists());
+    sqlx::query("UPDATE product_creation_project_roots SET directory_identity=?2 WHERE request_id=?1 AND ordinal=1")
+        .bind(request_id).bind(&shared_identity).execute(db.pool()).await.unwrap();
     db.prepare_project_workspace(request_id, &original_claim, &composed)
         .await
         .unwrap();
@@ -1456,7 +1467,8 @@ async fn project_blueprint_real_browser() {
         .await
         .is_ok());
     let link = composed.join("1-shared");
-    std::fs::remove_file(&link).unwrap();
+    let saved_link = composed.join("saved-shared-link");
+    std::fs::rename(&link, &saved_link).unwrap();
     std::os::unix::fs::symlink(&shared, &link).unwrap();
     assert!(restarted
         .read_prepared_project_workspace(&original_request_id, &original_claim)

@@ -3,6 +3,7 @@ CREATE TABLE project_workspace_preparations (
     request_id TEXT PRIMARY KEY REFERENCES product_creation_projects(request_id) ON DELETE RESTRICT,
     reservation_id TEXT NOT NULL UNIQUE REFERENCES product_creation_project_physical_evidence(reservation_id) ON DELETE RESTRICT,
     destination TEXT NOT NULL UNIQUE CHECK(length(trim(destination)) > 0),
+    parent_identity TEXT NOT NULL CHECK(length(parent_identity) > 0),
     generation INTEGER NOT NULL,
     worker_id TEXT NOT NULL,
     claim_token TEXT NOT NULL,

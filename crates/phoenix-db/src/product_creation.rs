@@ -7286,70 +7286,73 @@ mod product_creation_tests {
                 .unwrap(),
             start
         );
-        assert!(db
-            .admit_project_creation_effect("accepted", 0, &replacement.claim, "physical")
-            .await
-            .unwrap());
-        let physical = ProjectCreationPhysicalEvidence {
-            ownership_token: "owner",
-            exact_checkout_oid: &oid,
-            checkout_identity: "checkout",
-            registration_identity: "registration",
-            common_identity: "common",
-        };
-        assert!(db
-            .settle_project_creation_effect(
-                "accepted",
-                0,
-                &replacement.claim,
-                "physical",
-                &physical
-            )
-            .await
-            .unwrap());
-        assert!(!db
-            .test_admit_workspace_preparation("accepted", &claim.claim, "/composition")
-            .await
-            .unwrap());
-        assert!(db
-            .test_admit_workspace_preparation("accepted", &replacement.claim, "/composition")
-            .await
-            .unwrap());
-        assert!(!db
-            .test_admit_workspace_preparation("accepted", &replacement.claim, "/composition")
-            .await
-            .unwrap());
-        let ready: Option<String> = sqlx::query_scalar("SELECT directory_identity FROM project_workspace_preparations WHERE request_id='accepted'").fetch_one(db.pool()).await.unwrap();
-        assert!(ready.is_none());
-        assert!(db
-            .claim_project_product_creation(
-                "accepted",
-                "later",
-                "later",
-                now + chrono::Duration::seconds(1202),
-                chrono::Duration::minutes(10)
-            )
-            .await
-            .unwrap()
-            .is_none());
-        assert!(db
-            .cancel_product_creation("accepted", now + chrono::Duration::seconds(603))
-            .await
-            .unwrap());
-        assert!(db
-            .claim_next_product_creation_cleanup(
-                "cleanup",
-                "cleanup",
-                now + chrono::Duration::seconds(604),
-                chrono::Duration::minutes(10)
-            )
-            .await
-            .unwrap()
-            .is_none());
-        assert!(!db
-            .test_admit_workspace_preparation("accepted", &replacement.claim, "/different")
-            .await
-            .unwrap());
+        #[cfg(unix)]
+        {
+            assert!(db
+                .admit_project_creation_effect("accepted", 0, &replacement.claim, "physical")
+                .await
+                .unwrap());
+            let physical = ProjectCreationPhysicalEvidence {
+                ownership_token: "owner",
+                exact_checkout_oid: &oid,
+                checkout_identity: "checkout",
+                registration_identity: "registration",
+                common_identity: "common",
+            };
+            assert!(db
+                .settle_project_creation_effect(
+                    "accepted",
+                    0,
+                    &replacement.claim,
+                    "physical",
+                    &physical
+                )
+                .await
+                .unwrap());
+            assert!(!db
+                .test_admit_workspace_preparation("accepted", &claim.claim, "/composition")
+                .await
+                .unwrap());
+            assert!(db
+                .test_admit_workspace_preparation("accepted", &replacement.claim, "/composition")
+                .await
+                .unwrap());
+            assert!(!db
+                .test_admit_workspace_preparation("accepted", &replacement.claim, "/composition")
+                .await
+                .unwrap());
+            let ready: Option<String> = sqlx::query_scalar("SELECT directory_identity FROM project_workspace_preparations WHERE request_id='accepted'").fetch_one(db.pool()).await.unwrap();
+            assert!(ready.is_none());
+            assert!(db
+                .claim_project_product_creation(
+                    "accepted",
+                    "later",
+                    "later",
+                    now + chrono::Duration::seconds(1202),
+                    chrono::Duration::minutes(10)
+                )
+                .await
+                .unwrap()
+                .is_none());
+            assert!(db
+                .cancel_product_creation("accepted", now + chrono::Duration::seconds(603))
+                .await
+                .unwrap());
+            assert!(db
+                .claim_next_product_creation_cleanup(
+                    "cleanup",
+                    "cleanup",
+                    now + chrono::Duration::seconds(604),
+                    chrono::Duration::minutes(10)
+                )
+                .await
+                .unwrap()
+                .is_none());
+            assert!(!db
+                .test_admit_workspace_preparation("accepted", &replacement.claim, "/different")
+                .await
+                .unwrap());
+        }
         sqlx::query("UPDATE product_creation_resource_reservations SET status = 'cleanup_required' WHERE request_id = 'accepted'").execute(db.pool()).await.unwrap();
         assert!(db
             .project_root_start("accepted", 0, &replacement.claim, None)
