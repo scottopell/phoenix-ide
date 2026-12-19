@@ -62,3 +62,18 @@ Ran the real Axum HTTP/SSE server (`create_router` + real SQLite `/work/phoenix.
 | `--faults net` (`net-chunk-max=24`, `net-reset-permille=40`) | active chunk/reset/delay/refuse on both machines | 30 seeds | **30/30 ok** |
 | `--faults net,pause` (`pause-ms=100..800`, `net-chunk-max=32`, `net-reset=35‰`) | **1,920 pauses** (12.6M ms paused), **2,834 held frames** | 30 seeds | **30/30 ok** |
 | `--faults kill` (`crash-gap-ms=250..1200`, `max-boots=4`, 2 sweeps) | **32 live server SIGKILLs & restarts** mid-stream | 60 seeds | **60/60 ok** |
+
+## Rung 3: Multi-machine Federation (`peer-b` + `peer-a`)
+
+Ran two separate Phoenix instances across Patina's multi-machine fault engine (`[machine.peer-b]` at `10.0.0.2:8443` with real SQLite `/work/phoenix.db` + `RuntimeManager` + scripted `think`-tool LLM + `PeerAuthenticated` bearer enrollment; `[machine.main]` acting as `peer-a`). Exercised `/api/federation/peer/query-database`, `/api/federation/peer/subscriptions/v2/create` + `/replay`, and `/api/federation/peer/send-conversation-message` (6 distinct `operation_id`s with deliberate duplicate replays + retries across faults, triggering both direct turns and federated steering).
+
+**Result:** **0 bugs found across 91 runs.** Across 15 live network partitions (isolate, one-way, and split), 1,714 machine pauses, clock skews up to 1.91s, TCP chunking/resets, and 5 live `peer-b` SIGKILL+reboots, every federated message landed **exactly once** on `peer-b` with monotonic `sequence_id`s, empty post-settle `steering_messages`, and strictly monotonic v2 subscription replay cursors.
+
+**Notable Patina + `aws-lc-rs` finding:** Serving TLS via `rustls`/`aws-lc-rs` under Patina on ARM64 triggers `SIGABRT` inside `aws-lc-rs`'s FIPS jitter-entropy self-test because Patina emulates `mrs cntvct_el0` with a constant deterministic stride (`+1003`), yielding zero hardware timing jitter. Serving Phoenix's real Axum federation router over plain HTTP on Patina's virtual network retains full `PeerAuthenticated` bearer verification and all federation handlers without hitting the jitter RNG abort.
+
+| Sweep | Faults injected | Volume | Result |
+| --- | --- | --- | ---: |
+| Baseline (2-machine, no faults) | none | 1 run | **1/1 ok** (`total_msgs=12, markers=6, sub_facts=2`) |
+| `--faults net` (`net-chunk-max=64`, `net-reset-permille=35`) | active TCP chunking, resets, delays, connection refusals | 30 seeds | **30/30 ok** |
+| `--faults net,partition,clock,pause` | **15 partitions** (2 isolate, 4 one-way, 9 split; 12 cutting traffic), **1,714 pauses** (913s), **clock skews up to 1,911 ms** | 30 seeds | **30/30 ok** |
+| `--faults kill,clock` (`crash-gap-ms=300..1200`, `max-boots=4`) | **5 live `peer-b` SIGKILLs & restarts**, **clock skews up to 1,893 ms** | 30 seeds | **30/30 ok** |
