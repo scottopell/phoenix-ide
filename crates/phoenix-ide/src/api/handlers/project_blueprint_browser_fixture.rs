@@ -1885,12 +1885,27 @@ async fn project_blueprint_real_browser() {
         )
         .await
         .unwrap();
+    let reopened_state =
+        super::hard_delete_cascade_tests::make_federated_test_state_with_db(verified.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let terminal_addr = listener.local_addr().unwrap();
+    let terminal_server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            super::create_router(reopened_state)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
     for (conversation, expected) in [
         (member_id.as_str(), StatusCode::FORBIDDEN),
         ("ordinary-read-control", StatusCode::SWITCHING_PROTOCOLS),
     ] {
         let response = reqwest::Client::new()
-            .get(format!("{base}/api/conversations/{conversation}/terminal"))
+            .get(format!(
+                "http://{terminal_addr}/api/conversations/{conversation}/terminal"
+            ))
             .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
             .header("Connection", "upgrade")
             .header("Upgrade", "websocket")
@@ -1901,6 +1916,7 @@ async fn project_blueprint_real_browser() {
             .unwrap();
         assert_eq!(response.status(), expected);
     }
+    terminal_server.abort();
     let preview_roots = verified.preview_roots().await.unwrap();
     assert!(!preview_roots.contains(&destination));
     assert!(preview_roots
