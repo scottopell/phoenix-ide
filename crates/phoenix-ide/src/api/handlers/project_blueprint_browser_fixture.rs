@@ -230,6 +230,26 @@ fn fixture_error(status: StatusCode, message: &(impl ToString + ?Sized)) -> Fixt
     (status, Json(json!({"error": message.to_string()})))
 }
 
+#[cfg(unix)]
+async fn finish_qualification_check(
+    private: crate::runtime::PrivateQualificationRuntime,
+    result: Result<(), FixtureError>,
+) -> Result<crate::runtime::PrivateQualificationRuntime, FixtureError> {
+    match result {
+        Ok(()) => Ok(private),
+        Err(error) => match private.cancel_bounded().await {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!(
+                    "qualification failed: {}; cleanup failed: {cleanup}",
+                    error.1 .0
+                ),
+            )),
+        },
+    }
+}
+
 async fn member_receipt(
     state: &AppState,
     request_id: &str,
@@ -667,106 +687,103 @@ async fn publish_exchange_member(
     )
     .await
     .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
-    if !matches!(
-        outcome,
-        crate::runtime::SteeringWakeOutcome::Applied
-            | crate::runtime::SteeringWakeOutcome::NothingToDrain
-    ) {
-        return Err(fixture_error(
-            StatusCode::CONFLICT,
-            &format!("qualification wake failed: {outcome:?}"),
-        ));
-    }
-    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), gate.entered.notified())
-        .await
-        .map_err(|_| {
-            fixture_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "qualification provider was not invoked",
-            )
-        })?;
-    let ordinary_denial = isolated
-        .runtime
-        .get_or_create(staged_id)
-        .await
-        .err()
-        .unwrap_or_default();
-    if !ordinary_denial.contains("Project workspace is not an executable WorkScope environment")
-        || isolated.runtime.try_get_handle(staged_id).await.is_some()
-        || isolated
-            .runtime
-            .send_event(staged_id, crate::state_machine::Event::SteeringQueueChanged)
-            .await
-            .is_ok()
-    {
-        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), private_runtime.cancel())
+    let check = async {
+        if !matches!(
+            outcome,
+            crate::runtime::SteeringWakeOutcome::Applied
+                | crate::runtime::SteeringWakeOutcome::NothingToDrain
+        ) {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                &format!("qualification wake failed: {outcome:?}"),
+            ));
+        }
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), gate.entered.notified())
             .await
             .map_err(|_| {
                 fixture_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "private qualification cancellation timed out",
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "qualification provider was not invoked",
                 )
-            })?
-            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-        return Err(fixture_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "ordinary lookup or dispatch reached private qualification runtime",
-        ));
-    }
-    gate.release.add_permits(1);
-    let mut states = private_runtime.handle.state_rx.clone();
-    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let idle = states.borrow_and_update().phase == crate::state_machine::ConvState::Idle;
-            if idle {
-                let messages = state
-                    .db
-                    .get_messages(staged_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(objective) = messages.iter().find(|m| {
-                    m.message_id == request_id
-                        && m.message_type == phoenix_core::domain::db_schema::MessageType::User
-                }) {
-                    if messages.iter().any(|m| {
-                        m.sequence_id > objective.sequence_id
-                            && m.message_type == phoenix_core::domain::db_schema::MessageType::Agent
+            })?;
+        let ordinary_denial = isolated
+            .runtime
+            .get_or_create(staged_id)
+            .await
+            .err()
+            .unwrap_or_default();
+        if !ordinary_denial.contains("Project workspace is not an executable WorkScope environment")
+            || isolated.runtime.try_get_handle(staged_id).await.is_some()
+            || isolated
+                .runtime
+                .send_event(staged_id, crate::state_machine::Event::SteeringQueueChanged)
+                .await
+                .is_ok()
+        {
+            return Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ordinary lookup or dispatch reached private qualification runtime",
+            ));
+        }
+        gate.release.add_permits(1);
+        let mut states = private_runtime.handle.state_rx.clone();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let idle =
+                    states.borrow_and_update().phase == crate::state_machine::ConvState::Idle;
+                if idle {
+                    let messages = state
+                        .db
+                        .get_messages(staged_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if let Some(objective) = messages.iter().find(|m| {
+                        m.message_id == request_id
+                            && m.message_type == phoenix_core::domain::db_schema::MessageType::User
                     }) {
-                        return Ok::<(), String>(());
+                        if messages.iter().any(|m| {
+                            m.sequence_id > objective.sequence_id
+                                && m.message_type
+                                    == phoenix_core::domain::db_schema::MessageType::Agent
+                        }) {
+                            return Ok::<(), String>(());
+                        }
                     }
                 }
+                states
+                    .changed()
+                    .await
+                    .map_err(|_| "qualification runtime stopped before settlement".to_string())?;
             }
-            states
-                .changed()
-                .await
-                .map_err(|_| "qualification runtime stopped before settlement".to_string())?;
-        }
-    })
-    .await
-    .map_err(|_| {
-        fixture_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "qualification exchange did not settle",
-        )
-    })?
-    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    if isolated.runtime.get_or_create(staged_id).await.is_ok()
-        || isolated.runtime.try_get_handle(staged_id).await.is_some()
-    {
-        return Err(fixture_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "qualification runtime escaped ordinary access",
-        ));
-    }
-    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), private_runtime.retire())
+        })
         .await
         .map_err(|_| {
             fixture_error(
                 StatusCode::GATEWAY_TIMEOUT,
-                "qualification runtime did not retire",
+                "qualification exchange did not settle",
             )
         })?
         .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        if isolated.runtime.get_or_create(staged_id).await.is_ok()
+            || isolated.runtime.try_get_handle(staged_id).await.is_some()
+        {
+            return Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "qualification runtime escaped ordinary access",
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    let private_runtime = finish_qualification_check(private_runtime, check).await?;
+    private_runtime.retire().await.map_err(|e| {
+        let status = if e == "qualification runtime did not retire" {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        fixture_error(status, &e)
+    })?;
     let job = state
         .db
         .get_product_creation_job(&request_id)
@@ -1360,12 +1377,20 @@ async fn project_blueprint_real_browser() {
     )
     .await
     .expect("cancel provider entered");
-    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), private.cancel())
-        .await
-        .expect("private cancellation completed")
-        .unwrap();
-    phoenix_time::timer::timeout(
+    let error = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(60),
+        finish_qualification_check(
+            private,
+            Err(fixture_error(StatusCode::CONFLICT, "injected failure")),
+        ),
+    )
+    .await
+    .expect("failure cleanup completed")
+    .err()
+    .expect("injected failure propagated");
+    assert_eq!(error.0, StatusCode::CONFLICT);
+    phoenix_time::timer::timeout(
+        std::time::Duration::ZERO,
         cancel_gate.provider_dropped.notified(),
     )
     .await

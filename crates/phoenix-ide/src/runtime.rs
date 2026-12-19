@@ -763,15 +763,32 @@ impl PrivateQualificationRuntime {
             .map_err(|_| "qualification runtime cancellation failed".to_string())
     }
 
-    pub(crate) async fn retire(self) -> Result<(), String> {
-        self.handle
-            .event_tx
-            .send(Event::Shutdown)
+    pub(crate) async fn cancel_bounded(self) -> Result<(), String> {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), self.cancel())
             .await
-            .map_err(|e| e.to_string())?;
-        self.finished
-            .await
-            .map_err(|_| "qualification runtime retirement failed".to_string())
+            .map_err(|_| "private qualification cancellation timed out".to_string())?
+    }
+
+    pub(crate) async fn retire(mut self) -> Result<(), String> {
+        let result = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+            if let Err(error) = self.handle.event_tx.send(Event::Shutdown).await {
+                return Err((error.to_string(), false));
+            }
+            (&mut self.finished)
+                .await
+                .map_err(|_| ("qualification runtime retirement failed".to_string(), true))
+        })
+        .await;
+        let error = match result {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err((error, true))) => return Err(error),
+            Ok(Err((error, false))) => error,
+            Err(_) => "qualification runtime did not retire".to_string(),
+        };
+        match self.cancel_bounded().await {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(format!("{error}; cleanup failed: {cleanup}")),
+        }
     }
 }
 
@@ -7733,16 +7750,18 @@ impl RuntimeManager {
             let _sub_agent_retirement = sub_agent_retirement;
             #[cfg(all(test, unix))]
             if let Some((cancellation, finished)) = private_lifetime {
-                let run = phoenix_db::operation("conversation_runtime", runtime.run());
-                tokio::pin!(run);
-                let disposition = tokio::select! {
-                    result = &mut run => result,
-                    () = cancellation.cancelled() => {
-                        tokio::select! {
-                            result = &mut run => result,
-                            _ = private_shutdown_tx.send(Event::Shutdown) => run.await,
-                        }
-                    },
+                let disposition = {
+                    let run = phoenix_db::operation("conversation_runtime", runtime.run());
+                    tokio::pin!(run);
+                    tokio::select! {
+                        result = &mut run => result,
+                        () = cancellation.cancelled() => {
+                            tokio::select! {
+                                result = &mut run => result,
+                                _ = private_shutdown_tx.send(Event::Shutdown) => run.await,
+                            }
+                        },
+                    }
                 };
                 manager_for_cleanup
                     .propagate_fatal_runtime_exit(disposition, "direct_turn_terminal_evidence");
@@ -8203,38 +8222,49 @@ impl RuntimeManager {
             },
         ))
         .await?;
-        self.db()
-            .verify_published_project_workspace_for_qualification(&request_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        deposit_turn_trigger(&handle);
-        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        let (_retirement_tx, retirement_rx) = tokio::sync::oneshot::channel();
-        handle
-            .acknowledged_event_tx
-            .send(AcknowledgedRuntimeRequest::Event(Box::new(
-                AcknowledgedEventRequest {
-                    event: Event::SteeringQueueChanged,
-                    acknowledgement: ack_tx,
-                    retirement: retirement_rx,
-                },
-            )))
-            .await
-            .map_err(|e| e.to_string())?;
-        let AcknowledgedEventOutcome::SteeringWake(outcome) = ack_rx
-            .await
-            .map_err(|_| "qualification runtime stopped before wake settled".to_string())??
-        else {
-            return Err("Project steering wake received an unexpected acknowledgement".into());
+        let private = PrivateQualificationRuntime {
+            handle,
+            guard,
+            finished,
         };
-        Ok((
-            outcome,
-            PrivateQualificationRuntime {
-                handle,
-                guard,
-                finished,
+        let wake = async {
+            self.db()
+                .verify_published_project_workspace_for_qualification(&request_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            deposit_turn_trigger(&private.handle);
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let (_retirement_tx, retirement_rx) = tokio::sync::oneshot::channel();
+            private
+                .handle
+                .acknowledged_event_tx
+                .send(AcknowledgedRuntimeRequest::Event(Box::new(
+                    AcknowledgedEventRequest {
+                        event: Event::SteeringQueueChanged,
+                        acknowledgement: ack_tx,
+                        retirement: retirement_rx,
+                    },
+                )))
+                .await
+                .map_err(|e| e.to_string())?;
+            let AcknowledgedEventOutcome::SteeringWake(outcome) = ack_rx
+                .await
+                .map_err(|_| "qualification runtime stopped before wake settled".to_string())??
+            else {
+                return Err(
+                    "Project steering wake received an unexpected acknowledgement".to_string(),
+                );
+            };
+            Ok(outcome)
+        }
+        .await;
+        match wake {
+            Ok(outcome) => Ok((outcome, private)),
+            Err(error) => match private.cancel_bounded().await {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; cleanup failed: {cleanup}")),
             },
-        ))
+        }
     }
 
     pub(crate) async fn wake_deferred_steering(
