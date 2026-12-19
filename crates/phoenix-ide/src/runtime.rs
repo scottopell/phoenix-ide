@@ -7750,8 +7750,10 @@ impl RuntimeManager {
                 let disposition = tokio::select! {
                     result = &mut run => result,
                     () = cancellation.cancelled() => {
-                        let _ = private_shutdown_tx.send(Event::Shutdown).await;
-                        run.await
+                        tokio::select! {
+                            result = &mut run => result,
+                            _ = private_shutdown_tx.send(Event::Shutdown) => run.await,
+                        }
                     },
                 };
                 manager_for_cleanup
