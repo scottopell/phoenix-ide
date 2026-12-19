@@ -618,7 +618,7 @@ async fn publish_exchange_member(
         ));
     }
     sqlx::query("UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1")
-        .bind(&claimed.job.published_product_id)
+        .bind(claimed.job.published_product_id.as_str())
         .execute(&mut *lifecycle)
         .await
         .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
@@ -1328,7 +1328,7 @@ async fn project_blueprint_real_browser() {
         .unwrap());
     let lease_destination = git
         .join(".phoenix/compositions")
-        .join(&lease_claim.job.product_conversation_id);
+        .join(lease_claim.job.product_conversation_id.as_str());
     let result = db
         .test_prepare_project_workspace_after_compose(
             &lease_request,
