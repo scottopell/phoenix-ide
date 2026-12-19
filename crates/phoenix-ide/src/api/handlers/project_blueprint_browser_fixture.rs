@@ -9,7 +9,24 @@ use serde::Deserialize;
 use serde_json::json;
 use tower::ServiceExt;
 
-struct ProjectQualificationLlm;
+#[derive(Default)]
+struct ProjectQualificationLlm {
+    gate: Option<std::sync::Arc<QualificationGate>>,
+}
+
+struct QualificationGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+impl Default for QualificationGate {
+    fn default() -> Self {
+        Self {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl phoenix_llm::LlmService for ProjectQualificationLlm {
@@ -21,6 +38,14 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
         assert!(request.messages.iter().any(|message| message.role == MessageRole::User
             && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Project member")))),
             "qualification provider did not receive the initial objective");
+        if let Some(gate) = &self.gate {
+            gate.entered.notify_one();
+            gate.release
+                .acquire()
+                .await
+                .expect("qualification gate remains open")
+                .forget();
+        }
         Ok(phoenix_llm::LlmResponse {
             provider_replay: None,
             content: vec![ContentBlock::Text {
@@ -541,9 +566,12 @@ async fn publish_exchange_member(
             "publication without a receipt succeeded",
         ));
     }
+    let gate = std::sync::Arc::new(QualificationGate::default());
     let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         state.db.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm),
+        std::sync::Arc::new(ProjectQualificationLlm {
+            gate: Some(gate.clone()),
+        }),
     );
     let staged_id = claimed
         .job
@@ -614,6 +642,29 @@ async fn publish_exchange_member(
             &format!("qualification wake failed: {outcome:?}"),
         ));
     }
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), gate.entered.notified())
+        .await
+        .map_err(|_| {
+            fixture_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "qualification provider was not invoked",
+            )
+        })?;
+    if isolated.runtime.try_get_handle(staged_id).await.is_some()
+        || isolated.runtime.get_or_create(staged_id).await.is_ok()
+        || isolated
+            .runtime
+            .send_event(staged_id, crate::state_machine::Event::SteeringQueueChanged)
+            .await
+            .is_ok()
+    {
+        gate.release.add_permits(1);
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ordinary lookup or dispatch reached private qualification runtime",
+        ));
+    }
+    gate.release.add_permits(1);
     let mut states = handle.state_rx.clone();
     phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
         loop {
@@ -938,7 +989,7 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm),
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
     let mut ungated_state = state.clone();

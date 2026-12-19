@@ -6827,7 +6827,24 @@ impl RuntimeManager {
         // Reserve the broadcaster before any slow DB/filesystem discovery. SSE
         // subscribers and the eventual runtime therefore share one channel even
         // when they arrive while materialization is in flight.
-        let broadcaster = self.conversation_broadcaster(conversation_id).await;
+        #[cfg(all(test, unix))]
+        let private_qualification = matches!(
+            &admission,
+            RuntimeMaterializationAdmission::PublishedProjectQualification { .. }
+        );
+        #[cfg(not(all(test, unix)))]
+        let private_qualification = false;
+        let broadcaster = if private_qualification {
+            let last_seq = self
+                .db
+                .get_last_sequence_id(conversation_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            SseBroadcaster::new(SSE_BROADCAST_CAPACITY, last_seq)
+                .with_fatal_local_authority_fence(Arc::clone(&self.fatal_local_authority_fence))
+        } else {
+            self.conversation_broadcaster(conversation_id).await
+        };
 
         #[cfg(test)]
         if let Some(barrier) = self
@@ -7635,42 +7652,52 @@ impl RuntimeManager {
         // losing, not-yet-spawned executor.
         {
             drop(materialization_admission);
-            let mut runtimes = self.runtimes.write().await;
-            let mut reservations = self.evicted_broadcasters.write().await;
-            let _publication_admission = self.acquire_local_authority_pass().map_err(|()| {
-                broadcaster.close_publication();
-                reservations.remove(conversation_id);
-                "runtime admission closed after fatal local authority loss".to_string()
-            })?;
-            if let Some(existing) = runtimes.get(conversation_id) {
-                #[cfg(all(test, unix))]
-                if matches!(
-                    &admission,
-                    RuntimeMaterializationAdmission::PublishedProjectQualification { .. }
-                ) {
-                    return Err("qualification runtime already exists".into());
+            let _private_admission = if private_qualification {
+                Some(self.acquire_local_authority_pass().map_err(|()| {
+                    broadcaster.close_publication();
+                    "runtime admission closed after fatal local authority loss".to_string()
+                })?)
+            } else {
+                None
+            };
+            if !private_qualification {
+                let mut runtimes = self.runtimes.write().await;
+                let mut reservations = self.evicted_broadcasters.write().await;
+                let _publication_admission = self.acquire_local_authority_pass().map_err(|()| {
+                    broadcaster.close_publication();
+                    reservations.remove(conversation_id);
+                    "runtime admission closed after fatal local authority loss".to_string()
+                })?;
+                if let Some(existing) = runtimes.get(conversation_id) {
+                    #[cfg(all(test, unix))]
+                    if matches!(
+                        &admission,
+                        RuntimeMaterializationAdmission::PublishedProjectQualification { .. }
+                    ) {
+                        return Err("qualification runtime already exists".into());
+                    }
+                    let existing = existing.clone();
+                    reservations.remove(conversation_id);
+                    return Ok(existing);
                 }
-                let existing = existing.clone();
+                runtimes.insert(
+                    conversation_id.to_string(),
+                    ConversationHandle {
+                        event_tx,
+                        acknowledged_event_tx,
+                        handoff_review_tx: Some(handoff_review_tx),
+                        turn_trigger,
+                        broadcast_tx: broadcaster,
+                        identity,
+                        state_rx,
+                        startup_llm_recovery_ack: Arc::clone(&startup_llm_recovery_ack),
+                        sub_agent_run: live_sub_agent_run.clone(),
+                    },
+                );
+                // The live handle and reservation hand-off change atomically under
+                // the same lock order used by `conversation_broadcaster`.
                 reservations.remove(conversation_id);
-                return Ok(existing);
             }
-            runtimes.insert(
-                conversation_id.to_string(),
-                ConversationHandle {
-                    event_tx,
-                    acknowledged_event_tx,
-                    handoff_review_tx: Some(handoff_review_tx),
-                    turn_trigger,
-                    broadcast_tx: broadcaster,
-                    identity,
-                    state_rx,
-                    startup_llm_recovery_ack: Arc::clone(&startup_llm_recovery_ack),
-                    sub_agent_run: live_sub_agent_run.clone(),
-                },
-            );
-            // The live handle and reservation hand-off change atomically under
-            // the same lock order used by `conversation_broadcaster`.
-            reservations.remove(conversation_id);
         }
 
         let sub_agent_retirement = live_sub_agent_run
@@ -7679,6 +7706,11 @@ impl RuntimeManager {
         tokio::spawn(async move {
             let _sub_agent_retirement = sub_agent_retirement;
             let disposition = phoenix_db::operation("conversation_runtime", runtime.run()).await;
+            if private_qualification {
+                manager_for_cleanup
+                    .propagate_fatal_runtime_exit(disposition, "direct_turn_terminal_evidence");
+                return;
+            }
             manager_for_cleanup
                 .handle_primary_runtime_exit(
                     &cleanup_conversation,
@@ -8133,9 +8165,22 @@ impl RuntimeManager {
             .await
             .map_err(|e| e.to_string())?;
         deposit_turn_trigger(&handle);
-        let AcknowledgedEventOutcome::SteeringWake(outcome) = self
-            .deliver_acknowledged_event(&conversation_id, &handle, Event::SteeringQueueChanged)
-            .await?
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let (_retirement_tx, retirement_rx) = tokio::sync::oneshot::channel();
+        handle
+            .acknowledged_event_tx
+            .send(AcknowledgedRuntimeRequest::Event(Box::new(
+                AcknowledgedEventRequest {
+                    event: Event::SteeringQueueChanged,
+                    acknowledgement: ack_tx,
+                    retirement: retirement_rx,
+                },
+            )))
+            .await
+            .map_err(|e| e.to_string())?;
+        let AcknowledgedEventOutcome::SteeringWake(outcome) = ack_rx
+            .await
+            .map_err(|_| "qualification runtime stopped before wake settled".to_string())??
         else {
             return Err("Project steering wake received an unexpected acknowledgement".into());
         };
