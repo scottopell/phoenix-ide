@@ -393,9 +393,12 @@ try {
 
     const runtimeStatePath = `/api/test/projects/blueprints/runtime-state/${encodeURIComponent(runtimeId)}`;
     async function readRuntimeState() {
-      const response = await context.request.get(runtimeStatePath, { maxRedirects: 0, timeout: 5000 });
-      assert.equal(response.status(), 200, 'authenticated fixture state is readable');
-      return response.json();
+      const response = await reopened.evaluate(async path => {
+        const result = await fetch(path);
+        return { status: result.status, body: await result.json() };
+      }, runtimeStatePath);
+      assert.equal(response.status, 200, 'authenticated fixture state is readable');
+      return response.body;
     }
     const beforeDenial = await readRuntimeState();
     assert.deepEqual(beforeDenial.messages.map(([id]) => id), [initialExchange.messageId, initialExchange.assistantMessageId],
@@ -406,17 +409,22 @@ try {
     assert.equal(beforeDenial.activeRuntimeHandle, false, 'ordinary runtime manager has no Project handle');
 
     const followupId = randomUUID();
-    const followup = await context.request.post(`/api/conversations/${encodeURIComponent(runtimeId)}/chat`, {
-      data: {
+    const followup = await reopened.evaluate(async ({ path, payload }) => {
+      const result = await fetch(path, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      });
+      return { status: result.status, body: await result.json() };
+    }, {
+      path: `/api/conversations/${encodeURIComponent(runtimeId)}/chat`,
+      payload: {
         text: `ordinary follow-up ${randomUUID()}`,
         message_id: followupId,
         expansion_policy: 'literal_text',
         images: [], files: [],
       },
-      maxRedirects: 0, timeout: 10000,
     });
-    assert.equal(followup.status(), 400, 'ordinary runtime dispatch specifically refuses the Project workspace');
-    const denial = await followup.json();
+    assert.equal(followup.status, 400, 'ordinary runtime dispatch specifically refuses the Project workspace');
+    const denial = followup.body;
     assert.match(denial.error, /Project workspace is not an executable WorkScope environment/);
     const afterDenial = await readRuntimeState();
     assert.deepEqual(afterDenial, beforeDenial,
