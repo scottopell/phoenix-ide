@@ -1138,6 +1138,13 @@ const MIGRATIONS: &[Migration] = &[
             FOREIGN KEY (request_id, ordinal) REFERENCES product_creation_project_roots(request_id, ordinal) ON DELETE CASCADE
         ) WITHOUT ROWID;",
     },
+    Migration {
+        version: 216,
+        name: "project_capture_checkout_identity",
+        sql: r"ALTER TABLE product_creation_project_roots ADD COLUMN checkout_identity TEXT;
+              ALTER TABLE product_creation_project_roots ADD COLUMN git_dir_identity TEXT;
+              ALTER TABLE product_creation_project_roots ADD COLUMN common_dir_identity TEXT;",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17710,6 +17717,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (216, "project_capture_checkout_identity"),
         (215, "project_creation_root_starts"),
         (214, "project_capture_resolved_paths"),
         (213, "ember_runtime_liveness"),

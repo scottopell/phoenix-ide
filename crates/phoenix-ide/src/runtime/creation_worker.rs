@@ -1299,7 +1299,7 @@ pub(crate) async fn prepare_project_root_start(
     {
         return Ok(start);
     }
-    let repository = db
+    let (repository, identity) = db
         .claimed_project_git_root(request_id, ordinal, &claimed.claim)
         .await
         .map_err(|error| error.to_string())?;
@@ -1311,7 +1311,10 @@ pub(crate) async fn prepare_project_root_start(
                 "captured Project root no longer resolves to the same location".to_string(),
             );
         }
-        strict_product_creation_pin(path)
+        phoenix_db::project_root_observation::verify_checkout_identity(path, &identity)?;
+        let _lock = RepositoryMutationLock::acquire(path).map_err(|e| e.0)?;
+        phoenix_db::project_root_observation::verify_checkout_identity(path, &identity)?;
+        strict_product_creation_pin_locked(path)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1336,6 +1339,10 @@ pub(crate) async fn prepare_project_root_start(
 
 fn strict_product_creation_pin(repo_root: &Path) -> Result<(String, String), String> {
     let _lock = RepositoryMutationLock::acquire(repo_root).map_err(|e| e.0)?;
+    strict_product_creation_pin_locked(repo_root)
+}
+
+fn strict_product_creation_pin_locked(repo_root: &Path) -> Result<(String, String), String> {
     let remotes = crate::git_ops::run_git(repo_root, &["remote"])
         .map_err(|error| format!("could not inspect configured remotes: {error}"))?;
     if remotes.lines().any(|remote| remote.trim() == "origin") {

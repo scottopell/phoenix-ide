@@ -1534,7 +1534,7 @@ impl Database {
         if !active
             || saved.len() != roots.len()
             || !saved.iter().zip(roots).all(
-                |((kind, location), (observed_kind, observed_location, resolved))| {
+                |((kind, location), (observed_kind, observed_location, resolved, _))| {
                     kind == observed_kind && location == observed_location && !resolved.is_empty()
                 },
             )
@@ -1559,11 +1559,13 @@ impl Database {
         }
         sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, 'managed')")
             .bind(request_id).bind(project_id).execute(&mut *tx).await?;
-        for (ordinal, (kind, location, resolved)) in roots.iter().enumerate() {
+        for (ordinal, (kind, location, resolved, identity)) in roots.iter().enumerate() {
             let ordinal = i64::try_from(ordinal)
                 .map_err(|_| DbError::Serialization("too many roots".into()))?;
-            sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path) VALUES (?1, ?2, ?3, ?4, ?5)")
-                .bind(request_id).bind(ordinal).bind(kind).bind(location).bind(resolved).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
+                .bind(request_id).bind(ordinal).bind(kind).bind(location).bind(resolved)
+                .bind(identity.as_ref().map(|i| &i.checkout)).bind(identity.as_ref().map(|i| &i.git_dir))
+                .bind(identity.as_ref().map(|i| &i.common_dir)).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         let job = self
@@ -1871,17 +1873,31 @@ impl Database {
         request_id: &str,
         ordinal: i64,
         claim: &ProductCreationClaim,
-    ) -> DbResult<String> {
+    ) -> DbResult<(String, crate::project_root_observation::CheckoutIdentity)> {
         let now = self.product_creation_fence_now();
-        sqlx::query_scalar("SELECT r.resolved_path FROM product_creation_project_roots r
+        let row: Option<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT r.resolved_path, r.checkout_identity, r.git_dir_identity, r.common_dir_identity FROM product_creation_project_roots r
             JOIN product_creation_projects p ON p.request_id = r.request_id
             JOIN product_creation_jobs j ON j.request_id = r.request_id
             WHERE r.request_id = ?1 AND r.ordinal = ?2 AND r.kind = 'git_checkout'
               AND p.git_policy = 'managed' AND j.status = 'claimed' AND j.claim_generation = ?3
               AND j.claim_worker_id = ?4 AND j.claim_token = ?5 AND j.claim_lease_until_unix_micros > ?6")
             .bind(request_id).bind(ordinal).bind(claim.generation).bind(&claim.worker_id)
-            .bind(&claim.token).bind(now).fetch_optional(&self.pool).await?
-            .ok_or(DbError::ProductCreationClaimLost)
+            .bind(&claim.token).bind(now).fetch_optional(&self.pool).await?;
+        match row {
+            Some((path, Some(checkout), Some(git_dir), Some(common_dir))) => Ok((
+                path,
+                crate::project_root_observation::CheckoutIdentity {
+                    checkout,
+                    git_dir,
+                    common_dir,
+                },
+            )),
+            Some(_) => Err(DbError::Serialization(
+                "Project checkout identity is unknown".into(),
+            )),
+            None => Err(DbError::ProductCreationClaimLost),
+        }
     }
 
     /// Read or durably establish a managed Project root's start and reservation.
@@ -1893,6 +1909,14 @@ impl Database {
         claim: &ProductCreationClaim,
         candidate: Option<(&str, &str, &str)>,
     ) -> DbResult<Option<(String, String, String)>> {
+        let (path, expected) = self
+            .claimed_project_git_root(request_id, ordinal, claim)
+            .await?;
+        crate::project_root_observation::verify_checkout_identity(
+            std::path::Path::new(&path),
+            &expected,
+        )
+        .map_err(DbError::Serialization)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = self.product_creation_fence_now();
         let root: Option<(String,)> = sqlx::query_as(
