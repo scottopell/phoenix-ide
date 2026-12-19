@@ -3,8 +3,8 @@ use crate::api::federation::subscriptions::{
     SubscriptionV2Operation, SubscriptionV2Request, SubscriptionV2Response, SubscriptionV2Result,
 };
 use crate::api::federation::{
-    RemoteMessageText, RemoteQueryDatabaseRequest, RemoteSendMessageRequest, RemoteSendTarget,
-    RemoteSenderAttestation,
+    RemoteMessageText, RemoteQueryDatabaseRequest, RemoteSendMessageRequest,
+    RemoteSendMessageResponse, RemoteSendReceipt, RemoteSendTarget, RemoteSenderAttestation,
 };
 use crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db_and_llm;
 use phoenix_core::domain::federation_subscription::{
@@ -179,42 +179,85 @@ async fn post_json(
         .await
         .map_err(|_| "read timeout".to_string())?
         .map_err(|e| format!("read: {e}"))?;
-    let text = String::from_utf8(raw).map_err(|e| format!("utf8: {e}"))?;
-    let (head, resp_body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("malformed http response: {}", &text[..text.len().min(80)]))?;
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed or truncated http response headers".to_string())?;
+    let head = std::str::from_utf8(&raw[..split_pos]).map_err(|e| format!("header utf8: {e}"))?;
+    let body_bytes = &raw[split_pos + 4..];
     let status: u16 = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("missing status in {head}"))?;
-    let decoded = if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        let mut out = String::new();
-        let mut rest = resp_body;
-        loop {
-            let Some((hex_len, after_len)) = rest.split_once("\r\n") else {
-                break;
-            };
-            let n = usize::from_str_radix(hex_len.trim(), 16).unwrap_or(0);
-            if n == 0 {
-                break;
+
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid content-length {value:?}: {e}"))?,
+                );
             }
-            if after_len.len() < n {
+        }
+    }
+
+    let decoded_bytes: Vec<u8> = if is_chunked {
+        let mut out = Vec::new();
+        let mut rest = body_bytes;
+        let mut saw_terminator = false;
+        loop {
+            let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+                return Err("truncated chunked size line".into());
+            };
+            let size_line =
+                std::str::from_utf8(&rest[..crlf]).map_err(|e| format!("chunk size utf8: {e}"))?;
+            let hex_len = size_line.split(';').next().unwrap_or("").trim();
+            let n = usize::from_str_radix(hex_len, 16)
+                .map_err(|e| format!("invalid chunk size {hex_len:?}: {e}"))?;
+            let after_len = &rest[crlf + 2..];
+            if n == 0 {
+                // Terminating zero-length chunk must be followed by `\r\n` (or trailer lines ending in `\r\n\r\n`).
+                if after_len.starts_with(b"\r\n") || after_len.windows(4).any(|w| w == b"\r\n\r\n")
+                {
+                    saw_terminator = true;
+                    break;
+                }
+                return Err("truncated chunked terminator".into());
+            }
+            if after_len.len() < n + 2 || &after_len[n..n + 2] != b"\r\n" {
                 return Err("truncated chunked body".into());
             }
-            out.push_str(&after_len[..n]);
-            rest = after_len[n..]
-                .strip_prefix("\r\n")
-                .unwrap_or(&after_len[n..]);
+            out.extend_from_slice(&after_len[..n]);
+            rest = &after_len[n + 2..];
+        }
+        if !saw_terminator {
+            return Err("missing terminating zero-length chunk".into());
         }
         out
+    } else if let Some(expected_len) = content_length {
+        if body_bytes.len() != expected_len {
+            return Err(format!(
+                "truncated http body: got {} bytes, expected Content-Length {}",
+                body_bytes.len(),
+                expected_len
+            ));
+        }
+        body_bytes.to_vec()
     } else {
-        resp_body.to_string()
+        body_bytes.to_vec()
     };
+    let decoded = String::from_utf8(decoded_bytes).map_err(|e| format!("body utf8: {e}"))?;
     Ok((status, decoded))
 }
 
@@ -337,7 +380,7 @@ async fn patina_fed_peer_a() {
 
         phoenix_time::timer::timeout(Duration::from_secs(180), async {
             loop {
-                if let Ok((status, _)) = post_json(
+                if let Ok((status, body)) = post_json(
                     &host_port,
                     "/api/federation/peer/send-conversation-message",
                     &send_req,
@@ -345,7 +388,19 @@ async fn patina_fed_peer_a() {
                 .await
                 {
                     if (200..300).contains(&status) {
-                        return;
+                        let parsed: RemoteSendMessageResponse = serde_json::from_str(&body)
+                            .unwrap_or_else(|e| {
+                                panic!("invalid send response JSON for {marker}: {e}; body={body}")
+                            });
+                        match parsed.receipt {
+                            RemoteSendReceipt::Accepted { .. }
+                            | RemoteSendReceipt::Duplicate { .. } => return,
+                            RemoteSendReceipt::Rejected { code, message } => {
+                                panic!(
+                                    "federated send {marker} unexpectedly rejected: code={code:?} msg={message}"
+                                );
+                            }
+                        }
                     }
                 }
                 phoenix_time::timer::sleep(Duration::from_millis(50)).await;
@@ -354,15 +409,40 @@ async fn patina_fed_peer_a() {
         .await
         .unwrap_or_else(|_| panic!("federated send {marker} timed out"));
 
-        // Deliberate idempotent replay of the exact same op_id (must NOT duplicate!)
-        let _ = post_json(
-            &host_port,
-            "/api/federation/peer/send-conversation-message",
-            &send_req,
-        )
-        .await;
+        // Deliberate idempotent replay of the exact same op_id: retry across transport faults
+        // until the receiver responds, and verify it explicitly returns RemoteSendReceipt::Duplicate.
+        phoenix_time::timer::timeout(Duration::from_secs(180), async {
+            loop {
+                if let Ok((status, body)) = post_json(
+                    &host_port,
+                    "/api/federation/peer/send-conversation-message",
+                    &send_req,
+                )
+                .await
+                {
+                    if (200..300).contains(&status) {
+                        let parsed: RemoteSendMessageResponse = serde_json::from_str(&body)
+                            .unwrap_or_else(|e| {
+                                panic!("invalid replay response JSON for {marker}: {e}; body={body}")
+                            });
+                        match parsed.receipt {
+                            RemoteSendReceipt::Duplicate { .. } => return,
+                            other => {
+                                panic!(
+                                    "deliberate replay of {marker} must return Duplicate receipt, got {other:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+                phoenix_time::timer::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("federated deliberate replay {marker} timed out"));
 
         // Poll subscription v2 replay mid-flight from START, verifying strict event ordering
+        // and rejecting unexpected Gap or Ended outcomes.
         let replay_req = SubscriptionV2Request {
             caller_instance_id: peer_a_id,
             reference: sub_ref.clone(),
@@ -379,11 +459,12 @@ async fn patina_fed_peer_a() {
         .await
         {
             if (200..300).contains(&status) {
-                if let Ok(parsed) = serde_json::from_str::<SubscriptionV2Response>(&body) {
-                    if let SubscriptionV2Result::Replay {
+                let parsed: SubscriptionV2Response = serde_json::from_str(&body)
+                    .unwrap_or_else(|e| panic!("invalid mid-flight replay JSON: {e}; body={body}"));
+                match parsed.result {
+                    SubscriptionV2Result::Replay {
                         replay: SubscriptionEventReplay::Facts { events },
-                    } = parsed.result
-                    {
+                    } => {
                         let mut prev = SubscriptionCursor::START;
                         for ev in &events {
                             assert!(ev.sequence > prev, "non-monotonic replay sequence");
@@ -393,9 +474,23 @@ async fn patina_fed_peer_a() {
                             prev >= max_seq_seen,
                             "subscription replay cursor regressed across polls: {max_seq_seen:?} -> {prev:?}"
                         );
+                        assert!(
+                            events.len() >= observed_facts,
+                            "subscription fact count regressed across polls: {observed_facts} -> {}",
+                            events.len()
+                        );
                         max_seq_seen = prev;
                         observed_facts = events.len();
                     }
+                    SubscriptionV2Result::Replay {
+                        replay: SubscriptionEventReplay::Gap { gap },
+                    } => panic!("unexpected subscription Gap during mid-flight replay: {gap:?}"),
+                    SubscriptionV2Result::Replay {
+                        replay: SubscriptionEventReplay::Ended { reason },
+                    } => panic!(
+                        "subscription unexpectedly Ended during mid-flight replay: {reason:?}"
+                    ),
+                    other => panic!("unexpected mid-flight subscription replay variant: {other:?}"),
                 }
             }
         }
@@ -503,21 +598,38 @@ async fn patina_fed_peer_a() {
     );
     let final_resp: SubscriptionV2Response =
         serde_json::from_str(&body).expect("final subscription replay json");
-    if let SubscriptionV2Result::Replay {
-        replay: SubscriptionEventReplay::Facts { events },
-    } = final_resp.result
-    {
-        let mut prev = SubscriptionCursor::START;
-        for ev in &events {
-            assert!(ev.sequence > prev, "non-monotonic final replay sequence");
-            prev = ev.sequence;
+    match final_resp.result {
+        SubscriptionV2Result::Replay {
+            replay: SubscriptionEventReplay::Facts { events },
+        } => {
+            assert!(
+                !events.is_empty(),
+                "final subscription replay returned empty Facts after 6 completed federated turns"
+            );
+            let mut prev = SubscriptionCursor::START;
+            for ev in &events {
+                assert!(ev.sequence > prev, "non-monotonic final replay sequence");
+                prev = ev.sequence;
+            }
+            assert!(
+                prev >= max_seq_seen,
+                "final subscription replay regressed: {max_seq_seen:?} -> {prev:?}"
+            );
+            assert!(
+                events.len() >= observed_facts,
+                "final subscription fact count regressed: {observed_facts} -> {}",
+                events.len()
+            );
+            max_seq_seen = prev;
+            observed_facts = events.len();
         }
-        assert!(
-            prev >= max_seq_seen,
-            "final subscription replay regressed: {max_seq_seen:?} -> {prev:?}"
-        );
-        max_seq_seen = prev;
-        observed_facts = events.len();
+        SubscriptionV2Result::Replay {
+            replay: SubscriptionEventReplay::Gap { gap },
+        } => panic!("final subscription replay hit unexpected Gap: {gap:?}"),
+        SubscriptionV2Result::Replay {
+            replay: SubscriptionEventReplay::Ended { reason },
+        } => panic!("final subscription replay unexpectedly Ended: {reason:?}"),
+        other => panic!("unexpected final subscription replay variant: {other:?}"),
     }
 
     println!(
