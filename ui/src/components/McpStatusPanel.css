@@ -293,3 +293,23 @@
   font-size: 11px;
   overflow-wrap: anywhere;
 }
+
+.mcp-management-panel {
+  margin-top: 20px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-primary);
+  overflow: hidden;
+}
+
+.mcp-management-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+}
+
+.mcp-management-panel .mcp-server-header {
+  flex-wrap: wrap;
+}

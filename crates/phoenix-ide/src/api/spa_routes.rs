@@ -68,6 +68,7 @@ pub const SPA_ROUTES: &[SpaRoute] = &[
     },
     SpaRoute::Exact("/settings/llm-language"),
     SpaRoute::Exact("/settings/slack"),
+    SpaRoute::Exact("/settings/mcp"),
     SpaRoute::Exact("/codex/login"),
     SpaRoute::Param {
         prefix: "/c/",
