@@ -25,7 +25,6 @@ vi.mock('../api', async () => {
     api: {
       ...actual.api,
       getConversation: vi.fn(),
-      getLastDirectTurnCancellation: vi.fn<typeof actual.api.getLastDirectTurnCancellation>(async () => null),
       cancelConversation: vi.fn<typeof actual.api.cancelConversation>(),
       getConversationBySlug: vi.fn(),
       getConversationRoute: vi.fn(),
@@ -490,23 +489,8 @@ describe('live work-scope load admission in DesktopLayout', () => {
   });
 });
 
-describe('ConversationPage cancellation history', () => {
-  it('rereads settled history after Stop without waiting for a phase event', async () => {
-    vi.mocked(api.cancelConversation).mockImplementationOnce(async () => {
-      vi.mocked(api.getLastDirectTurnCancellation).mockResolvedValueOnce({
-        transcript_id: conversationId, turn_id: '88', settled_generation: '2', kind: 'explicit_stop',
-      });
-      return { ok: true };
-    });
-    renderPage(makeConversation({ state: { type: 'llm_requesting', attempt: 1, stopOccurrence: '88:2' } }));
-    const stop = await screen.findByRole('button', { name: /^Stop$/ });
-    expect(screen.queryByText(/Cancellation history/)).not.toBeInTheDocument();
-    fireEvent.click(stop);
-    expect(await screen.findByText(/turn 88: Stopped by an explicit Stop/)).toBeInTheDocument();
-    expect(api.cancelConversation).toHaveBeenCalledWith(conversationId, '88:2');
-  });
-
-  it('keeps the sent Stop bound and does not refresh history on a stale reply', async () => {
+describe('ConversationPage exact Stop', () => {
+  it('keeps the sent Stop bound and reports a stale reply', async () => {
     const { api: actualApi } = await vi.importActual<typeof import('../api')>('../api');
     vi.mocked(api.cancelConversation)
       .mockImplementationOnce(actualApi.cancelConversation)
@@ -528,7 +512,6 @@ describe('ConversationPage cancellation history', () => {
     const { store } = renderPage(makeConversation({
       state: { type: 'llm_requesting', attempt: 1, stopOccurrence: activeOccurrence },
     }));
-    await waitFor(() => expect(api.getLastDirectTurnCancellation).toHaveBeenCalled());
     fireEvent.click(await screen.findByRole('button', { name: /^Stop$/ }));
     expect(sent).toEqual(['88:2']);
 
@@ -539,37 +522,18 @@ describe('ConversationPage cancellation history', () => {
       type: 'sse_state_change', sequenceId: 2, stateUpdatedAt: Date.now(),
       phase: { type: 'llm_requesting', attempt: 1, stopOccurrence: activeOccurrence },
     }));
-    const beforeStaleReply = vi.mocked(api.getLastDirectTurnCancellation).mock.calls.length;
     const delayedOccurrence = sent[0];
     await act(async () => delayedA.resolve(Response.json({ ok: true, no_op: delayedOccurrence !== activeOccurrence })));
-    expect(api.getLastDirectTurnCancellation).toHaveBeenCalledTimes(beforeStaleReply);
-    expect(screen.queryByText(/Cancellation history/)).not.toBeInTheDocument();
+    expect(await screen.findByText('Stop did not cancel a turn')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /^Stop$/ }));
     expect(sent).toEqual(['88:2', '89:1']);
-    await waitFor(() => expect(api.getLastDirectTurnCancellation).toHaveBeenCalledTimes(beforeStaleReply + 1));
   });
 
   it('does not send a legacy Stop when the phase has no occurrence', async () => {
     renderPage(makeConversation({ state: { type: 'llm_requesting', attempt: 1 } }));
     expect(await screen.findByRole('button', { name: /^Stop$/ })).toBeDisabled();
     expect(api.cancelConversation).not.toHaveBeenCalled();
-  });
-
-  it.each([true, false])('loads only on the owner view with controls enabled: %s', async (enabled) => {
-    if (enabled) {
-      vi.mocked(api.getLastDirectTurnCancellation).mockResolvedValueOnce({
-        transcript_id: conversationId, turn_id: '87', settled_generation: '2', kind: 'explicit_stop',
-      });
-    }
-    renderPage(makeConversation(), slug, '', '/c', false, [historyMessage], enabled);
-    await screen.findByText('keep this history visible');
-    if (enabled) {
-      expect(await screen.findByText(/turn 87: Stopped by an explicit Stop/)).toBeInTheDocument();
-    } else {
-      expect(api.getLastDirectTurnCancellation).not.toHaveBeenCalled();
-      expect(screen.queryByText(/Cancellation history/)).not.toBeInTheDocument();
-    }
   });
 });
 
