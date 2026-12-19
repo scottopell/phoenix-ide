@@ -1,0 +1,6 @@
+[machine.main]
+faults = false
+
+[machine.peer-b]
+run = ["/guest/fed_guest", "--exact", "api::federation_two_instance::federation_cluster::patina_fed_peer_b", "--ignored", "--nocapture"]
+ready = "patina ctl wait :8443"

@@ -325,15 +325,14 @@ THE SYSTEM SHALL show "Stopping..." state
 AND disable further stop attempts
 AND keep the Steer action available when the cancellation state accepts steering messages
 
-**REQ-CONV-008a: Exact-turn Stop evidence**
+**REQ-CONV-008a: Exact-turn Stop and audit boundary**
 
-WHERE the conversation is shown with local owner controls
-THE SYSTEM SHALL distinguish a settled direct turn stopped by the explicit Stop action from one interrupted by the runtime or cancelled for an unknown reason.
+The ordinary and Ember conversation UI SHALL NOT display settled cancellation history or automatically request it on load, update, or reconnect. This does not change current-operation or Stop error feedback.
 
 WHEN history expansion merges a response without a Stop occurrence while the live SSE phase carries one
 THE SYSTEM SHALL retain that phase and occurrence as a pair, including when a successor became active while the history request was in flight.
 
-The history indicator identifies the newest retained cancelled direct turn by turn ID within the product conversation, including predecessor transcripts. It is not acknowledgement of the latest Stop request. A request, late or stale Stop, or unsourced cancellation SHALL NOT be presented as confirmation that the owner stopped a turn. Shared and peer views SHALL NOT receive the owner receipt.
+The owner-only audit read identifies the newest retained cancelled direct turn by turn ID within the product conversation, including predecessor transcripts. It distinguishes explicit Stop, runtime interruption, and unknown cause, and is not acknowledgement of the latest Stop request. A request, late or stale Stop, or unsourced cancellation SHALL NOT be treated as confirmation that the owner stopped a turn. Shared and peer views SHALL NOT receive the owner receipt.
 
 **Rationale:** Users need escape hatch for runaway operations or mistakes.
 

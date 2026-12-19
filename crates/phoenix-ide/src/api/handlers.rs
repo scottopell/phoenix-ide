@@ -14942,6 +14942,10 @@ pub(crate) mod hard_delete_cascade_tests {
         db.create_conversation(id, id, dir.path().to_str().unwrap(), true, None, None)
             .await
             .unwrap();
+        let ember = db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
         state.runtime.start_sub_agent_handler().await;
         state.runtime.start_direct_turn_worker().await.unwrap();
         let runtime = state.runtime.clone();
@@ -14990,6 +14994,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 .arg("scripts/check-exact-stop.mjs")
                 .arg(address.port().to_string())
                 .arg(id)
+                .arg(ember.id)
                 .arg(chromium)
                 .kill_on_drop(true)
                 .status(),
@@ -15019,7 +15024,7 @@ pub(crate) mod hard_delete_cascade_tests {
         // Write past libtest's capture into the hosted per-test evidence log.
         writeln!(
             std::io::stderr(),
-            "rendered Stop verified: stale request was a no-op and matching owner Stop settled durably"
+            "rendered Stop verified: stale request was a no-op and matching owner Stop settled durably; ordinary and Ember load/update/reconnect did not request or render cancellation history"
         )
         .unwrap();
     }

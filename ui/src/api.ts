@@ -172,13 +172,6 @@ export type EffortCapabilities =
     native_default?: NativeDefaultCapability;
   };
 
-export interface DirectTurnCancellationReceipt {
-  transcript_id: string;
-  turn_id: string;
-  settled_generation: string;
-  kind: 'explicit_stop' | 'runtime_interruption' | 'unknown';
-}
-
 export interface Conversation {
   id: string;
   slug: string;
@@ -2408,12 +2401,6 @@ export const api = {
     return resp.json();
   },
 
-  async getLastDirectTurnCancellation(convId: string, signal: AbortSignal): Promise<DirectTurnCancellationReceipt | null> {
-    const resp = await fetch(`/api/conversations/${encodeURIComponent(convId)}/last-direct-turn-cancellation`, { signal });
-    if (!resp.ok) throw new Error('Failed to fetch cancellation receipt');
-    return resp.json();
-  },
-
   async cancelConversation(convId: string, expectedOccurrence: string): Promise<{ ok: boolean; no_op?: boolean }> {
     const resp = await fetch(`/api/conversations/${encodeURIComponent(convId)}/cancel`, {
       method: 'POST',
@@ -2896,7 +2883,7 @@ export const api = {
   },
 
   async getMcpStatus(): Promise<McpServerStatus[]> {
-    const resp = await fetch('/api/mcp/status');
+    const resp = await fetch('/api/mcp/status', { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
     if (!resp.ok) throw new Error('Failed to get MCP status');
     return resp.json();
   },

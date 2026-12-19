@@ -1001,6 +1001,7 @@ pub fn transition_core(
         // Cancellation (REQ-BED-005)
         (CoreState::AwaitingSubAgents { .. }, CoreEvent::UserCancel { .. })
         | (CoreState::ToolExecuting { .. }, CoreEvent::UserCancel { .. })
+        | (CoreState::CancellingTool { .. }, CoreEvent::UserCancel { .. })
         | (CoreState::LlmRequesting { .. }, CoreEvent::UserCancel { .. })
         | (CoreState::ServerOverloadRetrying { .. }, CoreEvent::UserCancel { .. })
         | (CoreState::CancellingTool { .. }, CoreEvent::ToolAborted { .. })
@@ -1735,6 +1736,11 @@ fn handle_core_cancellation(
             }
 
             Ok(result)
+        }
+
+        // CancellingTool + UserCancel -> absorb (preserve state, phase, and cutoff)
+        (cancelling @ CoreState::CancellingTool { .. }, CoreEvent::UserCancel { .. }) => {
+            Ok(CoreTransitionResult::new(cancelling.clone()))
         }
 
         // LlmRequesting + UserCancel -> Idle
@@ -10038,6 +10044,44 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::NotifyParent { .. })),
             "a repeated cancel must NOT notify the parent before the tool settles"
+        );
+    }
+
+    #[test]
+    fn test_parent_cancelling_tool_absorbs_repeated_user_cancel() {
+        let cancelling = ConvState::CancellingTool {
+            tool_use_id: "tool-1".to_string(),
+            cause: CancelCause::UserRequested,
+            skipped_tools: vec![],
+            completed_results: vec![],
+            assistant_message: AssistantMessage::new(
+                "msg-1".to_string(),
+                vec![ContentBlock::tool_use(
+                    "tool-1",
+                    "bash",
+                    serde_json::json!({"op": "run", "cmd": "sleep 5"}),
+                )],
+                None,
+                None,
+            ),
+            pending_sub_agents: vec![],
+        };
+
+        let result = transition(
+            &cancelling,
+            &test_context(),
+            Event::UserCancel {
+                reason: Some("duplicate stop".to_string()),
+                cause: CancelCause::UserRequested,
+            },
+        )
+        .expect("parent CancellingTool + UserCancel must be absorbed");
+
+        assert_eq!(result.new_state, cancelling);
+        assert!(
+            result.effects.is_empty(),
+            "absorbing repeated UserCancel must emit no effects, got {:?}",
+            result.effects
         );
     }
 

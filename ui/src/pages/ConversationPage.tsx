@@ -70,7 +70,6 @@ import {
 import { ConversationReturnBreadcrumb } from '../components/ConversationReturnBreadcrumb';
 import { RenderProfiler } from '../dev/renderProfiler';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { DirectTurnCancellationStatus } from '../components/DirectTurnCancellationStatus';
 import { WorkControlBar } from '../components/WorkActions';
 import { ContextExhaustedHandoff } from '../components/ContextExhaustedHandoff';
 import {
@@ -420,7 +419,6 @@ function ConversationPageContent({
   // Page-level state — not conversation data
   const [error, setError] = useState<string | null>(null);
   const [discardingCreation, setDiscardingCreation] = useState(false);
-  const [stopHistoryRefresh, setStopHistoryRefresh] = useState(0);
   // Bumped by every user send or dismissal; see ErrorBanner `userActionSeq`.
   const userActionSeqRef = useRef(0);
   const historyGenerationRef = useRef(0);
@@ -1498,7 +1496,6 @@ function ConversationPageContent({
       const response = await api.cancelConversation(conversationId, occurrence);
       if (!response.ok) throw new Error('Stop was not accepted');
       if (response.no_op) showInfo('Stop did not cancel a turn');
-      else setStopHistoryRefresh((revision) => revision + 1);
     } catch (err) {
       showError(err instanceof Error ? err.message : 'Unable to request Stop');
     }
@@ -2299,15 +2296,6 @@ function ConversationPageContent({
             Dismiss
           </button>
         </div>
-      )}
-      {!readOnly && conversationId && (
-        <DirectTurnCancellationStatus
-          key={conversationId}
-          conversationId={conversationId}
-          phaseSequence={atom.phaseLastAppliedEventSeq}
-          stopHistoryRefresh={stopHistoryRefresh}
-          connected={isConnected}
-        />
       )}
       {convStateForChildren.type === 'provisioning' && (
         <div className="terminal-banner">
