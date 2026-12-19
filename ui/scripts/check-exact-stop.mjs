@@ -176,7 +176,8 @@ try {
       .getByTestId('product-conversation-composer').waitFor();
     await assertNoHistory(emberPage);
     await admit('Ember conversation live update', ember);
-    await emberPage.getByText('Ember conversation live update', { exact: true }).waitFor();
+    await emberPage.getByLabel('Conversation transcript')
+      .getByText('Ember conversation live update', { exact: true }).waitFor();
     await assertNoHistory(emberPage);
     await reconnect(emberPage);
     await assertNoHistory(emberPage);
