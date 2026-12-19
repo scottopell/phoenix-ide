@@ -85,6 +85,8 @@ pub enum LoginError {
     Loopback(String),
     #[error("auth file write error: {0}")]
     Write(String),
+    #[error("credentials saved, but directory durability sync failed: {0}")]
+    DurabilitySyncFailed(String),
     #[error("login was cancelled")]
     Cancelled,
 }
@@ -567,9 +569,15 @@ pub fn write_auth_file(auth_path: &Path, result: &LoginResult) -> Result<(), Log
         .map_err(|e| LoginError::Write(format!("serialize: {e}")))?;
 
     let _publication = crate::codex_credential::lock_auth_file_publication();
-    crate::codex_credential::write_auth_bytes_atomic(auth_path, &bytes)
-        .map_err(|e| LoginError::Write(format!("atomic write {}: {e}", auth_path.display())))?;
-    Ok(())
+    match crate::codex_credential::write_auth_bytes_atomic(auth_path, &bytes) {
+        Ok(()) => Ok(()),
+        Err(crate::codex_credential::AuthWriteError::BeforeCommit(e)) => Err(LoginError::Write(
+            format!("atomic write {}: {e}", auth_path.display()),
+        )),
+        Err(crate::codex_credential::AuthWriteError::DurabilitySyncFailed(e)) => Err(
+            LoginError::DurabilitySyncFailed(format!("{}: {e}", auth_path.display())),
+        ),
+    }
 }
 
 /// Convenience: take a [`TokenResponse`] from either flow, extract the
