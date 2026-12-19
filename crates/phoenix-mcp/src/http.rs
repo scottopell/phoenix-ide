@@ -195,7 +195,7 @@ impl HttpTransport {
     /// between requests instead of only on a POST reply.
     fn start_server_stream(&self) {
         let mut slot = self.stream_task.lock().unwrap();
-        if slot.is_some() {
+        if slot.is_some() || self.retired.is_cancelled() {
             return;
         }
         let stream = ServerStream {
@@ -326,7 +326,6 @@ impl HttpTransport {
                 tracing::warn!(
                     server = %self.name,
                     expected_id = id,
-                    got = ?message.get("id"),
                     "Mismatched response id, skipping"
                 );
                 None
@@ -392,13 +391,21 @@ fn bearer_header(oauth_bearer: Option<&SharedBearer>) -> Option<HeaderValue> {
     token_header(oauth_bearer?.read().unwrap().as_ref()?)
 }
 
-fn mark_rejected(shared: Option<&SharedBearer>, sent: Option<&OAuthBearer>) {
+fn request_bearer(shared: Option<&SharedBearer>) -> Option<(OAuthBearer, HeaderValue)> {
+    let bearer = shared?.read().unwrap().clone()?;
+    let header = token_header(&bearer)?;
+    Some((bearer, header))
+}
+
+fn mark_rejected(shared: Option<&SharedBearer>, sent: Option<&OAuthBearer>) -> bool {
     if let (Some(shared), Some(sent)) = (shared, sent) {
         let mut installed = shared.write().unwrap();
         if let Some(current) = installed.as_mut().filter(|current| *current == sent) {
             current.rejected = true;
+            return true;
         }
     }
+    false
 }
 
 async fn guarded_bearer(
@@ -410,9 +417,8 @@ async fn guarded_bearer(
             "native MCP dispatch authorization is no longer current".into(),
         ));
     }
-    cell.and_then(|cell| cell.read().unwrap().clone())
-        .filter(|bearer| bearer.grant_id == guard.grant_id() && !bearer.rejected)
-        .and_then(|bearer| token_header(&bearer).map(|header| (bearer, header)))
+    request_bearer(cell)
+        .filter(|(bearer, _)| bearer.grant_id == guard.grant_id() && !bearer.rejected)
         .ok_or_else(|| {
             TransportError::NotDispatched(
                 "native MCP bearer does not match the authorized grant".into(),
@@ -529,17 +535,12 @@ impl HttpTransport {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json_rpc_request(id, method, params);
 
-        let (client, bearer, header) = if let Some((bearer, header)) = bound_bearer {
-            (&self.exact_endpoint_client, Some(bearer), Some(header))
+        let (client, sent) = if bound_bearer.is_some() {
+            (&self.exact_endpoint_client, bound_bearer)
         } else {
-            let bearer = self
-                .oauth_bearer
-                .as_ref()
-                .and_then(|cell| cell.read().unwrap().clone());
-            let header = bearer.as_ref().and_then(token_header);
-            (&self.client, bearer, header)
+            (&self.client, request_bearer(self.oauth_bearer.as_ref()))
         };
-        let sent_bearer = bearer.filter(|_| header.is_some());
+        let (sent_bearer, header) = sent.unzip();
         let (builder, sent_session_id) = self.post_with_bearer(client, timeout, header);
         let response = builder
             .json(&body)
@@ -622,7 +623,9 @@ impl HttpTransport {
             if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
                 *self.protocol_version.lock().unwrap() = Some(version.to_string());
             }
-            self.start_server_stream();
+            if self.pinned_handshake.is_none() {
+                self.start_server_stream();
+            }
         }
 
         Ok(result)
@@ -708,6 +711,12 @@ impl McpTransport for HttpTransport {
 
     fn is_alive(&self) -> bool {
         !self.retired.is_cancelled()
+    }
+
+    fn start_published_stream(&self) {
+        if self.pinned_handshake.is_some() {
+            self.start_server_stream();
+        }
     }
 
     async fn quiesce(&self) -> Result<(), TransportError> {
@@ -881,7 +890,7 @@ impl ServerStream {
                     tracing::debug!(
                         server = %self.name,
                         reason,
-                        resume_from = ?last_event_id,
+                        resuming = last_event_id.is_some(),
                         delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                         "MCP server-initiated stream dropped; reconnecting"
                     );
@@ -958,9 +967,11 @@ impl ServerStream {
         let response = builder
             .send()
             .await
-            .map_err(|e| format!("GET stream request failed: {e}"))?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            mark_rejected(self.oauth_bearer.as_ref(), sent.as_ref());
+            .map_err(|e| format!("GET stream request failed: {}", e.without_url()))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && mark_rejected(self.oauth_bearer.as_ref(), sent.as_ref())
+        {
+            self.sink.on_session_reset();
         }
         Ok(response)
     }
@@ -1033,7 +1044,7 @@ impl ServerStream {
                     }
                     Err(e) => break format!("GET stream rejected: {e}"),
                 },
-                Some(Err(e)) => break format!("GET stream read error: {e}"),
+                Some(Err(e)) => break format!("GET stream read error: {}", e.without_url()),
                 None => match framer.finish() {
                     Ok(last) => {
                         if let Some(data) = last {
@@ -6781,8 +6792,33 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct OAuthTraceBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for OAuthTraceBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn denied_step_up_can_reauthorize_on_unchanged_reload() {
+        const CODE: &str = "fixture-step-up-authorization-code";
+        const DESCRIPTION: &str = "fixture-provider-step-up-description";
+        let logs = OAuthTraceBuffer::default();
+        let writer = logs.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
         let server = TestServer::start(handshake_responses("sess-1")).await;
         let manager = ready_refreshable_manager(&server).await;
         let handle = manager.servers.read().await.get("remote").unwrap().clone();
@@ -6795,7 +6831,9 @@ mod tests {
                 "remote",
                 &handle,
                 &permit,
-                "Bearer error=\"insufficient_scope\", scope=\"write\"",
+                &format!(
+                    "Bearer error=\"insufficient_scope\", scope=\"write\", error_description=\"{DESCRIPTION}\""
+                ),
             )
             .await
             .unwrap();
@@ -6813,7 +6851,8 @@ mod tests {
         manager
             .reload_from_configs(vec![("remote".into(), permit.config)])
             .await;
-        let new = query_params(&pending_auth_url(&manager).await.unwrap());
+        let new_url = pending_auth_url(&manager).await.unwrap();
+        let new = query_params(&new_url);
         let scope_set = |scopes: &str| {
             scopes
                 .split_whitespace()
@@ -6842,13 +6881,40 @@ mod tests {
         server.route("/token", token_response("at-2", Some("rt-2"), None));
         server.push_responses(handshake_responses("sess-2"));
         manager
-            .complete_oauth_authorization(&new["state"], "code", Some(&server.base()))
+            .complete_oauth_authorization(&new["state"], CODE, Some(&server.base()))
             .await
             .unwrap();
         handle.wait_for_settled().await;
         assert!(handle.snapshot().is_ready());
         server.push_responses(vec![delete_ack()]);
         manager.shutdown().await;
+
+        let requests = server.recorded_for_path("/token");
+        assert_eq!(requests.len(), 1);
+        let exchange = parse_form(&requests[0].1);
+        assert_eq!(exchange["code"], CODE);
+        let logs = logs.0.lock().unwrap();
+        let logs = std::str::from_utf8(&logs).unwrap();
+        assert!(logs.contains("Tool call needs additional scopes; awaiting re-authorization"));
+        assert!(logs.contains("MCP server requires OAuth authorization; waiting for the operator"));
+        for (kind, secret) in [
+            ("superseded authorization URL", old_url.as_str()),
+            ("current authorization URL", new_url.as_str()),
+            ("superseded state", old["state"].as_str()),
+            ("current state", new["state"].as_str()),
+            ("authorization code", CODE),
+            ("PKCE verifier", exchange["code_verifier"].as_str()),
+            ("provider error description", DESCRIPTION),
+            ("old access token", "at-1"),
+            ("old refresh token", "rt-1"),
+            ("new access token", "at-2"),
+            ("new refresh token", "rt-2"),
+        ] {
+            assert!(
+                !secret.is_empty() && !logs.contains(secret),
+                "{kind} leaked"
+            );
+        }
     }
 
     #[tokio::test]

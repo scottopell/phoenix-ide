@@ -23862,6 +23862,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn migration_209_assigns_durable_ids_to_legacy_oauth_grants() {
         use crate::{Database, McpOAuthRegistrationRow, McpOAuthTokenWrite};
 

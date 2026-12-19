@@ -327,6 +327,9 @@ pub trait McpTransport: Send + Sync {
         false
     }
 
+    /// Start any stream that requires a published, initialized session.
+    fn start_published_stream(&self) {}
+
     /// Stop local exchanges and background work while retaining remote session ownership.
     async fn quiesce(&self) -> Result<(), TransportError> {
         Ok(())
@@ -838,7 +841,6 @@ impl ServerMessageSink for NotificationSink {
         } else {
             tracing::debug!(
                 server = %self.server,
-                method = method,
                 "Skipping server notification"
             );
         }
@@ -1838,6 +1840,48 @@ enum RefreshRoute<'a> {
     Pinned(&'a NativeDispatchGuard),
 }
 
+async fn discover_refresh_target(
+    oauth_rt: &OAuthRuntime,
+    client: &reqwest::Client,
+    url: &str,
+    www_authenticate: Option<&str>,
+    bound: Option<&LoopbackRegistration>,
+) -> Result<(McpOAuthRefreshTarget, OAuthRegistrationRecord), RefreshFailure> {
+    let challenge = www_authenticate
+        .map(oauth::parse_bearer_challenge)
+        .unwrap_or_default();
+    let prm = oauth::fetch_protected_resource_metadata(client, url, &challenge)
+        .await
+        .map_err(RefreshFailure::metadata)?;
+    let lookup = bound.map_or(RegistrationLookup::Shared, RegistrationLookup::Bound);
+    let (metadata, registration) = resolve_authorization_server(oauth_rt, client, &prm, lookup)
+        .await
+        .map_err(|error| match error {
+            oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
+            error @ (oauth::OAuthRequestError::Transport(_)
+            | oauth::OAuthRequestError::Permanent(_)
+            | oauth::OAuthRequestError::Retryable { .. }) => RefreshFailure::metadata(error),
+        })?;
+    let registration = registration.ok_or_else(|| {
+        // Without a client identity the grant can never succeed; treat as
+        // a rejection so the dead token is discarded and a fresh flow
+        // (which registers a client) takes over.
+        RefreshFailure::Rejected(format!(
+            "no client registration for authorization server '{}'",
+            metadata.issuer
+        ))
+    })?;
+    let credentials = registration.credentials().clone();
+    Ok((
+        McpOAuthRefreshTarget {
+            issuer: metadata.issuer,
+            token_endpoint: metadata.token_endpoint,
+            client_id: credentials.client_id.clone(),
+        },
+        credentials,
+    ))
+}
+
 async fn exchange_refresh(
     oauth_rt: &OAuthRuntime,
     token: &OAuthTokenRecord,
@@ -1892,46 +1936,8 @@ async fn exchange_refresh(
             url,
             www_authenticate,
         } => {
-            let challenge = www_authenticate
-                .map(oauth::parse_bearer_challenge)
-                .unwrap_or_default();
-            let prm = oauth::fetch_protected_resource_metadata(&client, url, &challenge)
-                .await
-                .map_err(RefreshFailure::metadata)?;
-            let lookup = bound
-                .as_ref()
-                .map_or(RegistrationLookup::Shared, RegistrationLookup::Bound);
-            let (metadata, registration) =
-                resolve_authorization_server(oauth_rt, &client, &prm, lookup)
-                    .await
-                    .map_err(|error| match error {
-                        oauth::OAuthRequestError::Rejected(detail) => {
-                            RefreshFailure::Rejected(detail)
-                        }
-                        error @ (oauth::OAuthRequestError::Transport(_)
-                        | oauth::OAuthRequestError::Permanent(_)
-                        | oauth::OAuthRequestError::Retryable { .. }) => {
-                            RefreshFailure::metadata(error)
-                        }
-                    })?;
-            let registration = registration.ok_or_else(|| {
-                // Without a client identity the grant can never succeed; treat as
-                // a rejection so the dead token is discarded and a fresh flow
-                // (which registers a client) takes over.
-                RefreshFailure::Rejected(format!(
-                    "no client registration for authorization server '{}'",
-                    metadata.issuer
-                ))
-            })?;
-            let credentials = registration.credentials().clone();
-            (
-                McpOAuthRefreshTarget {
-                    issuer: metadata.issuer,
-                    token_endpoint: metadata.token_endpoint,
-                    client_id: credentials.client_id.clone(),
-                },
-                credentials,
-            )
+            discover_refresh_target(oauth_rt, &client, url, www_authenticate, bound.as_ref())
+                .await?
         }
     };
     let response = oauth::refresh_grant(
@@ -3413,7 +3419,7 @@ impl McpClientManager {
             Ok(_) => {
                 tracing::info!(
                     server = %name,
-                                "Tool call needs additional scopes; awaiting re-authorization"
+                    "Tool call needs additional scopes; awaiting re-authorization"
                 );
                 let result = self
                     .await_owned_oauth_flow(
@@ -4405,6 +4411,9 @@ impl McpClientManager {
         ) {
             self.recover_pinned_binding(binding, PinnedRecoveryStep::Refresh)
                 .await;
+        } else if outcome.recoverable {
+            self.recover_pinned_binding(binding, PinnedRecoveryStep::Reconnect)
+                .await;
         }
         if outcome.result.is_ok() {
             self.verify_native_binding(binding).await?;
@@ -4649,18 +4658,18 @@ impl McpClientManager {
         let Ok(server) = self.native_binding_server(binding).await else {
             return;
         };
-        let matches_grant = server
+        let rejected = server
             .oauth_bearer
             .read()
             .unwrap()
             .as_ref()
-            .is_some_and(|bearer| {
-                bearer.grant_id == grant
-                    && (!matches!(step, PinnedRecoveryStep::Refresh) || bearer.rejected)
-            });
-        if !matches_grant {
-            return;
-        }
+            .filter(|bearer| bearer.grant_id == grant)
+            .map(|bearer| bearer.rejected);
+        let step = match rejected {
+            Some(true) => PinnedRecoveryStep::Refresh,
+            Some(false) if matches!(step, PinnedRecoveryStep::Reconnect) => step,
+            Some(false) | None => return,
+        };
         let RecoveryClaim::Leader(permit) =
             binding.handle.claim_pinned_recovery(binding.epoch).await
         else {

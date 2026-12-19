@@ -1481,11 +1481,13 @@ impl Actor {
                     )
                 {
                     self.recovery_from = None;
-                    self.state = SupervisorState::Ready(Arc::new(server));
+                    let server = Arc::new(server);
+                    self.state = SupervisorState::Ready(Arc::clone(&server));
                     self.oauth_plan = None;
                     self.retry_attempt = 0;
                     self.snapshot.next_retry_at = None;
                     self.publish_snapshot(None, None);
+                    server.transport.start_published_stream();
                     let _ = reply.send(true);
                 } else {
                     let server = Arc::new(server);
@@ -1715,7 +1717,9 @@ impl Actor {
                 RetainedTransport::PinnedRecovery(server) => {
                     server.transport.shutdown_pinned().await
                 }
-                other => other.server().terminate().await,
+                other @ (RetainedTransport::TransportRecovery(_)
+                | RetainedTransport::OAuthRecovery { .. }
+                | RetainedTransport::Other(_)) => other.server().terminate().await,
             };
             if let Err(error) = retired {
                 errors.push(error.to_string());
