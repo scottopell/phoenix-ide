@@ -1307,6 +1307,94 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(archived, 1);
+
+    let first_request = receipt["firstExchangeRequestId"].as_str().unwrap();
+    let second_request = receipt["exchangeRequestId"].as_str().unwrap();
+    let first_member = receipt["firstExchangeMemberId"].as_str().unwrap();
+    let second_member = receipt["exchangeMemberId"].as_str().unwrap();
+    let first_runtime = receipt["firstExchangeRuntimeId"].as_str().unwrap();
+    let second_runtime = receipt["runtimeId"].as_str().unwrap();
+    assert_ne!(first_request, second_request);
+    assert_ne!(first_member, second_member);
+    assert_ne!(first_runtime, second_runtime);
+    let mut managed_paths = Vec::new();
+    for (request, member, runtime, shared_root, message, reply) in [
+        (
+            first_request,
+            first_member,
+            first_runtime,
+            &replacement,
+            "firstExchangeMessageId",
+            "firstExchangeAssistantMessageId",
+        ),
+        (
+            second_request,
+            second_member,
+            second_runtime,
+            &shared,
+            "messageId",
+            "assistantMessageId",
+        ),
+    ] {
+        let capture: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal",
+        ).bind(request).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            capture,
+            vec![
+                (
+                    "git_checkout".to_string(),
+                    git.to_string_lossy().into_owned()
+                ),
+                (
+                    "directory".to_string(),
+                    shared_root.to_string_lossy().into_owned()
+                ),
+            ]
+        );
+        let binding: (String, String, String) = sqlx::query_as(
+            "SELECT published_product_id, published_conversation_id, status FROM product_creation_jobs WHERE request_id=?1",
+        ).bind(request).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            binding,
+            (
+                member.to_string(),
+                runtime.to_string(),
+                "published".to_string()
+            )
+        );
+        let conversation = db.get_conversation(runtime).await.unwrap();
+        assert!(!conversation.archived);
+        let cwd = std::path::Path::new(&conversation.cwd);
+        let managed = std::fs::canonicalize(cwd.join("0-managed")).unwrap();
+        assert_ne!(managed, std::fs::canonicalize(&git).unwrap());
+        managed_paths.push(managed);
+        assert_eq!(
+            std::fs::canonicalize(cwd.join("1-shared")).unwrap(),
+            std::fs::canonicalize(shared_root).unwrap()
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM messages WHERE conversation_id=?1 AND message_id IN (?2, ?3)",
+        )
+        .bind(runtime)
+        .bind(receipt[message].as_str().unwrap())
+        .bind(receipt[reply].as_str().unwrap())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
+    }
+    assert_ne!(managed_paths[0], managed_paths[1]);
+    let accepted_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM product_creation_projects WHERE project_id=?1")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        accepted_members, 3,
+        "archive did not accept a further member"
+    );
     let locations: Vec<String> = sqlx::query_scalar(
         "SELECT location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal",
     )
