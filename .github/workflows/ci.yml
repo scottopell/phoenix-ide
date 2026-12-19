@@ -1085,9 +1085,9 @@ jobs:
     needs: [plan_check, check-worker-budget]
     if: ${{ needs.plan_check.outputs.ui == 'true' }}
     runs-on: ubuntu-latest
-    # 2 bootstrap + 15 install + 15 qualification + 2 artifacts + 1 post-actions.
+    # 2 bootstrap + 15 install + 15 geometry + 4 MCP + 2 artifacts + 1 post-actions.
     # Network allocations are estimates; per-action browser limits are unchanged.
-    timeout-minutes: 35
+    timeout-minutes: 39
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1102,6 +1102,7 @@ jobs:
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
       - name: Install fixture dependencies and browser
+        id: install_fixture_browser
         timeout-minutes: 15
         working-directory: ui
         run: |
@@ -1117,10 +1118,6 @@ jobs:
           python3 -m unittest discover -s ../scripts/ci -p 'test_isolate_geometry_apt_source.py'
           sudo python3 ../scripts/ci/isolate_geometry_apt_source.py
           pnpm exec playwright install --with-deps chromium
-      - name: Verify MCP connections with synthetic OAuth in Chromium
-        timeout-minutes: 4
-        working-directory: ui
-        run: node scripts/capture-mcp-connections.mjs
       - name: Qualify exact-source geometry and reader ownership
         timeout-minutes: 15
         env:
@@ -1159,6 +1156,11 @@ jobs:
           node scripts/capture-reminders.mjs
           CAPTURE_STORIES=mobile-continuation-ordinary,mobile-continuation-global CAPTURE_VIEWPORT=mobile-light PLAYWRIGHT_INSTALLED_ONLY=1 node scripts/capture-product-conversation.mjs
 
+      - name: Verify MCP connections with synthetic OAuth in Chromium
+        if: ${{ !cancelled() && steps.install_fixture_browser.outcome == 'success' }}
+        timeout-minutes: 4
+        working-directory: ui
+        run: node scripts/capture-mcp-connections.mjs
       - uses: actions/upload-artifact@v6
         if: always()
         timeout-minutes: 2

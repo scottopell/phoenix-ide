@@ -9,19 +9,27 @@ const noServers: McpServerStatus[] = [];
 
 type StatusSnapshot =
   | { kind: 'loading' | 'unavailable' }
-  | { kind: 'current' | 'stale'; servers: McpServerStatus[] };
+  | { kind: 'current' | 'refreshing' | 'stale'; servers: McpServerStatus[] };
+
+function revalidateStatus(previous: StatusSnapshot): StatusSnapshot {
+  return 'servers' in previous ? { kind: 'refreshing', servers: previous.servers } : { kind: 'loading' };
+}
+
+function markStatusStale(previous: StatusSnapshot): StatusSnapshot {
+  return 'servers' in previous ? { kind: 'stale', servers: previous.servers } : { kind: 'unavailable' };
+}
 
 function webUrl(value: string) {
   try {
     const url = new URL(value);
-    if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password) return url;
+    return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password ? url : undefined;
   } catch {
     return undefined;
   }
 }
 
 function oauthLink(server: McpServerStatus) {
-  if (server.transport !== 'http' || !server.pending_oauth_url) return undefined;
+  if (!server.pending_oauth_url) return undefined;
   const url = webUrl(server.pending_oauth_url);
   if (!url) return undefined;
   const callback = webUrl(url.searchParams.get('redirect_uri') ?? '');
@@ -61,9 +69,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
       },
       () => {
         if (statusRequest.current === request) {
-          setStatus(previous => 'servers' in previous
-            ? { kind: 'stale', servers: previous.servers }
-            : { kind: 'unavailable' });
+          setStatus(markStatusStale);
         }
       },
     ).finally(() => {
@@ -83,11 +89,11 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
     const server = servers.find(s => s.name === name);
     return outcome === 'removed' ? Boolean(server) : server?.state !== 'ready';
   });
-  const shouldPoll = status.kind !== 'current' || management || expanded || waitingForReload
+  const shouldPoll = status.kind !== 'current' || management || expanded || waitingForReload || servers.length === 0
     || servers.some(server => server.pending_oauth_url || connectionPending(server));
 
   useEffect(() => {
-    if (!shouldPoll || reloading) return;
+    if (!shouldPoll && !reloading) return;
     const interval = setInterval(() => { void fetchStatus(); }, 3000);
     return () => clearInterval(interval);
   }, [fetchStatus, shouldPoll, reloading]);
@@ -96,6 +102,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
     if (readOnly || reloading) return;
     setReloading(true);
     statusRequest.current = null;
+    setStatus(revalidateStatus);
     retryPoll.current = null;
     try {
       const result = await api.reloadMcp();
@@ -117,10 +124,11 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
         showToast(message, 3000);
       }
     } catch (error) {
-      showError(!management && error instanceof Error ? error.message : 'Failed to reload MCP configuration. Check the configuration on the Phoenix host and try again.', 5000);
+      showError(!management && error instanceof Error ? error.message : 'Failed to reload MCP configuration. Check the MCP configuration and Phoenix logs on the host, then try again.', 5000);
     } finally {
-      await fetchStatus(true);
+      setStatus(revalidateStatus);
       setReloading(false);
+      void fetchStatus(true);
     }
   }, [readOnly, reloading, management, fetchStatus, showToast, showError]);
 
@@ -161,16 +169,18 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
   const summary = summarizeMcpStatus(servers);
   const pendingOAuth = servers.filter(s => s.state === 'unauthorized');
   const failedServers = servers.filter(s => s.state === 'failed');
+  const canToggle = !readOnly && !reloading && status.kind === 'current';
 
   const summaryLabel = reloading ? 'reloading configuration…' : status.kind === 'loading' ? 'loading…'
-    : status.kind === 'unavailable' ? 'status unavailable' : status.kind === 'stale' ? 'status may be out of date'
+    : status.kind === 'refreshing' ? 'refreshing status…' : status.kind === 'unavailable' ? 'status unavailable' : status.kind === 'stale' ? 'status may be out of date'
     : management ? `${summary.ready} connected · ${summary.pendingOAuth} need sign-in · ${summary.failed} failed` : summary.label;
 
   const content = (
     <div className={`mcp-panel${expanded || management ? ' is-expanded' : ''}`}>
-      {status.kind === 'loading' && <GroundingState tone="loading">Loading MCP status…</GroundingState>}
-      {status.kind === 'unavailable' && <GroundingState tone="error">Could not load MCP status. Try refreshing.</GroundingState>}
-      {status.kind === 'stale' && <GroundingState tone="attention">Could not refresh MCP status. Showing the last known connection status.</GroundingState>}
+      {!reloading && status.kind === 'loading' && <GroundingState tone="loading">Loading MCP status…</GroundingState>}
+      {!reloading && status.kind === 'refreshing' && <GroundingState tone="loading">Refreshing MCP status. Showing the last known connection status.</GroundingState>}
+      {!reloading && status.kind === 'unavailable' && <GroundingState tone="error">Could not load MCP status. Try refreshing.</GroundingState>}
+      {!reloading && status.kind === 'stale' && <GroundingState tone="attention">Could not refresh MCP status. Showing the last known connection status.</GroundingState>}
       {!reloading && status.kind === 'current' && pendingOAuth.map(server => {
         const link = oauthLink(server);
         return (
@@ -211,7 +221,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
       ))}
       {servers.length === 0 ? (
         status.kind === 'current' && !reloading && <GroundingState>{management
-          ? 'No MCP servers configured. Reload configuration after adding a server on the Phoenix host.'
+          ? 'No MCP servers reported. If you expect a server, reload configuration or check the MCP configuration on the Phoenix host.'
           : 'No MCP servers connected for this conversation.'}</GroundingState>
       ) : (
         <div className="mcp-panel-body">
@@ -234,15 +244,16 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                   className={`mcp-server-toggle ${server.enabled ? 'on' : 'off'} ${togglingServers.has(server.name) ? 'toggling' : ''}`}
                   role={readOnly ? undefined : 'button'}
                   tabIndex={readOnly ? undefined : 0}
+                  aria-disabled={readOnly ? undefined : !canToggle || togglingServers.has(server.name)}
                   title={readOnly ? (server.enabled ? 'Enabled' : 'Disabled') : (server.enabled ? 'Disable server' : 'Enable server')}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (!readOnly && !togglingServers.has(server.name)) {
+                    if (canToggle && !togglingServers.has(server.name)) {
                       handleToggleEnabled(server.name, server.enabled);
                     }
                   }}
                   onKeyDown={(e) => {
-                    if (!readOnly && (e.key === 'Enter' || e.key === ' ') && !togglingServers.has(server.name)) {
+                    if (canToggle && (e.key === 'Enter' || e.key === ' ') && !togglingServers.has(server.name)) {
                       e.stopPropagation();
                       handleToggleEnabled(server.name, server.enabled);
                     }
@@ -288,7 +299,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
   if (management) return (
     <section className="mcp-management-panel" aria-label="Configured MCP servers">
       <div className="mcp-management-actions">
-        <button type="button" className="btn-secondary" disabled={reloading} onClick={() => { void fetchStatus(true); }}>Refresh status</button>
+        <button type="button" className="btn-secondary" onClick={() => { void fetchStatus(true); }}>Refresh status</button>
         {!readOnly && <button type="button" className="btn-secondary" disabled={reloading} onClick={handleReload}>Reload configuration</button>}
         <span className="mcp-server-meta" role="status">{summaryLabel}</span>
       </div>

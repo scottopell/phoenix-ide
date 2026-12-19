@@ -108,7 +108,7 @@ describe('MCP connection management', () => {
     getMcpStatus.mockRejectedValue(new Error('status unavailable'));
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
     await screen.findByText(/Could not load MCP status/);
-    expect(screen.queryByText(/No MCP servers configured/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No MCP servers reported/)).not.toBeInTheDocument();
     const refresh = screen.getByRole('button', { name: 'Refresh status' });
 
     getMcpStatus.mockResolvedValue([pending]);
@@ -124,7 +124,7 @@ describe('MCP connection management', () => {
 
     getMcpStatus.mockResolvedValue([]);
     fireEvent.click(refresh);
-    expect(await screen.findByText(/No MCP servers configured/)).toBeVisible();
+    expect(await screen.findByText(/No MCP servers reported/)).toBeVisible();
     expect(reloadMcp).not.toHaveBeenCalled();
   });
 
@@ -138,6 +138,50 @@ describe('MCP connection management', () => {
     await act(async () => resolveOld([pending]));
     expect(screen.queryByRole('link', { name: /Sign in to healthy/ })).not.toBeInTheDocument();
     expect(screen.getByText('Connected · 1 tool')).toBeVisible();
+  });
+
+  it('keeps web sign-in links published by legacy stdio bridges', async () => {
+    const bridge = { ...pending, transport: 'stdio' as const };
+    getMcpStatus.mockResolvedValue([bridge]);
+    render(<McpStatusPanel showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /^MCP/ }));
+    expect(await screen.findByRole('link', { name: /Sign in to healthy/ })).toHaveAttribute('href', bridge.pending_oauth_url);
+  });
+
+  it('allows status reads but withholds the sign-in link while reload is in progress', async () => {
+    getMcpStatus.mockResolvedValue([pending]);
+    let finishReload!: (result: McpReloadResult) => void;
+    reloadMcp.mockReturnValueOnce(new Promise(resolve => { finishReload = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    const signIn = { name: /Sign in to healthy/ };
+    await screen.findByRole('link', signIn);
+    fireEvent.click(screen.getByRole('button', { name: 'Reload configuration' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(screen.queryByRole('link', signIn)).not.toBeInTheDocument();
+
+    await act(async () => finishReload(emptyReload));
+    expect(await screen.findByRole('link', signIn)).toBeVisible();
+  });
+
+  it('lets the owner refresh again if the status read after reload stalls', async () => {
+    getMcpStatus.mockResolvedValue([pending]);
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await screen.findByRole('link', { name: /Sign in to healthy/ });
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    const reload = screen.getByRole('button', { name: 'Reload configuration' });
+    getMcpStatus.mockReturnValueOnce(new Promise(() => {}));
+    fireEvent.click(reload);
+    await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(2));
+    expect(refresh).toBeEnabled();
+    expect(screen.getByText(/Refreshing MCP status/)).toBeVisible();
+    expect(screen.queryByText(/Could not refresh MCP status/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Sign in to healthy/ })).not.toBeInTheDocument();
+    getMcpStatus.mockResolvedValue([healthy]);
+    fireEvent.click(refresh);
+    await screen.findByText('Connected · 1 tool');
+    expect(reloadMcp).toHaveBeenCalledOnce();
   });
 
   it('does not offer a sign-in action for an unsupported URL', async () => {

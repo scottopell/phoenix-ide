@@ -14,7 +14,19 @@ const checks = [];
 await mkdir(out, { recursive: true });
 await writeFile(`${out}/source.txt`, execFileSync('git', ['rev-parse', 'HEAD']));
 
-const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false } });
+const server = await createServer({
+  server: { host: '127.0.0.1', port: 0, hmr: false },
+  plugins: [{
+    name: 'mcp-connections-fixture-transport',
+    configureServer(vite) {
+      vite.middlewares.use('/api/product-conversations/events', (_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const list = { product_conversations: [], coordinator: null, history_count: 0 };
+        res.write(`event: product_conversations_snapshot\ndata: ${JSON.stringify({ sequence_id: 1, list })}\n\n`);
+      });
+    },
+  }],
+});
 try {
   await server.listen();
   const base = `http://127.0.0.1:${server.httpServer.address().port}`;
@@ -42,27 +54,34 @@ try {
           }
           if (url.origin !== base) return route.abort();
           const pathname = url.pathname;
+          const method = route.request().method();
           if (!pathname.startsWith('/api/')) return route.continue();
           if (pathname === '/api/auth/status') return route.fulfill({ json: { auth_required: true, authenticated } });
+          if (pathname === '/api/product-conversations/events') return route.continue();
           if (pathname === '/api/conversations') return route.fulfill({ json: { conversations: [] } });
-          if (pathname === '/api/mcp/status') {
+          if (pathname === '/api/mcp/status' && method === 'GET') {
             statusReads++;
             return status === null ? route.fulfill({ status: 503 }) : route.fulfill({ json: status });
           }
-          if (pathname === '/api/mcp/reload' && route.request().method() === 'POST') {
+          if (pathname === '/api/mcp/reload' && method === 'POST') {
             reloads++;
             status = [external];
             return route.fulfill({ json: { added: [], removed: [], restarted: [slot.name], unchanged: [], failed: [] } });
           }
-          if (pathname === '/api/mcp/oauth/callback') {
+          if (pathname === '/api/mcp/oauth/callback' && method === 'GET' && route.request().isNavigationRequest()) {
             status = [{ ...slot, state: denied ? 'failed' : 'connecting', ...(denied ? { last_error: 'Provider declined sign-in' } : {}) }];
             return route.fulfill({ contentType: 'text/html', body: `<h1>${denied ? 'Synthetic callback denied' : 'Synthetic callback accepted'}</h1>` });
           }
-          if (pathname.startsWith('/api/mcp/')) otherMcpMutations.push(pathname);
+          if (pathname.startsWith('/api/mcp/')) otherMcpMutations.push(`${method} ${pathname}`);
           return route.fulfill({ status: 404, json: {} });
         });
         const page = await context.newPage();
         page.setDefaultTimeout(15_000);
+        if (label === 'desktop') {
+          // Pause before app scripts register timers so only the explicit steps below can poll.
+          await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+          await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+        }
         const title = page.getByRole('heading', { name: 'MCP connections' });
         const signIn = page.getByRole('link', { name: /Sign in to Demo reports/ });
         const refresh = page.getByRole('button', { name: 'Refresh status' });
@@ -72,6 +91,7 @@ try {
         assert.equal(statusReads, 0, 'owner status is not requested by the login screen');
         authenticated = true;
         await page.goto(base);
+        await page.getByText('No Open conversations', { exact: true }).waitFor();
         await page.getByRole('button', { name: 'Settings', exact: true }).click();
         await page.getByRole('button', { name: /MCP connections/ }).click();
         await page.waitForURL(`${base}/settings/mcp`);
@@ -84,10 +104,15 @@ try {
         else assert.equal(await loopbackHint.count(), 0);
         await page.getByText(/does not grant Ember access/).waitFor();
         await page.getByText('Conversation tools off').waitFor();
-        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+        const hasOverflow = await page.locator('#main-area').evaluate(main =>
+          document.documentElement.scrollWidth > window.innerWidth || main.scrollWidth > main.clientWidth);
+        assert.equal(hasOverflow, false, `${label} MCP page has no horizontal overflow`);
         await page.screenshot({ path: `${out}/${label}-sign-in.png` });
 
         if (label === 'desktop') {
+          const waitForStatusRead = () => page.waitForRequest(request =>
+            request.url() === `${base}/api/mcp/status` && request.method() === 'GET');
+          const refreshStatus = () => Promise.all([waitForStatusRead(), refresh.click()]);
           const complete = async (heading) => {
             const [tab] = await Promise.all([context.waitForEvent('page'), signIn.click()]);
             await tab.getByRole('heading', { name: 'Synthetic provider' }).waitFor();
@@ -97,7 +122,7 @@ try {
             await tab.close();
           };
           await complete('Synthetic callback denied');
-          await refresh.click();
+          await refreshStatus();
           await page.getByText('Provider declined sign-in', { exact: true }).waitFor();
           assert.equal(await signIn.count(), 0);
           await page.screenshot({ path: `${out}/desktop-denial.png` });
@@ -107,27 +132,28 @@ try {
 
           denied = false;
           await complete('Synthetic callback accepted');
-          await refresh.click();
+          await refreshStatus();
           await page.getByText('connecting', { exact: true }).waitFor();
           assert.equal(await signIn.count(), 0);
           status = [{ ...slot, state: 'ready', tool_count: 1, tools: ['report'] }];
-          await refresh.click();
+          await Promise.all([waitForStatusRead(), page.clock.fastForward(3000)]);
           await page.getByText('Connected · 1 tool', { exact: true }).waitFor();
           await page.getByText('Conversation tools off').waitFor();
           await page.screenshot({ path: `${out}/desktop-connected.png` });
 
           status = null;
-          await refresh.click();
+          await refreshStatus();
           await page.getByText(/Showing the last known connection status/).waitFor();
           status = [];
-          await refresh.click();
-          await page.getByText(/No MCP servers configured/).waitFor();
+          await refreshStatus();
+          await page.getByText(/No MCP servers reported/).waitFor();
         }
         await page.getByRole('link', { name: 'Conversations', exact: true }).click();
         await page.waitForURL(`${base}/`);
+        assert.equal(reloads, label === 'desktop' ? 1 : 0);
         assert.deepEqual(otherMcpMutations, []);
         checks.push(label === 'desktop'
-          ? 'desktop: owner login gate, Settings navigation, direct reload, isolated synthetic provider, denial, reload/retry, accepted callback, connecting, ready, stale and empty status, exit'
+          ? 'desktop: owner login gate, Settings navigation, direct reload, isolated synthetic provider, denial, reload/retry, accepted callback, manual refresh to connecting, poll to ready, stale and empty status, exit'
           : 'mobile: owner login gate, Settings navigation, direct reload, loopback host guidance, no horizontal overflow, exit');
       } finally {
         await context.close();

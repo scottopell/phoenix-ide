@@ -19,6 +19,7 @@ export function McpConnectionsPage() {
             <p>Manage the MCP servers configured on your Phoenix host. No conversation required.</p>
             <p>Signing in connects Phoenix to the server. It does not grant Ember access or change which tools are enabled in conversations.</p>
             <p>Finish sign-in in the provider tab, then return here to check the connection. Use <strong>Refresh status</strong> to check immediately.</p>
+            <p><strong>Reload configuration</strong> reads the host configuration again and retries failed connections.</p>
             <McpStatusPanel management
               showToast={message => setNotice({ message, error: false })}
               showError={message => setNotice({ message, error: true })} />
