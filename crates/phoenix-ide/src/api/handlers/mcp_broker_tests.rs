@@ -566,6 +566,14 @@ fn fixture_mcp(
         traffic.expired_lists.fetch_add(1, Ordering::Relaxed);
         return StatusCode::NOT_FOUND.into_response();
     }
+    fixture_mcp_reply(&message, traffic, reject_rotated_list || expires_on_list)
+}
+
+fn fixture_mcp_reply(
+    message: &Value,
+    traffic: &FixtureTraffic,
+    notify_list_change: bool,
+) -> Response {
     if message["method"] == "initialize" {
         let session_count = traffic.sessions.fetch_add(1, Ordering::Relaxed) + 1;
         let session = format!("fixture-session-{session_count}");
@@ -593,7 +601,7 @@ fn fixture_mcp(
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     let reply = json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
-    if (reject_rotated_list || expires_on_list) && message["method"] == "tools/call" {
+    if notify_list_change && message["method"] == "tools/call" {
         let notification = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
         let ignored = json!({"jsonrpc": "2.0", "method": NOTIFICATION_DETAIL});
         return (
