@@ -10,7 +10,7 @@ import {
   replaceProjectBlueprintRoots,
   requestProjectMember,
   saveProjectBlueprint,
-  type PendingProjectMember,
+  type ProjectMember,
   type ProjectBlueprint,
   type ProjectRoot,
 } from './projectBlueprintQualificationApi';
@@ -160,7 +160,7 @@ function ProjectBlueprintForm({ mode }: { mode: BlueprintFormMode }) {
 }
 
 function ProjectMemberRequests({ projectId }: { projectId: string }) {
-  const [result, setResult] = useState<{ kind: 'loading' } | { kind: 'loaded'; members: PendingProjectMember[] } | { kind: 'error'; message: string }>({ kind: 'loading' });
+  const [result, setResult] = useState<{ kind: 'loading' } | { kind: 'loaded'; members: ProjectMember[] } | { kind: 'error'; message: string }>({ kind: 'loading' });
   const [submission, setSubmission] = useState<{ kind: 'idle' } | { kind: 'submitting'; requestId: string } | { kind: 'error'; requestId: string; message: string }>({ kind: 'idle' });
   useEffect(() => {
     const controller = new AbortController();
@@ -199,7 +199,11 @@ function ProjectMemberRequests({ projectId }: { projectId: string }) {
         <ul aria-label="Accepted Project member requests">
           {result.members.map(member => (
             <li key={member.id} data-member-id={member.id}>
-              <p role="status">Pending — conversation not available yet</p>
+              {member.status === 'published' && member.slug ? (
+                <Link to={`/c/${encodeURIComponent(member.slug)}`}>Open Project member conversation</Link>
+              ) : (
+                <p role="status">Pending — conversation not available yet</p>
+              )}
               <ol aria-label="Captured workspace roots">
                 {member.roots.map(root => (
                   <li key={root.location}>
