@@ -778,35 +778,6 @@ async fn project_blueprint_real_browser() {
         .admit_project_creation_effect(request_id, 0, &replacement_claim.claim, "after-cancel")
         .await
         .unwrap());
-    assert!(!reopened
-        .complete_project_creation_no_effect(request_id, 0, &replacement_claim.claim, "wrong")
-        .await
-        .unwrap());
-    assert!(reopened
-        .next_product_creation_deadline()
-        .await
-        .unwrap()
-        .is_none());
-    assert!(reopened
-        .complete_project_creation_no_effect(request_id, 0, &replacement_claim.claim, "unresolved")
-        .await
-        .unwrap());
-    assert!(reopened
-        .next_product_creation_deadline()
-        .await
-        .unwrap()
-        .is_some());
-    let cleanup = reopened
-        .claim_next_product_creation_cleanup(
-            "cleanup",
-            "cleanup-token",
-            deadline + chrono::Duration::seconds(1205),
-            chrono::Duration::minutes(10),
-        )
-        .await
-        .unwrap()
-        .expect("no-effect completion unblocks cancellation cleanup");
-    assert_eq!(cleanup.job.request_id, request_id);
     let ordinary_intent = ProductCreationIntent {
         cwd: git.to_str().unwrap().to_string(),
         objective: "Single root control".into(),
@@ -898,4 +869,28 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap()
         .is_none());
+    assert!(!restarted
+        .complete_project_creation_no_effect(request_id, 0, &replacement_claim.claim, "wrong")
+        .await
+        .unwrap());
+    assert!(restarted
+        .complete_project_creation_no_effect(request_id, 0, &replacement_claim.claim, "unresolved")
+        .await
+        .unwrap());
+    assert!(restarted
+        .next_product_creation_deadline()
+        .await
+        .unwrap()
+        .is_some());
+    let cleanup = restarted
+        .claim_next_product_creation_cleanup(
+            "cleanup",
+            "cleanup-token",
+            deadline + chrono::Duration::seconds(1205),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .expect("no-effect completion unblocks cancellation cleanup");
+    assert_eq!(cleanup.job.request_id, request_id);
 }
