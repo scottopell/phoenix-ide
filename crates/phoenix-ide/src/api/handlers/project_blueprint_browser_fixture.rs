@@ -691,6 +691,92 @@ async fn project_blueprint_real_browser() {
     );
     assert_eq!(reservations[0].status, "reserved");
     assert!(reservations[0].ownership_token.is_none());
+    assert!(!db
+        .admit_project_creation_effect(request_id, 0, &claimed.claim, "stale")
+        .await
+        .unwrap());
+    let (first, second) = tokio::join!(
+        db.admit_project_creation_effect(request_id, 0, &replacement_claim.claim, "first-effect"),
+        db.admit_project_creation_effect(request_id, 0, &replacement_claim.claim, "second-effect"),
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_ne!(first, second);
+    let winner = if first {
+        "first-effect"
+    } else {
+        "second-effect"
+    };
+    assert!(!db
+        .complete_project_creation_no_effect(request_id, 0, &replacement_claim.claim, "wrong")
+        .await
+        .unwrap());
+    assert!(db
+        .complete_project_creation_no_effect(request_id, 0, &replacement_claim.claim, winner)
+        .await
+        .unwrap());
+    assert!(db
+        .admit_project_creation_effect(request_id, 0, &replacement_claim.claim, "unresolved")
+        .await
+        .unwrap());
+    assert!(db
+        .claim_project_product_creation(
+            request_id,
+            "third-worker",
+            "third",
+            deadline + chrono::Duration::seconds(1202),
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .project_root_start(request_id, 0, &replacement_claim.claim, None)
+        .await
+        .is_err());
+    assert!(!db
+        .reset_product_creation_resource_after_cleanup(
+            request_id,
+            &replacement_claim.claim,
+            &retried.2,
+            deadline
+        )
+        .await
+        .unwrap());
+    assert!(db
+        .cancel_product_creation(request_id, deadline + chrono::Duration::seconds(1203))
+        .await
+        .unwrap());
+    assert!(db
+        .claim_next_product_creation_cleanup(
+            "cleanup",
+            "cleanup-token",
+            deadline + chrono::Duration::seconds(1204),
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    let reopened = phoenix_db::Database::open(dbpath.to_str().unwrap())
+        .await
+        .unwrap();
+    let outstanding: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1 AND effect_token = 'unresolved'")
+        .bind(request_id).fetch_one(reopened.pool()).await.unwrap();
+    assert_eq!(outstanding, 1);
+    assert!(reopened
+        .claim_next_product_creation_cleanup(
+            "cleanup",
+            "cleanup-token",
+            deadline + chrono::Duration::seconds(1205),
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!std::path::Path::new(&retried.2).exists());
+    assert!(!reopened
+        .admit_project_creation_effect(request_id, 0, &replacement_claim.claim, "after-cancel")
+        .await
+        .unwrap());
     let ordinary_intent = ProductCreationIntent {
         cwd: git.to_str().unwrap().to_string(),
         objective: "Single root control".into(),
@@ -762,4 +848,24 @@ async fn project_blueprint_real_browser() {
     assert!(after.status.success());
     assert_eq!(before.stdout, after.stdout);
     server.abort();
+    reopened.pool().close().await;
+    db.pool().close().await;
+    drop(reopened);
+    drop(db);
+    let restarted = phoenix_db::Database::open(dbpath.to_str().unwrap())
+        .await
+        .unwrap();
+    let persisted: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1 AND effect_token = 'unresolved'")
+        .bind(request_id).fetch_one(restarted.pool()).await.unwrap();
+    assert_eq!(persisted, 1);
+    assert!(restarted
+        .claim_next_product_creation_cleanup(
+            "restart-cleanup",
+            "restart-token",
+            deadline + chrono::Duration::seconds(1206),
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_none());
 }
