@@ -2713,6 +2713,7 @@ impl Database {
                  delivery_retry_at_unix_micros = ?1, updated_at_unix_micros = ?1
              WHERE request_id = ?2 AND status = 'delivery_failed'
                AND objective_origin <> 'federated_conversation'
+               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
                AND EXISTS (
                  SELECT 1 FROM product_conversations product
@@ -2732,6 +2733,7 @@ impl Database {
         let retryable: bool = sqlx::query_scalar(
             "SELECT CASE WHEN j.status = 'delivery_failed'
                AND j.objective_origin <> 'federated_conversation'
+               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id)
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = j.published_conversation_id)
                AND EXISTS (
                SELECT 1 FROM product_conversations product
@@ -2755,7 +2757,8 @@ impl Database {
         sqlx::query(
             "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, workspace, llm_language, status,
                     published_product_id, updated_at_unix_micros, last_error,
-                    CASE WHEN j.status = 'delivery_failed' AND j.objective_origin <> 'federated_conversation' AND EXISTS (
+                    CASE WHEN j.status = 'delivery_failed' AND j.objective_origin <> 'federated_conversation'
+                    AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id) AND EXISTS (
                       SELECT 1 FROM product_conversations product
                       WHERE product.id = j.published_product_id
                         AND product.kind = 'ordinary'
@@ -7410,6 +7413,56 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert_eq!(cleanup.job.request_id, "cancel-first");
+    }
+
+    #[tokio::test]
+    async fn project_delivery_is_inert_after_expiry_but_ordinary_delivery_progresses() {
+        let db = Database::open_in_memory().await.unwrap();
+        let project = staged_delivery(&db, "inert-project").await;
+        sqlx::query(
+            "INSERT INTO named_projects (id, name, created_at_us) VALUES ('inert', 'Inert', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('inert-project', 'inert', 'managed')")
+            .execute(db.pool()).await.unwrap();
+        let after = project.claim.lease_until + chrono::Duration::seconds(1);
+        assert!(db.next_product_creation_deadline().await.unwrap().is_none());
+        assert!(db
+            .claim_next_product_creation_delivery(
+                "worker",
+                "token",
+                after,
+                chrono::Duration::minutes(1)
+            )
+            .await
+            .unwrap()
+            .is_none());
+        let ordinary = staged_delivery(&db, "ordinary-control").await;
+        let ordinary_after = ordinary.claim.lease_until + chrono::Duration::seconds(1);
+        assert!(db.next_product_creation_deadline().await.unwrap().is_some());
+        let claim = db
+            .claim_next_product_creation_delivery(
+                "worker",
+                "token",
+                ordinary_after,
+                chrono::Duration::minutes(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.job.request_id, "ordinary-control");
+        sqlx::query("UPDATE product_creation_jobs SET status = 'delivery_failed', delivery_retry_at_unix_micros = NULL, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL WHERE request_id = 'inert-project'")
+            .execute(db.pool()).await.unwrap();
+        assert!(!db
+            .product_creation_delivery_retryable("inert-project")
+            .await
+            .unwrap());
+        assert!(!db
+            .retry_failed_product_creation_delivery("inert-project")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

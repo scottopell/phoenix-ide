@@ -1091,6 +1091,9 @@ async fn project_blueprint_real_browser() {
 
     let compositions = git.join(".phoenix/compositions");
     std::fs::create_dir(&compositions).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(git.join(".phoenix"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&compositions, std::fs::Permissions::from_mode(0o700)).unwrap();
     let composed = compositions.join(&product_id);
     let original_claim = replacement_claim.claim.clone();
     assert!(db
@@ -1098,6 +1101,19 @@ async fn project_blueprint_real_browser() {
         .await
         .is_err());
     assert!(!composed.exists());
+    let displaced_source_before = git.with_file_name("saved-source-before-preparation");
+    std::fs::rename(&git, &displaced_source_before).unwrap();
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(git.join("sentinel"), b"untouched").unwrap();
+    assert!(db
+        .prepare_project_workspace(request_id, &original_claim, &composed)
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(git.join("sentinel")).unwrap(), b"untouched");
+    assert!(!composed.exists());
+    std::fs::remove_file(git.join("sentinel")).unwrap();
+    std::fs::remove_dir(&git).unwrap();
+    std::fs::rename(&displaced_source_before, &git).unwrap();
     let shared_identity: String = sqlx::query_scalar("SELECT directory_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=1")
         .bind(request_id).fetch_one(db.pool()).await.unwrap();
     sqlx::query("UPDATE product_creation_project_roots SET directory_identity=NULL WHERE request_id=?1 AND ordinal=1")
@@ -1109,6 +1125,56 @@ async fn project_blueprint_real_browser() {
     assert!(!composed.exists());
     sqlx::query("UPDATE product_creation_project_roots SET directory_identity=?2 WHERE request_id=?1 AND ordinal=1")
         .bind(request_id).bind(&shared_identity).execute(db.pool()).await.unwrap();
+    let displaced_shared = replacement.with_file_name("saved-shared-before-preparation");
+    std::fs::rename(&replacement, &displaced_shared).unwrap();
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::write(replacement.join("sentinel"), b"untouched").unwrap();
+    assert!(db
+        .prepare_project_workspace(request_id, &original_claim, &composed)
+        .await
+        .is_err());
+    assert!(!composed.exists());
+    assert_eq!(
+        std::fs::read(replacement.join("sentinel")).unwrap(),
+        b"untouched"
+    );
+    std::fs::remove_file(replacement.join("sentinel")).unwrap();
+    std::fs::remove_dir(&replacement).unwrap();
+    std::fs::rename(&displaced_shared, &replacement).unwrap();
+    let saved_pin = retried.0.clone();
+    let managed = std::path::PathBuf::from(&retried.2);
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["checkout", "-q", "-b", "fixture-pin", &saved_pin])
+        .current_dir(&managed)
+        .status()
+        .unwrap()
+        .success());
+    assert!(db
+        .prepare_project_workspace(request_id, &original_claim, &composed)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("managed checkout HEAD changed"));
+    assert!(!composed.exists());
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["checkout", "--detach", "-q", "main"])
+        .current_dir(&managed)
+        .status()
+        .unwrap()
+        .success());
+    assert!(db
+        .prepare_project_workspace(request_id, &original_claim, &composed)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("managed checkout HEAD changed"));
+    assert!(!composed.exists());
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["checkout", "--detach", "-q", &saved_pin])
+        .current_dir(&managed)
+        .status()
+        .unwrap()
+        .success());
     db.prepare_project_workspace(request_id, &original_claim, &composed)
         .await
         .unwrap();
@@ -1447,6 +1513,76 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     assert!(reopened_access.status.success());
     assert_eq!(reopened_access.stdout, b"git-content:replacement-content");
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["checkout", "-q", "fixture-pin"])
+        .current_dir(&managed)
+        .status()
+        .unwrap()
+        .success());
+    assert!(restarted
+        .read_prepared_project_workspace(&original_request_id, &original_claim)
+        .await
+        .is_err());
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["checkout", "--detach", "-q", "main"])
+        .current_dir(&managed)
+        .status()
+        .unwrap()
+        .success());
+    assert!(restarted
+        .read_prepared_project_workspace(&original_request_id, &original_claim)
+        .await
+        .is_err());
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["checkout", "--detach", "-q", &saved_pin])
+        .current_dir(&managed)
+        .status()
+        .unwrap()
+        .success());
+    assert!(restarted
+        .read_prepared_project_workspace(&original_request_id, &original_claim)
+        .await
+        .is_ok());
+    let parent = composed.parent().unwrap();
+    let displaced_parent = parent.with_file_name("saved-compositions");
+    std::fs::rename(parent, &displaced_parent).unwrap();
+    std::fs::create_dir(parent).unwrap();
+    std::fs::write(parent.join("sentinel"), b"untouched").unwrap();
+    assert!(restarted
+        .read_prepared_project_workspace(&original_request_id, &original_claim)
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read(parent.join("sentinel")).unwrap(),
+        b"untouched"
+    );
+    std::fs::remove_file(parent.join("sentinel")).unwrap();
+    std::fs::remove_dir(parent).unwrap();
+    std::fs::rename(&displaced_parent, parent).unwrap();
+    assert!(restarted
+        .read_prepared_project_workspace(&original_request_id, &original_claim)
+        .await
+        .is_ok());
+    let source = std::fs::canonicalize(&git).unwrap();
+    let displaced_source = source.with_file_name("saved-source-checkout");
+    std::fs::rename(&source, &displaced_source).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("sentinel"), b"untouched").unwrap();
+    assert!(restarted
+        .read_prepared_project_workspace(&original_request_id, &original_claim)
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read(source.join("sentinel")).unwrap(),
+        b"untouched"
+    );
+    std::fs::remove_file(source.join("sentinel")).unwrap();
+    std::fs::remove_dir(&source).unwrap();
+    std::fs::rename(&displaced_source, &source).unwrap();
+    assert!(restarted
+        .read_prepared_project_workspace(&original_request_id, &original_claim)
+        .await
+        .is_ok());
     let saved_root: (String, String, String) = sqlx::query_as("SELECT exposure,target_identity,link_identity FROM project_workspace_preparation_roots WHERE request_id=?1 AND ordinal=1")
         .bind(&original_request_id).fetch_one(restarted.pool()).await.unwrap();
     sqlx::query(

@@ -59,8 +59,9 @@ jobs:
           test-group = 'serial-runtime'
           TOML
           cargo nextest --config-file "$RUNNER_TEMP/nextest.toml" run \
-            -p phoenix-core -p phoenix-tools -p phoenix_ide --lib -j 1 --success-output final -E '
-              (package(phoenix-core) and (test(process_identity::tests) or test(domain::tool_wire::bash_tmux_wire_tests)))
+            -p phoenix-core -p phoenix-db -p phoenix-tools -p phoenix_ide --lib -j 1 --success-output final -E '
+              (package(phoenix-db) and test(product_creation::workspace_preparation::tests::extended_acl_is_rejected))
+              or (package(phoenix-core) and (test(process_identity::tests) or test(domain::tool_wire::bash_tmux_wire_tests)))
               or (package(phoenix-tools) and (test(bash::operations::tests) or test(bash::launch_protocol::tests)
                 or test(bash::ring::tests) or test(bash::registry::tests) or test(bash::reaper::tests)
                 or test(bash::handle::native_retirement::tests)))

@@ -11,6 +11,7 @@ struct VerifiedWorkspace {
     common: String,
     source: String,
     source_identity: crate::project_root_observation::CheckoutIdentity,
+    exact_checkout_oid: String,
 }
 
 fn open_directory_nofollow(path: &std::path::Path) -> DbResult<std::os::fd::OwnedFd> {
@@ -59,16 +60,227 @@ fn open_directory_nofollow(path: &std::path::Path) -> DbResult<std::os::fd::Owne
     Ok(current)
 }
 
+#[cfg(target_os = "macos")]
+fn reject_extended_acl(fd: &std::os::fd::OwnedFd) -> DbResult<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn filesec_init() -> *mut libc::c_void;
+        fn filesec_free(fsec: *mut libc::c_void);
+        fn filesec_query_property(
+            fsec: *mut libc::c_void,
+            property: libc::c_int,
+            valid: *mut libc::c_int,
+        ) -> libc::c_int;
+        #[cfg_attr(target_arch = "x86_64", link_name = "fstatx_np$INODE64")]
+        fn fstatx_np(
+            fd: libc::c_int,
+            stat: *mut libc::stat,
+            fsec: *mut libc::c_void,
+        ) -> libc::c_int;
+    }
+    let fsec = unsafe { filesec_init() };
+    if fsec.is_null() {
+        return Err(DbError::Serialization(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let mut valid = 0;
+    let result = unsafe {
+        if fstatx_np(fd.as_raw_fd(), stat.as_mut_ptr(), fsec) != 0 {
+            Err(std::io::Error::last_os_error())
+        } else if filesec_query_property(fsec, 5, &mut valid) != 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    unsafe {
+        filesec_free(fsec);
+    }
+    result.map_err(|e| DbError::Serialization(e.to_string()))?;
+    if valid != 0 {
+        return Err(DbError::Serialization(
+            "workspace parent has an extended ACL".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
 fn require_private_directory(path: &std::path::Path) -> DbResult<()> {
-    use std::os::unix::fs::MetadataExt;
     let fd = open_directory_nofollow(path)?;
-    let file = std::fs::File::from(fd);
+    require_private_fd(&fd)
+}
+
+fn require_private_fd(fd: &std::os::fd::OwnedFd) -> DbResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    reject_extended_acl(fd)?;
+    let file = std::fs::File::from(
+        fd.try_clone()
+            .map_err(|e| DbError::Serialization(e.to_string()))?,
+    );
     let metadata = file
         .metadata()
         .map_err(|e| DbError::Serialization(e.to_string()))?;
     if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
         return Err(DbError::Serialization(
             "workspace parent is not private".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_private_parent(
+    parent: &std::path::Path,
+    expected_source: &str,
+) -> DbResult<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let private_root = parent
+        .parent()
+        .ok_or_else(|| DbError::Serialization("missing private root".into()))?;
+    let source = private_root
+        .parent()
+        .ok_or_else(|| DbError::Serialization("missing source".into()))?;
+    if parent.file_name() != Some(std::ffi::OsStr::new("compositions"))
+        || private_root.file_name() != Some(std::ffi::OsStr::new(".phoenix"))
+    {
+        return Err(DbError::Serialization("invalid private parent".into()));
+    }
+    let source_fd = open_directory_nofollow(source)?;
+    if fd_identity(&source_fd)? != expected_source {
+        return Err(DbError::Serialization("source checkout changed".into()));
+    }
+    let open_child =
+        |fd: &std::os::fd::OwnedFd, name: &std::ffi::CStr| -> DbResult<std::os::fd::OwnedFd> {
+            let raw = unsafe {
+                libc::openat(
+                    fd.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if raw < 0 {
+                return Err(DbError::Serialization(
+                    std::io::Error::last_os_error().to_string(),
+                ));
+            }
+            Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
+        };
+    let private_fd = open_child(&source_fd, c".phoenix")?;
+    require_private_fd(&private_fd)?;
+    let parent_fd = open_child(&private_fd, c"compositions")?;
+    require_private_fd(&parent_fd)?;
+    if fd_identity(&source_fd)?
+        != crate::project_root_observation::directory_identity(source)
+            .map_err(DbError::Serialization)?
+        || fd_identity(&private_fd)?
+            != crate::project_root_observation::directory_identity(private_root)
+                .map_err(DbError::Serialization)?
+        || fd_identity(&parent_fd)?
+            != crate::project_root_observation::directory_identity(parent)
+                .map_err(DbError::Serialization)?
+    {
+        return Err(DbError::Serialization(
+            "workspace parent chain changed".into(),
+        ));
+    }
+    Ok(parent_fd)
+}
+
+async fn require_live_lease(
+    query: impl std::future::Future<Output = DbResult<Option<i64>>>,
+    now: impl FnOnce() -> i64,
+) -> DbResult<()> {
+    let lease = query.await?;
+    if lease.is_none_or(|until| until <= now()) {
+        return Err(DbError::Serialization("preparation claim lost".into()));
+    }
+    Ok(())
+}
+
+fn verify_workspace_paths(
+    destination: &std::path::Path,
+    parent_identity: &str,
+    source_identity: &str,
+    directory_identity: &str,
+    targets: &[std::path::PathBuf; 2],
+    identities: &[String; 2],
+    links: &[String; 2],
+) -> DbResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| DbError::Serialization("missing parent".into()))?;
+    let parent_fd = open_private_parent(parent, source_identity)?;
+    if fd_identity(&parent_fd)? != parent_identity
+        || crate::project_root_observation::directory_identity(destination)
+            .map_err(DbError::Serialization)?
+            != directory_identity
+    {
+        return Err(DbError::Serialization("workspace directory changed".into()));
+    }
+    for n in 0..2 {
+        let path = destination.join(["0-managed", "1-shared"][n]);
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(|e| DbError::Serialization(e.to_string()))?;
+        if format!("{}:{}", metadata.dev(), metadata.ino()) != links[n]
+            || std::fs::read_link(path).map_err(|e| DbError::Serialization(e.to_string()))?
+                != targets[n]
+            || crate::project_root_observation::directory_identity(&targets[n])
+                .map_err(DbError::Serialization)?
+                != identities[n]
+        {
+            return Err(DbError::Serialization("workspace mapping changed".into()));
+        }
+    }
+    Ok(())
+}
+
+fn is_detached_at_pin(
+    symbolic: Option<i32>,
+    head_ok: bool,
+    head: &[u8],
+    again: Option<i32>,
+    expected: &str,
+) -> bool {
+    symbolic == Some(1)
+        && again == Some(1)
+        && head_ok
+        && std::str::from_utf8(head).ok().map(str::trim) == Some(expected)
+}
+
+fn verify_checkout_head(path: &std::path::Path, expected: &str) -> DbResult<()> {
+    let run = |args: &[&str]| -> DbResult<std::process::Output> {
+        let mut command = phoenix_core::git::command();
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"GIT_") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(args)
+            .current_dir(path)
+            .output()
+            .map_err(|e| DbError::Serialization(e.to_string()))
+    };
+    let symbolic = run(&["symbolic-ref", "-q", "HEAD"])?;
+    let head = run(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let symbolic_again = run(&["symbolic-ref", "-q", "HEAD"])?;
+    if !is_detached_at_pin(
+        symbolic.status.code(),
+        head.status.success(),
+        &head.stdout,
+        symbolic_again.status.code(),
+        expected,
+    ) {
+        return Err(DbError::Serialization(
+            "managed checkout HEAD changed".into(),
         ));
     }
     Ok(())
@@ -100,6 +312,7 @@ fn compose_workspace(
     common: String,
     source: String,
     source_identity: crate::project_root_observation::CheckoutIdentity,
+    exact_checkout_oid: String,
 ) -> DbResult<VerifiedWorkspace> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -112,7 +325,7 @@ fn compose_workspace(
         .ok_or_else(|| DbError::Serialization("missing destination name".into()))?;
     let name = std::ffi::CString::new(name.as_bytes())
         .map_err(|_| DbError::Serialization("NUL in destination".into()))?;
-    let parent_fd = open_directory_nofollow(parent)?;
+    let parent_fd = open_private_parent(parent, &source_identity.checkout)?;
     if fd_identity(&parent_fd)? != parent_identity
         || crate::project_root_observation::directory_identity(parent)
             .map_err(DbError::Serialization)?
@@ -121,9 +334,10 @@ fn compose_workspace(
         return Err(DbError::Serialization("workspace parent changed".into()));
     }
     if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-        return Err(DbError::Serialization(
-            std::io::Error::last_os_error().to_string(),
-        ));
+        return Err(DbError::Serialization(format!(
+            "exclusive workspace mkdir failed: {}",
+            std::io::Error::last_os_error()
+        )));
     }
     let fd = unsafe {
         libc::openat(
@@ -173,7 +387,8 @@ fn compose_workspace(
         }
         links.push(format!("{}:{}", m.dev(), m.ino()));
     }
-    if fd_identity(&parent_fd)? != parent_identity
+    if fd_identity(&open_private_parent(parent, &source_identity.checkout)?)? != parent_identity
+        || fd_identity(&parent_fd)? != parent_identity
         || fd_identity(&directory_fd)? != directory
         || crate::project_root_observation::directory_identity(parent)
             .map_err(DbError::Serialization)?
@@ -215,6 +430,7 @@ fn compose_workspace(
         &source_identity,
     )
     .map_err(DbError::Serialization)?;
+    verify_checkout_head(&targets[0], &exact_checkout_oid)?;
     let links: [String; 2] = links
         .try_into()
         .map_err(|_| DbError::Serialization("incomplete workspace".into()))?;
@@ -232,6 +448,7 @@ fn compose_workspace(
         common,
         source,
         source_identity,
+        exact_checkout_oid,
     })
 }
 
@@ -257,14 +474,6 @@ impl Database {
         let parent = destination
             .parent()
             .ok_or_else(|| DbError::Serialization("missing parent".into()))?;
-        require_private_directory(
-            parent
-                .parent()
-                .ok_or_else(|| DbError::Serialization("missing private root".into()))?,
-        )?;
-        require_private_directory(parent)?;
-        let parent_identity = crate::project_root_observation::directory_identity(parent)
-            .map_err(DbError::Serialization)?;
         if destination.file_name().is_none()
             || destination.components().any(|c| {
                 matches!(
@@ -278,6 +487,7 @@ impl Database {
         let facts: (String, String, String, String, String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity, x.resolved_path, x.directory_identity, e.registration_identity, e.common_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots x ON x.request_id=s.request_id AND x.ordinal=1 WHERE s.request_id=?1 AND s.ordinal=0 AND r.status='present' AND x.directory_identity IS NOT NULL")
             .bind(request_id).fetch_one(&self.pool).await?;
         let source: String = sqlx::query_scalar("SELECT resolved_path FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0").bind(request_id).fetch_one(&self.pool).await?;
+        let exact_checkout_oid: String = sqlx::query_scalar("SELECT exact_checkout_oid FROM product_creation_project_root_starts WHERE request_id=?1 AND ordinal=0").bind(request_id).fetch_one(&self.pool).await?;
         let captured_source: (String, String, String) = sqlx::query_as("SELECT checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0 AND kind='git_checkout'")
             .bind(request_id).fetch_one(&self.pool).await?;
         let source_identity = crate::project_root_observation::CheckoutIdentity {
@@ -290,6 +500,8 @@ impl Database {
             &source_identity,
         )
         .map_err(DbError::Serialization)?;
+        let private_parent = open_private_parent(parent, &source_identity.checkout)?;
+        let parent_identity = fd_identity(&private_parent)?;
         if parent != std::path::Path::new(&source).join(".phoenix/compositions") {
             return Err(DbError::Serialization(
                 "composition parent is not private".into(),
@@ -308,6 +520,7 @@ impl Database {
         {
             return Err(DbError::Serialization("checkout witness changed".into()));
         }
+        verify_checkout_head(&targets[0], &exact_checkout_oid)?;
         let identities = [facts.1, facts.3];
         for n in 0..2 {
             if crate::project_root_observation::directory_identity(&targets[n])
@@ -346,6 +559,7 @@ impl Database {
                 "workspace facts changed after admission".into(),
             ));
         }
+        verify_checkout_head(&targets[0], &exact_checkout_oid)?;
         let verified = compose_workspace(
             std::path::Path::new(&admitted.0),
             &targets,
@@ -355,6 +569,7 @@ impl Database {
             admitted.6,
             admitted.7,
             source_identity,
+            exact_checkout_oid,
         )?;
         if !self
             .finish_project_workspace_preparation(request_id, claim, verified)
@@ -404,13 +619,7 @@ impl Database {
             &source_identity,
         )
         .map_err(DbError::Serialization)?;
-        require_private_directory(
-            parent
-                .parent()
-                .ok_or_else(|| DbError::Serialization("missing private root".into()))?,
-        )?;
-        require_private_directory(parent)?;
-        let parent_fd = open_directory_nofollow(parent)?;
+        let parent_fd = open_private_parent(parent, &source_identity.checkout)?;
         if fd_identity(&parent_fd)? != facts.9
             || fd_identity(&parent_fd)?
                 != crate::project_root_observation::directory_identity(parent)
@@ -436,6 +645,8 @@ impl Database {
         {
             return Err(DbError::Serialization("checkout witness changed".into()));
         }
+        let exact_checkout_oid: String = sqlx::query_scalar("SELECT exact_checkout_oid FROM product_creation_project_root_starts WHERE request_id=?1 AND ordinal=0").bind(request_id).fetch_one(&self.pool).await?;
+        verify_checkout_head(std::path::Path::new(&facts.2), &exact_checkout_oid)?;
         let targets = [&facts.2, &facts.4];
         let identities = [&facts.3, &facts.5];
         let names = ["0-managed", "1-shared"];
@@ -462,12 +673,24 @@ impl Database {
                 return Err(DbError::Serialization("workspace mapping changed".into()));
             }
         }
-        let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs j JOIN project_workspace_preparations p ON p.request_id=j.request_id WHERE j.request_id=?1 AND j.status='claimed' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?5 AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4 AND p.directory_identity=?6 AND p.destination=?7)")
-            .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
-            .bind(self.product_creation_fence_now()).bind(&facts.1).bind(&facts.0).fetch_one(&self.pool).await?;
-        if !live {
-            return Err(DbError::Serialization("preparation claim lost".into()));
-        }
+        verify_checkout_head(std::path::Path::new(&facts.2), &exact_checkout_oid)?;
+        verify_workspace_paths(
+            destination,
+            &facts.9,
+            &source_identity.checkout,
+            &facts.1,
+            &[
+                std::path::PathBuf::from(&facts.2),
+                std::path::PathBuf::from(&facts.4),
+            ],
+            &[facts.3.clone(), facts.5.clone()],
+            &[rows[0].3.clone(), rows[1].3.clone()],
+        )?;
+        require_live_lease(async {
+            Ok(sqlx::query_scalar("SELECT j.claim_lease_until_unix_micros FROM product_creation_jobs j JOIN project_workspace_preparations p ON p.request_id=j.request_id WHERE j.request_id=?1 AND j.status='claimed' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4 AND p.directory_identity=?5 AND p.destination=?6 AND EXISTS (SELECT 1 FROM product_creation_project_root_starts s WHERE s.request_id=j.request_id AND s.ordinal=0 AND s.exact_checkout_oid=?7)")
+                .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
+                .bind(&facts.1).bind(&facts.0).bind(&exact_checkout_oid).fetch_optional(&self.pool).await?)
+        }, || self.product_creation_fence_now()).await?;
         Ok(facts.0)
     }
 
@@ -532,17 +755,27 @@ impl Database {
                 verified.links[1].as_str(),
             ),
         ];
+        verify_checkout_head(&verified.targets[0], &verified.exact_checkout_oid)?;
+        verify_workspace_paths(
+            std::path::Path::new(&verified.destination),
+            &verified.parent_identity,
+            &verified.source_identity.checkout,
+            &verified.directory_identity,
+            &verified.targets,
+            &verified.identities,
+            &verified.links,
+        )?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let now = self.product_creation_fence_now();
-        let matches: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_workspace_preparations p JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 AND s.reservation_id=p.reservation_id JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=p.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' WHERE p.request_id=?1 AND p.destination=?2 AND r.resource_identity=?3 AND e.checkout_identity=?4 AND x.resolved_path=?5 AND x.directory_identity=?6 AND e.registration_identity=?7 AND e.common_identity=?8 AND g.resolved_path=?9 AND g.checkout_identity=?10 AND g.git_dir_identity=?11 AND g.common_dir_identity=?12 AND p.parent_identity=?13 AND (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2)")
+        let matches: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_workspace_preparations p JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 AND s.reservation_id=p.reservation_id JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=p.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' WHERE p.request_id=?1 AND p.destination=?2 AND r.resource_identity=?3 AND e.checkout_identity=?4 AND x.resolved_path=?5 AND x.directory_identity=?6 AND e.registration_identity=?7 AND e.common_identity=?8 AND g.resolved_path=?9 AND g.checkout_identity=?10 AND g.git_dir_identity=?11 AND g.common_dir_identity=?12 AND p.parent_identity=?13 AND s.exact_checkout_oid=?14 AND (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2)")
             .bind(request_id).bind(&verified.destination).bind(verified.targets[0].to_str())
             .bind(roots[0].1).bind(verified.targets[1].to_str()).bind(roots[1].1)
             .bind(&verified.registration).bind(&verified.common).bind(&verified.source)
-            .bind(&verified.source_identity.checkout).bind(&verified.source_identity.git_dir).bind(&verified.source_identity.common_dir).bind(&verified.parent_identity).fetch_one(&mut *tx).await?;
+            .bind(&verified.source_identity.checkout).bind(&verified.source_identity.git_dir).bind(&verified.source_identity.common_dir).bind(&verified.parent_identity).bind(&verified.exact_checkout_oid).fetch_one(&mut *tx).await?;
         if !matches {
             tx.rollback().await?;
             return Ok(false);
         }
+        let now = self.product_creation_fence_now();
         let changed = sqlx::query("UPDATE project_workspace_preparations SET directory_identity = ?5
              WHERE request_id = ?1 AND generation = ?2 AND worker_id = ?3 AND claim_token = ?4 AND directory_identity IS NULL
              AND EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id = ?1 AND j.status = 'claimed'
@@ -557,6 +790,13 @@ impl Database {
             sqlx::query("INSERT INTO project_workspace_preparation_roots (request_id, ordinal, exposure, target_identity, link_identity) VALUES (?1, ?2, ?3, ?4, ?5)")
                 .bind(request_id).bind(i64::try_from(ordinal).expect("two roots")).bind(exposure).bind(target_identity).bind(link_identity).execute(&mut *tx).await?;
         }
+        let live: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM product_creation_jobs WHERE request_id=?1 AND status='claimed' AND claim_generation=?2 AND claim_worker_id=?3 AND claim_token=?4 AND claim_lease_until_unix_micros>?5)")
+            .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
+            .bind(self.product_creation_fence_now()).fetch_one(&mut *tx).await?;
+        if !live {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -568,16 +808,74 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn detached_head_requires_strict_symbolic_ref_exit_codes() {
+        assert!(is_detached_at_pin(Some(1), true, b"abc\n", Some(1), "abc"));
+        for status in [None, Some(0), Some(2), Some(128)] {
+            assert!(!is_detached_at_pin(status, true, b"abc\n", Some(1), "abc"));
+            assert!(!is_detached_at_pin(Some(1), true, b"abc\n", status, "abc"));
+        }
+        assert!(!is_detached_at_pin(
+            Some(1),
+            false,
+            b"abc\n",
+            Some(1),
+            "abc"
+        ));
+        assert!(!is_detached_at_pin(
+            Some(1),
+            true,
+            b"other\n",
+            Some(1),
+            "abc"
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_lease_is_checked_after_delayed_query() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let clock = AtomicI64::new(10);
+        let query = async {
+            clock.store(20, Ordering::SeqCst);
+            Ok(Some(20))
+        };
+        let result = require_live_lease(query, || clock.load(Ordering::SeqCst)).await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("preparation claim lost"));
+        assert!(
+            require_live_lease(async { Ok(Some(21)) }, || clock.load(Ordering::SeqCst))
+                .await
+                .is_ok()
+        );
+        assert!(
+            require_live_lease(async { Ok(None) }, || clock.load(Ordering::SeqCst))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
     fn substituted_parent_does_not_touch_outside_sentinel() {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let parent = root.join("parent");
+        let private = root.join(".phoenix");
+        std::fs::create_dir(&private).unwrap();
+        let parent = private.join("compositions");
         let outside = root.join("outside");
         std::fs::create_dir(&parent).unwrap();
         std::fs::create_dir(&outside).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(outside.join("sentinel"), b"intact").unwrap();
         let expected = crate::project_root_observation::directory_identity(&parent).unwrap();
-        std::fs::rename(&parent, root.join("old-parent")).unwrap();
+        let source_identity = crate::project_root_observation::directory_identity(&root).unwrap();
+        assert_eq!(
+            fd_identity(&open_private_parent(&parent, &source_identity).unwrap()).unwrap(),
+            expected
+        );
+        std::fs::rename(&parent, private.join("old-parent")).unwrap();
         symlink(&outside, &parent).unwrap();
         let targets = [outside.clone(), outside.clone()];
         assert!(compose_workspace(
@@ -589,26 +887,52 @@ mod tests {
             String::new(),
             String::new(),
             crate::project_root_observation::CheckoutIdentity {
-                checkout: String::new(),
+                checkout: crate::project_root_observation::directory_identity(&root).unwrap(),
                 git_dir: String::new(),
                 common_dir: String::new()
             },
+            String::new(),
         )
         .is_err());
         assert_eq!(std::fs::read(outside.join("sentinel")).unwrap(), b"intact");
         assert!(!outside.join("workspace").exists());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extended_acl_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(tmp.path()).unwrap();
+        assert!(require_private_directory(&path).is_ok());
+        let status = std::process::Command::new("chmod")
+            .args(["+a", "everyone allow add_file"])
+            .arg(tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(require_private_directory(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("extended ACL"));
+    }
+
     #[test]
     fn occupied_destination_is_never_adopted() {
         let tmp = tempfile::tempdir().unwrap();
-        let parent = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let private = root.join(".phoenix");
+        std::fs::create_dir(&private).unwrap();
+        let parent = private.join("compositions");
+        std::fs::create_dir(&parent).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         let destination = parent.join("workspace");
         std::fs::create_dir(&destination).unwrap();
         std::fs::write(destination.join("sentinel"), b"intact").unwrap();
         let expected = crate::project_root_observation::directory_identity(&parent).unwrap();
         let targets = [parent.clone(), parent.clone()];
-        assert!(compose_workspace(
+        let err = compose_workspace(
             &destination,
             &targets,
             ["a".into(), "b".into()],
@@ -617,12 +941,15 @@ mod tests {
             String::new(),
             String::new(),
             crate::project_root_observation::CheckoutIdentity {
-                checkout: String::new(),
+                checkout: crate::project_root_observation::directory_identity(&root).unwrap(),
                 git_dir: String::new(),
-                common_dir: String::new()
+                common_dir: String::new(),
             },
+            String::new(),
         )
-        .is_err());
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("exclusive workspace mkdir failed"));
         assert_eq!(
             std::fs::read(destination.join("sentinel")).unwrap(),
             b"intact"
