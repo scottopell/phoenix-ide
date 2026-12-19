@@ -746,6 +746,7 @@ async fn project_blueprint_real_browser() {
         .cancel_product_creation(request_id, deadline + chrono::Duration::seconds(1203))
         .await
         .unwrap());
+    assert!(db.next_product_creation_deadline().await.unwrap().is_none());
     assert!(db
         .claim_next_product_creation_cleanup(
             "cleanup",

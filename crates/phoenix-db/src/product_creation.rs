@@ -3620,6 +3620,7 @@ impl Database {
                         END AS deadline
                  FROM product_creation_jobs
                  WHERE status IN ('cancelling', 'deletion_pending')
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
              )",
         )
         .fetch_one(&self.pool)
@@ -7034,6 +7035,10 @@ mod product_creation_tests {
         assert_project_root_start_retries(&db).await;
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercise reservation and admission across claim replacement"
+    )]
     async fn assert_project_root_start_retries(db: &Database) {
         let now = phoenix_time::utc_now();
         let claim = db
@@ -7126,6 +7131,12 @@ mod product_creation_tests {
             .unwrap();
         assert_eq!(reservations.len(), 1);
         assert_eq!(reservations[0].generation, replacement.claim.generation);
+        db.test_set_product_creation_now(now + chrono::Duration::seconds(1202));
+        assert!(!db
+            .admit_project_creation_effect("accepted", 0, &replacement.claim, "expired")
+            .await
+            .unwrap());
+        db.test_set_product_creation_now(now + chrono::Duration::seconds(602));
         assert!(!db
             .admit_project_creation_effect("accepted", 0, &claim.claim, "stale")
             .await
