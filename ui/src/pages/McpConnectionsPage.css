@@ -1,0 +1,35 @@
+.mcp-connections-page #main-area {
+  overflow-y: auto;
+  background: var(--bg-secondary);
+}
+
+.mcp-connections-content {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: clamp(16px, 4vw, 32px);
+}
+
+.mcp-connections-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mcp-connections-header h1 {
+  margin: 0;
+  font-size: 25px;
+}
+
+.mcp-connections-header a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+}
+
+.mcp-connections-content p {
+  color: var(--text-secondary);
+  line-height: 1.5;
+}

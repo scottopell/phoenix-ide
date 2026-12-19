@@ -2896,7 +2896,7 @@ export const api = {
   },
 
   async getMcpStatus(): Promise<McpServerStatus[]> {
-    const resp = await fetch('/api/mcp/status');
+    const resp = await fetch('/api/mcp/status', { cache: 'no-store' });
     if (!resp.ok) throw new Error('Failed to get MCP status');
     return resp.json();
   },

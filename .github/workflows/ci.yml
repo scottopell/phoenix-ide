@@ -1117,6 +1117,10 @@ jobs:
           python3 -m unittest discover -s ../scripts/ci -p 'test_isolate_geometry_apt_source.py'
           sudo python3 ../scripts/ci/isolate_geometry_apt_source.py
           pnpm exec playwright install --with-deps chromium
+      - name: Verify MCP connections with synthetic OAuth in Chromium
+        timeout-minutes: 4
+        working-directory: ui
+        run: node scripts/capture-mcp-connections.mjs
       - name: Qualify exact-source geometry and reader ownership
         timeout-minutes: 15
         env:

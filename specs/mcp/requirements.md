@@ -537,6 +537,17 @@ authorization headers, and SHALL NOT require persisted retry history.
 one that failed to connect and from one that is healthy. The authorization URL
 is surfaced as structured data, not scraped from a subprocess's stderr.
 
+THE SYSTEM SHALL provide the owner an MCP connections page from Settings on
+both desktop and mobile, without requiring an open conversation. The page
+SHALL distinguish a failed status read from an empty configuration and SHALL
+provide status refresh separately from configuration reload.
+
+WHEN a server presents an active HTTP OAuth sign-in link, the page SHALL
+let the owner initiate sign-in and verify completion from current connection
+status. For a loopback callback, the page SHALL identify the computer running
+Phoenix as the device on which to open the browser. Signing in SHALL NOT grant
+Ember access or toggle conversation tool availability.
+
 ---
 
 ### REQ-MCP-014: Tool Exposure and Live Resolution
