@@ -149,6 +149,120 @@ async fn archive(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberInput {
+    request_id: String,
+}
+
+type FixtureError = (StatusCode, Json<serde_json::Value>);
+fn fixture_error(status: StatusCode, message: &(impl ToString + ?Sized)) -> FixtureError {
+    (status, Json(json!({"error": message.to_string()})))
+}
+
+async fn member_receipt(
+    state: &AppState,
+    request_id: &str,
+) -> Result<serde_json::Value, FixtureError> {
+    let product_id: String = sqlx::query_scalar(
+        "SELECT product_conversation_id FROM product_creation_jobs WHERE request_id = ?1",
+    )
+    .bind(request_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+    .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
+    let roots: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal")
+        .bind(request_id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let roots: Vec<_> = roots.into_iter().map(|(kind, location)| json!({"kind": if kind == "git_checkout" { "managed_git" } else { "shared_folder" }, "location": location})).collect();
+    Ok(json!({"id": product_id, "requestId": request_id, "status": "pending", "roots": roots}))
+}
+
+async fn list_members(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    if state
+        .db
+        .get_project_blueprint(&id)
+        .await
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .is_none()
+    {
+        return Err(fixture_error(StatusCode::NOT_FOUND, "Project not found"));
+    }
+    let ids: Vec<String> = sqlx::query_scalar("SELECT request_id FROM product_creation_projects WHERE project_id = ?1 ORDER BY request_id")
+        .bind(id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let mut members = Vec::new();
+    for request_id in ids {
+        members.push(member_receipt(&state, &request_id).await?);
+    }
+    Ok(Json(json!({"members": members})))
+}
+
+async fn accept_member(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<MemberInput>,
+) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
+    use phoenix_db::{ProductCreationAcceptOutcome, ProductCreationIntent, ProductCreationOrigin};
+    uuid::Uuid::parse_str(&input.request_id)
+        .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT project_id FROM product_creation_projects WHERE request_id = ?1",
+    )
+    .bind(&input.request_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let capture = if existing.is_none() {
+        let project = state
+            .db
+            .get_project_blueprint(&id)
+            .await
+            .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+            .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Project not found"))?;
+        Some(
+            tokio::task::spawn_blocking(move || {
+                crate::project_root_observation::validate_project_capture(&project)
+            })
+            .await
+            .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+            .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, &e))?,
+        )
+    } else {
+        None
+    };
+    let intent = ProductCreationIntent {
+        access_plan: None,
+        origin: ProductCreationOrigin::UserApi,
+        cwd: id.clone(),
+        objective: "Project member".into(),
+        model: None,
+        effort: None,
+        images: Vec::new(),
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+        workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+    };
+    match state
+        .db
+        .accept_project_member(&input.request_id, &id, &intent, capture.as_ref())
+        .await
+        .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?
+    {
+        ProductCreationAcceptOutcome::Accepted(_) | ProductCreationAcceptOutcome::Replayed(_) => {
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(member_receipt(&state, &input.request_id).await?),
+            ))
+        }
+        ProductCreationAcceptOutcome::Conflict => Err(fixture_error(
+            StatusCode::CONFLICT,
+            "request identity conflict",
+        )),
+    }
+}
+
 async fn read(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -236,6 +350,10 @@ async fn project_blueprint_real_browser() {
         .route("/api/test/projects/blueprints", post(save).get(list))
         .route("/api/test/projects/blueprints/{id}", get(read).put(edit))
         .route("/api/test/projects/blueprints/{id}/archive", post(archive))
+        .route(
+            "/api/test/projects/blueprints/{id}/members",
+            get(list_members).post(accept_member),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::api::auth::auth_middleware,
@@ -281,6 +399,47 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    #[cfg(unix)]
+    {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+        let invalid = temp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"non-utf8-\xff".to_vec()));
+        std::fs::create_dir(&invalid).unwrap();
+        let link = temp.path().join("utf8-link");
+        symlink(&invalid, &link).unwrap();
+        let project_id = uuid::Uuid::new_v4().to_string();
+        db.insert_project_blueprint(
+            &project_id,
+            "Non UTF-8",
+            &[ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: link.to_str().unwrap().to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let response = reqwest::Client::new()
+            .post(format!(
+                "{base}/api/test/projects/blueprints/{project_id}/members"
+            ))
+            .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+            .json(&json!({"requestId": request_id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap().contains("not UTF-8"));
+        let jobs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM product_creation_jobs WHERE request_id = ?1")
+                .bind(&request_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(jobs, 0);
+    }
     let output = tokio::process::Command::new("node")
         .arg("scripts/project-blueprint-journey.mjs")
         .current_dir(workspace.join("ui"))
@@ -320,8 +479,47 @@ async fn project_blueprint_real_browser() {
     .unwrap();
     assert_eq!(
         locations,
-        vec![git.to_str().unwrap(), replacement.to_str().unwrap()]
+        vec![git.to_str().unwrap(), shared.to_str().unwrap()]
     );
+    let request_id = receipt["requestId"].as_str().unwrap();
+    let member_id = receipt["memberId"].as_str().unwrap();
+    let (product_id, status): (String, String) = sqlx::query_as(
+        "SELECT product_conversation_id, status FROM product_creation_jobs WHERE request_id = ?1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(product_id, member_id);
+    assert_eq!(status, "accepted");
+    let captured: Vec<(String, String, String)> = sqlx::query_as("SELECT kind, location, resolved_path FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal")
+        .bind(request_id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].1, git.to_str().unwrap());
+    assert_eq!(captured[1].1, replacement.to_str().unwrap());
+    assert_eq!(
+        captured[0].2,
+        std::fs::canonicalize(&git).unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        captured[1].2,
+        std::fs::canonicalize(&replacement)
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    let deadline = phoenix_time::utc_now();
+    assert!(db
+        .claim_product_creation(
+            request_id,
+            "test",
+            "test",
+            deadline,
+            chrono::Duration::seconds(30)
+        )
+        .await
+        .unwrap()
+        .is_none());
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM named_projects WHERE name = ?1")
         .bind(rejected_name)
         .fetch_one(db.pool())

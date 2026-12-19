@@ -105,6 +105,7 @@ pub use product_conversation_rename::{
     ProductConversationRenameSource,
 };
 mod named_project_blueprints;
+pub mod project_root_observation;
 pub use named_project_blueprints::{ProjectBlueprint, ProjectBlueprintRoot, ProjectRootKind};
 mod product_conversation_read;
 mod product_conversation_read_state;

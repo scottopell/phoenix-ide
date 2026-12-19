@@ -5,9 +5,12 @@ import {
   archiveProjectBlueprint,
   blueprintQualificationEnabled,
   listProjectBlueprints,
+  listProjectMembers,
   readProjectBlueprint,
   replaceProjectBlueprintRoots,
+  requestProjectMember,
   saveProjectBlueprint,
+  type PendingProjectMember,
   type ProjectBlueprint,
   type ProjectRoot,
 } from './projectBlueprintQualificationApi';
@@ -156,6 +159,62 @@ function ProjectBlueprintForm({ mode }: { mode: BlueprintFormMode }) {
   );
 }
 
+function ProjectMemberRequests({ projectId }: { projectId: string }) {
+  const [result, setResult] = useState<{ kind: 'loading' } | { kind: 'loaded'; members: PendingProjectMember[] } | { kind: 'error'; message: string }>({ kind: 'loading' });
+  const [submission, setSubmission] = useState<{ kind: 'idle' } | { kind: 'submitting'; requestId: string } | { kind: 'error'; requestId: string; message: string }>({ kind: 'idle' });
+  useEffect(() => {
+    const controller = new AbortController();
+    void listProjectMembers(projectId, controller.signal).then(({ members }) => {
+      if (!controller.signal.aborted) setResult({ kind: 'loaded', members });
+    }).catch(error => {
+      if (!controller.signal.aborted) setResult({ kind: 'error', message: error instanceof Error ? error.message : 'Unable to read Project member requests.' });
+    });
+    return () => controller.abort();
+  }, [projectId]);
+
+  async function submit() {
+    if (result.kind !== 'loaded' || submission.kind === 'submitting') return;
+    const requestId = submission.kind === 'error' ? submission.requestId : crypto.randomUUID();
+    setSubmission({ kind: 'submitting', requestId });
+    try {
+      const accepted = await requestProjectMember(projectId, requestId);
+      setResult({ kind: 'loaded', members: [...result.members.filter(member => member.id !== accepted.id), accepted] });
+      setSubmission({ kind: 'idle' });
+    } catch (error) {
+      setSubmission({ kind: 'error', requestId, message: error instanceof Error ? error.message : 'Unable to request a Project member.' });
+    }
+  }
+
+  return (
+    <section aria-label="Project member requests">
+      <h4>Project member requests</h4>
+      <button type="button" className="btn-secondary" disabled={result.kind !== 'loaded' || submission.kind === 'submitting'} onClick={() => void submit()}>
+        Request Project member
+      </button>
+      {result.kind === 'loading' && <p role="status">Loading Project member requests…</p>}
+      {submission.kind === 'submitting' && <p role="status">Submitting Project member request…</p>}
+      {result.kind === 'error' && <p role="alert" className="new-conv-error">{result.message}</p>}
+      {submission.kind === 'error' && <p role="alert" className="new-conv-error">{submission.message}</p>}
+      {result.kind === 'loaded' && result.members.length > 0 && (
+        <ul aria-label="Accepted Project member requests">
+          {result.members.map(member => (
+            <li key={member.id} data-member-id={member.id}>
+              <p role="status">Pending — conversation not available yet</p>
+              <ol aria-label="Captured workspace roots">
+                {member.roots.map(root => (
+                  <li key={root.location}>
+                    {root.kind === 'managed_git' ? 'Managed Git' : 'Shared folder'}: <code>{root.location}</code>
+                  </li>
+                ))}
+              </ol>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 function SavedProjectBlueprint({ id, onArchived }: { id: string; onArchived: () => void }) {
   const [archive, setArchive] = useState<{ kind: 'confirm' | 'pending' } | { kind: 'error'; message: string } | null>(null);
   const [editing, setEditing] = useState(false);
@@ -205,6 +264,7 @@ function SavedProjectBlueprint({ id, onArchived }: { id: string; onArchived: () 
             ))}
           </ol>
           <button type="button" className="btn-secondary" onClick={() => setEditing(true)}>Edit Project blueprint</button>
+          <ProjectMemberRequests projectId={id} />
           <button type="button" className="btn-secondary" onClick={() => setArchive({ kind: 'confirm' })}>Archive Project blueprint</button>
           {archive && <ConfirmDialog
             visible

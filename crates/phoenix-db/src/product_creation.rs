@@ -1478,6 +1478,101 @@ impl Database {
         Ok(inserted)
     }
 
+    /// Accepts an inert Project request and its observed roots in one write transaction.
+    /// A replay uses the original capture and never re-observes the blueprint.
+    ///
+    /// # Errors
+    /// Returns an error if the Project is inactive, changed, or persistence fails.
+    pub async fn accept_project_member(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        intent: &ProductCreationIntent,
+        capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
+    ) -> DbResult<ProductCreationAcceptOutcome> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
+            let owner: Option<String> = sqlx::query_scalar(
+                "SELECT project_id FROM product_creation_projects WHERE request_id = ?1",
+            )
+            .bind(request_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.rollback().await?;
+            return Ok(
+                if owner.as_deref() == Some(project_id)
+                    && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
+                    && job.intent.matches_retry(intent)
+                {
+                    ProductCreationAcceptOutcome::Replayed(job)
+                } else {
+                    ProductCreationAcceptOutcome::Conflict
+                },
+            );
+        }
+        normalize_product_creation_intent(intent)?;
+        let roots = capture
+            .ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?
+            .roots();
+        if !matches!(&intent.origin, ProductCreationOrigin::UserApi) || roots.is_empty() {
+            return Err(DbError::Serialization(
+                "invalid Project creation intent".into(),
+            ));
+        }
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM named_projects WHERE id = ?1 AND archived = 0)",
+        )
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let saved: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal",
+        )
+        .bind(project_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !active
+            || saved.len() != roots.len()
+            || !saved.iter().zip(roots).all(
+                |((kind, location), (observed_kind, observed_location, resolved))| {
+                    kind == observed_kind && location == observed_location && !resolved.is_empty()
+                },
+            )
+        {
+            return Err(DbError::Serialization(
+                "Project missing, archived, or changed during validation".into(),
+            ));
+        }
+        let product_id = ProductConversationId::new();
+        let inserted = Self::insert_product_creation_job_on(
+            &mut tx,
+            request_id,
+            &product_id,
+            intent,
+            unix_micros_now(),
+        )
+        .await?;
+        if inserted != 1 {
+            return Err(DbError::Serialization(
+                "Project request identity conflict".into(),
+            ));
+        }
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, 'managed')")
+            .bind(request_id).bind(project_id).execute(&mut *tx).await?;
+        for (ordinal, (kind, location, resolved)) in roots.iter().enumerate() {
+            let ordinal = i64::try_from(ordinal)
+                .map_err(|_| DbError::Serialization("too many roots".into()))?;
+            sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path) VALUES (?1, ?2, ?3, ?4, ?5)")
+                .bind(request_id).bind(ordinal).bind(kind).bind(location).bind(resolved).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        let job = self
+            .load_product_creation_job(request_id)
+            .await?
+            .ok_or_else(|| DbError::Serialization("accepted Project job missing".into()))?;
+        Ok(ProductCreationAcceptOutcome::Accepted(job))
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn accept_product_creation_authorized<F>(
         &self,
@@ -1536,6 +1631,23 @@ impl Database {
             Self::get_product_creation_job_on(&mut tx, request_id).await
         );
         if let Some(existing) = existing {
+            let is_project: bool = rollback_try!(
+                tx,
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id = ?1)"
+                )
+                .bind(request_id)
+                .fetch_one(&mut *tx)
+                .await
+            );
+            if is_project {
+                if tx.rollback().await.is_err() {
+                    return LocalAuthorityResult::DurableFactUnclassified;
+                }
+                return LocalAuthorityResult::DurableFactEstablished(Ok(
+                    ProductCreationAcceptOutcome::Conflict,
+                ));
+            }
             rollback_try!(
                 tx,
                 require_creation_retry_owner(
@@ -6607,6 +6719,94 @@ mod product_creation_tests {
             .await
             .unwrap());
         assert_staged_dependents(&db, conversation_id, 0).await;
+    }
+
+    #[tokio::test]
+    async fn project_acceptance_rolls_back_and_replays_after_archive() {
+        let db = Database::open_in_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO named_projects (id, name, created_at_us) VALUES ('p', 'Project', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let git = temp.path().join("git");
+        let shared = temp.path().join("shared");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&git)
+            .status()
+            .unwrap()
+            .success());
+        let git_path = git.to_str().unwrap();
+        let shared_path = shared.to_str().unwrap();
+        sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('p', 0, 'git_checkout', ?1), ('p', 1, 'directory', ?2)")
+            .bind(git_path).bind(shared_path).execute(db.pool()).await.unwrap();
+        let project = db.get_project_blueprint("p").await.unwrap().unwrap();
+        let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
+        let intent = intent("/git", "inspect");
+        sqlx::query("CREATE TRIGGER reject_capture BEFORE INSERT ON product_creation_project_roots WHEN NEW.ordinal = 1 BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(db.pool()).await.unwrap();
+        assert!(db
+            .accept_project_member("failed", "p", &intent, Some(&capture))
+            .await
+            .is_err());
+        assert!(db
+            .load_product_creation_job("failed")
+            .await
+            .unwrap()
+            .is_none());
+        sqlx::query("DROP TRIGGER reject_capture")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.accept_project_member("accepted", "p", &intent, Some(&capture))
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        sqlx::query("UPDATE named_projects SET archived = 1 WHERE id = 'p'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .accept_project_member("after-archive", "p", &intent, Some(&capture))
+            .await
+            .is_err());
+        assert!(db
+            .load_product_creation_job("after-archive")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            db.accept_project_member("accepted", "p", &intent, None)
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Replayed(_)
+        ));
+        let captured: Vec<(String, String)> = sqlx::query_as("SELECT location, resolved_path FROM product_creation_project_roots WHERE request_id = 'accepted' ORDER BY ordinal").fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            captured,
+            vec![
+                (
+                    git_path.into(),
+                    git.canonicalize().unwrap().to_str().unwrap().into()
+                ),
+                (
+                    shared_path.into(),
+                    shared.canonicalize().unwrap().to_str().unwrap().into()
+                )
+            ]
+        );
+        assert!(matches!(
+            db.accept_product_creation("accepted", &intent)
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
     }
 
     #[tokio::test]

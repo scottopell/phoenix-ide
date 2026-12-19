@@ -1120,6 +1120,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "ember_runtime_liveness",
         sql: include_str!("migrations/ember_runtime_liveness.sql"),
     },
+    Migration {
+        version: 214,
+        name: "project_capture_resolved_paths",
+        sql: "ALTER TABLE product_creation_project_roots ADD COLUMN resolved_path TEXT NOT NULL DEFAULT '' CHECK (length(resolved_path) > 0);",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17692,6 +17697,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (214, "project_capture_resolved_paths"),
         (213, "ember_runtime_liveness"),
         (212, "project_creation_capture"),
         (211, "direct_turn_cancellation_sources"),
