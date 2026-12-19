@@ -383,7 +383,7 @@ async fn fts_disk_fault_workload() {
     let db2 = Database::open(&path).await.ok();
 
     let mut convs: Vec<(String, i64)> = Vec::new();
-    let mut msg_ids: Vec<String> = Vec::new();
+    let mut msg_ids: Vec<(String, String)> = Vec::new();
     let mut c_idx = 0usize;
     let mut m_idx = 0usize;
 
@@ -402,7 +402,8 @@ async fn fts_disk_fault_workload() {
             }
             'M' if !convs.is_empty() => {
                 m_idx += 1;
-                let (cid, seq) = &mut convs[0];
+                let slot = m_idx % convs.len();
+                let (cid, seq) = &mut convs[slot];
                 let mid = format!("fm-{m_idx}");
                 let tok = format!("sentinelmsg{m_idx}");
                 if db1
@@ -410,18 +411,18 @@ async fn fts_disk_fault_workload() {
                     .await
                     .is_ok()
                 {
-                    msg_ids.push(mid);
+                    msg_ids.push((cid.clone(), mid));
                     *seq += 1;
                 }
             }
             'H' if !msg_ids.is_empty() => {
-                let mid = &msg_ids[0];
+                let (_, mid) = &msg_ids[0];
                 let _ = db1
                     .update_message_display_data(mid, &serde_json::json!({"hidden": true}))
                     .await;
             }
             'U' if !msg_ids.is_empty() => {
-                let mid = &msg_ids[0];
+                let (_, mid) = &msg_ids[0];
                 let _ = db1
                     .update_message_display_data(mid, &serde_json::json!({"hidden": false}))
                     .await;
@@ -436,7 +437,8 @@ async fn fts_disk_fault_workload() {
             }
             'S' if !convs.is_empty() => {
                 m_idx += 1;
-                let (cid, seq) = &mut convs[0];
+                let slot = m_idx % convs.len();
+                let (cid, seq) = &mut convs[slot];
                 let sid = format!("fs-{m_idx}");
                 let tok = format!("sentinelsteer{m_idx}");
                 let entry = SteerEntry {
@@ -455,7 +457,7 @@ async fn fts_disk_fault_workload() {
                     .is_ok()
                 {
                     let drained = Message {
-                        message_id: sid,
+                        message_id: sid.clone(),
                         origin: InputOrigin::UnknownHistorical,
                         conversation_id: cid.clone(),
                         sequence_id: *seq,
@@ -475,13 +477,20 @@ async fn fts_disk_fault_workload() {
                         .await
                         .is_ok()
                     {
+                        msg_ids.push((cid.clone(), sid));
                         *seq += 1;
                     }
                 }
             }
-            'X' if convs.len() > 1 => {
-                let (cid, _) = convs.remove(convs.len() - 1);
-                let _ = db1.delete_conversation(&cid).await;
+            'X' if !convs.is_empty() => {
+                // Prefer deleting a conversation that actually contains indexed messages
+                // so FTS cascade/orphan-pruning cleanup is exercised under disk faults.
+                let idx = convs.iter().position(|(_, seq)| *seq > 1).unwrap_or(0);
+                let cid = convs[idx].0.clone();
+                if db1.delete_conversation(&cid).await.is_ok() {
+                    convs.remove(idx);
+                    msg_ids.retain(|(c, _)| c != &cid);
+                }
             }
             'L' => {
                 // Inject simulated locator corruption: drop one message_fts row without updating message_fts_rows
