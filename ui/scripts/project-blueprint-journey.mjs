@@ -390,7 +390,7 @@ try {
   }
 
   const publication = await context.request.post(`${memberPath}/${exchangeRequestId}/publish`, {
-    headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 15000,
+    headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 240000,
   });
   assert.equal(publication.status(), 200, 'the isolated fixture published the accepted member');
   const { runtimeId, ...publishedMember } = await publication.json();

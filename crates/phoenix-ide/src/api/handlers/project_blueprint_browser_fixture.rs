@@ -627,7 +627,7 @@ async fn publish_exchange_member(
         .rollback()
         .await
         .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let (outcome, handle) = isolated
+    let (outcome, private_runtime) = isolated
         .runtime
         .wake_published_project_qualification(finalized)
         .await
@@ -665,7 +665,7 @@ async fn publish_exchange_member(
         ));
     }
     gate.release.add_permits(1);
-    let mut states = handle.state_rx.clone();
+    let mut states = private_runtime.handle.state_rx.clone();
     phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
         loop {
             let idle = states.borrow_and_update().phase == crate::state_machine::ConvState::Idle;
@@ -709,6 +709,15 @@ async fn publish_exchange_member(
             "qualification runtime escaped ordinary access",
         ));
     }
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), private_runtime.retire())
+        .await
+        .map_err(|_| {
+            fixture_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "qualification runtime did not retire",
+            )
+        })?
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let job = state
         .db
         .get_product_creation_job(&request_id)

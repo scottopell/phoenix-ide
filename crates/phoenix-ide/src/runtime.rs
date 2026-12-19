@@ -736,7 +736,30 @@ enum RuntimeMaterializationAdmission {
     #[cfg(all(test, unix))]
     PublishedProjectQualification {
         request_id: String,
+        cancellation: tokio_util::sync::CancellationToken,
+        finished: tokio::sync::oneshot::Sender<()>,
     },
+}
+
+#[cfg(all(test, unix))]
+pub(crate) struct PrivateQualificationRuntime {
+    pub(crate) handle: ConversationHandle,
+    _guard: tokio_util::sync::DropGuard,
+    finished: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(all(test, unix))]
+impl PrivateQualificationRuntime {
+    pub(crate) async fn retire(self) -> Result<(), String> {
+        self.handle
+            .event_tx
+            .send(Event::Shutdown)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.finished
+            .await
+            .map_err(|_| "qualification runtime retirement failed".to_string())
+    }
 }
 
 pub struct RuntimeManager {
@@ -6784,8 +6807,9 @@ impl RuntimeManager {
         admission: RuntimeMaterializationAdmission,
     ) -> Result<ConversationHandle, String> {
         #[cfg(all(test, unix))]
-        if let RuntimeMaterializationAdmission::PublishedProjectQualification { request_id } =
-            &admission
+        if let RuntimeMaterializationAdmission::PublishedProjectQualification {
+            request_id, ..
+        } = &admission
         {
             let job = self
                 .db()
@@ -7082,7 +7106,10 @@ impl RuntimeManager {
                     context.work_scope_worktree = authority.worktree_path().map(PathBuf::from);
                 }
                 #[cfg(all(test, unix))]
-                RuntimeMaterializationAdmission::PublishedProjectQualification { request_id } => {
+                RuntimeMaterializationAdmission::PublishedProjectQualification {
+                    request_id,
+                    ..
+                } => {
                     let verified = self
                         .db()
                         .verify_published_project_workspace_for_qualification(request_id)
@@ -7700,17 +7727,34 @@ impl RuntimeManager {
             }
         }
 
+        #[cfg(all(test, unix))]
+        let private_lifetime = match admission {
+            RuntimeMaterializationAdmission::PublishedProjectQualification {
+                cancellation,
+                finished,
+                ..
+            } => Some((cancellation, finished)),
+            RuntimeMaterializationAdmission::Ordinary => None,
+        };
         let sub_agent_retirement = live_sub_agent_run
             .as_ref()
             .map(|run| run.retired.clone().drop_guard());
         tokio::spawn(async move {
             let _sub_agent_retirement = sub_agent_retirement;
-            let disposition = phoenix_db::operation("conversation_runtime", runtime.run()).await;
-            if private_qualification {
-                manager_for_cleanup
-                    .propagate_fatal_runtime_exit(disposition, "direct_turn_terminal_evidence");
+            #[cfg(all(test, unix))]
+            if let Some((cancellation, finished)) = private_lifetime {
+                let disposition = tokio::select! {
+                    result = phoenix_db::operation("conversation_runtime", runtime.run()) => Some(result),
+                    () = cancellation.cancelled() => None,
+                };
+                if let Some(disposition) = disposition {
+                    manager_for_cleanup
+                        .propagate_fatal_runtime_exit(disposition, "direct_turn_terminal_evidence");
+                }
+                let _ = finished.send(());
                 return;
             }
+            let disposition = phoenix_db::operation("conversation_runtime", runtime.run()).await;
             manager_for_cleanup
                 .handle_primary_runtime_exit(
                     &cleanup_conversation,
@@ -8149,14 +8193,19 @@ impl RuntimeManager {
     pub(crate) async fn wake_published_project_qualification(
         self: &Arc<Self>,
         finalized: creation_worker::FinalizedProjectQualification,
-    ) -> Result<(SteeringWakeOutcome, ConversationHandle), String> {
+    ) -> Result<(SteeringWakeOutcome, PrivateQualificationRuntime), String> {
         let (request_id, conversation_id) = finalized.into_selection();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let guard = cancellation.clone().drop_guard();
+        let (finished_tx, finished) = tokio::sync::oneshot::channel();
         let handle = self
             .materialize_runtime(
                 &conversation_id,
                 false,
                 RuntimeMaterializationAdmission::PublishedProjectQualification {
                     request_id: request_id.clone(),
+                    cancellation,
+                    finished: finished_tx,
                 },
             )
             .await?;
@@ -8184,7 +8233,14 @@ impl RuntimeManager {
         else {
             return Err("Project steering wake received an unexpected acknowledgement".into());
         };
-        Ok((outcome, handle))
+        Ok((
+            outcome,
+            PrivateQualificationRuntime {
+                handle,
+                _guard: guard,
+                finished,
+            },
+        ))
     }
 
     pub(crate) async fn wake_deferred_steering(
