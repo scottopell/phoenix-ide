@@ -35,3 +35,16 @@ Exercised `phoenix-db/src/retrieval.rs` (`Fts5Retriever::reconcile`, `retrieve`,
 | Disk faults + locator corruption + clean `reconcile()` oracle (`check_fts_convergence.sh`) | 100 seeds | **100/100 ok** |
 | Ephyra+Patina coverage-guided disk-fault FTS hunt (4 workers, 58.8s) | 400 evals (266,442 ELF edges) | **400/400 ok** |
 
+## Rung 1: Full runtime + startup recovery across SIGKILL & power loss
+
+Exercised the real `RuntimeManager` + `ConversationRuntime` + `Database` (`/work/phoenix.db`) + `think` tool rounds + durable steering (`enqueue_steer_message`) + production startup recovery (`clear_direct_turn_retirements`, `abandon_all_unactivated_sub_agent_batches`, `reset_all_to_idle`, `set_startup_obligated_conversations`, `start_direct_turn_worker`, `settle_persisted_llm_requests`) followed by a live post-recovery turn verifying zero wedged conversations and well-formed `ToolUse`/`ToolResult` pairing in every `LlmRequest`.
+
+**Result:** **0 bugs found across 586 runs.** Every acknowledged user message and durable steering message survived SIGKILL (`check_kill_durability.py`), zero orphan `ToolUse` blocks reached the provider after mid-tool-round crashes, zero conversations wedged on restart, and restart recovery proved idempotent across multi-turn sequences.
+
+| Sweep | Volume | Result |
+| --- | --- | ---: |
+| Baseline Boot 1 (2 turns + tool round + concurrent durable steering) | 1 baseline | **1/1 ok** |
+| SIGKILL (`--faults kill --crash-points=80` × 2 seeds + ACK durability oracle) | 162 runs (160/1,182 pts) | **162/162 ok** (0 acked writes lost) |
+| Power loss `ext4-ordered` (`--faults crash --crash-points=80` × 2 seeds) | 162 runs (160/1,182 pts) | **162/162 ok** |
+| Power loss `posix-strict` (`--faults crash --crash-points=60`) | 61 runs (60/592 pts) | **61/61 ok** |
+| Ephyra+Patina multi-turn runtime sequence hunt (plain/tool/multi-tool/steer/cancel + restart recovery, 4 workers, 73.1s) | 200 evals (157,573 ELF edges, 35 targeted improvements) | **200/200 ok** |
