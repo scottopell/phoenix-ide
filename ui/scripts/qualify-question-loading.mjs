@@ -143,7 +143,6 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
     }
     if (p === '/api/conversation-reads/snapshot' && route.request().method() === 'POST') return json({ conversation, messages, agent_working: false, presentation_mode: 'idle', context_window_size: 128000 });
     if (p === '/api/conversation-reads/stream' && route.request().method() === 'GET') return route.fulfill({ contentType: 'text/event-stream', body: `event: init\ndata: ${JSON.stringify(init)}\n\n` });
-    if (p === `/api/conversations/${id}/last-direct-turn-cancellation` && route.request().method() === 'GET') return json(null);
     if (p === '/api/conversations' || p === '/api/conversations/archived') return json({ conversations: [] });
     if (p.endsWith('/reminders/overview')) return json({ reminders: [], awaiting_admission: 0 });
     if (p.endsWith('/reminders')) return json([]);
