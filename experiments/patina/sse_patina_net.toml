@@ -1,0 +1,3 @@
+[machine.server]
+run = ["/guest/sse_guest", "--exact", "api::handlers::hard_delete_cascade_tests::patina_sse_server", "--ignored", "--nocapture"]
+ready = "patina ctl wait :8080"

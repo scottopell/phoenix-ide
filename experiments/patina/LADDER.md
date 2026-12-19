@@ -48,3 +48,17 @@ Exercised the real `RuntimeManager` + `ConversationRuntime` + `Database` (`/work
 | Power loss `ext4-ordered` (`--faults crash --crash-points=80` × 2 seeds) | 162 runs (160/1,182 pts) | **162/162 ok** |
 | Power loss `posix-strict` (`--faults crash --crash-points=60`) | 61 runs (60/592 pts) | **61/61 ok** |
 | Ephyra+Patina multi-turn runtime sequence hunt (plain/tool/multi-tool/steer/cancel + restart recovery, 4 workers, 73.1s) | 200 evals (157,573 ELF edges, 35 targeted improvements) | **200/200 ok** |
+
+## Rung 4: Live HTTP/SSE streaming, reconnect & replay parity (2-machine Patina)
+
+Ran the real Axum HTTP/SSE server (`create_router` + real SQLite `/work/phoenix.db` + `RuntimeManager` + scripted `think`-tool LLM) on `[machine.server]` (`10.0.0.2:8080`) and a live SSE reconnect client (`sse_client.py`) on `[machine.main]` across Patina's multi-machine network, pause, and server-kill fault engine. The client posted 6 idempotent `/chat` turns (exercising both direct turns and concurrent durable steering), alternated incremental cursor reconnects (`?after_event_sequence=...&transcript_generation=...`) and full reconnects, called `patina ctl settle`, and asserted exact message-by-message payload & sequence parity against `GET /api/conversations/sse-conv`.
+
+**Result:** **0 bugs found across 122 runs.** Under extreme TCP chunking (24 bytes), resets, connection refusals, 1,920 machine pauses, and 32 live server SIGKILL+reboots, SSE replay delivered 100% of persisted messages with zero duplicates, zero malformed frames, and zero sequence regressions.
+
+| Sweep | Faults injected | Volume | Result |
+| --- | --- | --- | ---: |
+| Baseline (2-machine, no faults) | none | 1 run | **1/1 ok** (`msgs=15, events=43`) |
+| Sample `--faults net` (`seed 7`, `net-chunk-max=24`, `net-reset=60‰`) | **47,426 faults** (20,736 chunks, 26,628 delays, 39 refuses, 23 resets; **88 SSE reconnects**: 59 cursor + 30 full) | 1 run | **1/1 ok** (`msgs=24`) |
+| `--faults net` (`net-chunk-max=24`, `net-reset-permille=40`) | active chunk/reset/delay/refuse on both machines | 30 seeds | **30/30 ok** |
+| `--faults net,pause` (`pause-ms=100..800`, `net-chunk-max=32`, `net-reset=35‰`) | **1,920 pauses** (12.6M ms paused), **2,834 held frames** | 30 seeds | **30/30 ok** |
+| `--faults kill` (`crash-gap-ms=250..1200`, `max-boots=4`, 2 sweeps) | **32 live server SIGKILLs & restarts** mid-stream | 60 seeds | **60/60 ok** |
