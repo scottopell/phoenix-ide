@@ -43,6 +43,18 @@ pub async fn terminal_ws_handler(
     Path(conversation_id): Path<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    match state
+        .db
+        .conversation_has_project_mapping(&conversation_id)
+        .await
+    {
+        Ok(true) => return axum::http::StatusCode::FORBIDDEN.into_response(),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(conv_id = %conversation_id, %error, "Terminal: WorkScope admission failed");
+            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
     let terminals = state.terminals.clone();
     let db = state.db.clone();
     let runtime = Arc::clone(&state.runtime);
@@ -95,6 +107,7 @@ pub async fn terminal_ws_handler(
         )
         .await;
     })
+    .into_response()
 }
 
 /// Axum handler: `GET /api/terminal/global` (WebSocket upgrade).

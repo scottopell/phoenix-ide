@@ -2442,10 +2442,43 @@ impl Database {
         Ok(updated.rows_affected() == 1)
     }
 
-    #[allow(clippy::too_many_lines)]
     pub async fn publish_product_creation_atomically(
         &self,
         input: &ProductCreationPublishInput,
+    ) -> DbResult<bool> {
+        self.publish_product_creation_inner(input, None).await
+    }
+
+    #[cfg(all(unix, feature = "test-support"))]
+    pub async fn publish_prepared_project_for_qualification(
+        &self,
+        input: &ProductCreationPublishInput,
+    ) -> DbResult<bool> {
+        let destination = self
+            .read_prepared_project_workspace(&input.request_id, &input.claim)
+            .await?;
+        if !matches!(&input.environment, EnvironmentContext::UnownedCwd { cwd } if cwd == &destination)
+            || input.conversation.cwd != destination
+            || !input.conversation.archived
+            || !matches!(
+                &input.conversation.state,
+                phoenix_core::domain::sm_state::ConvState::Idle
+            )
+            || input.git_publication.is_some()
+        {
+            return Err(DbError::Serialization(
+                "invalid staged Project publication".into(),
+            ));
+        }
+        self.publish_product_creation_inner(input, Some(&destination))
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn publish_product_creation_inner(
+        &self,
+        input: &ProductCreationPublishInput,
+        project_destination: Option<&str>,
     ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let project: bool = sqlx::query_scalar(
@@ -2454,7 +2487,7 @@ impl Database {
         .bind(&input.request_id)
         .fetch_one(&mut *tx)
         .await?;
-        if project {
+        if project != project_destination.is_some() {
             tx.rollback().await?;
             return Err(DbError::Serialization(
                 "Project publication requires a complete workspace mapping".into(),
@@ -2552,6 +2585,9 @@ impl Database {
              SET status = 'delivery_pending', retry_at_unix_micros = NULL, staging_path = ?2,
                  staging_repo_root = ?3, staging_exact_oid = ?4,
                  published_product_id = ?5, published_conversation_id = ?6,
+                 claim_worker_id = CASE WHEN ?12 THEN NULL ELSE claim_worker_id END,
+                 claim_token = CASE WHEN ?12 THEN NULL ELSE claim_token END,
+                 claim_lease_until_unix_micros = CASE WHEN ?12 THEN NULL ELSE claim_lease_until_unix_micros END,
                  delivery_retry_at_unix_micros = ?7, last_error = NULL,
                  provisioning_stage = 'bootstrap_initial_turn', stage_updated_at_unix_micros = ?8,
                  updated_at_unix_micros = MAX(updated_at_unix_micros, ?8)
@@ -2593,11 +2629,34 @@ impl Database {
         .bind(input.claim.generation)
         .bind(&input.claim.worker_id)
         .bind(&input.claim.token)
+        .bind(project)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() != 1 {
             tx.rollback().await?;
             return Ok(false);
+        }
+        if let Some(destination) = project_destination {
+            let bound = sqlx::query(
+                "UPDATE work_scopes SET project_mapping_request_id = ?1
+                 WHERE id = ?2 AND cwd = ?3 AND project_mapping_request_id IS NULL
+                   AND EXISTS (SELECT 1 FROM project_workspace_preparations p
+                       WHERE p.request_id = ?1 AND p.destination = ?3
+                         AND p.generation = ?4 AND p.worker_id = ?5 AND p.claim_token = ?6)",
+            )
+            .bind(&input.request_id)
+            .bind(scope_id.as_str())
+            .bind(destination)
+            .bind(input.claim.generation)
+            .bind(&input.claim.worker_id)
+            .bind(&input.claim.token)
+            .execute(&mut *tx)
+            .await?;
+            if bound.rows_affected() != 1 {
+                return Err(DbError::Serialization(
+                    "Project workspace binding changed".into(),
+                ));
+            }
         }
         tx.commit().await?;
         Ok(true)

@@ -5388,7 +5388,7 @@ impl Database {
         E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
     {
         sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -5420,7 +5420,7 @@ impl Database {
             .sqlite_workload_collector
             .start_read_family(SqliteReadFamily::ConversationGet);
         let result = sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -5584,7 +5584,7 @@ impl Database {
             .start_read_family(SqliteReadFamily::ActiveList);
         let result = async {
             let rows = sqlx::query(concat!(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, ",
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, ",
             listed_state!(),
             ",
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
@@ -5680,14 +5680,18 @@ impl Database {
              )
              SELECT e.cwd
              FROM work_scope_environments e
+             JOIN work_scopes s ON s.id = e.work_scope_id
              JOIN conversations c ON c.work_scope_id = e.work_scope_id
                WHERE e.cwd IS NOT NULL AND e.cwd != ''
+                 AND s.project_mapping_request_id IS NULL
                  AND c.id NOT IN (SELECT id FROM coordinator_chain)
              UNION
              SELECT e.worktree_path
              FROM work_scope_environments e
+             JOIN work_scopes s ON s.id = e.work_scope_id
              JOIN conversations c ON c.work_scope_id = e.work_scope_id
                WHERE e.environment_kind = 'allocated_worktree'
+                 AND s.project_mapping_request_id IS NULL
                  AND c.id NOT IN (SELECT id FROM coordinator_chain)",
         )
         .fetch_all(&self.pool)
@@ -5730,7 +5734,7 @@ impl Database {
         work_scope_id: &WorkScopeId,
     ) -> DbResult<Vec<Conversation>> {
         sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, attachment.work_scope_id, c.transcript_generation,
@@ -5759,7 +5763,7 @@ impl Database {
     /// Returns a [`DbError`] if the underlying database operation fails.
     pub async fn managed_worktree_conversations(&self) -> DbResult<Vec<Conversation>> {
         sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -5786,7 +5790,7 @@ impl Database {
     /// Returns a [`DbError`] if the underlying database operation fails.
     pub async fn list_all_conversations(&self) -> DbResult<Vec<Conversation>> {
         sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -5795,6 +5799,11 @@ impl Database {
                     (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) as message_count
              FROM conversations c
              LEFT JOIN work_scope_environments e ON e.work_scope_id = c.work_scope_id
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM work_scopes ps
+                 WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.work_scope_id = ps.id)
+             )
              ORDER BY c.updated_at DESC",
         )
         .try_map(parse_conversation_row)
@@ -5814,7 +5823,7 @@ impl Database {
             .start_read_family(SqliteReadFamily::ArchivedList);
         let result = async {
             let rows = sqlx::query(concat!(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, ",
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, ",
             listed_state!(),
             ",
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
@@ -9338,7 +9347,7 @@ impl Database {
         work_scope_id: &phoenix_core::work_scope::WorkScopeId,
     ) -> DbResult<Vec<Conversation>> {
         let rows = sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -9437,6 +9446,22 @@ impl Database {
         Ok(())
     }
 
+    /// Returns whether a conversation is attached to a mapped Project workspace.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the query fails.
+    pub async fn conversation_has_project_mapping(&self, conversation_id: &str) -> DbResult<bool> {
+        let mapped: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversations conversation
+             JOIN work_scopes scope ON scope.id = conversation.work_scope_id
+             WHERE conversation.id = ?1 AND scope.project_mapping_request_id IS NOT NULL)",
+        )
+        .bind(conversation_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(mapped != 0)
+    }
+
     /// Load the non-null context persisted on a conversation's attached `WorkScope`.
     ///
     /// # Errors
@@ -9454,10 +9479,12 @@ impl Database {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let row: Option<ContextRow> = sqlx::query_as(
             "SELECT scope.authority_kind, scope.lifecycle, scope.environment_kind,
-                    scope.cwd, scope.worktree_path, scope.branch_name, scope.base_branch
+                    scope.cwd, scope.worktree_path, scope.branch_name, scope.base_branch,
+                    scope.project_mapping_request_id
              FROM conversations conversation
              JOIN work_scopes scope ON scope.id = conversation.work_scope_id
              WHERE conversation.id = ?1",
@@ -9465,8 +9492,21 @@ impl Database {
         .bind(conversation_id)
         .fetch_optional(&self.pool)
         .await?;
-        let (authority, lifecycle, environment, cwd, worktree_path, branch_name, base_branch) =
-            row.ok_or_else(|| DbError::ConversationNotFound(conversation_id.to_string()))?;
+        let (
+            authority,
+            lifecycle,
+            environment,
+            cwd,
+            worktree_path,
+            branch_name,
+            base_branch,
+            project_mapping,
+        ) = row.ok_or_else(|| DbError::ConversationNotFound(conversation_id.to_string()))?;
+        if project_mapping.is_some() {
+            return Err(DbError::Serialization(
+                "Project workspace is not an executable WorkScope environment".to_string(),
+            ));
+        }
         let authority =
             AuthorityKind::try_from(authority.as_str()).map_err(DbError::Serialization)?;
         let lifecycle = match lifecycle.as_str() {
@@ -10388,7 +10428,7 @@ impl Database {
                 FROM conversations c
                 JOIN chain ON c.id = chain.next_id
             )
-            SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
                    c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
                    c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -11627,7 +11667,7 @@ impl Database {
     /// Returns a [`DbError`] if the underlying database operation fails.
     pub async fn get_work_conversations(&self) -> DbResult<Vec<Conversation>> {
         sqlx::query(
-            "SELECT c.id, c.product_conversation_id, c.slug, c.title, COALESCE(c.sub_agent_cwd_override, e.cwd, '') AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
+            "SELECT c.id, c.product_conversation_id, c.slug, c.title, CASE WHEN EXISTS (SELECT 1 FROM work_scopes ps WHERE ps.id = c.work_scope_id AND ps.project_mapping_request_id IS NOT NULL) THEN (SELECT b.destination FROM valid_project_workspace_bindings b WHERE b.work_scope_id = c.work_scope_id) ELSE COALESCE(c.sub_agent_cwd_override, e.cwd, '') END AS cwd, c.parent_conversation_id, c.user_initiated, c.state,
                     c.state_updated_at, c.created_at, c.updated_at, c.archived, c.transcript_generation, c.model, c.effort, c.service_tier,
                     c.project_id, c.desired_base_branch,
                     c.runtime_role, c.work_scope_id,
@@ -15937,7 +15977,12 @@ fn conversation_from_row<S>(row: SqliteRow, state: S) -> Result<Conversation<S>,
         product_conversation_id,
         slug,
         title,
-        cwd: row.try_get("cwd")?,
+        cwd: row
+            .try_get::<Option<String>, _>("cwd")?
+            .ok_or_else(|| sqlx::Error::ColumnDecode {
+                index: "cwd".to_string(),
+                source: Box::new(std::io::Error::other("invalid Project workspace mapping")),
+            })?,
         parent_conversation_id: row.try_get("parent_conversation_id")?,
         user_initiated: row.try_get("user_initiated")?,
         state,

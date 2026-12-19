@@ -479,8 +479,13 @@ async fn assert_replaced_checkout_refused(
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
+    use phoenix_core::domain::llm_types::ServiceTier;
+    use phoenix_core::domain::product_conversation::ProductConversationId;
+    use phoenix_core::domain::product_creation::ProductCreationProvisioningStage as Stage;
+    use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
+    use phoenix_db::{ConvMode, ConvState, Conversation, ProductCreationPublishInput};
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -1436,17 +1441,17 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap()
         .is_none());
-    assert!(db
+    let ordinary_claim = db
         .claim_product_creation(
             "single-root-control",
             "ordinary-worker",
             "ordinary-token",
             deadline,
-            chrono::Duration::minutes(10)
+            chrono::Duration::minutes(10),
         )
         .await
         .unwrap()
-        .is_some());
+        .expect("ordinary control claim");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM named_projects WHERE name = ?1")
         .bind(rejected_name)
         .fetch_one(db.pool())
@@ -1616,6 +1621,431 @@ async fn project_blueprint_real_browser() {
         .read_prepared_project_workspace(&original_request_id, &original_claim)
         .await
         .is_err());
+    std::fs::remove_file(&link).unwrap();
+    std::fs::rename(&saved_link, &link).unwrap();
+    for stage in [
+        Stage::ResolveRepository,
+        Stage::ResolveStartingPin,
+        Stage::MaterializeWorktree,
+        Stage::FinalizeAttachments,
+        Stage::CommitMetadata,
+    ] {
+        assert!(restarted
+            .advance_product_creation_provisioning_stage(
+                &original_request_id,
+                &original_claim,
+                stage
+            )
+            .await
+            .unwrap());
+    }
+    let scope = WorkScopeId::new();
+    let member_id = uuid::Uuid::new_v4().to_string();
+    let now = phoenix_time::utc_now();
+    let destination = composed.to_str().unwrap().to_owned();
+    let conversation = Conversation {
+        id: member_id.clone(),
+        product_conversation_id: ProductConversationId::parse(product_id.clone()).unwrap(),
+        slug: Some(member_id.clone()),
+        title: Some("Mixed Project member".into()),
+        cwd: destination.clone(),
+        parent_conversation_id: None,
+        user_initiated: true,
+        state: ConvState::Idle,
+        state_updated_at: now,
+        created_at: now,
+        updated_at: now,
+        archived: true,
+        model: None,
+        effort: None,
+        service_tier: ServiceTier::Standard,
+        project_id: None,
+        conv_mode: ConvMode::Direct,
+        runtime_role: RuntimeRole::User,
+        attached_work_scope_id: Some(scope.clone()),
+        desired_base_branch: None,
+        message_count: 0,
+        transcript_generation: 1,
+        seed_parent_id: None,
+        seed_label: None,
+        continued_in_conv_id: None,
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+        spawned_from_conversation_id: None,
+    };
+    let input = ProductCreationPublishInput {
+        request_id: original_request_id.clone(),
+        claim: original_claim.clone(),
+        conversation,
+        authority_kind: AuthorityKind::Work,
+        environment: EnvironmentContext::UnownedCwd {
+            cwd: destination.clone(),
+        },
+        git_publication: None,
+    };
+    let mut unstaged = input.clone();
+    unstaged.conversation.archived = false;
+    assert!(restarted
+        .publish_prepared_project_for_qualification(&unstaged)
+        .await
+        .is_err());
+    let mut requesting = input.clone();
+    requesting.conversation.state =
+        phoenix_core::domain::sm_state::ConvState::LlmRequesting { attempt: 0 };
+    assert!(restarted
+        .publish_prepared_project_for_qualification(&requesting)
+        .await
+        .is_err());
+    sqlx::query("CREATE TRIGGER fixture_fail_binding BEFORE UPDATE OF project_mapping_request_id ON work_scopes WHEN NEW.project_mapping_request_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END")
+        .execute(restarted.pool()).await.unwrap();
+    assert!(restarted
+        .publish_prepared_project_for_qualification(&input)
+        .await
+        .is_err());
+    let partial: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE id=?1), (SELECT count(*) FROM work_scopes WHERE id=?2), (SELECT count(*) FROM product_conversations WHERE id=?3)")
+        .bind(&member_id).bind(scope.as_str()).bind(&product_id).fetch_one(restarted.pool()).await.unwrap();
+    assert_eq!(partial, (0, 0, 0));
+    assert_eq!(
+        restarted
+            .get_product_creation_job(&original_request_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "claimed"
+    );
+    sqlx::query("DROP TRIGGER fixture_fail_binding")
+        .execute(restarted.pool())
+        .await
+        .unwrap();
+    let ordinary_deadline = restarted
+        .next_product_creation_deadline()
+        .await
+        .unwrap()
+        .expect("ordinary wake deadline");
+    assert!(restarted
+        .publish_prepared_project_for_qualification(&input)
+        .await
+        .unwrap());
+    let project_deadline: i64 = sqlx::query_scalar(
+        "SELECT delivery_retry_at_unix_micros FROM product_creation_jobs WHERE request_id = ?1",
+    )
+    .bind(&original_request_id)
+    .fetch_one(restarted.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = 1 WHERE request_id = ?1",
+    )
+    .bind(&original_request_id)
+    .execute(restarted.pool())
+    .await
+    .unwrap();
+    assert!(ordinary_deadline.timestamp_micros() > 1);
+    assert_eq!(
+        restarted.next_product_creation_deadline().await.unwrap(),
+        Some(ordinary_deadline)
+    );
+    sqlx::query(
+        "UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = ?1 WHERE request_id = ?2",
+    )
+    .bind(project_deadline)
+    .bind(&original_request_id)
+    .execute(restarted.pool())
+    .await
+    .unwrap();
+    let verified = phoenix_db::Database::open(dbpath.to_str().unwrap())
+        .await
+        .unwrap();
+    let resolver = crate::api::global_read::GlobalReadService::new(
+        verified.clone(),
+        state.message_retriever.clone(),
+    );
+    assert!(matches!(
+        resolver
+            .resolve_reference(&format!("@conv:{product_id}"))
+            .await,
+        Err(super::AppError::NotFound(_))
+    ));
+    assert!(resolver
+        .resolve_active_work_scope_bash_target(scope.as_str())
+        .await
+        .is_err());
+    let member = verified.get_conversation(&member_id).await.unwrap();
+    assert_eq!(member.cwd, destination);
+    assert!(matches!(
+        crate::api::global_read::resolve_fixture_work_scope(&resolver, &member).await,
+        crate::api::global_read::ResolvedWorkScope::Available {
+            ref work_scope_id,
+            environment_kind: crate::api::global_read::ResolvedEnvironmentKind::ProjectWorkspace,
+            ref cwd, worktree_path: None, ref effective_path, ..
+        } if work_scope_id == &scope && cwd.as_deref() == Some(destination.as_str())
+            && effective_path.as_deref() == Some(destination.as_str())
+    ));
+    assert_eq!(member.attached_work_scope_id.as_ref(), Some(&scope));
+    assert!(member.archived);
+    let member_cwd = std::path::Path::new(&member.cwd);
+    let witnesses: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT exposure, target_identity, link_identity FROM project_workspace_preparation_roots WHERE request_id=?1 ORDER BY ordinal",
+    ).bind(&original_request_id).fetch_all(verified.pool()).await.unwrap();
+    assert_eq!(witnesses.len(), 2);
+    for (name, target_identity, link_identity) in &witnesses {
+        let path = member_cwd.join(name);
+        let target = std::fs::metadata(&path).unwrap();
+        let link = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            *target_identity,
+            format!("{}:{}", target.dev(), target.ino())
+        );
+        assert_eq!(*link_identity, format!("{}:{}", link.dev(), link.ino()));
+    }
+
+    assert_eq!(
+        std::fs::read(member_cwd.join("0-managed/keep")).unwrap(),
+        b"git-content"
+    );
+    assert_eq!(
+        std::fs::read(member_cwd.join("1-shared/keep")).unwrap(),
+        b"replacement-content"
+    );
+    let managed = member_cwd.join("0-managed");
+    let previous_head = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&managed)
+        .output()
+        .unwrap();
+    assert!(previous_head.status.success());
+    let moved = phoenix_core::git::test_command(&[])
+        .args([
+            "-c",
+            "user.name=Project Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Move staged Project HEAD",
+        ])
+        .current_dir(&managed)
+        .output()
+        .unwrap();
+    assert!(
+        moved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    let new_head = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&managed)
+        .output()
+        .unwrap();
+    assert!(new_head.status.success());
+    assert_ne!(previous_head.stdout, new_head.stdout);
+    let moved_member = verified.get_conversation(&member_id).await.unwrap();
+    assert_eq!(moved_member.cwd, destination);
+    assert!(matches!(
+        crate::api::global_read::resolve_fixture_work_scope(&resolver, &moved_member).await,
+        crate::api::global_read::ResolvedWorkScope::Available {
+            environment_kind: crate::api::global_read::ResolvedEnvironmentKind::ProjectWorkspace,
+            ..
+        }
+    ));
+    assert!(matches!(
+        resolver
+            .resolve_reference(&format!("@conv:{product_id}"))
+            .await,
+        Err(super::AppError::NotFound(_))
+    ));
+    let bound_project: String =
+        sqlx::query_scalar("SELECT project_id FROM product_creation_projects WHERE request_id=?1")
+            .bind(&original_request_id)
+            .fetch_one(verified.pool())
+            .await
+            .unwrap();
+    assert_eq!(bound_project, id);
+    assert!(verified
+        .list_all_conversations()
+        .await
+        .unwrap()
+        .iter()
+        .any(|c| c.id == member_id));
+    assert!(!verified
+        .list_conversations()
+        .await
+        .unwrap()
+        .iter()
+        .any(|c| c.id == member_id));
+    verified
+        .create_conversation(
+            "ordinary-read-control",
+            "ordinary-read-control",
+            git.to_str().unwrap(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let reopened_state =
+        super::hard_delete_cascade_tests::make_federated_test_state_with_db(verified.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let terminal_addr = listener.local_addr().unwrap();
+    let terminal_server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            super::create_router(reopened_state)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    for (conversation, expected) in [
+        (member_id.as_str(), StatusCode::FORBIDDEN),
+        ("ordinary-read-control", StatusCode::SWITCHING_PROTOCOLS),
+    ] {
+        let response = reqwest::Client::new()
+            .get(format!(
+                "http://{terminal_addr}/api/conversations/{conversation}/terminal"
+            ))
+            .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+            .header("Connection", "upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    terminal_server.abort();
+    let preview_roots = verified.preview_roots().await.unwrap();
+    assert!(!preview_roots.contains(&destination));
+    assert!(preview_roots
+        .iter()
+        .any(|root| root == git.to_str().unwrap()));
+    assert!(verified
+        .get_conversation_work_scope_context(&member_id)
+        .await
+        .is_err());
+    for stage in [
+        Stage::ResolveRepository,
+        Stage::ResolveStartingPin,
+        Stage::MaterializeWorktree,
+        Stage::FinalizeAttachments,
+        Stage::CommitMetadata,
+    ] {
+        assert!(verified
+            .advance_product_creation_provisioning_stage(
+                "single-root-control",
+                &ordinary_claim.claim,
+                stage,
+            )
+            .await
+            .unwrap());
+    }
+    let mut ordinary_input = input.clone();
+    ordinary_input.request_id = "single-root-control".into();
+    ordinary_input.claim = ordinary_claim.claim.clone();
+    ordinary_input.conversation.id = uuid::Uuid::new_v4().to_string();
+    ordinary_input.conversation.slug = Some(ordinary_input.conversation.id.clone());
+    ordinary_input.conversation.product_conversation_id =
+        ordinary_claim.job.product_conversation_id.clone();
+    ordinary_input.conversation.cwd = git.to_str().unwrap().to_owned();
+    ordinary_input.conversation.attached_work_scope_id = Some(WorkScopeId::new());
+    ordinary_input.environment = EnvironmentContext::UnownedCwd {
+        cwd: git.to_str().unwrap().to_owned(),
+    };
+    assert!(verified
+        .publish_product_creation_atomically(&ordinary_input)
+        .await
+        .unwrap());
+    let delivery = verified
+        .claim_next_product_creation_delivery(
+            "delivery",
+            "delivery-token",
+            deadline + chrono::Duration::hours(2),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .expect("ordinary delivery remains claimable after expiry");
+    assert_eq!(delivery.job.request_id, "single-root-control");
+    assert!(verified
+        .claim_next_product_creation_delivery(
+            "delivery-other",
+            "delivery-other-token",
+            deadline + chrono::Duration::hours(2),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(verified
+        .cancel_product_creation(&original_request_id, deadline + chrono::Duration::hours(2))
+        .await
+        .unwrap());
+    assert!(verified.get_conversation(&member_id).await.is_err());
+    assert!(matches!(
+        crate::api::global_read::resolve_fixture_work_scope(&resolver, &member).await,
+        crate::api::global_read::ResolvedWorkScope::Unavailable { .. }
+    ));
+    let preview_roots = verified.preview_roots().await.unwrap();
+    assert!(!preview_roots.contains(&destination));
+    assert!(preview_roots
+        .iter()
+        .any(|root| root == git.to_str().unwrap()));
+    assert!(matches!(
+        resolver
+            .resolve_reference(&format!("@conv:{product_id}"))
+            .await,
+        Err(super::AppError::NotFound(_))
+    ));
+    assert!(resolver
+        .resolve_active_work_scope_bash_target(scope.as_str())
+        .await
+        .is_err());
+    assert!(verified
+        .get_conversation_work_scope_context(&member_id)
+        .await
+        .is_err());
+    assert_eq!(
+        verified
+            .get_conversation("ordinary-read-control")
+            .await
+            .unwrap()
+            .cwd,
+        git.to_str().unwrap()
+    );
+    let listed = verified.list_all_conversations().await.unwrap();
+    assert!(listed.iter().any(|c| c.id == "ordinary-read-control"));
+    assert!(!listed.iter().any(|c| c.id == member_id));
+    assert!(verified.list_archived_conversations().await.is_ok());
+    assert!(verified
+        .request_product_creation_deletion(
+            &original_request_id,
+            deadline + chrono::Duration::hours(2)
+        )
+        .await
+        .unwrap());
+    assert!(verified
+        .claim_next_product_creation_cleanup(
+            "mixed-cleanup",
+            "mixed-token",
+            deadline + chrono::Duration::hours(3),
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(composed.exists());
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM project_workspace_preparation_roots WHERE request_id=?1",
+    )
+    .bind(&original_request_id)
+    .fetch_one(verified.pool())
+    .await
+    .unwrap();
+    assert_eq!(retained, 2);
+    verified.pool().close().await;
     let persisted: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1 AND effect_token = 'unresolved'")
         .bind(request_id).fetch_one(restarted.pool()).await.unwrap();
     assert_eq!(persisted, 1);
