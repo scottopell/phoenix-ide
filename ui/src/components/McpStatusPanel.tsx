@@ -39,6 +39,17 @@ function oauthLink(server: McpServerStatus) {
     loopback: host === 'localhost' || host === 'localhost.' || host === '[::1]' || /^127(?:\.\d+){3}$/.test(host ?? ''),
   };
 }
+
+function connectionDetail(server: McpServerStatus, management: boolean): string {
+  if (!management && server.last_error != null) return server.last_error;
+  if (server.state === 'failed') {
+    return management
+      ? 'Could not connect. Check the MCP configuration on the Phoenix host, then reload configuration to retry.'
+      : 'connection failed';
+  }
+  return server.state === 'recovering' ? 'Retrying the connection automatically…' : 'Connecting automatically…';
+}
+
 interface McpStatusPanelProps {
   /** Success / info path. Renders with the success / info styling
    *  (whatever the parent wires into this prop). */
@@ -215,7 +226,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
             <span className="mcp-banner-name">{s.name}</span>
           </div>
           <div className="mcp-error-text">
-            {s.last_error ?? 'connection failed'}
+            {connectionDetail(s, management)}
           </div>
         </div>
       ))}
@@ -239,7 +250,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                   {server.name}
                 </span>
                 {management ? (
-                  <span className="mcp-server-meta">Conversation tools {server.enabled ? 'on' : 'off'}</span>
+                  <span className="mcp-server-meta">Server {server.enabled ? 'enabled' : 'disabled'}</span>
                 ) : <span
                   className={`mcp-server-toggle ${server.enabled ? 'on' : 'off'} ${togglingServers.has(server.name) ? 'toggling' : ''}`}
                   role={readOnly ? undefined : 'button'}
@@ -278,7 +289,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
               </button>
               {expandedServers.has(server.name) && (
                 server.state === 'failed' || server.state === 'connecting' || server.state === 'recovering' ? (
-                  <div className="mcp-server-error">{server.last_error ?? (server.state === 'failed' ? 'connection failed' : 'Connecting automatically…')}
+                  <div className="mcp-server-error">{connectionDetail(server, management)}
                     {server.next_retry_at != null && <div>Next retry: {new Date(server.next_retry_at * 1000).toLocaleTimeString()}</div>}
                   </div>
                 ) : (

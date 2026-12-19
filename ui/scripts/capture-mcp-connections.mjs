@@ -6,6 +6,7 @@ import { createServer } from 'vite';
 
 const out = 'qa-artifacts/mcp-connections';
 const provider = 'https://mcp-auth.example.invalid';
+const echoedSecret = 'synthetic-provider-secret';
 const slot = { name: 'Demo reports', transport: 'http', auth: 'oauth', enabled: false, tool_count: 0, tools: [] };
 const oauth = (redirectUri) => ({ ...slot, state: 'unauthorized', pending_oauth_url: `${provider}/authorize?${new URLSearchParams({ redirect_uri: redirectUri })}` });
 const external = oauth('https://phoenix.example.invalid/api/mcp/oauth/callback');
@@ -69,7 +70,7 @@ try {
             return route.fulfill({ json: { added: [], removed: [], restarted: [slot.name], unchanged: [], failed: [] } });
           }
           if (pathname === '/api/mcp/oauth/callback' && method === 'GET' && route.request().isNavigationRequest()) {
-            status = [{ ...slot, state: denied ? 'failed' : 'connecting', ...(denied ? { last_error: 'Provider declined sign-in' } : {}) }];
+            status = [{ ...slot, state: denied ? 'failed' : 'connecting', ...(denied ? { last_error: `Provider declined sign-in and echoed ${echoedSecret}` } : {}) }];
             return route.fulfill({ contentType: 'text/html', body: `<h1>${denied ? 'Synthetic callback denied' : 'Synthetic callback accepted'}</h1>` });
           }
           if (pathname.startsWith('/api/mcp/')) otherMcpMutations.push(`${method} ${pathname}`);
@@ -102,8 +103,8 @@ try {
           label === 'mobile' ? 'http://localhost:9876/callback' : 'https://phoenix.example.invalid/api/mcp/oauth/callback');
         if (label === 'mobile') await loopbackHint.waitFor();
         else assert.equal(await loopbackHint.count(), 0);
-        await page.getByText(/does not grant Ember access/).waitFor();
-        await page.getByText('Conversation tools off').waitFor();
+        await page.getByText(/or grant Ember access/).waitFor();
+        await page.getByText('Server disabled').waitFor();
         const hasOverflow = await page.locator('#main-area').evaluate(main =>
           document.documentElement.scrollWidth > window.innerWidth || main.scrollWidth > main.clientWidth);
         assert.equal(hasOverflow, false, `${label} MCP page has no horizontal overflow`);
@@ -123,7 +124,14 @@ try {
           };
           await complete('Synthetic callback denied');
           await refreshStatus();
-          await page.getByText('Provider declined sign-in', { exact: true }).waitFor();
+          const retryGuidance = page.getByText(/check the MCP configuration.*reload configuration/i);
+          await retryGuidance.waitFor();
+          assert.equal(await page.getByText(echoedSecret).count(), 0);
+          const row = page.getByRole('button', { name: /Demo reports.*Server disabled/ });
+          await row.click();
+          await retryGuidance.nth(1).waitFor();
+          assert.equal(await page.getByText(echoedSecret).count(), 0);
+          await row.click();
           assert.equal(await signIn.count(), 0);
           await page.screenshot({ path: `${out}/desktop-denial.png` });
           await page.getByRole('button', { name: 'Reload configuration' }).click();
@@ -138,7 +146,7 @@ try {
           status = [{ ...slot, state: 'ready', tool_count: 1, tools: ['report'] }];
           await Promise.all([waitForStatusRead(), page.clock.fastForward(3000)]);
           await page.getByText('Connected · 1 tool', { exact: true }).waitFor();
-          await page.getByText('Conversation tools off').waitFor();
+          await page.getByText('Server disabled').waitFor();
           await page.screenshot({ path: `${out}/desktop-connected.png` });
 
           status = null;
@@ -153,7 +161,7 @@ try {
         assert.equal(reloads, label === 'desktop' ? 1 : 0);
         assert.deepEqual(otherMcpMutations, []);
         checks.push(label === 'desktop'
-          ? 'desktop: owner login gate, Settings navigation, direct reload, isolated synthetic provider, denial, reload/retry, accepted callback, manual refresh to connecting, poll to ready, stale and empty status, exit'
+          ? 'desktop: owner login gate, Settings navigation, direct reload, isolated synthetic provider, denial without echoed secret, reload/retry, accepted callback, manual refresh to connecting, poll to ready, stale and empty status, exit'
           : 'mobile: owner login gate, Settings navigation, direct reload, loopback host guidance, no horizontal overflow, exit');
       } finally {
         await context.close();

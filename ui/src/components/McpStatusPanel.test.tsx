@@ -115,7 +115,7 @@ describe('MCP connection management', () => {
     fireEvent.click(refresh);
     expect(await screen.findByRole('link', { name: /Sign in to healthy/ })).toHaveAttribute('rel', 'noopener noreferrer');
     expect(screen.getByText(/browser on the computer running Phoenix/)).toBeVisible();
-    expect(screen.getByText('Conversation tools off')).toBeVisible();
+    expect(screen.getByText('Server disabled')).toBeVisible();
 
     getMcpStatus.mockRejectedValue(new Error('status unavailable'));
     fireEvent.click(refresh);
@@ -126,6 +126,23 @@ describe('MCP connection management', () => {
     fireEvent.click(refresh);
     expect(await screen.findByText(/No MCP servers reported/)).toBeVisible();
     expect(reloadMcp).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['failed', /check the MCP configuration.*reload configuration/i],
+    ['connecting', /Connecting automatically/],
+    ['recovering', /Retrying the connection automatically/],
+  ] as const)('shows safe guidance for %s without echoing provider diagnostics', async (state, guidance) => {
+    const secret = 'synthetic-provider-echo';
+    getMcpStatus.mockResolvedValue([{ ...healthy, state, last_error: `Provider response: ${secret}` }]);
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    const row = await screen.findByRole('button', { name: /healthy.*Server enabled/ });
+    if (state === 'failed') expect(screen.getByText(guidance)).toBeVisible();
+    expect(screen.queryByText(secret, { exact: false })).not.toBeInTheDocument();
+
+    fireEvent.click(row);
+    expect(screen.getAllByText(guidance)).toHaveLength(state === 'failed' ? 2 : 1);
+    expect(screen.queryByText(secret, { exact: false })).not.toBeInTheDocument();
   });
 
   it('does not let a superseded status read bring back a sign-in link after refresh', async () => {

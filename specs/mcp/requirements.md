@@ -541,6 +541,10 @@ THE SYSTEM SHALL provide the owner an MCP connections page from Settings on
 both desktop and mobile, without requiring an open conversation. The page
 SHALL distinguish a failed status read from an empty configuration and SHALL
 provide status refresh separately from configuration reload.
+The page SHALL report whether a server is enabled independently of its
+connection state. WHEN a server fails to connect or is recovering, the page
+SHALL show actionable Phoenix-authored guidance without displaying raw provider
+diagnostics.
 
 WHEN a server presents an active HTTP OAuth sign-in link, the page SHALL
 let the owner initiate sign-in and verify completion from current connection
