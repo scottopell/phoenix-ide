@@ -1779,6 +1779,32 @@ impl Database {
         now: DateTime<Utc>,
         lease_duration: chrono::Duration,
     ) -> DbResult<Option<ClaimedProductCreationJob>> {
+        self.claim_product_creation_kind(request_id, worker_id, token, now, lease_duration, false)
+            .await
+    }
+
+    pub async fn claim_project_product_creation(
+        &self,
+        request_id: &str,
+        worker_id: &str,
+        token: &str,
+        now: DateTime<Utc>,
+        lease_duration: chrono::Duration,
+    ) -> DbResult<Option<ClaimedProductCreationJob>> {
+        self.claim_product_creation_kind(request_id, worker_id, token, now, lease_duration, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_product_creation_kind(
+        &self,
+        request_id: &str,
+        worker_id: &str,
+        token: &str,
+        now: DateTime<Utc>,
+        lease_duration: chrono::Duration,
+        project: bool,
+    ) -> DbResult<Option<ClaimedProductCreationJob>> {
         let now_str = datetime_to_unix_micros(now);
         let lease_until = datetime_to_unix_micros(now + lease_duration);
         let job = crate::list_write::query(
@@ -1787,7 +1813,7 @@ impl Database {
                  claim_worker_id = ?2, claim_token = ?3, claim_lease_until_unix_micros = ?4,
                  retry_at_unix_micros = NULL, updated_at_unix_micros = ?1
              WHERE request_id = ?5
-               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+               AND EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) = ?6
                AND (
                  status = 'accepted'
                  OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?1)
@@ -1820,6 +1846,7 @@ impl Database {
         .bind(token)
         .bind(lease_until)
         .bind(request_id)
+        .bind(project)
         .fetch_optional(&self.pool)
         .await?
         .map(parse_product_creation_job_row)
@@ -1837,6 +1864,106 @@ impl Database {
             },
             job,
         }))
+    }
+
+    pub async fn claimed_project_git_root(
+        &self,
+        request_id: &str,
+        ordinal: i64,
+        claim: &ProductCreationClaim,
+    ) -> DbResult<String> {
+        let now = self.product_creation_fence_now();
+        sqlx::query_scalar("SELECT r.resolved_path FROM product_creation_project_roots r
+            JOIN product_creation_projects p ON p.request_id = r.request_id
+            JOIN product_creation_jobs j ON j.request_id = r.request_id
+            WHERE r.request_id = ?1 AND r.ordinal = ?2 AND r.kind = 'git_checkout'
+              AND p.git_policy = 'managed' AND j.status = 'claimed' AND j.claim_generation = ?3
+              AND j.claim_worker_id = ?4 AND j.claim_token = ?5 AND j.claim_lease_until_unix_micros > ?6")
+            .bind(request_id).bind(ordinal).bind(claim.generation).bind(&claim.worker_id)
+            .bind(&claim.token).bind(now).fetch_optional(&self.pool).await?
+            .ok_or(DbError::ProductCreationClaimLost)
+    }
+
+    /// Read or durably establish a managed Project root's start and reservation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn project_root_start(
+        &self,
+        request_id: &str,
+        ordinal: i64,
+        claim: &ProductCreationClaim,
+        candidate: Option<(&str, &str, &str)>,
+    ) -> DbResult<Option<(String, String, String)>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = self.product_creation_fence_now();
+        let root: Option<(String,)> = sqlx::query_as(
+            "SELECT r.resolved_path FROM product_creation_project_roots r
+             JOIN product_creation_projects p ON p.request_id = r.request_id
+             JOIN product_creation_jobs j ON j.request_id = r.request_id
+             WHERE r.request_id = ?1 AND r.ordinal = ?2 AND r.kind = 'git_checkout'
+               AND p.git_policy = 'managed' AND j.status = 'claimed'
+               AND j.claim_generation = ?3 AND j.claim_worker_id = ?4 AND j.claim_token = ?5
+               AND j.claim_lease_until_unix_micros > ?6 AND j.published_product_id IS NULL
+               AND j.published_conversation_id IS NULL",
+        )
+        .bind(request_id)
+        .bind(ordinal)
+        .bind(claim.generation)
+        .bind(&claim.worker_id)
+        .bind(&claim.token)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((repository,)) = root else {
+            return Err(DbError::ProductCreationClaimLost);
+        };
+        let existing: Option<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT s.exact_checkout_oid, s.logical_base, r.resource_identity, r.repository_identity, r.status
+             FROM product_creation_project_root_starts s
+             JOIN product_creation_resource_reservations r ON r.id = s.reservation_id
+             WHERE s.request_id = ?1 AND s.ordinal = ?2 AND r.request_id = ?1",
+        )
+        .bind(request_id)
+        .bind(ordinal)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((oid, base, path, stored_repository, status)) = existing {
+            if stored_repository != repository || status != "reserved" {
+                return Err(DbError::Serialization(
+                    "Project root reservation requires reconciliation".into(),
+                ));
+            }
+            let id = format!("{request_id}:project-root:{ordinal}");
+            let changed = sqlx::query("UPDATE product_creation_resource_reservations SET generation = ?1, updated_at_unix_micros = ?2 WHERE id = ?3 AND request_id = ?4 AND status = 'reserved'")
+                .bind(claim.generation).bind(now).bind(id).bind(request_id).execute(&mut *tx).await?;
+            if changed.rows_affected() != 1 {
+                return Err(DbError::ProductCreationClaimLost);
+            }
+            tx.commit().await?;
+            return Ok(Some((oid, base, path)));
+        }
+        let Some((oid, base, path)) = candidate else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        if !matches!(oid.len(), 40 | 64)
+            || !oid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || base.trim().is_empty()
+            || path.trim().is_empty()
+        {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "invalid Project root start".into(),
+            ));
+        }
+        let id = format!("{request_id}:project-root:{ordinal}");
+        sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES (?1, ?2, ?3, ?4, ?5, 'reserved', ?6, ?6)")
+            .bind(&id).bind(request_id).bind(claim.generation).bind(&repository).bind(path).bind(now)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO product_creation_project_root_starts (request_id, ordinal, exact_checkout_oid, logical_base, reservation_id) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(request_id).bind(ordinal).bind(oid).bind(base).bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some((oid.into(), base.into(), path.into())))
     }
 
     pub async fn claim_next_product_creation(
@@ -6807,6 +6934,102 @@ mod product_creation_tests {
                 .unwrap(),
             ProductCreationAcceptOutcome::Conflict
         ));
+        let now = phoenix_time::utc_now();
+        let claim = db
+            .claim_project_product_creation(
+                "accepted",
+                "first",
+                "token1",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db
+            .claim_product_creation(
+                "accepted",
+                "wrong",
+                "token",
+                now,
+                chrono::Duration::minutes(10)
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .project_root_start("accepted", 1, &claim.claim, None)
+            .await
+            .is_err());
+        sqlx::query("CREATE TRIGGER reject_start BEFORE INSERT ON product_creation_project_root_starts BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(db.pool()).await.unwrap();
+        let oid = "a".repeat(40);
+        assert!(db
+            .project_root_start(
+                "accepted",
+                0,
+                &claim.claim,
+                Some((&oid, "main", "/reserved"))
+            )
+            .await
+            .is_err());
+        assert!(db
+            .get_product_creation_resource_reservations("accepted")
+            .await
+            .unwrap()
+            .is_empty());
+        sqlx::query("DROP TRIGGER reject_start")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let start = db
+            .project_root_start(
+                "accepted",
+                0,
+                &claim.claim,
+                Some((&oid, "main", "/reserved")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let replacement = db
+            .claim_project_product_creation(
+                "accepted",
+                "second",
+                "token2",
+                now + chrono::Duration::seconds(601),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db
+            .project_root_start("accepted", 0, &claim.claim, None)
+            .await
+            .is_err());
+        let later_oid = "b".repeat(40);
+        assert_eq!(
+            db.project_root_start(
+                "accepted",
+                0,
+                &replacement.claim,
+                Some((&later_oid, "other", "/other"))
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            start
+        );
+        let reservations = db
+            .get_product_creation_resource_reservations("accepted")
+            .await
+            .unwrap();
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(reservations[0].generation, replacement.claim.generation);
+        sqlx::query("UPDATE product_creation_resource_reservations SET status = 'cleanup_required' WHERE request_id = 'accepted'").execute(db.pool()).await.unwrap();
+        assert!(db
+            .project_root_start("accepted", 0, &replacement.claim, None)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

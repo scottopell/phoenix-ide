@@ -1125,6 +1125,19 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_capture_resolved_paths",
         sql: "ALTER TABLE product_creation_project_roots ADD COLUMN resolved_path TEXT NOT NULL DEFAULT '' CHECK (length(resolved_path) > 0);",
     },
+    Migration {
+        version: 215,
+        name: "project_creation_root_starts",
+        sql: r"CREATE TABLE product_creation_project_root_starts (
+            request_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            exact_checkout_oid TEXT NOT NULL CHECK (length(exact_checkout_oid) IN (40, 64) AND exact_checkout_oid NOT GLOB '*[^0-9a-f]*'),
+            logical_base TEXT NOT NULL CHECK (length(trim(logical_base)) > 0),
+            reservation_id TEXT NOT NULL UNIQUE REFERENCES product_creation_resource_reservations(id),
+            PRIMARY KEY (request_id, ordinal),
+            FOREIGN KEY (request_id, ordinal) REFERENCES product_creation_project_roots(request_id, ordinal) ON DELETE CASCADE
+        ) WITHOUT ROWID;",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17697,6 +17710,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (215, "project_creation_root_starts"),
         (214, "project_capture_resolved_paths"),
         (213, "ember_runtime_liveness"),
         (212, "project_creation_capture"),
