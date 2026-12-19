@@ -7572,6 +7572,86 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    async fn staged_project_cancellation_fences_and_preserves_job_identity() {
+        let db = Database::open_in_memory().await.unwrap();
+        let delivery = staged_delivery(&db, "project-cancel-guard").await;
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('cancel-project', 'Cancel', 0)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('project-cancel-guard', 'cancel-project', 'managed')")
+            .execute(db.pool()).await.unwrap();
+        // Isolate the job guard; a full workspace mapping requires physical preparation.
+        sqlx::query("DROP TRIGGER project_workspace_binding_requires_complete_mapping")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE work_scopes SET project_mapping_request_id = 'project-cancel-guard' WHERE id = (SELECT work_scope_id FROM conversations WHERE id = ?1)")
+            .bind(delivery.job.published_conversation_id.as_deref().unwrap())
+            .execute(db.pool()).await.unwrap();
+
+        let base = "status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL";
+        for alteration in [
+            "published_product_id = NULL",
+            "published_product_id = NULL, published_conversation_id = NULL, request_id = 'other'",
+            "published_product_id = NULL, published_conversation_id = NULL, product_conversation_id = 'other'",
+            "published_product_id = 'other', published_conversation_id = NULL",
+        ] {
+            let sql = format!("UPDATE product_creation_jobs SET {base}, {alteration} WHERE request_id = 'project-cancel-guard'");
+            let error = sqlx::query(&sql).execute(db.pool()).await.unwrap_err();
+            assert!(error.to_string().contains("project member job identity is immutable"), "{error}");
+        }
+        for override_sql in [
+            "claim_generation = claim_generation",
+            "claim_token = 'still-claimed'",
+            "status = 'delivery_failed'",
+        ] {
+            let sql = format!("UPDATE product_creation_jobs SET {base}, published_product_id = NULL, published_conversation_id = NULL, {override_sql} WHERE request_id = 'project-cancel-guard'");
+            let error = sqlx::query(&sql).execute(db.pool()).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("project member job identity is immutable"),
+                "{error}"
+            );
+        }
+
+        let conversation = delivery.job.published_conversation_id.as_deref().unwrap();
+        sqlx::query("INSERT INTO steering_acceptance_receipts (conversation_id, message_id, request_fingerprint) VALUES (?1, 'receipt', 'fingerprint')")
+            .bind(conversation).execute(db.pool()).await.unwrap();
+        assert!(!db
+            .cancel_product_creation("project-cancel-guard", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let sql = format!("UPDATE product_creation_jobs SET {base}, published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'project-cancel-guard'");
+        let error = sqlx::query(&sql).execute(db.pool()).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("project member job identity is immutable"),
+            "{error}"
+        );
+        sqlx::query("DELETE FROM steering_acceptance_receipts WHERE conversation_id = ?1")
+            .bind(conversation)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .cancel_product_creation("project-cancel-guard", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let result: (String, i64, Option<String>, Option<String>) = sqlx::query_as("SELECT status, claim_generation, published_product_id, published_conversation_id FROM product_creation_jobs WHERE request_id = 'project-cancel-guard'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            result,
+            (
+                "cancelling".into(),
+                delivery.claim.generation + 1,
+                None,
+                None
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn project_delivery_is_inert_after_expiry_but_ordinary_delivery_progresses() {
         let db = Database::open_in_memory().await.unwrap();
         let project = staged_delivery(&db, "inert-project").await;

@@ -68,6 +68,30 @@ WHEN EXISTS (SELECT 1 FROM work_scopes s WHERE s.project_mapping_request_id = OL
  AND (NEW.request_id IS NOT OLD.request_id OR NEW.product_conversation_id IS NOT OLD.product_conversation_id
       OR NEW.published_product_id IS NOT OLD.published_product_id
       OR NEW.published_conversation_id IS NOT OLD.published_conversation_id)
+ AND NOT COALESCE((
+    OLD.status = 'delivery_pending' AND NEW.status = 'cancelling'
+    AND OLD.objective_origin <> 'federated_conversation'
+    AND NEW.request_id IS OLD.request_id AND NEW.product_conversation_id IS OLD.product_conversation_id
+    AND NEW.published_product_id IS NULL AND NEW.published_conversation_id IS NULL
+    AND NEW.claim_generation = OLD.claim_generation + 1
+    AND NEW.claim_worker_id IS NULL AND NEW.claim_token IS NULL AND NEW.claim_lease_until_unix_micros IS NULL
+    AND NEW.retry_at_unix_micros IS NULL
+    AND NEW.cleanup_worker_id IS NULL AND NEW.cleanup_token IS NULL AND NEW.cleanup_lease_until_unix_micros IS NULL
+    AND NEW.last_error IS NULL AND NEW.cancelled_at_unix_micros IS NULL
+    AND NEW.deletion_requested_at_unix_micros IS NULL
+    AND EXISTS (
+        SELECT 1 FROM conversations c
+        JOIN product_conversations p ON p.id = c.product_conversation_id
+        WHERE c.id = OLD.published_conversation_id
+          AND p.id = OLD.product_conversation_id AND p.id = OLD.published_product_id
+          AND p.kind = 'ordinary' AND p.ordinary_lifecycle = 'open'
+          AND c.archived = 1 AND c.runtime_role = 'user' AND c.parent_conversation_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM conversations other
+                          WHERE other.product_conversation_id = p.id AND other.id <> c.id)
+          AND NOT EXISTS (SELECT 1 FROM steering_acceptance_receipts receipt
+                          WHERE receipt.conversation_id = c.id)
+    )
+ ), 0)
 BEGIN
     SELECT RAISE(ABORT, 'project member job identity is immutable');
 END;
