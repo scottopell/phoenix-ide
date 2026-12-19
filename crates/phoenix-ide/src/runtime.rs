@@ -8117,7 +8117,7 @@ impl RuntimeManager {
     pub(crate) async fn wake_published_project_qualification(
         self: &Arc<Self>,
         finalized: creation_worker::FinalizedProjectQualification,
-    ) -> Result<SteeringWakeOutcome, String> {
+    ) -> Result<(SteeringWakeOutcome, ConversationHandle), String> {
         let (request_id, conversation_id) = finalized.into_selection();
         let handle = self
             .materialize_runtime(
@@ -8139,7 +8139,7 @@ impl RuntimeManager {
         else {
             return Err("Project steering wake received an unexpected acknowledgement".into());
         };
-        Ok(outcome)
+        Ok((outcome, handle))
     }
 
     pub(crate) async fn wake_deferred_steering(

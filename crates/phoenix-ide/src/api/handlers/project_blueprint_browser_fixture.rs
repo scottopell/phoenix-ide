@@ -211,7 +211,7 @@ async fn member_receipt(
         .bind(request_id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let roots: Vec<_> = roots.into_iter().map(|(kind, location)| json!({"kind": if kind == "git_checkout" { "managed_git" } else { "shared_folder" }, "location": location})).collect();
     let published_slug: Option<String> = sqlx::query_scalar(
-        "SELECT c.slug FROM product_creation_jobs j JOIN conversations c ON c.id = j.published_conversation_id JOIN valid_project_workspace_bindings b ON b.request_id = j.request_id WHERE j.request_id = ?1 AND j.status = 'published' AND c.archived = 0",
+        "SELECT c.slug FROM product_creation_jobs j JOIN conversations c ON c.id = j.published_conversation_id JOIN valid_project_workspace_bindings b ON b.request_id = j.request_id WHERE j.request_id = ?1 AND j.status = 'published'",
     )
     .bind(request_id)
     .fetch_optional(state.db.pool())
@@ -598,11 +598,53 @@ async fn publish_exchange_member(
         .rollback()
         .await
         .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    isolated
+    let (outcome, handle) = isolated
         .runtime
         .wake_published_project_qualification(finalized)
         .await
         .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    if outcome != crate::runtime::SteeringWakeOutcome::Applied {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            &format!("qualification wake failed: {outcome:?}"),
+        ));
+    }
+    let mut states = handle.state_rx.clone();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let idle = states.borrow_and_update().phase == crate::state_machine::ConvState::Idle;
+            if idle {
+                let messages = state
+                    .db
+                    .get_messages(staged_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(objective) = messages.iter().find(|m| {
+                    m.message_id == request_id
+                        && m.message_type == phoenix_core::domain::db_schema::MessageType::User
+                }) {
+                    if messages.iter().any(|m| {
+                        m.sequence_id > objective.sequence_id
+                            && m.message_type == phoenix_core::domain::db_schema::MessageType::Agent
+                    }) {
+                        return Ok::<(), String>(());
+                    }
+                }
+            }
+            states
+                .changed()
+                .await
+                .map_err(|_| "qualification runtime stopped before settlement".to_string())?;
+        }
+    })
+    .await
+    .map_err(|_| {
+        fixture_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "qualification exchange did not settle",
+        )
+    })?
+    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     if isolated.runtime.get_or_create(staged_id).await.is_ok()
         || isolated.runtime.try_get_handle(staged_id).await.is_some()
     {
