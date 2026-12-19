@@ -629,8 +629,17 @@ async fn project_blueprint_real_browser() {
     );
     assert_eq!(reservations[0].status, "reserved");
     assert!(reservations[0].ownership_token.is_none());
-    let mut ordinary_intent = claimed.job.intent.clone();
-    ordinary_intent.cwd = git.to_str().unwrap().to_string();
+    let ordinary_intent = ProductCreationIntent {
+        cwd: git.to_str().unwrap().to_string(),
+        objective: "Single root control".into(),
+        origin: ProductCreationOrigin::UserApi,
+        model: None,
+        effort: None,
+        access_plan: None,
+        workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+        images: Vec::new(),
+    };
     db.accept_product_creation("single-root-control", &ordinary_intent)
         .await
         .unwrap();

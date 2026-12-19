@@ -6934,6 +6934,10 @@ mod product_creation_tests {
                 .unwrap(),
             ProductCreationAcceptOutcome::Conflict
         ));
+        assert_project_root_start_retries(&db).await;
+    }
+
+    async fn assert_project_root_start_retries(db: &Database) {
         let now = phoenix_time::utc_now();
         let claim = db
             .claim_project_product_creation(
