@@ -31,11 +31,77 @@ fn db_path() -> String {
     std::env::var("PHOENIX_RUNTIME_DB").unwrap_or_else(|_| "/work/phoenix.db".to_string())
 }
 
+fn validate_llm_request_pairing(
+    request: &LlmRequest,
+    label: &str,
+    validation_errors: &Mutex<Vec<String>>,
+) {
+    let record = |msg: String| {
+        validation_errors.lock().unwrap().push(msg.clone());
+        panic!("{msg}");
+    };
+
+    // Validate every LLM request has strict bidirectional tool_use <-> tool_result pairing:
+    // - No duplicate tool_use_ids across tool results.
+    // - Every ToolUse in an assistant message must be matched by a ToolResult in the
+    //   immediately following consecutive tool-result messages (`render_messages_with_locator`
+    //   renders one user-role message per persisted Tool row).
+    // - Every ToolResult must match an outstanding ToolUse from the immediately preceding
+    //   assistant message (no orphan ToolResults without a matching ToolUse).
+    let mut seen_result_ids = HashSet::new();
+    let mut outstanding_uses: HashSet<&str> = HashSet::new();
+    for msg in &request.messages {
+        let mut msg_uses: Vec<&str> = Vec::new();
+        let mut msg_results: Vec<&str> = Vec::new();
+        for block in &msg.content {
+            match block {
+                ContentBlock::ToolUse { id, .. } => msg_uses.push(id.as_str()),
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    if !seen_result_ids.insert(tool_use_id.clone()) {
+                        record(format!("{label}: duplicate tool_use_id {tool_use_id}"));
+                    }
+                    msg_results.push(tool_use_id.as_str());
+                }
+                _ => {}
+            }
+        }
+        if !msg_results.is_empty() {
+            for rid in msg_results {
+                if !outstanding_uses.remove(rid) {
+                    record(format!(
+                        "{label}: orphan ToolResult {rid} with no matching preceding ToolUse"
+                    ));
+                }
+            }
+        } else if !outstanding_uses.is_empty() {
+            record(format!(
+                "{label}: orphan ToolUse {outstanding_uses:?} missing ToolResult before next message"
+            ));
+        }
+        if !msg_uses.is_empty() {
+            if !outstanding_uses.is_empty() {
+                record(format!(
+                    "{label}: previous ToolUse {outstanding_uses:?} unresolved before new ToolUse {msg_uses:?}"
+                ));
+            }
+            for tu in msg_uses {
+                outstanding_uses.insert(tu);
+            }
+        }
+    }
+    if !outstanding_uses.is_empty() {
+        record(format!(
+            "{label}: orphan ToolUse {outstanding_uses:?} at end of LLM request"
+        ));
+    }
+}
+
 struct ScriptedCrashLlm {
     boot: u32,
     calls: AtomicUsize,
     on_call_started: Arc<tokio::sync::Notify>,
     recorded: Mutex<Vec<LlmRequest>>,
+    validation_errors: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -45,52 +111,11 @@ impl LlmService for ScriptedCrashLlm {
         self.recorded.lock().unwrap().push(request.clone());
         self.on_call_started.notify_waiters();
 
-        // Validate every LLM request has well-formed tool_use / tool_result pairing:
-        // no duplicate tool_use_ids and every tool_use in assistant messages is matched
-        // by a tool_result in the immediately following user message.
-        let mut seen_result_ids = HashSet::new();
-        for (mi, msg) in request.messages.iter().enumerate() {
-            let tool_uses: Vec<&str> = msg
-                .content
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
-                    _ => None,
-                })
-                .collect();
-            for block in &msg.content {
-                if let ContentBlock::ToolResult { tool_use_id, .. } = block {
-                    assert!(
-                        seen_result_ids.insert(tool_use_id.clone()),
-                        "boot {}: duplicate tool_use_id {tool_use_id} in LLM request #{idx}",
-                        self.boot
-                    );
-                }
-            }
-            if !tool_uses.is_empty() {
-                let next = request.messages.get(mi + 1).unwrap_or_else(|| {
-                    panic!(
-                        "boot {}: orphan ToolUse {tool_uses:?} with no following ToolResult message in LLM request #{idx}",
-                        self.boot
-                    )
-                });
-                let next_results: HashSet<&str> = next
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                for tu in tool_uses {
-                    assert!(
-                        next_results.contains(tu),
-                        "boot {}: orphan ToolUse {tu} missing ToolResult in next message (got {next_results:?})",
-                        self.boot
-                    );
-                }
-            }
-        }
+        validate_llm_request_pairing(
+            request,
+            &format!("boot {} request #{idx}", self.boot),
+            &self.validation_errors,
+        );
 
         // Small virtual-time yield so concurrent steering / cancellation can race with in-flight LLM
         if self.boot == 1 && idx == 2 {
@@ -343,11 +368,13 @@ async fn runtime_crash_recovery() {
         .unwrap_or_else(|e| panic!("boot {boot}: migrations failed: {e}"));
 
     let on_call = Arc::new(tokio::sync::Notify::new());
+    let validation_errors = Arc::new(Mutex::new(Vec::new()));
     let llm = Arc::new(ScriptedCrashLlm {
         boot,
         calls: AtomicUsize::new(0),
         on_call_started: Arc::clone(&on_call),
         recorded: Mutex::new(Vec::new()),
+        validation_errors: Arc::clone(&validation_errors),
     });
 
     if boot >= 2 {
@@ -411,6 +438,12 @@ async fn runtime_crash_recovery() {
         });
 
         verify_db_and_emit_recovered(&db, &path, conv_id, false).await;
+        let errs = validation_errors.lock().unwrap();
+        assert!(
+            errs.is_empty(),
+            "boot {boot}: provider history validation failed: {errs:?}"
+        );
+        drop(errs);
         runtime.begin_process_shutdown();
         runtime.drain_process_shutdown().await;
         db.pool().close().await;
@@ -527,6 +560,12 @@ async fn runtime_crash_recovery() {
         .collect();
     assert!(ids.contains_key("msg-1"));
     assert!(ids.contains_key("msg-2"));
+    let errs = validation_errors.lock().unwrap();
+    assert!(
+        errs.is_empty(),
+        "boot 1: provider history validation failed: {errs:?}"
+    );
+    drop(errs);
     runtime.begin_process_shutdown();
     runtime.drain_process_shutdown().await;
     db.pool().close().await;
@@ -537,6 +576,7 @@ struct SequenceLlm {
     steps: Vec<char>,
     calls: AtomicUsize,
     on_call: Arc<tokio::sync::Notify>,
+    validation_errors: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -545,43 +585,11 @@ impl LlmService for SequenceLlm {
         let idx = self.calls.fetch_add(1, Ordering::SeqCst);
         self.on_call.notify_waiters();
 
-        // Enforce well-formed ToolUse/ToolResult pairing on every real LLM call
-        let mut seen_results = HashSet::new();
-        for (mi, msg) in request.messages.iter().enumerate() {
-            let tool_uses: Vec<&str> = msg
-                .content
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
-                    _ => None,
-                })
-                .collect();
-            for block in &msg.content {
-                if let ContentBlock::ToolResult { tool_use_id, .. } = block {
-                    assert!(
-                        seen_results.insert(tool_use_id.clone()),
-                        "duplicate tool_use_id {tool_use_id} in sequence request #{idx}"
-                    );
-                }
-            }
-            if !tool_uses.is_empty() {
-                let next = request
-                    .messages
-                    .get(mi + 1)
-                    .expect("orphan ToolUse in sequence");
-                let next_ids: HashSet<&str> = next
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                for tu in tool_uses {
-                    assert!(next_ids.contains(tu), "missing ToolResult for {tu}");
-                }
-            }
-        }
+        validate_llm_request_pairing(
+            request,
+            &format!("sequence request #{idx}"),
+            &self.validation_errors,
+        );
 
         // Decide response based on the latest user message text tag
         let last_user = request
@@ -671,10 +679,12 @@ async fn runtime_joint_sequence() {
         .await
         .expect("migrate");
     let on_call = Arc::new(tokio::sync::Notify::new());
+    let validation_errors = Arc::new(Mutex::new(Vec::new()));
     let llm = Arc::new(SequenceLlm {
         steps: ops.chars().collect(),
         calls: AtomicUsize::new(0),
         on_call: Arc::clone(&on_call),
+        validation_errors: Arc::clone(&validation_errors),
     });
     let runtime = run_production_startup_recovery(&db, llm).await;
 
@@ -689,7 +699,7 @@ async fn runtime_joint_sequence() {
                     _ => "PLAIN:hello",
                 };
                 let mid = format!("seq-m-{i}");
-                if runtime
+                runtime
                     .send_event(
                         conv_id,
                         Event::UserMessage {
@@ -703,16 +713,16 @@ async fn runtime_joint_sequence() {
                         },
                     )
                     .await
-                    .is_ok()
-                {
-                    acked_ids.push(mid);
-                }
+                    .unwrap_or_else(|e| {
+                        panic!("ordinary turn op='{op}' ({mid}) rejected after Idle: {e}")
+                    });
+                acked_ids.push(mid);
             }
             'S' => {
                 wait_for_idle(&runtime, &db, conv_id).await;
                 let mid = format!("seq-slow-{i}");
                 let notify = on_call.notified();
-                if runtime
+                runtime
                     .send_event(
                         conv_id,
                         Event::UserMessage {
@@ -726,31 +736,31 @@ async fn runtime_joint_sequence() {
                         },
                     )
                     .await
+                    .unwrap_or_else(|e| {
+                        panic!("initiating turn for op='S' ({mid}) rejected after Idle: {e}")
+                    });
+                acked_ids.push(mid);
+                let _ = phoenix_time::timer::timeout(Duration::from_millis(500), notify).await;
+                let sid = format!("seq-steer-{i}");
+                if runtime
+                    .enqueue_steer_message(
+                        conv_id,
+                        Event::SteerMessage {
+                            origin: InputOrigin::UnknownHistorical,
+                            text: "PLAIN:steered".into(),
+                            llm_text: None,
+                            images: vec![],
+                            files: vec![],
+                            message_id: sid.clone(),
+                            user_agent: None,
+                            skill_invocation: None,
+                        },
+                        &format!("fp-{sid}"),
+                    )
+                    .await
                     .is_ok()
                 {
-                    acked_ids.push(mid);
-                    let _ = phoenix_time::timer::timeout(Duration::from_millis(500), notify).await;
-                    let sid = format!("seq-steer-{i}");
-                    if runtime
-                        .enqueue_steer_message(
-                            conv_id,
-                            Event::SteerMessage {
-                                origin: InputOrigin::UnknownHistorical,
-                                text: "PLAIN:steered".into(),
-                                llm_text: None,
-                                images: vec![],
-                                files: vec![],
-                                message_id: sid.clone(),
-                                user_agent: None,
-                                skill_invocation: None,
-                            },
-                            &format!("fp-{sid}"),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        acked_ids.push(sid);
-                    }
+                    acked_ids.push(sid);
                 }
             }
             'C' => {
@@ -769,6 +779,13 @@ async fn runtime_joint_sequence() {
     }
 
     wait_for_idle(&runtime, &db, conv_id).await;
+    {
+        let errs = validation_errors.lock().unwrap();
+        assert!(
+            errs.is_empty(),
+            "provider-side history validation failed before restart: {errs:?}"
+        );
+    }
     verify_db_and_emit_recovered(&db, &path, conv_id, false).await;
 
     // Every accepted UserMessage / SteerMessage must exist in messages OR steering_messages
@@ -801,10 +818,71 @@ async fn runtime_joint_sequence() {
         steps: vec![],
         calls: AtomicUsize::new(0),
         on_call: Arc::new(tokio::sync::Notify::new()),
+        validation_errors: Arc::clone(&validation_errors),
     });
-    let runtime2 = run_production_startup_recovery(&db, llm2).await;
+    let runtime2 = run_production_startup_recovery(&db, llm2.clone()).await;
     wait_for_idle(&runtime2, &db, conv_id).await;
+
+    // Exercise a live post-recovery turn on runtime2 so sequences ending in cancellation
+    // (e.g., `TC` or `MC`) still send the recovered history through provider-side pairing
+    // validation and prove the conversation is not wedged after restart.
+    let post_id = "seq-post-recovery".to_string();
+    runtime2
+        .send_event(
+            conv_id,
+            Event::UserMessage {
+                text: "PLAIN:post-restart verification".into(),
+                llm_text: None,
+                images: vec![],
+                files: vec![],
+                message_id: post_id.clone(),
+                user_agent: None,
+                skill_invocation: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("post-restart verification turn rejected: {e}"));
+    phoenix_time::timer::timeout(Duration::from_secs(15), async {
+        loop {
+            let msgs = db.get_messages(conv_id).await.expect("get_messages");
+            let has_reply = msgs
+                .iter()
+                .position(|m| m.message_id == post_id)
+                .is_some_and(|pos| {
+                    msgs[pos + 1..]
+                        .iter()
+                        .any(|m| m.message_type == MessageType::Agent)
+                });
+            let eff = runtime2.effective_conversation_state(conv_id).await;
+            let state = match eff {
+                Some(s) => s,
+                None => {
+                    db.get_conversation(conv_id)
+                        .await
+                        .expect("get_conversation")
+                        .state
+                }
+            };
+            if has_reply && matches!(state, ConvState::Idle) {
+                return;
+            }
+            phoenix_time::timer::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("post-restart verification turn wedged");
+    assert!(
+        llm2.calls.load(Ordering::SeqCst) >= 1,
+        "post-restart verification turn never reached provider"
+    );
+
     verify_db_and_emit_recovered(&db, &path, conv_id, false).await;
+    let errs = validation_errors.lock().unwrap();
+    assert!(
+        errs.is_empty(),
+        "provider-side history validation failed during sequence: {errs:?}"
+    );
+    drop(errs);
     runtime2.begin_process_shutdown();
     runtime2.drain_process_shutdown().await;
     db.pool().close().await;
