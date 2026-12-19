@@ -100,6 +100,11 @@ try {
         return initCount;
       });
       await waitForInit(page, count + 1);
+      // The app has accepted the new init only once its connection indicator
+      // renders the recovered state. Keep monitoring through that state change.
+      const recovered = page.getByText('reconnected', { exact: true }).filter({ visible: true }).first();
+      await recovered.waitFor({ state: 'visible' });
+      await recovered.waitFor({ state: 'hidden' });
     };
     const assertNoHistory = async (page) => {
       assert.equal(await page.getByText(/Cancellation history/).count(), 0);
@@ -149,7 +154,7 @@ try {
       kind: 'explicit_stop', transcript_id: transcript, turn_id: turnId,
       settled_generation: String(BigInt(generation) + 1n),
     });
-    await stopB.waitFor({ state: 'hidden' });
+    await secondPage.getByRole('button', { name: 'Send message', exact: true }).waitFor();
     await assertNoHistory(secondPage);
     // Load with a known retained receipt, then reconnect without a page reload.
     await secondPage.reload();
