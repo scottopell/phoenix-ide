@@ -6196,19 +6196,6 @@ impl RuntimeManager {
         conversation_id: &str,
         exhausted_maintenance: bool,
     ) -> Result<ConversationHandle, String> {
-        #[cfg(all(test, unix))]
-        {
-            let mapped: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM conversations c JOIN work_scopes s ON s.id = c.work_scope_id WHERE c.id = ?1 AND s.project_mapping_request_id IS NOT NULL)",
-            )
-            .bind(conversation_id)
-            .fetch_one(self.db().pool())
-            .await
-            .map_err(|e| e.to_string())?;
-            if mapped {
-                return Err("Project workspace is not an executable WorkScope environment".into());
-            }
-        }
         if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
             return Ok(handle);
         }

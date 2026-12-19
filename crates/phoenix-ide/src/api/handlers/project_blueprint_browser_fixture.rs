@@ -660,8 +660,14 @@ async fn publish_exchange_member(
                 "qualification provider was not invoked",
             )
         })?;
-    if isolated.runtime.try_get_handle(staged_id).await.is_some()
-        || isolated.runtime.get_or_create(staged_id).await.is_ok()
+    let ordinary_denial = isolated
+        .runtime
+        .get_or_create(staged_id)
+        .await
+        .err()
+        .unwrap_or_default();
+    if !ordinary_denial.contains("Project workspace is not an executable WorkScope environment")
+        || isolated.runtime.try_get_handle(staged_id).await.is_some()
         || isolated
             .runtime
             .send_event(staged_id, crate::state_machine::Event::SteeringQueueChanged)
