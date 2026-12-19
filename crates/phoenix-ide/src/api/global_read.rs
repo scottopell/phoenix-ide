@@ -128,6 +128,7 @@ pub enum ResolvedEnvironmentKind {
     CoordinatorHome,
     AllocatedWorktree,
     UnownedCwd,
+    ProjectWorkspace,
     None,
 }
 
@@ -1032,6 +1033,7 @@ impl GlobalReadService {
              WHERE environment.id = ?1
                AND environment.lifecycle = 'active'
                AND environment.environment_kind <> 'none'
+               AND environment.project_mapping_request_id IS NULL
                AND EXISTS (
                    SELECT 1 FROM conversations owner
                    LEFT JOIN product_conversations product ON product.id = owner.product_conversation_id
@@ -2252,6 +2254,7 @@ fn resolved_work_scope_from_columns(
         Some("coordinator_home") => Some(ResolvedEnvironmentKind::CoordinatorHome),
         Some("allocated_worktree") => Some(ResolvedEnvironmentKind::AllocatedWorktree),
         Some("unowned_cwd") => Some(ResolvedEnvironmentKind::UnownedCwd),
+        Some("project_workspace") => Some(ResolvedEnvironmentKind::ProjectWorkspace),
         Some("none") => Some(ResolvedEnvironmentKind::None),
         _ => None,
     };
@@ -2309,7 +2312,10 @@ async fn resolve_current_member_and_work_scope(
          )
          SELECT transcript.id AS conversation_id, conversation.state,
                 conversation.updated_at, transcript.work_scope_id,
-                scope.id AS scope_id, scope.lifecycle, scope.environment_kind,
+                scope.id AS scope_id, scope.lifecycle,
+                CASE WHEN scope.project_mapping_request_id IS NULL THEN scope.environment_kind
+                     WHEN EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.work_scope_id = scope.id) THEN 'project_workspace'
+                     ELSE 'invalid_project_workspace' END AS environment_kind,
                 scope.cwd, scope.worktree_path
          FROM transcript
          JOIN conversations conversation ON conversation.id = transcript.id
@@ -2380,9 +2386,13 @@ async fn resolve_work_scope(
         return ResolvedWorkScope::Missing;
     };
     let row = sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>)>(
-        "SELECT id, lifecycle, environment_kind, cwd, worktree_path
-         FROM work_scopes
-         WHERE id = ?1",
+        "SELECT scope.id, scope.lifecycle,
+                CASE WHEN scope.project_mapping_request_id IS NULL THEN scope.environment_kind
+                     WHEN EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.work_scope_id = scope.id) THEN 'project_workspace'
+                     ELSE 'invalid_project_workspace' END,
+                scope.cwd, scope.worktree_path
+         FROM work_scopes scope
+         WHERE scope.id = ?1",
     )
     .bind(work_scope_id.as_str())
     .fetch_optional(service.db.pool())
