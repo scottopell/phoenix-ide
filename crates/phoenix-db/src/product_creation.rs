@@ -7588,33 +7588,17 @@ mod product_creation_tests {
             .bind(delivery.job.published_conversation_id.as_deref().unwrap())
             .execute(db.pool()).await.unwrap();
 
-        let base = "status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL";
-        for alteration in [
-            "published_product_id = NULL",
-            "published_product_id = NULL, published_conversation_id = NULL, request_id = 'other'",
-            "published_product_id = NULL, published_conversation_id = NULL, product_conversation_id = 'other'",
-            "published_product_id = 'other', published_conversation_id = NULL",
+        for sql in [
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, request_id = 'other' WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, product_conversation_id = 'other' WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = 'other', published_conversation_id = NULL WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, claim_generation = claim_generation WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, claim_token = 'still-claimed' WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, status = 'delivery_failed' WHERE request_id = 'project-cancel-guard'",
         ] {
-            let sql = format!("UPDATE product_creation_jobs SET {base}, {alteration} WHERE request_id = 'project-cancel-guard'");
-            let error = sqlx::query(sql.as_str()).execute(db.pool()).await.unwrap_err();
+            let error = sqlx::query(sql).execute(db.pool()).await.unwrap_err();
             assert!(error.to_string().contains("project member job identity is immutable"), "{error}");
-        }
-        for override_sql in [
-            "claim_generation = claim_generation",
-            "claim_token = 'still-claimed'",
-            "status = 'delivery_failed'",
-        ] {
-            let sql = format!("UPDATE product_creation_jobs SET {base}, published_product_id = NULL, published_conversation_id = NULL, {override_sql} WHERE request_id = 'project-cancel-guard'");
-            let error = sqlx::query(sql.as_str())
-                .execute(db.pool())
-                .await
-                .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("project member job identity is immutable"),
-                "{error}"
-            );
         }
 
         let conversation = delivery.job.published_conversation_id.as_deref().unwrap();
@@ -7624,8 +7608,7 @@ mod product_creation_tests {
             .cancel_product_creation("project-cancel-guard", phoenix_time::utc_now())
             .await
             .unwrap());
-        let sql = format!("UPDATE product_creation_jobs SET {base}, published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'project-cancel-guard'");
-        let error = sqlx::query(sql.as_str())
+        let error = sqlx::query("UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'project-cancel-guard'")
             .execute(db.pool())
             .await
             .unwrap_err();

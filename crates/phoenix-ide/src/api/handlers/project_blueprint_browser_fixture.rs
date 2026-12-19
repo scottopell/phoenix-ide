@@ -783,20 +783,7 @@ async fn exchange_member_runtime_state(
     State(state): State<AppState>,
     Path(conversation_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let failure = |error: String| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error})),
-        )
-    };
     type MessageObservation = (String, i64, String, String, Option<String>, Option<String>);
-    let messages: Vec<MessageObservation> = sqlx::query_as(
-        "SELECT message_id, sequence_id, message_type, content, display_data, usage_data FROM messages WHERE conversation_id=?1 ORDER BY sequence_id, message_id",
-    )
-    .bind(&conversation_id)
-    .fetch_all(state.db.pool())
-    .await
-    .map_err(|error| failure(error.to_string()))?;
     type TurnObservation = (
         i64,
         i64,
@@ -808,6 +795,19 @@ async fn exchange_member_runtime_state(
         String,
         i64,
     );
+    let failure = |error: String| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error})),
+        )
+    };
+    let messages: Vec<MessageObservation> = sqlx::query_as(
+        "SELECT message_id, sequence_id, message_type, content, display_data, usage_data FROM messages WHERE conversation_id=?1 ORDER BY sequence_id, message_id",
+    )
+    .bind(&conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|error| failure(error.to_string()))?;
     let turns: Vec<TurnObservation> = sqlx::query_as(
             "SELECT d.turn_id, d.workflow_id, d.client_turn_key, d.disposition, d.generation, d.terminal_kind, d.canonical_message_id, w.status, (SELECT COUNT(*) FROM workflow_transitions t WHERE t.workflow_id=d.workflow_id) FROM durable_turns d JOIN workflows w ON w.workflow_id=d.workflow_id WHERE d.conversation_id=?1 ORDER BY d.turn_id",
         )
