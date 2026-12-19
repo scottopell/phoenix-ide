@@ -368,8 +368,13 @@ try {
     assert.equal(snapshot.product_conversation_id, exchangeMemberId);
     assert.equal(snapshot.writable_transcript_row_id, runtimeId, 'published member is the ordinary writable transcript');
     const initialExchange = await readInitialExchange(tab);
-    await tab.getByTestId('product-conversation-composer')
-      .getByRole('button', { name: 'Send message', exact: true }).waitFor();
+    const composer = tab.getByTestId('product-conversation-composer');
+    try {
+      await composer.getByRole('button', { name: 'Send message', exact: true }).waitFor();
+    } catch (error) {
+      console.error('Project exchange composer state:', await composer.evaluateAll(nodes => nodes.map(node => node.outerHTML)));
+      throw error;
+    }
     await tab.close();
 
     const reopened = await newPage();
