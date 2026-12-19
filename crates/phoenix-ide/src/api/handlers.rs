@@ -14883,7 +14883,7 @@ pub(crate) mod hard_delete_cascade_tests {
             .await
             .unwrap();
         let ember = db
-            .get_or_create_coordinator(None, Default::default())
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
             .await
             .unwrap();
         state.runtime.start_sub_agent_handler().await;

@@ -164,6 +164,11 @@ try {
     await reconnect(secondPage);
     await assertNoHistory(secondPage);
 
+    // Release the ordinary tabs' SSE sockets before opening the Ember view.
+    // Chromium shares its HTTP/1 connection pool across same-origin tabs.
+    await firstPage.close();
+    await secondPage.close();
+
     const emberPage = await openUi(ember);
     await emberPage.goto(`${origin}/global/${encodeURIComponent(ember)}`);
     await waitForInit(emberPage);
