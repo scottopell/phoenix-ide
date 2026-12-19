@@ -24,6 +24,9 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `fts_hunt.rs` | Ephyra+Patina `check_joint` driver varying 10 FTS5/message operations jointly with Patina `--faults disk` rates. |
 | `build_fts.sh` | Temporarily splices `fts_crash.rs` into `phoenix-db`, builds `fts_guest`, and restores the tree on exit. |
 | `check_fts_convergence.sh` | Patina `--check` oracle that materializes `boot-1`, runs `reconcile()`, and asserts exact message-to-FTS parity and non-resurfacing of hidden/deleted rows. |
+| `runtime_crash.rs` | Full `phoenix_ide` `RuntimeManager` + real SQLite `/work/phoenix.db` crash-recovery & multi-turn sequence harnesses running production startup recovery + post-recovery turn validation. |
+| `runtime_hunt.rs` | Ephyra+Patina `check_joint` driver generating multi-turn runtime sequences (plain/tool/multi-tool/durable-steer/cancel) against real SQLite + restart recovery. |
+| `build_runtime_crash.sh` | Temporarily splices `runtime_crash.rs` into `phoenix_ide`, builds `runtime_guest`, and restores the tree on exit. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 
