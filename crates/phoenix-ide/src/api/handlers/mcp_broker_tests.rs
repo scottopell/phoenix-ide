@@ -874,6 +874,7 @@ async fn check_native_oauth_projection(home: &Path) {
         .unwrap()
         .remove(NATIVE_SLOT)
         .unwrap();
+    assert!(ordinary_config != original_config);
     let reload = manager.reload();
     tokio::pin!(reload);
     assert!(futures::poll!(&mut reload).is_pending());
@@ -1151,7 +1152,26 @@ async fn check_native_oauth_projection(home: &Path) {
             .unwrap(),
         "fixture-result"
     );
-    let calls_after_recovery = 9;
+    assert_eq!(traffic.calls.load(Ordering::Relaxed), 9);
+    assert!(!timed
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await
+        .is_success());
+    assert_eq!(traffic.calls.load(Ordering::Relaxed), 9);
+    let after_deadline = ember.definitions(&HashSet::new()).await.pop().unwrap();
+    assert_ne!(after_deadline.input_schema, after_stream.input_schema);
+    assert_eq!(
+        ember_projection(&app, NATIVE_ROUTE).await,
+        json!({"status": "review_required", "grant_id": grant})
+    );
+    assert!(ember
+        .resolve(&after_deadline.name, Some(&after_deadline.input_schema))
+        .await
+        .unwrap()
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await
+        .is_success());
+    let calls_after_recovery = 10;
     assert_eq!(traffic.calls.load(Ordering::Relaxed), calls_after_recovery);
 
     // Keep the exact ready OAuth configuration and grant, changing only its source.
