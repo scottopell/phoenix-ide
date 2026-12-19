@@ -765,6 +765,75 @@ async fn publish_exchange_member(
     Ok(Json(receipt))
 }
 
+async fn exchange_member_runtime_state(
+    State(state): State<AppState>,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let failure = |error: String| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error})),
+        )
+    };
+    let messages: Vec<(String, i64, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT message_id, sequence_id, message_type, content, display_data, usage_data FROM messages WHERE conversation_id=?1 ORDER BY sequence_id, message_id",
+    )
+    .bind(&conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|error| failure(error.to_string()))?;
+    let turns: Vec<(i64, i64, String, String, i64, Option<String>, Option<String>, String, i64)> =
+        sqlx::query_as(
+            "SELECT d.turn_id, d.workflow_id, d.client_turn_key, d.disposition, d.generation, d.terminal_kind, d.canonical_message_id, w.status, (SELECT COUNT(*) FROM workflow_transitions t WHERE t.workflow_id=d.workflow_id) FROM durable_turns d JOIN workflows w ON w.workflow_id=d.workflow_id WHERE d.conversation_id=?1 ORDER BY d.turn_id",
+        )
+        .bind(&conversation_id)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(|error| failure(error.to_string()))?;
+    let effects: Vec<(i64, i64, String, String, String)> = sqlx::query_as(
+        "SELECT e.workflow_id, e.effect_id, e.family, e.kind, e.status FROM workflow_effects e JOIN durable_turns d ON d.workflow_id=e.workflow_id WHERE d.conversation_id=?1 ORDER BY e.workflow_id, e.effect_id",
+    )
+    .bind(&conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|error| failure(error.to_string()))?;
+    let steering: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT message_id, ordinal FROM steering_messages WHERE conversation_id=?1 ORDER BY ordinal",
+    )
+    .bind(&conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|error| failure(error.to_string()))?;
+    let receipts: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT message_id, request_fingerprint FROM steering_acceptance_receipts WHERE conversation_id=?1 ORDER BY message_id",
+    )
+    .bind(&conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|error| failure(error.to_string()))?;
+    let steering_executions: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT conversation_id, message_id, source_kind FROM steering_execution_occurrences WHERE conversation_id=?1 ORDER BY message_id",
+    )
+    .bind(&conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|error| failure(error.to_string()))?;
+    let active_runtime_handle = state
+        .runtime
+        .try_get_handle(&conversation_id)
+        .await
+        .is_some();
+    Ok(Json(json!({
+        "messages": messages,
+        "durableTurns": turns,
+        "workflowEffects": effects,
+        "steeringQueue": steering,
+        "steeringReceipts": receipts,
+        "steeringExecutions": steering_executions,
+        "activeRuntimeHandle": active_runtime_handle,
+    })))
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 async fn prepare_exchange_member(
@@ -1059,6 +1128,10 @@ async fn project_blueprint_real_browser() {
         .route(
             "/api/test/projects/blueprints/{id}/members/{request_id}/publish",
             post(publish_exchange_member),
+        )
+        .route(
+            "/api/test/projects/blueprints/runtime-state/{conversation_id}",
+            get(exchange_member_runtime_state),
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

@@ -353,7 +353,14 @@ try {
     const userSequence = Number(await sent.getAttribute('data-sequence-id'));
     const assistantSequence = Number(await assistant.getAttribute('data-sequence-id'));
     assert.ok(userSequence > 0 && assistantSequence > userSequence, 'the persisted reply follows the creation objective');
-    return { messageId: userRowId.slice('message-'.length), assistantMessageId };
+    assert.equal(await transcript.locator('.message.user[data-sequence-id]').count(), 1,
+      'the settled initial exchange contains only its delivered objective');
+    assert.equal(await transcript.locator('.assistant-message[data-sequence-id][data-message-id]').count(), 1,
+      'the settled initial exchange contains only its persisted reply');
+    return {
+      messageId: userRowId.slice('message-'.length), assistantMessageId,
+      userSequence, assistantSequence,
+    };
   }
 
   async function assertPublishedInitialExchange(tab, memberLink, slug, runtimeId) {
@@ -368,13 +375,6 @@ try {
     assert.equal(snapshot.product_conversation_id, exchangeMemberId);
     assert.equal(snapshot.writable_transcript_row_id, runtimeId, 'published member is the ordinary writable transcript');
     const initialExchange = await readInitialExchange(tab);
-    const composer = tab.getByTestId('product-conversation-composer');
-    try {
-      await composer.getByRole('button', { name: 'Send message', exact: true }).waitFor();
-    } catch (error) {
-      console.error('Project exchange composer state:', await composer.evaluateAll(nodes => nodes.map(node => node.outerHTML)));
-      throw error;
-    }
     await tab.close();
 
     const reopened = await newPage();
@@ -390,6 +390,48 @@ try {
       'the fresh ordinary view renders the same persisted initial exchange');
     assert.equal(await panelOf(reopened).count(), 0, 'ordinary conversation has no qualification panel');
     assert.equal(new URL(reopened.url()).searchParams.has('qualify-project-blueprint'), false);
+
+    const runtimeStatePath = `/api/test/projects/blueprints/runtime-state/${encodeURIComponent(runtimeId)}`;
+    async function readRuntimeState() {
+      const response = await context.request.get(runtimeStatePath, { maxRedirects: 0, timeout: 5000 });
+      assert.equal(response.status(), 200, 'authenticated fixture state is readable');
+      return response.json();
+    }
+    const beforeDenial = await readRuntimeState();
+    assert.deepEqual(beforeDenial.messages.map(([id]) => id), [initialExchange.messageId, initialExchange.assistantMessageId],
+      'fixture snapshot identifies both persisted initial messages');
+    for (const key of ['durableTurns', 'workflowEffects', 'steeringQueue', 'steeringReceipts', 'steeringExecutions']) {
+      assert.ok(Array.isArray(beforeDenial[key]), `fixture snapshot contains ${key}`);
+    }
+    assert.equal(beforeDenial.activeRuntimeHandle, false, 'ordinary runtime manager has no Project handle');
+
+    const followupId = randomUUID();
+    const followup = await context.request.post(`/api/conversations/${encodeURIComponent(runtimeId)}/chat`, {
+      data: {
+        text: `ordinary follow-up ${randomUUID()}`,
+        message_id: followupId,
+        expansion_policy: 'literal_text',
+        images: [], files: [],
+      },
+      maxRedirects: 0, timeout: 10000,
+    });
+    assert.equal(followup.status(), 400, 'ordinary runtime dispatch specifically refuses the Project workspace');
+    const denial = await followup.json();
+    assert.match(denial.error, /Project workspace is not an executable WorkScope environment/);
+    const afterDenial = await readRuntimeState();
+    assert.deepEqual(afterDenial, beforeDenial,
+      'denied follow-up changes no persisted messages, durable turns, workflow effects, steering state, or runtime handle');
+    const [afterDenialRead] = await Promise.all([
+      reopened.waitForResponse(response => matches(response, 'POST', snapshotPath)),
+      reopened.reload(),
+    ]);
+    assert.equal(afterDenialRead.status(), 200, 'the post-denial persisted snapshot remains readable');
+    const afterDenialSnapshot = await afterDenialRead.json();
+    assert.equal(afterDenialSnapshot.product_conversation_id, exchangeMemberId);
+    assert.equal(afterDenialSnapshot.writable_transcript_row_id, runtimeId);
+    const afterDeniedFollowup = await readInitialExchange(reopened);
+    assert.deepEqual(afterDeniedFollowup, initialExchange,
+      'the ordinary view still renders the same persisted initial exchange');
     await reopened.close();
     return initialExchange;
   }
