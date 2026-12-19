@@ -27,6 +27,10 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `runtime_crash.rs` | Full `phoenix_ide` `RuntimeManager` + real SQLite `/work/phoenix.db` crash-recovery & multi-turn sequence harnesses running production startup recovery + post-recovery turn validation. |
 | `runtime_hunt.rs` | Ephyra+Patina `check_joint` driver generating multi-turn runtime sequences (plain/tool/multi-tool/durable-steer/cancel) against real SQLite + restart recovery. |
 | `build_runtime_crash.sh` | Temporarily splices `runtime_crash.rs` into `phoenix_ide`, builds `runtime_guest`, and restores the tree on exit. |
+| `sse_server.rs` | Axum HTTP/SSE server test entrypoint serving real `create_router(state)` + `/work/phoenix.db` on `0.0.0.0:8080` for Patina multi-machine runs. |
+| `sse_client.py` | Live HTTP/SSE client alternating `?after_event_sequence` cursor reconnects and full reconnects across faults, asserting exact transcript parity against `GET /api/conversations/{id}`. |
+| `sse_patina.toml` / `sse_patina_net.toml` | Two-machine Patina configs (`server` + `main`) for server-kill vs bidirectional network/pause sweeps. |
+| `build_sse.sh` | Temporarily splices `sse_server.rs` into `api/handlers.rs`, builds `sse_guest`, and restores the tree on exit. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 
