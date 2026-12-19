@@ -6993,6 +6993,12 @@ mod product_creation_tests {
                 .unwrap(),
             ProductCreationAcceptOutcome::Accepted(_)
         ));
+        assert!(matches!(
+            db.accept_project_member("cancel-first", "p", &intent, Some(&capture))
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
         sqlx::query("UPDATE named_projects SET archived = 1 WHERE id = 'p'")
             .execute(db.pool())
             .await
@@ -7033,6 +7039,7 @@ mod product_creation_tests {
             ProductCreationAcceptOutcome::Conflict
         ));
         assert_project_root_start_retries(&db).await;
+        assert_cancel_before_project_effect_admission(&db).await;
     }
 
     #[allow(
@@ -7183,6 +7190,58 @@ mod product_creation_tests {
             .project_root_start("accepted", 0, &replacement.claim, None)
             .await
             .is_err());
+    }
+
+    async fn assert_cancel_before_project_effect_admission(db: &Database) {
+        let now = phoenix_time::utc_now();
+        db.test_set_product_creation_now(now);
+        let claimed = db
+            .claim_project_product_creation(
+                "cancel-first",
+                "worker",
+                "claim",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.project_root_start(
+            "cancel-first",
+            0,
+            &claimed.claim,
+            Some((&"c".repeat(40), "main", "/cancel-first")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(db
+            .cancel_product_creation("cancel-first", now)
+            .await
+            .unwrap());
+        assert!(!db
+            .admit_project_creation_effect("cancel-first", 0, &claimed.claim, "late")
+            .await
+            .unwrap());
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id = 'cancel-first'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        assert!(db.next_product_creation_deadline().await.unwrap().is_some());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "cleanup",
+                "cleanup-token",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.job.request_id, "cancel-first");
     }
 
     #[tokio::test]
