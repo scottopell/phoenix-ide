@@ -480,6 +480,7 @@ async fn assert_replaced_checkout_refused(
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
+    use std::os::unix::fs::MetadataExt;
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -1120,7 +1121,7 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     for ordinal in 0..2 {
         sqlx::query("INSERT INTO fixture_workspace_roots (request_id, ordinal, exposure, target, target_identity) VALUES (?1, ?2, ?3, ?4, ?5)")
-            .bind(request_id).bind(ordinal as i64).bind(exposures[ordinal].to_str().unwrap()).bind(targets[ordinal].to_str().unwrap()).bind(&target_identities[ordinal]).execute(&mut *tx).await.unwrap();
+            .bind(request_id).bind(i64::try_from(ordinal).unwrap()).bind(exposures[ordinal].to_str().unwrap()).bind(targets[ordinal].to_str().unwrap()).bind(&target_identities[ordinal]).execute(&mut *tx).await.unwrap();
     }
     tx.commit().await.unwrap();
     assert_eq!(
@@ -1137,7 +1138,6 @@ async fn project_blueprint_real_browser() {
     .execute(db.pool())
     .await
     .unwrap();
-    use std::os::unix::fs::MetadataExt;
     let mut link_identities = Vec::new();
     for ordinal in 0..2 {
         assert_eq!(
@@ -1157,7 +1157,7 @@ async fn project_blueprint_real_browser() {
             *targets[ordinal]
         );
         sqlx::query("UPDATE fixture_workspace_roots SET link_identity = ?3 WHERE request_id = ?1 AND ordinal = ?2 AND link_identity IS NULL")
-            .bind(request_id).bind(ordinal as i64).bind(&link_identity).execute(db.pool()).await.unwrap();
+            .bind(request_id).bind(i64::try_from(ordinal).unwrap()).bind(&link_identity).execute(db.pool()).await.unwrap();
         link_identities.push(link_identity);
     }
     let access = std::process::Command::new("sh")
@@ -1499,7 +1499,7 @@ async fn project_blueprint_real_browser() {
         assert_eq!(
             mapping_roots[ordinal],
             (
-                ordinal as i64,
+                i64::try_from(ordinal).unwrap(),
                 exposures[ordinal].to_str().unwrap().to_owned(),
                 targets[ordinal].to_str().unwrap().to_owned(),
                 target_identities[ordinal].clone(),
