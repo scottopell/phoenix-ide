@@ -9,6 +9,41 @@ use serde::Deserialize;
 use serde_json::json;
 use tower::ServiceExt;
 
+struct ProjectQualificationLlm;
+
+#[async_trait::async_trait]
+impl phoenix_llm::LlmService for ProjectQualificationLlm {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage, UsageObservation};
+        assert!(request.messages.iter().any(|message| message.role == MessageRole::User
+            && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Project member")))),
+            "qualification provider did not receive the initial objective");
+        Ok(phoenix_llm::LlmResponse {
+            provider_replay: None,
+            content: vec![ContentBlock::Text {
+                text: "I've analyzed the situation and here's what I found.".into(),
+            }],
+            end_turn: true,
+            usage: Usage {
+                input_tokens: 150,
+                output_tokens: 80,
+                reasoning_tokens: None,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+            },
+            usage_observation: UsageObservation::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        })
+    }
+
+    fn model_id(&self) -> &str {
+        "claude-sonnet-5-5"
+    }
+}
+
 #[derive(Deserialize)]
 struct Input {
     name: String,
@@ -175,7 +210,21 @@ async fn member_receipt(
     let roots: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal")
         .bind(request_id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let roots: Vec<_> = roots.into_iter().map(|(kind, location)| json!({"kind": if kind == "git_checkout" { "managed_git" } else { "shared_folder" }, "location": location})).collect();
-    Ok(json!({"id": product_id, "requestId": request_id, "status": "pending", "roots": roots}))
+    let published_slug: Option<String> = sqlx::query_scalar(
+        "SELECT c.slug FROM product_creation_jobs j JOIN conversations c ON c.id = j.published_conversation_id JOIN valid_project_workspace_bindings b ON b.request_id = j.request_id WHERE j.request_id = ?1 AND j.status = 'published' AND c.archived = 0",
+    )
+    .bind(request_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+    .flatten();
+    if let Some(slug) = published_slug {
+        Ok(
+            json!({"id": product_id, "requestId": request_id, "status": "published", "slug": slug, "roots": roots}),
+        )
+    } else {
+        Ok(json!({"id": product_id, "requestId": request_id, "status": "pending", "roots": roots}))
+    }
 }
 
 async fn list_members(
@@ -237,8 +286,8 @@ async fn accept_member(
         access_plan: None,
         origin: ProductCreationOrigin::UserApi,
         cwd: id.clone(),
-        objective: "Project member".into(),
-        model: None,
+        objective: "[[scenario:plain_text]] [[ttft:0]] Project member".into(),
+        model: Some("claude-sonnet-5-5".into()),
         effort: None,
         images: Vec::new(),
         llm_language: phoenix_core::llm_language::LlmLanguage::default(),
@@ -476,6 +525,249 @@ async fn assert_replaced_checkout_refused(
 }
 
 #[cfg(unix)]
+async fn publish_exchange_member(
+    State(state): State<AppState>,
+    Path((project_id, request_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    let claimed = prepare_exchange_member(&state, &project_id, &request_id)
+        .await
+        .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    let direct = sqlx::query("UPDATE product_creation_jobs SET status = 'published', claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = NULL, provisioning_stage = 'finalize_publication', stage_updated_at_unix_micros = ?1 WHERE request_id = ?2")
+        .bind(phoenix_time::utc_now().timestamp_micros()).bind(&request_id).execute(state.db.pool()).await;
+    if direct.is_ok() {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "publication without a receipt succeeded",
+        ));
+    }
+    let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        state.db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm),
+    );
+    let staged_id = claimed
+        .job
+        .published_conversation_id
+        .as_deref()
+        .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "missing staged member"))?;
+    if isolated.runtime.get_or_create(staged_id).await.is_ok() {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "staged member unexpectedly executable",
+        ));
+    }
+    let finalized = crate::runtime::creation_worker::stage_project_qualification_objective(
+        &isolated.runtime,
+        &claimed,
+    )
+    .await
+    .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    isolated
+        .runtime
+        .wake_published_project_qualification(finalized)
+        .await
+        .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    if isolated.runtime.get_or_create(staged_id).await.is_ok()
+        || isolated.runtime.try_get_handle(staged_id).await.is_some()
+    {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "qualification runtime escaped ordinary access",
+        ));
+    }
+    let job = state
+        .db
+        .get_product_creation_job(&request_id)
+        .await
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
+    let runtime_id = job
+        .published_conversation_id
+        .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "member was not published"))?;
+    let mut receipt = member_receipt(&state, &request_id).await?;
+    if receipt["status"] != "published" {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "member binding was not finalized",
+        ));
+    }
+    receipt["runtimeId"] = json!(runtime_id);
+    Ok(Json(receipt))
+}
+
+#[cfg(unix)]
+async fn prepare_exchange_member(
+    state: &AppState,
+    project_id: &str,
+    request_id: &str,
+) -> Result<phoenix_db::ClaimedProductCreationJob, String> {
+    use phoenix_core::domain::llm_types::ServiceTier;
+    use phoenix_core::domain::product_creation::ProductCreationProvisioningStage as Stage;
+    use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
+    use phoenix_db::{ConvMode, ConvState, Conversation, ProductCreationPublishInput};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let db = &state.db;
+    let belongs: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND project_id=?2)")
+        .bind(request_id).bind(project_id).fetch_one(db.pool()).await.map_err(|e| e.to_string())?;
+    if !belongs {
+        return Err("request does not belong to Project".into());
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    let claimed = db
+        .claim_project_product_creation(
+            request_id,
+            "qualification",
+            &token,
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Project request is not claimable")?;
+    let start =
+        crate::runtime::creation_worker::prepare_project_root_start(db, &claimed, 0).await?;
+    let (source, checkout, git_dir, common_dir): (String, String, String, String) = sqlx::query_as(
+        "SELECT resolved_path, checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0 AND kind='git_checkout'",
+    ).bind(request_id).fetch_one(db.pool()).await.map_err(|e| e.to_string())?;
+    let source = std::path::PathBuf::from(source);
+    let source_identity = crate::project_root_observation::CheckoutIdentity {
+        checkout,
+        git_dir,
+        common_dir,
+    };
+    let parents = FixtureParents {
+        private: fixture_dir_identity(&source.join(".phoenix"))?,
+        worktrees: fixture_dir_identity(&source.join(".phoenix/worktrees"))?,
+    };
+    let effect = uuid::Uuid::new_v4().to_string();
+    let owner = uuid::Uuid::new_v4().to_string();
+    if !db
+        .admit_project_creation_effect(request_id, 0, &claimed.claim, &effect)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("Project checkout effect was not admitted".into());
+    }
+    let evidence = fixture_materialize(
+        &source,
+        std::path::Path::new(&start.2),
+        &start.0,
+        &owner,
+        &source_identity,
+        &parents,
+    )?;
+    let physical = phoenix_db::ProjectCreationPhysicalEvidence {
+        ownership_token: &owner,
+        exact_checkout_oid: &start.0,
+        checkout_identity: &evidence.checkout,
+        registration_identity: &evidence.registration,
+        common_identity: &evidence.common,
+    };
+    if !db
+        .settle_project_creation_effect(request_id, 0, &claimed.claim, &effect, &physical)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("Project checkout effect was not settled".into());
+    }
+    let parent = source.join(".phoenix/compositions");
+    match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error.to_string()),
+    }
+    let destination = parent.join(claimed.job.product_conversation_id.as_str());
+    db.prepare_project_workspace(request_id, &claimed.claim, &destination)
+        .await
+        .map_err(|e| e.to_string())?;
+    let destination = db
+        .read_prepared_project_workspace(request_id, &claimed.claim)
+        .await
+        .map_err(|e| e.to_string())?;
+    for stage in [
+        Stage::ResolveRepository,
+        Stage::ResolveStartingPin,
+        Stage::MaterializeWorktree,
+        Stage::FinalizeAttachments,
+        Stage::CommitMetadata,
+    ] {
+        if !db
+            .advance_product_creation_provisioning_stage(request_id, &claimed.claim, stage)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Project preparation claim lost".into());
+        }
+    }
+    let runtime_id = uuid::Uuid::new_v4().to_string();
+    let now = phoenix_time::utc_now();
+    let conversation = Conversation {
+        id: runtime_id.clone(),
+        product_conversation_id: claimed.job.product_conversation_id.clone(),
+        slug: Some(runtime_id),
+        title: Some("Mixed Project member".into()),
+        cwd: destination.clone(),
+        parent_conversation_id: None,
+        user_initiated: true,
+        state: ConvState::Idle,
+        state_updated_at: now,
+        created_at: now,
+        updated_at: now,
+        archived: true,
+        model: Some("claude-sonnet-5-5".into()),
+        effort: None,
+        service_tier: ServiceTier::Standard,
+        project_id: None,
+        conv_mode: ConvMode::Direct,
+        runtime_role: RuntimeRole::User,
+        attached_work_scope_id: Some(WorkScopeId::new()),
+        desired_base_branch: None,
+        message_count: 0,
+        transcript_generation: 1,
+        seed_parent_id: None,
+        seed_label: None,
+        continued_in_conv_id: None,
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+        spawned_from_conversation_id: None,
+    };
+    let input = ProductCreationPublishInput {
+        request_id: request_id.into(),
+        claim: claimed.claim,
+        conversation,
+        authority_kind: AuthorityKind::Work,
+        environment: EnvironmentContext::UnownedCwd { cwd: destination },
+        git_publication: None,
+    };
+    if !db
+        .publish_prepared_project_for_qualification(&input)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("Project staging claim lost".into());
+    }
+    let job = db
+        .get_product_creation_job(request_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("staged Project job missing")?;
+    if let Some(retry_at) = job.delivery_retry_at {
+        if let Ok(delay) = (retry_at - phoenix_time::utc_now()).to_std() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    db.claim_project_delivery_for_qualification(
+        request_id,
+        "qualification-delivery",
+        &uuid::Uuid::new_v4().to_string(),
+        phoenix_time::utc_now(),
+        chrono::Duration::minutes(10),
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "Project delivery not claimable".into())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
@@ -560,7 +852,11 @@ async fn project_blueprint_real_browser() {
     let db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
         .await
         .unwrap();
-    let state = super::hard_delete_cascade_tests::make_federated_test_state_with_db(db.clone());
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm),
+    );
+    crate::api::federation::gate::enable_test_federation(&mut state);
     let mut ungated_state = state.clone();
     ungated_state.password = None;
     let (production_router, inventory) = super::create_router_with_inventory(ungated_state);
@@ -590,6 +886,10 @@ async fn project_blueprint_real_browser() {
         .route(
             "/api/test/projects/blueprints/{id}/members",
             get(list_members).post(accept_member),
+        )
+        .route(
+            "/api/test/projects/blueprints/{id}/members/{request_id}/publish",
+            post(publish_exchange_member),
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1096,7 +1396,7 @@ async fn project_blueprint_real_browser() {
     );
 
     let compositions = git.join(".phoenix/compositions");
-    std::fs::create_dir(&compositions).unwrap();
+    std::fs::create_dir_all(&compositions).unwrap();
     std::fs::set_permissions(git.join(".phoenix"), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::set_permissions(&compositions, std::fs::Permissions::from_mode(0o700)).unwrap();
     let composed = compositions.join(&product_id);
@@ -1726,6 +2026,86 @@ async fn project_blueprint_real_browser() {
         .publish_prepared_project_for_qualification(&input)
         .await
         .unwrap());
+    assert!(
+        sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+            .bind(&runtime_id)
+            .execute(restarted.pool())
+            .await
+            .is_err()
+    );
+    assert!(sqlx::query(
+        "UPDATE product_creation_jobs SET status = 'published' WHERE request_id = ?1"
+    )
+    .bind(&original_request_id)
+    .execute(restarted.pool())
+    .await
+    .is_err());
+    let staged_binding: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = ?1",
+    )
+    .bind(&original_request_id)
+    .fetch_one(restarted.pool())
+    .await
+    .unwrap();
+    assert_eq!(staged_binding, 1);
+    if let Some(retry_at) = restarted
+        .get_product_creation_job(&original_request_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .delivery_retry_at
+    {
+        if let Ok(delay) = (retry_at - phoenix_time::utc_now()).to_std() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    let qualification_claim = restarted
+        .claim_project_delivery_for_qualification(
+            &original_request_id,
+            "qualification-worker",
+            "qualification-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .expect("staged Project is individually claimable for qualification");
+    assert!(restarted
+        .claim_project_delivery_for_qualification(
+            &original_request_id,
+            "another-worker",
+            "another-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        restarted
+            .verify_project_workspace_for_delivery(&original_request_id, &qualification_claim.claim)
+            .await
+            .unwrap(),
+        destination
+    );
+    assert!(restarted
+        .verify_project_workspace_for_delivery(&original_request_id, &original_claim)
+        .await
+        .is_err());
+    let shared_link = composed.join("1-shared");
+    let saved_link = composed.join("saved-shared-link");
+    std::fs::rename(&shared_link, &saved_link).unwrap();
+    std::os::unix::fs::symlink(&git, &shared_link).unwrap();
+    assert!(restarted
+        .verify_project_workspace_for_delivery(&original_request_id, &qualification_claim.claim)
+        .await
+        .is_err());
+    std::fs::remove_file(&shared_link).unwrap();
+    std::fs::rename(saved_link, shared_link).unwrap();
+    assert!(restarted
+        .verify_project_workspace_for_delivery(&original_request_id, &qualification_claim.claim)
+        .await
+        .is_ok());
     let project_deadline: i64 = sqlx::query_scalar(
         "SELECT delivery_retry_at_unix_micros FROM product_creation_jobs WHERE request_id = ?1",
     )
@@ -1983,6 +2363,10 @@ async fn project_blueprint_real_browser() {
         .cancel_product_creation(&original_request_id, deadline + chrono::Duration::hours(2))
         .await
         .unwrap());
+    assert!(verified
+        .verify_project_workspace_for_delivery(&original_request_id, &qualification_claim.claim)
+        .await
+        .is_err());
     assert!(verified.get_conversation(&member_id).await.is_err());
     assert!(matches!(
         crate::api::global_read::resolve_fixture_work_scope(&resolver, &member).await,

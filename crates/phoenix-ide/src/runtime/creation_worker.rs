@@ -591,6 +591,114 @@ async fn complete_already_accepted_product_creation_delivery(
     Ok(false)
 }
 
+#[cfg(all(test, unix))]
+pub(crate) struct FinalizedProjectQualification {
+    request_id: String,
+    conversation_id: String,
+}
+
+#[cfg(all(test, unix))]
+impl FinalizedProjectQualification {
+    pub(super) fn into_selection(self) -> (String, String) {
+        (self.request_id, self.conversation_id)
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn stage_project_qualification_objective(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+) -> Result<FinalizedProjectQualification, String> {
+    let job = &claimed.job;
+    let conversation_id = job
+        .published_conversation_id
+        .as_deref()
+        .ok_or("missing staged conversation")?;
+    manager
+        .db()
+        .verify_project_workspace_for_delivery(&job.request_id, &claimed.claim)
+        .await
+        .map_err(|e| e.to_string())?;
+    if complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
+        .await?
+    {
+        return Ok(FinalizedProjectQualification {
+            request_id: job.request_id.clone(),
+            conversation_id: conversation_id.to_owned(),
+        });
+    }
+    let intent = job.intent.live_intent().map_err(str::to_string)?;
+    let expanded = expand_product_creation_objective(
+        manager,
+        conversation_id,
+        &intent.objective,
+        &intent.origin,
+    )
+    .await?;
+    let entry = crate::state_machine::event::SteerEntry {
+        origin: intent.origin.input_origin(),
+        text: expanded.display_text,
+        llm_text: expanded.llm_text,
+        images: intent
+            .images
+            .iter()
+            .map(|image| crate::db::ImageData {
+                data: image.data.clone(),
+                media_type: image.media_type.clone(),
+            })
+            .collect(),
+        files: Vec::new(),
+        message_id: job.request_id.clone(),
+        user_agent: None,
+        skill_invocation: expanded.skill_invocation,
+    };
+    manager
+        .db()
+        .verify_project_workspace_for_delivery(&job.request_id, &claimed.claim)
+        .await
+        .map_err(|e| e.to_string())?;
+    manager
+        .db()
+        .append_product_creation_steering_entry(
+            claimed,
+            &entry,
+            &format!("product-create:{}", job.request_id),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut stale = claimed.clone();
+    stale.claim.token.push_str("-stale");
+    if complete_already_accepted_product_creation_delivery(manager, &stale, conversation_id)
+        .await
+        .is_ok()
+    {
+        return Err("stale claim completed an accepted objective".into());
+    }
+    let pending = manager
+        .db()
+        .get_product_creation_job(&job.request_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Project job missing")?;
+    let member = manager
+        .db()
+        .get_conversation(conversation_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if pending.status != "delivery_pending" || !member.archived {
+        return Err("stale claim exposed the pending member".into());
+    }
+    if !complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
+        .await?
+    {
+        return Err("durable objective acceptance not found".into());
+    }
+    Ok(FinalizedProjectQualification {
+        request_id: job.request_id.clone(),
+        conversation_id: conversation_id.to_owned(),
+    })
+}
+
 async fn deliver_product_creation_objective(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,

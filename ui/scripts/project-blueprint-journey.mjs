@@ -312,6 +312,114 @@ try {
   await assertSavedView(staleMemberView, roots);
   await assertPendingMember(staleMemberView);
 
+  const exchangeAccepted = await submitMember(staleMemberView);
+  assert.equal(exchangeAccepted.status(), 202, 'a separate mixed-root member was accepted for the exchange');
+  const exchangeMember = await exchangeAccepted.json();
+  const { id: exchangeMemberId, requestId: exchangeRequestId } = exchangeMember;
+  assert.match(exchangeMemberId, uuid);
+  assert.match(exchangeRequestId, uuid);
+  assert.notEqual(exchangeMemberId, memberId);
+  assert.notEqual(exchangeMemberId, projectId);
+  assert.notEqual(exchangeRequestId, requestId);
+  assert.deepEqual(exchangeAccepted.request().postDataJSON(), { requestId: exchangeRequestId });
+  assert.deepEqual(exchangeMember, {
+    id: exchangeMemberId,
+    requestId: exchangeRequestId,
+    status: 'pending',
+    roots: [
+      { kind: 'managed_git', location: gitRoot },
+      { kind: 'shared_folder', location: sharedRoot },
+    ],
+  });
+  const staleExchangeRow = memberRegion(staleMemberView).locator(`[data-member-id="${exchangeMemberId}"]`);
+  await staleExchangeRow.getByText('Pending — conversation not available yet', { exact: true }).waitFor();
+  await assertPendingMember(staleMemberView);
+
+  async function readInitialExchange(tab) {
+    const transcript = tab.getByTestId('product-conversation-transcript');
+    const objective = '[[scenario:plain_text]] [[ttft:0]] Project member';
+    const sent = transcript.locator('.message.user[data-sequence-id]').filter({
+      has: tab.getByText(objective, { exact: true }),
+    });
+    await sent.waitFor();
+    const userRowId = await sent.getAttribute('id');
+    assert.equal(userRowId, `message-${exchangeRequestId}`, 'the visible input is the delivered creation objective');
+    const assistant = transcript.locator('.assistant-message[data-sequence-id][data-message-id]').filter({
+      has: tab.getByText(/^I've analyzed the situation and here's what I found\./),
+    });
+    await assistant.waitFor();
+    const assistantMessageId = await assistant.getAttribute('data-message-id');
+    assert.ok(assistantMessageId, 'the deterministic assistant reply has a persisted message identity');
+    const userSequence = Number(await sent.getAttribute('data-sequence-id'));
+    const assistantSequence = Number(await assistant.getAttribute('data-sequence-id'));
+    assert.ok(userSequence > 0 && assistantSequence > userSequence, 'the persisted reply follows the creation objective');
+    return { messageId: userRowId.slice('message-'.length), assistantMessageId };
+  }
+
+  async function assertPublishedInitialExchange(tab, memberLink, slug, runtimeId) {
+    const snapshotPath = '/api/product-conversation-reads/snapshot';
+    const [opening] = await Promise.all([
+      tab.waitForResponse(response => matches(response, 'POST', snapshotPath)
+        && response.request().postDataJSON()?.reference === slug),
+      memberLink.click(),
+    ]);
+    assert.equal(opening.status(), 200, 'published link resolves via the ordinary conversation API');
+    const snapshot = await opening.json();
+    assert.equal(snapshot.product_conversation_id, exchangeMemberId);
+    assert.equal(snapshot.writable_transcript_row_id, runtimeId, 'published member is the ordinary writable transcript');
+    const initialExchange = await readInitialExchange(tab);
+    await tab.getByTestId('product-conversation-composer')
+      .getByRole('button', { name: 'Send message', exact: true }).waitFor();
+    await tab.close();
+
+    const reopened = await newPage();
+    const [fresh] = await Promise.all([
+      reopened.waitForResponse(response => matches(response, 'POST', snapshotPath)),
+      reopened.goto(snapshot.canonical_route),
+    ]);
+    assert.equal(fresh.status(), 200, 'ordinary conversation opens from a fresh tab');
+    const freshSnapshot = await fresh.json();
+    assert.equal(freshSnapshot.product_conversation_id, exchangeMemberId);
+    assert.equal(freshSnapshot.writable_transcript_row_id, runtimeId);
+    assert.deepEqual(await readInitialExchange(reopened), initialExchange,
+      'the fresh ordinary view renders the same persisted initial exchange');
+    assert.equal(await panelOf(reopened).count(), 0, 'ordinary conversation has no qualification panel');
+    assert.equal(new URL(reopened.url()).searchParams.has('qualify-project-blueprint'), false);
+    await reopened.close();
+    return initialExchange;
+  }
+
+  const publication = await context.request.post(`${memberPath}/${exchangeRequestId}/publish`, {
+    headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 15000,
+  });
+  assert.equal(publication.status(), 200, 'the isolated fixture published the accepted member');
+  const { runtimeId, ...publishedMember } = await publication.json();
+  const { slug } = publishedMember;
+  assert.ok(typeof slug === 'string' && slug.trim(), 'publication provides an ordinary conversation slug');
+  assert.match(runtimeId, uuid, 'publication provides the current runtime identity');
+  assert.deepEqual(publishedMember, { ...exchangeMember, status: 'published', slug });
+
+  const publishedView = await newPage();
+  const [publishedRead] = await Promise.all([
+    publishedView.waitForResponse(response => matches(response, 'GET', memberPath)),
+    publishedView.goto(savedURL.href),
+  ]);
+  assert.equal(publishedRead.status(), 200, 'fresh Project page reads the published state from the server');
+  const { members } = await publishedRead.json();
+  assert.equal(members.length, 2);
+  assert.deepEqual(members.find(member => member.id === memberId), acceptedMember, 'the original request remains pending');
+  assert.deepEqual(members.find(member => member.id === exchangeMemberId), publishedMember);
+  const publishedRegion = memberRegion(publishedView);
+  const pendingRow = publishedRegion.locator(`[data-member-id="${memberId}"]`);
+  await pendingRow.getByText('Pending — conversation not available yet', { exact: true }).waitFor();
+  const publishedRow = publishedRegion.locator(`[data-member-id="${exchangeMemberId}"]`);
+  const memberLink = publishedRow.getByRole('link', { name: 'Open Project member conversation', exact: true });
+  await memberLink.waitFor();
+  assert.equal(await publishedRegion.getByRole('link').count(), 1, 'only the published member has a conversation link');
+  assert.equal(await memberLink.getAttribute('href'), `/c/${encodeURIComponent(slug)}`);
+  assert.equal(await publishedRow.getByText('Pending — conversation not available yet', { exact: true }).count(), 0);
+  const { messageId, assistantMessageId } = await assertPublishedInitialExchange(publishedView, memberLink, slug, runtimeId);
+
   // Hold an otherwise valid draft changing the folder back while another tab archives the Project.
   await editButton.click();
   await rootPath(2).fill(replacementRoot);
@@ -330,7 +438,7 @@ try {
   assert.equal(staleMember.status(), 404, 'a new member request from a stale tab is refused after archive');
   const staleDraft = staleMember.request().postDataJSON();
   assert.match(staleDraft.requestId, uuid);
-  assert.notEqual(staleDraft.requestId, requestId, 'stale submission was a new request, not a replay');
+  assert.ok(![requestId, exchangeRequestId].includes(staleDraft.requestId), 'stale submission was a new request, not a replay');
   assert.deepEqual(staleDraft, { requestId: staleDraft.requestId });
   const { error: staleMemberError } = await staleMember.json();
   assert.ok(typeof staleMemberError === 'string' && staleMemberError.trim());
@@ -338,7 +446,7 @@ try {
   await staleMemberAlert.waitFor();
   assert.equal(await staleMemberAlert.textContent(), staleMemberError);
   await assertPendingMember(staleMemberView);
-  assert.equal(await memberRegion(staleMemberView).locator('[data-member-id]').count(), 1, 'refusal did not show another pending member');
+  assert.equal(await memberRegion(staleMemberView).locator('[data-member-id]').count(), 2, 'refusal did not show a third member');
   await staleMemberView.close();
 
   const staleEdit = await replace();
@@ -366,7 +474,9 @@ try {
   assert.equal(await archivedPanel.getByRole('button', { name: 'Edit Project blueprint', exact: true }).count(), 0);
   assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');
   assert.equal(await archivedPanel.getByRole('region', { name: 'Project member requests', exact: true }).count(), 0);
-  console.log(JSON.stringify({ projectId, rejectedName, memberId, requestId }));
+  console.log(JSON.stringify({
+    projectId, rejectedName, memberId, requestId, exchangeMemberId, exchangeRequestId, slug, runtimeId, messageId, assistantMessageId,
+  }));
 } finally {
   await browser.close();
 }

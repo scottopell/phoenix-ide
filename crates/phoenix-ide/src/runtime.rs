@@ -731,6 +731,14 @@ enum SteeringAppendAuthority<'a> {
     ProductCreation(&'a crate::db::ClaimedProductCreationJob),
 }
 
+enum RuntimeMaterializationAdmission {
+    Ordinary,
+    #[cfg(all(test, unix))]
+    PublishedProjectQualification {
+        request_id: String,
+    },
+}
+
 pub struct RuntimeManager {
     db: Database,
     /// Set once at startup when an owner password is configured; outbound
@@ -6101,6 +6109,8 @@ impl RuntimeManager {
         conversation_id: &str,
     ) -> Result<ConversationHandle, String> {
         self.require_local_authority_admission()?;
+        #[cfg(all(test, unix))]
+        self.reject_mapped_project_runtime(conversation_id).await?;
         if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
             return Ok(handle);
         }
@@ -6146,12 +6156,35 @@ impl RuntimeManager {
         self.get_or_create_inner(conversation_id, true).await
     }
 
+    #[cfg(all(test, unix))]
+    async fn reject_mapped_project_runtime(&self, conversation_id: &str) -> Result<(), String> {
+        let mapped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations c JOIN work_scopes s ON s.id = c.work_scope_id WHERE c.id = ?1 AND s.project_mapping_request_id IS NOT NULL)")
+            .bind(conversation_id).fetch_one(self.db().pool()).await.map_err(|e| e.to_string())?;
+        if mapped {
+            return Err("Project workspace is not an executable WorkScope environment".into());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn get_or_create_inner(
         self: &Arc<Self>,
         conversation_id: &str,
         exhausted_maintenance: bool,
     ) -> Result<ConversationHandle, String> {
+        #[cfg(all(test, unix))]
+        {
+            let mapped: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM conversations c JOIN work_scopes s ON s.id = c.work_scope_id WHERE c.id = ?1 AND s.project_mapping_request_id IS NOT NULL)",
+            )
+            .bind(conversation_id)
+            .fetch_one(self.db().pool())
+            .await
+            .map_err(|e| e.to_string())?;
+            if mapped {
+                return Err("Project workspace is not an executable WorkScope environment".into());
+            }
+        }
         if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
             return Ok(handle);
         }
@@ -6183,10 +6216,11 @@ impl RuntimeManager {
                         "otel.status_code" = tracing::field::Empty,
                     );
                     let started = phoenix_time::Instant::now();
-                    let result = Box::pin(
-                        worker_manager
-                            .materialize_runtime(&worker_conversation_id, exhausted_maintenance),
-                    )
+                    let result = Box::pin(worker_manager.materialize_runtime(
+                        &worker_conversation_id,
+                        exhausted_maintenance,
+                        RuntimeMaterializationAdmission::Ordinary,
+                    ))
                     .instrument(span.clone())
                     .await;
                     span.record(
@@ -6747,8 +6781,36 @@ impl RuntimeManager {
         self: &Arc<Self>,
         conversation_id: &str,
         exhausted_maintenance: bool,
+        admission: RuntimeMaterializationAdmission,
     ) -> Result<ConversationHandle, String> {
+        #[cfg(all(test, unix))]
+        if let RuntimeMaterializationAdmission::PublishedProjectQualification { request_id } =
+            &admission
+        {
+            let job = self
+                .db()
+                .get_product_creation_job(request_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("Project qualification job missing")?;
+            if job.published_conversation_id.as_deref() != Some(conversation_id)
+                || job.status != "published"
+            {
+                return Err("Project qualification requires the selected published member".into());
+            }
+            self.db()
+                .verify_published_project_workspace_for_qualification(request_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
+            #[cfg(all(test, unix))]
+            if matches!(
+                &admission,
+                RuntimeMaterializationAdmission::PublishedProjectQualification { .. }
+            ) {
+                return Err("qualification runtime already exists".into());
+            }
             return Ok(handle);
         }
 
@@ -6991,11 +7053,31 @@ impl RuntimeManager {
                 }),
                 None => return Err("ordinary conversation is missing its work scope".to_string()),
             };
-            let authority = crate::resource_authority::resolve_resource_authority(self.db(), &conv)
-                .await
-                .map_err(|error| format!("Failed to load resource authority: {error}"))?;
-            context.resource_authority = authority.authority;
-            context.work_scope_worktree = authority.worktree_path().map(PathBuf::from);
+            match &admission {
+                RuntimeMaterializationAdmission::Ordinary => {
+                    let authority =
+                        crate::resource_authority::resolve_resource_authority(self.db(), &conv)
+                            .await
+                            .map_err(|error| {
+                                format!("Failed to load resource authority: {error}")
+                            })?;
+                    context.resource_authority = authority.authority;
+                    context.work_scope_worktree = authority.worktree_path().map(PathBuf::from);
+                }
+                #[cfg(all(test, unix))]
+                RuntimeMaterializationAdmission::PublishedProjectQualification { request_id } => {
+                    let verified = self
+                        .db()
+                        .verify_published_project_workspace_for_qualification(request_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if verified != conv.cwd {
+                        return Err("published Project workspace differs from conversation".into());
+                    }
+                    context.resource_authority = crate::work_scope::ResourceAuthority::Restricted;
+                    context.work_scope_worktree = None;
+                }
+            }
             context.mode_context = Some(mode_context);
             context.explore_bash = ExploreToolPolicy::from_platform(&self.platform).bash();
         }
@@ -7561,6 +7643,13 @@ impl RuntimeManager {
                 "runtime admission closed after fatal local authority loss".to_string()
             })?;
             if let Some(existing) = runtimes.get(conversation_id) {
+                #[cfg(all(test, unix))]
+                if matches!(
+                    &admission,
+                    RuntimeMaterializationAdmission::PublishedProjectQualification { .. }
+                ) {
+                    return Err("qualification runtime already exists".into());
+                }
                 let existing = existing.clone();
                 reservations.remove(conversation_id);
                 return Ok(existing);
@@ -8021,6 +8110,35 @@ impl RuntimeManager {
                 let _ = retirement_tx.send(());
             }
         }
+        Ok(outcome)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn wake_published_project_qualification(
+        self: &Arc<Self>,
+        finalized: creation_worker::FinalizedProjectQualification,
+    ) -> Result<SteeringWakeOutcome, String> {
+        let (request_id, conversation_id) = finalized.into_selection();
+        let handle = self
+            .materialize_runtime(
+                &conversation_id,
+                false,
+                RuntimeMaterializationAdmission::PublishedProjectQualification {
+                    request_id: request_id.clone(),
+                },
+            )
+            .await?;
+        self.db()
+            .verify_published_project_workspace_for_qualification(&request_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        deposit_turn_trigger(&handle);
+        let AcknowledgedEventOutcome::SteeringWake(outcome) = self
+            .deliver_acknowledged_event(&conversation_id, &handle, Event::SteeringQueueChanged)
+            .await?
+        else {
+            return Err("Project steering wake received an unexpected acknowledgement".into());
+        };
         Ok(outcome)
     }
 
@@ -8560,6 +8678,14 @@ impl RuntimeManager {
     /// about to be deleted would be wasted work (the executor would
     /// observe the row gone seconds later).
     pub async fn try_get_handle(&self, conversation_id: &str) -> Option<ConversationHandle> {
+        #[cfg(all(test, unix))]
+        if self
+            .reject_mapped_project_runtime(conversation_id)
+            .await
+            .is_err()
+        {
+            return None;
+        }
         let runtimes = self.runtimes.read().await;
         runtimes.get(conversation_id).cloned()
     }

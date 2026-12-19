@@ -2302,8 +2302,12 @@ impl Database {
              WHERE j.request_id = ?1 AND j.status = 'delivery_pending'
                AND j.claim_generation = ?2 AND j.claim_worker_id = ?3 AND j.claim_token = ?4
                AND j.claim_lease_until_unix_micros > ?5
+               AND j.provisioning_stage = 'bootstrap_initial_turn'
                AND j.product_conversation_id = ?6 AND j.published_product_id = ?6
-               AND c.product_conversation_id = ?6 AND j.published_conversation_id = ?7",
+               AND c.product_conversation_id = ?6 AND j.published_conversation_id = ?7
+               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id)
+                    OR EXISTS (SELECT 1 FROM valid_project_workspace_bindings b
+                               WHERE b.request_id = j.request_id AND b.work_scope_id = c.work_scope_id))",
         )
         .bind(&delivery.job.request_id)
         .bind(delivery.claim.generation)
@@ -2764,6 +2768,62 @@ impl Database {
         }))
     }
 
+    #[cfg(all(unix, feature = "test-support"))]
+    pub async fn claim_project_delivery_for_qualification(
+        &self,
+        request_id: &str,
+        worker_id: &str,
+        token: &str,
+        now: DateTime<Utc>,
+        lease_duration: chrono::Duration,
+    ) -> DbResult<Option<ClaimedProductCreationJob>> {
+        let now_micros = datetime_to_unix_micros(now);
+        let lease_until = datetime_to_unix_micros(now + lease_duration);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let generation: Option<i64> = sqlx::query_scalar(
+            "UPDATE product_creation_jobs SET claim_generation = claim_generation + 1,
+                 claim_worker_id = ?1, claim_token = ?2, claim_lease_until_unix_micros = ?3,
+                 updated_at_unix_micros = ?4
+             WHERE request_id = ?5 AND status = 'delivery_pending'
+               AND provisioning_stage = 'bootstrap_initial_turn'
+               AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b
+                           WHERE b.request_id = product_creation_jobs.request_id)
+               AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= ?4)
+               AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= ?4)
+             RETURNING claim_generation",
+        )
+        .bind(worker_id)
+        .bind(token)
+        .bind(lease_until)
+        .bind(now_micros)
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(generation) = generation else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        tx.commit().await?;
+        let job = self
+            .load_product_creation_job(request_id)
+            .await?
+            .ok_or_else(|| {
+                DbError::Serialization("claimed Project delivery job missing".to_string())
+            })?;
+        if job.claim_generation != generation {
+            return Ok(None);
+        }
+        Ok(Some(ClaimedProductCreationJob {
+            claim: ProductCreationClaim {
+                worker_id: worker_id.to_string(),
+                token: token.to_string(),
+                generation,
+                lease_until: unix_micros_to_datetime(lease_until)?,
+            },
+            job,
+        }))
+    }
+
     pub async fn retry_failed_product_creation_delivery(&self, request_id: &str) -> DbResult<bool> {
         let now = unix_micros_now();
         let updated = crate::list_write::query(
@@ -2941,10 +3001,46 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         }
-        crate::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+        let project_mapping: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id = ?1)",
+        )
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if project_mapping {
+            let receipt_matches: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM steering_acceptance_receipts
+                 WHERE conversation_id = ?1 AND message_id = ?2 AND request_fingerprint = ?3)",
+            )
             .bind(&published_conversation_id)
-            .execute(&mut *tx)
+            .bind(request_id)
+            .bind(format!("product-create:{request_id}"))
+            .fetch_one(&mut *tx)
             .await?;
+            if !receipt_matches {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings b
+                 JOIN work_scopes s ON s.id = b.work_scope_id
+                 JOIN conversations c ON c.work_scope_id = s.id
+                 WHERE b.request_id = ?1 AND c.id = ?2 AND c.archived = 1)",
+            )
+            .bind(request_id)
+            .bind(&published_conversation_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !valid {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        } else {
+            crate::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+                .bind(&published_conversation_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'published', claim_worker_id = NULL, claim_token = NULL,

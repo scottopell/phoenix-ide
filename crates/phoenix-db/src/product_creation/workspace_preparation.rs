@@ -596,10 +596,45 @@ impl Database {
         request_id: &str,
         claim: &ProductCreationClaim,
     ) -> DbResult<String> {
+        self.verify_project_workspace(request_id, Some(claim), 0)
+            .await
+    }
+
+    /// Revalidate the physical mapping for a live delivery claim.
+    ///
+    /// # Errors
+    /// Returns an error if the mapping, filesystem witnesses, or claim have changed.
+    pub async fn verify_project_workspace_for_delivery(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+    ) -> DbResult<String> {
+        self.verify_project_workspace(request_id, Some(claim), 1)
+            .await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn verify_published_project_workspace_for_qualification(
+        &self,
+        request_id: &str,
+    ) -> DbResult<String> {
+        self.verify_project_workspace(request_id, None, 2).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn verify_project_workspace(
+        &self,
+        request_id: &str,
+        claim: Option<&ProductCreationClaim>,
+        mode: i64,
+    ) -> DbResult<String> {
         use std::os::unix::fs::MetadataExt;
+        if mode != 2 && claim.is_none() {
+            return Err(DbError::Serialization("missing claim".into()));
+        }
         let now = self.product_creation_fence_now();
-        let facts: (String, String, String, String, String, String, String, String, String, String) = sqlx::query_as("SELECT p.destination, p.directory_identity, r.resource_identity, e.checkout_identity, x.resolved_path, x.directory_identity, e.registration_identity, e.common_identity, g.resolved_path, p.parent_identity FROM project_workspace_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 AND s.reservation_id=p.reservation_id JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=p.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' WHERE (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2 AND p.request_id=?1 AND p.directory_identity IS NOT NULL AND j.status='claimed' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?5 AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4")
-            .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(now).fetch_one(&self.pool).await?;
+        let facts: (String, String, String, String, String, String, String, String, String, String) = sqlx::query_as("SELECT p.destination, p.directory_identity, r.resource_identity, e.checkout_identity, x.resolved_path, x.directory_identity, e.registration_identity, e.common_identity, g.resolved_path, p.parent_identity FROM project_workspace_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 AND s.reservation_id=p.reservation_id JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=p.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' WHERE (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2 AND p.request_id=?1 AND p.directory_identity IS NOT NULL AND ((?6 IN (0,1) AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?5 AND ((?6=0 AND j.status='claimed' AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4) OR (?6=1 AND j.status='delivery_pending' AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.request_id=j.request_id)))) OR (?6=2 AND j.status='published' AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.request_id=j.request_id)))")
+            .bind(request_id).bind(claim.map(|c| c.generation)).bind(claim.map(|c| &c.worker_id)).bind(claim.map(|c| &c.token)).bind(now).bind(mode).fetch_one(&self.pool).await?;
         let destination = std::path::Path::new(&facts.0);
         let parent = destination
             .parent()
@@ -646,7 +681,9 @@ impl Database {
             return Err(DbError::Serialization("checkout witness changed".into()));
         }
         let exact_checkout_oid: String = sqlx::query_scalar("SELECT exact_checkout_oid FROM product_creation_project_root_starts WHERE request_id=?1 AND ordinal=0").bind(request_id).fetch_one(&self.pool).await?;
-        verify_checkout_head(std::path::Path::new(&facts.2), &exact_checkout_oid)?;
+        if mode == 0 {
+            verify_checkout_head(std::path::Path::new(&facts.2), &exact_checkout_oid)?;
+        }
         let targets = [&facts.2, &facts.4];
         let identities = [&facts.3, &facts.5];
         let names = ["0-managed", "1-shared"];
@@ -673,7 +710,9 @@ impl Database {
                 return Err(DbError::Serialization("workspace mapping changed".into()));
             }
         }
-        verify_checkout_head(std::path::Path::new(&facts.2), &exact_checkout_oid)?;
+        if mode == 0 {
+            verify_checkout_head(std::path::Path::new(&facts.2), &exact_checkout_oid)?;
+        }
         verify_workspace_paths(
             destination,
             &facts.9,
@@ -686,11 +725,37 @@ impl Database {
             &[facts.3.clone(), facts.5.clone()],
             &[rows[0].3.clone(), rows[1].3.clone()],
         )?;
-        require_live_lease(async {
-            Ok(sqlx::query_scalar("SELECT j.claim_lease_until_unix_micros FROM product_creation_jobs j JOIN project_workspace_preparations p ON p.request_id=j.request_id WHERE j.request_id=?1 AND j.status='claimed' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4 AND p.directory_identity=?5 AND p.destination=?6 AND EXISTS (SELECT 1 FROM product_creation_project_root_starts s WHERE s.request_id=j.request_id AND s.ordinal=0 AND s.exact_checkout_oid=?7)")
+        crate::project_root_observation::verify_checkout_identity(
+            std::path::Path::new(&facts.8),
+            &source_identity,
+        )
+        .map_err(DbError::Serialization)?;
+        let checkout_after =
+            crate::project_root_observation::checkout_identity(std::path::Path::new(&facts.2))
+                .map_err(DbError::Serialization)?;
+        let fingerprint_after =
+            phoenix_core::git::observe_linked_worktree_fingerprint(std::path::Path::new(&facts.2))
+                .ok_or_else(|| DbError::Serialization("missing registration".into()))?;
+        if format!("{}:{}", checkout_after.git_dir, fingerprint_after) != facts.6
+            || checkout_after.common_dir != facts.7
+            || checkout_after.checkout != facts.3
+        {
+            return Err(DbError::Serialization("checkout witness changed".into()));
+        }
+        if mode == 2 {
+            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings b JOIN product_creation_jobs j ON j.request_id=b.request_id WHERE j.request_id=?1 AND j.status='published' AND b.destination=?2)")
+                .bind(request_id).bind(&facts.0).fetch_one(&self.pool).await?;
+            if !valid {
+                return Err(DbError::Serialization("published workspace changed".into()));
+            }
+        } else {
+            let claim = claim.ok_or_else(|| DbError::Serialization("missing claim".into()))?;
+            require_live_lease(async {
+            Ok(sqlx::query_scalar("SELECT j.claim_lease_until_unix_micros FROM product_creation_jobs j JOIN project_workspace_preparations p ON p.request_id=j.request_id WHERE j.request_id=?1 AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND p.directory_identity=?5 AND p.destination=?6 AND EXISTS (SELECT 1 FROM product_creation_project_root_starts s WHERE s.request_id=j.request_id AND s.ordinal=0 AND s.exact_checkout_oid=?7) AND ((?8=0 AND j.status='claimed' AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4) OR (?8=1 AND j.status='delivery_pending' AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.request_id=j.request_id)))")
                 .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
-                .bind(&facts.1).bind(&facts.0).bind(&exact_checkout_oid).fetch_optional(&self.pool).await?)
+                .bind(&facts.1).bind(&facts.0).bind(&exact_checkout_oid).bind(mode).fetch_optional(&self.pool).await?)
         }, || self.product_creation_fence_now()).await?;
+        }
         Ok(facts.0)
     }
 
