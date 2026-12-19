@@ -119,7 +119,7 @@ describe('MCP connection management', () => {
 
     getMcpStatus.mockRejectedValue(new Error('status unavailable'));
     fireEvent.click(refresh);
-    await screen.findByText(/Showing the last known connection status/);
+    await screen.findByText(/Could not refresh MCP status/);
     expect(screen.queryByRole('link', { name: /Sign in to healthy/ })).not.toBeInTheDocument();
 
     getMcpStatus.mockResolvedValue([]);
@@ -143,6 +143,24 @@ describe('MCP connection management', () => {
     fireEvent.click(row);
     expect(screen.getAllByText(guidance)).toHaveLength(state === 'failed' ? 2 : 1);
     expect(screen.queryByText(secret, { exact: false })).not.toBeInTheDocument();
+  });
+
+  it('withholds an old sign-in link while a manual refresh is pending', async () => {
+    getMcpStatus.mockResolvedValue([pending]);
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    const signIn = { name: /Sign in to healthy/ };
+    await screen.findByRole('link', signIn);
+    let finishRefresh!: (servers: McpServerStatus[]) => void;
+    getMcpStatus.mockReturnValueOnce(new Promise(resolve => { finishRefresh = resolve; }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    expect(screen.getByText(/Refreshing MCP status/)).toBeVisible();
+    expect(screen.queryByRole('link', signIn)).not.toBeInTheDocument();
+    expect(reloadMcp).not.toHaveBeenCalled();
+
+    await act(async () => finishRefresh([healthy]));
+    expect(screen.getByText('Connected · 1 tool')).toBeVisible();
+    expect(screen.queryByRole('link', signIn)).not.toBeInTheDocument();
   });
 
   it('does not let a superseded status read bring back a sign-in link after refresh', async () => {

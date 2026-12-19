@@ -109,6 +109,11 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
     return () => clearInterval(interval);
   }, [fetchStatus, shouldPoll, reloading]);
 
+  const handleRefresh = () => {
+    setStatus(revalidateStatus);
+    void fetchStatus(true);
+  };
+
   const handleReload = useCallback(async () => {
     if (readOnly || reloading) return;
     setReloading(true);
@@ -310,7 +315,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
   if (management) return (
     <section className="mcp-management-panel" aria-label="Configured MCP servers">
       <div className="mcp-management-actions">
-        <button type="button" className="btn-secondary" onClick={() => { void fetchStatus(true); }}>Refresh status</button>
+        <button type="button" className="btn-secondary" onClick={handleRefresh}>Refresh status</button>
         {!readOnly && <button type="button" className="btn-secondary" disabled={reloading} onClick={handleReload}>Reload configuration</button>}
         <span className="mcp-server-meta" role="status">{summaryLabel}</span>
       </div>

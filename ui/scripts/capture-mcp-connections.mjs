@@ -44,7 +44,7 @@ try {
         let statusReads = 0;
         let reloads = 0;
         let denied = true;
-        const otherMcpMutations = [];
+        const unexpectedApiMutations = [];
         await context.route('**/*', async route => {
           const url = new URL(route.request().url());
           if (url.origin === provider && url.pathname === '/authorize') {
@@ -73,7 +73,7 @@ try {
             status = [{ ...slot, state: denied ? 'failed' : 'connecting', ...(denied ? { last_error: `Provider declined sign-in and echoed ${echoedSecret}` } : {}) }];
             return route.fulfill({ contentType: 'text/html', body: `<h1>${denied ? 'Synthetic callback denied' : 'Synthetic callback accepted'}</h1>` });
           }
-          if (pathname.startsWith('/api/mcp/')) otherMcpMutations.push(`${method} ${pathname}`);
+          if (method !== 'GET' && method !== 'HEAD') unexpectedApiMutations.push(`${method} ${pathname}`);
           return route.fulfill({ status: 404, json: {} });
         });
         const page = await context.newPage();
@@ -159,7 +159,7 @@ try {
         await page.getByRole('link', { name: 'Conversations', exact: true }).click();
         await page.waitForURL(`${base}/`);
         assert.equal(reloads, label === 'desktop' ? 1 : 0);
-        assert.deepEqual(otherMcpMutations, []);
+        assert.deepEqual(unexpectedApiMutations, []);
         checks.push(label === 'desktop'
           ? 'desktop: owner login gate, Settings navigation, direct reload, isolated synthetic provider, denial without echoed secret, reload/retry, accepted callback, manual refresh to connecting, poll to ready, stale and empty status, exit'
           : 'mobile: owner login gate, Settings navigation, direct reload, loopback host guidance, no horizontal overflow, exit');
