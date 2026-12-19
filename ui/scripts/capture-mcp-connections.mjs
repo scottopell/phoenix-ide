@@ -151,7 +151,7 @@ try {
 
           status = null;
           await refreshStatus();
-          await page.getByText(/Showing the last known connection status/).waitFor();
+          await page.getByText(/Could not refresh MCP status/).waitFor();
           status = [];
           await refreshStatus();
           await page.getByText(/No MCP servers reported/).waitFor();
