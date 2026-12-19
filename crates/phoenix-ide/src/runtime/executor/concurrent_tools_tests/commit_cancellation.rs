@@ -694,3 +694,141 @@ async fn rejected_cancel_retains_original_resource_cutoff_without_retry() {
         "an explicit retry must join the same close and original cutoff"
     );
 }
+
+#[tokio::test]
+async fn repeated_cancel_in_cancelling_tool_absorbs_without_renewing_cutoff() {
+    let (runtime, mut starts, _directory) = prepared_batch(calls(2, "stubborn-command")).await;
+    let tools = Arc::clone(&runtime.tool_executor);
+    let (manager, handle, actor, mut states) = register_actor(runtime).await;
+    for _ in 0..2 {
+        next_started(&mut starts).await;
+    }
+
+    phoenix_time::timer::pause();
+    let first = enqueue_cancel(&manager, &handle, Route::Acknowledged)
+        .await
+        .unwrap();
+    phoenix_time::timer::timeout(
+        Duration::from_secs(60),
+        states.wait_for(|state| matches!(state, ConvState::CancellingTool { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    first.await.unwrap().unwrap();
+
+    // Advance halfway through the cancellation deadline, then issue a second Stop.
+    let half = CANCELLATION_DEADLINE / 2;
+    phoenix_time::timer::advance(half).await;
+    let second = enqueue_cancel(&manager, &handle, Route::Acknowledged)
+        .await
+        .unwrap();
+    let second_result = phoenix_time::timer::timeout(Duration::from_millis(100), second)
+        .await
+        .expect("repeated cancel must settle promptly")
+        .unwrap();
+    assert!(
+        second_result.is_ok(),
+        "repeated cancel during CancellingTool must be absorbed: {second_result:?}"
+    );
+    assert!(matches!(*states.borrow(), ConvState::CancellingTool { .. }));
+
+    // Advancing only the remaining half of the original deadline must still fire the backstop.
+    phoenix_time::timer::advance(
+        CANCELLATION_DEADLINE.saturating_sub(half) + Duration::from_millis(10),
+    )
+    .await;
+    let settled_on_original_cutoff = phoenix_time::timer::timeout(
+        Duration::from_millis(100),
+        states.wait_for(|state| matches!(state, ConvState::Idle)),
+    )
+    .await
+    .is_ok();
+    phoenix_time::timer::resume();
+
+    handle.event_tx.send(Event::Shutdown).await.unwrap();
+    assert_eq!(
+        actor.await.unwrap(),
+        RuntimeExitDisposition::CoordinatedShutdown
+    );
+    manager.runtimes.write().await.remove("ordinary-batch");
+
+    assert!(
+        settled_on_original_cutoff,
+        "repeated cancel in CancellingTool must not renew the original cancellation cutoff"
+    );
+    assert_eq!(tools.tokens.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn fatal_authority_loss_during_held_sibling_commit_refuses_retained_cancel() {
+    let mut content = calls(2, "stubborn-command");
+    content[1] = ContentBlock::tool_use(
+        "call-1",
+        "bash",
+        serde_json::json!({"op":"run","cmd":"fast-command"}),
+    );
+    let (runtime, mut starts, _directory) = prepared_batch(content).await;
+    let storage = Arc::clone(&runtime.storage);
+    let tools = Arc::clone(&runtime.tool_executor);
+    let release_fast = Arc::new(Semaphore::new(0));
+    *tools.fast_release.lock().unwrap() = Some(release_fast.clone());
+    let (write_entered, release_write) = storage.gate_state_update();
+    storage.fail_gated_state_update_once();
+
+    let (manager, handle, actor, _states) = register_actor(runtime).await;
+    for _ in 0..2 {
+        next_started(&mut starts).await;
+    }
+
+    release_fast.add_permits(1);
+    phoenix_time::timer::timeout(Duration::from_secs(60), write_entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let tokens: Vec<_> = tools
+        .tokens
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(command, _)| command == "stubborn-command")
+        .map(|(_, token)| token.clone())
+        .collect();
+    assert_eq!(tokens.len(), 1);
+
+    let (acknowledgement, accepted) = oneshot::channel();
+    let (_keep, retirement) = oneshot::channel();
+    handle
+        .acknowledged_event_tx
+        .send(AcknowledgedEventRequest {
+            event: user_cancel(),
+            acknowledgement,
+            retirement,
+        })
+        .await
+        .unwrap();
+
+    // Wait until the actor has observed and retained the cancel while the sibling commit is held.
+    phoenix_time::timer::timeout(Duration::from_secs(60), tokens[0].cancelled())
+        .await
+        .expect("retained cancel must signal running sibling while commit is held");
+
+    // Release the failing sibling commit, triggering fatal local authority loss.
+    release_write.send(()).unwrap();
+
+    let cancel_outcome = phoenix_time::timer::timeout(Duration::from_secs(60), accepted)
+        .await
+        .expect("retained cancel ack must not hang")
+        .expect("fatal shutdown must reply to retained cancel instead of dropping oneshot");
+    let err = cancel_outcome.expect_err("fatal shutdown must refuse retained cancel");
+    assert!(
+        err.contains("fatal local authority loss"),
+        "expected fatal authority loss diagnostic, got: {err}"
+    );
+    assert_eq!(
+        actor.await.unwrap(),
+        RuntimeExitDisposition::FatalLocalAuthorityLoss
+    );
+    manager.runtimes.write().await.remove("ordinary-batch");
+}
