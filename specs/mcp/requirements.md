@@ -527,11 +527,30 @@ or failed (with the error), via
 
 While automatic recovery is active, status SHALL identify connection recovery,
 its most recent failure and next scheduled retry time
-when waiting. A pending authorization URL SHALL appear only for an active owned
-authorization flow. A transient connection failure SHALL NOT be presented as a
-request to sign in. Successful recovery SHALL clear its failure and retry status.
-These diagnostics SHALL NOT expose credentials, session identifiers or raw
-authorization headers, and SHALL NOT require persisted retry history.
+when waiting. A pending authorization URL SHALL appear only in the intended
+structured status field for an active owned authorization flow. Authorization
+URLs and their embedded state, authorization codes, PKCE verifiers, access or
+refresh tokens SHALL NOT appear in logs, error strings, model-visible tool
+output or diagnostic text. A transient connection failure SHALL NOT be presented
+as a request to sign in. Successful recovery SHALL clear its failure and retry
+status. These diagnostics SHALL NOT expose credentials, session identifiers or
+raw authorization headers, and SHALL NOT require persisted retry history.
+
+A direct owner-authenticated request MAY use the exact query
+`GET /api/mcp/status?ember_grant=<URL-encoded-native-server-name>` to inspect one
+native user HTTP OAuth slot for Ember's explicit pinning workflow in
+[REQ-CEXT-010](../coordinator-extensions/requirements.md). This branch SHALL
+require a same-host, direct, non-forwarded request in addition to owner
+authentication, reject empty, invalid or ambiguous inspection queries, and
+return `Cache-Control: no-store`. An eligible slot SHALL return only
+`{"status":"review_required","grant_id":"<opaque non-secret grant ID>"}`;
+otherwise it SHALL return `{"status":"not_eligible","reason":"<bounded reason>"}`.
+It SHALL NOT return the authorization URL, tokens, client secrets, account data,
+endpoint or scopes. This is metadata-only inspection, not account attestation or
+approval; it SHALL NOT require a configured or running MCP broker. Requests
+without this query SHALL retain the ordinary MCP status projection, and the
+existing broker inspection projection SHALL remain unchanged. Captured request
+URLs SHALL redact the `ember_grant` value.
 
 **Rationale:** A server blocked on authorization must be distinguishable from
 one that failed to connect and from one that is healthy. The authorization URL

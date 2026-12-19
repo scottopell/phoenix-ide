@@ -1324,6 +1324,17 @@ invariant SchemaBoundInvocationsCannotRetarget {
     -- Callers without a schema retain their own invocation contracts.
 }
 
+invariant NativeOAuthInvocationKeepsItsGrantAndServingConnection {
+    -- Ember's explicit native-user reference is bound at advertisement to the
+    -- serving incarnation and epoch, exact slot, endpoint, tool schema and
+    -- saved grant. A still-eligible saved grant must match the installed bearer;
+    -- an unbound or stale selection cannot rediscover a replacement for dispatch.
+    -- Use the matching bearer on that exact HTTP endpoint without redirects or
+    -- replay. A pending authorization, observed bearer rejection, source
+    -- substitution or grant removal/replacement makes the reference unavailable.
+    -- Same-grant refresh does not change the operator's pin.
+}
+
 ------------------------------------------------------------
 -- Deferred
 ------------------------------------------------------------

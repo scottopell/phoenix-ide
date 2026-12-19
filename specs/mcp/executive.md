@@ -50,6 +50,17 @@ exact URI matching at registration and code exchange, the Slack port shape, and
 occupied-port failure.
 Live Snowflake sign-in and token renewal remain unverified.
 
+## Native OAuth grant inspection and Ember references
+
+The owner-only same-host `ember_grant` status selector inspects an exact
+native-user HTTP OAuth slot without involving Ember activation or the broker.
+`eligible_mcp_oauth_grant_id` reads only the saved grant ID and evaluates
+eligibility in SQL. The manager also checks source provenance, pending state and
+the grant of the installed OAuth bearer, then repeats the binding checks at
+catalog and dispatch boundaries. See the [operator procedure](../coordinator-extensions/executive.md#ember-native-http-oauth-reference).
+The existing ordinary and broker status projections remain distinct. This is
+not a live provider account or interoperability check.
+
 ## Automatic HTTP recovery implementation
 
 ADR-240 is accepted following the owner's simplification decision. Local transport

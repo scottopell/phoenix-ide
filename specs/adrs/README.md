@@ -31,6 +31,13 @@ Strict local-only selection of Kache v1.2.2 on macOS arm64 and Linux x86_64 is g
 
 A Coordinator reads and decides a conversation's pending plan, and answers a watched question on a saved peer, through guarded typed actions bound to the exact occurrence, attributed to the Coordinator, with durable retry claims: [373](373_coordinators-review-task-proposals-through-guarded-inspect-and-decide-actions.md), implementing REQ-TAT-001–007, REQ-BW-001–005 and REQ-FED-031.
 
+Ember's exact, operator-pinned reference to a native-user HTTP OAuth MCP
+connection and its metadata-only same-host grant inspection are governed by
+[ADR-385](385_ember-may-reference-a-pinned-native-user-oauth-mcp.md), qualifying
+ADR-377's blanket exclusion of native OAuth from the Coordinator surface, not
+the restriction on extension-defined OAuth servers. The broker contract
+in ADR-383 remains unchanged.
+
 ## Numbering and validation
 
 ADRs use unique three-digit numeric IDs in `NNN_<slug>.md` filenames. The
@@ -53,6 +60,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
+| [385](385_ember-may-reference-a-pinned-native-user-oauth-mcp.md) | Ember may reference a pinned native-user OAuth MCP connection | Accepted; qualifies ADR-377's Coordinator-surface exclusion | REQ-CEXT-007/010, REQ-MCP-013 |
 | [381](381_named-coordinators-use-owner-chat-and-product-bound-tools.md) | Named Coordinators use owner chat and product-bound tools | Accepted | REQ-NCO-001–004, REQ-API-001/004/030/036/037, REQ-AUTH-001/004/005, REQ-BED-020/021, REQ-CEXT-003/006/008/009, REQ-GR-006/012/016–018, REQ-FED-005, REQ-MCP-014 |
 | [379](379_native-launchd-restart-command-in-the-installed-executable.md) | Restart the launchd production service from a native command of the installed executable | Accepted; supersedes the helper location in ADR-050 | REQ-LDD-004, REQ-LDD-014 through REQ-LDD-016, REQ-LDD-036; `RestartTransaction` |
 | [378](378_qualify-astra-lineage-for-parallel-work.md) | Qualify the GPT Astra lineage for parallel Work | Accepted; partially supersedes ADR-060 and ADR-365 | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |

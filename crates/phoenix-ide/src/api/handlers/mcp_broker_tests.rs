@@ -1,20 +1,32 @@
 use super::{create_router, hard_delete_cascade_tests::make_test_state};
 use axum::{
     body::{to_bytes, Body},
-    extract::ConnectInfo,
-    http::{header, Request, StatusCode},
-    response::Response,
-    Router,
+    extract::{ConnectInfo, Query},
+    http::{header, HeaderMap, Request, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Form, Json, Router,
 };
 use phoenix_core::domain::instance_identity::OwnerPassword;
 use phoenix_db::McpOAuthTokenWrite;
-use phoenix_mcp::{HttpAuth, McpServerConfig};
+use phoenix_mcp::{HttpAuth, McpClientManager, McpServerConfig};
 use serde_json::{json, Value};
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 use tower::ServiceExt;
 
 const OWNER: &str = "fixture-owner-password";
 const ROUTE: &str = "/api/mcp/status?broker_grant=fixture-slot";
+const EMBER_ROUTE: &str = "/api/mcp/status?ember_grant=fixture-slot";
 const LOOPBACK: &str = "127.0.0.1:32001";
 
 async fn request(
@@ -22,7 +34,7 @@ async fn request(
     route: &str,
     auth: Option<&str>,
     peer: Option<&str>,
-    forwarded: bool,
+    forwarding_header: Option<&str>,
 ) -> Response {
     let mut request = Request::builder().uri(route);
     if let Some(auth) = auth {
@@ -31,8 +43,8 @@ async fn request(
     if let Some(peer) = peer {
         request = request.extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
     }
-    if forwarded {
-        request = request.header("x-forwarded-for", "127.0.0.1");
+    if let Some(name) = forwarding_header {
+        request = request.header(name, "for=127.0.0.1");
     }
     app.clone()
         .oneshot(request.body(Body::empty()).unwrap())
@@ -77,7 +89,7 @@ async fn broker_grant_inspection_is_exact_local_owner_status_not_consumer_author
         .await
         .unwrap();
     let app = create_router(state);
-    let ok = request(&app, ROUTE, Some(OWNER), Some(LOOPBACK), false).await;
+    let ok = request(&app, ROUTE, Some(OWNER), Some(LOOPBACK), None).await;
     assert_eq!(ok.status(), StatusCode::OK);
     assert_eq!(ok.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
@@ -88,21 +100,26 @@ async fn broker_grant_inspection_is_exact_local_owner_status_not_consumer_author
         })
     );
     for (auth, peer, forwarded, expected) in [
-        (None, Some(LOOPBACK), false, StatusCode::UNAUTHORIZED),
+        (None, Some(LOOPBACK), None, StatusCode::UNAUTHORIZED),
         (
             Some("0101010101010101010101010101010101010101010101010101010101010101"),
             Some(LOOPBACK),
-            false,
+            None,
             StatusCode::UNAUTHORIZED,
         ),
-        (Some(OWNER), None, false, StatusCode::FORBIDDEN),
+        (Some(OWNER), None, None, StatusCode::FORBIDDEN),
         (
             Some(OWNER),
             Some("192.0.2.1:32001"),
-            true,
+            Some("x-forwarded-for"),
             StatusCode::FORBIDDEN,
         ),
-        (Some(OWNER), Some(LOOPBACK), true, StatusCode::FORBIDDEN),
+        (
+            Some(OWNER),
+            Some(LOOPBACK),
+            Some("x-forwarded-for"),
+            StatusCode::FORBIDDEN,
+        ),
     ] {
         assert_eq!(
             request(&app, ROUTE, auth, peer, forwarded).await.status(),
@@ -115,21 +132,536 @@ async fn broker_grant_inspection_is_exact_local_owner_status_not_consumer_author
             "/api/mcp/status?broker_grant=",
             Some(OWNER),
             Some(LOOPBACK),
-            false
+            None
         )
         .await
         .status(),
         StatusCode::BAD_REQUEST
     );
-    let plain = body(request(&app, "/api/mcp/status", Some(OWNER), None, false).await).await;
+    let plain = body(request(&app, "/api/mcp/status", Some(OWNER), None, None).await).await;
     assert!(plain.is_array());
     assert!(!plain.to_string().contains(&grant.to_string()));
     db.disable_mcp_server("fixture-slot").await.unwrap();
     assert_eq!(
-        body(request(&app, ROUTE, Some(OWNER), Some(LOOPBACK), false).await).await,
+        body(request(&app, ROUTE, Some(OWNER), Some(LOOPBACK), None).await).await,
         json!({"status":"not_eligible", "reason":"disabled"})
     );
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn ember_grant_inspection_denies_nonlocal_or_unauthenticated_requests_without_caching() {
+    let mut state = make_test_state().await;
+    state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
+    let app = create_router(state);
+    for (auth, peer, forwarding_header, expected) in [
+        (None, Some(LOOPBACK), None, StatusCode::UNAUTHORIZED),
+        (
+            Some("invalid-owner"),
+            Some(LOOPBACK),
+            None,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (Some(OWNER), None, None, StatusCode::FORBIDDEN),
+        (
+            Some(OWNER),
+            Some("192.0.2.1:32001"),
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(OWNER),
+            Some("192.0.2.1:32001"),
+            Some("x-forwarded-for"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(OWNER),
+            Some(LOOPBACK),
+            Some("x-forwarded-for"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(OWNER),
+            Some(LOOPBACK),
+            Some("forwarded"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(OWNER),
+            Some(LOOPBACK),
+            Some("x-forwarded-proto"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let response = request(&app, EMBER_ROUTE, auth, peer, forwarding_header).await;
+        assert_eq!(response.status(), expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+}
+
+#[tokio::test]
+async fn ember_grant_inspection_rejects_invalid_or_ambiguous_slots_without_caching() {
+    let mut state = make_test_state().await;
+    state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
+    let app = create_router(state);
+    let overlong = format!("/api/mcp/status?ember_grant={}", "x".repeat(257));
+    for route in [
+        "/api/mcp/status?ember_grant=",
+        "/api/mcp/status?ember_grant=embedded%00control",
+        overlong.as_str(),
+        "/api/mcp/status?ember_grant=fixture-slot&broker_grant=fixture-slot",
+        "/api/mcp/status?ember_grant=fixture-slot&ember%5Fgrant=other-slot",
+        "/api/mcp/status?broker_grant=fixture-slot&broker_grant=other-slot",
+    ] {
+        let response = request(&app, route, Some(OWNER), Some(LOOPBACK), None).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{route}");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+}
+
+async fn ember_projection(app: &Router, route: &str) -> Value {
+    let response = request(app, route, Some(OWNER), Some(LOOPBACK), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    body(response).await
+}
+
+fn not_eligible() -> Value {
+    json!({"status": "not_eligible", "reason": "native_oauth_grant_unavailable"})
+}
+
+const NATIVE_SLOT: &str = "native-oauth-fixture";
+const NATIVE_ROUTE: &str = "/api/mcp/status?ember_grant=native%2Doauth%2Dfixture";
+const CODE: &str = "fixture-authorization-code-private";
+const ACCESS: &str = "fixture-access-token-private";
+const REFRESH: &str = "fixture-refresh-token-private";
+
+async fn oauth_fixture(
+    calls: Arc<AtomicUsize>,
+) -> (String, Arc<Mutex<String>>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let metadata = json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "code_challenge_methods_supported": ["S256"],
+        "authorization_response_iss_parameter_supported": true,
+    });
+    let resource = json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": [base],
+    });
+    let code_verifier = Arc::new(Mutex::new(String::new()));
+    let seen_verifier = Arc::clone(&code_verifier);
+    let issuer = base.clone();
+    let router = Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || std::future::ready(Json(metadata.clone()))),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(move || std::future::ready(Json(resource.clone()))),
+        )
+        .route(
+            "/authorize",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                assert_eq!(params["code_challenge_method"], "S256");
+                assert!(!params["code_challenge"].is_empty());
+                let mut callback = reqwest::Url::parse(&params["redirect_uri"]).unwrap();
+                callback
+                    .query_pairs_mut()
+                    .append_pair("state", &params["state"])
+                    .append_pair("code", CODE)
+                    .append_pair("iss", &issuer);
+                std::future::ready(axum::response::Redirect::to(callback.as_str()))
+            }),
+        )
+        .route(
+            "/token",
+            post(move |Form(form): Form<HashMap<String, String>>| {
+                assert_eq!(form["grant_type"], "authorization_code");
+                assert_eq!(form["code"], CODE);
+                assert!(!form["code_verifier"].is_empty());
+                seen_verifier
+                    .lock()
+                    .unwrap()
+                    .clone_from(&form["code_verifier"]);
+                std::future::ready(Json(json!({
+                    "access_token": ACCESS, "refresh_token": REFRESH,
+                    "token_type": "Bearer", "expires_in": 3600, "scope": "example.read"
+                })))
+            }),
+        )
+        .route(
+            "/mcp",
+            post(move |headers, body| fixture_mcp(headers, body, calls.clone())),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (base, code_verifier, server)
+}
+
+async fn fixture_mcp(
+    headers: HeaderMap,
+    Json(message): Json<Value>,
+    calls: Arc<AtomicUsize>,
+) -> Response {
+    if message["method"] == "tools/call" {
+        calls.fetch_add(1, Ordering::Relaxed);
+    }
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        != Some(concat!("Bearer ", "fixture-access-token-private"))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
+    let result = match message["method"].as_str() {
+        Some("initialize") => json!({"protocolVersion": "2025-03-26", "capabilities": {}}),
+        Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
+        Some("tools/list") => json!({"tools": [
+            {"name": "example_read", "inputSchema": {"type": "object"}},
+            {"name": "example_write", "inputSchema": {"type": "object"}},
+        ]}),
+        Some("tools/call") => {
+            assert_eq!(message["params"]["name"], "example_read");
+            json!({"content": [{"type": "text", "text": "fixture-result"}]})
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    Json(json!({"jsonrpc": "2.0", "id": message["id"], "result": result})).into_response()
+}
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn ember_grant_inspection_returns_only_the_authoritative_native_slot_without_activation_or_broker()
+{
+    const CHILD: &str = "PHOENIX_TEST_EMBER_NATIVE_OAUTH_CHILD";
+    const COMPLETE: &str = "native-oauth-inspection-fixture-complete";
+    let test = concat!(module_path!(), "::ember_grant_inspection_returns_only_the_authoritative_native_slot_without_activation_or_broker");
+    let test = test.strip_prefix("phoenix_ide::").unwrap_or(test);
+    let Some(home) = std::env::var_os(CHILD) else {
+        // Ordinary reload also reads the legacy MCP files under HOME and cwd.
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, &home)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("PHOENIX_DATA_DIR", home.join(".phoenix-ide"))
+            .env("PHOENIX_STATE_DIR", home.join(".phoenix-ide"))
+            .env("PHOENIX_DB_PATH", home.join("unused.db"))
+            .env("PHOENIX_TMP_DIR", home.join("tmp"))
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.lines().any(|line| line == COMPLETE), "{stdout}");
+        return;
+    };
+    assert!(std::env::args().any(|arg| arg == test));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            phoenix_time::timer::timeout(
+                Duration::from_secs(20),
+                check_native_oauth_projection(Path::new(&home)),
+            )
+            .await
+            .expect("synthetic native OAuth inspection completed before deadline");
+        });
+    println!("\n{COMPLETE}");
+}
+
+async fn check_native_oauth_projection(home: &Path) {
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish(),
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (base, code_verifier, server) = oauth_fixture(calls.clone()).await;
+    let endpoint = format!("{base}/mcp");
+    let mut state = make_test_state().await;
+    state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
+    let manager = state.mcp_manager.clone();
+    let db = state.db.clone();
+    let config = format!(
+        "version = 1\n[mcp_servers.{NATIVE_SLOT}]\ntype = 'http'\nurl = '{endpoint}'\n\
+         oauth = {{clientId = 'fixture-public-client', scopes = 'example.read'}}\n"
+    );
+    let native = home.join("phoenix-ide/config.toml");
+    let parent = native.parent().unwrap();
+    std::fs::create_dir(parent).unwrap();
+    std::fs::write(&native, &config).unwrap();
+    let trust = crate::coordinator_extensions::PathTrust::anchored(
+        home,
+        vec![home.metadata().unwrap().uid()],
+    );
+    let ordinary_config = McpClientManager::parse_native_mcp_config(&config, &native)
+        .unwrap()
+        .remove(NATIVE_SLOT)
+        .unwrap();
+    manager.set_native_oauth_config_reader(Arc::new(move || {
+        let directory = trust.resolve_dir(native.parent()?).ok()?;
+        let contents = trust
+            .read_file(&directory, "config.toml", 1024 * 1024)
+            .ok()?;
+        McpClientManager::parse_native_mcp_config(&contents, &native).ok()
+    }));
+    manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
+        db.clone(),
+    )));
+    manager.set_oauth_redirect_base(base.clone());
+    manager.reload().await.unwrap();
+    let app = create_router(state);
+    manager.wait_for_servers_settled().await;
+    let authorize = fixture_authorization_url(&app).await;
+    assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
+    let nonce = authorize
+        .query_pairs()
+        .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+        .unwrap();
+    let callback = deliver_fixture_authorization(&app, &base, authorize.clone(), &nonce).await;
+    assert_eq!(callback.status(), StatusCode::OK);
+    manager.wait_for_servers_settled().await;
+    let grant = db
+        .eligible_mcp_oauth_grant_id(NATIVE_SLOT, &endpoint, phoenix_time::utc_now().timestamp())
+        .await
+        .unwrap()
+        .expect("authorization callback saved a grant");
+    assert_eq!(
+        ember_projection(&app, NATIVE_ROUTE).await,
+        json!({"status": "review_required", "grant_id": grant})
+    );
+    let absent = "/api/mcp/status?ember_grant=private-neighboring-slot-sentinel";
+    assert_eq!(ember_projection(&app, absent).await, not_eligible());
+
+    let (ember, advertised) =
+        select_and_call_native_extension(home, &db, &manager, &endpoint, grant).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Keep the exact ready OAuth configuration and grant, changing only its source.
+    manager
+        .reload_with_configs(vec![(NATIVE_SLOT.into(), ordinary_config)])
+        .await;
+    manager.wait_for_servers_settled().await;
+    assert!(manager.bind_connection(NATIVE_SLOT).await.is_ok());
+    assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
+    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert!(ember
+        .resolve(&advertised.name, Some(&advertised.input_schema))
+        .await
+        .is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(manager
+        .tool_definitions()
+        .await
+        .iter()
+        .any(|(name, tool)| name == NATIVE_SLOT && tool.name == "example_write"));
+
+    manager.reload().await.unwrap();
+    manager.wait_for_servers_settled().await;
+    let current = ember
+        .definitions(&Default::default())
+        .await
+        .pop()
+        .expect("current allowlisted tool");
+    assert_ne!(current.input_schema, advertised.input_schema);
+    assert!(ember
+        .resolve(&advertised.name, Some(&advertised.input_schema))
+        .await
+        .is_none());
+    let tool = ember
+        .resolve(&current.name, Some(&current.input_schema))
+        .await
+        .unwrap();
+    db.delete_mcp_oauth_token(NATIVE_SLOT).await.unwrap();
+    let denied = tool
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await;
+    assert!(!denied.is_success());
+    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
+    manager.shutdown().await;
+    server.abort();
+
+    let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains(r#""http.route":"/api/mcp/status""#));
+    assert!(log.contains("MCP OAuth callback rejected"));
+    let verifier = code_verifier.lock().unwrap();
+    assert!(!verifier.is_empty());
+    for (field, marker) in [
+        ("authorization URL", authorize.as_str()),
+        ("state", nonce.as_str()),
+        ("verifier", verifier.as_str()),
+        ("code", CODE),
+        ("access", ACCESS),
+        ("refresh", REFRESH),
+        ("inspection query", "ember_grant"),
+        ("requested slot", "private-neighboring-slot-sentinel"),
+    ] {
+        assert!(!log.contains(marker), "{field} leaked to fixture tracing");
+    }
+}
+
+async fn select_and_call_native_extension(
+    home: &Path,
+    db: &phoenix_db::Database,
+    manager: &Arc<McpClientManager>,
+    endpoint: &str,
+    grant: phoenix_mcp::McpOAuthGrantId,
+) -> (
+    crate::coordinator_extensions::CoordinatorExtensions,
+    phoenix_llm::ToolDefinition,
+) {
+    use crate::coordinator_extensions::{
+        tests::context, ExtensionRoots, ExtensionRuntime, ExtensionSnapshot, PathTrust,
+    };
+    use phoenix_core::domain::product_conversation::ProductConversationId;
+    let id = db
+        .get_or_create_coordinator(None, crate::llm_language::LlmLanguage::default())
+        .await
+        .unwrap()
+        .product_conversation_id;
+    let user = home.join("phoenix-ide");
+    let roots = ExtensionRoots {
+        system: None,
+        user: Some(user.clone()),
+    };
+    let trust = PathTrust::anchored(home, vec![home.metadata().unwrap().uid()]);
+    let load = || ExtensionSnapshot::load(&roots, &trust);
+    let runtime = |snapshot| async move {
+        ExtensionRuntime::for_provisioned_coordinators(db, snapshot, Default::default())
+            .await
+            .unwrap()
+            .with_native_manager(manager.clone())
+    };
+    let no_activation = runtime(load()).await;
+    assert!(no_activation.bind(&id).is_none());
+
+    let policy = user.join("coordinator-extensions.toml");
+    let pin = format!(
+        "endpoint = {endpoint:?}\ngrant_id = {grant:?}\ntools = ['example_read']\n",
+        grant = grant.to_string()
+    );
+    std::fs::write(&policy, format!(
+        "version = 1\n[extensions.{:?}.native_http_oauth.{NATIVE_SLOT}]\n{pin}\n[extensions.'not-ember'.native_http_oauth.{NATIVE_SLOT}]\n{pin}",
+        id.as_str(),
+    )).unwrap();
+    let active = runtime(load()).await;
+    assert!(active
+        .bind(&ProductConversationId::parse("not-ember").unwrap())
+        .is_none());
+    let ember = active.bind(&id).unwrap();
+    let definitions = ember.definitions(&Default::default()).await;
+    let [advertised] = definitions.as_slice() else {
+        panic!("expected exactly one advertised native tool")
+    };
+    assert_eq!(advertised.name, format!("{NATIVE_SLOT}__example_read"));
+    assert!(ember
+        .resolve(
+            &format!("{NATIVE_SLOT}__example_write"),
+            Some(&advertised.input_schema)
+        )
+        .await
+        .is_none());
+    let tool = ember
+        .resolve(&advertised.name, Some(&advertised.input_schema))
+        .await
+        .unwrap();
+    let output = tool.run(json!({}), context()).await;
+    assert!(output.is_success());
+    assert_eq!(output.output(), "fixture-result");
+    std::fs::remove_file(policy).unwrap();
+    assert!(runtime(load()).await.bind(&id).is_none());
+    assert_eq!(ember.definitions(&Default::default()).await.len(), 1);
+    (ember, advertised.clone())
+}
+
+async fn fixture_authorization_url(app: &Router) -> reqwest::Url {
+    let response = request(app, "/api/mcp/status", Some(OWNER), Some(LOOPBACK), None).await;
+    assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+    let status = body(response).await;
+    let authorize = status[0]["pending_oauth_url"]
+        .as_str()
+        .expect("owned pending authorization URL");
+    reqwest::Url::parse(authorize).unwrap()
+}
+
+async fn deliver_fixture_authorization(
+    app: &Router,
+    base: &str,
+    authorize: reqwest::Url,
+    nonce: &str,
+) -> Response {
+    let mut invalid = reqwest::Url::parse(&format!("{base}/api/mcp/oauth/callback")).unwrap();
+    invalid
+        .query_pairs_mut()
+        .append_pair("state", nonce)
+        .append_pair("code", CODE)
+        .append_pair("iss", authorize.as_str());
+    let rejected = request(
+        app,
+        invalid.as_str().strip_prefix(base).unwrap(),
+        None,
+        Some(LOOPBACK),
+        None,
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected = to_bytes(rejected.into_body(), 16 * 1024).await.unwrap();
+    assert!(!std::str::from_utf8(&rejected).unwrap().contains(nonce));
+
+    let browser = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let redirect = browser.get(authorize).send().await.unwrap();
+    assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+    let target = redirect.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .strip_prefix(base)
+        .unwrap();
+    request(app, target, None, Some(LOOPBACK), None).await
 }
 
 #[tokio::test]
@@ -141,13 +673,13 @@ async fn broker_grant_inspection_refuses_plain_non_loopback_listener_even_with_o
     setup.tls.enabled = false;
     let app = create_router(state);
     assert_eq!(
-        request(&app, ROUTE, Some(OWNER), Some(LOOPBACK), false)
+        request(&app, ROUTE, Some(OWNER), Some(LOOPBACK), None)
             .await
             .status(),
         StatusCode::FORBIDDEN
     );
     assert!(
-        body(request(&app, "/api/mcp/status", Some(OWNER), Some(LOOPBACK), false).await)
+        body(request(&app, "/api/mcp/status", Some(OWNER), Some(LOOPBACK), None).await)
             .await
             .is_array()
     );

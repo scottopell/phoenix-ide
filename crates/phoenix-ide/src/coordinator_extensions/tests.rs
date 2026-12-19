@@ -153,7 +153,7 @@ fn id(value: &str) -> ProductConversationId {
     ProductConversationId::parse(value).unwrap()
 }
 
-fn context() -> ToolContext {
+pub(crate) fn context() -> ToolContext {
     struct Offline;
     impl phoenix_core::llm_service::LlmSelector for Offline {
         fn get(&self, _: &str) -> Option<Arc<dyn phoenix_core::llm_service::CompletionService>> {
@@ -258,6 +258,26 @@ async fn echo_schema(executor: &ToolRegistryExecutor) -> Value {
 
 fn runtime_for(snapshot: ExtensionSnapshot) -> Arc<ExtensionRuntime> {
     ExtensionRuntime::new(snapshot)
+}
+
+#[test]
+fn native_oauth_tool_namespace_is_exactly_the_pinned_allowlist_and_identity() {
+    let f = Fixture::new();
+    f.policy_file(
+        &f.user,
+        r#"version = 1
+[extensions."ember".native_http_oauth.mail]
+endpoint = "https://oauth.example/mcp"
+grant_id = "00000000-0000-0000-0000-000000000001"
+tools = ["read"]
+"#,
+    );
+    let runtime = runtime_for(f.snapshot());
+    let ember = runtime.bind(&id("ember")).expect("pinned Ember policy");
+    assert!(ember.runs_concurrently("mail__read"));
+    assert!(!ember.runs_concurrently("mail__write"));
+    assert!(!ember.runs_concurrently("other__read"));
+    assert!(runtime.bind(&id("different-identity")).is_none());
 }
 
 #[tokio::test]

@@ -8,7 +8,10 @@
 //! them. Unlike stdio, requests are not serialized: each POST is an
 //! independent HTTP exchange correlated by the JSON-RPC id.
 
-use crate::{HttpAuth, McpTransport, ServerMessageSink, SharedBearer, StaticCred, TransportError};
+use crate::{
+    HttpAuth, McpTransport, NativeDispatchGuard, ServerMessageSink, SharedBearer, StaticCred,
+    TransportError,
+};
 use async_trait::async_trait;
 use futures::StreamExt;
 use phoenix_core::sse_lines::{LineSplitter, SseLimitExceeded};
@@ -92,6 +95,7 @@ pub(crate) fn match_reply(message: &Value, id: u64) -> ReplyMatch {
 pub struct HttpTransport {
     name: String,
     client: reqwest::Client,
+    exact_endpoint_client: reqwest::Client,
     url: String,
     /// Generic per-request headers plus any static auth credential, resolved
     /// once from config and attached to every request (REQ-MCP-008).
@@ -141,9 +145,17 @@ impl HttpTransport {
             .build()
             .map_err(|e| format!("MCP server '{name}': failed to build HTTP client: {e}"))?;
 
+        let exact_endpoint_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|e| {
+                format!("MCP server '{name}': failed to build exact-endpoint HTTP client: {e}")
+            })?;
         Ok(Self {
             name: name.to_string(),
             client,
+            exact_endpoint_client,
             url: url.to_string(),
             base_headers,
             session_id: std::sync::Mutex::new(None),
@@ -196,15 +208,24 @@ impl HttpTransport {
     /// the session id this request carries: concurrent requests classify a
     /// later 404 against what *they* sent, not the shared state, which
     /// another request's recovery may have changed meanwhile.
-    fn post(&self, timeout: Duration) -> (reqwest::RequestBuilder, Option<String>) {
+    fn post_with_bearer(
+        &self,
+        client: &reqwest::Client,
+        timeout: Duration,
+        bearer: Option<HeaderValue>,
+    ) -> (reqwest::RequestBuilder, Option<String>) {
         let session_id = self.session_id.lock().unwrap().clone();
         let builder = with_session_headers(
-            streamable_post(&self.client, &self.url, timeout, self.base_headers.clone()),
-            self.bearer_header(),
+            streamable_post(client, &self.url, timeout, self.base_headers.clone()),
+            bearer,
             session_id.as_deref(),
             self.protocol_version.lock().unwrap().as_deref(),
         );
         (builder, session_id)
+    }
+
+    fn post(&self, timeout: Duration) -> (reqwest::RequestBuilder, Option<String>) {
+        self.post_with_bearer(&self.client, timeout, self.bearer_header())
     }
 
     /// Classify an HTTP status into a `TransportError`, or pass a success
@@ -360,7 +381,9 @@ impl Drop for HttpTransport {
 /// server-initiated GET stream so both attach the live, rotated token.
 fn bearer_header(oauth_bearer: Option<&SharedBearer>) -> Option<HeaderValue> {
     let token = oauth_bearer?.read().unwrap().clone()?;
-    HeaderValue::from_str(&format!("Bearer {token}")).ok()
+    let mut header = HeaderValue::from_str(&format!("Bearer {}", token.access_token)).ok()?;
+    header.set_sensitive(true);
+    Some(header)
 }
 
 /// Whether a response is framed as a server-sent-event stream.
@@ -461,11 +484,17 @@ impl HttpTransport {
         params: Value,
         timeout: Duration,
         sink: &dyn ServerMessageSink,
+        bound_bearer: Option<HeaderValue>,
     ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json_rpc_request(id, method, params);
 
-        let (builder, sent_session_id) = self.post(timeout);
+        let (builder, sent_session_id) = match bound_bearer {
+            Some(header) => {
+                self.post_with_bearer(&self.exact_endpoint_client, timeout, Some(header))
+            }
+            None => self.post(timeout),
+        };
         let response = builder
             .json(&body)
             .send()
@@ -574,8 +603,58 @@ impl McpTransport for HttpTransport {
         timeout: Duration,
         sink: &dyn ServerMessageSink,
     ) -> Result<Value, TransportError> {
-        self.while_active(self.request_active(method, params, timeout, sink))
+        self.while_active(self.request_active(method, params, timeout, sink, None))
             .await
+    }
+
+    async fn request_bound(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        sink: &dyn ServerMessageSink,
+        guard: &NativeDispatchGuard,
+    ) -> Result<Value, TransportError> {
+        self.while_active(async {
+            if !guard.is_current().await {
+                return Err(TransportError::NotDispatched(
+                    "native MCP dispatch authorization is no longer current".into(),
+                ));
+            }
+            let bearer = self
+                .oauth_bearer
+                .as_ref()
+                .and_then(|bearer| bearer.read().unwrap().clone())
+                .filter(|bearer| bearer.grant_id == guard.grant_id() && !bearer.rejected);
+            let Some(bearer) = bearer else {
+                return Err(TransportError::NotDispatched(
+                    "native MCP bearer does not match the authorized grant".into(),
+                ));
+            };
+            let mut header = HeaderValue::from_str(&format!("Bearer {}", bearer.access_token))
+                .map_err(|_| {
+                    TransportError::NotDispatched(
+                        "native MCP bearer cannot be encoded as an HTTP header".into(),
+                    )
+                })?;
+            header.set_sensitive(true);
+            let result = self
+                .request_active(method, params, timeout, sink, Some(header))
+                .await;
+            if matches!(&result, Err(TransportError::Unauthorized { .. })) {
+                if let Some(shared) = &self.oauth_bearer {
+                    let mut installed = shared.write().unwrap();
+                    if installed.as_ref() == Some(&bearer) {
+                        installed
+                            .as_mut()
+                            .expect("matched installed bearer")
+                            .rejected = true;
+                    }
+                }
+            }
+            result
+        })
+        .await
     }
 
     async fn notify(&self, notification: &Value) -> Result<(), TransportError> {
@@ -777,7 +856,7 @@ impl ServerStream {
                     productive: false,
                     reason,
                     retry_after: None,
-                }
+                };
             }
         };
         if let Some(outcome) = self.classify_stream_status(response.status()) {
@@ -1130,6 +1209,7 @@ impl SseFramer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OAuthBearer;
     use crate::{
         server_handle, McpClientManager, McpConnState, McpServerConfig, DEFAULT_TOOL_CALL_TIMEOUT,
     };
@@ -1665,6 +1745,119 @@ mod tests {
         .await
         .map_err(|failure| failure.message)
     }
+
+    #[tokio::test]
+    async fn request_bound_requires_current_guard_and_matching_grant_before_dispatch() {
+        let server = TestServer::start(vec![]).await;
+        let grant = crate::McpOAuthGrantId::generate();
+        let bearer: crate::SharedBearer = Arc::default();
+        *bearer.write().unwrap() = Some(OAuthBearer::new("access-token".into(), grant));
+        let transport = HttpTransport::connect(
+            "remote",
+            &server.url,
+            &HashMap::new(),
+            &HttpAuth::None,
+            bearer.clone(),
+            discard_sink(),
+        )
+        .unwrap();
+        let sink = discard_sink();
+        let timeout = Duration::from_secs(2);
+
+        let denied = NativeDispatchGuard {
+            grant,
+            verify: Arc::new(|| Box::pin(async { false })),
+        };
+        let error = transport
+            .request_bound(
+                "tools/list",
+                serde_json::json!({}),
+                timeout,
+                sink.as_ref(),
+                &denied,
+            )
+            .await
+            .expect_err("stale authorization must be rejected before dispatch");
+        assert!(matches!(error, TransportError::NotDispatched(_)));
+        assert!(server.requests.lock().unwrap().is_empty());
+
+        let other_grant = crate::McpOAuthGrantId::generate();
+        let mismatched = NativeDispatchGuard {
+            grant: other_grant,
+            verify: Arc::new(|| Box::pin(async { true })),
+        };
+        let error = transport
+            .request_bound(
+                "tools/list",
+                serde_json::json!({}),
+                timeout,
+                sink.as_ref(),
+                &mismatched,
+            )
+            .await
+            .expect_err("bearer from a different saved grant must not dispatch");
+        assert!(matches!(error, TransportError::NotDispatched(_)));
+        assert!(server.requests.lock().unwrap().is_empty());
+
+        server.push_responses(vec![echo_id_response(&serde_json::json!({"tools": []}))]);
+        let current = NativeDispatchGuard {
+            grant,
+            verify: Arc::new(|| Box::pin(async { true })),
+        };
+        let result = transport
+            .request_bound(
+                "tools/list",
+                serde_json::json!({}),
+                timeout,
+                sink.as_ref(),
+                &current,
+            )
+            .await
+            .expect("current matching grant is dispatched");
+        assert_eq!(result, serde_json::json!({"tools": []}));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].header("authorization"),
+            Some("Bearer access-token")
+        );
+        assert_eq!(requests[0].rpc_method(), "tools/list");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(500))]
+
+        #[test]
+        fn matches_model_under_any_chunking(
+            script in proptest::collection::vec(arb_line(), 0..24),
+            cuts in proptest::collection::vec(any::<prop::sample::Index>(), 0..12),
+        ) {
+            let r = render(&script);
+            let mut points: Vec<usize> =
+                cuts.iter().map(|i| i.index(r.bytes.len() + 1)).collect();
+            points.sort_unstable();
+            let mut chunks: Vec<&[u8]> = Vec::new();
+            let mut prev = 0;
+            for p in points {
+                chunks.push(&r.bytes[prev..p]);
+                prev = p;
+            }
+            chunks.push(&r.bytes[prev..]);
+            prop_assert_eq!(run(&chunks), (r.events, r.last_id, r.retry));
+        }
+
+        #[test]
+        fn byte_at_a_time_matches_model(script in proptest::collection::vec(arb_line(), 0..24)) {
+            let r = render(&script);
+            let chunks: Vec<&[u8]> = r.bytes.chunks(1).collect();
+            prop_assert_eq!(run(&chunks), (r.events, r.last_id, r.retry));
+        }
+    }
+}
+
+#[cfg(test)]
+mod sse_framer_limit_tests {
+    use super::*;
 
     #[tokio::test]
     async fn http_initialize_negotiates_session_and_protocol_version() {
@@ -3544,7 +3737,7 @@ mod tests {
             )])
             .await;
             let bearer: crate::SharedBearer = Arc::default();
-            *bearer.write().unwrap() = Some("expired".into());
+            *bearer.write().unwrap() = Some(OAuthBearer::for_test("expired"));
             let transport = Arc::new(
                 HttpTransport::connect(
                     "remote",
@@ -4013,6 +4206,10 @@ mod tests {
         // The authorization URL is structured state (REQ-MCP-013), carrying
         // PKCE, state, the resource indicator, and the registered client.
         let auth_url = pending_auth_url(&manager).await.expect("pending url");
+        assert!(
+            !err.contains(&auth_url),
+            "authorization URL must remain available as structured state, not in the error"
+        );
         let params = query_params(&auth_url);
         assert_eq!(
             params.get("response_type").map(String::as_str),
@@ -4755,7 +4952,10 @@ mod tests {
                 .await
         );
         let stale_config = http_config(&old.url, HttpAuth::None);
-        let stale_challenge = format!("Bearer error=\"insufficient_scope\", scope=\"mcp.old\", resource_metadata=\"{}/old-metadata\"", old.base());
+        let stale_challenge = format!(
+            "Bearer error=\"insufficient_scope\", scope=\"mcp.old\", resource_metadata=\"{}/old-metadata\"",
+            old.base()
+        );
         assert!(
             !handle
                 .retain_oauth_plan(
@@ -5094,7 +5294,10 @@ mod tests {
                     .call_tool("remote", "report", serde_json::json!({}))
                     .await
                     .unwrap_err();
-                assert!(error.contains("re-authorize at"), "{status}: {error}");
+                assert!(
+                    error.contains("re-authorize from MCP status"),
+                    "{status}: {error}"
+                );
                 assert!(manager
                     .oauth
                     .store()
@@ -5172,7 +5375,10 @@ mod tests {
                     token_response("at-3", Some("rt-3"), None),
                 ],
             );
-            let challenge = format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp.read\"", server.base());
+            let challenge = format!(
+                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp.read\"",
+                server.base()
+            );
             server.push_responses(vec![delete_ack()]);
             let outcome = manager
                 .refresh_authorized_server("remote", &handle, &permit, Some(&challenge))
@@ -5288,7 +5494,7 @@ mod tests {
             .call_tool("remote", "report", serde_json::json!({}))
             .await
             .expect_err("dead grant chain must surface");
-        assert!(err.contains("re-authorize at"), "got: {err}");
+        assert!(err.contains("re-authorize from MCP status"), "got: {err}");
 
         // TokenRefreshFailed: row discarded, server unauthorized with a fresh
         // flow surfaced (REQ-MCP-012), and the server left the map.
@@ -6665,7 +6871,7 @@ mod tests {
         let server = TestServer::start(handshake_responses("sess-1")).await;
         server.set_get_responses(vec![delayed(sse_response(": keepalive\n\n"), 30_000)]);
         let bearer: crate::SharedBearer = Arc::default();
-        *bearer.write().unwrap() = Some("expired".into());
+        *bearer.write().unwrap() = Some(OAuthBearer::for_test("expired"));
         let transport = Arc::new(
             HttpTransport::connect(
                 "remote",
@@ -6716,7 +6922,7 @@ mod tests {
         *server.routes.delete_bearer.lock().unwrap() = Some("Bearer fresh".into());
         server.push_responses(vec![delete_ack()]);
         assert!(handle
-            .finish_oauth_recovery(permit.epoch, "fresh".into())
+            .finish_oauth_recovery(permit.epoch, OAuthBearer::for_test("fresh"))
             .await
             .unwrap());
         assert!(transport.session_id.lock().unwrap().is_none());
@@ -7884,41 +8090,6 @@ mod sse_framer_model_tests {
         let events = chunks.iter().flat_map(|c| f.push_ok(c)).collect();
         (events, f.last_id().cloned(), f.retry())
     }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(500))]
-
-        #[test]
-        fn matches_model_under_any_chunking(
-            script in proptest::collection::vec(arb_line(), 0..24),
-            cuts in proptest::collection::vec(any::<prop::sample::Index>(), 0..12),
-        ) {
-            let r = render(&script);
-            let mut points: Vec<usize> =
-                cuts.iter().map(|i| i.index(r.bytes.len() + 1)).collect();
-            points.sort_unstable();
-            let mut chunks: Vec<&[u8]> = Vec::new();
-            let mut prev = 0;
-            for p in points {
-                chunks.push(&r.bytes[prev..p]);
-                prev = p;
-            }
-            chunks.push(&r.bytes[prev..]);
-            prop_assert_eq!(run(&chunks), (r.events, r.last_id, r.retry));
-        }
-
-        #[test]
-        fn byte_at_a_time_matches_model(script in proptest::collection::vec(arb_line(), 0..24)) {
-            let r = render(&script);
-            let chunks: Vec<&[u8]> = r.bytes.chunks(1).collect();
-            prop_assert_eq!(run(&chunks), (r.events, r.last_id, r.retry));
-        }
-    }
-}
-
-#[cfg(test)]
-mod sse_framer_limit_tests {
-    use super::*;
 
     #[test]
     fn oversized_line_fails_and_stays_failed() {

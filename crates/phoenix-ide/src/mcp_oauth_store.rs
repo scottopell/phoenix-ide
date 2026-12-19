@@ -141,6 +141,17 @@ impl OAuthStore for DbOAuthStore {
         }))
     }
 
+    async fn eligible_grant_id(
+        &self,
+        server_name: &str,
+        resource: &str,
+    ) -> Result<Option<McpOAuthGrantId>, String> {
+        self.db
+            .eligible_mcp_oauth_grant_id(server_name, resource, phoenix_time::utc_now().timestamp())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn replace_token(&self, record: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
         self.db
             .replace_mcp_oauth_token(&token_write(record))

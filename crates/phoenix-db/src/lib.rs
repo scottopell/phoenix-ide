@@ -4388,6 +4388,37 @@ impl Database {
         Ok(changed.rows_affected() == 1)
     }
 
+    /// Return a grant ID only when its metadata is suitable for this exact resource.
+    /// No credential columns are selected.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn eligible_mcp_oauth_grant_id(
+        &self,
+        server_name: &str,
+        resource_uri: &str,
+        now: i64,
+    ) -> DbResult<Option<McpOAuthGrantId>> {
+        let grant_id: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT grant_id FROM mcp_oauth_tokens
+             WHERE server_name = ?1 AND resource_uri = ?2
+                 AND NOT EXISTS (
+                     SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1
+                 )
+                 AND (expires_at > ?3 OR refresh_token IS NOT NULL)",
+        )
+        .bind(server_name)
+        .bind(resource_uri)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        grant_id
+            .map(|bytes| decode_mcp_oauth_grant_id(&bytes))
+            .transpose()
+            .map_err(Into::into)
+    }
+
     /// Get the saved access bearer and its metadata, without refresh or client credentials.
     /// Disable and removal checks use the same `SQLite` snapshot as the bearer.
     ///

@@ -20,11 +20,14 @@ existing user configuration directory (`$XDG_CONFIG_HOME/phoenix-ide/`, else
 Each root MAY contain `coordinator-extensions.toml` and
 `coordinator-skills/<name>/SKILL.md`.
 
-THE SYSTEM SHALL NOT read project, worktree, working-directory or
-ordinary-conversation sources for a Coordinator extension, including
+THE SYSTEM SHALL NOT load project, worktree, working-directory or
+ordinary-conversation definitions as Coordinator extensions, including
 `.mcp.json`, `.claude/`, `.agents/`, `~/.claude.json`, `~/.cursor/`,
-`~/.config/mcp/`, the `[mcp_servers]` table of the user `config.toml` that
-ordinary conversations use, and any path supplied by a conversation or configuration text.
+`~/.config/mcp/`, or the `[mcp_servers]` table of the user `config.toml` that
+ordinary conversations use. The sole exception is the exact trusted native-user
+source verification for Ember's reference in REQ-CEXT-010; that source SHALL NOT
+be imported as an extension definition. The system SHALL NOT accept any path
+supplied by a conversation or configuration text.
 
 ### REQ-CEXT-002: Trusted Path Chain
 
@@ -49,9 +52,10 @@ other scope unaffected, and log the reason.
 
 ### REQ-CEXT-003: Explicit, Source-Bound Activation
 
-THE SYSTEM SHALL treat MCP server definitions and skills as inert until an
-`[extensions."<product conversation id>"]` entry **in the same scope** names
-them.
+THE SYSTEM SHALL treat extension-defined MCP server definitions and skills as
+inert until an `[extensions."<product conversation id>"]` entry **in the same
+scope** names them. Ember's distinct native-user OAuth reference is governed by
+REQ-CEXT-010 and SHALL NOT be interpreted as an extension-defined server.
 
 THE SYSTEM SHALL resolve an activation only against definitions of its own
 scope. A setting in one scope SHALL NOT switch on, replace or reconfigure a
@@ -126,10 +130,14 @@ THE SYSTEM SHALL NOT include configuration file content, including quoted values
 and source excerpts, in parse diagnostics or logs; a parse failure reports the
 parser's message with quoted text redacted and the line number.
 
-THE SYSTEM SHALL serve activated servers from a connection pool that never reads
-the shared MCP configuration files and shares no state with the ordinary
-conversation pool, and SHALL NOT start OAuth-authorized servers for Coordinator
-extensions.
+THE SYSTEM SHALL serve activated extension-defined servers from a connection
+pool that never reads the shared MCP configuration files and shares no state
+with the ordinary conversation pool.
+
+THE SYSTEM SHALL NOT start OAuth-authorized servers from extension-defined
+`mcp_servers` entries. Ember's separately pinned native-user OAuth reference is
+governed only by REQ-CEXT-010; it SHALL NOT be treated as an extension-defined
+server or change the extension pool's source or credential contract.
 
 ### REQ-CEXT-008: Absent Configuration Changes Nothing
 
@@ -152,3 +160,48 @@ THE SYSTEM SHALL advertise only currently admitted tool definitions. It SHALL NO
 
 WHEN advertising or admitting a named Coordinator tool call
 THE SYSTEM SHALL check the persisted caller's identity, enabled configuration and current head, apply that product's effective allowlist, and require the matching connected definition under REQ-CEXT-004. This SHALL also apply to direct resolution without advertisement and to retained tool selections. Lookup or activation alone SHALL NOT imply tool readiness.
+
+
+### REQ-CEXT-010: Ember's Pinned Native-User OAuth Reference
+
+THE SYSTEM MAY expose a native HTTP OAuth MCP server to Ember only when an
+operator activates an exact reference in the trusted **user**
+`coordinator-extensions.toml` file, in the existing `extensions` table for
+Ember's persisted product conversation identity:
+
+```toml
+[extensions."<ember product conversation id>".native_http_oauth."<server-name>"]
+endpoint = "<exact endpoint URL from user config.toml>"
+grant_id = "<opaque grant ID reviewed by the operator>"
+tools = ["<exact tool name>"]
+```
+
+The referenced server SHALL be defined as HTTP OAuth under `[mcp_servers]` in
+the trusted native Phoenix **user** `config.toml`; its configured file source
+and path SHALL pass the native MCP source trust checks. `server-name` SHALL
+identify exactly one eligible native user definition; a same-name system or extension
+definition, ambiguous source, missing/untrusted native source, non-HTTP or
+non-OAuth definition, endpoint mismatch, ineligible or replaced saved grant, or
+empty/invalid tool list SHALL expose no tools. The endpoint comparison SHALL be
+exact string equality. `grant_id` SHALL identify the currently saved OAuth grant
+for that exact native user slot; a server name, successful sign-in, ready
+connection or tool list alone SHALL NOT authorize Ember. Refresh SHALL retain
+the saved grant identity; a new authorization, account replacement, revocation or
+loss of eligibility SHALL require operator review and repinning.
+
+This reference is available only to Ember's persisted product identity and is
+not an extension server definition, broker client grant, account attestation or
+approval of a tool's effects. Activation-policy changes SHALL take effect only
+at Phoenix restart; native source changes and removal SHALL follow ordinary MCP
+reconciliation, and changed or unavailable bindings SHALL fail closed at both
+discovery and dispatch. It SHALL NOT introduce an extension UI, UI navigation
+requirement, OAuth broker dependency, broker configuration requirement or
+broker-runtime dependency. Ordinary MCP status and the existing broker status
+projection SHALL remain unchanged.
+
+Before configuring the pin, an operator SHALL verify the intended account through
+the ordinary sign-in experience. The owner-only inspection described in
+[REQ-MCP-013](../mcp/requirements.md) returns metadata for one exact native slot;
+it does not verify an account or approve access. Phoenix SHALL NOT expose tokens,
+refresh tokens, authorization URLs, client secrets or account data in that
+inspection.
