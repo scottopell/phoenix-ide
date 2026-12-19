@@ -294,6 +294,7 @@ try {
   const replayed = await editor.evaluate(async ({ path, data }) => {
     const response = await fetch(path, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+      redirect: 'error', signal: AbortSignal.timeout(5000),
     });
     return { status: response.status, body: await response.json() };
   }, { path: memberPath, data: accepted.request().postDataJSON() });
