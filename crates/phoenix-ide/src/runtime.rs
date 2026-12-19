@@ -731,6 +731,67 @@ enum SteeringAppendAuthority<'a> {
     ProductCreation(&'a crate::db::ClaimedProductCreationJob),
 }
 
+enum RuntimeMaterializationAdmission {
+    Ordinary,
+    #[cfg(all(test, unix))]
+    PublishedProjectQualification {
+        request_id: String,
+        cancellation: tokio_util::sync::CancellationToken,
+        finished: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
+#[cfg(all(test, unix))]
+pub(crate) struct PrivateQualificationRuntime {
+    pub(crate) handle: ConversationHandle,
+    guard: tokio_util::sync::DropGuard,
+    finished: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(all(test, unix))]
+impl PrivateQualificationRuntime {
+    pub(crate) async fn cancel(self) -> Result<(), String> {
+        let Self {
+            handle,
+            guard,
+            finished,
+        } = self;
+        drop(guard);
+        drop(handle);
+        finished
+            .await
+            .map_err(|_| "qualification runtime cancellation failed".to_string())
+    }
+
+    pub(crate) async fn cancel_bounded(self) -> Result<(), String> {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), self.cancel())
+            .await
+            .map_err(|_| "private qualification cancellation timed out".to_string())?
+    }
+
+    pub(crate) async fn retire(mut self) -> Result<(), String> {
+        let result = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+            if let Err(error) = self.handle.event_tx.send(Event::Shutdown).await {
+                return Err((error.to_string(), false));
+            }
+            (&mut self.finished)
+                .await
+                .map_err(|_| ("qualification runtime retirement failed".to_string(), true))
+        })
+        .await;
+        let error = match result {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err((error, true))) => return Err(error),
+            Ok(Err((error, false))) => error,
+            Err(_) => "qualification runtime did not retire".to_string(),
+        };
+        match self.cancel_bounded().await {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(format!("{error}; cleanup failed: {cleanup}")),
+        }
+    }
+}
+
 pub struct RuntimeManager {
     db: Database,
     /// Set once at startup when an owner password is configured; outbound
@@ -6183,10 +6244,11 @@ impl RuntimeManager {
                         "otel.status_code" = tracing::field::Empty,
                     );
                     let started = phoenix_time::Instant::now();
-                    let result = Box::pin(
-                        worker_manager
-                            .materialize_runtime(&worker_conversation_id, exhausted_maintenance),
-                    )
+                    let result = Box::pin(worker_manager.materialize_runtime(
+                        &worker_conversation_id,
+                        exhausted_maintenance,
+                        RuntimeMaterializationAdmission::Ordinary,
+                    ))
                     .instrument(span.clone())
                     .await;
                     span.record(
@@ -6747,8 +6809,37 @@ impl RuntimeManager {
         self: &Arc<Self>,
         conversation_id: &str,
         exhausted_maintenance: bool,
+        admission: RuntimeMaterializationAdmission,
     ) -> Result<ConversationHandle, String> {
+        #[cfg(all(test, unix))]
+        if let RuntimeMaterializationAdmission::PublishedProjectQualification {
+            request_id, ..
+        } = &admission
+        {
+            let job = self
+                .db()
+                .get_product_creation_job(request_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("Project qualification job missing")?;
+            if job.published_conversation_id.as_deref() != Some(conversation_id)
+                || job.status != "published"
+            {
+                return Err("Project qualification requires the selected published member".into());
+            }
+            self.db()
+                .verify_published_project_workspace_for_qualification(request_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
+            #[cfg(all(test, unix))]
+            if matches!(
+                &admission,
+                RuntimeMaterializationAdmission::PublishedProjectQualification { .. }
+            ) {
+                return Err("qualification runtime already exists".into());
+            }
             return Ok(handle);
         }
 
@@ -6765,7 +6856,24 @@ impl RuntimeManager {
         // Reserve the broadcaster before any slow DB/filesystem discovery. SSE
         // subscribers and the eventual runtime therefore share one channel even
         // when they arrive while materialization is in flight.
-        let broadcaster = self.conversation_broadcaster(conversation_id).await;
+        #[cfg(all(test, unix))]
+        let private_qualification = matches!(
+            &admission,
+            RuntimeMaterializationAdmission::PublishedProjectQualification { .. }
+        );
+        #[cfg(not(all(test, unix)))]
+        let private_qualification = false;
+        let broadcaster = if private_qualification {
+            let last_seq = self
+                .db
+                .get_last_sequence_id(conversation_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            SseBroadcaster::new(SSE_BROADCAST_CAPACITY, last_seq)
+                .with_fatal_local_authority_fence(Arc::clone(&self.fatal_local_authority_fence))
+        } else {
+            self.conversation_broadcaster(conversation_id).await
+        };
 
         #[cfg(test)]
         if let Some(barrier) = self
@@ -6991,11 +7099,34 @@ impl RuntimeManager {
                 }),
                 None => return Err("ordinary conversation is missing its work scope".to_string()),
             };
-            let authority = crate::resource_authority::resolve_resource_authority(self.db(), &conv)
-                .await
-                .map_err(|error| format!("Failed to load resource authority: {error}"))?;
-            context.resource_authority = authority.authority;
-            context.work_scope_worktree = authority.worktree_path().map(PathBuf::from);
+            match &admission {
+                RuntimeMaterializationAdmission::Ordinary => {
+                    let authority =
+                        crate::resource_authority::resolve_resource_authority(self.db(), &conv)
+                            .await
+                            .map_err(|error| {
+                                format!("Failed to load resource authority: {error}")
+                            })?;
+                    context.resource_authority = authority.authority;
+                    context.work_scope_worktree = authority.worktree_path().map(PathBuf::from);
+                }
+                #[cfg(all(test, unix))]
+                RuntimeMaterializationAdmission::PublishedProjectQualification {
+                    request_id,
+                    ..
+                } => {
+                    let verified = self
+                        .db()
+                        .verify_published_project_workspace_for_qualification(request_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if verified != conv.cwd {
+                        return Err("published Project workspace differs from conversation".into());
+                    }
+                    context.resource_authority = crate::work_scope::ResourceAuthority::Restricted;
+                    context.work_scope_worktree = None;
+                }
+            }
             context.mode_context = Some(mode_context);
             context.explore_bash = ExploreToolPolicy::from_platform(&self.platform).bash();
         }
@@ -7553,42 +7684,90 @@ impl RuntimeManager {
         // losing, not-yet-spawned executor.
         {
             drop(materialization_admission);
-            let mut runtimes = self.runtimes.write().await;
-            let mut reservations = self.evicted_broadcasters.write().await;
-            let _publication_admission = self.acquire_local_authority_pass().map_err(|()| {
-                broadcaster.close_publication();
+            let _private_admission = if private_qualification {
+                Some(self.acquire_local_authority_pass().map_err(|()| {
+                    broadcaster.close_publication();
+                    "runtime admission closed after fatal local authority loss".to_string()
+                })?)
+            } else {
+                None
+            };
+            if !private_qualification {
+                let mut runtimes = self.runtimes.write().await;
+                let mut reservations = self.evicted_broadcasters.write().await;
+                let _publication_admission = self.acquire_local_authority_pass().map_err(|()| {
+                    broadcaster.close_publication();
+                    reservations.remove(conversation_id);
+                    "runtime admission closed after fatal local authority loss".to_string()
+                })?;
+                if let Some(existing) = runtimes.get(conversation_id) {
+                    #[cfg(all(test, unix))]
+                    if matches!(
+                        &admission,
+                        RuntimeMaterializationAdmission::PublishedProjectQualification { .. }
+                    ) {
+                        return Err("qualification runtime already exists".into());
+                    }
+                    let existing = existing.clone();
+                    reservations.remove(conversation_id);
+                    return Ok(existing);
+                }
+                runtimes.insert(
+                    conversation_id.to_string(),
+                    ConversationHandle {
+                        event_tx,
+                        acknowledged_event_tx,
+                        handoff_review_tx: Some(handoff_review_tx),
+                        turn_trigger,
+                        broadcast_tx: broadcaster,
+                        identity,
+                        state_rx,
+                        startup_llm_recovery_ack: Arc::clone(&startup_llm_recovery_ack),
+                        sub_agent_run: live_sub_agent_run.clone(),
+                    },
+                );
+                // The live handle and reservation hand-off change atomically under
+                // the same lock order used by `conversation_broadcaster`.
                 reservations.remove(conversation_id);
-                "runtime admission closed after fatal local authority loss".to_string()
-            })?;
-            if let Some(existing) = runtimes.get(conversation_id) {
-                let existing = existing.clone();
-                reservations.remove(conversation_id);
-                return Ok(existing);
             }
-            runtimes.insert(
-                conversation_id.to_string(),
-                ConversationHandle {
-                    event_tx,
-                    acknowledged_event_tx,
-                    handoff_review_tx: Some(handoff_review_tx),
-                    turn_trigger,
-                    broadcast_tx: broadcaster,
-                    identity,
-                    state_rx,
-                    startup_llm_recovery_ack: Arc::clone(&startup_llm_recovery_ack),
-                    sub_agent_run: live_sub_agent_run.clone(),
-                },
-            );
-            // The live handle and reservation hand-off change atomically under
-            // the same lock order used by `conversation_broadcaster`.
-            reservations.remove(conversation_id);
         }
 
+        #[cfg(all(test, unix))]
+        let private_lifetime = match admission {
+            RuntimeMaterializationAdmission::PublishedProjectQualification {
+                cancellation,
+                finished,
+                ..
+            } => Some((cancellation, finished)),
+            RuntimeMaterializationAdmission::Ordinary => None,
+        };
+        #[cfg(all(test, unix))]
+        let private_shutdown_tx = handle.event_tx.clone();
         let sub_agent_retirement = live_sub_agent_run
             .as_ref()
             .map(|run| run.retired.clone().drop_guard());
         tokio::spawn(async move {
             let _sub_agent_retirement = sub_agent_retirement;
+            #[cfg(all(test, unix))]
+            if let Some((cancellation, finished)) = private_lifetime {
+                let disposition = {
+                    let run = phoenix_db::operation("conversation_runtime", runtime.run());
+                    tokio::pin!(run);
+                    tokio::select! {
+                        result = &mut run => result,
+                        () = cancellation.cancelled() => {
+                            tokio::select! {
+                                result = &mut run => result,
+                                _ = private_shutdown_tx.send(Event::Shutdown) => run.await,
+                            }
+                        },
+                    }
+                };
+                manager_for_cleanup
+                    .propagate_fatal_runtime_exit(disposition, "direct_turn_terminal_evidence");
+                let _ = finished.send(());
+                return;
+            }
             let disposition = phoenix_db::operation("conversation_runtime", runtime.run()).await;
             manager_for_cleanup
                 .handle_primary_runtime_exit(
@@ -8022,6 +8201,70 @@ impl RuntimeManager {
             }
         }
         Ok(outcome)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn wake_published_project_qualification(
+        self: &Arc<Self>,
+        finalized: creation_worker::FinalizedProjectQualification,
+    ) -> Result<(SteeringWakeOutcome, PrivateQualificationRuntime), String> {
+        let (request_id, conversation_id) = finalized.into_selection();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let guard = cancellation.clone().drop_guard();
+        let (finished_tx, finished) = tokio::sync::oneshot::channel();
+        let handle = Box::pin(self.materialize_runtime(
+            &conversation_id,
+            false,
+            RuntimeMaterializationAdmission::PublishedProjectQualification {
+                request_id: request_id.clone(),
+                cancellation,
+                finished: finished_tx,
+            },
+        ))
+        .await?;
+        let private = PrivateQualificationRuntime {
+            handle,
+            guard,
+            finished,
+        };
+        let wake = async {
+            self.db()
+                .verify_published_project_workspace_for_qualification(&request_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            deposit_turn_trigger(&private.handle);
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let (_retirement_tx, retirement_rx) = tokio::sync::oneshot::channel();
+            private
+                .handle
+                .acknowledged_event_tx
+                .send(AcknowledgedRuntimeRequest::Event(Box::new(
+                    AcknowledgedEventRequest {
+                        event: Event::SteeringQueueChanged,
+                        acknowledgement: ack_tx,
+                        retirement: retirement_rx,
+                    },
+                )))
+                .await
+                .map_err(|e| e.to_string())?;
+            let AcknowledgedEventOutcome::SteeringWake(outcome) = ack_rx
+                .await
+                .map_err(|_| "qualification runtime stopped before wake settled".to_string())??
+            else {
+                return Err(
+                    "Project steering wake received an unexpected acknowledgement".to_string(),
+                );
+            };
+            Ok(outcome)
+        }
+        .await;
+        match wake {
+            Ok(outcome) => Ok((outcome, private)),
+            Err(error) => match private.cancel_bounded().await {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; cleanup failed: {cleanup}")),
+            },
+        }
     }
 
     pub(crate) async fn wake_deferred_steering(

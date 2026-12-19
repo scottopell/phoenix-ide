@@ -2302,8 +2302,12 @@ impl Database {
              WHERE j.request_id = ?1 AND j.status = 'delivery_pending'
                AND j.claim_generation = ?2 AND j.claim_worker_id = ?3 AND j.claim_token = ?4
                AND j.claim_lease_until_unix_micros > ?5
+               AND j.provisioning_stage = 'bootstrap_initial_turn'
                AND j.product_conversation_id = ?6 AND j.published_product_id = ?6
-               AND c.product_conversation_id = ?6 AND j.published_conversation_id = ?7",
+               AND c.product_conversation_id = ?6 AND j.published_conversation_id = ?7
+               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id)
+                    OR EXISTS (SELECT 1 FROM valid_project_workspace_bindings b
+                               WHERE b.request_id = j.request_id AND b.work_scope_id = c.work_scope_id))",
         )
         .bind(&delivery.job.request_id)
         .bind(delivery.claim.generation)
@@ -2764,6 +2768,62 @@ impl Database {
         }))
     }
 
+    #[cfg(all(unix, feature = "test-support"))]
+    pub async fn claim_project_delivery_for_qualification(
+        &self,
+        request_id: &str,
+        worker_id: &str,
+        token: &str,
+        now: DateTime<Utc>,
+        lease_duration: chrono::Duration,
+    ) -> DbResult<Option<ClaimedProductCreationJob>> {
+        let now_micros = datetime_to_unix_micros(now);
+        let lease_until = datetime_to_unix_micros(now + lease_duration);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let generation: Option<i64> = crate::list_write::query_scalar(
+            "UPDATE product_creation_jobs SET claim_generation = claim_generation + 1,
+                 claim_worker_id = ?1, claim_token = ?2, claim_lease_until_unix_micros = ?3,
+                 updated_at_unix_micros = ?4
+             WHERE request_id = ?5 AND status = 'delivery_pending'
+               AND provisioning_stage = 'bootstrap_initial_turn'
+               AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b
+                           WHERE b.request_id = product_creation_jobs.request_id)
+               AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= ?4)
+               AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= ?4)
+             RETURNING claim_generation",
+        )
+        .bind(worker_id)
+        .bind(token)
+        .bind(lease_until)
+        .bind(now_micros)
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(generation) = generation else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        tx.commit().await?;
+        let job = self
+            .load_product_creation_job(request_id)
+            .await?
+            .ok_or_else(|| {
+                DbError::Serialization("claimed Project delivery job missing".to_string())
+            })?;
+        if job.claim_generation != generation {
+            return Ok(None);
+        }
+        Ok(Some(ClaimedProductCreationJob {
+            claim: ProductCreationClaim {
+                worker_id: worker_id.to_string(),
+                token: token.to_string(),
+                generation,
+                lease_until: unix_micros_to_datetime(lease_until)?,
+            },
+            job,
+        }))
+    }
+
     pub async fn retry_failed_product_creation_delivery(&self, request_id: &str) -> DbResult<bool> {
         let now = unix_micros_now();
         let updated = crate::list_write::query(
@@ -2891,6 +2951,7 @@ impl Database {
         .map_err(DbError::from)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn complete_product_creation_delivery(
         &self,
         request_id: &str,
@@ -2941,10 +3002,46 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         }
-        crate::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+        let project_mapping: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id = ?1)",
+        )
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if project_mapping {
+            let receipt_matches: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM steering_acceptance_receipts
+                 WHERE conversation_id = ?1 AND message_id = ?2 AND request_fingerprint = ?3)",
+            )
             .bind(&published_conversation_id)
-            .execute(&mut *tx)
+            .bind(request_id)
+            .bind(format!("product-create:{request_id}"))
+            .fetch_one(&mut *tx)
             .await?;
+            if !receipt_matches {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings b
+                 JOIN work_scopes s ON s.id = b.work_scope_id
+                 JOIN conversations c ON c.work_scope_id = s.id
+                 WHERE b.request_id = ?1 AND c.id = ?2 AND c.archived = 1)",
+            )
+            .bind(request_id)
+            .bind(&published_conversation_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !valid {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        } else {
+            crate::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+                .bind(&published_conversation_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'published', claim_worker_id = NULL, claim_token = NULL,
@@ -7472,6 +7569,75 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert_eq!(cleanup.job.request_id, "cancel-first");
+    }
+
+    #[tokio::test]
+    async fn staged_project_cancellation_fences_and_preserves_job_identity() {
+        let db = Database::open_in_memory().await.unwrap();
+        let delivery = staged_delivery(&db, "project-cancel-guard").await;
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('cancel-project', 'Cancel', 0)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('project-cancel-guard', 'cancel-project', 'managed')")
+            .execute(db.pool()).await.unwrap();
+        // Isolate the job guard; a full workspace mapping requires physical preparation.
+        sqlx::query("DROP TRIGGER project_workspace_binding_requires_complete_mapping")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE work_scopes SET project_mapping_request_id = 'project-cancel-guard' WHERE id = (SELECT work_scope_id FROM conversations WHERE id = ?1)")
+            .bind(delivery.job.published_conversation_id.as_deref().unwrap())
+            .execute(db.pool()).await.unwrap();
+
+        for sql in [
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, request_id = 'other' WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, product_conversation_id = 'other' WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = 'other', published_conversation_id = NULL WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, claim_generation = claim_generation WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, claim_token = 'still-claimed' WHERE request_id = 'project-cancel-guard'",
+            "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, status = 'delivery_failed' WHERE request_id = 'project-cancel-guard'",
+        ] {
+            let error = sqlx::query(sql).execute(db.pool()).await.unwrap_err();
+            assert!(error.to_string().contains("project member job identity is immutable"), "{error}");
+        }
+
+        let conversation = delivery.job.published_conversation_id.as_deref().unwrap();
+        sqlx::query("INSERT INTO steering_acceptance_receipts (conversation_id, message_id, request_fingerprint) VALUES (?1, 'receipt', 'fingerprint')")
+            .bind(conversation).execute(db.pool()).await.unwrap();
+        assert!(!db
+            .cancel_product_creation("project-cancel-guard", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let error = sqlx::query("UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'project-cancel-guard'")
+            .execute(db.pool())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("project member job identity is immutable"),
+            "{error}"
+        );
+        sqlx::query("DELETE FROM steering_acceptance_receipts WHERE conversation_id = ?1")
+            .bind(conversation)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .cancel_product_creation("project-cancel-guard", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let result: (String, i64, Option<String>, Option<String>) = sqlx::query_as("SELECT status, claim_generation, published_product_id, published_conversation_id FROM product_creation_jobs WHERE request_id = 'project-cancel-guard'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            result,
+            (
+                "cancelling".into(),
+                delivery.claim.generation + 1,
+                None,
+                None
+            )
+        );
     }
 
     #[tokio::test]

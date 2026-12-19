@@ -12,12 +12,17 @@ export interface ProjectBlueprint extends ProjectBlueprintDraft {
   id: string;
 }
 
-export interface PendingProjectMember {
+interface ProjectMemberCapture {
   id: string;
   requestId: string;
-  status: 'pending';
   roots: { kind: 'managed_git' | 'shared_folder'; location: string }[];
 }
+
+export type PendingProjectMember = ProjectMemberCapture & { status: 'pending' };
+export type ProjectMember = PendingProjectMember | (ProjectMemberCapture & {
+  status: 'published';
+  slug: string;
+});
 
 const base = '/api/test/projects';
 
@@ -68,7 +73,7 @@ function membersPath(projectId: string): string {
   return `${base}/blueprints/${encodeURIComponent(projectId)}/members`;
 }
 
-export async function listProjectMembers(projectId: string, signal: AbortSignal): Promise<{ members: PendingProjectMember[] }> {
+export async function listProjectMembers(projectId: string, signal: AbortSignal): Promise<{ members: ProjectMember[] }> {
   return readJson(await fetch(membersPath(projectId), { signal }));
 }
 

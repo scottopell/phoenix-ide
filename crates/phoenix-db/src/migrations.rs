@@ -1181,6 +1181,11 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 221,
+        name: "project_workspace_finalization",
+        sql: include_str!("migrations/project_workspace_finalization.sql"),
+    },
+    Migration {
+        version: 222,
         name: "mcp_oauth_refresh_target",
         sql: r"ALTER TABLE mcp_oauth_tokens ADD COLUMN refresh_issuer TEXT;
               ALTER TABLE mcp_oauth_tokens ADD COLUMN refresh_endpoint TEXT;
@@ -17779,7 +17784,8 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
-        (221, "mcp_oauth_refresh_target"),
+        (222, "mcp_oauth_refresh_target"),
+        (221, "project_workspace_finalization"),
         (220, "project_workspace_binding"),
         (219, "project_workspace_preparation"),
         (218, "project_creation_physical_evidence"),
@@ -22324,24 +22330,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn migration_221_records_refresh_target_after_project_workspace_binding() {
+    async fn migration_222_records_refresh_target_after_project_workspace_finalization() {
         let pool = test_pool().await;
         setup_conversations_table(&pool).await;
-        run_through_for_test(&pool, 220).await.unwrap();
+        run_through_for_test(&pool, 221).await.unwrap();
         let ledger_tail =
-            "SELECT version, name FROM _migrations WHERE version >= 220 ORDER BY version";
+            "SELECT version, name FROM _migrations WHERE version >= 221 ORDER BY version";
         let applied: Vec<(i64, String)> =
             sqlx::query_as(ledger_tail).fetch_all(&pool).await.unwrap();
-        assert_eq!(applied, [(220, "project_workspace_binding".to_owned())]);
+        assert_eq!(
+            applied,
+            [(221, "project_workspace_finalization".to_owned())]
+        );
 
-        assert_eq!(run_through_for_test(&pool, 221).await.unwrap(), 1);
+        assert_eq!(run_through_for_test(&pool, 222).await.unwrap(), 1);
         let applied: Vec<(i64, String)> =
             sqlx::query_as(ledger_tail).fetch_all(&pool).await.unwrap();
         assert_eq!(
             applied,
             [
-                (220, "project_workspace_binding".to_owned()),
-                (221, "mcp_oauth_refresh_target".to_owned()),
+                (221, "project_workspace_finalization".to_owned()),
+                (222, "mcp_oauth_refresh_target".to_owned()),
             ]
         );
     }
