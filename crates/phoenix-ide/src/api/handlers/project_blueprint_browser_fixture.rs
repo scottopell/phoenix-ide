@@ -604,7 +604,11 @@ async fn publish_exchange_member(
         .wake_published_project_qualification(finalized)
         .await
         .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
-    if outcome != crate::runtime::SteeringWakeOutcome::Applied {
+    if !matches!(
+        outcome,
+        crate::runtime::SteeringWakeOutcome::Applied
+            | crate::runtime::SteeringWakeOutcome::NothingToDrain
+    ) {
         return Err(fixture_error(
             StatusCode::CONFLICT,
             &format!("qualification wake failed: {outcome:?}"),
