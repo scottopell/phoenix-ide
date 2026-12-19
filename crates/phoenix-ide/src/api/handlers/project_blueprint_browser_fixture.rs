@@ -618,7 +618,13 @@ async fn publish_exchange_member(
         ));
     }
     sqlx::query("UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1")
-        .bind(claimed.job.published_product_id.as_str())
+        .bind(
+            claimed
+                .job
+                .published_product_id
+                .as_ref()
+                .map(|id| id.as_str()),
+        )
         .execute(&mut *lifecycle)
         .await
         .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
