@@ -965,6 +965,21 @@ async fn project_blueprint_real_browser() {
     )
     .is_err());
     assert_eq!(std::fs::read_dir(destination).unwrap().count(), 0);
+    std::fs::write(destination.join("sentinel"), b"intact").unwrap();
+    assert!(fixture_materialize(
+        &git,
+        destination,
+        &retried.0,
+        "foreign",
+        &accepted_identity,
+        &parents
+    )
+    .is_err());
+    assert_eq!(
+        std::fs::read(destination.join("sentinel")).unwrap(),
+        b"intact"
+    );
+    std::fs::remove_file(destination.join("sentinel")).unwrap();
     std::fs::remove_dir(destination).unwrap();
     let evidence = fixture_materialize(
         &git,
@@ -1003,6 +1018,16 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(reservations[0].status, "present");
+    assert!(!db
+        .reset_product_creation_resource_after_cleanup(
+            request_id,
+            &replacement_claim.claim,
+            &retried.2,
+            deadline + chrono::Duration::seconds(601)
+        )
+        .await
+        .unwrap());
+
     assert!(!db
         .reserve_product_creation_resource(
             "rebind",
@@ -1077,7 +1102,7 @@ async fn project_blueprint_real_browser() {
     .await
     .unwrap();
     let cancelled_request = uuid::Uuid::new_v4().to_string();
-    accept_member(
+    let (status, Json(receipt)) = accept_member(
         State(state.clone()),
         Path(control_project.clone()),
         Json(MemberInput {
@@ -1086,6 +1111,8 @@ async fn project_blueprint_real_browser() {
     )
     .await
     .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(receipt["requestId"], cancelled_request);
     let cancelled_claim = db
         .claim_project_product_creation(
             &cancelled_request,
@@ -1180,7 +1207,7 @@ async fn project_blueprint_real_browser() {
         cancelled_reservations[0].ownership_token.as_deref(),
         Some("cancel-owned")
     );
-    accept_member(
+    let (status, Json(receipt)) = accept_member(
         State(state.clone()),
         Path(control_project),
         Json(MemberInput {
@@ -1189,6 +1216,8 @@ async fn project_blueprint_real_browser() {
     )
     .await
     .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(receipt["requestId"], control_request);
     let request_id = control_request.as_str();
     let replacement_claim = db
         .claim_project_product_creation(
