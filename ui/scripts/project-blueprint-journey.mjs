@@ -406,6 +406,14 @@ try {
     const replyIndex = persistedMessageIds.indexOf(initialExchange.assistantMessageId);
     assert.ok(objectiveIndex >= 0 && replyIndex > objectiveIndex,
       'fixture snapshot identifies the persisted objective followed by its reply');
+    assert.deepEqual(beforeDenial.messages.filter(([, , type]) => type === 'user')
+      .map(([id, sequence, , , , , origin]) => [id, sequence, origin]),
+    [[initialExchange.messageId, initialExchange.userSequence, 'user_api']],
+    'exactly one persisted user message is the creation objective');
+    assert.deepEqual(beforeDenial.messages.filter(([, , type]) => type === 'agent')
+      .map(([id, sequence]) => [id, sequence]),
+    [[initialExchange.assistantMessageId, initialExchange.assistantSequence]],
+    'exactly one persisted agent message is the displayed reply');
     for (const key of ['durableTurns', 'workflowEffects', 'steeringQueue', 'steeringReceipts', 'steeringExecutions']) {
       assert.ok(Array.isArray(beforeDenial[key]), `fixture snapshot contains ${key}`);
     }

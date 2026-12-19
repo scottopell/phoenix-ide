@@ -808,7 +808,15 @@ async fn exchange_member_runtime_state(
     State(state): State<AppState>,
     Path(conversation_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    type MessageObservation = (String, i64, String, String, Option<String>, Option<String>);
+    type MessageObservation = (
+        String,
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    );
     type TurnObservation = (
         i64,
         i64,
@@ -827,7 +835,7 @@ async fn exchange_member_runtime_state(
         )
     };
     let messages: Vec<MessageObservation> = sqlx::query_as(
-        "SELECT message_id, sequence_id, message_type, content, display_data, usage_data FROM messages WHERE conversation_id=?1 ORDER BY sequence_id, message_id",
+        "SELECT message_id, sequence_id, message_type, content, display_data, usage_data, origin_kind FROM messages WHERE conversation_id=?1 ORDER BY sequence_id, message_id",
     )
     .bind(&conversation_id)
     .fetch_all(state.db.pool())
