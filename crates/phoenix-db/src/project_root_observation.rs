@@ -85,7 +85,7 @@ pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
             Ok(format!("{}:{}", m.dev(), m.ino()))
         }
         fn git_dir(path: &Path, flag: &str) -> Result<PathBuf, String> {
-            let mut command = Command::new("git");
+            let mut command = phoenix_core::git::command();
             for (key, _) in std::env::vars_os() {
                 if key.as_encoded_bytes().starts_with(b"GIT_") {
                     command.env_remove(key);
@@ -186,6 +186,15 @@ pub fn validate_project_capture(
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let validated = validate_blueprint(project).map_err(|error| format!("{error:?}"))?;
+    for ((_, location, resolved, identity), root) in roots.iter().zip(validated) {
+        if location != &root.configured_location || Path::new(resolved) != root.resolved_path {
+            return Err("Project root changed during capture".into());
+        }
+        if let Some(expected) = identity {
+            verify_checkout_identity(&root.resolved_path, expected)?;
+        }
+    }
     Ok(ValidatedProjectCapture { roots })
 }
 
