@@ -1760,16 +1760,12 @@ async fn project_blueprint_real_browser() {
         verified.clone(),
         state.message_retriever.clone(),
     );
-    let reference = resolver
-        .resolve_reference(&format!("@conv:{product_id}"))
-        .await
-        .unwrap();
-    assert!(
-        matches!(reference.work_scope, crate::api::global_read::ResolvedWorkScope::Available {
-        environment_kind: crate::api::global_read::ResolvedEnvironmentKind::ProjectWorkspace,
-        ref cwd, worktree_path: None, ref effective_path, ..
-    } if cwd.as_deref() == Some(destination.as_str()) && effective_path.as_deref() == Some(destination.as_str()))
-    );
+    assert!(matches!(
+        resolver
+            .resolve_reference(&format!("@conv:{product_id}"))
+            .await,
+        Err(super::AppError::NotFound(_))
+    ));
     assert!(resolver
         .resolve_active_work_scope_bash_target(scope.as_str())
         .await
@@ -1779,9 +1775,11 @@ async fn project_blueprint_real_browser() {
     assert!(matches!(
         crate::api::global_read::resolve_fixture_work_scope(&resolver, &member).await,
         crate::api::global_read::ResolvedWorkScope::Available {
+            ref work_scope_id,
             environment_kind: crate::api::global_read::ResolvedEnvironmentKind::ProjectWorkspace,
-            ..
-        }
+            ref cwd, worktree_path: None, ref effective_path, ..
+        } if work_scope_id == &scope && cwd.as_deref() == Some(destination.as_str())
+            && effective_path.as_deref() == Some(destination.as_str())
     ));
     assert_eq!(member.attached_work_scope_id.as_ref(), Some(&scope));
     assert!(member.archived);
@@ -1842,21 +1840,21 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     assert!(new_head.status.success());
     assert_ne!(previous_head.stdout, new_head.stdout);
+    let moved_member = verified.get_conversation(&member_id).await.unwrap();
+    assert_eq!(moved_member.cwd, destination);
     assert!(matches!(
-        resolver
-            .resolve_reference(&format!("@conv:{product_id}"))
-            .await
-            .unwrap()
-            .work_scope,
+        crate::api::global_read::resolve_fixture_work_scope(&resolver, &moved_member).await,
         crate::api::global_read::ResolvedWorkScope::Available {
             environment_kind: crate::api::global_read::ResolvedEnvironmentKind::ProjectWorkspace,
             ..
         }
     ));
-    assert_eq!(
-        verified.get_conversation(&member_id).await.unwrap().cwd,
-        destination
-    );
+    assert!(matches!(
+        resolver
+            .resolve_reference(&format!("@conv:{product_id}"))
+            .await,
+        Err(super::AppError::NotFound(_))
+    ));
     let bound_project: String =
         sqlx::query_scalar("SELECT project_id FROM product_creation_projects WHERE request_id=?1")
             .bind(&original_request_id)
@@ -1979,16 +1977,12 @@ async fn project_blueprint_real_browser() {
     assert!(preview_roots
         .iter()
         .any(|root| root == git.to_str().unwrap()));
-    let resolved_after = resolver
-        .resolve_reference(&format!("@conv:{product_id}"))
-        .await;
-    assert!(
-        resolved_after.is_err()
-            || matches!(
-                resolved_after.unwrap().work_scope,
-                crate::api::global_read::ResolvedWorkScope::Unavailable { .. }
-            )
-    );
+    assert!(matches!(
+        resolver
+            .resolve_reference(&format!("@conv:{product_id}"))
+            .await,
+        Err(super::AppError::NotFound(_))
+    ));
     assert!(resolver
         .resolve_active_work_scope_bash_target(scope.as_str())
         .await
