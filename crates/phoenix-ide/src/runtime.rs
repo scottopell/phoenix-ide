@@ -7736,6 +7736,8 @@ impl RuntimeManager {
             } => Some((cancellation, finished)),
             RuntimeMaterializationAdmission::Ordinary => None,
         };
+        #[cfg(all(test, unix))]
+        let private_shutdown_tx = handle.event_tx.clone();
         let sub_agent_retirement = live_sub_agent_run
             .as_ref()
             .map(|run| run.retired.clone().drop_guard());
@@ -7743,14 +7745,17 @@ impl RuntimeManager {
             let _sub_agent_retirement = sub_agent_retirement;
             #[cfg(all(test, unix))]
             if let Some((cancellation, finished)) = private_lifetime {
+                let run = phoenix_db::operation("conversation_runtime", runtime.run());
+                tokio::pin!(run);
                 let disposition = tokio::select! {
-                    result = phoenix_db::operation("conversation_runtime", runtime.run()) => Some(result),
-                    () = cancellation.cancelled() => None,
+                    result = &mut run => result,
+                    () = cancellation.cancelled() => {
+                        let _ = private_shutdown_tx.send(Event::Shutdown).await;
+                        run.await
+                    },
                 };
-                if let Some(disposition) = disposition {
-                    manager_for_cleanup
-                        .propagate_fatal_runtime_exit(disposition, "direct_turn_terminal_evidence");
-                }
+                manager_for_cleanup
+                    .propagate_fatal_runtime_exit(disposition, "direct_turn_terminal_evidence");
                 let _ = finished.send(());
                 return;
             }
