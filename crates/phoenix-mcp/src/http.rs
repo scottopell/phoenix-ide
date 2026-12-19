@@ -19,7 +19,7 @@ use phoenix_time::{Duration, Instant};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
@@ -91,12 +91,17 @@ pub(crate) fn match_reply(message: &Value, id: u64) -> ReplyMatch {
     }
 }
 
+struct PinnedHandshake {
+    guard: NativeDispatchGuard,
+    published: AtomicBool,
+}
+
 /// Streamable HTTP transport for one MCP server.
 pub struct HttpTransport {
     name: String,
     client: reqwest::Client,
     exact_endpoint_client: reqwest::Client,
-    pinned_handshake: Option<NativeDispatchGuard>,
+    pinned_handshake: Option<PinnedHandshake>,
     url: String,
     /// Generic per-request headers plus any static auth credential, resolved
     /// once from config and attached to every request (REQ-MCP-008).
@@ -177,7 +182,10 @@ impl HttpTransport {
     }
 
     pub(crate) fn with_pinned_handshake(mut self, guard: NativeDispatchGuard) -> Self {
-        self.pinned_handshake = Some(guard);
+        self.pinned_handshake = Some(PinnedHandshake {
+            guard,
+            published: AtomicBool::new(false),
+        });
         self
     }
 
@@ -730,8 +738,9 @@ impl McpTransport for HttpTransport {
         !self.retired.is_cancelled()
     }
 
-    fn start_published_stream(&self) {
-        if self.pinned_handshake.is_some() {
+    fn on_published(&self) {
+        if let Some(pinned) = &self.pinned_handshake {
+            pinned.published.store(true, Ordering::Release);
             self.start_server_stream();
         }
     }
@@ -764,18 +773,34 @@ impl McpTransport for HttpTransport {
     }
 
     async fn shutdown(&self) -> Result<(), TransportError> {
-        if self.pinned_handshake.is_some() {
+        if self
+            .pinned_handshake
+            .as_ref()
+            .is_some_and(|pinned| !pinned.published.load(Ordering::Acquire))
+        {
             return self.shutdown_pinned().await;
         }
         self.quiesce().await?;
         let session_id = self.session_id.lock().unwrap().take();
         if let Some(session_id) = session_id {
+            let (client, bearer) = if let Some(pinned) = &self.pinned_handshake {
+                let Some((_, bearer)) =
+                    request_bearer(self.oauth_bearer.as_ref()).filter(|(bearer, _)| {
+                        bearer.grant_id == pinned.guard.grant_id() && !bearer.rejected
+                    })
+                else {
+                    return Ok(());
+                };
+                (&self.exact_endpoint_client, Some(bearer))
+            } else {
+                (&self.client, self.bearer_header())
+            };
             let builder = with_session_headers(
-                self.client
+                client
                     .delete(&self.url)
                     .timeout(Duration::from_secs(5))
                     .headers(self.base_headers.clone()),
-                self.bearer_header(),
+                bearer,
                 Some(&session_id),
                 self.protocol_version.lock().unwrap().as_deref(),
             );
@@ -1958,7 +1983,7 @@ mod tests {
             status_response(405, &[]),
         ]);
         let before_publication = server.recorded().len();
-        mcp.transport.start_published_stream();
+        mcp.transport.on_published();
         // Open, redirected stream, then resume after consuming the notification.
         server.wait_for_requests(before_publication + 3).await;
         assert!(mcp.tools_changed.load(Ordering::Acquire));
@@ -1968,6 +1993,53 @@ mod tests {
         assert_eq!(requests[1].path(), "/stream");
         assert_eq!(requests[1].header("mcp-session-id"), Some("recovered"));
         assert_eq!(requests[2].header("last-event-id"), Some("7"));
+    }
+
+    #[tokio::test]
+    async fn only_ordinary_teardown_of_a_published_pinned_session_deletes_remotely() {
+        for (published, ordinary_shutdown, expected_deletes) in
+            [(false, true, 0), (true, false, 0), (true, true, 1)]
+        {
+            let server = TestServer::start(handshake_responses("recovered")).await;
+            let grant = crate::McpOAuthGrantId::generate();
+            let bearer: crate::SharedBearer = Arc::default();
+            *bearer.write().unwrap() = Some(OAuthBearer::new("access-token".into(), grant));
+            let guard = NativeDispatchGuard {
+                grant,
+                verify: Arc::new(|| Box::pin(async { true })),
+            };
+            let mcp = crate::McpServer::connect_with_routing(
+                "remote",
+                http_config(&server.url, HttpAuth::None),
+                Arc::default(),
+                bearer,
+                crate::HttpRouting::Pinned(guard.clone()),
+            )
+            .await
+            .unwrap();
+            mcp.handshake_guarded(Some(&guard)).await.unwrap();
+            server.push_responses(vec![status_response(307, &[("location", "/other")])]);
+            if published {
+                mcp.transport.on_published();
+            }
+            if ordinary_shutdown {
+                mcp.terminate().await.unwrap();
+            } else {
+                mcp.transport.shutdown_pinned().await.unwrap();
+            }
+            mcp.terminate().await.unwrap();
+            let requests = server.requests.lock().unwrap();
+            let deletes: Vec<_> = requests
+                .iter()
+                .filter(|request| request.http_method() == "DELETE")
+                .collect();
+            assert_eq!(deletes.len(), expected_deletes);
+            if let Some(request) = deletes.first() {
+                assert_eq!(request.path(), "/mcp");
+                assert_eq!(request.header("mcp-session-id"), Some("recovered"));
+                assert_eq!(request.header("authorization"), Some("Bearer access-token"));
+            }
+        }
     }
 
     #[tokio::test]

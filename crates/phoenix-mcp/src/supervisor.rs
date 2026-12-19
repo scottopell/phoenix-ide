@@ -1487,7 +1487,7 @@ impl Actor {
                     self.retry_attempt = 0;
                     self.snapshot.next_retry_at = None;
                     self.publish_snapshot(None, None);
-                    server.transport.start_published_stream();
+                    server.transport.on_published();
                     let _ = reply.send(true);
                 } else {
                     let server = Arc::new(server);

@@ -328,7 +328,7 @@ pub trait McpTransport: Send + Sync {
     }
 
     /// Start any stream that requires a published, initialized session.
-    fn start_published_stream(&self) {}
+    fn on_published(&self) {}
 
     /// Stop local exchanges and background work while retaining remote session ownership.
     async fn quiesce(&self) -> Result<(), TransportError> {
