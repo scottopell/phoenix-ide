@@ -1974,7 +1974,7 @@ mod tests {
             token_endpoint_auth_method: "none".into(),
             redirect_uri: None,
         };
-        let error = crate::oauth::refresh_grant(
+        let Err(error) = crate::oauth::refresh_grant(
             &crate::oauth::pinned_oauth_http_client().unwrap(),
             &format!("{}/token", server.base()),
             &registration,
@@ -1982,8 +1982,9 @@ mod tests {
             &server.base(),
         )
         .await
-        .err()
-        .expect("a redirect is not a token response");
+        else {
+            panic!("a redirect is not a token response");
+        };
         assert!(matches!(
             error,
             crate::oauth::OAuthRequestError::Permanent(_)
@@ -4229,7 +4230,7 @@ mod tests {
                     .await
                     .unwrap();
             });
-            let error = crate::oauth::refresh_grant(
+            let Err(error) = crate::oauth::refresh_grant(
                 &client,
                 &format!("{base}/token"),
                 &registration,
@@ -4237,8 +4238,9 @@ mod tests {
                 &base,
             )
             .await
-            .err()
-            .expect("synthetic response did not contain a token");
+            else {
+                panic!("synthetic response did not contain a token");
+            };
             fixture.await.unwrap();
             assert!(!error.to_string().contains(MARKER));
             if incomplete {
