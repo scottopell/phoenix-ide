@@ -1174,6 +1174,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_workspace_preparation",
         sql: include_str!("migrations/project_workspace_preparation.sql"),
     },
+    Migration {
+        version: 220,
+        name: "project_workspace_binding",
+        sql: include_str!("migrations/project_workspace_binding.sql"),
+    },
 
 ];
 
@@ -17747,6 +17752,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (220, "project_workspace_binding"),
         (219, "project_workspace_preparation"),
         (218, "project_creation_physical_evidence"),
         (217, "project_creation_effect_admissions"),
