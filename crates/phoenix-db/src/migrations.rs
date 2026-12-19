@@ -1159,6 +1159,16 @@ const MIGRATIONS: &[Migration] = &[
             admitted_at_unix_micros INTEGER NOT NULL
         );",
     },
+    Migration {
+        version: 218,
+        name: "project_creation_physical_evidence",
+        sql: r"CREATE TABLE product_creation_project_physical_evidence (
+            reservation_id TEXT PRIMARY KEY REFERENCES product_creation_resource_reservations(id) ON DELETE CASCADE,
+            checkout_identity TEXT NOT NULL CHECK (length(checkout_identity) > 0),
+            registration_identity TEXT NOT NULL CHECK (length(registration_identity) > 0),
+            common_identity TEXT NOT NULL CHECK (length(common_identity) > 0)
+        );",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17731,6 +17741,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (218, "project_creation_physical_evidence"),
         (217, "project_creation_effect_admissions"),
         (216, "project_capture_checkout_identity"),
         (215, "project_creation_root_starts"),

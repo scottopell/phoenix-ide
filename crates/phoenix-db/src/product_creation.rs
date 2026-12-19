@@ -57,6 +57,14 @@ fn unix_micros_to_datetime(value: i64) -> Result<DateTime<Utc>, sqlx::Error> {
     })
 }
 
+pub struct ProjectCreationPhysicalEvidence<'a> {
+    pub ownership_token: &'a str,
+    pub exact_checkout_oid: &'a str,
+    pub checkout_identity: &'a str,
+    pub registration_identity: &'a str,
+    pub common_identity: &'a str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProductCreationImage {
     pub media_type: String,
@@ -1817,6 +1825,7 @@ impl Database {
              WHERE request_id = ?5
                AND EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) = ?6
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
                AND (
                  status = 'accepted'
                  OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?1)
@@ -2212,7 +2221,9 @@ impl Database {
             "SELECT attempt_count FROM product_creation_jobs
              WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                AND claim_worker_id = ?3 AND claim_token = ?4
-               AND claim_lease_until_unix_micros > ?5",
+               AND claim_lease_until_unix_micros > ?5
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
         .bind(request_id)
         .bind(claim.generation)
@@ -2232,7 +2243,9 @@ impl Database {
                      last_error = ?4, updated_at_unix_micros = ?5
                  WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                    AND claim_worker_id = ?3 AND claim_token = ?6
-                   AND claim_lease_until_unix_micros > ?5",
+                   AND claim_lease_until_unix_micros > ?5
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
             )
             .bind(request_id)
             .bind(claim.generation)
@@ -2253,7 +2266,9 @@ impl Database {
              WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                AND claim_worker_id = ?3 AND claim_token = ?7
                AND claim_lease_until_unix_micros > ?6
-               AND attempt_count = ?8 AND attempt_count < ?9",
+               AND attempt_count = ?8 AND attempt_count < ?9
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
         .bind(request_id)
         .bind(claim.generation)
@@ -2408,7 +2423,9 @@ impl Database {
                  last_error = ?4, updated_at_unix_micros = ?5
              WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                AND claim_worker_id = ?3 AND claim_token = ?6
-               AND claim_lease_until_unix_micros > ?5",
+               AND claim_lease_until_unix_micros > ?5
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
         .bind(request_id)
         .bind(claim.generation)
@@ -2930,6 +2947,66 @@ impl Database {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Records a verified physical effect and releases its matching admission atomically.
+    /// The caller must own the completed effect and have verified the physical witnesses;
+    /// uncertainty, cancellation of the owner, or a timeout is not completion.
+    pub async fn settle_project_creation_effect(
+        &self,
+        request_id: &str,
+        ordinal: i64,
+        claim: &ProductCreationClaim,
+        effect_token: &str,
+        evidence: &ProjectCreationPhysicalEvidence<'_>,
+    ) -> DbResult<bool> {
+        if [
+            evidence.ownership_token,
+            evidence.checkout_identity,
+            evidence.registration_identity,
+            evidence.common_identity,
+        ]
+        .iter()
+        .any(|value| value.trim().is_empty())
+        {
+            return Err(DbError::Serialization(
+                "physical evidence must not be empty".to_string(),
+            ));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT r.id, r.status FROM product_creation_project_effect_admissions a
+             JOIN product_creation_project_root_starts s ON s.reservation_id = a.reservation_id
+             JOIN product_creation_resource_reservations r ON r.id = s.reservation_id
+             JOIN product_creation_jobs j ON j.request_id = s.request_id
+             WHERE s.request_id = ?1 AND s.ordinal = ?2 AND s.exact_checkout_oid = ?3
+               AND a.generation = ?4 AND a.worker_id = ?5 AND a.claim_token = ?6 AND a.effect_token = ?7
+               AND ((r.status = 'reserved' AND j.status = 'claimed' AND j.claim_generation = ?4
+                     AND j.claim_worker_id = ?5 AND j.claim_token = ?6)
+                    OR (r.status = 'cleanup_required' AND j.status IN ('cancelling', 'deletion_pending')))"
+        )
+        .bind(request_id).bind(ordinal).bind(evidence.exact_checkout_oid)
+        .bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(effect_token)
+        .fetch_optional(&mut *tx).await?;
+        let Some((reservation_id, status)) = row else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        sqlx::query("INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity) VALUES (?1, ?2, ?3, ?4)")
+            .bind(&reservation_id).bind(evidence.checkout_identity).bind(evidence.registration_identity).bind(evidence.common_identity)
+            .execute(&mut *tx).await?;
+        sqlx::query("UPDATE product_creation_resource_reservations SET status = ?1, ownership_token = ?2, updated_at_unix_micros = ?3 WHERE id = ?4")
+            .bind(if status == "reserved" { "present" } else { "cleanup_required" })
+            .bind(evidence.ownership_token).bind(self.product_creation_fence_now()).bind(&reservation_id)
+            .execute(&mut *tx).await?;
+        sqlx::query(
+            "DELETE FROM product_creation_project_effect_admissions WHERE reservation_id = ?1",
+        )
+        .bind(&reservation_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn complete_project_creation_no_effect(
         &self,
         request_id: &str,
@@ -2965,6 +3042,7 @@ impl Database {
                    SELECT 1 FROM product_creation_jobs j
                    WHERE j.request_id = ?2 AND j.status = 'claimed'
                      AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2 OR a.resource_identity = ?5)
+                     AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?2 OR r.resource_identity = ?5)
                      AND j.claim_generation = ?3 AND j.claim_worker_id = ?7 AND j.claim_token = ?8
                      AND j.claim_lease_until_unix_micros > ?6
                      AND j.published_product_id IS NULL AND j.published_conversation_id IS NULL
@@ -3085,6 +3163,7 @@ impl Database {
              WHERE request_id = ?2 AND generation = ?3 AND resource_identity = ?4
                AND status IN ('reserved', 'present')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e WHERE e.reservation_id = product_creation_resource_reservations.id)
                AND EXISTS (
                    SELECT 1 FROM product_creation_jobs job
                    WHERE job.request_id = ?2 AND job.status = 'claimed'
@@ -3277,6 +3356,7 @@ impl Database {
                AND (cleanup_lease_until_unix_micros IS NULL OR cleanup_lease_until_unix_micros <= ?1)
                AND status IN ('cancelling', 'deletion_pending')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = j.request_id)
              ORDER BY updated_at_unix_micros, request_id
              LIMIT 1",
         )
@@ -3434,7 +3514,8 @@ impl Database {
              WHERE request_id = ?1 AND status = ?2 AND claim_generation = ?3
                AND cleanup_worker_id = ?4 AND cleanup_token = ?5
                AND cleanup_lease_until_unix_micros > ?6
-               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)",
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
         .bind(&cleanup.job.request_id)
         .bind(&cleanup.job.status)
@@ -3621,6 +3702,7 @@ impl Database {
                  FROM product_creation_jobs
                  WHERE status IN ('cancelling', 'deletion_pending')
                    AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
              )",
         )
         .fetch_one(&self.pool)

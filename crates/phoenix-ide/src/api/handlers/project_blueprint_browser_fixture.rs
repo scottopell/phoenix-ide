@@ -286,6 +286,152 @@ async fn read(
         })
 }
 
+#[cfg(unix)]
+struct FixturePhysicalEvidence {
+    checkout: String,
+    registration: String,
+    common: String,
+}
+
+#[cfg(unix)]
+fn fixture_dir_identity(path: &std::path::Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
+        return Err("fixture directory is redirected or not canonical".into());
+    }
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(unix)]
+struct FixtureParents {
+    private: String,
+    worktrees: String,
+}
+
+#[cfg(unix)]
+fn verify_fixture_parents(
+    source: &std::path::Path,
+    parents: &FixtureParents,
+) -> Result<(), String> {
+    if fixture_dir_identity(&source.join(".phoenix"))? != parents.private
+        || fixture_dir_identity(&source.join(".phoenix/worktrees"))? != parents.worktrees
+    {
+        return Err("fixture parent identity changed".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fixture_materialize(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    pin: &str,
+    ownership: &str,
+    expected: &crate::project_root_observation::CheckoutIdentity,
+    parents: &FixtureParents,
+) -> Result<FixturePhysicalEvidence, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let parent = source.join(".phoenix/worktrees");
+    if destination.parent() != Some(parent.as_path()) {
+        return Err("destination outside fixture-private directory".into());
+    }
+    crate::project_root_observation::verify_checkout_identity(source, expected)?;
+    verify_fixture_parents(source, parents)?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(destination)
+        .map_err(|e| e.to_string())?;
+    let created = std::fs::metadata(destination).map_err(|e| e.to_string())?;
+    let created_identity = format!("{}:{}", created.dev(), created.ino());
+    crate::project_root_observation::verify_checkout_identity(source, expected)?;
+    verify_fixture_parents(source, parents)?;
+    if fixture_dir_identity(destination)? != created_identity {
+        return Err("destination identity changed".into());
+    }
+    let output = phoenix_core::git::test_command(&[])
+        .args(["worktree", "add", "--detach"])
+        .arg(destination)
+        .arg(pin)
+        .current_dir(source)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "worktree add failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    crate::project_root_observation::verify_checkout_identity(source, expected)?;
+    verify_fixture_parents(source, parents)?;
+    let identity = crate::project_root_observation::checkout_identity(destination)?;
+    if identity.checkout != created_identity || identity.common_dir != expected.common_dir {
+        return Err("common repository changed".into());
+    }
+    let registration = phoenix_core::git::observe_linked_worktree_fingerprint(destination)
+        .ok_or("linked registration missing")?;
+    let git_output = |args: &[&str]| -> Result<std::process::Output, String> {
+        phoenix_core::git::test_command(&[])
+            .args(args)
+            .current_dir(destination)
+            .output()
+            .map_err(|e| e.to_string())
+    };
+    let git_dir_output = git_output(&["rev-parse", "--absolute-git-dir"])?;
+    if !git_dir_output.status.success() {
+        return Err("cannot inspect Git directory".into());
+    }
+    let git_dir = String::from_utf8(git_dir_output.stdout).map_err(|e| e.to_string())?;
+    let git_dir = std::path::PathBuf::from(git_dir.trim());
+    let (_, backlink) = phoenix_core::git::read_worktree_registration_file(&git_dir.join("gitdir"))
+        .map_err(|e| e.to_string())?;
+    let backlink = std::str::from_utf8(&backlink)
+        .map_err(|e| e.to_string())?
+        .trim_end_matches(['\r', '\n']);
+    if std::fs::canonicalize(backlink).map_err(|e| e.to_string())?
+        != std::fs::canonicalize(destination.join(".git")).map_err(|e| e.to_string())?
+    {
+        return Err("registration backlink mismatch".into());
+    }
+    let head = git_output(&["rev-parse", "HEAD"])?;
+    let detached = git_output(&["symbolic-ref", "-q", "HEAD"])?;
+    if !head.status.success()
+        || String::from_utf8(head.stdout)
+            .map_err(|e| e.to_string())?
+            .trim()
+            != pin
+        || detached.status.code() != Some(1)
+    {
+        return Err("checkout is not detached at the pin".into());
+    }
+    let mut marker = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(git_dir.join("phoenix-product-creation-owner"))
+        .map_err(|e| e.to_string())?;
+    marker
+        .write_all(ownership.as_bytes())
+        .map_err(|e| e.to_string())?;
+    marker.sync_all().map_err(|e| e.to_string())?;
+    std::fs::File::open(&git_dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| e.to_string())?;
+    crate::project_root_observation::verify_checkout_identity(source, expected)?;
+    verify_fixture_parents(source, parents)?;
+    if crate::project_root_observation::checkout_identity(destination)? != identity
+        || phoenix_core::git::observe_linked_worktree_fingerprint(destination).as_deref()
+            != Some(&registration)
+    {
+        return Err("physical checkout identity changed".into());
+    }
+    Ok(FixturePhysicalEvidence {
+        checkout: identity.checkout,
+        registration: format!("{}:{registration}", identity.git_dir),
+        common: identity.common_dir,
+    })
+}
+
 async fn assert_replaced_checkout_refused(
     db: &phoenix_db::Database,
     claimed: &phoenix_db::ClaimedProductCreationJob,
@@ -329,6 +475,7 @@ async fn assert_replaced_checkout_refused(
     std::fs::rename(saved, git).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
@@ -348,6 +495,7 @@ async fn project_blueprint_real_browser() {
     std::fs::create_dir(&git).unwrap();
     std::fs::create_dir(&shared).unwrap();
     std::fs::create_dir(&replacement).unwrap();
+    let git = std::fs::canonicalize(git).unwrap();
     assert!(phoenix_core::git::test_command(&[])
         .args(["init", "-q", "-b", "main"])
         .arg(&git)
@@ -373,6 +521,23 @@ async fn project_blueprint_real_browser() {
         .success());
     std::fs::write(shared.join("keep"), "shared-content").unwrap();
     std::fs::write(replacement.join("keep"), "replacement-content").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(git.join(".phoenix"))
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(git.join(".phoenix/worktrees"))
+            .unwrap();
+        std::fs::write(git.join(".git/info/exclude"), b"/.phoenix/\n").unwrap();
+    }
+    let parents = FixtureParents {
+        private: fixture_dir_identity(&git.join(".phoenix")).unwrap(),
+        worktrees: fixture_dir_identity(&git.join(".phoenix/worktrees")).unwrap(),
+    };
     let before = phoenix_core::git::test_command(&[])
         .args(["status", "--porcelain=v1", "--untracked-files=all"])
         .current_dir(&git)
@@ -701,6 +866,24 @@ async fn project_blueprint_real_browser() {
     );
     let (first, second) = (first.unwrap(), second.unwrap());
     assert_ne!(first, second);
+    assert!(!db
+        .schedule_product_creation_retry(
+            request_id,
+            &replacement_claim.claim,
+            "must remain admitted",
+            deadline + chrono::Duration::seconds(601)
+        )
+        .await
+        .unwrap());
+    assert!(!db
+        .mark_product_creation_cleanup_ambiguous(
+            request_id,
+            &replacement_claim.claim,
+            "must remain admitted",
+            deadline + chrono::Duration::seconds(601)
+        )
+        .await
+        .unwrap());
     let winner = if first {
         "first-effect"
     } else {
@@ -710,10 +893,318 @@ async fn project_blueprint_real_browser() {
         .complete_project_creation_no_effect(request_id, 0, &replacement_claim.claim, "wrong")
         .await
         .unwrap());
-    assert!(db
-        .complete_project_creation_no_effect(request_id, 0, &replacement_claim.claim, winner)
+    let original_request_id = request_id.to_owned();
+    let accepted_identity = crate::project_root_observation::CheckoutIdentity {
+        checkout: identities.0.clone(),
+        git_dir: identities.1.clone(),
+        common_dir: identities.2.clone(),
+    };
+    let destination = std::path::Path::new(&retried.2);
+    let saved = git.with_extension("post-admission-saved");
+    std::fs::rename(&git, &saved).unwrap();
+    std::fs::create_dir(&git).unwrap();
+    assert!(fixture_materialize(
+        &git,
+        destination,
+        &retried.0,
+        "foreign",
+        &accepted_identity,
+        &parents
+    )
+    .is_err());
+    assert_eq!(std::fs::read_dir(&git).unwrap().count(), 0);
+    std::fs::remove_dir(&git).unwrap();
+    std::fs::rename(saved, &git).unwrap();
+    let private_parent = git.join(".phoenix/worktrees");
+    let saved_parent = git.join(".phoenix/worktrees-saved");
+    let foreign_parent = temp.path().join("foreign-parent");
+    std::fs::create_dir(&foreign_parent).unwrap();
+    std::fs::write(foreign_parent.join("sentinel"), b"intact").unwrap();
+    std::fs::rename(&private_parent, &saved_parent).unwrap();
+    std::os::unix::fs::symlink(&foreign_parent, &private_parent).unwrap();
+    assert!(fixture_materialize(
+        &git,
+        destination,
+        &retried.0,
+        "foreign",
+        &accepted_identity,
+        &parents
+    )
+    .is_err());
+    assert_eq!(
+        std::fs::read(foreign_parent.join("sentinel")).unwrap(),
+        b"intact"
+    );
+    std::fs::remove_file(&private_parent).unwrap();
+    std::fs::create_dir(&private_parent).unwrap();
+    std::fs::write(private_parent.join("sentinel"), b"intact").unwrap();
+    assert!(fixture_materialize(
+        &git,
+        destination,
+        &retried.0,
+        "foreign",
+        &accepted_identity,
+        &parents
+    )
+    .is_err());
+    assert_eq!(
+        std::fs::read(private_parent.join("sentinel")).unwrap(),
+        b"intact"
+    );
+    std::fs::remove_file(private_parent.join("sentinel")).unwrap();
+    std::fs::remove_dir(&private_parent).unwrap();
+    std::fs::rename(saved_parent, private_parent).unwrap();
+    std::fs::create_dir(destination).unwrap();
+    assert!(fixture_materialize(
+        &git,
+        destination,
+        &retried.0,
+        "foreign",
+        &accepted_identity,
+        &parents
+    )
+    .is_err());
+    assert_eq!(std::fs::read_dir(destination).unwrap().count(), 0);
+    std::fs::remove_dir(destination).unwrap();
+    let evidence = fixture_materialize(
+        &git,
+        std::path::Path::new(&retried.2),
+        &retried.0,
+        "fixture-owned",
+        &accepted_identity,
+        &parents,
+    )
+    .expect("materialize admitted checkout");
+    let physical = phoenix_db::ProjectCreationPhysicalEvidence {
+        ownership_token: "fixture-owned",
+        exact_checkout_oid: &retried.0,
+        checkout_identity: &evidence.checkout,
+        registration_identity: &evidence.registration,
+        common_identity: &evidence.common,
+    };
+    assert!(!db
+        .settle_project_creation_effect(request_id, 0, &replacement_claim.claim, "wrong", &physical)
         .await
         .unwrap());
+    assert!(db
+        .settle_project_creation_effect(request_id, 0, &replacement_claim.claim, winner, &physical)
+        .await
+        .unwrap());
+    assert_eq!(
+        db.get_product_creation_job(request_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "claimed"
+    );
+    let reservations = db
+        .get_product_creation_resource_reservations(request_id)
+        .await
+        .unwrap();
+    assert_eq!(reservations[0].status, "present");
+    assert!(!db
+        .reserve_product_creation_resource(
+            "rebind",
+            request_id,
+            &replacement_claim.claim,
+            "foreign",
+            &retried.2,
+            deadline + chrono::Duration::seconds(601)
+        )
+        .await
+        .unwrap());
+    assert!(!db
+        .schedule_product_creation_retry(
+            request_id,
+            &replacement_claim.claim,
+            "retry",
+            deadline + chrono::Duration::seconds(601)
+        )
+        .await
+        .unwrap());
+    assert!(db
+        .claim_project_product_creation(
+            request_id,
+            "later",
+            "later",
+            deadline + chrono::Duration::seconds(1202),
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+    assert_eq!(
+        reservations[0].ownership_token.as_deref(),
+        Some("fixture-owned")
+    );
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_project_physical_evidence WHERE reservation_id = ?1",
+    )
+    .bind(&reservations[0].id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(recorded, 1);
+    let stored: (String, String, String) = sqlx::query_as("SELECT checkout_identity, registration_identity, common_identity FROM product_creation_project_physical_evidence WHERE reservation_id = ?1")
+        .bind(&reservations[0].id).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        stored,
+        (
+            evidence.checkout.clone(),
+            evidence.registration.clone(),
+            evidence.common.clone()
+        )
+    );
+
+    let control_project = uuid::Uuid::new_v4().to_string();
+    let control_request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(
+        &control_project,
+        "control",
+        &[
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: git.to_string_lossy().into_owned(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared.to_string_lossy().into_owned(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let cancelled_request = uuid::Uuid::new_v4().to_string();
+    accept_member(
+        State(state.clone()),
+        Path(control_project.clone()),
+        Json(MemberInput {
+            request_id: cancelled_request.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let cancelled_claim = db
+        .claim_project_product_creation(
+            &cancelled_request,
+            "cancel-worker",
+            "cancel-claim",
+            deadline,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let cancelled_start =
+        crate::runtime::creation_worker::prepare_project_root_start(&db, &cancelled_claim, 0)
+            .await
+            .unwrap();
+    assert!(db
+        .admit_project_creation_effect(
+            &cancelled_request,
+            0,
+            &cancelled_claim.claim,
+            "cancel-effect"
+        )
+        .await
+        .unwrap());
+    let cancelled_evidence = fixture_materialize(
+        &git,
+        std::path::Path::new(&cancelled_start.2),
+        &cancelled_start.0,
+        "cancel-owned",
+        &accepted_identity,
+        &parents,
+    )
+    .unwrap();
+    assert!(db
+        .cancel_product_creation(
+            &cancelled_request,
+            deadline + chrono::Duration::seconds(601)
+        )
+        .await
+        .unwrap());
+    let cancelled_physical = phoenix_db::ProjectCreationPhysicalEvidence {
+        ownership_token: "cancel-owned",
+        exact_checkout_oid: &cancelled_start.0,
+        checkout_identity: &cancelled_evidence.checkout,
+        registration_identity: &cancelled_evidence.registration,
+        common_identity: &cancelled_evidence.common,
+    };
+    assert!(db
+        .settle_project_creation_effect(
+            &cancelled_request,
+            0,
+            &cancelled_claim.claim,
+            "cancel-effect",
+            &cancelled_physical
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        db.get_product_creation_job(&cancelled_request)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "cancelling"
+    );
+    let cancelled_reservations = db
+        .get_product_creation_resource_reservations(&cancelled_request)
+        .await
+        .unwrap();
+    assert_eq!(cancelled_reservations[0].status, "cleanup_required");
+    assert!(!db
+        .reset_product_creation_resource_after_cleanup(
+            &cancelled_request,
+            &cancelled_claim.claim,
+            &cancelled_start.2,
+            deadline
+        )
+        .await
+        .unwrap());
+    assert!(db
+        .claim_next_product_creation_cleanup(
+            "blocked",
+            "blocked",
+            deadline + chrono::Duration::seconds(602),
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+    assert_eq!(
+        cancelled_reservations[0].ownership_token.as_deref(),
+        Some("cancel-owned")
+    );
+    accept_member(
+        State(state.clone()),
+        Path(control_project),
+        Json(MemberInput {
+            request_id: control_request.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let request_id = control_request.as_str();
+    let replacement_claim = db
+        .claim_project_product_creation(
+            request_id,
+            "control-worker",
+            "control-claim",
+            deadline,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let retried =
+        crate::runtime::creation_worker::prepare_project_root_start(&db, &replacement_claim, 0)
+            .await
+            .unwrap();
     assert!(db
         .admit_project_creation_effect(request_id, 0, &replacement_claim.claim, "unresolved")
         .await
@@ -856,6 +1347,16 @@ async fn project_blueprint_real_browser() {
     let restarted = phoenix_db::Database::open(dbpath.to_str().unwrap())
         .await
         .unwrap();
+    let physical_count: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?1")
+        .bind(&original_request_id).fetch_one(restarted.pool()).await.unwrap();
+    assert_eq!(physical_count, 1);
+    let persisted_physical: (String, String, String) = sqlx::query_as("SELECT e.checkout_identity, e.registration_identity, e.common_identity FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?1")
+        .bind(&original_request_id).fetch_one(restarted.pool()).await.unwrap();
+    assert_eq!(
+        persisted_physical,
+        (evidence.checkout, evidence.registration, evidence.common)
+    );
+
     let persisted: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1 AND effect_token = 'unresolved'")
         .bind(request_id).fetch_one(restarted.pool()).await.unwrap();
     assert_eq!(persisted, 1);
