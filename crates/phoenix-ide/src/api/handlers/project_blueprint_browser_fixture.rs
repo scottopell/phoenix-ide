@@ -2557,6 +2557,42 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap()
         .is_none());
+    assert!(
+        phoenix_core::git::test_command(&[])
+            .args(["checkout", "-q", "fixture-pin"])
+            .current_dir(&managed)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        restarted
+            .verify_project_workspace_for_delivery(&original_request_id, &qualification_claim.claim)
+            .await
+            .is_err()
+    );
+    assert!(
+        phoenix_core::git::test_command(&[])
+            .args(["checkout", "--detach", "-q", "main"])
+            .current_dir(&managed)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        restarted
+            .verify_project_workspace_for_delivery(&original_request_id, &qualification_claim.claim)
+            .await
+            .is_err()
+    );
+    assert!(
+        phoenix_core::git::test_command(&[])
+            .args(["checkout", "--detach", "-q", &saved_pin])
+            .current_dir(&managed)
+            .status()
+            .unwrap()
+            .success()
+    );
     assert_eq!(
         restarted
             .verify_project_workspace_for_delivery(&original_request_id, &qualification_claim.claim)

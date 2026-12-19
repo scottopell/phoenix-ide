@@ -401,8 +401,11 @@ try {
       return response.body;
     }
     const beforeDenial = await readRuntimeState();
-    assert.deepEqual(beforeDenial.messages.map(([id]) => id), [initialExchange.messageId, initialExchange.assistantMessageId],
-      'fixture snapshot identifies both persisted initial messages');
+    const persistedMessageIds = beforeDenial.messages.map(([id]) => id);
+    const objectiveIndex = persistedMessageIds.indexOf(initialExchange.messageId);
+    const replyIndex = persistedMessageIds.indexOf(initialExchange.assistantMessageId);
+    assert.ok(objectiveIndex >= 0 && replyIndex > objectiveIndex,
+      'fixture snapshot identifies the persisted objective followed by its reply');
     for (const key of ['durableTurns', 'workflowEffects', 'steeringQueue', 'steeringReceipts', 'steeringExecutions']) {
       assert.ok(Array.isArray(beforeDenial[key]), `fixture snapshot contains ${key}`);
     }

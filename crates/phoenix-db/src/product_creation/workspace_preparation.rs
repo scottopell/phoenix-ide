@@ -707,7 +707,7 @@ impl Database {
             return Err(DbError::Serialization("checkout witness changed".into()));
         }
         let exact_checkout_oid: String = sqlx::query_scalar("SELECT exact_checkout_oid FROM product_creation_project_root_starts WHERE request_id=?1 AND ordinal=0").bind(request_id).fetch_one(&self.pool).await?;
-        if mode == 0 {
+        if mode != 2 {
             verify_checkout_head(std::path::Path::new(&facts.2), &exact_checkout_oid)?;
         }
         let targets = [&facts.2, &facts.4];
@@ -736,7 +736,7 @@ impl Database {
                 return Err(DbError::Serialization("workspace mapping changed".into()));
             }
         }
-        if mode == 0 {
+        if mode != 2 {
             verify_checkout_head(std::path::Path::new(&facts.2), &exact_checkout_oid)?;
         }
         verify_workspace_paths(
