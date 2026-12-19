@@ -185,6 +185,7 @@ try {
   await missingAlert.waitFor();
   assert.equal(await missingAlert.textContent(), missingError);
   assert.equal(await missingPanel.getByRole('button', { name: 'Edit Project blueprint', exact: true }).count(), 0);
+  await missing.close();
   const listURL = '/new?qualify-project-blueprint=1';
   const retainedName = `Retained blueprint ${randomUUID()}`;
   // The rejected-create form in the original tab still has the directory/directory draft.
@@ -338,6 +339,7 @@ try {
   assert.equal(await staleMemberAlert.textContent(), staleMemberError);
   await assertPendingMember(staleMemberView);
   assert.equal(await memberRegion(staleMemberView).locator('[data-member-id]').count(), 1, 'refusal did not show another pending member');
+  await staleMemberView.close();
 
   const staleEdit = await replace();
   assert.equal(staleEdit.status(), 404, 'stale valid replacement cannot resurrect the archived Project');
