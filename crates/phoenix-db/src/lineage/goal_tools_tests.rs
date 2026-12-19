@@ -402,6 +402,7 @@ async fn seed_legacy_tools_retention(
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn real_145_provenance_and_tools_retention_survive_upgrade_delete_and_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("retention.db");

@@ -1688,6 +1688,13 @@ async fn project_blueprint_real_browser() {
         .publish_prepared_project_for_qualification(&unstaged)
         .await
         .is_err());
+    let mut requesting = input.clone();
+    requesting.conversation.state =
+        phoenix_core::domain::sm_state::ConvState::LlmRequesting { attempt: 0 };
+    assert!(restarted
+        .publish_prepared_project_for_qualification(&requesting)
+        .await
+        .is_err());
     sqlx::query("CREATE TRIGGER fixture_fail_binding BEFORE UPDATE OF project_mapping_request_id ON work_scopes WHEN NEW.project_mapping_request_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END")
         .execute(restarted.pool()).await.unwrap();
     assert!(restarted

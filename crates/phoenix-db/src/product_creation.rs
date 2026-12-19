@@ -2460,10 +2460,14 @@ impl Database {
         if !matches!(&input.environment, EnvironmentContext::UnownedCwd { cwd } if cwd == &destination)
             || input.conversation.cwd != destination
             || !input.conversation.archived
+            || !matches!(
+                &input.conversation.state,
+                phoenix_core::domain::sm_state::ConvState::Idle
+            )
             || input.git_publication.is_some()
         {
             return Err(DbError::Serialization(
-                "Project workspace cwd mismatch".into(),
+                "invalid staged Project publication".into(),
             ));
         }
         self.publish_product_creation_inner(input, Some(&destination))
