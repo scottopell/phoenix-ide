@@ -1285,6 +1285,55 @@ fn ensure_phoenix_staging_ignored(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(dead_code, reason = "Project scheduler is not yet enabled")]
+pub(crate) async fn prepare_project_root_start(
+    db: &phoenix_db::Database,
+    claimed: &phoenix_db::ClaimedProductCreationJob,
+    ordinal: i64,
+) -> Result<(String, String, String), String> {
+    let request_id = &claimed.job.request_id;
+    if let Some(start) = db
+        .project_root_start(request_id, ordinal, &claimed.claim, None)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(start);
+    }
+    let repository = db
+        .claimed_project_git_root(request_id, ordinal, &claimed.claim)
+        .await
+        .map_err(|error| error.to_string())?;
+    let repo_for_pin = repository.clone();
+    let (oid, base) = tokio::task::spawn_blocking(move || {
+        let path = Path::new(&repo_for_pin);
+        if std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
+            return Err(
+                "captured Project root no longer resolves to the same location".to_string(),
+            );
+        }
+        strict_product_creation_pin(path)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let key = format!(
+        "{}-project-root-{ordinal}",
+        claimed.job.product_conversation_id
+    );
+    let path = deterministic_worktree_path(&repository, &key);
+    let path = path
+        .to_str()
+        .ok_or("Project reservation path is not UTF-8")?;
+    db.project_root_start(
+        request_id,
+        ordinal,
+        &claimed.claim,
+        Some((&oid, &base, path)),
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "Project root reservation was not established".to_string())
+}
+
 fn strict_product_creation_pin(repo_root: &Path) -> Result<(String, String), String> {
     let _lock = RepositoryMutationLock::acquire(repo_root).map_err(|e| e.0)?;
     let remotes = crate::git_ops::run_git(repo_root, &["remote"])

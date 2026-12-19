@@ -289,6 +289,7 @@ async fn read(
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
+    use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -305,12 +306,28 @@ async fn project_blueprint_real_browser() {
     std::fs::create_dir(&shared).unwrap();
     std::fs::create_dir(&replacement).unwrap();
     assert!(phoenix_core::git::test_command(&[])
-        .args(["init", "-q"])
+        .args(["init", "-q", "-b", "main"])
         .arg(&git)
         .status()
         .unwrap()
         .success());
     std::fs::write(git.join("keep"), "git-content").unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial"
+        ])
+        .current_dir(&git)
+        .status()
+        .unwrap()
+        .success());
     std::fs::write(shared.join("keep"), "shared-content").unwrap();
     std::fs::write(replacement.join("keep"), "replacement-content").unwrap();
     let before = phoenix_core::git::test_command(&[])
@@ -515,11 +532,140 @@ async fn project_blueprint_real_browser() {
             "test",
             "test",
             deadline,
-            chrono::Duration::seconds(30)
+            chrono::Duration::minutes(10)
         )
         .await
         .unwrap()
         .is_none());
+    let claimed = db
+        .claim_project_product_creation(
+            request_id,
+            "project-worker",
+            "first",
+            deadline,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .expect("Project claim");
+    assert!(db
+        .claim_project_product_creation(
+            request_id,
+            "other",
+            "other",
+            deadline,
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    let start = crate::runtime::creation_worker::prepare_project_root_start(&db, &claimed, 0)
+        .await
+        .unwrap();
+    let original = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "refs/heads/main"])
+        .current_dir(&git)
+        .output()
+        .unwrap();
+    assert!(original.status.success());
+    assert_eq!(start.0, String::from_utf8(original.stdout).unwrap().trim());
+    assert_eq!(start.1, "main");
+    assert!(!std::path::Path::new(&start.2).exists());
+    assert!(db
+        .project_root_start(request_id, 1, &claimed.claim, None)
+        .await
+        .is_err());
+    assert!(phoenix_core::git::test_command(&[])
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "advance"
+        ])
+        .current_dir(&git)
+        .status()
+        .unwrap()
+        .success());
+    let moved = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "refs/heads/main"])
+        .current_dir(&git)
+        .output()
+        .unwrap();
+    assert!(moved.status.success());
+    assert_ne!(start.0, String::from_utf8(moved.stdout).unwrap().trim());
+    let replacement_claim = db
+        .claim_project_product_creation(
+            request_id,
+            "replacement-worker",
+            "second",
+            deadline + chrono::Duration::seconds(601),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .expect("expired Project claim is replaceable");
+    assert!(db
+        .project_root_start(request_id, 0, &claimed.claim, None)
+        .await
+        .is_err());
+    let retried =
+        crate::runtime::creation_worker::prepare_project_root_start(&db, &replacement_claim, 0)
+            .await
+            .unwrap();
+    assert_eq!(start, retried);
+    assert!(!std::path::Path::new(&retried.2).exists());
+    let reservations = db
+        .get_product_creation_resource_reservations(request_id)
+        .await
+        .unwrap();
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(
+        reservations[0].generation,
+        replacement_claim.claim.generation
+    );
+    assert_eq!(reservations[0].status, "reserved");
+    assert!(reservations[0].ownership_token.is_none());
+    let ordinary_intent = ProductCreationIntent {
+        cwd: git.to_str().unwrap().to_string(),
+        objective: "Single root control".into(),
+        origin: ProductCreationOrigin::UserApi,
+        model: None,
+        effort: None,
+        access_plan: None,
+        workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+        images: Vec::new(),
+    };
+    db.accept_product_creation("single-root-control", &ordinary_intent)
+        .await
+        .unwrap();
+    assert!(db
+        .claim_project_product_creation(
+            "single-root-control",
+            "wrong-worker",
+            "wrong-token",
+            deadline,
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .claim_product_creation(
+            "single-root-control",
+            "ordinary-worker",
+            "ordinary-token",
+            deadline,
+            chrono::Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_some());
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM named_projects WHERE name = ?1")
         .bind(rejected_name)
         .fetch_one(db.pool())
