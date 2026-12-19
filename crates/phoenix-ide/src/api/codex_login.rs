@@ -399,12 +399,30 @@ struct PkceDriveConfig {
     publication_gate: Arc<Mutex<()>>,
 }
 
+#[derive(Debug)]
+struct LoginFailure {
+    error: LoginError,
+    /// Retained when credentials were already atomically renamed on disk
+    /// (`LoginError::DurabilitySyncFailed`) so settlement holds the publication
+    /// gate across registry reload and status publication.
+    publication: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl From<LoginError> for LoginFailure {
+    fn from(error: LoginError) -> Self {
+        Self {
+            error,
+            publication: None,
+        }
+    }
+}
+
 async fn drive_pkce(
     cancel: CancellationToken,
     loopback: Option<LoopbackServer>,
     manual_rx: oneshot::Receiver<ManualCallback>,
     config: PkceDriveConfig,
-) -> Result<(LoginResult, tokio::sync::OwnedMutexGuard<()>), LoginError> {
+) -> Result<(LoginResult, tokio::sync::OwnedMutexGuard<()>), LoginFailure> {
     let PkceDriveConfig {
         expected_state,
         verifier,
@@ -420,8 +438,8 @@ async fn drive_pkce(
     let code = if let Some(mut server) = loopback {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(LoginError::Cancelled),
-            () = phoenix_time::timer::sleep(PKCE_TIMEOUT) => return Err(LoginError::Cancelled),
+            () = cancel.cancelled() => return Err(LoginError::Cancelled.into()),
+            () = phoenix_time::timer::sleep(PKCE_TIMEOUT) => return Err(LoginError::Cancelled.into()),
             cb = &mut server.callback_rx => {
                 match cb.map_err(|_| LoginError::Loopback("callback channel closed".into()))? {
                     CallbackPayload::Success { code, state: returned_state } => {
@@ -432,7 +450,8 @@ async fn drive_pkce(
                         return Err(LoginError::OAuth(match description {
                             Some(d) if !d.is_empty() => format!("{error}: {d}"),
                             _ => error,
-                        }));
+                        })
+                        .into());
                     }
                 }
             }
@@ -454,8 +473,8 @@ async fn drive_pkce(
     } else {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(LoginError::Cancelled),
-            () = phoenix_time::timer::sleep(PKCE_TIMEOUT) => return Err(LoginError::Cancelled),
+            () = cancel.cancelled() => return Err(LoginError::Cancelled.into()),
+            () = phoenix_time::timer::sleep(PKCE_TIMEOUT) => return Err(LoginError::Cancelled.into()),
             manual = manual_rx => {
                 let m = manual.map_err(|_| {
                     LoginError::Loopback("manual code channel closed (no loopback)".into())
@@ -470,28 +489,35 @@ async fn drive_pkce(
     // cancellation that lands between the callback and the file-write still
     // short-circuits before we spend any tokens.
     if cancel.is_cancelled() {
-        return Err(LoginError::Cancelled);
+        return Err(LoginError::Cancelled.into());
     }
 
     let tokens = tokio::select! {
         biased;
-        () = cancel.cancelled() => return Err(LoginError::Cancelled),
+        () = cancel.cancelled() => return Err(LoginError::Cancelled.into()),
         r = exchange_pkce_code(ISSUER_BASE, CLIENT_ID, &redirect_uri, &verifier, &code) => r?,
     };
 
     let publication = publication_gate.lock_owned().await;
     if cancel.is_cancelled() {
-        return Err(LoginError::Cancelled);
+        return Err(LoginError::Cancelled.into());
     }
 
-    finalize_login(&login_target, tokens).map(|result| (result, publication))
+    match finalize_login(&login_target, tokens) {
+        Ok(result) => Ok((result, publication)),
+        Err(error @ LoginError::DurabilitySyncFailed(_)) => Err(LoginFailure {
+            error,
+            publication: Some(publication),
+        }),
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn settle_pkce(
     mgr: &Arc<CodexLoginManager>,
     llm_registry: &Arc<phoenix_llm::ModelRegistry>,
     session_id: &str,
-    outcome: Result<(LoginResult, tokio::sync::OwnedMutexGuard<()>), LoginError>,
+    outcome: Result<(LoginResult, tokio::sync::OwnedMutexGuard<()>), LoginFailure>,
 ) {
     let session = {
         let sessions = mgr.pkce.lock().await;
@@ -509,7 +535,21 @@ async fn settle_pkce(
             session.inner.lock().await.status.outcome = Some(Ok(result));
             drop(publication);
         }
-        Err(error) => session.inner.lock().await.status.outcome = Some(Err(error)),
+        Err(LoginFailure {
+            error: error @ LoginError::DurabilitySyncFailed(_),
+            publication,
+        }) => {
+            tracing::warn!(
+                error = %error,
+                "codex_login: PKCE credentials committed on disk despite directory sync failure; reloading registry"
+            );
+            llm_registry.reload_codex_credential().await;
+            session.inner.lock().await.status.outcome = Some(Err(error));
+            drop(publication);
+        }
+        Err(LoginFailure { error, .. }) => {
+            session.inner.lock().await.status.outcome = Some(Err(error));
+        }
     }
     schedule_pkce_sweep(mgr.clone(), session_id.to_string());
 }
@@ -813,7 +853,7 @@ async fn drive_device_code(
     device: DeviceCode,
     login_target: PathBuf,
     publication_gate: Arc<Mutex<()>>,
-) -> Result<(LoginResult, tokio::sync::OwnedMutexGuard<()>), LoginError> {
+) -> Result<(LoginResult, tokio::sync::OwnedMutexGuard<()>), LoginFailure> {
     // Race the long polling loop against user cancellation. Without this,
     // pressing Cancel only deletes the session record while the poll keeps
     // running — and if the user has already (or subsequently) completes the
@@ -821,31 +861,38 @@ async fn drive_device_code(
     // `~/.phoenix-ide/codex-auth.json` against their wishes.
     let tokens = tokio::select! {
         biased;
-        () = cancel.cancelled() => return Err(LoginError::Cancelled),
+        () = cancel.cancelled() => return Err(LoginError::Cancelled.into()),
         r = poll_device_code(&device) => r?,
     };
     let publication = publication_gate.lock_owned().await;
     if cancel.is_cancelled() {
-        return Err(LoginError::Cancelled);
+        return Err(LoginError::Cancelled.into());
     }
-    finalize_login(&login_target, tokens).map(|result| (result, publication))
+    match finalize_login(&login_target, tokens) {
+        Ok(result) => Ok((result, publication)),
+        Err(error @ LoginError::DurabilitySyncFailed(_)) => Err(LoginFailure {
+            error,
+            publication: Some(publication),
+        }),
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn settle_device(
     mgr: &Arc<CodexLoginManager>,
     llm_registry: &Arc<phoenix_llm::ModelRegistry>,
     session_id: &str,
-    outcome: Result<(LoginResult, tokio::sync::OwnedMutexGuard<()>), LoginError>,
+    outcome: Result<(LoginResult, tokio::sync::OwnedMutexGuard<()>), LoginFailure>,
 ) {
     let session = {
         let sessions = mgr.device.lock().await;
         sessions.get(session_id).cloned()
     };
     let Some(session) = session else { return };
-    if let Err(err) = &outcome {
+    if let Err(failure) = &outcome {
         tracing::warn!(
             user_code = %session.user_code,
-            error = %err,
+            error = %failure.error,
             "codex_login: device code flow ended in error"
         );
     }
@@ -856,7 +903,22 @@ async fn settle_device(
             session.status.lock().await.outcome = Some(Ok(result));
             drop(publication);
         }
-        Err(error) => session.status.lock().await.outcome = Some(Err(error)),
+        Err(LoginFailure {
+            error: error @ LoginError::DurabilitySyncFailed(_),
+            publication,
+        }) => {
+            tracing::warn!(
+                user_code = %session.user_code,
+                error = %error,
+                "codex_login: device-code credentials committed on disk despite directory sync failure; reloading registry"
+            );
+            llm_registry.reload_codex_credential().await;
+            session.status.lock().await.outcome = Some(Err(error));
+            drop(publication);
+        }
+        Err(LoginFailure { error, .. }) => {
+            session.status.lock().await.outcome = Some(Err(error));
+        }
     }
     schedule_device_sweep(mgr.clone(), session_id.to_string());
 }
@@ -1406,7 +1468,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(err, LoginError::Cancelled),
+            matches!(err.error, LoginError::Cancelled),
             "expected Cancelled, got {err:?}"
         );
     }
