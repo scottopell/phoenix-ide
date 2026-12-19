@@ -1816,6 +1816,7 @@ impl Database {
                  retry_at_unix_micros = NULL, updated_at_unix_micros = ?1
              WHERE request_id = ?5
                AND EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) = ?6
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND (
                  status = 'accepted'
                  OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?1)
@@ -1926,6 +1927,7 @@ impl Database {
              JOIN product_creation_jobs j ON j.request_id = r.request_id
              WHERE r.request_id = ?1 AND r.ordinal = ?2 AND r.kind = 'git_checkout'
                AND p.git_policy = 'managed' AND j.status = 'claimed'
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = r.request_id)
                AND j.claim_generation = ?3 AND j.claim_worker_id = ?4 AND j.claim_token = ?5
                AND j.claim_lease_until_unix_micros > ?6 AND j.published_product_id IS NULL
                AND j.published_conversation_id IS NULL",
@@ -1979,6 +1981,13 @@ impl Database {
         {
             return Err(DbError::ProductCreationIntentInvalid(
                 "invalid Project root start".into(),
+            ));
+        }
+        let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions WHERE resource_identity = ?1)")
+            .bind(path).fetch_one(&mut *tx).await?;
+        if occupied {
+            return Err(DbError::Serialization(
+                "Project destination has an unresolved effect".into(),
             ));
         }
         let id = format!("{request_id}:project-root:{ordinal}");
@@ -2424,6 +2433,7 @@ impl Database {
              WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                AND claim_worker_id = ?3 AND claim_token = ?4
                AND claim_lease_until_unix_micros > ?5
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND provisioning_stage = 'commit_metadata'
                AND stage_updated_at_unix_micros <= ?5",
         )
@@ -2883,6 +2893,60 @@ impl Database {
         .map_err(DbError::from)
     }
 
+    pub async fn admit_project_creation_effect(
+        &self,
+        request_id: &str,
+        ordinal: i64,
+        claim: &ProductCreationClaim,
+        effect_token: &str,
+    ) -> DbResult<bool> {
+        if effect_token.trim().is_empty() {
+            return Err(DbError::Serialization(
+                "empty Project effect token".to_string(),
+            ));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = self.product_creation_fence_now();
+        let result = sqlx::query(
+            "INSERT INTO product_creation_project_effect_admissions
+                (reservation_id, request_id, generation, worker_id, claim_token, effect_token, resource_identity, admitted_at_unix_micros)
+             SELECT r.id, r.request_id, r.generation, ?4, ?5, ?6, r.resource_identity, ?7
+             FROM product_creation_project_root_starts s
+             JOIN product_creation_resource_reservations r ON r.id = s.reservation_id
+             JOIN product_creation_jobs j ON j.request_id = s.request_id
+             WHERE s.request_id = ?1 AND s.ordinal = ?2 AND r.request_id = ?1
+               AND r.status = 'reserved' AND r.ownership_token IS NULL AND r.generation = ?3
+               AND j.status = 'claimed' AND j.claim_generation = ?3
+               AND j.claim_worker_id = ?4 AND j.claim_token = ?5
+               AND j.claim_lease_until_unix_micros > ?7
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?1 OR a.resource_identity = r.resource_identity)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations other WHERE other.id <> r.id AND other.resource_identity = r.resource_identity AND other.status <> 'released')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(request_id).bind(ordinal).bind(claim.generation).bind(&claim.worker_id)
+        .bind(&claim.token).bind(effect_token).bind(now)
+        .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn complete_project_creation_no_effect(
+        &self,
+        request_id: &str,
+        ordinal: i64,
+        claim: &ProductCreationClaim,
+        effect_token: &str,
+    ) -> DbResult<bool> {
+        let result = sqlx::query(
+            "DELETE FROM product_creation_project_effect_admissions
+             WHERE request_id = ?1 AND generation = ?3 AND worker_id = ?4
+               AND claim_token = ?5 AND effect_token = ?6
+               AND reservation_id = (SELECT reservation_id FROM product_creation_project_root_starts WHERE request_id = ?1 AND ordinal = ?2)",
+        ).bind(request_id).bind(ordinal).bind(claim.generation).bind(&claim.worker_id)
+         .bind(&claim.token).bind(effect_token).execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn reserve_product_creation_resource(
         &self,
         reservation_id: &str,
@@ -2900,6 +2964,7 @@ impl Database {
                WHERE EXISTS (
                    SELECT 1 FROM product_creation_jobs j
                    WHERE j.request_id = ?2 AND j.status = 'claimed'
+                     AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2 OR a.resource_identity = ?5)
                      AND j.claim_generation = ?3 AND j.claim_worker_id = ?7 AND j.claim_token = ?8
                      AND j.claim_lease_until_unix_micros > ?6
                      AND j.published_product_id IS NULL AND j.published_conversation_id IS NULL
@@ -2944,6 +3009,7 @@ impl Database {
             "UPDATE product_creation_resource_reservations
              SET ownership_token = ?7, updated_at_unix_micros = ?1
              WHERE request_id = ?2 AND generation = ?3 AND resource_identity = ?4
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2)
                AND (
                    (status = 'reserved' AND (ownership_token IS NULL OR ownership_token = ?7))
                    OR (status = 'present' AND ownership_token = ?7)
@@ -2985,6 +3051,7 @@ impl Database {
              SET status = 'present', ownership_token = ?7, updated_at_unix_micros = ?1
              WHERE request_id = ?2 AND generation = ?3 AND resource_identity = ?4
                AND status = 'reserved'
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2)
                AND EXISTS (
                    SELECT 1 FROM product_creation_jobs j
                    WHERE j.request_id = ?2 AND j.status = 'claimed'
@@ -3017,6 +3084,7 @@ impl Database {
              SET status = 'reserved', ownership_token = NULL, updated_at_unix_micros = ?1
              WHERE request_id = ?2 AND generation = ?3 AND resource_identity = ?4
                AND status IN ('reserved', 'present')
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2)
                AND EXISTS (
                    SELECT 1 FROM product_creation_jobs job
                    WHERE job.request_id = ?2 AND job.status = 'claimed'
@@ -3208,6 +3276,7 @@ impl Database {
              WHERE updated_at_unix_micros <= ?1
                AND (cleanup_lease_until_unix_micros IS NULL OR cleanup_lease_until_unix_micros <= ?1)
                AND status IN ('cancelling', 'deletion_pending')
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id)
              ORDER BY updated_at_unix_micros, request_id
              LIMIT 1",
         )
@@ -3225,7 +3294,8 @@ impl Database {
              SET cleanup_worker_id = ?1, cleanup_token = ?2,
                  cleanup_lease_until_unix_micros = ?3
              WHERE request_id = ?4 AND claim_generation = ?5
-               AND (cleanup_lease_until_unix_micros IS NULL OR cleanup_lease_until_unix_micros <= ?6)",
+               AND (cleanup_lease_until_unix_micros IS NULL OR cleanup_lease_until_unix_micros <= ?6)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)",
         )
         .bind(worker_id)
         .bind(token)
@@ -3330,6 +3400,7 @@ impl Database {
              SET status = ?7, updated_at_unix_micros = ?1
              WHERE id = ?2 AND request_id = ?3 AND generation = ?4
                AND (status = 'cleanup_required' OR status = 'conflict')
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?3)
                AND EXISTS (
                    SELECT 1 FROM product_creation_jobs j
                    WHERE j.request_id = ?3 AND j.claim_generation = ?4
@@ -3362,7 +3433,8 @@ impl Database {
              FROM product_creation_jobs
              WHERE request_id = ?1 AND status = ?2 AND claim_generation = ?3
                AND cleanup_worker_id = ?4 AND cleanup_token = ?5
-               AND cleanup_lease_until_unix_micros > ?6",
+               AND cleanup_lease_until_unix_micros > ?6
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)",
         )
         .bind(&cleanup.job.request_id)
         .bind(&cleanup.job.status)
@@ -3548,6 +3620,7 @@ impl Database {
                         END AS deadline
                  FROM product_creation_jobs
                  WHERE status IN ('cancelling', 'deletion_pending')
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
              )",
         )
         .fetch_one(&self.pool)
@@ -6920,6 +6993,12 @@ mod product_creation_tests {
                 .unwrap(),
             ProductCreationAcceptOutcome::Accepted(_)
         ));
+        assert!(matches!(
+            db.accept_project_member("cancel-first", "p", &intent, Some(&capture))
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
         sqlx::query("UPDATE named_projects SET archived = 1 WHERE id = 'p'")
             .execute(db.pool())
             .await
@@ -6960,8 +7039,13 @@ mod product_creation_tests {
             ProductCreationAcceptOutcome::Conflict
         ));
         assert_project_root_start_retries(&db).await;
+        assert_cancel_before_project_effect_admission(&db).await;
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercise reservation and admission across claim replacement"
+    )]
     async fn assert_project_root_start_retries(db: &Database) {
         let now = phoenix_time::utc_now();
         let claim = db
@@ -7054,11 +7138,110 @@ mod product_creation_tests {
             .unwrap();
         assert_eq!(reservations.len(), 1);
         assert_eq!(reservations[0].generation, replacement.claim.generation);
+        db.test_set_product_creation_now(now + chrono::Duration::seconds(1202));
+        assert!(!db
+            .admit_project_creation_effect("accepted", 0, &replacement.claim, "expired")
+            .await
+            .unwrap());
+        db.test_set_product_creation_now(now + chrono::Duration::seconds(602));
+        assert!(!db
+            .admit_project_creation_effect("accepted", 0, &claim.claim, "stale")
+            .await
+            .unwrap());
+        let (a, b) = tokio::join!(
+            db.admit_project_creation_effect("accepted", 0, &replacement.claim, "a"),
+            db.admit_project_creation_effect("accepted", 0, &replacement.claim, "b"),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_ne!(a, b);
+        let winner = if a { "a" } else { "b" };
+        assert!(db
+            .claim_project_product_creation(
+                "accepted",
+                "third",
+                "third",
+                now + chrono::Duration::seconds(1202),
+                chrono::Duration::minutes(10)
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .project_root_start("accepted", 0, &replacement.claim, None)
+            .await
+            .is_err());
+        assert!(!db
+            .complete_project_creation_no_effect("accepted", 0, &replacement.claim, "wrong")
+            .await
+            .unwrap());
+        assert!(db
+            .complete_project_creation_no_effect("accepted", 0, &replacement.claim, winner)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.project_root_start("accepted", 0, &replacement.claim, None)
+                .await
+                .unwrap()
+                .unwrap(),
+            start
+        );
         sqlx::query("UPDATE product_creation_resource_reservations SET status = 'cleanup_required' WHERE request_id = 'accepted'").execute(db.pool()).await.unwrap();
         assert!(db
             .project_root_start("accepted", 0, &replacement.claim, None)
             .await
             .is_err());
+    }
+
+    async fn assert_cancel_before_project_effect_admission(db: &Database) {
+        let now = phoenix_time::utc_now();
+        db.test_set_product_creation_now(now);
+        let claimed = db
+            .claim_project_product_creation(
+                "cancel-first",
+                "worker",
+                "claim",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.project_root_start(
+            "cancel-first",
+            0,
+            &claimed.claim,
+            Some((&"c".repeat(40), "main", "/cancel-first")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(db
+            .cancel_product_creation("cancel-first", now)
+            .await
+            .unwrap());
+        assert!(!db
+            .admit_project_creation_effect("cancel-first", 0, &claimed.claim, "late")
+            .await
+            .unwrap());
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id = 'cancel-first'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        assert!(db.next_product_creation_deadline().await.unwrap().is_some());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "cleanup",
+                "cleanup-token",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.job.request_id, "cancel-first");
     }
 
     #[tokio::test]

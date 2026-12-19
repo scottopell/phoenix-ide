@@ -1145,6 +1145,20 @@ const MIGRATIONS: &[Migration] = &[
               ALTER TABLE product_creation_project_roots ADD COLUMN git_dir_identity TEXT;
               ALTER TABLE product_creation_project_roots ADD COLUMN common_dir_identity TEXT;",
     },
+    Migration {
+        version: 217,
+        name: "project_creation_effect_admissions",
+        sql: r"CREATE TABLE product_creation_project_effect_admissions (
+            reservation_id TEXT PRIMARY KEY REFERENCES product_creation_resource_reservations(id) ON DELETE RESTRICT,
+            request_id TEXT NOT NULL REFERENCES product_creation_jobs(request_id) ON DELETE RESTRICT,
+            generation INTEGER NOT NULL,
+            worker_id TEXT NOT NULL,
+            claim_token TEXT NOT NULL,
+            effect_token TEXT NOT NULL CHECK (length(effect_token) > 0),
+            resource_identity TEXT NOT NULL UNIQUE,
+            admitted_at_unix_micros INTEGER NOT NULL
+        );",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17717,6 +17731,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (217, "project_creation_effect_admissions"),
         (216, "project_capture_checkout_identity"),
         (215, "project_creation_root_starts"),
         (214, "project_capture_resolved_paths"),
