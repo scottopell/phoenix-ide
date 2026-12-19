@@ -509,6 +509,14 @@ async fn settle_pkce(
             session.inner.lock().await.status.outcome = Some(Ok(result));
             drop(publication);
         }
+        Err(error @ LoginError::DurabilitySyncFailed(_)) => {
+            tracing::warn!(
+                error = %error,
+                "codex_login: PKCE credentials committed on disk despite directory sync failure; reloading registry"
+            );
+            llm_registry.reload_codex_credential().await;
+            session.inner.lock().await.status.outcome = Some(Err(error));
+        }
         Err(error) => session.inner.lock().await.status.outcome = Some(Err(error)),
     }
     schedule_pkce_sweep(mgr.clone(), session_id.to_string());
@@ -855,6 +863,15 @@ async fn settle_device(
             llm_registry.reload_codex_credential().await;
             session.status.lock().await.outcome = Some(Ok(result));
             drop(publication);
+        }
+        Err(error @ LoginError::DurabilitySyncFailed(_)) => {
+            tracing::warn!(
+                user_code = %session.user_code,
+                error = %error,
+                "codex_login: device-code credentials committed on disk despite directory sync failure; reloading registry"
+            );
+            llm_registry.reload_codex_credential().await;
+            session.status.lock().await.outcome = Some(Err(error));
         }
         Err(error) => session.status.lock().await.outcome = Some(Err(error)),
     }
