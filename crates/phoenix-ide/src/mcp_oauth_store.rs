@@ -6,7 +6,7 @@
 
 use crate::db::{
     Database, McpOAuthGrantId, McpOAuthLoopbackRegistrationRow, McpOAuthRegistrationRow,
-    McpOAuthTokenWrite,
+    McpOAuthTokenWrite, NativeOAuthGrantCandidate,
 };
 use crate::tools::mcp::oauth::{
     LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
@@ -49,6 +49,7 @@ fn registration_row(record: &OAuthRegistrationRecord) -> McpOAuthRegistrationRow
 fn token_write(record: &OAuthTokenWrite) -> McpOAuthTokenWrite {
     McpOAuthTokenWrite {
         server_name: record.server_name.clone(),
+        refresh_target: record.refresh_target.clone(),
         loopback_registration_id: record.loopback_registration_id,
         resource_uri: record.resource.clone(),
         scopes: record.scopes.join(" "),
@@ -126,6 +127,7 @@ impl OAuthStore for DbOAuthStore {
             grant_id: row.grant_id,
             token: OAuthTokenWrite {
                 server_name: row.token.server_name,
+                refresh_target: row.token.refresh_target,
                 loopback_registration_id: row.token.loopback_registration_id,
                 resource: row.token.resource_uri,
                 scopes: row
@@ -141,13 +143,17 @@ impl OAuthStore for DbOAuthStore {
         }))
     }
 
-    async fn eligible_grant_id(
+    async fn native_grant_candidate(
         &self,
         server_name: &str,
         resource: &str,
-    ) -> Result<Option<McpOAuthGrantId>, String> {
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
         self.db
-            .eligible_mcp_oauth_grant_id(server_name, resource, phoenix_time::utc_now().timestamp())
+            .native_mcp_oauth_grant_candidate(
+                server_name,
+                resource,
+                phoenix_time::utc_now().timestamp(),
+            )
             .await
             .map_err(|e| e.to_string())
     }
@@ -168,6 +174,17 @@ impl OAuthStore for DbOAuthStore {
             .refresh_mcp_oauth_token(predecessor, &token_write(record))
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn delete_grant(
+        &self,
+        server_name: &str,
+        predecessor: McpOAuthGrantId,
+    ) -> Result<(), String> {
+        self.db
+            .delete_mcp_oauth_grant(server_name, predecessor)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn delete_token(&self, server_name: &str) -> Result<(), String> {

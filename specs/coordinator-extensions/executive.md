@@ -103,8 +103,11 @@ not available through an MCP UI or broker configuration, and does not require
 the broker to be configured or running. A successful eligible response is
 `{"status":"review_required","grant_id":"…"}`; copy only that opaque
 `grant_id` after verifying the intended sign-in account.
-`not_eligible` means that exact slot is missing or ineligible. This
-inspection does not attest an account, approve tools or expose authorization
+`not_eligible` means that exact slot is missing or ineligible. If the reason is
+`native_oauth_reauthorization_required`, the grant still works for ordinary MCP
+but lacks a recorded refresh target. Complete one new ordinary sign-in, then
+inspect and pin the new grant ID for Ember. This inspection does
+not attest an account, approve tools or expose authorization
 URLs or credentials. Do not share the full request URL, which contains the
 server name, in diagnostics or logs; redact `ember_grant` values from captured
 URLs. The response is marked `Cache-Control: no-store`.
@@ -127,8 +130,10 @@ activate this reference. Activation-policy edits take effect at Phoenix restart;
 native MCP config changes follow ordinary MCP reconciliation and any changed or
 removed source fails the pin closed. A new authorization/account replacement
 changes the grant ID and requires the operator to review and repin; token refresh
-preserves the ID. Neither a ready connection nor a tool list grants Ember access
-by itself.
+preserves the ID. After a tool or catalog request is rejected, pinned recovery
+uses the saved refresh target and initializes a fresh session. The failed
+request is not replayed, and Ember must select from the new catalog. Neither a
+ready connection nor a tool list grants Ember access by itself.
 
 ## Verification Summary
 

@@ -546,8 +546,11 @@ valid for the Ember activation, and return `Cache-Control: no-store`.
 An eligible slot SHALL return only
 `{"status":"review_required","grant_id":"<opaque non-secret grant ID>"}`;
 otherwise it SHALL return `{"status":"not_eligible","reason":"<bounded reason>"}`.
-It SHALL NOT return the authorization URL, tokens, client secrets, account data,
-endpoint or scopes. This is metadata-only inspection, not account attestation or
+For an otherwise eligible slot whose installed grant lacks a recorded refresh
+target, the reason SHALL be `native_oauth_reauthorization_required` and the
+response SHALL NOT include the legacy grant ID. The inspection SHALL NOT return
+the authorization URL, tokens, client secrets, account data, endpoint or scopes.
+This is metadata-only inspection, not account attestation or
 approval; it SHALL NOT require a configured or running MCP broker. Requests
 without this query SHALL retain the ordinary MCP status projection, and the
 existing broker inspection projection SHALL remain unchanged. Captured request

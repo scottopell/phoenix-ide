@@ -22,7 +22,8 @@ pub use stdio::StdioTransport;
 use async_trait::async_trait;
 pub use oauth::McpOAuthGrantId;
 use oauth::{
-    LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
+    LoopbackRegistration, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
+    OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -296,6 +297,17 @@ pub trait McpTransport: Send + Sync {
     /// Send a JSON-RPC notification (no id, no response expected).
     async fn notify(&self, notification: &Value) -> Result<(), TransportError>;
 
+    /// Send a notification during a pinned native OAuth handshake.
+    async fn notify_bound(
+        &self,
+        _notification: &Value,
+        _guard: &NativeDispatchGuard,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::NotDispatched(
+            "Transport cannot enforce native OAuth authorization".into(),
+        ))
+    }
+
     /// The protocol revision advertised in the `initialize` request. A
     /// transport property: stdio predates the Streamable HTTP transport,
     /// while HTTP servers negotiate from the revision that introduced it.
@@ -322,6 +334,11 @@ pub trait McpTransport: Send + Sync {
 
     /// Tear down the transport and confirm owned resources have exited.
     async fn shutdown(&self) -> Result<(), TransportError>;
+
+    /// Retire a session on behalf of a pinned caller without following redirects.
+    async fn shutdown_pinned(&self) -> Result<(), TransportError> {
+        self.shutdown().await
+    }
 }
 
 /// Build a transport for `config`: stdio spawns the child process, HTTP
@@ -340,6 +357,7 @@ async fn connect_transport(
     pending_oauth_urls: Arc<RwLock<HashMap<String, String>>>,
     oauth_bearer: &SharedBearer,
     sink: Arc<dyn ServerMessageSink>,
+    routing: HttpRouting,
 ) -> Result<Box<dyn McpTransport>, String> {
     match config {
         McpServerConfig::Stdio {
@@ -349,15 +367,20 @@ async fn connect_transport(
         )),
         McpServerConfig::Http {
             url, headers, auth, ..
-        } => Ok(Box::new(HttpTransport::connect(
-            name,
-            url,
-            headers,
-            auth,
-            Arc::clone(oauth_bearer),
-            sink,
-        )?)),
+        } => {
+            let transport =
+                HttpTransport::connect(name, url, headers, auth, Arc::clone(oauth_bearer), sink)?;
+            Ok(Box::new(match routing {
+                HttpRouting::Ordinary => transport,
+                HttpRouting::Pinned(guard) => transport.with_pinned_handshake(guard),
+            }))
+        }
     }
+}
+
+enum HttpRouting {
+    Ordinary,
+    Pinned(NativeDispatchGuard),
 }
 
 type ServerMap = HashMap<String, SupervisorHandle>;
@@ -542,6 +565,14 @@ enum HandshakeFailure {
 enum OAuthHandshakeAction {
     Refresh,
     Authorize,
+    Pinned(McpOAuthGrantId, PinnedRecoveryStep),
+}
+
+#[derive(Clone, Copy)]
+enum PinnedRecoveryStep {
+    Refresh,
+    Reconnect,
+    VerifyRefreshed,
 }
 
 // A fresh grant must not be refreshed repeatedly for the same rejection. A
@@ -883,6 +914,23 @@ impl McpServer {
         pending_oauth_urls: Arc<RwLock<HashMap<String, String>>>,
         oauth_bearer: SharedBearer,
     ) -> Result<Self, String> {
+        Self::connect_with_routing(
+            name,
+            config,
+            pending_oauth_urls,
+            oauth_bearer,
+            HttpRouting::Ordinary,
+        )
+        .await
+    }
+
+    async fn connect_with_routing(
+        name: &str,
+        config: McpServerConfig,
+        pending_oauth_urls: Arc<RwLock<HashMap<String, String>>>,
+        oauth_bearer: SharedBearer,
+        routing: HttpRouting,
+    ) -> Result<Self, String> {
         let tools_changed = Arc::new(AtomicBool::new(false));
         let session_reset = Arc::new(tokio::sync::Notify::new());
         let transport = connect_transport(
@@ -891,6 +939,7 @@ impl McpServer {
             Arc::clone(&pending_oauth_urls),
             &oauth_bearer,
             notification_sink(name, &tools_changed, &session_reset),
+            routing,
         )
         .await?;
         Ok(Self {
@@ -936,24 +985,30 @@ impl McpServer {
     /// Returns a `McpRequestError` when the handshake request or response
     /// fails, so callers can dispatch on the transport classification.
     pub async fn initialize(&mut self) -> Result<(), McpRequestError> {
+        self.initialize_guarded(None).await
+    }
+
+    async fn initialize_guarded(
+        &self,
+        guard: Option<&NativeDispatchGuard>,
+    ) -> Result<(), McpRequestError> {
         let params = initialize_params(
             self.transport.requested_protocol_version(),
             serde_json::json!({"tools": {"listChanged": true}}),
         );
 
         let _resp = self
-            .request("initialize", params, CONNECT_TIMEOUT, None)
+            .request("initialize", params, CONNECT_TIMEOUT, guard)
             .await
             .map_err(McpRequestError::Transport)?;
 
         // Send the initialized notification (no id, no response expected).
         let notification = initialized_notification();
-        self.transport
-            .notify(&notification)
-            .await
-            .map_err(McpRequestError::Transport)?;
-
-        Ok(())
+        match guard {
+            Some(guard) => self.transport.notify_bound(&notification, guard).await,
+            None => self.transport.notify(&notification).await,
+        }
+        .map_err(McpRequestError::Transport)
     }
 
     /// Discover tools from the server via `tools/list`.
@@ -1138,6 +1193,7 @@ impl McpServer {
                 Arc::clone(&self.pending_oauth_urls),
                 &self.oauth_bearer,
                 notification_sink(&self.name, &self.tools_changed, &self.session_reset),
+                HttpRouting::Ordinary,
             )
             .await
             .map_err(HandshakeFailure::Other)?,
@@ -1154,9 +1210,16 @@ impl McpServer {
         }
     }
 
-    async fn handshake_attempt(&mut self) -> Result<(), McpRequestError> {
-        self.initialize().await?;
-        self.list_tools().await?;
+    async fn handshake_attempt(&self) -> Result<(), McpRequestError> {
+        self.handshake_guarded(None).await
+    }
+
+    async fn handshake_guarded(
+        &self,
+        guard: Option<&NativeDispatchGuard>,
+    ) -> Result<(), McpRequestError> {
+        self.initialize_guarded(guard).await?;
+        self.list_tools_guarded(guard).await?;
         Ok(())
     }
 
@@ -1554,6 +1617,13 @@ impl OAuthRuntime {
         self.store().delete_token(name).await
     }
 
+    fn retain_refresh(&self, name: &str, refresh: &PendingTokenRefresh) {
+        self.unpersisted_refresh_tokens
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), refresh.clone());
+    }
+
     async fn persist_refreshed_token(
         &self,
         refresh: PendingTokenRefresh,
@@ -1726,10 +1796,7 @@ async fn resolve_authorization_server(
     }
 }
 
-/// Refresh a server's token: re-discover the authorization server from the
-/// challenge (endpoints are not persisted), then exchange the refresh token,
-/// persisting the rotated credentials (REQ-MCP-012). Returns the new access
-/// token.
+/// Refresh through the ordinary OAuth flow, preserving challenge-based discovery.
 async fn oauth_refresh(
     oauth_rt: &OAuthRuntime,
     name: &str,
@@ -1750,6 +1817,32 @@ async fn oauth_refresh(
     if let Some(refresh) = unpersisted {
         return oauth_rt.persist_refreshed_token(refresh).await;
     }
+    let refresh = exchange_refresh(
+        oauth_rt,
+        token,
+        RefreshRoute::Discover {
+            url,
+            www_authenticate,
+        },
+    )
+    .await?;
+    oauth_rt.retain_refresh(name, &refresh);
+    oauth_rt.persist_refreshed_token(refresh).await
+}
+
+enum RefreshRoute<'a> {
+    Discover {
+        url: &'a str,
+        www_authenticate: Option<&'a str>,
+    },
+    Pinned(&'a NativeDispatchGuard),
+}
+
+async fn exchange_refresh(
+    oauth_rt: &OAuthRuntime,
+    token: &OAuthTokenRecord,
+    route: RefreshRoute<'_>,
+) -> Result<PendingTokenRefresh, RefreshFailure> {
     let predecessor = token.grant_id;
     let token = &token.token;
     let Some(refresh_token) = token.refresh_token.clone() else {
@@ -1757,13 +1850,11 @@ async fn oauth_refresh(
             "stored token has no refresh token".to_string(),
         ));
     };
-    let client = oauth::oauth_http_client().map_err(RefreshFailure::Permanent)?;
-    let challenge = www_authenticate
-        .map(oauth::parse_bearer_challenge)
-        .unwrap_or_default();
-    let prm = oauth::fetch_protected_resource_metadata(&client, url, &challenge)
-        .await
-        .map_err(RefreshFailure::metadata)?;
+    let client = match route {
+        RefreshRoute::Pinned(_) => oauth::pinned_oauth_http_client(),
+        RefreshRoute::Discover { .. } => oauth::oauth_http_client(),
+    }
+    .map_err(RefreshFailure::Permanent)?;
     let bound = match token.loopback_registration_id {
         Some(id) => Some(
             oauth_rt
@@ -1774,30 +1865,79 @@ async fn oauth_refresh(
         ),
         None => None,
     };
-    let lookup = bound
-        .as_ref()
-        .map_or(RegistrationLookup::Shared, RegistrationLookup::Bound);
-    let (metadata, registration) = resolve_authorization_server(oauth_rt, &client, &prm, lookup)
-        .await
-        .map_err(|error| match error {
-            oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
-            error @ (oauth::OAuthRequestError::Transport(_)
-            | oauth::OAuthRequestError::Permanent(_)
-            | oauth::OAuthRequestError::Retryable { .. }) => RefreshFailure::metadata(error),
-        })?;
-    let registration = registration.ok_or_else(|| {
-        // Without a client identity the grant can never succeed; treat as
-        // a rejection so the dead token is discarded and a fresh flow
-        // (which registers a client) takes over.
-        RefreshFailure::Rejected(format!(
-            "no client registration for authorization server '{}'",
-            metadata.issuer
-        ))
-    })?;
+    let (target, registration) = match route {
+        RefreshRoute::Pinned(guard) => {
+            let unavailable =
+                || RefreshFailure::Permanent("Pinned OAuth refresh target is unavailable".into());
+            let target = token.refresh_target.as_ref().ok_or_else(unavailable)?;
+            let registration = if let Some(record) = bound {
+                Some(record.credentials)
+            } else {
+                oauth_rt
+                    .store()
+                    .registration(&target.issuer)
+                    .await
+                    .map_err(|error| RefreshFailure::Transient(error, Duration::ZERO))?
+            }
+            .filter(|record| {
+                record.auth_server == target.issuer && record.client_id == target.client_id
+            })
+            .ok_or_else(unavailable)?;
+            if !guard.is_current().await {
+                return Err(unavailable());
+            }
+            (target.clone(), registration)
+        }
+        RefreshRoute::Discover {
+            url,
+            www_authenticate,
+        } => {
+            let challenge = www_authenticate
+                .map(oauth::parse_bearer_challenge)
+                .unwrap_or_default();
+            let prm = oauth::fetch_protected_resource_metadata(&client, url, &challenge)
+                .await
+                .map_err(RefreshFailure::metadata)?;
+            let lookup = bound
+                .as_ref()
+                .map_or(RegistrationLookup::Shared, RegistrationLookup::Bound);
+            let (metadata, registration) =
+                resolve_authorization_server(oauth_rt, &client, &prm, lookup)
+                    .await
+                    .map_err(|error| match error {
+                        oauth::OAuthRequestError::Rejected(detail) => {
+                            RefreshFailure::Rejected(detail)
+                        }
+                        error @ (oauth::OAuthRequestError::Transport(_)
+                        | oauth::OAuthRequestError::Permanent(_)
+                        | oauth::OAuthRequestError::Retryable { .. }) => {
+                            RefreshFailure::metadata(error)
+                        }
+                    })?;
+            let registration = registration.ok_or_else(|| {
+                // Without a client identity the grant can never succeed; treat as
+                // a rejection so the dead token is discarded and a fresh flow
+                // (which registers a client) takes over.
+                RefreshFailure::Rejected(format!(
+                    "no client registration for authorization server '{}'",
+                    metadata.issuer
+                ))
+            })?;
+            let credentials = registration.credentials().clone();
+            (
+                McpOAuthRefreshTarget {
+                    issuer: metadata.issuer,
+                    token_endpoint: metadata.token_endpoint,
+                    client_id: credentials.client_id.clone(),
+                },
+                credentials,
+            )
+        }
+    };
     let response = oauth::refresh_grant(
         &client,
-        &metadata.token_endpoint,
-        registration.credentials(),
+        &target.token_endpoint,
+        &registration,
         &refresh_token,
         &token.resource,
     )
@@ -1813,10 +1953,15 @@ async fn oauth_refresh(
         }
     })?;
 
-    let refresh = PendingTokenRefresh {
+    Ok(PendingTokenRefresh {
         predecessor,
         token: OAuthTokenWrite {
-            server_name: name.to_string(),
+            server_name: token.server_name.clone(),
+            refresh_target: token
+                .refresh_target
+                .as_ref()
+                .filter(|saved| **saved == target)
+                .cloned(),
             loopback_registration_id: token.loopback_registration_id,
             resource: token.resource.clone(),
             scopes: response.scopes.unwrap_or_else(|| token.scopes.clone()),
@@ -1824,13 +1969,7 @@ async fn oauth_refresh(
             refresh_token: response.refresh_token.or(Some(refresh_token)),
             expires_at: response.expires_at,
         },
-    };
-    oauth_rt
-        .unpersisted_refresh_tokens
-        .lock()
-        .unwrap()
-        .insert(name.to_string(), refresh.clone());
-    oauth_rt.persist_refreshed_token(refresh).await
+    })
 }
 
 /// Resolve the OAuth client identity for an authorization server (REQ-MCP-010):
@@ -2346,6 +2485,14 @@ impl McpConnectionBinding {
     }
 }
 
+/// Owner-facing result of inspecting a native OAuth slot for Ember.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeOAuthGrantReview {
+    ReviewRequired(McpOAuthGrantId),
+    ReauthorizationRequired,
+    Unavailable,
+}
+
 /// Owns all MCP server connections.
 #[derive(Clone)]
 pub struct McpClientManager {
@@ -2372,6 +2519,109 @@ pub struct McpClientManager {
     /// callback's base URL, and the pending authorization flows
     /// (REQ-MCP-009..012).
     oauth: Arc<OAuthRuntime>,
+}
+
+/// Read-side native slot authority. The stream guard must not keep its owning actor alive.
+#[derive(Clone)]
+struct NativeSlotAccess {
+    servers: std::sync::Weak<RwLock<ServerMap>>,
+    oauth: std::sync::Weak<OAuthRuntime>,
+    disabled: Arc<RwLock<HashSet<String>>>,
+    pending_urls: Arc<RwLock<HashMap<String, String>>>,
+    config_reader: Arc<std::sync::RwLock<Option<NativeOAuthConfigReader>>>,
+}
+
+impl NativeSlotAccess {
+    async fn current_slot(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+        grant: McpOAuthGrantId,
+        incarnation: uuid::Uuid,
+        epoch: u64,
+    ) -> Option<supervisor::Snapshot> {
+        let (candidate, snapshot) = self
+            .current_candidate(name, config, incarnation, epoch)
+            .await?;
+        (candidate == NativeOAuthGrantCandidate::RefreshBound(grant)).then_some(snapshot)
+    }
+
+    async fn current_candidate(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+        incarnation: uuid::Uuid,
+        epoch: u64,
+    ) -> Option<(NativeOAuthGrantCandidate, supervisor::Snapshot)> {
+        let McpServerConfig::Http {
+            url,
+            auth: HttpAuth::OAuth(_),
+            ..
+        } = config
+        else {
+            return None;
+        };
+        let oauth = self.oauth.upgrade()?;
+        let candidate = oauth
+            .store()
+            .native_grant_candidate(name, &oauth::canonical_resource(url))
+            .await
+            .ok()??;
+        if self.disabled.read().await.contains(name)
+            || self.pending_urls.read().await.contains_key(name)
+            || oauth.pending.lock().unwrap().contains_key(name)
+        {
+            return None;
+        }
+        let servers = self.servers.upgrade()?;
+        let handle = servers.read().await.get(name).cloned()?;
+        let snapshot = handle.snapshot();
+        if handle.incarnation != incarnation
+            || snapshot.epoch != epoch
+            || !snapshot.native_user_source
+            || snapshot.pending_oauth_url.is_some()
+            || snapshot.config != *config
+        {
+            return None;
+        }
+        let reader = self.config_reader.read().unwrap().clone()?;
+        reader()
+            .is_some_and(|configs| configs.get(name) == Some(config))
+            .then_some((candidate, snapshot))
+    }
+
+    fn guard(
+        self,
+        name: &str,
+        config: &McpServerConfig,
+        grant: McpOAuthGrantId,
+        incarnation: uuid::Uuid,
+        epoch: u64,
+    ) -> NativeDispatchGuard {
+        let name = Arc::<str>::from(name);
+        let config = Arc::new(config.clone());
+        NativeDispatchGuard {
+            grant,
+            verify: Arc::new(move || {
+                let access = self.clone();
+                let name = Arc::clone(&name);
+                let config = Arc::clone(&config);
+                Box::pin(async move {
+                    access
+                        .current_slot(&name, &config, grant, incarnation, epoch)
+                        .await
+                        .is_some_and(|snapshot| {
+                            matches!(
+                                snapshot.state,
+                                SupervisorState::Connecting
+                                    | SupervisorState::Recovering
+                                    | SupervisorState::Ready(_)
+                            )
+                        })
+                })
+            }),
+        }
+    }
 }
 
 pub type NativeOAuthConfigReader =
@@ -2656,11 +2906,13 @@ impl McpClientManager {
             ));
         };
         self.pending_oauth_urls.write().await.remove(&name);
-        if let Some(listener) = self.oauth.loopback_listeners.lock().unwrap().remove(&name) {
-            listener.abort();
-        }
 
         let record = OAuthTokenWrite {
+            refresh_target: Some(McpOAuthRefreshTarget {
+                issuer: flow.issuer.clone(),
+                token_endpoint: flow.token_endpoint.clone(),
+                client_id: flow.registration.credentials().client_id.clone(),
+            }),
             loopback_registration_id: flow.registration.loopback_id(),
             server_name: name.clone(),
             resource: flow.resource.clone(),
@@ -2674,6 +2926,7 @@ impl McpClientManager {
         };
         let reconnect_owner = resolved.owner;
         let Ok(grant_id) = self.oauth.store().replace_token(&record).await else {
+            self.retire_resolved_oauth_listener(&name);
             let error = "failed to persist OAuth token";
             if let Some((handle, epoch)) = reconnect_owner {
                 handle
@@ -2733,6 +2986,12 @@ impl McpClientManager {
         Ok(name)
     }
 
+    fn retire_resolved_oauth_listener(&self, name: &str) {
+        if let Some(listener) = self.oauth.loopback_listeners.lock().unwrap().remove(name) {
+            listener.abort();
+        }
+    }
+
     async fn restart_oauth_owner(
         &self,
         name: &str,
@@ -2740,6 +2999,7 @@ impl McpClientManager {
         owner: Option<(SupervisorHandle, u64)>,
         bearer: OAuthBearer,
     ) -> Result<Option<(SupervisorHandle, u64)>, String> {
+        self.retire_resolved_oauth_listener(name);
         let Some((handle, epoch)) = owner else {
             return Ok(None);
         };
@@ -2764,7 +3024,9 @@ impl McpClientManager {
     /// Panics if the internal lock is poisoned (a prior panic is already fatal).
     pub async fn fail_oauth_authorization(&self, state_nonce: &str, error: &str) -> Option<String> {
         let reason = match error {
-            "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in." => error,
+            "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in." => {
+                error
+            }
             _ => "The authorization server denied sign-in. Reload MCP to try again.",
         };
         let name = {
@@ -3050,7 +3312,9 @@ impl McpClientManager {
                 }
             }
             Err(flow_error) => {
-                let error = format!("MCP server '{name}': OAuth refresh rejected ({reason}) and re-authorization could not start: {flow_error}");
+                let error = format!(
+                    "MCP server '{name}': OAuth refresh rejected ({reason}) and re-authorization could not start: {flow_error}"
+                );
                 handle
                     .deny_oauth(
                         permit.epoch,
@@ -3174,7 +3438,9 @@ impl McpClientManager {
                 result
             }
             Err(e) => {
-                let error = format!("MCP server '{name}': insufficient scope and re-authorization could not start: {e}");
+                let error = format!(
+                    "MCP server '{name}': insufficient scope and re-authorization could not start: {e}"
+                );
                 handle
                     .deny_oauth(
                         permit.epoch,
@@ -3256,16 +3522,21 @@ impl McpClientManager {
             if !fence.is_current() {
                 return Err("MCP connection was superseded".to_owned());
             }
-            let result = Self::connect_one_fenced(
-                name,
-                config,
-                Arc::clone(pending),
-                Arc::clone(oauth),
-                action,
-                prior_plan,
-                &mut fence,
-            )
-            .await;
+            let result = if let OAuthHandshakeAction::Pinned(grant, step) = action {
+                self.connect_pinned(name, config, grant, step, &mut fence)
+                    .await
+            } else {
+                Self::connect_one_fenced(
+                    name,
+                    config,
+                    Arc::clone(pending),
+                    Arc::clone(oauth),
+                    action,
+                    prior_plan,
+                    &mut fence,
+                )
+                .await
+            };
             if !fence.is_current() {
                 Self::discard_stale_connection(handle, epoch, result).await;
                 return Err("MCP connection was superseded".to_owned());
@@ -3281,6 +3552,11 @@ impl McpClientManager {
                                 handle,
                                 epoch,
                                 session_reset,
+                                match action {
+                                    OAuthHandshakeAction::Pinned(grant, _) => Some(grant),
+                                    OAuthHandshakeAction::Authorize
+                                    | OAuthHandshakeAction::Refresh => None,
+                                },
                             );
                         }
                         Ok(())
@@ -3349,6 +3625,7 @@ impl McpClientManager {
                             )
                             .await;
                     } else {
+                        tracing::warn!(server = %name, "MCP connection failed");
                         handle
                             .fail_with_teardown_retry(epoch, failure.message, teardown_retry)
                             .await;
@@ -3359,12 +3636,172 @@ impl McpClientManager {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // The refresh, retirement and publication share one actor fence.
+    async fn connect_pinned(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+        grant: McpOAuthGrantId,
+        step: PinnedRecoveryStep,
+        fence: &mut ConnectionFence,
+    ) -> Result<McpServer, ConnectFailure> {
+        let unavailable = || "Verified native MCP OAuth grant is no longer eligible".to_owned();
+        let (handle, epoch) = fence.owner.as_ref().ok_or_else(unavailable)?;
+        let guard =
+            self.native_slot_access()
+                .guard(name, config, grant, handle.incarnation, *epoch);
+        let url = oauth_resource_url(config).ok_or_else(unavailable)?;
+        if !guard.is_current().await {
+            return Err(unavailable().into());
+        }
+        let token = self
+            .oauth
+            .store()
+            .token(name)
+            .await
+            .ok()
+            .flatten()
+            .filter(|stored| {
+                stored.grant_id == grant && stored.token.resource == oauth::canonical_resource(url)
+            })
+            .ok_or_else(unavailable)?;
+        let (bearer, handshake_step) = if matches!(step, PinnedRecoveryStep::Refresh) {
+            let retained = self
+                .oauth
+                .unpersisted_refresh_tokens
+                .lock()
+                .unwrap()
+                .get(name)
+                .filter(|refresh| refresh.predecessor == grant)
+                .cloned();
+            let refreshed = if let Some(refresh) = retained {
+                if refresh.token.refresh_target != token.token.refresh_target {
+                    return Err(unavailable().into());
+                }
+                Ok(refresh)
+            } else {
+                match fence
+                    .network(exchange_refresh(
+                        &self.oauth,
+                        &token,
+                        RefreshRoute::Pinned(&guard),
+                    ))
+                    .await
+                {
+                    ConnectionIo::Current(result) => result,
+                    ConnectionIo::Superseded(_) => return Err(unavailable().into()),
+                }
+            };
+            if !guard.is_current().await {
+                return Err(unavailable().into());
+            }
+            let result = match refreshed {
+                Ok(refresh) => {
+                    self.oauth.retain_refresh(name, &refresh);
+                    self.oauth.persist_refreshed_token(refresh).await
+                }
+                Err(error) => Err(error),
+            };
+            let bearer = match result {
+                Ok(bearer) => bearer,
+                Err(RefreshFailure::Rejected(_)) => {
+                    self.invalidate_pinned_grant(name, grant).await;
+                    return Err("Pinned native MCP OAuth grant was rejected"
+                        .to_owned()
+                        .into());
+                }
+                Err(RefreshFailure::Permanent(_)) => {
+                    return Err("Pinned native MCP OAuth refresh failed".to_owned().into());
+                }
+                Err(RefreshFailure::Transient(_, minimum)) => {
+                    return Err(ConnectFailure {
+                        message: "Pinned native MCP OAuth refresh is temporarily unavailable"
+                            .into(),
+                        teardown_retry: None,
+                        retry: Some(ConnectRetry {
+                            minimum,
+                            action: OAuthHandshakeAction::Pinned(grant, step),
+                            plan: None,
+                        }),
+                    });
+                }
+            };
+            (bearer, PinnedRecoveryStep::VerifyRefreshed)
+        } else {
+            (OAuthBearer::new(token.token.access_token, grant), step)
+        };
+        let server = McpServer::connect_with_routing(
+            name,
+            config.clone(),
+            Arc::clone(&self.pending_oauth_urls),
+            Arc::new(std::sync::RwLock::new(Some(bearer))),
+            HttpRouting::Pinned(guard.clone()),
+        )
+        .await?;
+        let handshake = fence.network(server.handshake_guarded(Some(&guard))).await;
+        let failure = match handshake {
+            ConnectionIo::Current(Ok(()))
+                if guard.is_current().await && server.installed_grant() == Some(grant) =>
+            {
+                return Ok(server);
+            }
+            ConnectionIo::Current(Ok(())) | ConnectionIo::Superseded(_) => {
+                HandshakeFailure::Other(unavailable())
+            }
+            ConnectionIo::Current(Err(error)) => HandshakeFailure::classify(error, name),
+        };
+        let cleanup = fence.network(server.transport.shutdown_pinned()).await;
+        match cleanup {
+            ConnectionIo::Current(Err(_)) | ConnectionIo::Superseded(Err(_)) => {
+                return Err(ConnectFailure {
+                    message: "Pinned native MCP session could not be quiesced".into(),
+                    teardown_retry: Some(ConnectTeardown::Other(server)),
+                    retry: None,
+                });
+            }
+            ConnectionIo::Superseded(Ok(())) => return Err(unavailable().into()),
+            ConnectionIo::Current(Ok(())) => {}
+        }
+        if !guard.is_current().await {
+            return Err(unavailable().into());
+        }
+        if let HandshakeFailure::Unauthorized { message, .. } = &failure {
+            if matches!(handshake_step, PinnedRecoveryStep::Reconnect) {
+                return Err(ConnectFailure {
+                    message: message.clone(),
+                    teardown_retry: None,
+                    retry: Some(ConnectRetry {
+                        minimum: Duration::ZERO,
+                        action: OAuthHandshakeAction::Pinned(grant, PinnedRecoveryStep::Refresh),
+                        plan: None,
+                    }),
+                });
+            }
+            self.invalidate_pinned_grant(name, grant).await;
+        }
+        Err(failure.into_connect_failure(
+            None,
+            OAuthHandshakeAction::Pinned(grant, handshake_step),
+            None,
+        ))
+    }
+
+    async fn invalidate_pinned_grant(&self, name: &str, grant: McpOAuthGrantId) {
+        if self.oauth.store().delete_grant(name, grant).await.is_err() {
+            tracing::warn!(
+                server = name,
+                "Could not discard rejected native MCP OAuth grant"
+            );
+        }
+    }
+
     fn observe_session_reset(
         &self,
         name: String,
         handle: &SupervisorHandle,
         epoch: u64,
         reset: Arc<tokio::sync::Notify>,
+        pin: Option<McpOAuthGrantId>,
     ) {
         let mut snapshots = handle.subscribe();
         // Idle observation must not keep the manager or supervisor mailbox alive.
@@ -3417,7 +3854,22 @@ impl McpClientManager {
             };
             let recovery = manager.clone();
             manager.spawn_background(async move {
-                let _ = recovery.recover_actor(&name, &handle, epoch, None).await;
+                if let Some(grant) = pin {
+                    recovery
+                        .recover_pinned_binding(
+                            &McpConnectionBinding {
+                                server_name: name,
+                                handle,
+                                epoch,
+                                config: current.config,
+                                native_grant: Some(grant),
+                            },
+                            PinnedRecoveryStep::Reconnect,
+                        )
+                        .await;
+                } else {
+                    let _ = recovery.recover_actor(&name, &handle, epoch, None).await;
+                }
             });
         });
     }
@@ -3860,25 +4312,38 @@ impl McpClientManager {
     }
 
     /// Identify the grant currently saved for a trusted, native HTTP OAuth server.
-    pub async fn review_native_oauth_grant(&self, server: &str) -> Option<McpOAuthGrantId> {
-        let mut binding = self.bind_connection(server).await.ok()?;
-        let McpServerConfig::Http {
-            url,
-            auth: HttpAuth::OAuth(_),
-            ..
-        } = &binding.config
-        else {
-            return None;
+    pub async fn review_native_oauth_grant(&self, server: &str) -> NativeOAuthGrantReview {
+        let Ok(binding) = self.bind_connection(server).await else {
+            return NativeOAuthGrantReview::Unavailable;
         };
-        let grant = self
-            .oauth
-            .store()
-            .eligible_grant_id(server, &oauth::canonical_resource(url))
+        let Some((candidate, snapshot)) = self
+            .native_slot_access()
+            .current_candidate(
+                server,
+                &binding.config,
+                binding.handle.incarnation,
+                binding.epoch,
+            )
             .await
-            .ok()??;
-        binding.native_grant = Some(grant);
-        self.verify_native_binding(&binding).await.ok()?;
-        Some(grant)
+        else {
+            return NativeOAuthGrantReview::Unavailable;
+        };
+        let SupervisorState::Ready(transport) = snapshot.state else {
+            return NativeOAuthGrantReview::Unavailable;
+        };
+        let (id, review) = match candidate {
+            NativeOAuthGrantCandidate::RefreshBound(id) => {
+                (id, NativeOAuthGrantReview::ReviewRequired(id))
+            }
+            NativeOAuthGrantCandidate::Legacy(id) => {
+                (id, NativeOAuthGrantReview::ReauthorizationRequired)
+            }
+        };
+        if transport.installed_grant() == Some(id) {
+            review
+        } else {
+            NativeOAuthGrantReview::Unavailable
+        }
     }
 
     /// Bind an eligible trusted native OAuth grant to one ready endpoint.
@@ -3932,13 +4397,18 @@ impl McpClientManager {
                 "Verified MCP connection was replaced".into(),
             ));
         }
-        if let Err(McpRequestError::Transport(TransportError::Unauthorized { www_authenticate })) =
-            &outcome.result
-        {
-            self.refresh_native_binding(binding, www_authenticate.as_deref())
+        if matches!(
+            &outcome.result,
+            Err(McpRequestError::Transport(
+                TransportError::Unauthorized { .. }
+            ))
+        ) {
+            self.recover_pinned_binding(binding, PinnedRecoveryStep::Refresh)
                 .await;
         }
-        self.verify_native_binding(binding).await?;
+        if outcome.result.is_ok() {
+            self.verify_native_binding(binding).await?;
+        }
         outcome.result.map_err(|error| match error {
             McpRequestError::Transport(TransportError::NotDispatched(message))
             | McpRequestError::NotDispatched(message) => McpOneShotError::NotDispatched(message),
@@ -3975,60 +4445,31 @@ impl McpClientManager {
             )
         };
         let grant = binding.native_grant.ok_or_else(unavailable)?;
-        let McpServerConfig::Http {
-            url,
-            auth: HttpAuth::OAuth(_),
-            ..
-        } = &binding.config
-        else {
-            return Err(unavailable());
-        };
-        let name = &binding.server_name;
-        if self.disabled_servers.read().await.contains(name)
-            || !self
-                .servers
-                .read()
-                .await
-                .get(name)
-                .is_some_and(|current| current.same_actor(&binding.handle))
-            || self
-                .oauth
-                .store()
-                .eligible_grant_id(name, &oauth::canonical_resource(url))
-                .await
-                .ok()
-                .flatten()
-                != Some(grant)
-            || !(self
-                .native_oauth_config_reader
-                .read()
-                .unwrap()
-                .as_ref()
-                .ok_or_else(unavailable)?)()
-            .is_some_and(|trusted| trusted.get(name) == Some(&binding.config))
-        {
-            return Err(unavailable());
+        let snapshot = self
+            .native_slot_access()
+            .current_slot(
+                &binding.server_name,
+                &binding.config,
+                grant,
+                binding.handle.incarnation,
+                binding.epoch,
+            )
+            .await
+            .ok_or_else(unavailable)?;
+        if let SupervisorState::Ready(server) = snapshot.state {
+            Ok(server)
+        } else {
+            Err(unavailable())
         }
-        if self.pending_oauth_urls.read().await.contains_key(name)
-            || self.oauth.pending.lock().unwrap().contains_key(name)
-        {
-            return Err(unavailable());
-        }
-        let snapshot = binding.handle.snapshot();
-        match snapshot.state {
-            SupervisorState::Ready(server)
-                if snapshot.native_user_source
-                    && snapshot.pending_oauth_url.is_none()
-                    && snapshot.config == binding.config
-                    && snapshot.epoch == binding.epoch =>
-            {
-                Ok(server)
-            }
-            SupervisorState::Ready(_)
-            | SupervisorState::Connecting
-            | SupervisorState::Recovering
-            | SupervisorState::Failed
-            | SupervisorState::Removed => Err(unavailable()),
+    }
+
+    fn native_slot_access(&self) -> NativeSlotAccess {
+        NativeSlotAccess {
+            servers: Arc::downgrade(&self.servers),
+            oauth: Arc::downgrade(&self.oauth),
+            disabled: Arc::clone(&self.disabled_servers),
+            pending_urls: Arc::clone(&self.pending_oauth_urls),
+            config_reader: Arc::clone(&self.native_oauth_config_reader),
         }
     }
 
@@ -4194,45 +4635,47 @@ impl McpClientManager {
         })
     }
 
-    async fn refresh_native_binding(
+    async fn recover_pinned_binding(
         &self,
         binding: &McpConnectionBinding,
-        challenge: Option<&str>,
+        step: PinnedRecoveryStep,
     ) {
         let Some(grant) = binding.native_grant else {
             return;
         };
         let name = &binding.server_name;
         let gate = self.oauth.mutation_gate(name);
-        let _serial = gate.lock().await;
+        let serial = gate.lock().await;
         let Ok(server) = self.native_binding_server(binding).await else {
             return;
         };
-        let Some(rejected) = server.oauth_bearer.read().unwrap().clone() else {
-            return;
-        };
-        if rejected.grant_id != grant || !rejected.rejected {
-            return;
-        }
-        let Some(url) = oauth_resource_url(&binding.config) else {
-            return;
-        };
-        let Ok(Some(token)) = self.oauth.store().token(name).await else {
-            return;
-        };
-        if token.grant_id != grant || token.token.resource != oauth::canonical_resource(url) {
+        let matches_grant = server
+            .oauth_bearer
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|bearer| {
+                bearer.grant_id == grant
+                    && (!matches!(step, PinnedRecoveryStep::Refresh) || bearer.rejected)
+            });
+        if !matches_grant {
             return;
         }
-        let Ok(bearer) = oauth_refresh(&self.oauth, name, url, challenge, &token).await else {
-            tracing::debug!(server = %name, "Pinned native MCP OAuth grant could not be refreshed");
+        let RecoveryClaim::Leader(permit) =
+            binding.handle.claim_pinned_recovery(binding.epoch).await
+        else {
             return;
         };
-        if self.native_binding_server(binding).await.is_ok() {
-            let mut installed = server.oauth_bearer.write().unwrap();
-            if installed.as_ref() == Some(&rejected) {
-                *installed = Some(bearer);
-            }
-        }
+        let task = self.begin_actor_connect_at_epoch(
+            name.clone(),
+            &permit.config,
+            binding.handle.clone(),
+            permit.epoch,
+            OAuthHandshakeAction::Pinned(grant, step),
+            None,
+        );
+        drop(serial);
+        let _ = task.await;
     }
 
     async fn recover_one_shot_connection(
@@ -4245,9 +4688,16 @@ impl McpClientManager {
             if epoch != binding.epoch {
                 return;
             }
-            if let CallRecovery::OAuth(OAuthRecoveryKind::Refresh { www_authenticate }) = recovery {
-                self.refresh_native_binding(binding, www_authenticate.as_deref())
-                    .await;
+            match recovery {
+                CallRecovery::OAuth(OAuthRecoveryKind::Refresh { .. }) => {
+                    self.recover_pinned_binding(binding, PinnedRecoveryStep::Refresh)
+                        .await;
+                }
+                CallRecovery::Transport | CallRecovery::CancelledTransport => {
+                    self.recover_pinned_binding(binding, PinnedRecoveryStep::Reconnect)
+                        .await;
+                }
+                CallRecovery::OAuth(OAuthRecoveryKind::StepUp { .. }) | CallRecovery::None => {}
             }
             return;
         }
@@ -5459,7 +5909,7 @@ impl McpClientManager {
                                         scopes: prior_scopes,
                                         www_authenticate,
                                     }),
-                                ))
+                                ));
                             }
                         }
                     }
@@ -7660,7 +8110,10 @@ args = ["\u0000"]
         manager.set_native_oauth_config_reader(Arc::new(move || {
             Some(HashMap::from([("native".into(), config.clone())]))
         }));
-        assert_eq!(manager.review_native_oauth_grant("native").await, None);
+        assert_eq!(
+            manager.review_native_oauth_grant("native").await,
+            NativeOAuthGrantReview::Unavailable
+        );
     }
 
     #[tokio::test]

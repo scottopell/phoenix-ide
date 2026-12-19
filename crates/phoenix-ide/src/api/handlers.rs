@@ -9172,6 +9172,8 @@ async fn mcp_status(
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    use phoenix_mcp::NativeOAuthGrantReview;
+
     let inspection = match (query.broker_grant, query.ember_grant) {
         (None, None) => return Json(state.mcp_manager.status().await).into_response(),
         (Some(_), Some(_)) => return StatusCode::BAD_REQUEST.into_response(),
@@ -9207,11 +9209,15 @@ async fn mcp_status(
                     return StatusCode::BAD_REQUEST.into_response();
                 }
                 let projection = match state.mcp_manager.review_native_oauth_grant(&slot).await {
-                    Some(grant_id) => serde_json::json!({
+                    NativeOAuthGrantReview::ReviewRequired(grant_id) => serde_json::json!({
                         "status": "review_required",
                         "grant_id": grant_id,
                     }),
-                    None => serde_json::json!({
+                    NativeOAuthGrantReview::ReauthorizationRequired => serde_json::json!({
+                        "status": "not_eligible",
+                        "reason": "native_oauth_reauthorization_required",
+                    }),
+                    NativeOAuthGrantReview::Unavailable => serde_json::json!({
                         "status": "not_eligible",
                         "reason": "native_oauth_grant_unavailable",
                     }),

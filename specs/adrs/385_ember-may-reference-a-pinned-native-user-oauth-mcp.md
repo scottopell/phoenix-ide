@@ -39,6 +39,16 @@ pins fail closed. Refresh preserves the saved grant ID; a new authorization
 creates a new identity and requires operator review and repinning. The owner
 status inspection is not account attestation or approval.
 
+Eligibility requires the issuer, token endpoint and client ID recorded by the
+saved grant's authorization-code exchange. A legacy grant without that record
+remains usable by ordinary MCP but requires a fresh ordinary sign-in before
+Ember can pin it. Ordinary refresh does not establish missing provenance.
+After a bearer rejection, only a later operation may use a fresh initialized
+session. Recovery may refresh the same grant against its saved exchange target;
+it cannot rediscover a target from the challenge, start a browser flow, or
+replay the rejected operation. A selection from the retired session cannot
+send on the replacement.
+
 The exact owner-only `ember_grant` branch of `GET /api/mcp/status` is a direct,
 same-host, non-forwarded, metadata-only inspection and sends `Cache-Control:
 no-store`. It returns only a review status with the opaque grant ID, or a bounded
@@ -61,7 +71,8 @@ broker grant contract or the stable grant identity across token refresh.
 - Account selection remains the operator's responsibility. Grant IDs identify
   saved authorization lineage, not an upstream account.
 - A replacement grant requires reviewing the intended account and updating the
-  pin. A refresh does not.
+  pin. A refresh does not. A legacy grant's owner inspection gives a bounded
+  reauthorization reason instead of its grant ID.
 - There is no new activation UI or broker dependency. The trusted activation
   snapshot applies at process restart.
 

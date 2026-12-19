@@ -1179,6 +1179,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_workspace_binding",
         sql: include_str!("migrations/project_workspace_binding.sql"),
     },
+    Migration {
+        version: 221,
+        name: "mcp_oauth_refresh_target",
+        sql: r"ALTER TABLE mcp_oauth_tokens ADD COLUMN refresh_issuer TEXT;
+              ALTER TABLE mcp_oauth_tokens ADD COLUMN refresh_endpoint TEXT;
+              ALTER TABLE mcp_oauth_tokens ADD COLUMN refresh_client_id TEXT CHECK (
+                  (refresh_client_id IS NULL AND refresh_issuer IS NULL AND refresh_endpoint IS NULL)
+                  OR (refresh_client_id IS NOT NULL AND refresh_issuer IS NOT NULL AND refresh_endpoint IS NOT NULL)
+              );",
+    },
 
 ];
 
@@ -17769,6 +17779,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (221, "mcp_oauth_refresh_target"),
         (220, "project_workspace_binding"),
         (219, "project_workspace_preparation"),
         (218, "project_creation_physical_evidence"),
@@ -23870,6 +23881,7 @@ pub(crate) mod tests {
             .unwrap();
         let tokens = [
             McpOAuthTokenWrite {
+                refresh_target: None,
                 server_name: "legacy-shared".into(),
                 resource_uri: "https://mcp.example/shared?tenant=demo".into(),
                 scopes: "calendar.read events.read".into(),
@@ -23879,6 +23891,7 @@ pub(crate) mod tests {
                 loopback_registration_id: None,
             },
             McpOAuthTokenWrite {
+                refresh_target: None,
                 server_name: "legacy-loopback".into(),
                 resource_uri: "https://mcp.example/bound".into(),
                 scopes: "notes.read".into(),
@@ -23929,6 +23942,17 @@ pub(crate) mod tests {
                     .unwrap();
                 assert!(row.token == *token);
                 ids.push(row.grant_id);
+                assert_eq!(
+                    db.native_mcp_oauth_grant_candidate(&token.server_name, &token.resource_uri, 0)
+                        .await
+                        .unwrap(),
+                    if token.server_name == "legacy-shared" {
+                        Some(crate::NativeOAuthGrantCandidate::Legacy(row.grant_id))
+                    } else {
+                        None
+                    },
+                    "migration must preserve missing provenance and pending-removal ineligibility",
+                );
             }
             assert_ne!(ids[0], ids[1]);
             if let Some(original_ids) = &original_ids {

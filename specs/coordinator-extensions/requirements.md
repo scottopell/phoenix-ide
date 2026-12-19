@@ -185,9 +185,15 @@ non-OAuth definition, endpoint mismatch, ineligible or replaced saved grant, or
 empty/invalid tool list SHALL expose no tools. The endpoint comparison SHALL be
 exact string equality. `grant_id` SHALL identify the currently saved OAuth grant
 for that exact native user slot; a server name, successful sign-in, ready
-connection or tool list alone SHALL NOT authorize Ember. Refresh SHALL retain
-the saved grant identity; a new authorization, account replacement, revocation or
-loss of eligibility SHALL require operator review and repinning.
+connection or tool list alone SHALL NOT authorize Ember. A grant is eligible
+only if its authorization-code exchange recorded the issuer, token endpoint,
+and client identity. This requirement does not affect ordinary use of the grant.
+A pinned refresh SHALL use that recorded target without redirects or discovery
+from a rejection response and SHALL retain the saved grant identity. A rejected
+operation SHALL fail without replay. Following recovery, operations SHALL use a
+freshly initialized session and a new selection; retired selections SHALL NOT
+dispatch. A new authorization, account replacement, revocation or loss of
+eligibility SHALL require operator review and repinning.
 
 This reference is available only to Ember's persisted product identity and is
 not an extension server definition, broker client grant, account attestation or

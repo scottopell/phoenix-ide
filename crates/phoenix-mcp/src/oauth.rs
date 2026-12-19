@@ -55,13 +55,16 @@ pub struct LoopbackRegistration {
     pub credentials: OAuthRegistrationRecord,
 }
 
-pub use phoenix_core::mcp_oauth_grant::McpOAuthGrantId;
+pub use phoenix_core::mcp_oauth_grant::{
+    McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
+};
 
 /// OAuth credentials for one MCP server, audience-bound to `resource`.
 /// `expires_at` is Unix seconds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthTokenWrite {
     pub server_name: String,
+    pub refresh_target: Option<McpOAuthRefreshTarget>,
     pub loopback_registration_id: Option<i64>,
     pub resource: String,
     pub scopes: Vec<String>,
@@ -105,35 +108,22 @@ pub trait OAuthStore: Send + Sync {
         record: &OAuthRegistrationRecord,
     ) -> Result<LoopbackRegistration, String>;
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String>;
-    async fn eligible_grant_id(
+    async fn native_grant_candidate(
         &self,
         server_name: &str,
         resource: &str,
-    ) -> Result<Option<McpOAuthGrantId>, String> {
-        if self
-            .pending_removals()
-            .await?
-            .iter()
-            .any(|name| name == server_name)
-        {
-            return Ok(None);
-        }
-        let Some(token) = self.token(server_name).await? else {
-            return Ok(None);
-        };
-        if token.token.resource != resource
-            || (token.is_expired() && token.token.refresh_token.is_none())
-        {
-            return Ok(None);
-        }
-        Ok(Some(token.grant_id))
-    }
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String>;
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
     async fn refresh_token(
         &self,
         predecessor: McpOAuthGrantId,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String>;
+    async fn delete_grant(
+        &self,
+        server_name: &str,
+        predecessor: McpOAuthGrantId,
+    ) -> Result<(), String>;
     async fn delete_token(&self, server_name: &str) -> Result<(), String>;
     async fn record_removal(&self, server_name: &str) -> Result<(), String>;
     async fn pending_removals(&self) -> Result<Vec<String>, String>;
@@ -214,11 +204,11 @@ impl OAuthStore for MemoryOAuthStore {
         Ok(self.tokens.lock().unwrap().get(server_name).cloned())
     }
 
-    async fn eligible_grant_id(
+    async fn native_grant_candidate(
         &self,
         server_name: &str,
         resource: &str,
-    ) -> Result<Option<McpOAuthGrantId>, String> {
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
         if self.removals.lock().unwrap().contains(server_name) {
             return Ok(None);
         }
@@ -227,11 +217,15 @@ impl OAuthStore for MemoryOAuthStore {
             return Ok(None);
         };
         if record.token.resource != resource
-            || (record.token.expires_at <= now_unix() && record.token.refresh_token.is_none())
+            || (record.is_expired() && record.token.refresh_token.is_none())
         {
             return Ok(None);
         }
-        Ok(Some(record.grant_id))
+        Ok(Some(if record.token.refresh_target.is_some() {
+            NativeOAuthGrantCandidate::RefreshBound(record.grant_id)
+        } else {
+            NativeOAuthGrantCandidate::Legacy(record.grant_id)
+        }))
     }
 
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
@@ -263,6 +257,21 @@ impl OAuthStore for MemoryOAuthStore {
         }
         current.token = token.clone();
         Ok(true)
+    }
+
+    async fn delete_grant(
+        &self,
+        server_name: &str,
+        predecessor: McpOAuthGrantId,
+    ) -> Result<(), String> {
+        let mut tokens = self.tokens.lock().unwrap();
+        if tokens
+            .get(server_name)
+            .is_some_and(|token| token.grant_id == predecessor)
+        {
+            tokens.remove(server_name);
+        }
+        Ok(())
     }
 
     async fn delete_token(&self, server_name: &str) -> Result<(), String> {
@@ -498,6 +507,14 @@ pub fn oauth_http_client() -> Result<reqwest::Client, String> {
         .timeout(OAUTH_HTTP_TIMEOUT)
         .build()
         .map_err(|e| format!("failed to build OAuth HTTP client: {e}"))
+}
+
+pub(crate) fn pinned_oauth_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(OAUTH_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "failed to build pinned OAuth HTTP client".into())
 }
 
 async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, OAuthRequestError> {

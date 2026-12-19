@@ -1029,13 +1029,16 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthLoopbackRegistration
     }
 }
 
-pub use phoenix_core::mcp_oauth_grant::McpOAuthGrantId;
+pub use phoenix_core::mcp_oauth_grant::{
+    McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
+};
 
 /// OAuth credentials for one MCP server, audience-bound to `resource_uri`.
 /// `scopes` is space-separated; `expires_at` is Unix seconds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpOAuthTokenWrite {
     pub server_name: String,
+    pub refresh_target: Option<McpOAuthRefreshTarget>,
     pub loopback_registration_id: Option<i64>,
     pub resource_uri: String,
     pub scopes: String,
@@ -1067,6 +1070,14 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthTokenRow {
             token: McpOAuthTokenWrite {
                 server_name: row.try_get("server_name")?,
                 loopback_registration_id: row.try_get("loopback_registration_id")?,
+                refresh_target: match row.try_get::<Option<String>, _>("refresh_issuer")? {
+                    Some(issuer) => Some(McpOAuthRefreshTarget {
+                        issuer,
+                        token_endpoint: row.try_get("refresh_endpoint")?,
+                        client_id: row.try_get("refresh_client_id")?,
+                    }),
+                    None => None,
+                },
                 resource_uri: row.try_get("resource_uri")?,
                 scopes: row.try_get("scopes")?,
                 access_token: row.try_get("access_token")?,
@@ -4316,7 +4327,8 @@ impl Database {
     ) -> DbResult<Option<McpOAuthTokenRow>> {
         Ok(sqlx::query_as(
             "SELECT server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
-                    loopback_registration_id, grant_id FROM mcp_oauth_tokens WHERE server_name = ?1",
+                    loopback_registration_id, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id
+             FROM mcp_oauth_tokens WHERE server_name = ?1",
         )
         .bind(server_name)
         .fetch_optional(&self.pool)
@@ -4336,14 +4348,17 @@ impl Database {
         sqlx::query(
             "INSERT INTO mcp_oauth_tokens
              (server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
-              loopback_registration_id, grant_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+              loopback_registration_id, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(server_name) DO UPDATE SET
                  resource_uri = excluded.resource_uri, scopes = excluded.scopes,
                  access_token = excluded.access_token, refresh_token = excluded.refresh_token,
                  expires_at = excluded.expires_at,
                  loopback_registration_id = excluded.loopback_registration_id,
-                 grant_id = excluded.grant_id",
+                 grant_id = excluded.grant_id,
+                 refresh_issuer = excluded.refresh_issuer,
+                 refresh_endpoint = excluded.refresh_endpoint,
+                 refresh_client_id = excluded.refresh_client_id",
         )
         .bind(&token.server_name)
         .bind(&token.resource_uri)
@@ -4353,6 +4368,9 @@ impl Database {
         .bind(token.expires_at)
         .bind(token.loopback_registration_id)
         .bind(grant_id.as_bytes().as_slice())
+        .bind(token.refresh_target.as_ref().map(|target| target.issuer.as_str()))
+        .bind(token.refresh_target.as_ref().map(|target| target.token_endpoint.as_str()))
+        .bind(token.refresh_target.as_ref().map(|target| target.client_id.as_str()))
         .execute(&self.pool)
         .await?;
         Ok(grant_id)
@@ -4371,7 +4389,8 @@ impl Database {
     ) -> DbResult<bool> {
         let changed = sqlx::query(
             "UPDATE mcp_oauth_tokens
-             SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6
+             SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
+                 refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11
              WHERE server_name = ?1 AND resource_uri = ?2 AND loopback_registration_id IS ?7
                  AND grant_id = ?8",
         )
@@ -4383,25 +4402,43 @@ impl Database {
         .bind(token.expires_at)
         .bind(token.loopback_registration_id)
         .bind(predecessor.as_bytes().as_slice())
+        .bind(
+            token
+                .refresh_target
+                .as_ref()
+                .map(|target| target.issuer.as_str()),
+        )
+        .bind(
+            token
+                .refresh_target
+                .as_ref()
+                .map(|target| target.token_endpoint.as_str()),
+        )
+        .bind(
+            token
+                .refresh_target
+                .as_ref()
+                .map(|target| target.client_id.as_str()),
+        )
         .execute(&self.pool)
         .await?;
         Ok(changed.rows_affected() == 1)
     }
 
-    /// Return a grant ID only when its metadata is suitable for this exact resource.
+    /// Inspect grant lineage and refresh provenance for this exact resource.
     /// No credential columns are selected.
     ///
     /// # Errors
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn eligible_mcp_oauth_grant_id(
+    pub async fn native_mcp_oauth_grant_candidate(
         &self,
         server_name: &str,
         resource_uri: &str,
         now: i64,
-    ) -> DbResult<Option<McpOAuthGrantId>> {
-        let grant_id: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT grant_id FROM mcp_oauth_tokens
+    ) -> DbResult<Option<NativeOAuthGrantCandidate>> {
+        let candidate: Option<(Vec<u8>, bool)> = sqlx::query_as(
+            "SELECT grant_id, refresh_client_id IS NOT NULL FROM mcp_oauth_tokens
              WHERE server_name = ?1 AND resource_uri = ?2
                  AND NOT EXISTS (
                      SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1
@@ -4416,10 +4453,15 @@ impl Database {
         .bind(now)
         .fetch_optional(&self.pool)
         .await?;
-        grant_id
-            .map(|bytes| decode_mcp_oauth_grant_id(&bytes))
-            .transpose()
-            .map_err(Into::into)
+        let Some((bytes, refresh_bound)) = candidate else {
+            return Ok(None);
+        };
+        let id = decode_mcp_oauth_grant_id(&bytes)?;
+        Ok(Some(if refresh_bound {
+            NativeOAuthGrantCandidate::RefreshBound(id)
+        } else {
+            NativeOAuthGrantCandidate::Legacy(id)
+        }))
     }
 
     /// Get the saved access bearer and its metadata, without refresh or client credentials.
@@ -4452,6 +4494,23 @@ impl Database {
             .fetch_one(&self.pool)
             .await?;
         Ok(decode_mcp_broker_grant(&row, Ok)?)
+    }
+
+    /// Delete a rejected MCP OAuth grant without touching a replacement grant.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn delete_mcp_oauth_grant(
+        &self,
+        server_name: &str,
+        grant: McpOAuthGrantId,
+    ) -> DbResult<()> {
+        sqlx::query("DELETE FROM mcp_oauth_tokens WHERE server_name = ?1 AND grant_id = ?2")
+            .bind(server_name)
+            .bind(grant.as_bytes().as_slice())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Delete the OAuth token for an MCP server (idempotent).
@@ -20027,6 +20086,7 @@ mod tests {
             .await
             .unwrap();
         let token = McpOAuthTokenWrite {
+            refresh_target: None,
             loopback_registration_id: None,
             server_name: "remote".into(),
             resource_uri: "https://mcp.example/mcp".into(),
@@ -20095,6 +20155,7 @@ mod tests {
             .await
             .unwrap();
         let token = McpOAuthTokenWrite {
+            refresh_target: None,
             server_name: "remote".into(),
             resource_uri: "https://mcp.example/mcp".into(),
             scopes: "read".into(),
@@ -20139,6 +20200,7 @@ mod tests {
         assert!(db.get_mcp_oauth_token("linear").await.unwrap().is_none());
 
         let token = McpOAuthTokenWrite {
+            refresh_target: None,
             loopback_registration_id: None,
             server_name: "linear".to_string(),
             resource_uri: "https://mcp.linear.app/mcp".to_string(),
@@ -20189,6 +20251,7 @@ mod tests {
     async fn mcp_broker_projections_report_the_exact_slot_and_honor_removal_and_disable() {
         let db = Database::open_in_memory().await.unwrap();
         let token = McpOAuthTokenWrite {
+            refresh_target: None,
             server_name: "calendar".into(),
             resource_uri: "https://mcp.example/mcp?tenant=demo".into(),
             scopes: "calendar.read  events.read".into(),
@@ -20262,6 +20325,7 @@ mod tests {
     async fn mcp_broker_projections_do_not_read_unneeded_credential_columns() {
         let db = Database::open_in_memory().await.unwrap();
         let token = McpOAuthTokenWrite {
+            refresh_target: None,
             server_name: "calendar".into(),
             resource_uri: "https://mcp.example/mcp".into(),
             scopes: "calendar.read".into(),
@@ -20598,6 +20662,7 @@ mod tests {
         .unwrap();
 
         db.replace_mcp_oauth_token(&McpOAuthTokenWrite {
+            refresh_target: None,
             server_name: "server".into(),
             resource_uri: "https://resource.invalid".into(),
             scopes: "read".into(),

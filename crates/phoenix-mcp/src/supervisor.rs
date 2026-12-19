@@ -374,6 +374,10 @@ impl SupervisorHandle {
         self.claim(observed_epoch, RecoveryKind::OAuth).await
     }
 
+    pub(crate) async fn claim_pinned_recovery(&self, observed_epoch: u64) -> RecoveryClaim {
+        self.claim(observed_epoch, RecoveryKind::Pinned).await
+    }
+
     async fn claim(&self, observed_epoch: u64, kind: RecoveryKind) -> RecoveryClaim {
         let (reply, receive) = oneshot::channel();
         if self
@@ -710,6 +714,7 @@ enum OAuthRecoveryNext {
 enum RecoveryKind {
     Transport,
     OAuth,
+    Pinned,
 }
 
 struct QueuedCall {
@@ -858,6 +863,7 @@ enum Command {
 
 enum RetainedTransport {
     TransportRecovery(Arc<McpServer>),
+    PinnedRecovery(Arc<McpServer>),
     OAuthRecovery { server: Arc<McpServer> },
     Other(Arc<McpServer>),
 }
@@ -867,6 +873,7 @@ impl RetainedTransport {
         match self {
             Self::OAuthRecovery { server, .. }
             | Self::TransportRecovery(server)
+            | Self::PinnedRecovery(server)
             | Self::Other(server) => server,
         }
     }
@@ -1346,13 +1353,18 @@ impl Actor {
                     self.recovery_from = Some(observed_epoch);
                     self.epoch = self.epoch.wrapping_add(1);
                     let teardown = match kind {
-                        RecoveryKind::Transport => {
+                        RecoveryKind::Transport | RecoveryKind::Pinned => {
                             if let SupervisorState::Ready(server) =
                                 std::mem::replace(&mut self.state, SupervisorState::Recovering)
                             {
                                 self.teardown_retry
-                                    .push(RetainedTransport::TransportRecovery(server));
+                                    .push(if matches!(kind, RecoveryKind::Pinned) {
+                                        RetainedTransport::PinnedRecovery(server)
+                                    } else {
+                                        RetainedTransport::TransportRecovery(server)
+                                    });
                             }
+                            self.publish_snapshot(None, None);
                             self.stop_server().await
                         }
                         RecoveryKind::OAuth => {
@@ -1699,7 +1711,13 @@ impl Actor {
         let mut failed = Vec::new();
         let mut errors = Vec::new();
         for retained in std::mem::take(&mut self.teardown_retry) {
-            if let Err(error) = retained.server().terminate().await {
+            let retired = match &retained {
+                RetainedTransport::PinnedRecovery(server) => {
+                    server.transport.shutdown_pinned().await
+                }
+                other => other.server().terminate().await,
+            };
+            if let Err(error) = retired {
                 errors.push(error.to_string());
                 failed.push(retained);
             }

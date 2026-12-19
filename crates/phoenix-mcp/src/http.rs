@@ -96,6 +96,7 @@ pub struct HttpTransport {
     name: String,
     client: reqwest::Client,
     exact_endpoint_client: reqwest::Client,
+    pinned_handshake: Option<NativeDispatchGuard>,
     url: String,
     /// Generic per-request headers plus any static auth credential, resolved
     /// once from config and attached to every request (REQ-MCP-008).
@@ -156,6 +157,7 @@ impl HttpTransport {
             name: name.to_string(),
             client,
             exact_endpoint_client,
+            pinned_handshake: None,
             url: url.to_string(),
             base_headers,
             session_id: std::sync::Mutex::new(None),
@@ -172,6 +174,12 @@ impl HttpTransport {
             active_requests: tokio::sync::RwLock::new(()),
             next_id: AtomicU64::new(1),
         })
+    }
+
+    pub(crate) fn with_pinned_handshake(mut self, guard: NativeDispatchGuard) -> Self {
+        self.client = self.exact_endpoint_client.clone();
+        self.pinned_handshake = Some(guard);
+        self
     }
 
     /// The current OAuth bearer header value, when one applies.
@@ -195,6 +203,7 @@ impl HttpTransport {
             url: self.url.clone(),
             base_headers: self.base_headers.clone(),
             oauth_bearer: self.oauth_bearer.clone(),
+            guard: self.pinned_handshake.clone(),
             session_id: self.session_id.lock().unwrap().clone(),
             protocol_version: self.protocol_version.lock().unwrap().clone(),
             name: self.name.clone(),
@@ -383,6 +392,34 @@ fn bearer_header(oauth_bearer: Option<&SharedBearer>) -> Option<HeaderValue> {
     token_header(oauth_bearer?.read().unwrap().as_ref()?)
 }
 
+fn mark_rejected(shared: Option<&SharedBearer>, sent: Option<&OAuthBearer>) {
+    if let (Some(shared), Some(sent)) = (shared, sent) {
+        let mut installed = shared.write().unwrap();
+        if let Some(current) = installed.as_mut().filter(|current| *current == sent) {
+            current.rejected = true;
+        }
+    }
+}
+
+async fn guarded_bearer(
+    cell: Option<&SharedBearer>,
+    guard: &NativeDispatchGuard,
+) -> Result<(OAuthBearer, HeaderValue), TransportError> {
+    if !guard.is_current().await {
+        return Err(TransportError::NotDispatched(
+            "native MCP dispatch authorization is no longer current".into(),
+        ));
+    }
+    cell.and_then(|cell| cell.read().unwrap().clone())
+        .filter(|bearer| bearer.grant_id == guard.grant_id() && !bearer.rejected)
+        .and_then(|bearer| token_header(&bearer).map(|header| (bearer, header)))
+        .ok_or_else(|| {
+            TransportError::NotDispatched(
+                "native MCP bearer does not match the authorized grant".into(),
+            )
+        })
+}
+
 fn token_header(token: &OAuthBearer) -> Option<HeaderValue> {
     let mut header = HeaderValue::from_str(&format!("Bearer {}", token.access_token)).ok()?;
     header.set_sensitive(true);
@@ -492,16 +529,15 @@ impl HttpTransport {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json_rpc_request(id, method, params);
 
-        let (client, bearer, header) = match bound_bearer {
-            Some((bearer, header)) => (&self.exact_endpoint_client, Some(bearer), Some(header)),
-            None => {
-                let bearer = self
-                    .oauth_bearer
-                    .as_ref()
-                    .and_then(|cell| cell.read().unwrap().clone());
-                let header = bearer.as_ref().and_then(token_header);
-                (&self.client, bearer, header)
-            }
+        let (client, bearer, header) = if let Some((bearer, header)) = bound_bearer {
+            (&self.exact_endpoint_client, Some(bearer), Some(header))
+        } else {
+            let bearer = self
+                .oauth_bearer
+                .as_ref()
+                .and_then(|cell| cell.read().unwrap().clone());
+            let header = bearer.as_ref().and_then(token_header);
+            (&self.client, bearer, header)
         };
         let sent_bearer = bearer.filter(|_| header.is_some());
         let (builder, sent_session_id) = self.post_with_bearer(client, timeout, header);
@@ -523,12 +559,7 @@ impl HttpTransport {
         }
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            if let (Some(shared), Some(sent)) = (&self.oauth_bearer, &sent_bearer) {
-                let mut installed = shared.write().unwrap();
-                if let Some(current) = installed.as_mut().filter(|current| *current == sent) {
-                    current.rejected = true;
-                }
-            }
+            mark_rejected(self.oauth_bearer.as_ref(), sent_bearer.as_ref());
         }
         let response = Self::classify_status(response, sent_session_id.as_deref())?;
 
@@ -597,8 +628,21 @@ impl HttpTransport {
         Ok(result)
     }
 
-    async fn notify_active(&self, notification: &Value) -> Result<(), TransportError> {
-        let (builder, sent_session_id) = self.post(crate::NOTIFY_TIMEOUT);
+    async fn notify_active(
+        &self,
+        notification: &Value,
+        guard: Option<&NativeDispatchGuard>,
+    ) -> Result<(), TransportError> {
+        let (builder, sent_session_id) = if let Some(guard) = guard {
+            let (_, header) = guarded_bearer(self.oauth_bearer.as_ref(), guard).await?;
+            self.post_with_bearer(
+                &self.exact_endpoint_client,
+                crate::NOTIFY_TIMEOUT,
+                Some(header),
+            )
+        } else {
+            self.post(crate::NOTIFY_TIMEOUT)
+        };
         let response = builder
             .json(notification)
             .send()
@@ -634,26 +678,7 @@ impl McpTransport for HttpTransport {
         guard: &NativeDispatchGuard,
     ) -> Result<Value, TransportError> {
         self.while_active(async {
-            if !guard.is_current().await {
-                return Err(TransportError::NotDispatched(
-                    "native MCP dispatch authorization is no longer current".into(),
-                ));
-            }
-            let bearer = self
-                .oauth_bearer
-                .as_ref()
-                .and_then(|bearer| bearer.read().unwrap().clone())
-                .filter(|bearer| bearer.grant_id == guard.grant_id() && !bearer.rejected);
-            let Some(bearer) = bearer else {
-                return Err(TransportError::NotDispatched(
-                    "native MCP bearer does not match the authorized grant".into(),
-                ));
-            };
-            let header = token_header(&bearer).ok_or_else(|| {
-                TransportError::NotDispatched(
-                    "native MCP bearer cannot be encoded as an HTTP header".into(),
-                )
-            })?;
+            let (bearer, header) = guarded_bearer(self.oauth_bearer.as_ref(), guard).await?;
             self.request_active(method, params, timeout, sink, Some((bearer, header)))
                 .await
         })
@@ -661,7 +686,17 @@ impl McpTransport for HttpTransport {
     }
 
     async fn notify(&self, notification: &Value) -> Result<(), TransportError> {
-        self.while_active(self.notify_active(notification)).await
+        self.while_active(self.notify_active(notification, None))
+            .await
+    }
+
+    async fn notify_bound(
+        &self,
+        notification: &Value,
+        guard: &NativeDispatchGuard,
+    ) -> Result<(), TransportError> {
+        self.while_active(self.notify_active(notification, Some(guard)))
+            .await
     }
 
     fn requested_protocol_version(&self) -> &'static str {
@@ -695,7 +730,17 @@ impl McpTransport for HttpTransport {
         Ok(())
     }
 
+    async fn shutdown_pinned(&self) -> Result<(), TransportError> {
+        self.quiesce().await?;
+        // A retiring pinned session has no dispatch authority for remote cleanup.
+        self.session_id.lock().unwrap().take();
+        Ok(())
+    }
+
     async fn shutdown(&self) -> Result<(), TransportError> {
+        if self.pinned_handshake.is_some() {
+            return self.shutdown_pinned().await;
+        }
         self.quiesce().await?;
         let session_id = self.session_id.lock().unwrap().take();
         if let Some(session_id) = session_id {
@@ -775,6 +820,7 @@ struct ServerStream {
     url: String,
     base_headers: HeaderMap,
     oauth_bearer: Option<SharedBearer>,
+    guard: Option<NativeDispatchGuard>,
     session_id: Option<String>,
     protocol_version: Option<String>,
     name: String,
@@ -883,8 +929,18 @@ impl ServerStream {
             .get(&self.url)
             .headers(self.base_headers.clone())
             .header(ACCEPT, ACCEPT_EVENT_STREAM);
-        if let Some(bearer) = bearer_header(self.oauth_bearer.as_ref()) {
-            builder = builder.header(AUTHORIZATION, bearer);
+        let (sent, header) = if let Some(guard) = &self.guard {
+            let (sent, header) = guarded_bearer(self.oauth_bearer.as_ref(), guard)
+                .await
+                .map_err(|_| {
+                    "pinned native MCP stream authorization is no longer current".to_owned()
+                })?;
+            (Some(sent), Some(header))
+        } else {
+            (None, bearer_header(self.oauth_bearer.as_ref()))
+        };
+        if let Some(header) = header {
+            builder = builder.header(AUTHORIZATION, header);
         }
         if let Some(session_id) = &self.session_id {
             builder = builder.header(MCP_SESSION_ID, session_id.as_str());
@@ -899,10 +955,14 @@ impl ServerStream {
                 builder = builder.header(LAST_EVENT_ID, value);
             }
         }
-        builder
+        let response = builder
             .send()
             .await
-            .map_err(|e| format!("GET stream request failed: {e}"))
+            .map_err(|e| format!("GET stream request failed: {e}"))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            mark_rejected(self.oauth_bearer.as_ref(), sent.as_ref());
+        }
+        Ok(response)
     }
 
     /// Map a GET-stream response status to a terminal outcome, or `None` to
@@ -929,6 +989,9 @@ impl ServerStream {
             // to recover, so stop rather than loop on a permanent rejection --
             // the presence of the shared cell alone (`HttpAuth::None` carries
             // one) is not authorization.
+            401 if self.guard.is_some() => Some(StreamOutcome::Fatal(
+                "Pinned native MCP stream bearer was rejected".to_owned(),
+            )),
             401 | 403 if self.has_bearer() => Some(StreamOutcome::Disconnected {
                 productive: false,
                 reason: format!("GET stream rejected with HTTP {status}"),
@@ -4038,6 +4101,7 @@ mod tests {
         expires_at: i64,
     ) -> OAuthTokenWrite {
         OAuthTokenWrite {
+            refresh_target: None,
             loopback_registration_id: None,
             server_name: "remote".to_string(),
             resource: oauth::canonical_resource(&server.url),
@@ -5759,6 +5823,13 @@ mod tests {
         async fn token(&self, name: &str) -> Result<Option<OAuthTokenRecord>, String> {
             self.inner.token(name).await
         }
+        async fn native_grant_candidate(
+            &self,
+            name: &str,
+            resource: &str,
+        ) -> Result<Option<oauth::NativeOAuthGrantCandidate>, String> {
+            self.inner.native_grant_candidate(name, resource).await
+        }
         async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
             self.inner.replace_token(token).await
         }
@@ -5768,6 +5839,13 @@ mod tests {
             token: &OAuthTokenWrite,
         ) -> Result<bool, String> {
             self.inner.refresh_token(predecessor, token).await
+        }
+        async fn delete_grant(
+            &self,
+            name: &str,
+            predecessor: McpOAuthGrantId,
+        ) -> Result<(), String> {
+            self.inner.delete_grant(name, predecessor).await
         }
         async fn delete_token(&self, name: &str) -> Result<(), String> {
             if self.fail_next.swap(false, Ordering::SeqCst) {
@@ -5839,6 +5917,13 @@ mod tests {
             }
             self.inner.token(name).await
         }
+        async fn native_grant_candidate(
+            &self,
+            name: &str,
+            resource: &str,
+        ) -> Result<Option<oauth::NativeOAuthGrantCandidate>, String> {
+            self.inner.native_grant_candidate(name, resource).await
+        }
         async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
             self.inner.replace_token(token).await
         }
@@ -5857,6 +5942,13 @@ mod tests {
                 return Err("injected token persistence failure".into());
             }
             self.inner.refresh_token(predecessor, token).await
+        }
+        async fn delete_grant(
+            &self,
+            name: &str,
+            predecessor: McpOAuthGrantId,
+        ) -> Result<(), String> {
+            self.inner.delete_grant(name, predecessor).await
         }
         async fn delete_token(&self, name: &str) -> Result<(), String> {
             self.inner.delete_token(name).await

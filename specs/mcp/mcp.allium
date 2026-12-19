@@ -1332,7 +1332,14 @@ invariant NativeOAuthInvocationKeepsItsGrantAndServingConnection {
     -- Use the matching bearer on that exact HTTP endpoint without redirects or
     -- replay. A pending authorization, observed bearer rejection, source
     -- substitution or grant removal/replacement makes the reference unavailable.
-    -- Same-grant refresh does not change the operator's pin.
+    -- Eligibility requires the original authorization-code exchange target
+    -- (issuer, token endpoint, client ID). A legacy grant without that target
+    -- still serves ordinary MCP but cannot be pinned by Ember.
+    -- Recovery from an observed rejection can refresh only the same grant at
+    -- its saved target, without challenge rediscovery or browser sign-in.
+    -- It retires the serving epoch. A later selection requires a fresh
+    -- initialized session; neither the failed operation nor the old selection
+    -- can send on that session. Same-grant refresh preserves the pin.
 }
 
 ------------------------------------------------------------
