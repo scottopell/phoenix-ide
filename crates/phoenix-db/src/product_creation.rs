@@ -2780,7 +2780,7 @@ impl Database {
         let now_micros = datetime_to_unix_micros(now);
         let lease_until = datetime_to_unix_micros(now + lease_duration);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let generation: Option<i64> = sqlx::query_scalar(
+        let generation: Option<i64> = crate::list_write::query_scalar(
             "UPDATE product_creation_jobs SET claim_generation = claim_generation + 1,
                  claim_worker_id = ?1, claim_token = ?2, claim_lease_until_unix_micros = ?3,
                  updated_at_unix_micros = ?4
