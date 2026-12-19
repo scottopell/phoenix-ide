@@ -31,6 +31,9 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `sse_client.py` | Live HTTP/SSE client alternating `?after_event_sequence` cursor reconnects and full reconnects across faults, asserting exact transcript parity against `GET /api/conversations/{id}`. |
 | `sse_patina.toml` / `sse_patina_net.toml` | Two-machine Patina configs (`server` + `main`) for server-kill vs bidirectional network/pause sweeps. |
 | `build_sse.sh` | Temporarily splices `sse_server.rs` into `api/handlers.rs`, builds `sse_guest`, and restores the tree on exit. |
+| `federation_cluster.rs` | Two-machine Phoenix Federation harness (`peer-b` receiver + `peer-a` caller) exercising bearer-authenticated `send-conversation-message` (with deliberate duplicate replays), `subscriptions/v2/create`+`replay`, and `query-database`. |
+| `fed_patina.toml` / `fed_patina_net.toml` | Two-machine Patina configs (`peer-b` + `main`) for server-kill+clock vs full network/partition/clock/pause sweeps. |
+| `build_federation.sh` | Temporarily splices `federation_cluster.rs` into `api/federation_two_instance`, builds `fed_guest`, and restores the tree on exit. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 
