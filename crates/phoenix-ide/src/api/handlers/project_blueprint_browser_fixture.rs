@@ -570,10 +570,24 @@ async fn publish_exchange_member(
         .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
     let direct = phoenix_db::list_write::query("UPDATE product_creation_jobs SET status = 'published', claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = NULL, provisioning_stage = 'finalize_publication', stage_updated_at_unix_micros = ?1 WHERE request_id = ?2")
         .bind(phoenix_time::utc_now().timestamp_micros()).bind(&request_id).execute(state.db.pool()).await;
-    if direct.is_ok() {
+    let expected = "project publication requires accepted delivery and live claim";
+    if !matches!(&direct, Err(error) if error.to_string().contains(expected)) {
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "publication without a receipt succeeded",
+            &format!("publication without a receipt returned unexpected result: {direct:?}"),
+        ));
+    }
+    let unchanged: (String, i64) = sqlx::query_as(
+        "SELECT j.status, c.archived FROM product_creation_jobs j JOIN conversations c ON c.id = j.published_conversation_id WHERE j.request_id = ?1",
+    )
+    .bind(&request_id)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()))?;
+    if unchanged != ("delivery_pending".to_owned(), 1) {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rejected publication changed job or member",
         ));
     }
     let gate = std::sync::Arc::new(QualificationGate::default());
