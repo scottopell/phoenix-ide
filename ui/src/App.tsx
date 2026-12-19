@@ -53,6 +53,7 @@ const TerminalPage = lazy(() =>
   import('./pages/TerminalPage').then((m) => ({ default: m.TerminalPage })),
 );
 const SlackGatewayPage = lazy(() => import('./pages/SlackGatewayPage').then(m => ({ default: m.SlackGatewayPage })));
+const McpConnectionsPage = lazy(() => import('./pages/McpConnectionsPage').then(m => ({ default: m.McpConnectionsPage })));
 const LlmLanguagePage = lazy(() =>
   import('./pages/LlmLanguagePage').then((m) => ({ default: m.LlmLanguagePage })),
 );
@@ -114,6 +115,7 @@ function AppRoutes() {
                 <Route path="/global" element={<CoordinatorPage />} />
                 <Route path="/global/:slug" element={<CoordinatorPage />} />
                 <Route path="/settings/slack" element={<SlackGatewayPage />} />
+                <Route path="/settings/mcp" element={<McpConnectionsPage />} />
                 <Route path="/settings/llm-language" element={<LlmLanguagePage />} />
               </Routes>
             </DesktopLayout>

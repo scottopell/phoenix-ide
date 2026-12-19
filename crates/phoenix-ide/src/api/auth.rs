@@ -1092,6 +1092,9 @@ mod tests {
         assert!(is_exempt_path("/codex/login"));
         assert!(is_exempt_path("/about"));
         assert!(is_exempt_path("/usage"));
+        assert!(is_exempt_path("/settings/mcp"));
+        assert!(!is_exempt_path("/api/mcp/status"));
+        assert!(!is_exempt_path("/api/mcp/reload"));
         assert!(is_exempt_path("/c/some-slug"));
         assert!(is_exempt_path("/assets/index-abc.js"));
         assert!(is_exempt_path("/service-worker.js"));

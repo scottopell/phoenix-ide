@@ -36,6 +36,18 @@ pub(super) fn refuse_during_exit(input: CancellationInput) {
     }
 }
 
+fn refuse_with_error(input: CancellationInput, message: &str) {
+    if let (
+        _,
+        CancellationReceipt::Acknowledged {
+            acknowledgement, ..
+        },
+    ) = input.into_parts()
+    {
+        let _ = acknowledgement.send(Err(message.into()));
+    }
+}
+
 pub(super) struct CancellationCutoff {
     origin: Arc<AssistantMessage>,
     at: phoenix_time::timer::Instant,
@@ -105,6 +117,15 @@ impl CancellationCustody {
     pub(super) fn refuse_pending_during_exit(&mut self) {
         if let Some(observed) = self.take_pending() {
             refuse_during_exit(observed.input);
+        }
+    }
+
+    pub(super) fn refuse_pending_during_fatal_exit(&mut self) {
+        if let Some(observed) = self.take_pending() {
+            refuse_with_error(
+                observed.input,
+                "runtime processing closed after fatal local authority loss",
+            );
         }
     }
 }

@@ -5426,7 +5426,10 @@ where
                     reason: _,
                 } if cause.behavior() == phoenix_core::domain::sm_event::CancelCause::UserRequested
             ) && self.active_direct_turn.is_none()
-                && !matches!(self.state, ConvState::Idle)
+                && !matches!(
+                    self.state,
+                    ConvState::Idle | ConvState::CancellingTool { .. }
+                )
                 && matches!(
                     result.new_state,
                     ConvState::Idle
@@ -8939,6 +8942,7 @@ where
 
     fn fatal_local_authority_exit(&mut self) -> RuntimeExitDisposition {
         self.abort_external_effects_in_memory();
+        self.cancellation_custody.refuse_pending_during_fatal_exit();
         RuntimeExitDisposition::FatalLocalAuthorityLoss
     }
 

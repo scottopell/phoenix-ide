@@ -85,6 +85,8 @@ pub enum LoginError {
     Loopback(String),
     #[error("auth file write error: {0}")]
     Write(String),
+    #[error("credentials saved, but directory durability sync failed: {0}")]
+    DurabilitySyncFailed(String),
     #[error("login was cancelled")]
     Cancelled,
 }
@@ -567,37 +569,15 @@ pub fn write_auth_file(auth_path: &Path, result: &LoginResult) -> Result<(), Log
         .map_err(|e| LoginError::Write(format!("serialize: {e}")))?;
 
     let _publication = crate::codex_credential::lock_auth_file_publication();
-    if let Some(parent) = auth_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| LoginError::Write(format!("mkdir {}: {e}", parent.display())))?;
+    match crate::codex_credential::write_auth_bytes_atomic(auth_path, &bytes) {
+        Ok(()) => Ok(()),
+        Err(crate::codex_credential::AuthWriteError::BeforeCommit(e)) => Err(LoginError::Write(
+            format!("atomic write {}: {e}", auth_path.display()),
+        )),
+        Err(crate::codex_credential::AuthWriteError::DurabilitySyncFailed(e)) => Err(
+            LoginError::DurabilitySyncFailed(format!("{}: {e}", auth_path.display())),
+        ),
     }
-    let tmp = auth_path.with_extension("json.tmp");
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| LoginError::Write(format!("open {}: {e}", tmp.display())))?;
-        file.write_all(&bytes)
-            .map_err(|e| LoginError::Write(format!("write {}: {e}", tmp.display())))?;
-        file.sync_all()
-            .map_err(|e| LoginError::Write(format!("sync {}: {e}", tmp.display())))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, &bytes)
-            .map_err(|e| LoginError::Write(format!("write {}: {e}", tmp.display())))?;
-    }
-
-    std::fs::rename(&tmp, auth_path)
-        .map_err(|e| LoginError::Write(format!("rename to {}: {e}", auth_path.display())))?;
-    Ok(())
 }
 
 /// Convenience: take a [`TokenResponse`] from either flow, extract the

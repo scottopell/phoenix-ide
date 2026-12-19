@@ -165,18 +165,103 @@ fn read_auth_file(path: &PathBuf) -> Result<AuthFile, CodexAuthError> {
     Ok(auth)
 }
 
-/// Atomically write `auth.json` with mode 0600.
-///
-/// On Unix, the temp file is opened with mode 0600 from the start so the
-/// access/refresh tokens never sit briefly readable to other local users
-/// under the process umask. Falls back to a write-then-chmod sequence on
-/// non-Unix.
-fn write_auth_file(path: &PathBuf, auth: &AuthFile) -> Result<(), CodexAuthError> {
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(auth).map_err(|err| CodexAuthError::ParseAuthFile {
-        path: path.clone(),
-        err,
-    })?;
+/// Drop guard that removes a staging temp file if atomic publication fails before rename.
+struct AuthTempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl AuthTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for AuthTempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Error returned by [`write_auth_bytes_atomic`], distinguishing pre-rename
+/// failures (old file untouched) from post-rename directory durability sync
+/// failures (new credentials already published on disk).
+#[derive(Debug)]
+pub(crate) enum AuthWriteError {
+    BeforeCommit(std::io::Error),
+    DurabilitySyncFailed(std::io::Error),
+}
+
+impl std::fmt::Display for AuthWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeCommit(err) => write!(f, "{err}"),
+            Self::DurabilitySyncFailed(err) => {
+                write!(
+                    f,
+                    "credentials written but directory durability sync failed: {err}"
+                )
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn sync_auth_dir(dir: &Path) -> std::io::Result<()> {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::File::open(target)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_auth_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Atomically write credential bytes to `path` with mode `0600` using a unique
+/// sibling temp file (`O_CREAT | O_EXCL`), `sync_all`, `rename`, and parent
+/// directory `fsync`. Cleans up the temp file on any pre-rename error so
+/// credentials are never left behind on disk.
+pub(crate) fn write_auth_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), AuthWriteError> {
+    write_auth_bytes_atomic_with_dir_sync(path, bytes, sync_auth_dir)
+}
+
+fn write_auth_bytes_atomic_with_dir_sync<F>(
+    path: &Path,
+    bytes: &[u8],
+    mut dir_sync: F,
+) -> Result<(), AuthWriteError>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut missing_ancestors = Vec::new();
+    let mut cursor = parent;
+    while !cursor.exists() {
+        missing_ancestors.push(cursor.to_path_buf());
+        match cursor.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    if !missing_ancestors.is_empty() {
+        std::fs::create_dir_all(parent).map_err(AuthWriteError::BeforeCommit)?;
+    }
+
+    let tmp = parent.join(format!(".codex-auth-{}.tmp", uuid::Uuid::new_v4()));
+    let mut guard = AuthTempFileGuard::new(tmp.clone());
 
     #[cfg(unix)]
     {
@@ -184,36 +269,71 @@ fn write_auth_file(path: &PathBuf, auth: &AuthFile) -> Result<(), CodexAuthError
         use std::os::unix::fs::OpenOptionsExt;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)
-            .map_err(|err| CodexAuthError::Io {
-                path: tmp.clone(),
-                err,
-            })?;
-        file.write_all(&bytes).map_err(|err| CodexAuthError::Io {
-            path: tmp.clone(),
-            err,
-        })?;
-        file.sync_all().map_err(|err| CodexAuthError::Io {
-            path: tmp.clone(),
-            err,
-        })?;
+            .map_err(AuthWriteError::BeforeCommit)?;
+        file.write_all(bytes)
+            .map_err(AuthWriteError::BeforeCommit)?;
+        file.sync_all().map_err(AuthWriteError::BeforeCommit)?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&tmp, &bytes).map_err(|err| CodexAuthError::Io {
-            path: tmp.clone(),
-            err,
-        })?;
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(AuthWriteError::BeforeCommit)?;
+        file.write_all(bytes)
+            .map_err(AuthWriteError::BeforeCommit)?;
+        file.sync_all().map_err(AuthWriteError::BeforeCommit)?;
     }
 
-    std::fs::rename(&tmp, path).map_err(|err| CodexAuthError::Io {
-        path: path.clone(),
+    std::fs::rename(&tmp, path).map_err(AuthWriteError::BeforeCommit)?;
+    guard.disarm();
+
+    let sync_result = (|| -> std::io::Result<()> {
+        dir_sync(parent)?;
+        if let Some((_, intermediate_created)) = missing_ancestors.split_first() {
+            for dir in intermediate_created {
+                dir_sync(dir)?;
+            }
+        }
+        if let Some(top_created) = missing_ancestors.last() {
+            if let Some(existing_parent) = top_created.parent() {
+                dir_sync(existing_parent)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = sync_result {
+        return Err(AuthWriteError::DurabilitySyncFailed(err));
+    }
+    Ok(())
+}
+
+/// Atomically write `auth.json` with mode 0600.
+fn write_auth_file(path: &Path, auth: &AuthFile) -> Result<(), CodexAuthError> {
+    let bytes = serde_json::to_vec_pretty(auth).map_err(|err| CodexAuthError::ParseAuthFile {
+        path: path.to_path_buf(),
         err,
     })?;
-    Ok(())
+    match write_auth_bytes_atomic(path, &bytes) {
+        Ok(()) => Ok(()),
+        Err(AuthWriteError::BeforeCommit(err)) => Err(CodexAuthError::Io {
+            path: path.to_path_buf(),
+            err,
+        }),
+        Err(AuthWriteError::DurabilitySyncFailed(err)) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "codex auth file committed on disk, but parent directory fsync failed"
+            );
+            Ok(())
+        }
+    }
 }
 
 pub(crate) fn lock_auth_file_publication() -> MutexGuard<'static, ()> {
@@ -834,6 +954,43 @@ mod tests {
         assert!(written.contains("extra_field"));
         assert!(written.contains("keep_me"));
         assert!(written.contains("custom"));
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "must not leave staging temp files behind");
+    }
+
+    #[test]
+    fn write_auth_bytes_atomic_cleans_temp_file_when_rename_target_is_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("auth-as-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+
+        let err = write_auth_bytes_atomic(&target_dir, br#"{"secret":"token"}"#)
+            .expect_err("renaming a file over a directory must fail");
+        assert!(matches!(err, AuthWriteError::BeforeCommit(_)));
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".codex-auth-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging temp file leaked after failed rename: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn write_auth_bytes_atomic_reports_post_rename_sync_failure_distinctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let err = write_auth_bytes_atomic_with_dir_sync(&path, br#"{"token":"v2"}"#, |_| {
+            Err(std::io::Error::other("injected dir fsync EIO"))
+        })
+        .expect_err("post-rename dir sync failure must surface");
+        assert!(matches!(err, AuthWriteError::DurabilitySyncFailed(_)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"token":"v2"}"#);
     }
 
     #[test]
