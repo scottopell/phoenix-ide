@@ -432,11 +432,13 @@ async fn project_blueprint_real_browser() {
         assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
         let body: serde_json::Value = response.json().await.unwrap();
         assert!(body["error"].as_str().unwrap().contains("not UTF-8"));
-        assert!(db
-            .load_product_creation_job(&request_id)
-            .await
-            .unwrap()
-            .is_none());
+        let jobs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM product_creation_jobs WHERE request_id = ?1")
+                .bind(&request_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(jobs, 0);
     }
     let output = tokio::process::Command::new("node")
         .arg("scripts/project-blueprint-journey.mjs")
