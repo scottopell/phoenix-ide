@@ -480,6 +480,7 @@ async fn assert_replaced_checkout_refused(
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
+    use std::os::unix::fs::MetadataExt;
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -503,6 +504,12 @@ async fn project_blueprint_real_browser() {
         .unwrap()
         .success());
     std::fs::write(git.join("keep"), "git-content").unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["add", "keep"])
+        .current_dir(&git)
+        .status()
+        .unwrap()
+        .success());
     assert!(phoenix_core::git::test_command(&[])
         .args([
             "-c",
@@ -1083,6 +1090,84 @@ async fn project_blueprint_real_browser() {
         )
     );
 
+    // These tables exist only in this disposable qualification database.
+    sqlx::query("CREATE TABLE fixture_workspace (request_id TEXT PRIMARY KEY REFERENCES product_creation_jobs(request_id), cwd TEXT NOT NULL UNIQUE, identity TEXT)").execute(db.pool()).await.unwrap();
+    sqlx::query("CREATE TABLE fixture_workspace_roots (request_id TEXT NOT NULL, ordinal INTEGER NOT NULL, exposure TEXT NOT NULL UNIQUE, target TEXT NOT NULL, target_identity TEXT NOT NULL, link_identity TEXT, PRIMARY KEY (request_id, ordinal), FOREIGN KEY (request_id) REFERENCES fixture_workspace(request_id), FOREIGN KEY (request_id, ordinal) REFERENCES product_creation_project_roots(request_id, ordinal))").execute(db.pool()).await.unwrap();
+    let compositions = git.join(".phoenix/compositions");
+    std::fs::create_dir(&compositions).unwrap();
+    let composition_parent_identity = fixture_dir_identity(&compositions).unwrap();
+    let composed = compositions.join(&product_id);
+    let occupied = compositions.join("foreign");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("sentinel"), b"intact").unwrap();
+    assert!(std::fs::create_dir(&occupied).is_err());
+    assert_eq!(std::fs::read(occupied.join("sentinel")).unwrap(), b"intact");
+
+    let managed_target = std::path::PathBuf::from(&retried.2);
+    let shared_target = std::path::PathBuf::from(&captured[1].2);
+    let targets = [&managed_target, &shared_target];
+    let target_identities: Vec<String> = targets
+        .iter()
+        .map(|target| fixture_dir_identity(target).unwrap())
+        .collect();
+    assert_eq!(target_identities[0], evidence.checkout);
+    let exposures = [composed.join("0-managed"), composed.join("1-shared")];
+    let mut tx = db.pool().begin().await.unwrap();
+    sqlx::query("INSERT INTO fixture_workspace (request_id, cwd) VALUES (?1, ?2)")
+        .bind(request_id)
+        .bind(composed.to_str().unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for ordinal in 0..2 {
+        sqlx::query("INSERT INTO fixture_workspace_roots (request_id, ordinal, exposure, target, target_identity) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(request_id).bind(i64::try_from(ordinal).unwrap()).bind(exposures[ordinal].to_str().unwrap()).bind(targets[ordinal].to_str().unwrap()).bind(&target_identities[ordinal]).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        fixture_dir_identity(&compositions).unwrap(),
+        composition_parent_identity
+    );
+    std::fs::create_dir(&composed).unwrap();
+    let composed_identity = fixture_dir_identity(&composed).unwrap();
+    sqlx::query(
+        "UPDATE fixture_workspace SET identity = ?2 WHERE request_id = ?1 AND identity IS NULL",
+    )
+    .bind(request_id)
+    .bind(&composed_identity)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let mut link_identities = Vec::new();
+    for ordinal in 0..2 {
+        assert_eq!(
+            fixture_dir_identity(&compositions).unwrap(),
+            composition_parent_identity
+        );
+        assert_eq!(fixture_dir_identity(&composed).unwrap(), composed_identity);
+        assert_eq!(
+            fixture_dir_identity(targets[ordinal]).unwrap(),
+            target_identities[ordinal]
+        );
+        std::os::unix::fs::symlink(targets[ordinal], &exposures[ordinal]).unwrap();
+        let link = std::fs::symlink_metadata(&exposures[ordinal]).unwrap();
+        let link_identity = format!("{}:{}", link.dev(), link.ino());
+        assert_eq!(
+            std::fs::canonicalize(&exposures[ordinal]).unwrap(),
+            *targets[ordinal]
+        );
+        sqlx::query("UPDATE fixture_workspace_roots SET link_identity = ?3 WHERE request_id = ?1 AND ordinal = ?2 AND link_identity IS NULL")
+            .bind(request_id).bind(i64::try_from(ordinal).unwrap()).bind(&link_identity).execute(db.pool()).await.unwrap();
+        link_identities.push(link_identity);
+    }
+    let access = std::process::Command::new("sh")
+        .args(["-c", "cat 0-managed/keep; printf ':'; cat 1-shared/keep"])
+        .current_dir(&composed)
+        .output()
+        .unwrap();
+    assert!(access.status.success());
+    assert_eq!(access.stdout, b"git-content:replacement-content");
+
     let control_project = uuid::Uuid::new_v4().to_string();
     let control_request = uuid::Uuid::new_v4().to_string();
     db.insert_project_blueprint(
@@ -1113,6 +1198,18 @@ async fn project_blueprint_real_browser() {
     .unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(receipt["requestId"], cancelled_request);
+    let collision = sqlx::query("INSERT INTO fixture_workspace (request_id, cwd) VALUES (?1, ?2)")
+        .bind(&cancelled_request)
+        .bind(composed.to_str().unwrap())
+        .execute(db.pool())
+        .await;
+    assert!(collision.is_err());
+    assert_eq!(fixture_dir_identity(&composed).unwrap(), composed_identity);
+    assert_eq!(
+        std::fs::read_to_string(composed.join("1-shared/keep")).unwrap(),
+        "replacement-content"
+    );
+
     let cancelled_claim = db
         .claim_project_product_creation(
             &cancelled_request,
@@ -1386,6 +1483,51 @@ async fn project_blueprint_real_browser() {
         (evidence.checkout, evidence.registration, evidence.common)
     );
 
+    let mapping: (String, String) =
+        sqlx::query_as("SELECT cwd, identity FROM fixture_workspace WHERE request_id = ?1")
+            .bind(&original_request_id)
+            .fetch_one(restarted.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        mapping,
+        (composed.to_str().unwrap().to_owned(), composed_identity)
+    );
+    let mapping_roots: Vec<(i64, String, String, String, String)> = sqlx::query_as("SELECT ordinal, exposure, target, target_identity, link_identity FROM fixture_workspace_roots WHERE request_id = ?1 ORDER BY ordinal").bind(&original_request_id).fetch_all(restarted.pool()).await.unwrap();
+    assert_eq!(mapping_roots.len(), 2);
+    for ordinal in 0..2 {
+        assert_eq!(
+            mapping_roots[ordinal],
+            (
+                i64::try_from(ordinal).unwrap(),
+                exposures[ordinal].to_str().unwrap().to_owned(),
+                targets[ordinal].to_str().unwrap().to_owned(),
+                target_identities[ordinal].clone(),
+                link_identities[ordinal].clone()
+            )
+        );
+        assert_eq!(
+            std::fs::canonicalize(&exposures[ordinal]).unwrap(),
+            *targets[ordinal]
+        );
+        let link = std::fs::symlink_metadata(&exposures[ordinal]).unwrap();
+        assert_eq!(
+            format!("{}:{}", link.dev(), link.ino()),
+            link_identities[ordinal]
+        );
+        assert_eq!(
+            fixture_dir_identity(targets[ordinal]).unwrap(),
+            target_identities[ordinal]
+        );
+    }
+    assert_eq!(fixture_dir_identity(&composed).unwrap(), mapping.1);
+    let reopened_access = std::process::Command::new("sh")
+        .args(["-c", "cat 0-managed/keep; printf ':'; cat 1-shared/keep"])
+        .current_dir(&composed)
+        .output()
+        .unwrap();
+    assert!(reopened_access.status.success());
+    assert_eq!(reopened_access.stdout, b"git-content:replacement-content");
     let persisted: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1 AND effect_token = 'unresolved'")
         .bind(request_id).fetch_one(restarted.pool()).await.unwrap();
     assert_eq!(persisted, 1);
