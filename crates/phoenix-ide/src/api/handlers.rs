@@ -9203,7 +9203,7 @@ async fn mcp_status(
                     .into_response()
             }
             McpGrantInspection::Ember(slot) => {
-                if !raw_query.is_some_and(|raw| !raw.contains('&'))
+                if raw_query.is_none_or(|raw| raw.contains('&'))
                     || !phoenix_skills::external::is_valid_extension_name(&slot)
                 {
                     return StatusCode::BAD_REQUEST.into_response();
@@ -9348,28 +9348,26 @@ async fn mcp_oauth_callback(
             .into_response();
     };
 
-    match state
+    if let Ok(server_name) = state
         .mcp_manager
         .complete_oauth_authorization(state_nonce, code, params.iss.as_deref())
         .await
     {
-        Ok(server_name) => mcp_oauth_callback_page(
+        return mcp_oauth_callback_page(
             "Authorization complete",
             &format!("Phoenix is connecting to MCP server '{server_name}'."),
         )
-        .into_response(),
-        Err(_) => {
-            tracing::warn!("MCP OAuth callback rejected");
-            (
-                StatusCode::BAD_REQUEST,
-                mcp_oauth_callback_page(
-                    "Authorization failed",
-                    "Phoenix could not complete MCP sign-in. Return to MCP status to try again.",
-                ),
-            )
-                .into_response()
-        }
+        .into_response();
     }
+    tracing::warn!("MCP OAuth callback rejected");
+    (
+        StatusCode::BAD_REQUEST,
+        mcp_oauth_callback_page(
+            "Authorization failed",
+            "Phoenix could not complete MCP sign-in. Return to MCP status to try again.",
+        ),
+    )
+        .into_response()
 }
 
 /// Re-enable a previously disabled MCP server.

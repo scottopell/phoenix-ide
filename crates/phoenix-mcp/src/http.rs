@@ -6807,6 +6807,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn denied_step_up_can_reauthorize_on_unchanged_reload() {
         const CODE: &str = "fixture-step-up-authorization-code";
         const DESCRIPTION: &str = "fixture-provider-step-up-description";

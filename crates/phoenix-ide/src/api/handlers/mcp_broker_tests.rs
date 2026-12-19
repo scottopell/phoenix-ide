@@ -12,7 +12,7 @@ use phoenix_db::{McpOAuthTokenWrite, NativeOAuthGrantCandidate};
 use phoenix_mcp::{HttpAuth, McpClientManager, McpServerConfig};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     os::unix::fs::MetadataExt,
     path::Path,
@@ -266,6 +266,7 @@ struct FixtureTraffic {
     metadata: AtomicUsize,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn oauth_fixture(
     traffic: Arc<FixtureTraffic>,
     refreshes: Arc<AtomicUsize>,
@@ -357,14 +358,14 @@ async fn oauth_fixture(
         .route(
             "/mcp",
             post(move |headers, body| {
-                fixture_mcp(
+                std::future::ready(fixture_mcp(
                     headers,
                     body,
-                    traffic.clone(),
+                    &traffic,
                     refreshes.load(Ordering::Relaxed),
                     reject_original.load(Ordering::Relaxed),
                     reject_list_original.load(Ordering::Relaxed),
-                )
+                ))
             })
             .get(move |headers| fixture_stream(headers, Arc::clone(&stream_traffic))),
         )
@@ -397,10 +398,10 @@ async fn fixture_stream(headers: HeaderMap, traffic: Arc<FixtureTraffic>) -> Sta
     }
 }
 
-async fn fixture_mcp(
+fn fixture_mcp(
     headers: HeaderMap,
     Json(message): Json<Value>,
-    traffic: Arc<FixtureTraffic>,
+    traffic: &FixtureTraffic,
     refreshes: usize,
     reject_original: bool,
     reject_rotated_list: bool,
@@ -720,7 +721,7 @@ async fn check_native_oauth_projection(home: &Path) {
         json!({"status": "review_required", "grant_id": grant})
     );
     assert_eq!(traffic.sessions.load(Ordering::Relaxed), 3);
-    let next = ember.definitions(&Default::default()).await.pop().unwrap();
+    let next = ember.definitions(&HashSet::new()).await.pop().unwrap();
     assert_ne!(next.input_schema, advertised.input_schema);
     assert!(ember
         .resolve(&advertised.name, Some(&advertised.input_schema))
@@ -752,7 +753,7 @@ async fn check_native_oauth_projection(home: &Path) {
 
     // The successful call delivered an in-band list change before its reply.
     let previous_lists = traffic.lists.load(Ordering::Relaxed);
-    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert_eq!(
         traffic.lists.load(Ordering::Relaxed),
         previous_lists + 2,
@@ -764,7 +765,7 @@ async fn check_native_oauth_projection(home: &Path) {
         2,
         "guarded listing must refresh on its upstream 401"
     );
-    let fresh = ember.definitions(&Default::default()).await;
+    let fresh = ember.definitions(&HashSet::new()).await;
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh[0].name, advertised.name);
     assert_ne!(fresh[0].input_schema, next.input_schema);
@@ -801,7 +802,7 @@ async fn check_native_oauth_projection(home: &Path) {
     traffic
         .reject_get_on
         .store(expiring_session + 1, Ordering::Relaxed);
-    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert_eq!(traffic.expired_lists.load(Ordering::Relaxed), 1);
     assert_eq!(traffic.lists.load(Ordering::Relaxed), previous_lists + 2);
     assert_eq!(
@@ -818,7 +819,7 @@ async fn check_native_oauth_projection(home: &Path) {
         ember_projection(&app, NATIVE_ROUTE).await,
         json!({"status": "review_required", "grant_id": grant})
     );
-    let fresh_after_expiry = ember.definitions(&Default::default()).await;
+    let fresh_after_expiry = ember.definitions(&HashSet::new()).await;
     assert_eq!(fresh_after_expiry.len(), 1);
     assert_ne!(fresh_after_expiry[0].input_schema, fresh[0].input_schema);
     let previous_posts = traffic.mcp_posts.load(Ordering::Relaxed);
@@ -861,7 +862,7 @@ async fn check_native_oauth_projection(home: &Path) {
         .await
         .is_success());
     assert_eq!(traffic.mcp_posts.load(Ordering::Relaxed), previous_posts);
-    let after_stream = ember.definitions(&Default::default()).await.pop().unwrap();
+    let after_stream = ember.definitions(&HashSet::new()).await.pop().unwrap();
     assert_ne!(after_stream.input_schema, after_expiry.input_schema);
     assert!(ember
         .resolve(&after_stream.name, Some(&after_stream.input_schema))
@@ -880,7 +881,7 @@ async fn check_native_oauth_projection(home: &Path) {
     manager.wait_for_servers_settled().await;
     assert!(manager.bind_connection(NATIVE_SLOT).await.is_ok());
     assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
-    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert!(ember
         .resolve(&advertised.name, Some(&advertised.input_schema))
         .await
@@ -895,7 +896,7 @@ async fn check_native_oauth_projection(home: &Path) {
     manager.reload().await.unwrap();
     manager.wait_for_servers_settled().await;
     let current = ember
-        .definitions(&Default::default())
+        .definitions(&HashSet::new())
         .await
         .pop()
         .expect("current allowlisted tool");
@@ -917,7 +918,7 @@ async fn check_native_oauth_projection(home: &Path) {
         not_eligible(),
         "disabled native slot must not remain eligible for lookup"
     );
-    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert!(ember
         .resolve(&current.name, Some(&current.input_schema))
         .await
@@ -946,7 +947,7 @@ async fn check_native_oauth_projection(home: &Path) {
         .run(json!({}), crate::coordinator_extensions::tests::context())
         .await
         .is_success());
-    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert_eq!(traffic.calls.load(Ordering::Relaxed), calls_after_recovery);
     assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
 
@@ -1048,10 +1049,14 @@ async fn select_and_call_native_extension(
     let trust = PathTrust::anchored(home, vec![home.metadata().unwrap().uid()]);
     let load = || ExtensionSnapshot::load(&roots, &trust);
     let runtime = |snapshot| async move {
-        ExtensionRuntime::for_provisioned_coordinators(db, snapshot, Default::default())
-            .await
-            .unwrap()
-            .with_native_manager(manager.clone())
+        ExtensionRuntime::for_provisioned_coordinators(
+            db,
+            snapshot,
+            crate::named_coordinators::NamedCoordinators::default(),
+        )
+        .await
+        .unwrap()
+        .with_native_manager(manager.clone())
     };
     let no_activation = runtime(load()).await;
     assert!(no_activation.bind(&id).is_none());
@@ -1070,7 +1075,7 @@ async fn select_and_call_native_extension(
         .bind(&ProductConversationId::parse("not-ember").unwrap())
         .is_none());
     let ember = active.bind(&id).unwrap();
-    let definitions = ember.definitions(&Default::default()).await;
+    let definitions = ember.definitions(&HashSet::new()).await;
     let [advertised] = definitions.as_slice() else {
         panic!("expected exactly one advertised native tool")
     };
@@ -1094,7 +1099,7 @@ async fn select_and_call_native_extension(
     );
     std::fs::remove_file(policy).unwrap();
     assert!(runtime(load()).await.bind(&id).is_none());
-    assert_eq!(ember.definitions(&Default::default()).await.len(), 1);
+    assert_eq!(ember.definitions(&HashSet::new()).await.len(), 1);
     (ember, advertised.clone())
 }
 

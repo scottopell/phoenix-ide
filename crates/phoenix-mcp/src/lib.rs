@@ -3853,9 +3853,9 @@ impl McpClientManager {
                 reload_serial,
                 pending_oauth_urls,
                 removal_errors,
+                native_oauth_config_reader,
                 #[cfg(test)]
                 background_tasks,
-                native_oauth_config_reader,
                 oauth,
             };
             let recovery = manager.clone();

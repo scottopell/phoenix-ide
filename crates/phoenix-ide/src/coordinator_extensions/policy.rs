@@ -524,7 +524,7 @@ mod native_oauth_policy_tests {
             crate::tools::mcp::McpServerConfig::Stdio {
                 command: "/bin/true".into(),
                 args: Vec::new(),
-                env: Default::default(),
+                env: std::collections::HashMap::new(),
                 tool_call_timeout: std::time::Duration::from_secs(1),
             },
         );
