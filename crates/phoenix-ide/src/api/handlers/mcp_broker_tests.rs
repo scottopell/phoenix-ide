@@ -471,6 +471,7 @@ fn fixture_mcp(
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
+            RPC_ERROR_MESSAGE,
         )
             .into_response();
     }
@@ -1001,11 +1002,18 @@ async fn check_native_oauth_projection(home: &Path) {
         ember_projection(&app, NATIVE_ROUTE).await,
         json!({"status": "review_required", "grant_id": grant})
     );
-    db.delete_mcp_oauth_token(NATIVE_SLOT).await.unwrap();
-    assert!(!tool
-        .run(json!({}), crate::coordinator_extensions::tests::context())
+    let available = ember.definitions(&HashSet::new()).await.pop().unwrap();
+    let retained = ember
+        .resolve(&available.name, Some(&available.input_schema))
         .await
-        .is_success());
+        .expect("native selection is current after re-enable");
+    let before_revocation = traffic.mcp_posts.load(Ordering::Relaxed);
+    db.delete_mcp_oauth_token(NATIVE_SLOT).await.unwrap();
+    let after_grant_deletion = retained
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await;
+    assert!(!after_grant_deletion.is_success());
+    assert_eq!(traffic.mcp_posts.load(Ordering::Relaxed), before_revocation);
     assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert_eq!(traffic.calls.load(Ordering::Relaxed), calls_after_recovery);
     assert_eq!(ember_projection(&app, NATIVE_ROUTE).await, not_eligible());
@@ -1085,6 +1093,12 @@ async fn check_native_oauth_projection(home: &Path) {
         ("requested slot", "private-neighboring-slot-sentinel"),
     ] {
         assert!(!log.contains(marker), "{field} leaked to fixture tracing");
+        for failure in [&rejected, &denied, &after_grant_deletion] {
+            assert!(
+                !failure.output().contains(marker),
+                "{field} leaked to model-visible tool output"
+            );
+        }
     }
 }
 

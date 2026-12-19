@@ -197,17 +197,14 @@ impl HttpTransport {
         if slot.is_some() || self.retired.is_cancelled() {
             return;
         }
-        let client = if self.pinned_handshake.is_some() {
-            &self.exact_endpoint_client
-        } else {
-            &self.client
-        };
+        // The idle GET feeds the ordinary notification sink; guarded replies
+        // are consumed from their own POST response.
         let stream = ServerStream {
-            client: client.clone(),
+            client: self.client.clone(),
             url: self.url.clone(),
             base_headers: self.base_headers.clone(),
             oauth_bearer: self.oauth_bearer.clone(),
-            guard: self.pinned_handshake.clone(),
+            reset_on_bearer_rejection: self.pinned_handshake.is_some(),
             session_id: self.session_id.lock().unwrap().clone(),
             protocol_version: self.protocol_version.lock().unwrap().clone(),
             name: self.name.clone(),
@@ -548,9 +545,13 @@ impl HttpTransport {
         };
         let (sent_bearer, header) = sent.unzip();
         let (builder, sent_session_id) = self.post_with_bearer(client, timeout, header);
-        let response = builder
+        let request = builder
             .json(&body)
-            .send()
+            .build()
+            .map_err(|e| Self::classify_request_error(e, method))?;
+        let endpoint = request.url().clone();
+        let response = client
+            .execute(request)
             .await
             .map_err(|e| Self::classify_request_error(e, method))?;
 
@@ -565,7 +566,7 @@ impl HttpTransport {
             }
         }
 
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && response.url() == &endpoint {
             mark_rejected(self.oauth_bearer.as_ref(), sent_bearer.as_ref());
         }
         let response = Self::classify_status(response, sent_session_id.as_deref())?;
@@ -835,7 +836,7 @@ struct ServerStream {
     url: String,
     base_headers: HeaderMap,
     oauth_bearer: Option<SharedBearer>,
-    guard: Option<NativeDispatchGuard>,
+    reset_on_bearer_rejection: bool,
     session_id: Option<String>,
     protocol_version: Option<String>,
     name: String,
@@ -944,18 +945,7 @@ impl ServerStream {
             .get(&self.url)
             .headers(self.base_headers.clone())
             .header(ACCEPT, ACCEPT_EVENT_STREAM);
-        let bearer = if let Some(guard) = &self.guard {
-            Some(
-                guarded_bearer(self.oauth_bearer.as_ref(), guard)
-                    .await
-                    .map_err(|_| {
-                        "pinned native MCP stream authorization is no longer current".to_owned()
-                    })?,
-            )
-        } else {
-            request_bearer(self.oauth_bearer.as_ref())
-        };
-        let (sent, header) = bearer.unzip();
+        let (sent, header) = request_bearer(self.oauth_bearer.as_ref()).unzip();
         if let Some(header) = header {
             builder = builder.header(AUTHORIZATION, header);
         }
@@ -983,7 +973,7 @@ impl ServerStream {
             .map_err(|e| format!("GET stream request failed: {}", e.without_url()))?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && response.url() == &endpoint {
             let newly_rejected = mark_rejected(self.oauth_bearer.as_ref(), sent.as_ref());
-            if newly_rejected && self.guard.is_some() {
+            if newly_rejected && self.reset_on_bearer_rejection {
                 self.sink.on_session_reset();
             }
         }
@@ -1014,9 +1004,6 @@ impl ServerStream {
             // to recover, so stop rather than loop on a permanent rejection --
             // the presence of the shared cell alone (`HttpAuth::None` carries
             // one) is not authorization.
-            401 if self.guard.is_some() => Some(StreamOutcome::Fatal(
-                "Pinned native MCP stream bearer was rejected".to_owned(),
-            )),
             401 | 403 if self.has_bearer() => Some(StreamOutcome::Disconnected {
                 productive: false,
                 reason: format!("GET stream rejected with HTTP {status}"),
@@ -1917,38 +1904,92 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_requests_keep_redirect_policy_on_a_pinned_session() {
-        let server = TestServer::start(vec![]).await;
-        server.route("/mcp", status_response(307, &[("location", "/redirected")]));
-        let expected = serde_json::json!({"tools": []});
-        server.route("/redirected", echo_id_response(&expected));
+        let server = TestServer::start(handshake_responses("recovered")).await;
         let grant = crate::McpOAuthGrantId::generate();
         let bearer: crate::SharedBearer = Arc::default();
         *bearer.write().unwrap() = Some(OAuthBearer::new("access-token".into(), grant));
-        let sink = discard_sink();
-        let transport = HttpTransport::connect(
-            "remote",
-            &server.url,
-            &HashMap::new(),
-            &HttpAuth::None,
-            bearer,
-            Arc::clone(&sink),
-        )
-        .unwrap()
-        .with_pinned_handshake(NativeDispatchGuard {
+        let guard = NativeDispatchGuard {
             grant,
             verify: Arc::new(|| Box::pin(async { true })),
-        });
-        let result = transport
-            .request(
-                "tools/list",
-                serde_json::json!({}),
-                Duration::from_secs(2),
-                sink.as_ref(),
-            )
-            .await
-            .expect("ordinary requests still follow the ordinary redirect policy");
-        assert_eq!(result, expected);
-        assert_eq!(server.recorded_for_path("/redirected").len(), 1);
+        };
+        let mcp = crate::McpServer::connect_with_routing(
+            "remote",
+            http_config(&server.url, HttpAuth::None),
+            Arc::default(),
+            bearer,
+            crate::HttpRouting::Pinned(guard.clone()),
+        )
+        .await
+        .unwrap();
+        mcp.handshake_guarded(Some(&guard)).await.unwrap();
+
+        let redirect = status_response(307, &[("location", "/redirected")]);
+        server.push_responses(vec![redirect.clone(), redirect.clone(), redirect]);
+        server.route_seq(
+            "/redirected",
+            vec![
+                echo_id_response(&serde_json::json!({"tools": []})),
+                status_response(401, &[]),
+            ],
+        );
+        assert!(mcp.list_tools_guarded(Some(&guard)).await.is_err());
+        assert!(server.recorded_for_path("/redirected").is_empty());
+        assert!(mcp.list_tools().await.unwrap().is_empty());
+        assert!(mcp.list_tools().await.is_err());
+        assert_eq!(server.recorded_for_path("/redirected").len(), 2);
+        assert_eq!(mcp.installed_grant(), Some(grant));
+
+        server.set_get_responses(vec![
+            status_response(307, &[("location", "/stream")]),
+            sse_response(concat!(
+                "id: 7\n",
+                "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+            )),
+            status_response(405, &[]),
+        ]);
+        let before_publication = server.recorded().len();
+        mcp.transport.start_published_stream();
+        // Open, redirected stream, then resume after consuming the notification.
+        server.wait_for_requests(before_publication + 3).await;
+        assert!(mcp.tools_changed.load(Ordering::Acquire));
+        let requests = server.get_recorded();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].path(), "/mcp");
+        assert_eq!(requests[1].path(), "/stream");
+        assert_eq!(requests[1].header("mcp-session-id"), Some("recovered"));
+        assert_eq!(requests[2].header("last-event-id"), Some("7"));
+    }
+
+    #[tokio::test]
+    async fn pinned_refresh_redirect_is_not_a_grant_rejection() {
+        let server = TestServer::start(vec![]).await;
+        server.route(
+            "/token",
+            status_response(307, &[("location", "/other-token")]),
+        );
+        let registration = crate::oauth::OAuthRegistrationRecord {
+            auth_server: server.base(),
+            client_id: "fixture-client".into(),
+            client_secret: None,
+            token_endpoint_auth_method: "none".into(),
+            redirect_uri: None,
+        };
+        let error = crate::oauth::refresh_grant(
+            &crate::oauth::pinned_oauth_http_client().unwrap(),
+            &format!("{}/token", server.base()),
+            &registration,
+            "fixture-refresh",
+            &server.base(),
+        )
+        .await
+        .err()
+        .expect("a redirect is not a token response");
+        assert!(matches!(
+            error,
+            crate::oauth::OAuthRequestError::Permanent(_)
+        ));
+        assert_eq!(server.recorded_for_path("/token").len(), 1);
+        assert!(server.recorded_for_path("/other-token").is_empty());
     }
 
     #[tokio::test]

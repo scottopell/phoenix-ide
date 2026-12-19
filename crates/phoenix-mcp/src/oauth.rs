@@ -1133,6 +1133,11 @@ async fn token_grant(
             minimum,
         });
     }
+    if status.is_redirection() {
+        return Err(OAuthRequestError::Permanent(
+            "token endpoint returned a redirect".into(),
+        ));
+    }
     if !status.is_success() {
         return Err(OAuthRequestError::Rejected(format!(
             "token endpoint rejected the grant (HTTP {status})"
