@@ -11,6 +11,8 @@ use phoenix_core::llm_language::LlmLanguage;
 use sqlx::SqliteConnection;
 
 mod initial_execution;
+#[cfg(unix)]
+mod workspace_preparation;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
 pub use initial_execution::ProductCreationInitialExecution;
 
@@ -1542,7 +1544,7 @@ impl Database {
         if !active
             || saved.len() != roots.len()
             || !saved.iter().zip(roots).all(
-                |((kind, location), (observed_kind, observed_location, resolved, _))| {
+                |((kind, location), (observed_kind, observed_location, resolved, _, _))| {
                     kind == observed_kind && location == observed_location && !resolved.is_empty()
                 },
             )
@@ -1567,13 +1569,15 @@ impl Database {
         }
         sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, 'managed')")
             .bind(request_id).bind(project_id).execute(&mut *tx).await?;
-        for (ordinal, (kind, location, resolved, identity)) in roots.iter().enumerate() {
+        for (ordinal, (kind, location, resolved, identity, directory_identity)) in
+            roots.iter().enumerate()
+        {
             let ordinal = i64::try_from(ordinal)
                 .map_err(|_| DbError::Serialization("too many roots".into()))?;
-            sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
+            sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
                 .bind(request_id).bind(ordinal).bind(kind).bind(location).bind(resolved)
                 .bind(identity.as_ref().map(|i| &i.checkout)).bind(identity.as_ref().map(|i| &i.git_dir))
-                .bind(identity.as_ref().map(|i| &i.common_dir)).execute(&mut *tx).await?;
+                .bind(identity.as_ref().map(|i| &i.common_dir)).bind(directory_identity).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         let job = self
@@ -2444,6 +2448,18 @@ impl Database {
         input: &ProductCreationPublishInput,
     ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let project: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM product_creation_projects WHERE request_id = ?1)",
+        )
+        .bind(&input.request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if project {
+            tx.rollback().await?;
+            return Err(DbError::Serialization(
+                "Project publication requires a complete workspace mapping".into(),
+            ));
+        }
         let now = unix_micros_now();
         let claimed: Option<(String, String)> = sqlx::query_as(
             "SELECT request_id, product_conversation_id FROM product_creation_jobs
@@ -2632,6 +2648,7 @@ impl Database {
              FROM product_creation_jobs
              WHERE status = 'delivery_pending'
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
                AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= ?1)
                AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= ?1)
              ORDER BY delivery_retry_at_unix_micros, updated_at_unix_micros, request_id
@@ -2653,6 +2670,7 @@ impl Database {
                  updated_at_unix_micros = ?4
              WHERE request_id = ?5 AND status = 'delivery_pending'
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
                AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= ?4)
                AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= ?4)
                AND delivery_attempt_count = ?6",
@@ -2949,7 +2967,7 @@ impl Database {
 
     /// Records a verified physical effect and releases its matching admission atomically.
     /// The caller must own the completed effect and have verified the physical witnesses;
-    /// uncertainty, cancellation of the owner, or a timeout is not completion.
+    /// Record a verified effect only after the owner observes completion.
     pub async fn settle_project_creation_effect(
         &self,
         request_id: &str,
@@ -3689,6 +3707,7 @@ impl Database {
                      ELSE claim_lease_until_unix_micros
                  END FROM product_creation_jobs
                  WHERE status = 'delivery_pending'
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
                    AND EXISTS (
                        SELECT 1 FROM conversations c
                        WHERE c.id = product_creation_jobs.published_conversation_id
@@ -7267,6 +7286,70 @@ mod product_creation_tests {
                 .unwrap(),
             start
         );
+        assert!(db
+            .admit_project_creation_effect("accepted", 0, &replacement.claim, "physical")
+            .await
+            .unwrap());
+        let physical = ProjectCreationPhysicalEvidence {
+            ownership_token: "owner",
+            exact_checkout_oid: &oid,
+            checkout_identity: "checkout",
+            registration_identity: "registration",
+            common_identity: "common",
+        };
+        assert!(db
+            .settle_project_creation_effect(
+                "accepted",
+                0,
+                &replacement.claim,
+                "physical",
+                &physical
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .test_admit_workspace_preparation("accepted", &claim.claim, "/composition")
+            .await
+            .unwrap());
+        assert!(db
+            .test_admit_workspace_preparation("accepted", &replacement.claim, "/composition")
+            .await
+            .unwrap());
+        assert!(!db
+            .test_admit_workspace_preparation("accepted", &replacement.claim, "/composition")
+            .await
+            .unwrap());
+        let ready: Option<String> = sqlx::query_scalar("SELECT directory_identity FROM project_workspace_preparations WHERE request_id='accepted'").fetch_one(db.pool()).await.unwrap();
+        assert!(ready.is_none());
+        assert!(db
+            .claim_project_product_creation(
+                "accepted",
+                "later",
+                "later",
+                now + chrono::Duration::seconds(1202),
+                chrono::Duration::minutes(10)
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .cancel_product_creation("accepted", now + chrono::Duration::seconds(603))
+            .await
+            .unwrap());
+        assert!(db
+            .claim_next_product_creation_cleanup(
+                "cleanup",
+                "cleanup",
+                now + chrono::Duration::seconds(604),
+                chrono::Duration::minutes(10)
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!db
+            .test_admit_workspace_preparation("accepted", &replacement.claim, "/different")
+            .await
+            .unwrap());
         sqlx::query("UPDATE product_creation_resource_reservations SET status = 'cleanup_required' WHERE request_id = 'accepted'").execute(db.pool()).await.unwrap();
         assert!(db
             .project_root_start("accepted", 0, &replacement.claim, None)

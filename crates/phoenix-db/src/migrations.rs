@@ -1169,6 +1169,12 @@ const MIGRATIONS: &[Migration] = &[
             common_identity TEXT NOT NULL CHECK (length(common_identity) > 0)
         );",
     },
+    Migration {
+        version: 219,
+        name: "project_workspace_preparation",
+        sql: include_str!("migrations/project_workspace_preparation.sql"),
+    },
+
 ];
 
 const MIGRATION_175: &str = r"
@@ -17741,6 +17747,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (219, "project_workspace_preparation"),
         (218, "project_creation_physical_evidence"),
         (217, "project_creation_effect_admissions"),
         (216, "project_capture_checkout_identity"),

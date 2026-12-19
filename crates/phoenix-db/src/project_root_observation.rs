@@ -141,14 +141,42 @@ pub fn verify_checkout_identity(path: &Path, expected: &CheckoutIdentity) -> Res
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) fn directory_identity(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !m.is_dir() || std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
+        return Err("directory is redirected".into());
+    }
+    Ok(format!("{}:{}", m.dev(), m.ino()))
+}
+#[cfg(not(unix))]
+pub(crate) fn directory_identity(_path: &Path) -> Result<String, String> {
+    Err("directory identity unavailable".into())
+}
+
 /// Ordered root capture issued only after filesystem validation.
 #[derive(Debug)]
 pub struct ValidatedProjectCapture {
-    roots: Vec<(String, String, String, Option<CheckoutIdentity>)>,
+    roots: Vec<(
+        String,
+        String,
+        String,
+        Option<CheckoutIdentity>,
+        Option<String>,
+    )>,
 }
 
 impl ValidatedProjectCapture {
-    pub(crate) fn roots(&self) -> &[(String, String, String, Option<CheckoutIdentity>)] {
+    pub(crate) fn roots(
+        &self,
+    ) -> &[(
+        String,
+        String,
+        String,
+        Option<CheckoutIdentity>,
+        Option<String>,
+    )] {
         &self.roots
     }
 }
@@ -173,6 +201,11 @@ pub fn validate_project_capture(
                 ProjectRootKind::GitCheckout => "git_checkout",
                 ProjectRootKind::Directory => "directory",
             };
+            let directory_identity = if root.configured_kind == ProjectRootKind::Directory {
+                Some(directory_identity(&root.resolved_path)?)
+            } else {
+                None
+            };
             let identity = if root.configured_kind == ProjectRootKind::GitCheckout {
                 Some(checkout_identity(&root.resolved_path)?)
             } else {
@@ -183,13 +216,19 @@ pub fn validate_project_capture(
                 root.configured_location,
                 resolved,
                 identity,
+                directory_identity,
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
     let validated = validate_blueprint(project).map_err(|error| format!("{error:?}"))?;
-    for ((_, location, resolved, identity), root) in roots.iter().zip(validated) {
+    for ((_, location, resolved, identity, directory), root) in roots.iter().zip(validated) {
         if location != &root.configured_location || Path::new(resolved) != root.resolved_path {
             return Err("Project root changed during capture".into());
+        }
+        if let Some(expected) = directory {
+            if directory_identity(&root.resolved_path)? != *expected {
+                return Err("Project directory identity changed".into());
+            }
         }
         if let Some(expected) = identity {
             verify_checkout_identity(&root.resolved_path, expected)?;
