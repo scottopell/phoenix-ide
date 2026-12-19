@@ -61,14 +61,94 @@ pub enum BlueprintValidationError {
     },
 }
 
+/// Physical witnesses for the checkout and its per-worktree and common Git directories.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckoutIdentity {
+    pub checkout: String,
+    pub git_dir: String,
+    pub common_dir: String,
+}
+
+/// Observe an existing checkout without modifying it.
+///
+/// # Errors
+/// Returns an error when identity cannot be determined on this platform.
+pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fn witness(path: &Path) -> Result<String, String> {
+            let m = std::fs::metadata(path).map_err(|e| e.to_string())?;
+            if !m.is_dir() {
+                return Err("identity target is not a directory".into());
+            }
+            Ok(format!("{}:{}", m.dev(), m.ino()))
+        }
+        fn git_dir(path: &Path, flag: &str) -> Result<PathBuf, String> {
+            let mut command = phoenix_core::git::command();
+            for (key, _) in std::env::vars_os() {
+                if key.as_encoded_bytes().starts_with(b"GIT_") {
+                    command.env_remove(key);
+                }
+            }
+            let output = command
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["rev-parse", "--path-format=absolute", flag])
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .current_dir(path)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                return Err("cannot inspect Git directory".into());
+            }
+            let value = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+            Ok(PathBuf::from(value.trim_end_matches(['\r', '\n'])))
+        }
+        if std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
+            return Err("captured checkout path changed".into());
+        }
+        Ok(CheckoutIdentity {
+            checkout: witness(path)?,
+            git_dir: witness(&git_dir(path, "--absolute-git-dir")?)?,
+            common_dir: witness(&git_dir(path, "--git-common-dir")?)?,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err("checkout identity is unavailable on this platform".into())
+    }
+}
+
+/// Verify a captured checkout before consulting its Git metadata.
+///
+/// # Errors
+/// Returns an error when identity is unavailable or has changed.
+pub fn verify_checkout_identity(path: &Path, expected: &CheckoutIdentity) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        if format!("{}:{}", metadata.dev(), metadata.ino()) != expected.checkout {
+            return Err("Project checkout identity changed".into());
+        }
+    }
+    if checkout_identity(path)? != *expected {
+        return Err("Project checkout identity changed".into());
+    }
+    Ok(())
+}
+
 /// Ordered root capture issued only after filesystem validation.
 #[derive(Debug)]
 pub struct ValidatedProjectCapture {
-    roots: Vec<(String, String, String)>,
+    roots: Vec<(String, String, String, Option<CheckoutIdentity>)>,
 }
 
 impl ValidatedProjectCapture {
-    pub(crate) fn roots(&self) -> &[(String, String, String)] {
+    pub(crate) fn roots(&self) -> &[(String, String, String, Option<CheckoutIdentity>)] {
         &self.roots
     }
 }
@@ -93,9 +173,28 @@ pub fn validate_project_capture(
                 ProjectRootKind::GitCheckout => "git_checkout",
                 ProjectRootKind::Directory => "directory",
             };
-            Ok((kind.to_string(), root.configured_location, resolved))
+            let identity = if root.configured_kind == ProjectRootKind::GitCheckout {
+                Some(checkout_identity(&root.resolved_path)?)
+            } else {
+                None
+            };
+            Ok((
+                kind.to_string(),
+                root.configured_location,
+                resolved,
+                identity,
+            ))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let validated = validate_blueprint(project).map_err(|error| format!("{error:?}"))?;
+    for ((_, location, resolved, identity), root) in roots.iter().zip(validated) {
+        if location != &root.configured_location || Path::new(resolved) != root.resolved_path {
+            return Err("Project root changed during capture".into());
+        }
+        if let Some(expected) = identity {
+            verify_checkout_identity(&root.resolved_path, expected)?;
+        }
+    }
     Ok(ValidatedProjectCapture { roots })
 }
 

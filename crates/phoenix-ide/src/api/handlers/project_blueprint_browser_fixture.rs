@@ -94,7 +94,7 @@ async fn edit(
                         return Err(error(
                             StatusCode::UNPROCESSABLE_ENTITY,
                             "invalid root kind".into(),
-                        ))
+                        ));
                     }
                 },
                 location: r.location,
@@ -284,6 +284,49 @@ async fn read(
                 Json(json!({"error": "Project not found"})),
             )
         })
+}
+
+async fn assert_replaced_checkout_refused(
+    db: &phoenix_db::Database,
+    claimed: &phoenix_db::ClaimedProductCreationJob,
+    git: &std::path::Path,
+) {
+    let saved = git.with_extension("saved");
+    let before = db
+        .get_product_creation_resource_reservations(&claimed.job.request_id)
+        .await
+        .unwrap();
+    std::fs::rename(git, &saved).unwrap();
+    std::fs::create_dir(git).unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["init", "-q"])
+        .arg(git)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(git.join("sentinel"), b"unchanged").unwrap();
+    assert!(
+        crate::runtime::creation_worker::prepare_project_root_start(db, claimed, 0)
+            .await
+            .is_err()
+    );
+    assert!(db
+        .project_root_start(&claimed.job.request_id, 0, &claimed.claim, None)
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(git.join("sentinel")).unwrap(), b"unchanged");
+    assert!(!git.join(".git/phoenix-creation.lock").exists());
+    let after = db
+        .get_product_creation_resource_reservations(&claimed.job.request_id)
+        .await
+        .unwrap();
+    assert_eq!(before.len(), after.len());
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!(old.generation, new.generation);
+        assert_eq!(old.status, new.status);
+    }
+    std::fs::remove_dir_all(git).unwrap();
+    std::fs::rename(saved, git).unwrap();
 }
 
 #[tokio::test]
@@ -559,6 +602,23 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap()
         .is_none());
+    let identities: (String, String, String) = sqlx::query_as("SELECT checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id = ?1 AND ordinal = 0")
+        .bind(request_id).fetch_one(db.pool()).await.unwrap();
+    sqlx::query("UPDATE product_creation_project_roots SET checkout_identity = NULL WHERE request_id = ?1 AND ordinal = 0")
+        .bind(request_id).execute(db.pool()).await.unwrap();
+    assert!(
+        crate::runtime::creation_worker::prepare_project_root_start(&db, &claimed, 0)
+            .await
+            .is_err()
+    );
+    assert!(db
+        .get_product_creation_resource_reservations(request_id)
+        .await
+        .unwrap()
+        .is_empty());
+    sqlx::query("UPDATE product_creation_project_roots SET checkout_identity = ?2 WHERE request_id = ?1 AND ordinal = 0")
+        .bind(request_id).bind(&identities.0).execute(db.pool()).await.unwrap();
+    assert_replaced_checkout_refused(&db, &claimed, &git).await;
     let start = crate::runtime::creation_worker::prepare_project_root_start(&db, &claimed, 0)
         .await
         .unwrap();
@@ -613,6 +673,7 @@ async fn project_blueprint_real_browser() {
         .project_root_start(request_id, 0, &claimed.claim, None)
         .await
         .is_err());
+    assert_replaced_checkout_refused(&db, &replacement_claim, &git).await;
     let retried =
         crate::runtime::creation_worker::prepare_project_root_start(&db, &replacement_claim, 0)
             .await
