@@ -22324,6 +22324,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn migration_221_records_refresh_target_after_project_workspace_binding() {
+        let pool = test_pool().await;
+        setup_conversations_table(&pool).await;
+        run_through_for_test(&pool, 220).await.unwrap();
+        let ledger_tail =
+            "SELECT version, name FROM _migrations WHERE version >= 220 ORDER BY version";
+        let applied: Vec<(i64, String)> =
+            sqlx::query_as(ledger_tail).fetch_all(&pool).await.unwrap();
+        assert_eq!(applied, [(220, "project_workspace_binding".to_owned())]);
+
+        assert_eq!(run_through_for_test(&pool, 221).await.unwrap(), 1);
+        let applied: Vec<(i64, String)> =
+            sqlx::query_as(ledger_tail).fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            applied,
+            [
+                (220, "project_workspace_binding".to_owned()),
+                (221, "mcp_oauth_refresh_target".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn migrations_are_idempotent() {
         let pool = test_pool().await;
         setup_conversations_table(&pool).await;
