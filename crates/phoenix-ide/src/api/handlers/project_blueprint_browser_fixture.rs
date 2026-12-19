@@ -289,6 +289,7 @@ async fn read(
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
+    use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
