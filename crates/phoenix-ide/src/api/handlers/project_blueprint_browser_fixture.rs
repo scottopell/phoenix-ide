@@ -480,6 +480,7 @@ async fn assert_replaced_checkout_refused(
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
+    use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -1091,7 +1092,6 @@ async fn project_blueprint_real_browser() {
 
     let compositions = git.join(".phoenix/compositions");
     std::fs::create_dir(&compositions).unwrap();
-    use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(git.join(".phoenix"), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::set_permissions(&compositions, std::fs::Permissions::from_mode(0o700)).unwrap();
     let composed = compositions.join(&product_id);

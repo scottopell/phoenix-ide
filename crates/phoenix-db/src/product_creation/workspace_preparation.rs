@@ -806,6 +806,7 @@ impl Database {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn detached_head_requires_strict_symbolic_ref_exit_codes() {
@@ -865,7 +866,6 @@ mod tests {
         let outside = root.join("outside");
         std::fs::create_dir(&parent).unwrap();
         std::fs::create_dir(&outside).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(outside.join("sentinel"), b"intact").unwrap();
@@ -924,7 +924,6 @@ mod tests {
         std::fs::create_dir(&private).unwrap();
         let parent = private.join("compositions");
         std::fs::create_dir(&parent).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         let destination = parent.join("workspace");
