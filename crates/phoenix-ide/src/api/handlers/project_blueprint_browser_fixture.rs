@@ -568,7 +568,7 @@ async fn publish_exchange_member(
     let claimed = prepare_exchange_member(&state, &project_id, &request_id)
         .await
         .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
-    let direct = sqlx::query("UPDATE product_creation_jobs SET status = 'published', claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = NULL, provisioning_stage = 'finalize_publication', stage_updated_at_unix_micros = ?1 WHERE request_id = ?2")
+    let direct = phoenix_db::list_write::query("UPDATE product_creation_jobs SET status = 'published', claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = NULL, provisioning_stage = 'finalize_publication', stage_updated_at_unix_micros = ?1 WHERE request_id = ?2")
         .bind(phoenix_time::utc_now().timestamp_micros()).bind(&request_id).execute(state.db.pool()).await;
     if direct.is_ok() {
         return Err(fixture_error(
@@ -606,29 +606,32 @@ async fn publish_exchange_member(
         .begin()
         .await
         .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let archived = sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
-        .bind(staged_id)
-        .execute(&mut *lifecycle)
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let archived =
+        phoenix_db::list_write::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
+            .bind(staged_id)
+            .execute(&mut *lifecycle)
+            .await
+            .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     if archived.rows_affected() != 1 {
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "published member could not be archived",
         ));
     }
-    sqlx::query("UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1")
-        .bind(
-            claimed
-                .job
-                .published_product_id
-                .as_ref()
-                .map(phoenix_core::domain::close::ProductConversationId::as_str),
-        )
-        .execute(&mut *lifecycle)
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    if sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+    phoenix_db::list_write::query(
+        "UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1",
+    )
+    .bind(
+        claimed
+            .job
+            .published_product_id
+            .as_ref()
+            .map(phoenix_core::domain::close::ProductConversationId::as_str),
+    )
+    .execute(&mut *lifecycle)
+    .await
+    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    if phoenix_db::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
         .bind(staged_id)
         .execute(&mut *lifecycle)
         .await
@@ -2368,7 +2371,7 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap());
     assert!(
-        sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+        phoenix_db::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
             .bind(&member_id)
             .execute(restarted.pool())
             .await
@@ -2397,6 +2400,7 @@ async fn project_blueprint_real_browser() {
         .delivery_retry_at
     {
         if let Ok(delay) = (retry_at - phoenix_time::utc_now()).to_std() {
+            // test-timing-allow: retry eligibility is based on the elapsed retry delay.
             phoenix_time::timer::sleep(delay).await;
         }
     }

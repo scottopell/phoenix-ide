@@ -669,7 +669,7 @@ pub(crate) async fn stage_project_qualification_objective(
     let mut successor = claimed.clone();
     successor.claim.generation += 1;
     successor.claim.token.push_str("-successor");
-    let replaced = sqlx::query("UPDATE product_creation_jobs SET claim_generation = ?1, claim_token = ?2 WHERE request_id = ?3 AND status = 'delivery_pending' AND claim_generation = ?4 AND claim_worker_id = ?5 AND claim_token = ?6 AND claim_lease_until_unix_micros > ?7")
+    let replaced = phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_generation = ?1, claim_token = ?2 WHERE request_id = ?3 AND status = 'delivery_pending' AND claim_generation = ?4 AND claim_worker_id = ?5 AND claim_token = ?6 AND claim_lease_until_unix_micros > ?7")
         .bind(successor.claim.generation).bind(&successor.claim.token).bind(&job.request_id)
         .bind(claimed.claim.generation).bind(&claimed.claim.worker_id).bind(&claimed.claim.token)
         .bind(phoenix_time::utc_now().timestamp_micros()).execute(manager.db().pool()).await.map_err(|e| e.to_string())?;
@@ -4357,7 +4357,7 @@ mod product_creation_delivery_replay_tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE product_creation_jobs SET objective_origin = 'historical_internal', objective_source_product_conversation_id = 'pc_source', objective_source_transcript_id = char(9), objective_source_message_id = 'message', objective_source_tool_use_id = 'tool' WHERE request_id = 'historical-origin-job'")
+        phoenix_db::list_write::query("UPDATE product_creation_jobs SET objective_origin = 'historical_internal', objective_source_product_conversation_id = 'pc_source', objective_source_transcript_id = char(9), objective_source_message_id = 'message', objective_source_tool_use_id = 'tool' WHERE request_id = 'historical-origin-job'")
             .execute(db.pool())
             .await
             .unwrap();
