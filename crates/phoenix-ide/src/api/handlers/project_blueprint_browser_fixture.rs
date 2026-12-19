@@ -699,7 +699,15 @@ async fn publish_exchange_member(
             .await
             .is_ok()
     {
-        gate.release.add_permits(1);
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), private_runtime.cancel())
+            .await
+            .map_err(|_| {
+                fixture_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "private qualification cancellation timed out",
+                )
+            })?
+            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "ordinary lookup or dispatch reached private qualification runtime",
