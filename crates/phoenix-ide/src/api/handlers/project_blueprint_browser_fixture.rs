@@ -775,15 +775,26 @@ async fn exchange_member_runtime_state(
             Json(json!({"error": error})),
         )
     };
-    let messages: Vec<(String, i64, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+    type MessageObservation = (String, i64, String, String, Option<String>, Option<String>);
+    let messages: Vec<MessageObservation> = sqlx::query_as(
         "SELECT message_id, sequence_id, message_type, content, display_data, usage_data FROM messages WHERE conversation_id=?1 ORDER BY sequence_id, message_id",
     )
     .bind(&conversation_id)
     .fetch_all(state.db.pool())
     .await
     .map_err(|error| failure(error.to_string()))?;
-    let turns: Vec<(i64, i64, String, String, i64, Option<String>, Option<String>, String, i64)> =
-        sqlx::query_as(
+    type TurnObservation = (
+        i64,
+        i64,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+    );
+    let turns: Vec<TurnObservation> = sqlx::query_as(
             "SELECT d.turn_id, d.workflow_id, d.client_turn_key, d.disposition, d.generation, d.terminal_kind, d.canonical_message_id, w.status, (SELECT COUNT(*) FROM workflow_transitions t WHERE t.workflow_id=d.workflow_id) FROM durable_turns d JOIN workflows w ON w.workflow_id=d.workflow_id WHERE d.conversation_id=?1 ORDER BY d.turn_id",
         )
         .bind(&conversation_id)

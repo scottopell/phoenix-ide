@@ -7596,7 +7596,7 @@ mod product_creation_tests {
             "published_product_id = 'other', published_conversation_id = NULL",
         ] {
             let sql = format!("UPDATE product_creation_jobs SET {base}, {alteration} WHERE request_id = 'project-cancel-guard'");
-            let error = sqlx::query(&sql).execute(db.pool()).await.unwrap_err();
+            let error = sqlx::query(sql.as_str()).execute(db.pool()).await.unwrap_err();
             assert!(error.to_string().contains("project member job identity is immutable"), "{error}");
         }
         for override_sql in [
@@ -7605,7 +7605,10 @@ mod product_creation_tests {
             "status = 'delivery_failed'",
         ] {
             let sql = format!("UPDATE product_creation_jobs SET {base}, published_product_id = NULL, published_conversation_id = NULL, {override_sql} WHERE request_id = 'project-cancel-guard'");
-            let error = sqlx::query(&sql).execute(db.pool()).await.unwrap_err();
+            let error = sqlx::query(sql.as_str())
+                .execute(db.pool())
+                .await
+                .unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -7622,7 +7625,10 @@ mod product_creation_tests {
             .await
             .unwrap());
         let sql = format!("UPDATE product_creation_jobs SET {base}, published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'project-cancel-guard'");
-        let error = sqlx::query(&sql).execute(db.pool()).await.unwrap_err();
+        let error = sqlx::query(sql.as_str())
+            .execute(db.pool())
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()
