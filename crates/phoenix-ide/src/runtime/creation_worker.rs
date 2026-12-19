@@ -666,13 +666,21 @@ pub(crate) async fn stage_project_qualification_objective(
         )
         .await
         .map_err(|e| e.to_string())?;
-    let mut stale = claimed.clone();
-    stale.claim.token.push_str("-stale");
-    if complete_already_accepted_product_creation_delivery(manager, &stale, conversation_id)
+    let mut successor = claimed.clone();
+    successor.claim.generation += 1;
+    successor.claim.token.push_str("-successor");
+    let replaced = sqlx::query("UPDATE product_creation_jobs SET claim_generation = ?1, claim_token = ?2 WHERE request_id = ?3 AND status = 'delivery_pending' AND claim_generation = ?4 AND claim_worker_id = ?5 AND claim_token = ?6 AND claim_lease_until_unix_micros > ?7")
+        .bind(successor.claim.generation).bind(&successor.claim.token).bind(&job.request_id)
+        .bind(claimed.claim.generation).bind(&claimed.claim.worker_id).bind(&claimed.claim.token)
+        .bind(phoenix_time::utc_now().timestamp_micros()).execute(manager.db().pool()).await.map_err(|e| e.to_string())?;
+    if replaced.rows_affected() != 1 {
+        return Err("qualification claim could not be superseded".into());
+    }
+    if complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
         .await
         .is_ok()
     {
-        return Err("stale claim completed an accepted objective".into());
+        return Err("superseded claim completed an accepted objective".into());
     }
     let pending = manager
         .db()
@@ -686,9 +694,9 @@ pub(crate) async fn stage_project_qualification_objective(
         .await
         .map_err(|e| e.to_string())?;
     if pending.status != "delivery_pending" || !member.archived {
-        return Err("stale claim exposed the pending member".into());
+        return Err("superseded claim exposed the pending member".into());
     }
-    if !complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
+    if !complete_already_accepted_product_creation_delivery(manager, &successor, conversation_id)
         .await?
     {
         return Err("durable objective acceptance not found".into());

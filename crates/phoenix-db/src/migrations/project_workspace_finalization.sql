@@ -8,7 +8,7 @@ JOIN product_creation_jobs job ON job.request_id = capture.request_id AND job.st
 JOIN conversations member ON member.id = job.published_conversation_id
     AND member.product_conversation_id = job.published_product_id
     AND member.work_scope_id = scope.id AND member.runtime_role = 'user'
-    AND ((job.status = 'delivery_pending' AND member.archived = 1) OR (job.status = 'published' AND member.archived = 0))
+    AND ((job.status = 'delivery_pending' AND member.archived = 1) OR job.status = 'published')
     AND member.parent_conversation_id IS NULL AND member.sub_agent_cwd_override IS NULL
     AND NOT EXISTS (SELECT 1 FROM conversations other WHERE other.work_scope_id = scope.id AND other.id <> member.id)
 JOIN project_workspace_preparations prep ON prep.request_id = capture.request_id AND prep.directory_identity IS NOT NULL
@@ -32,6 +32,7 @@ WHEN NEW.status = 'published' AND OLD.status != 'published'
     OLD.status = 'delivery_pending' AND OLD.provisioning_stage = 'bootstrap_initial_turn'
     AND OLD.claim_worker_id IS NOT NULL AND OLD.claim_token IS NOT NULL
     AND OLD.claim_lease_until_unix_micros > NEW.stage_updated_at_unix_micros
+    AND OLD.claim_lease_until_unix_micros > CAST(unixepoch('subsec') * 1000000 AS INTEGER)
     AND OLD.stage_updated_at_unix_micros <= NEW.stage_updated_at_unix_micros
     AND NEW.request_id IS OLD.request_id AND NEW.product_conversation_id IS OLD.product_conversation_id
     AND NEW.published_product_id IS OLD.published_product_id
@@ -79,10 +80,13 @@ WHEN EXISTS (SELECT 1 FROM work_scopes s WHERE s.id = OLD.work_scope_id AND s.pr
       OR NEW.runtime_role IS NOT OLD.runtime_role OR NEW.parent_conversation_id IS NOT OLD.parent_conversation_id
       OR NEW.sub_agent_cwd_override IS NOT OLD.sub_agent_cwd_override
       OR (NEW.archived IS NOT OLD.archived AND NOT (
-          OLD.archived = 1 AND NEW.archived = 0 AND EXISTS (
+          EXISTS (
               SELECT 1 FROM work_scopes s JOIN product_creation_jobs j ON j.request_id = s.project_mapping_request_id
+              JOIN product_conversations p ON p.id = j.published_product_id
               WHERE s.id = OLD.work_scope_id AND j.published_conversation_id = OLD.id
                 AND j.published_product_id = OLD.product_conversation_id AND j.status = 'published'
+                AND ((OLD.archived = 1 AND NEW.archived = 0 AND p.ordinary_lifecycle = 'open')
+                  OR (OLD.archived = 0 AND NEW.archived = 1))
           )
       )))
 BEGIN
