@@ -1987,19 +1987,16 @@ async fn project_blueprint_real_browser() {
     )
     .await;
     if !matches!(completion, Ok(Ok(_))) {
-        let _ = child.kill().await;
+        let _ = child.start_kill();
     }
     let status =
         phoenix_time::timer::timeout(std::time::Duration::from_secs(30), child.wait()).await;
     if status.is_err() {
-        let _ = child.kill().await;
+        let _ = child.start_kill();
     }
     let _ = shutdown.send(());
     let cleanup =
         finish_edit_fixture(server, &edit_tasks, std::time::Duration::from_secs(60)).await;
-    if cleanup.is_ok() {
-        temp.safe_to_remove = true;
-    }
     assert!(cleanup.is_ok(), "qualification cleanup failed: {cleanup:?}; browser completion: {completion:?}; browser status: {status:?}");
     completion.expect("browser completion timed out").unwrap();
     let status = status.expect("browser did not exit").unwrap();
@@ -3880,4 +3877,5 @@ async fn project_blueprint_real_browser() {
         .unwrap()
         .expect("no-effect completion unblocks cancellation cleanup");
     assert_eq!(cleanup.job.request_id, request_id);
+    temp.safe_to_remove = true;
 }
