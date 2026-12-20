@@ -767,14 +767,46 @@ async fn publish_with_recovery(
         Path((project_id.clone(), request_id.clone())),
     )
     .await?;
+    let runtime_id = published.0["runtimeId"]
+        .as_str()
+        .ok_or_else(|| {
+            fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "published runtime missing",
+            )
+        })?
+        .to_owned();
+    let before_replay =
+        exchange_member_runtime_state(State(reopened.clone()), Path(runtime_id.clone()))
+            .await?
+            .0;
+    let job_before_replay = db
+        .get_product_creation_job(&request_id)
+        .await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
     let replay = accept_member(
-        State(reopened),
+        State(reopened.clone()),
         Path(project_id.clone()),
         Json(MemberInput {
             request_id: request_id.clone(),
         }),
     )
     .await?;
+    if exchange_member_runtime_state(State(reopened), Path(runtime_id))
+        .await?
+        .0
+        != before_replay
+        || db
+            .get_product_creation_job(&request_id)
+            .await
+            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
+            != job_before_replay
+    {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "published replay changed execution state",
+        ));
+    }
     if replay.0 != StatusCode::ACCEPTED
         || ["id", "requestId", "status", "roots", "slug"]
             .iter()
