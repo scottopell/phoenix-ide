@@ -1080,6 +1080,8 @@ jobs:
       - name: Install UI dependencies
         run: pnpm install --frozen-lockfile
         working-directory: ui
+      - name: Check MCP first-sign-in browser script syntax
+        run: node --check ui/scripts/mcp-first-sign-in-journey.mjs
       - name: ./dev.py check (ui/specs)
         run: ./dev.py check --lanes tsc,ui-lint,vitest,ast-grep,allium,spec-shape,spec-anchors,pkglock,arch-docs
 

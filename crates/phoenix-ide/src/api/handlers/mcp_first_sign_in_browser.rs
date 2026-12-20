@@ -8,7 +8,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use phoenix_core::domain::instance_identity::OwnerPassword;
-use phoenix_mcp::{McpClientManager, McpConnState};
+use phoenix_mcp::{McpClientManager, McpConnState, McpToolCallError};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -84,7 +84,11 @@ async fn token(
             let challenge =
                 URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
             assert!(traffic.challenge.as_deref() == Some(challenge.as_str()));
-            ("initial-access", "initial-refresh")
+            if traffic.code_requests == 1 {
+                ("initial-access", "initial-refresh")
+            } else {
+                ("renewed-access", "renewed-refresh")
+            }
         }
         "refresh_token" => {
             traffic.refresh_requests += 1;
@@ -120,7 +124,7 @@ async fn mcp(
         .and_then(|v| v.to_str().ok());
     match bearer {
         None => traffic.anonymous += 1,
-        Some("Bearer initial-access" | "Bearer rotated-access") => {}
+        Some("Bearer initial-access" | "Bearer rotated-access" | "Bearer renewed-access") => {}
         Some(_) => return StatusCode::UNAUTHORIZED.into_response(),
     }
     let result = match body["method"].as_str() {
@@ -140,6 +144,7 @@ async fn mcp(
             let expected = match traffic.calls {
                 1 => Some("Bearer initial-access"),
                 3 => Some("Bearer rotated-access"),
+                5 => Some("Bearer renewed-access"),
                 _ => None,
             };
             if bearer.is_none() || bearer != expected {
@@ -227,7 +232,6 @@ async fn qualify() {
     );
     let provider_base = format!("http://{}", mcp_listener.local_addr().unwrap());
     let redirect = format!("http://{}/oauth-return", callback.local_addr().unwrap());
-    drop(callback);
     let base = format!("http://{}", app_listener.local_addr().unwrap());
     let resource = format!("{provider_base}/mcp");
     let traffic = Arc::new(Mutex::new(Traffic::default()));
@@ -277,6 +281,7 @@ async fn qualify() {
         McpClientManager::parse_native_mcp_config(&contents, &path).ok()
     }));
     assert!(db.get_mcp_oauth_token(SLOT).await.unwrap().is_none());
+    drop(callback);
     manager.reload().await.unwrap();
     manager.wait_for_servers_settled().await;
     assert!(matches!(
@@ -292,6 +297,7 @@ async fn qualify() {
     let dist = workspace.join("ui/dist");
     let index = std::fs::read_to_string(dist.join("index.html")).unwrap();
     let caller = manager.clone();
+    let invocation_db = db.clone();
     let routes = Router::new()
         .route(
             "/settings/mcp",
@@ -301,11 +307,22 @@ async fn qualify() {
             "/api/test/mcp/invoke",
             post(move |_: crate::api::auth::OwnerAuthenticated| {
                 let caller = caller.clone();
+                let db = invocation_db.clone();
                 async move {
                     match caller.call_tool(SLOT, "fixture_read", json!({})).await {
                         Ok(result) if result.contains("fixture-result") => StatusCode::OK,
-                        Ok(_) => StatusCode::BAD_GATEWAY,
-                        Err(_) => StatusCode::CONFLICT,
+                        Err(McpToolCallError::Failed(error))
+                            if error.starts_with("MCP sign-in required") =>
+                        {
+                            assert!(db.get_mcp_oauth_token(SLOT).await.unwrap().is_none());
+                            StatusCode::CONFLICT
+                        }
+                        Err(McpToolCallError::Failed(error))
+                            if error == format!("MCP server '{SLOT}': unauthorized (HTTP 401)") =>
+                        {
+                            StatusCode::UNAUTHORIZED
+                        }
+                        _ => StatusCode::BAD_GATEWAY,
                     }
                 }
             }),
@@ -337,15 +354,12 @@ async fn qualify() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(db.get_mcp_oauth_token(SLOT).await.unwrap().is_none());
+    assert!(db.get_mcp_oauth_token(SLOT).await.unwrap().is_some());
     {
         let t = traffic.lock().unwrap();
-        assert_eq!(
-            t.code_requests, 1,
-            "only the valid callback exchanged a code"
-        );
+        assert_eq!(t.code_requests, 2, "only valid callbacks exchanged codes");
         assert_eq!(t.refresh_requests, 2, "rotation and definitive rejection");
-        assert_eq!(t.calls, 4, "no failed tool call was replayed");
+        assert_eq!(t.calls, 5, "no failed tool call was replayed");
         assert!(
             t.lists >= 2,
             "authenticated catalog before and after refresh"

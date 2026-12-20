@@ -52,17 +52,23 @@ try {
   phase = 'wrong state';
   await callback('Authorization failed');
   await checkPending();
-  phase = 'valid OAuth callback';
+  const checkAuthenticated = async () => {
+    await page.getByRole('button', { name: 'Refresh status' }).click();
+    await page.getByText('Connected · 1 tool', { exact: true }).waitFor();
+    assert.deepEqual((await loadStatus()).tools, ['fixture_read']);
+  };
+  phase = 'valid OAuth callback and catalog';
   await callback('Authorization complete');
-  await page.getByRole('button', { name: 'Refresh status' }).click();
-  await page.getByText('Connected · 1 tool', { exact: true }).waitFor();
-  assert.deepEqual((await loadStatus()).tools, ['fixture_read']);
-  phase = 'authenticated invocation and refresh';
+  await checkAuthenticated();
+  phase = 'authenticated invocation';
   assert.equal(await invoke(), 200);
-  assert.equal(await invoke(), 409);
+  phase = 'failed call returns original rejection';
+  assert.equal(await invoke(), 401);
+  phase = 'next call uses refreshed grant';
   assert.equal(await invoke(), 200);
-  phase = 'definitive revocation and reload';
-  assert.equal(await invoke(), 409);
+  phase = 'definitive refresh rejection';
+  assert.equal(await invoke(), 401);
+  phase = 'reload preserves pending sign-in';
   const [reload] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === '/api/mcp/reload'
       && response.request().method() === 'POST'),
@@ -71,6 +77,12 @@ try {
   assert.equal(reload.status(), 200);
   assert.deepEqual((await reload.json()).failed, []);
   await checkPending();
+  phase = 'revoked grant no longer serves';
+  assert.equal(await invoke(), 409);
+  phase = 're-sign-in after reload';
+  await callback('Authorization complete');
+  await checkAuthenticated();
+  assert.equal(await invoke(), 200);
 } catch {
   // Playwright errors can contain full OAuth URLs. Report only a fixed phase name.
   console.error(`MCP first-sign-in journey failed at ${phase}`);
