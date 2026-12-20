@@ -8241,15 +8241,14 @@ impl RuntimeManager {
             )),
         )
         .await;
-        let handle = match materialized {
-            Ok(result) => result?,
-            Err(_) => {
-                drop(guard);
-                return match phoenix_time::timer::timeout(std::time::Duration::from_secs(60), finished).await {
-                    Ok(Ok(())) | Ok(Err(_)) => Err("qualification materialization timed out".to_string()),
-                    Err(_) => Err("qualification materialization timed out; cleanup failed: cancellation timed out".to_string()),
-                };
-            }
+        let handle = if let Ok(result) = materialized {
+            result?
+        } else {
+            drop(guard);
+            return match phoenix_time::timer::timeout(std::time::Duration::from_secs(60), finished).await {
+                Ok(_) => Err("qualification materialization timed out".to_string()),
+                Err(_) => Err("qualification materialization timed out; cleanup failed: cancellation timed out".to_string()),
+            };
         };
         let private = PrivateQualificationRuntime {
             handle,
