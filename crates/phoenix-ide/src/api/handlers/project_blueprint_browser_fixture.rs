@@ -1451,10 +1451,7 @@ async fn edit_published_member_owned(
         let duplicate_ids = messages
             .iter()
             .any(|message| !ids.insert(&message.message_id));
-        let restart_notice = format!(
-            "{} This conversation was interrupted by a server restart. The last tool execution may have caused the restart. Review the tool results above before deciding what to do next. Do NOT re-execute the same command that was just running.",
-            crate::runtime::recovery::RESTART_SYSTEM_MESSAGE_MARKER
-        );
+        let restart_notice = "[server-restart-auto-continue] This conversation was interrupted by a server restart. The last tool execution may have caused the restart. Review the tool results above before deciding what to do next. Do NOT re-execute the same command that was just running.";
         let leading_restart_notice = appended.first().is_some_and(|message| {
             matches!(&message.content, MessageContent::System(system) if system.text == restart_notice)
                 && message.display_data.is_none()
