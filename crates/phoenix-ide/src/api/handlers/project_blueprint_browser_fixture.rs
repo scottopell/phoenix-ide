@@ -676,6 +676,18 @@ async fn publish_by_stable_id(
 }
 
 #[cfg(unix)]
+type CapturedRoots = Vec<(
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)>;
+
+#[cfg(unix)]
 async fn assert_unclaimed_cut(db: &phoenix_db::Database, request_id: &str) {
     let job = db
         .get_product_creation_job(request_id)
@@ -1205,7 +1217,7 @@ async fn prepare_exchange_member(
 }
 
 #[cfg(unix)]
-fn project_fixture_router(state: AppState, workspace: &std::path::Path) -> axum::Router {
+fn project_fixture_router(state: &AppState, workspace: &std::path::Path) -> axum::Router {
     let production = super::create_router(state.clone());
     let test_routes = axum::Router::new()
         .route(
@@ -1262,6 +1274,7 @@ async fn project_blueprint_real_browser() {
     use phoenix_db::{ConvMode, ConvState, Conversation, ProductCreationPublishInput};
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -1355,7 +1368,7 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
-    let app = project_fixture_router(state.clone(), workspace);
+    let app = project_fixture_router(&state, workspace);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
@@ -1444,22 +1457,22 @@ async fn project_blueprint_real_browser() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let mut child = output;
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    let n = tokio::time::timeout(
+    let mut marker_line = String::new();
+    let n = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(600),
-        stdout.read_line(&mut line),
+        stdout.read_line(&mut marker_line),
     )
     .await
     .expect("B acceptance barrier timed out")
     .unwrap();
     assert!(
-        n > 0 && line.len() < 4096,
+        n > 0 && marker_line.len() < 4096,
         "missing or oversized B acceptance marker"
     );
-    let marker: serde_json::Value = serde_json::from_str(&line).expect("B acceptance marker JSON");
+    let marker: serde_json::Value =
+        serde_json::from_str(&marker_line).expect("B acceptance marker JSON");
     assert_eq!(marker["phase"], "b-accepted");
     let request_id = marker["requestId"]
         .as_str()
@@ -1468,17 +1481,17 @@ async fn project_blueprint_real_browser() {
     uuid::Uuid::parse_str(&request_id).expect("B request UUID");
     assert_unclaimed_cut(&db, &request_id).await;
     let expected_job = db.get_product_creation_job(&request_id).await.unwrap();
-    let expected_roots: Vec<(i64, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+    let expected_roots: CapturedRoots = sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
         .bind(&request_id).fetch_all(db.pool()).await.unwrap();
 
     let old_runtime = std::sync::Arc::downgrade(&state.runtime);
     shutdown.send(()).expect("old server still running");
-    tokio::time::timeout(std::time::Duration::from_secs(60), server)
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), server)
         .await
         .expect("old server did not stop")
         .unwrap();
     drop(state);
-    tokio::time::timeout(std::time::Duration::from_secs(30), db.pool().close())
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), db.pool().close())
         .await
         .expect("old pool did not close");
     drop(db);
@@ -1495,7 +1508,7 @@ async fn project_blueprint_real_browser() {
         db.get_product_creation_job(&request_id).await.unwrap(),
         expected_job
     );
-    let reopened_roots: Vec<(i64, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+    let reopened_roots: CapturedRoots = sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
         .bind(&request_id).fetch_all(db.pool()).await.unwrap();
     assert_eq!(reopened_roots, expected_roots);
     drop(expected_job);
@@ -1505,7 +1518,7 @@ async fn project_blueprint_real_browser() {
         std::sync::Arc::new(ProjectQualificationLlm::default()),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
-    let app = project_fixture_router(state.clone(), workspace);
+    let app = project_fixture_router(&state, workspace);
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     let server = tokio::spawn(async move {
         axum::serve(
@@ -1520,14 +1533,14 @@ async fn project_blueprint_real_browser() {
     stdin.shutdown().await.unwrap();
     drop(stdin);
     let mut result = String::new();
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         std::time::Duration::from_secs(300),
         stdout.read_to_string(&mut result),
     )
     .await
     .expect("browser completion timed out")
     .unwrap();
-    let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
+    let status = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), child.wait())
         .await
         .expect("browser did not exit")
         .unwrap();
