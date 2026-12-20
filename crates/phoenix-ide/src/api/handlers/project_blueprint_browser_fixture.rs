@@ -580,6 +580,156 @@ async fn assert_replaced_checkout_refused(
 }
 
 #[cfg(unix)]
+#[derive(Default)]
+struct CompletedQualifications(tokio::sync::Mutex<std::collections::HashSet<String>>);
+
+#[cfg(unix)]
+async fn publish_by_stable_id(
+    State(state): State<AppState>,
+    axum::Extension(completed): axum::Extension<std::sync::Arc<CompletedQualifications>>,
+    Path((project_id, request_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    let mut completed = completed.0.lock().await;
+    let belongs: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND project_id=?2)")
+        .bind(&request_id).bind(&project_id).fetch_one(state.db.pool()).await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+    if !belongs {
+        return Err(fixture_error(
+            StatusCode::NOT_FOUND,
+            "accepted member not found",
+        ));
+    }
+    let job = state
+        .db
+        .get_product_creation_job(&request_id)
+        .await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
+        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "accepted job not found"))?;
+    if job.status == "published" {
+        if !completed.contains(&request_id) {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                "qualification completion not observed",
+            ));
+        }
+        let before = job.clone();
+        let now = phoenix_time::utc_now();
+        let claim = state
+            .db
+            .claim_project_product_creation(
+                &request_id,
+                "retry-check",
+                &uuid::Uuid::new_v4().to_string(),
+                now,
+                chrono::Duration::minutes(1),
+            )
+            .await
+            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+        let delivery = state
+            .db
+            .claim_project_delivery_for_qualification(
+                &request_id,
+                "retry-check",
+                &uuid::Uuid::new_v4().to_string(),
+                now,
+                chrono::Duration::minutes(1),
+            )
+            .await
+            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+        if claim.is_some()
+            || delivery.is_some()
+            || state
+                .db
+                .get_product_creation_job(&request_id)
+                .await
+                .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
+                != Some(before)
+        {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                "published job accepted retry claim",
+            ));
+        }
+        let runtime_id = job
+            .published_conversation_id
+            .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "published runtime missing"))?;
+        let mut receipt = member_receipt(&state, &request_id).await?;
+        if receipt["status"] != "published" {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                "published binding missing",
+            ));
+        }
+        receipt["runtimeId"] = json!(runtime_id);
+        return Ok(Json(receipt));
+    }
+    if job.status != "accepted" {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "member is not accepted",
+        ));
+    }
+    let result =
+        publish_exchange_member(State(state), Path((project_id, request_id.clone()))).await?;
+    completed.insert(request_id);
+    Ok(result)
+}
+
+#[cfg(unix)]
+type CapturedRoots = Vec<(
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)>;
+
+#[cfg(unix)]
+async fn assert_unclaimed_cut(db: &phoenix_db::Database, request_id: &str) {
+    let job = db
+        .get_product_creation_job(request_id)
+        .await
+        .unwrap()
+        .expect("durable accepted B");
+    assert_eq!(job.status, "accepted");
+    assert_eq!(
+        (
+            job.attempt_count,
+            job.delivery_attempt_count,
+            job.claim_generation
+        ),
+        (1, 1, 0)
+    );
+    assert!(job.claim_worker_id.is_none());
+    assert!(job.published_product_id.is_none());
+    let roots: Vec<(i64, String)> = sqlx::query_as("SELECT ordinal, kind FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(request_id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(
+        roots,
+        vec![(0, "git_checkout".into()), (1, "directory".into())]
+    );
+    let starts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_project_root_starts WHERE request_id=?1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(starts, 0);
+    let reservations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(reservations, 0);
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 async fn publish_exchange_member(
     State(state): State<AppState>,
@@ -1067,6 +1217,53 @@ async fn prepare_exchange_member(
 }
 
 #[cfg(unix)]
+fn project_fixture_router(state: &AppState, workspace: &std::path::Path) -> axum::Router {
+    let production = super::create_router(state.clone());
+    let test_routes = axum::Router::new()
+        .route(
+            "/api/test/projects/capability",
+            get(|| async { Json(json!({"enabled": true})) }),
+        )
+        .route("/api/test/projects/blueprints", post(save).get(list))
+        .route("/api/test/projects/blueprints/{id}", get(read).put(edit))
+        .route("/api/test/projects/blueprints/{id}/archive", post(archive))
+        .route(
+            "/api/test/projects/blueprints/{id}/members",
+            get(list_members).post(accept_member),
+        )
+        .route(
+            "/api/test/projects/blueprints/{id}/members/{request_id}/publish",
+            post(publish_by_stable_id),
+        )
+        .route(
+            "/api/test/projects/blueprints/runtime-state/{conversation_id}",
+            get(exchange_member_runtime_state),
+        )
+        .layer(axum::Extension(std::sync::Arc::new(
+            CompletedQualifications::default(),
+        )))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::auth::auth_middleware,
+        ))
+        .with_state(state.clone());
+    let index = workspace.join("ui/dist/index.html");
+    test_routes
+        .route(
+            "/new",
+            get(move || {
+                let index = index.clone();
+                async move { axum::response::Html(std::fs::read_to_string(index).unwrap()) }
+            }),
+        )
+        .nest_service(
+            "/assets",
+            tower_http::services::ServeDir::new(workspace.join("ui/dist/assets")),
+        )
+        .fallback_service(production)
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
@@ -1077,6 +1274,7 @@ async fn project_blueprint_real_browser() {
     use phoenix_db::{ConvMode, ConvState, Conversation, ProductCreationPublishInput};
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -1170,53 +1368,18 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
-    let production = super::create_router(state.clone());
-    let test_routes = axum::Router::new()
-        .route(
-            "/api/test/projects/capability",
-            get(|| async { Json(json!({"enabled": true})) }),
-        )
-        .route("/api/test/projects/blueprints", post(save).get(list))
-        .route("/api/test/projects/blueprints/{id}", get(read).put(edit))
-        .route("/api/test/projects/blueprints/{id}/archive", post(archive))
-        .route(
-            "/api/test/projects/blueprints/{id}/members",
-            get(list_members).post(accept_member),
-        )
-        .route(
-            "/api/test/projects/blueprints/{id}/members/{request_id}/publish",
-            post(publish_exchange_member),
-        )
-        .route(
-            "/api/test/projects/blueprints/runtime-state/{conversation_id}",
-            get(exchange_member_runtime_state),
-        )
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            crate::api::auth::auth_middleware,
-        ))
-        .with_state(state.clone());
-    let index = workspace.join("ui/dist/index.html");
-    let app = test_routes
-        .route(
-            "/new",
-            get(move || {
-                let index = index.clone();
-                async move { axum::response::Html(std::fs::read_to_string(index).unwrap()) }
-            }),
-        )
-        .nest_service(
-            "/assets",
-            tower_http::services::ServeDir::new(workspace.join("ui/dist/assets")),
-        )
-        .fallback_service(production);
+    let app = project_fixture_router(&state, workspace);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(async {
+            let _ = stop.await;
+        })
         .await
         .unwrap();
     });
@@ -1288,17 +1451,106 @@ async fn project_blueprint_real_browser() {
             "PHOENIX_PROJECT_PASSWORD",
             crate::api::federation::gate::TEST_OWNER_PASSWORD,
         )
-        .output()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut child = output;
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut marker_line = String::new();
+    let n = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(600),
+        stdout.read_line(&mut marker_line),
+    )
+    .await
+    .expect("B acceptance barrier timed out")
+    .unwrap();
+    assert!(
+        n > 0 && marker_line.len() < 4096,
+        "missing or oversized B acceptance marker"
+    );
+    let marker: serde_json::Value =
+        serde_json::from_str(&marker_line).expect("B acceptance marker JSON");
+    assert_eq!(marker["phase"], "b-accepted");
+    let request_id = marker["requestId"]
+        .as_str()
+        .expect("B request ID")
+        .to_owned();
+    uuid::Uuid::parse_str(&request_id).expect("B request UUID");
+    assert_unclaimed_cut(&db, &request_id).await;
+    let expected_job = db.get_product_creation_job(&request_id).await.unwrap();
+    let expected_roots: CapturedRoots = sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(&request_id).fetch_all(db.pool()).await.unwrap();
+
+    let old_runtime = std::sync::Arc::downgrade(&state.runtime);
+    shutdown.send(()).expect("old server still running");
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), server)
+        .await
+        .expect("old server did not stop")
+        .unwrap();
+    drop(state);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), db.pool().close())
+        .await
+        .expect("old pool did not close");
+    drop(db);
+    assert!(
+        old_runtime.upgrade().is_none(),
+        "old runtime survived server teardown"
+    );
+
+    let db = phoenix_db::Database::open(dbpath.to_str().unwrap())
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "browser failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_unclaimed_cut(&db, &request_id).await;
+    assert_eq!(
+        db.get_product_creation_job(&request_id).await.unwrap(),
+        expected_job
     );
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("browser receipt");
+    let reopened_roots: CapturedRoots = sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(&request_id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(reopened_roots, expected_roots);
+    drop(expected_job);
+    drop(expected_roots);
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    let app = project_fixture_router(&state, workspace);
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"phase\":\"ready\"}\n").await.unwrap();
+    stdin.shutdown().await.unwrap();
+    drop(stdin);
+    let mut result = String::new();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(300),
+        stdout.read_to_string(&mut result),
+    )
+    .await
+    .expect("browser completion timed out")
+    .unwrap();
+    let status = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), child.wait())
+        .await
+        .expect("browser did not exit")
+        .unwrap();
+    assert!(status.success(), "browser failed: {status}");
+    let receipt: serde_json::Value = serde_json::from_str(&result).expect("browser receipt");
+    assert_eq!(receipt["exchangeRequestId"], request_id);
     let id = receipt["projectId"].as_str().unwrap();
+    let statuses: Vec<String> = sqlx::query_scalar("SELECT j.status FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id=j.request_id WHERE p.project_id=?1 ORDER BY j.status")
+        .bind(id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(statuses, ["accepted", "published", "published"]);
     let rejected_name = receipt["rejectedName"].as_str().unwrap();
     assert!(db.get_project_blueprint(id).await.unwrap().is_none());
     let archived: i64 = sqlx::query_scalar("SELECT archived FROM named_projects WHERE id = ?1")
@@ -1307,6 +1559,130 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(archived, 1);
+
+    let first_request = receipt["firstExchangeRequestId"].as_str().unwrap();
+    let second_request = receipt["exchangeRequestId"].as_str().unwrap();
+    let first_member = receipt["firstExchangeMemberId"].as_str().unwrap();
+    let second_member = receipt["exchangeMemberId"].as_str().unwrap();
+    let first_runtime = receipt["firstExchangeRuntimeId"].as_str().unwrap();
+    let second_runtime = receipt["runtimeId"].as_str().unwrap();
+    assert_ne!(first_request, second_request);
+    assert_ne!(first_member, second_member);
+    assert_ne!(first_runtime, second_runtime);
+    let mut managed_paths = Vec::new();
+    for (request, member, runtime, shared_root, message, reply) in [
+        (
+            first_request,
+            first_member,
+            first_runtime,
+            &replacement,
+            "firstExchangeMessageId",
+            "firstExchangeAssistantMessageId",
+        ),
+        (
+            second_request,
+            second_member,
+            second_runtime,
+            &shared,
+            "messageId",
+            "assistantMessageId",
+        ),
+    ] {
+        let capture: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal",
+        ).bind(request).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            capture,
+            vec![
+                (
+                    "git_checkout".to_string(),
+                    git.to_string_lossy().into_owned()
+                ),
+                (
+                    "directory".to_string(),
+                    shared_root.to_string_lossy().into_owned()
+                ),
+            ]
+        );
+        let binding: (String, String, String) = sqlx::query_as(
+            "SELECT published_product_id, published_conversation_id, status FROM product_creation_jobs WHERE request_id=?1",
+        ).bind(request).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            binding,
+            (
+                member.to_string(),
+                runtime.to_string(),
+                "published".to_string()
+            )
+        );
+        let conversation = db.get_conversation(runtime).await.unwrap();
+        assert!(!conversation.archived);
+        let cwd = std::path::Path::new(&conversation.cwd);
+        let managed = std::fs::canonicalize(cwd.join("0-managed")).unwrap();
+        assert_ne!(managed, std::fs::canonicalize(&git).unwrap());
+        let source_identity = crate::project_root_observation::checkout_identity(&git).unwrap();
+        let managed_identity =
+            crate::project_root_observation::checkout_identity(&managed).unwrap();
+        assert_eq!(managed_identity.common_dir, source_identity.common_dir);
+        assert!(phoenix_core::git::observe_linked_worktree_fingerprint(&managed).is_some());
+        let pin: String = sqlx::query_scalar("SELECT exact_checkout_oid FROM product_creation_project_root_starts WHERE request_id=?1 AND ordinal=0")
+            .bind(request).fetch_one(db.pool()).await.unwrap();
+        let head = phoenix_core::git::test_command(&[])
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&managed)
+            .output()
+            .unwrap();
+        assert!(head.status.success());
+        assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), pin);
+        assert_eq!(std::fs::read(managed.join("keep")).unwrap(), b"git-content");
+        managed_paths.push(managed);
+        let reservations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            reservations, 1,
+            "exactly one managed checkout reservation after retry"
+        );
+        assert_eq!(
+            std::fs::canonicalize(cwd.join("1-shared")).unwrap(),
+            std::fs::canonicalize(shared_root).unwrap()
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM messages WHERE conversation_id=?1 AND message_id IN (?2, ?3)",
+        )
+        .bind(runtime)
+        .bind(receipt[message].as_str().unwrap())
+        .bind(receipt[reply].as_str().unwrap())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
+    }
+    assert_ne!(managed_paths[0], managed_paths[1]);
+    let refused: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM product_creation_jobs WHERE request_id=?1")
+            .bind(receipt["archivedAttemptRequestId"].as_str().unwrap())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        refused, 0,
+        "archived Project must not accept the attempted request"
+    );
+    let accepted_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM product_creation_projects WHERE project_id=?1")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        accepted_members, 3,
+        "archive did not accept a further member"
+    );
     let locations: Vec<String> = sqlx::query_scalar(
         "SELECT location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal",
     )
@@ -1318,7 +1694,6 @@ async fn project_blueprint_real_browser() {
         locations,
         vec![git.to_str().unwrap(), shared.to_str().unwrap()]
     );
-    // A distinct member loses its claim after the physical composition, before settlement.
     let lease_project = uuid::Uuid::new_v4().to_string();
     let lease_request = uuid::Uuid::new_v4().to_string();
     db.insert_project_blueprint(
