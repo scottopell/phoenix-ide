@@ -1588,6 +1588,11 @@ fn required_sign_in(config: &McpServerConfig) -> Option<&OAuthConfig> {
     oauth_config(config).filter(|oauth| oauth.require_sign_in)
 }
 
+fn pending_sign_in_error(snapshot: &supervisor::Snapshot) -> Option<String> {
+    (required_sign_in(&snapshot.config).is_some() && snapshot.pending_oauth_url.is_some())
+        .then(|| "MCP sign-in required; open MCP connections to sign in".to_owned())
+}
+
 fn matches_required_grant(config: &OAuthConfig, url: &str, record: &OAuthTokenWrite) -> bool {
     record.resource == oauth::canonical_resource(url)
         && record
@@ -5521,6 +5526,9 @@ impl McpClientManager {
             }
             RecoveryClaim::Follow(mut snapshots) => loop {
                 let snapshot = snapshots.borrow().clone();
+                if let Some(error) = pending_sign_in_error(&snapshot) {
+                    return Err(error);
+                }
                 if snapshot.next_retry_at.is_some() {
                     return Err(snapshot.last_error.unwrap_or_else(|| {
                         "MCP connection recovery is continuing in the background".into()
@@ -5791,11 +5799,8 @@ impl McpClientManager {
         let mut snapshots = handle.subscribe();
         loop {
             let snapshot = snapshots.borrow().clone();
-            if required_sign_in(&snapshot.config).is_some() && snapshot.pending_oauth_url.is_some()
-            {
-                return Err(McpToolCallError::Failed(
-                    "MCP sign-in required; open MCP connections to sign in".to_owned(),
-                ));
+            if let Some(error) = pending_sign_in_error(&snapshot) {
+                return Err(McpToolCallError::Failed(error));
             }
             if snapshot.next_retry_at.is_some() {
                 return Err(McpToolCallError::Failed(
