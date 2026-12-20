@@ -1338,6 +1338,19 @@ async fn edit_published_member_owned(
         ));
     }
     phase_marker.store(8, std::sync::atomic::Ordering::SeqCst);
+    if state
+        .db
+        .get_conversation(&runtime_id)
+        .await
+        .map_err(|e| internal(&e))?
+        .state
+        != crate::state_machine::ConvState::Idle
+    {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "edit wake was not idle",
+        ));
+    }
     let selected = crate::runtime::creation_worker::select_published_project_qualification(
         &isolated.runtime,
         &request_id,
@@ -1438,7 +1451,15 @@ async fn edit_published_member_owned(
         let duplicate_ids = messages
             .iter()
             .any(|message| !ids.insert(&message.message_id));
-        eprintln!("qualification synthetic history kinds={kinds:?}; suffix_exceeds_12={}; duplicate_ids={duplicate_ids}", appended.len() > 12);
+        let restart_notice = format!(
+            "{} This conversation was interrupted by a server restart. The last tool execution may have caused the restart. Review the tool results above before deciding what to do next. Do NOT re-execute the same command that was just running.",
+            crate::runtime::recovery::RESTART_SYSTEM_MESSAGE_MARKER
+        );
+        let leading_restart_notice = appended.first().is_some_and(|message| {
+            matches!(&message.content, MessageContent::System(system) if system.text == restart_notice)
+                && message.display_data.is_none()
+        });
+        eprintln!("qualification synthetic history kinds={kinds:?}; suffix_exceeds_12={}; duplicate_ids={duplicate_ids}; idle_queued_wake=true; leading_exact_restart_notice={leading_restart_notice}", appended.len() > 12);
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unexpected history count",

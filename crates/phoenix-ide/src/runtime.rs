@@ -7617,8 +7617,10 @@ impl RuntimeManager {
             .with_live_state_watcher(state_tx)
             .with_fatal_local_authority_fence(Arc::clone(&self.fatal_local_authority_fence));
 
-        // An idle runtime with queued steering needs a wake, not an interruption marker.
-        if needs_auto_continue && !matches!(initial_state, ConvState::Idle) {
+        // If auto-continuing, inject a system message so the LLM knows a restart
+        // happened. This also serves as the restart loop counter — recovery.rs
+        // counts consecutive restart system messages at the tail of the history.
+        if needs_auto_continue {
             use crate::runtime::recovery::RESTART_SYSTEM_MESSAGE_MARKER;
 
             // Keep the marker prefix regardless of cause: recovery.rs counts
