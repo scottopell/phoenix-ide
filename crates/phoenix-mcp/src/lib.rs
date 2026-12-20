@@ -814,6 +814,41 @@ impl std::fmt::Display for HandshakeFailure {
     }
 }
 
+#[derive(Default)]
+struct ToolCatalog {
+    revision: u64,
+    listing: Option<(u64, Vec<McpToolDef>)>,
+}
+
+impl ToolCatalog {
+    fn invalidate(&mut self) {
+        self.revision += 1;
+    }
+
+    fn publish(&mut self, revision: u64, tools: &[McpToolDef]) {
+        if self
+            .listing
+            .as_ref()
+            .is_none_or(|(listed, _)| *listed <= revision)
+        {
+            self.listing = Some((revision, tools.to_vec()));
+        }
+    }
+
+    fn cached(&self) -> &[McpToolDef] {
+        self.listing
+            .as_ref()
+            .map_or(&[], |(_, tools)| tools.as_slice())
+    }
+
+    fn current(&self) -> Option<&[McpToolDef]> {
+        let (revision, tools) = self.listing.as_ref()?;
+        (*revision == self.revision).then_some(tools.as_slice())
+    }
+}
+
+type SharedToolCatalog = Arc<std::sync::RwLock<ToolCatalog>>;
+
 /// Protocol-layer handling of server-initiated messages forwarded by the
 /// transport: flags `tools/list_changed` for lazy refresh, logs and drops
 /// everything else. The same sink handles messages on a POST reply stream and
@@ -822,8 +857,16 @@ impl std::fmt::Display for HandshakeFailure {
 /// stream runs in a detached task that outlives any one request.
 struct NotificationSink {
     server: String,
+    tools: SharedToolCatalog,
     tools_changed: Arc<AtomicBool>,
     session_reset: Arc<tokio::sync::Notify>,
+}
+
+impl NotificationSink {
+    fn invalidate_tools(&self) {
+        self.tools.write().unwrap().invalidate();
+        self.tools_changed.store(true, Ordering::Release);
+    }
 }
 
 impl ServerMessageSink for NotificationSink {
@@ -837,7 +880,7 @@ impl ServerMessageSink for NotificationSink {
                 server = %self.server,
                 "Server signaled tools/list_changed -- will refresh on next definitions() call"
             );
-            self.tools_changed.store(true, Ordering::Release);
+            self.invalidate_tools();
         } else {
             tracing::debug!(
                 server = %self.server,
@@ -851,7 +894,7 @@ impl ServerMessageSink for NotificationSink {
             server = %self.server,
             "GET stream observed a session reset -- waking connection recovery"
         );
-        self.tools_changed.store(true, Ordering::Release);
+        self.invalidate_tools();
         self.session_reset.notify_one();
     }
 }
@@ -860,11 +903,13 @@ impl ServerMessageSink for NotificationSink {
 /// path and the transport's server-initiated GET stream.
 fn notification_sink(
     name: &str,
+    tools: &SharedToolCatalog,
     tools_changed: &Arc<AtomicBool>,
     session_reset: &Arc<tokio::sync::Notify>,
 ) -> Arc<dyn ServerMessageSink> {
     Arc::new(NotificationSink {
         server: name.to_string(),
+        tools: Arc::clone(tools),
         tools_changed: Arc::clone(tools_changed),
         session_reset: Arc::clone(session_reset),
     })
@@ -884,7 +929,7 @@ impl std::fmt::Debug for McpServer {
 pub struct McpServer {
     name: String,
     transport: Arc<dyn McpTransport>,
-    tools: Arc<std::sync::RwLock<Vec<McpToolDef>>>,
+    tools: SharedToolCatalog,
     /// Config retained for reload comparison and for rebuilding the
     /// transport on respawn.
     config: McpServerConfig,
@@ -933,6 +978,7 @@ impl McpServer {
         oauth_bearer: SharedBearer,
         routing: HttpRouting,
     ) -> Result<Self, String> {
+        let tools = SharedToolCatalog::default();
         let tools_changed = Arc::new(AtomicBool::new(false));
         let session_reset = Arc::new(tokio::sync::Notify::new());
         let transport = connect_transport(
@@ -940,14 +986,14 @@ impl McpServer {
             &config,
             Arc::clone(&pending_oauth_urls),
             &oauth_bearer,
-            notification_sink(name, &tools_changed, &session_reset),
+            notification_sink(name, &tools, &tools_changed, &session_reset),
             routing,
         )
         .await?;
         Ok(Self {
             name: name.to_string(),
             transport: Arc::from(transport),
-            tools: Arc::new(std::sync::RwLock::new(Vec::new())),
+            tools,
             config,
             tools_changed,
             session_reset,
@@ -967,6 +1013,7 @@ impl McpServer {
     ) -> Result<Value, TransportError> {
         let sink = NotificationSink {
             server: self.name.clone(),
+            tools: Arc::clone(&self.tools),
             tools_changed: Arc::clone(&self.tools_changed),
             session_reset: Arc::clone(&self.session_reset),
         };
@@ -1034,6 +1081,7 @@ impl McpServer {
     ) -> Result<Vec<McpToolDef>, McpRequestError> {
         const MAX_PAGES: usize = 20;
 
+        let revision = self.tools.read().unwrap().revision;
         let mut all_defs = Vec::new();
         let mut cursor: Option<String> = None;
 
@@ -1103,7 +1151,7 @@ impl McpServer {
             );
         }
 
-        self.tools.write().unwrap().clone_from(&all_defs);
+        self.tools.write().unwrap().publish(revision, &all_defs);
         Ok(all_defs)
     }
 
@@ -1117,7 +1165,15 @@ impl McpServer {
     }
 
     fn tools(&self) -> Vec<McpToolDef> {
-        self.tools.read().unwrap().clone()
+        self.tools.read().unwrap().cached().to_vec()
+    }
+
+    fn matches_current_schema(&self, name: &str, schema: &Value) -> bool {
+        self.tools.read().unwrap().current().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool.name == name && tool.input_schema == *schema)
+        })
     }
 
     /// Call a tool on this server via `tools/call`.
@@ -1194,7 +1250,12 @@ impl McpServer {
                 &self.config,
                 Arc::clone(&self.pending_oauth_urls),
                 &self.oauth_bearer,
-                notification_sink(&self.name, &self.tools_changed, &self.session_reset),
+                notification_sink(
+                    &self.name,
+                    &self.tools,
+                    &self.tools_changed,
+                    &self.session_reset,
+                ),
                 HttpRouting::Ordinary,
             )
             .await
@@ -1259,7 +1320,7 @@ impl McpServer {
 #[derive(Clone)]
 pub(crate) struct CallContext {
     name: String,
-    tools: Arc<std::sync::RwLock<Vec<McpToolDef>>>,
+    tools: SharedToolCatalog,
     transport: Arc<dyn McpTransport>,
     config: McpServerConfig,
     tools_changed: Arc<AtomicBool>,
@@ -1285,6 +1346,7 @@ impl CallContext {
     ) -> Result<Value, TransportError> {
         let sink = NotificationSink {
             server: self.name.clone(),
+            tools: Arc::clone(&self.tools),
             tools_changed: Arc::clone(&self.tools_changed),
             session_reset: Arc::clone(&self.session_reset),
         };
@@ -1328,6 +1390,7 @@ impl CallContext {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !tools
+                .cached()
                 .iter()
                 .any(|tool| tool.name == tool_name && tool.input_schema == *expected)
             {
@@ -4425,7 +4488,7 @@ impl McpClientManager {
     ) -> Result<Vec<McpToolDef>, McpOneShotError> {
         self.verify_native_binding(binding).await?;
         let guard = self
-            .native_dispatch_guard(binding)
+            .native_dispatch_guard(binding, None)
             .expect("verified native grant");
         let outcome = binding
             .handle
@@ -4449,9 +4512,6 @@ impl McpClientManager {
             self.recover_pinned_binding(binding, PinnedRecoveryStep::Reconnect)
                 .await;
         }
-        if outcome.result.is_ok() {
-            self.verify_native_binding(binding).await?;
-        }
         outcome.result.map_err(|error| match error {
             McpRequestError::Transport(TransportError::NotDispatched(message))
             | McpRequestError::NotDispatched(message) => McpOneShotError::NotDispatched(message),
@@ -4461,16 +4521,24 @@ impl McpClientManager {
             | McpRequestError::Other(_)) => {
                 McpOneShotError::Uncertain(other.into_message(&binding.server_name))
             }
-        })
+        })?;
+        let server = self.verify_native_binding(binding).await?;
+        let catalog = server.tools.read().unwrap();
+        catalog
+            .current()
+            .map(<[McpToolDef]>::to_vec)
+            .ok_or_else(|| {
+                McpOneShotError::NotDispatched("Verified MCP catalog is not current".into())
+            })
     }
 
     async fn verify_native_binding(
         &self,
         binding: &McpConnectionBinding,
-    ) -> Result<(), McpOneShotError> {
+    ) -> Result<Arc<McpServer>, McpOneShotError> {
         let server = self.visible_native_binding_server(binding).await?;
         if server.installed_grant() == binding.native_grant {
-            Ok(())
+            Ok(server)
         } else {
             Err(McpOneShotError::NotDispatched(
                 "Verified native MCP OAuth bearer is not installed".into(),
@@ -4541,16 +4609,28 @@ impl McpClientManager {
     fn native_dispatch_guard(
         self: &Arc<Self>,
         binding: &McpConnectionBinding,
+        tool: Option<(&str, &Value)>,
     ) -> Option<NativeDispatchGuard> {
         let grant = binding.native_grant?;
         let manager = Arc::clone(self);
         let binding = binding.clone();
+        let tool = tool.map(|(name, schema)| Arc::new((name.to_owned(), schema.clone())));
         Some(NativeDispatchGuard {
             grant,
             verify: Arc::new(move || {
                 let manager = Arc::clone(&manager);
                 let binding = binding.clone();
-                Box::pin(async move { manager.verify_native_binding(&binding).await.is_ok() })
+                let tool = tool.clone();
+                Box::pin(async move {
+                    manager
+                        .verify_native_binding(&binding)
+                        .await
+                        .is_ok_and(|server| {
+                            tool.as_deref().is_none_or(|(name, schema)| {
+                                server.matches_current_schema(name, schema)
+                            })
+                        })
+                })
             }),
         })
     }
@@ -4642,7 +4722,8 @@ impl McpClientManager {
         }
         let handle = binding.handle.clone();
         let config = binding.config.clone();
-        let dispatch_guard = self.native_dispatch_guard(binding);
+        let dispatch_guard =
+            self.native_dispatch_guard(binding, Some((tool_name, &expected_schema)));
         let outcome = match handle
             .call_bound_retaining_completion(
                 config,
@@ -7316,7 +7397,7 @@ args = ["\u0000"]
                     attempts: Arc::clone(&attempts),
                     failures_remaining: std::sync::atomic::AtomicUsize::new(failures),
                 }),
-                tools: Arc::new(std::sync::RwLock::new(Vec::new())),
+                tools: SharedToolCatalog::default(),
                 config: McpServerConfig::Stdio {
                     command: "unused".to_string(),
                     args: Vec::new(),
@@ -7415,7 +7496,7 @@ args = ["\u0000"]
         let server = McpServer {
             name: "fake".to_string(),
             transport: Arc::new(transport),
-            tools: Arc::new(std::sync::RwLock::new(Vec::new())),
+            tools: SharedToolCatalog::default(),
             config,
             tools_changed: Arc::new(AtomicBool::new(false)),
             session_reset: Arc::new(tokio::sync::Notify::new()),
@@ -7492,11 +7573,14 @@ args = ["\u0000"]
         let original = serde_json::json!({"type":"object"});
         let current = serde_json::json!({"type":"object","required":["new"]});
         let context = server.call_context();
-        *server.tools.write().unwrap() = vec![McpToolDef {
-            name: "report".into(),
-            description: String::new(),
-            input_schema: current.clone(),
-        }];
+        server.tools.write().unwrap().publish(
+            0,
+            &[McpToolDef {
+                name: "report".into(),
+                description: String::new(),
+                input_schema: current.clone(),
+            }],
+        );
         let error = context
             .call_tool_with_schema(
                 "report",
@@ -7539,11 +7623,14 @@ args = ["\u0000"]
         for replace_actor in [false, true] {
             let schema = serde_json::json!({"type":"object"});
             let (first, first_calls, _) = fake_server(vec![]);
-            *first.tools.write().unwrap() = vec![McpToolDef {
-                name: "post".into(),
-                description: String::new(),
-                input_schema: schema.clone(),
-            }];
+            first.tools.write().unwrap().publish(
+                0,
+                &[McpToolDef {
+                    name: "post".into(),
+                    description: String::new(),
+                    input_schema: schema.clone(),
+                }],
+            );
             let handle = server_handle(first);
             let manager = Arc::new(McpClientManager::new());
             manager
@@ -7554,11 +7641,14 @@ args = ["\u0000"]
             let binding = manager.bind_connection("fake").await.unwrap();
             let (replacement, replacement_calls, _) =
                 fake_server(vec![exchange(Ok(serde_json::json!({"content":[]})))]);
-            *replacement.tools.write().unwrap() = vec![McpToolDef {
-                name: "post".into(),
-                description: String::new(),
-                input_schema: schema.clone(),
-            }];
+            replacement.tools.write().unwrap().publish(
+                0,
+                &[McpToolDef {
+                    name: "post".into(),
+                    description: String::new(),
+                    input_schema: schema.clone(),
+                }],
+            );
             if replace_actor {
                 manager
                     .servers
@@ -7593,11 +7683,14 @@ args = ["\u0000"]
                 TransportError::Disconnected("response lost after write".into()),
             ))]);
             let schema = serde_json::json!({"type":"object"});
-            *server.tools.write().unwrap() = vec![McpToolDef {
-                name: name.into(),
-                description: String::new(),
-                input_schema: schema.clone(),
-            }];
+            server.tools.write().unwrap().publish(
+                0,
+                &[McpToolDef {
+                    name: name.into(),
+                    description: String::new(),
+                    input_schema: schema.clone(),
+                }],
+            );
             let manager = Arc::new(McpClientManager::new());
             let handle = server_handle(server);
             let epoch = handle.snapshot().epoch;
@@ -7641,11 +7734,14 @@ args = ["\u0000"]
                 invalidates_transport,
             );
             let schema = serde_json::json!({"type":"object"});
-            *server.tools.write().unwrap() = vec![McpToolDef {
-                name: "post".into(),
-                description: String::new(),
-                input_schema: schema.clone(),
-            }];
+            server.tools.write().unwrap().publish(
+                0,
+                &[McpToolDef {
+                    name: "post".into(),
+                    description: String::new(),
+                    input_schema: schema.clone(),
+                }],
+            );
             let handle = server_handle(server);
             let epoch = handle.snapshot().epoch;
             let manager = Arc::new(McpClientManager::new());
@@ -8152,6 +8248,49 @@ args = ["\u0000"]
             .await
             .expect("call_tool");
         assert!(server.tools_changed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn native_schema_requires_listing_after_latest_notification() {
+        let old = serde_json::json!({"type": "object"});
+        let new = serde_json::json!({"type": "object", "required": ["new"]});
+        let list = |schema: &Value| {
+            Ok(serde_json::json!({"tools": [{"name": "report", "inputSchema": schema}]}))
+        };
+        let changed =
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        let (server, _, _) = fake_server(vec![
+            exchange(list(&old)),
+            ScriptedExchange {
+                server_messages: vec![changed.clone()],
+                ..exchange(list(&old))
+            },
+            exchange(list(&new)),
+        ]);
+        let original_listing = server.list_tools().await.unwrap();
+        assert!(server.matches_current_schema("report", &old));
+        let sink = notification_sink(
+            &server.name,
+            &server.tools,
+            &server.tools_changed,
+            &server.session_reset,
+        );
+        sink.on_message(changed);
+        assert!(server.tools_changed.swap(false, Ordering::AcqRel));
+        assert!(!server.matches_current_schema("report", &old));
+        assert!(server.tools.read().unwrap().current().is_none());
+
+        // A second notification arrives before the refresh response is published.
+        server.list_tools().await.unwrap();
+        assert!(server.tools_changed.swap(false, Ordering::AcqRel));
+        assert!(!server.matches_current_schema("report", &old));
+        assert!(server.tools.read().unwrap().current().is_none());
+
+        server.list_tools().await.unwrap();
+        assert!(server.matches_current_schema("report", &new));
+        server.tools.write().unwrap().publish(0, &original_listing);
+        assert!(server.matches_current_schema("report", &new));
+        assert!(!server.matches_current_schema("report", &old));
     }
 
     fn http_none_config(url: &str) -> McpServerConfig {

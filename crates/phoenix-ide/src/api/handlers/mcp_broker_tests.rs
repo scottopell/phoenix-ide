@@ -292,6 +292,7 @@ struct FixtureTraffic {
     expired_list_session: AtomicUsize,
     metadata: AtomicUsize,
     step_up: AtomicBool,
+    step_up_issued: AtomicBool,
     anonymous_catalog: AtomicBool,
 }
 
@@ -389,7 +390,11 @@ async fn oauth_fixture(
                             .push(form["code_verifier"].clone());
                         match form["code"].as_str() {
                             CODE => (ACCESS, REFRESH),
-                            STEP_UP_CODE => (STEP_UP_ACCESS, STEP_UP_REFRESH),
+                            STEP_UP_CODE => {
+                                assert!(token_traffic.step_up.load(Ordering::Relaxed));
+                                assert!(!token_traffic.step_up_issued.swap(true, Ordering::AcqRel));
+                                (STEP_UP_ACCESS, STEP_UP_REFRESH)
+                            }
                             other => panic!("unexpected fixture authorization code: {other}"),
                         }
                     }
@@ -540,7 +545,7 @@ fn fixture_mcp(
         2 => Some(ROTATED_ACCESS),
         3 => Some(LIST_REFRESH_ACCESS),
         4 => Some(LIST_RETRY_ACCESS),
-        5 if traffic.step_up.load(Ordering::Relaxed) => Some(STEP_UP_ACCESS),
+        5 if traffic.step_up_issued.load(Ordering::Acquire) => Some(STEP_UP_ACCESS),
         5 => Some(STREAM_REFRESH_ACCESS),
         _ => None,
     };
@@ -987,6 +992,15 @@ async fn check_native_oauth_projection(home: &Path) {
     assert_eq!(traffic.calls.load(Ordering::Relaxed), 3);
 
     // The successful call delivered an in-band list change before its reply.
+    let posts_before_refresh = traffic.mcp_posts.load(Ordering::Relaxed);
+    assert!(!next_tool
+        .run(json!({}), crate::coordinator_extensions::tests::context())
+        .await
+        .is_success());
+    assert_eq!(
+        traffic.mcp_posts.load(Ordering::Relaxed),
+        posts_before_refresh
+    );
     let previous_lists = traffic.lists.load(Ordering::Relaxed);
     assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert_eq!(traffic.lists.load(Ordering::Relaxed), previous_lists + 1);
@@ -1416,6 +1430,11 @@ async fn check_native_oauth_projection(home: &Path) {
     let denied_status = fixture_native_status(&app).await;
     assert_eq!(denied_status["state"], "failed");
     assert!(denied_status["pending_oauth_url"].is_null());
+    assert_eq!(code_verifier.lock().unwrap().len(), 1);
+    assert_eq!(
+        refreshes.load(Ordering::Relaxed),
+        refreshes_before_cancellation
+    );
     assert_eq!(
         traffic.calls.load(Ordering::Relaxed),
         before_step_up_calls + 1
