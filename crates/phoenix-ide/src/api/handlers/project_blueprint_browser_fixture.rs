@@ -580,6 +580,230 @@ async fn assert_replaced_checkout_refused(
 }
 
 #[cfg(unix)]
+type RecoveryRoots = Vec<(
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)>;
+
+#[cfg(unix)]
+struct RecoveryCheckpoint {
+    project_id: String,
+    request_id: String,
+    job: phoenix_db::ProductCreationJobRecord,
+    roots: RecoveryRoots,
+    receipt: serde_json::Value,
+}
+
+#[cfg(unix)]
+struct RecoveryControl {
+    database_path: String,
+    checkpoint: tokio::sync::Mutex<Option<RecoveryCheckpoint>>,
+}
+
+#[cfg(unix)]
+async fn recovery_roots(
+    db: &phoenix_db::Database,
+    request_id: &str,
+) -> Result<RecoveryRoots, FixtureError> {
+    sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(request_id).fetch_all(db.pool()).await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+async fn accept_with_recovery(
+    State(state): State<AppState>,
+    axum::Extension(control): axum::Extension<std::sync::Arc<RecoveryControl>>,
+    Path(project_id): Path<String>,
+    Json(input): Json<MemberInput>,
+) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
+    let (published, existing): (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM product_creation_projects p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE p.project_id=?1 AND j.status='published'), (SELECT count(*) FROM product_creation_projects WHERE request_id=?2)")
+        .bind(&project_id).bind(&input.request_id).fetch_one(state.db.pool()).await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+    if published != 1 || existing != 0 {
+        return accept_member(State(state), Path(project_id), Json(input)).await;
+    }
+    let db = phoenix_db::Database::open(&control.database_path)
+        .await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+    let accepting = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    let request_id = input.request_id.clone();
+    let result = accept_member(
+        State(accepting.clone()),
+        Path(project_id.clone()),
+        Json(input),
+    )
+    .await?;
+    let job = db
+        .get_product_creation_job(&request_id)
+        .await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
+        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "accepted request disappeared"))?;
+    let roots = recovery_roots(&db, &request_id).await?;
+    let starts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_project_root_starts WHERE request_id=?1",
+    )
+    .bind(&request_id)
+    .fetch_one(db.pool())
+    .await
+    .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+    if job.status != "accepted"
+        || job.attempt_count != 0
+        || job.delivery_attempt_count != 0
+        || job.claim_worker_id.is_some()
+        || job.published_product_id.is_some()
+        || starts != 0
+        || roots.len() != 2
+        || roots[0].1 != "git_checkout"
+        || roots[1].1 != "directory"
+    {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "recovery cut is not an untouched mixed-root acceptance",
+        ));
+    }
+    let receipt = result.1 .0.clone();
+    drop(accepting);
+    db.pool().close().await;
+    let mut checkpoint = control.checkpoint.lock().await;
+    if checkpoint.is_some() {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "recovery checkpoint already exists",
+        ));
+    }
+    *checkpoint = Some(RecoveryCheckpoint {
+        project_id,
+        request_id,
+        job,
+        roots,
+        receipt,
+    });
+    Ok(result)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+async fn publish_with_recovery(
+    State(state): State<AppState>,
+    axum::Extension(control): axum::Extension<std::sync::Arc<RecoveryControl>>,
+    Path((project_id, request_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    let mut guard = control.checkpoint.lock().await;
+    if guard.as_ref().is_some_and(|checkpoint| {
+        checkpoint.project_id != project_id || checkpoint.request_id != request_id
+    }) {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "publication does not match recovery checkpoint",
+        ));
+    }
+    let checkpoint = guard.take();
+    drop(guard);
+    let Some(checkpoint) = checkpoint else {
+        let published: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_projects p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE p.project_id=?1 AND j.status='published'")
+            .bind(&project_id).fetch_one(state.db.pool()).await
+            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+        if published != 0 {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                "missing recovery checkpoint",
+            ));
+        }
+        return publish_exchange_member(State(state), Path((project_id, request_id))).await;
+    };
+    let db = phoenix_db::Database::open(&control.database_path)
+        .await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+    let reopened = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    let job = db
+        .get_product_creation_job(&request_id)
+        .await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
+        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "accepted request did not reopen"))?;
+    if job != checkpoint.job || recovery_roots(&db, &request_id).await? != checkpoint.roots {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "accepted job or capture changed across reopen",
+        ));
+    }
+    let replay = accept_member(
+        State(reopened.clone()),
+        Path(project_id.clone()),
+        Json(MemberInput {
+            request_id: request_id.clone(),
+        }),
+    )
+    .await?;
+    if replay.0 != StatusCode::ACCEPTED
+        || replay.1 .0 != checkpoint.receipt
+        || db
+            .get_product_creation_job(&request_id)
+            .await
+            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
+            != Some(checkpoint.job)
+        || recovery_roots(&db, &request_id).await? != checkpoint.roots
+    {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "replayed acceptance changed durable state",
+        ));
+    }
+    let published = publish_exchange_member(
+        State(reopened.clone()),
+        Path((project_id.clone(), request_id.clone())),
+    )
+    .await?;
+    let replay = accept_member(
+        State(reopened),
+        Path(project_id.clone()),
+        Json(MemberInput {
+            request_id: request_id.clone(),
+        }),
+    )
+    .await?;
+    if replay.0 != StatusCode::ACCEPTED
+        || ["id", "requestId", "status", "roots", "slug"]
+            .iter()
+            .any(|key| replay.1 .0[key] != published.0[key])
+    {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "published recovery replay changed the member",
+        ));
+    }
+    if recovery_roots(&db, &request_id).await? != checkpoint.roots {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "published recovery changed captured roots",
+        ));
+    }
+    let statuses: Vec<String> = sqlx::query_scalar("SELECT j.status FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id=j.request_id WHERE p.project_id=?1 ORDER BY j.status")
+        .bind(&project_id).fetch_all(db.pool()).await
+        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+    if statuses != ["accepted", "published", "published"] {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "recovery left unexpected pending or cancelled work",
+        ));
+    }
+    Ok(published)
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 async fn publish_exchange_member(
     State(state): State<AppState>,
@@ -1181,16 +1405,20 @@ async fn project_blueprint_real_browser() {
         .route("/api/test/projects/blueprints/{id}/archive", post(archive))
         .route(
             "/api/test/projects/blueprints/{id}/members",
-            get(list_members).post(accept_member),
+            get(list_members).post(accept_with_recovery),
         )
         .route(
             "/api/test/projects/blueprints/{id}/members/{request_id}/publish",
-            post(publish_exchange_member),
+            post(publish_with_recovery),
         )
         .route(
             "/api/test/projects/blueprints/runtime-state/{conversation_id}",
             get(exchange_member_runtime_state),
         )
+        .layer(axum::Extension(std::sync::Arc::new(RecoveryControl {
+            database_path: dbpath.to_string_lossy().into_owned(),
+            checkpoint: tokio::sync::Mutex::new(None),
+        })))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::api::auth::auth_middleware,
@@ -1431,7 +1659,6 @@ async fn project_blueprint_real_browser() {
         locations,
         vec![git.to_str().unwrap(), shared.to_str().unwrap()]
     );
-    // A distinct member loses its claim after the physical composition, before settlement.
     let lease_project = uuid::Uuid::new_v4().to_string();
     let lease_request = uuid::Uuid::new_v4().to_string();
     db.insert_project_blueprint(
