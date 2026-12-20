@@ -160,10 +160,12 @@ impl ParentKind {
 #[derive(Clone, Debug)]
 pub(crate) struct ExternalCompositionParent {
     path: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
     identity: String,
 }
 
 impl ExternalCompositionParent {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn observe(path: &std::path::Path) -> DbResult<Self> {
         let fd = open_directory_nofollow(path)?;
         require_private_fd(&fd)?;
@@ -176,16 +178,40 @@ impl ExternalCompositionParent {
         }
         Ok(Self {
             path: path.to_owned(),
+            #[cfg(target_os = "linux")]
             identity,
         })
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     fn open(&self, targets: &[std::path::PathBuf]) -> DbResult<std::os::fd::OwnedFd> {
+        self.open_with_relationship(
+            targets,
+            crate::project_root_observation::physical_relationship,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_with_relationship(
+        &self,
+        targets: &[std::path::PathBuf],
+        relationship: impl Fn(
+            &std::path::Path,
+            &std::path::Path,
+        ) -> Result<Option<&'static str>, String>,
+    ) -> DbResult<std::os::fd::OwnedFd> {
         for target in targets {
             if self.path.starts_with(target) || target.starts_with(&self.path) {
                 return Err(DbError::Serialization(
                     "external parent overlaps a supplied root".into(),
                 ));
+            }
+            if let Some(reason) =
+                relationship(&self.path, target).map_err(DbError::Serialization)?
+            {
+                return Err(DbError::Serialization(format!(
+                    "external parent overlaps a Project root: {reason}"
+                )));
             }
         }
         let fd = open_directory_nofollow(&self.path)?;
@@ -198,6 +224,20 @@ impl ExternalCompositionParent {
             return Err(DbError::Serialization("external parent changed".into()));
         }
         Ok(fd)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_with_relationship(
+        &self,
+        _targets: &[std::path::PathBuf],
+        _relationship: impl Fn(
+            &std::path::Path,
+            &std::path::Path,
+        ) -> Result<Option<&'static str>, String>,
+    ) -> DbResult<std::os::fd::OwnedFd> {
+        Err(DbError::Serialization(
+            "external composition physical separation unavailable on this platform".into(),
+        ))
     }
 }
 
@@ -277,6 +317,27 @@ fn open_authorized_parent(
     kind: ParentKind,
     external: Option<&ExternalCompositionParent>,
 ) -> DbResult<std::os::fd::OwnedFd> {
+    open_authorized_parent_with_relationship(
+        parent,
+        source,
+        source_identity,
+        targets,
+        kind,
+        external,
+        crate::project_root_observation::physical_relationship,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_authorized_parent_with_relationship(
+    parent: &std::path::Path,
+    source: &str,
+    source_identity: &str,
+    targets: &[std::path::PathBuf],
+    kind: ParentKind,
+    external: Option<&ExternalCompositionParent>,
+    relationship: impl Fn(&std::path::Path, &std::path::Path) -> Result<Option<&'static str>, String>,
+) -> DbResult<std::os::fd::OwnedFd> {
     match kind {
         ParentKind::Managed => {
             if parent != std::path::Path::new(source).join(".phoenix/compositions") {
@@ -295,7 +356,7 @@ fn open_authorized_parent(
             }
             let mut roots = targets.to_vec();
             roots.push(std::path::PathBuf::from(source));
-            authority.open(&roots)
+            authority.open_with_relationship(&roots, relationship)
         }
     }
 }
@@ -1125,14 +1186,130 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn external_parent_admission_and_revalidation_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let authority = ExternalCompositionParent::observe(&parent).unwrap();
+        let sentinel = parent.join("sentinel");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+        let error = authority
+            .open_with_relationship(&[], |_, _| Ok(None))
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("physical separation unavailable"));
+        let error = open_authorized_parent_with_relationship(
+            &parent,
+            parent.to_str().unwrap(),
+            "unused",
+            &[],
+            ParentKind::External,
+            Some(&authority),
+            |_, _| Ok(None),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("physical separation unavailable"));
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"untouched");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_parent_rejects_mount_alias_for_each_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let parent = root.join("parent");
+        let source = root.join("source");
+        let first = root.join("first");
+        let second = root.join("second");
+        for path in [&parent, &source, &first, &second] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let authority = ExternalCompositionParent::observe(&parent).unwrap();
+        let roots = [&source, &first, &second];
+        let mountinfo = |alias: Option<usize>| {
+            let mut data = format!(
+                "1 0 8:1 / / rw - ext4 x rw\n2 1 8:2 / {} rw - ext4 x rw\n",
+                parent.display()
+            );
+            for (i, path) in roots.iter().enumerate() {
+                let (device, mount_root) = if alias == Some(i) {
+                    (2, "/sub")
+                } else {
+                    (i + 3, "/")
+                };
+                data.push_str(&format!(
+                    "{} 1 8:{device} {mount_root} {} rw - ext4 x rw\n",
+                    i + 3,
+                    path.display()
+                ));
+            }
+            data
+        };
+        let check = |data: &str| {
+            open_authorized_parent_with_relationship(
+                &parent,
+                source.to_str().unwrap(),
+                "unused",
+                &[first.clone(), second.clone()],
+                ParentKind::External,
+                Some(&authority),
+                |a, b| {
+                    crate::project_root_observation::physical_relationship_with_mountinfo(
+                        a,
+                        b,
+                        data.as_bytes(),
+                    )
+                },
+            )
+        };
+        assert!(check(&mountinfo(None)).is_ok());
+        for i in 0..3 {
+            assert!(
+                check(&mountinfo(Some(i))).is_err(),
+                "overlap with root {i} must be refused"
+            );
+        }
+        assert!(check("invalid mount record\n").is_err());
+        for rejected in roots {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let result = open_authorized_parent_with_relationship(
+                &parent,
+                source.to_str().unwrap(),
+                "unused",
+                &[first.clone(), second.clone()],
+                ParentKind::External,
+                Some(&authority),
+                |actual_parent, actual_root| {
+                    assert_eq!(actual_parent, parent);
+                    seen.borrow_mut().push(actual_root.to_path_buf());
+                    if actual_root == rejected {
+                        Ok(Some("synthetic overlap"))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            );
+            assert!(result.is_err(), "each supplied root must be checked");
+            assert!(seen.borrow().iter().any(|path| path == rejected));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn external_parent_rejects_overlap_and_replacement() {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let parent = root.join("parent");
         let target = root.join("target");
         std::fs::create_dir(&parent).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir(&target).unwrap();
         let authority = ExternalCompositionParent::observe(&parent).unwrap();
@@ -1148,6 +1325,7 @@ mod tests {
         assert!(std::fs::read(parent.join("sentinel")).unwrap() == b"untouched");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn external_composition_is_created_and_revalidated_outside_roots() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1250,6 +1428,7 @@ mod tests {
         assert!(!shared.join(".phoenix").exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn external_occupied_destination_is_not_adopted() {
         let tmp = tempfile::tempdir().unwrap();

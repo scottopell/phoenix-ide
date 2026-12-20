@@ -1845,7 +1845,7 @@ fn project_fixture_router(
         .fallback_service(production)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn external_parent_linked_checkout_full_lifecycle() {
@@ -1935,7 +1935,7 @@ async fn external_parent_linked_checkout_full_lifecycle() {
     )
     .await
     .unwrap();
-    accept_member(
+    let (status, Json(_receipt)) = accept_member(
         State(state.clone()),
         Path(project.clone()),
         Json(MemberInput {
@@ -1944,6 +1944,7 @@ async fn external_parent_linked_checkout_full_lifecycle() {
     )
     .await
     .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
     assert!(!supplied.join(".phoenix").exists());
     assert!(!shared.join(".phoenix").exists());
     let Json(receipt) = publish_exchange_member_with_parents(
@@ -2033,7 +2034,7 @@ async fn project_blueprint_real_browser() {
     use phoenix_db::{ConvMode, ConvState, Conversation, ProductCreationPublishInput};
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
@@ -2128,12 +2129,6 @@ async fn project_blueprint_real_browser() {
         .output()
         .unwrap();
     assert!(before.status.success());
-    let external_parent = temp.path().join("external-compositions");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&external_parent)
-        .unwrap();
-    let external_parent = std::fs::canonicalize(external_parent).unwrap();
     let dbpath = temp.path().join("fixture.db");
     let db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
         .await
@@ -2294,8 +2289,6 @@ async fn project_blueprint_real_browser() {
 
     let db = phoenix_db::Database::open(dbpath.to_str().unwrap())
         .await
-        .unwrap()
-        .with_qualification_composition_parent(&external_parent)
         .unwrap();
     assert_unclaimed_cut(&db, &request_id).await;
     assert_eq!(
@@ -2840,7 +2833,6 @@ async fn project_blueprint_real_browser() {
         common_dir,
     };
     let parents = FixtureParents {
-        private_path: git.join(".phoenix"),
         private: fixture_dir_identity(&git.join(".phoenix")).unwrap(),
         worktrees: fixture_dir_identity(&git.join(".phoenix/worktrees")).unwrap(),
     };
@@ -3281,18 +3273,12 @@ async fn project_blueprint_real_browser() {
     std::fs::set_permissions(git.join(".phoenix"), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::set_permissions(&compositions, std::fs::Permissions::from_mode(0o700)).unwrap();
     let composed = compositions.join(&product_id);
-    let external_composed = external_parent.join(&product_id);
     let original_claim = replacement_claim.claim.clone();
     assert!(db
         .prepare_project_workspace(request_id, &claimed.claim, &composed)
         .await
         .is_err());
     assert!(!composed.exists());
-    assert!(db
-        .prepare_project_workspace(request_id, &claimed.claim, &external_composed)
-        .await
-        .is_err());
-    assert!(!external_composed.exists());
     let displaced_source_before = git.with_file_name("saved-source-before-preparation");
     std::fs::rename(&git, &displaced_source_before).unwrap();
     std::fs::create_dir(&git).unwrap();
@@ -3301,11 +3287,6 @@ async fn project_blueprint_real_browser() {
         .prepare_project_workspace(request_id, &original_claim, &composed)
         .await
         .is_err());
-    assert!(db
-        .prepare_project_workspace(request_id, &original_claim, &external_composed)
-        .await
-        .is_err());
-    assert!(!external_composed.exists());
     assert_eq!(std::fs::read(git.join("sentinel")).unwrap(), b"untouched");
     assert!(!composed.exists());
     std::fs::remove_file(git.join("sentinel")).unwrap();
@@ -3319,11 +3300,6 @@ async fn project_blueprint_real_browser() {
         .prepare_project_workspace(request_id, &original_claim, &composed)
         .await
         .is_err());
-    assert!(db
-        .prepare_project_workspace(request_id, &original_claim, &external_composed)
-        .await
-        .is_err());
-    assert!(!external_composed.exists());
     assert!(!composed.exists());
     sqlx::query("UPDATE product_creation_project_roots SET directory_identity=?2 WHERE request_id=?1 AND ordinal=1")
         .bind(request_id).bind(&shared_identity).execute(db.pool()).await.unwrap();
@@ -3335,11 +3311,6 @@ async fn project_blueprint_real_browser() {
         .prepare_project_workspace(request_id, &original_claim, &composed)
         .await
         .is_err());
-    assert!(db
-        .prepare_project_workspace(request_id, &original_claim, &external_composed)
-        .await
-        .is_err());
-    assert!(!external_composed.exists());
     assert!(!composed.exists());
     assert_eq!(
         std::fs::read(replacement.join("sentinel")).unwrap(),
@@ -3362,13 +3333,6 @@ async fn project_blueprint_real_browser() {
         .unwrap_err()
         .to_string()
         .contains("managed checkout HEAD changed"));
-    assert!(db
-        .prepare_project_workspace(request_id, &original_claim, &external_composed)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("managed checkout HEAD changed"));
-    assert!(!external_composed.exists());
     assert!(!composed.exists());
     assert!(phoenix_core::git::test_command(&[])
         .args(["checkout", "--detach", "-q", "main"])
@@ -3382,13 +3346,6 @@ async fn project_blueprint_real_browser() {
         .unwrap_err()
         .to_string()
         .contains("managed checkout HEAD changed"));
-    assert!(db
-        .prepare_project_workspace(request_id, &original_claim, &external_composed)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("managed checkout HEAD changed"));
-    assert!(!external_composed.exists());
     assert!(!composed.exists());
     assert!(phoenix_core::git::test_command(&[])
         .args(["checkout", "--detach", "-q", &saved_pin])
@@ -3396,15 +3353,9 @@ async fn project_blueprint_real_browser() {
         .status()
         .unwrap()
         .success());
-    let original_managed_composition = composed;
-    let composed = external_parent.join(&product_id);
-    assert!(!replacement.join(".phoenix").exists());
-    assert!(!original_managed_composition.exists());
     db.prepare_project_workspace(request_id, &original_claim, &composed)
         .await
         .unwrap();
-    assert!(!replacement.join(".phoenix").exists());
-    assert!(!original_managed_composition.exists());
     assert_eq!(
         db.read_prepared_project_workspace(request_id, &original_claim)
             .await
@@ -3735,15 +3686,8 @@ async fn project_blueprint_real_browser() {
     db.pool().close().await;
     drop(reopened);
     drop(db);
-    let restarted_without_authority = phoenix_db::Database::open(dbpath.to_str().unwrap())
+    let restarted = phoenix_db::Database::open(dbpath.to_str().unwrap())
         .await
-        .unwrap();
-    assert!(restarted_without_authority
-        .read_prepared_project_workspace(&original_request_id, &original_claim)
-        .await
-        .is_err());
-    let restarted = restarted_without_authority
-        .with_qualification_composition_parent(&external_parent)
         .unwrap();
     let physical_count: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?1")
         .bind(&original_request_id).fetch_one(restarted.pool()).await.unwrap();
@@ -4113,8 +4057,6 @@ async fn project_blueprint_real_browser() {
     .unwrap();
     let verified = phoenix_db::Database::open(dbpath.to_str().unwrap())
         .await
-        .unwrap()
-        .with_qualification_composition_parent(&external_parent)
         .unwrap();
     let resolver = crate::api::global_read::GlobalReadService::new(
         verified.clone(),
