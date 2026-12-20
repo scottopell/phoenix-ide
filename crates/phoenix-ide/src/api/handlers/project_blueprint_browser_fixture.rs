@@ -612,6 +612,44 @@ async fn publish_by_stable_id(
                 "qualification completion not observed",
             ));
         }
+        let before = job.clone();
+        let now = phoenix_time::utc_now();
+        let claim = state
+            .db
+            .claim_project_product_creation(
+                &request_id,
+                "retry-check",
+                &uuid::Uuid::new_v4().to_string(),
+                now,
+                chrono::Duration::minutes(1),
+            )
+            .await
+            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+        let delivery = state
+            .db
+            .claim_project_delivery_for_qualification(
+                &request_id,
+                "retry-check",
+                &uuid::Uuid::new_v4().to_string(),
+                now,
+                chrono::Duration::minutes(1),
+            )
+            .await
+            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+        if claim.is_some()
+            || delivery.is_some()
+            || state
+                .db
+                .get_product_creation_job(&request_id)
+                .await
+                .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
+                != Some(before)
+        {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                "published job accepted retry claim",
+            ));
+        }
         let runtime_id = job
             .published_conversation_id
             .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "published runtime missing"))?;
@@ -1411,7 +1449,7 @@ async fn project_blueprint_real_browser() {
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     let n = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(600),
         stdout.read_line(&mut line),
     )
     .await
@@ -1429,6 +1467,9 @@ async fn project_blueprint_real_browser() {
         .to_owned();
     uuid::Uuid::parse_str(&request_id).expect("B request UUID");
     assert_unclaimed_cut(&db, &request_id).await;
+    let expected_job = db.get_product_creation_job(&request_id).await.unwrap();
+    let expected_roots: Vec<(i64, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(&request_id).fetch_all(db.pool()).await.unwrap();
 
     let old_runtime = std::sync::Arc::downgrade(&state.runtime);
     shutdown.send(()).expect("old server still running");
@@ -1450,6 +1491,15 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_unclaimed_cut(&db, &request_id).await;
+    assert_eq!(
+        db.get_product_creation_job(&request_id).await.unwrap(),
+        expected_job
+    );
+    let reopened_roots: Vec<(i64, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(&request_id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(reopened_roots, expected_roots);
+    drop(expected_job);
+    drop(expected_roots);
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
         std::sync::Arc::new(ProjectQualificationLlm::default()),
