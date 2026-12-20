@@ -679,11 +679,21 @@ async fn fixture_handshake_error(Json(message): Json<Value>) -> Response {
 }
 
 #[derive(Clone, Default)]
-struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+struct CapturedLogs {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    reload_waiting: Arc<tokio::sync::Notify>,
+}
 
 impl std::io::Write for CapturedLogs {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        const RELOAD_WAIT_TARGET: &[u8] = br#""target":"phoenix_mcp::reload_slot_wait""#;
+        self.bytes.lock().unwrap().extend_from_slice(bytes);
+        if bytes
+            .windows(RELOAD_WAIT_TARGET.len())
+            .any(|window| window == RELOAD_WAIT_TARGET)
+        {
+            self.reload_waiting.notify_waiters();
+        }
         Ok(bytes.len())
     }
 
@@ -930,18 +940,21 @@ async fn check_native_oauth_projection(home: &Path) {
         .remove(NATIVE_SLOT)
         .unwrap();
     assert!(ordinary_config != original_config);
-    let reload = manager.reload();
-    tokio::pin!(reload);
-    assert!(futures::poll!(&mut reload).is_pending());
-    assert_eq!(
-        manager.connected_config(NATIVE_SLOT).await,
-        Some(original_config)
-    );
-    let predecessor = db.get_mcp_oauth_token(NATIVE_SLOT).await.unwrap().unwrap();
-    assert_eq!(predecessor.grant_id, grant);
-    assert!(predecessor.token.refresh_token.as_deref() == Some(INITIAL_STREAM_REFRESH));
-    traffic.release_bound_refresh.notify_one();
-    let reloaded = reload.await.unwrap();
+    let reload_waiting = logs.reload_waiting.notified();
+    let (reloaded, ()) = tokio::join!(Box::pin(manager.reload()), async {
+        phoenix_time::timer::timeout(Duration::from_secs(3), reload_waiting)
+            .await
+            .expect("reload must reach the mutation lock while refresh is held");
+        assert_eq!(
+            manager.connected_config(NATIVE_SLOT).await,
+            Some(original_config)
+        );
+        let predecessor = db.get_mcp_oauth_token(NATIVE_SLOT).await.unwrap().unwrap();
+        assert_eq!(predecessor.grant_id, grant);
+        assert!(predecessor.token.refresh_token.as_deref() == Some(INITIAL_STREAM_REFRESH));
+        traffic.release_bound_refresh.notify_one();
+    });
+    let reloaded = reloaded.unwrap();
     assert_eq!(reloaded.restarted, [NATIVE_SLOT]);
     assert!(reloaded.failed.is_empty());
     manager.wait_for_servers_settled().await;
@@ -1567,7 +1580,7 @@ async fn check_native_oauth_projection(home: &Path) {
     manager.shutdown().await;
     server.abort();
 
-    let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let log = String::from_utf8(logs.bytes.lock().unwrap().clone()).unwrap();
     assert!(log.contains(r#""http.route":"/api/mcp/status""#));
     assert!(
         log.lines()

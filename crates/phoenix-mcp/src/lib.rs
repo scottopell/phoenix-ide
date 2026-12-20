@@ -5682,7 +5682,17 @@ impl McpClientManager {
         for (name, config) in desired {
             let native = native_slots.contains(&name);
             let gate = self.oauth.mutation_gate(&name);
-            let mutations = gate.lock().await;
+            let mutations = match gate.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    tracing::debug!(
+                        target: "phoenix_mcp::reload_slot_wait",
+                        server = %name,
+                        "MCP reload waiting for slot mutation"
+                    );
+                    gate.lock().await
+                }
+            };
             if let Err(error) = self.oauth.store().cancel_removal(&name).await {
                 if !self.servers.read().await.contains_key(&name) {
                     self.removal_errors
