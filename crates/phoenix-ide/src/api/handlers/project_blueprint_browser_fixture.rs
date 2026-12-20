@@ -1406,6 +1406,34 @@ async fn edit_published_member_owned(
         .ok_or_else(|| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, "missing edit history"))?;
     phase_marker.store(11, std::sync::atomic::Ordering::SeqCst);
     if appended.len() != 4 {
+        let kinds: Vec<_> = appended
+            .iter()
+            .take(12)
+            .map(|message| match message.message_type {
+                MessageType::User => "user",
+                MessageType::Agent => "agent",
+                MessageType::Tool => "tool",
+                MessageType::System
+                    if message
+                        .display_data
+                        .as_ref()
+                        .and_then(|value| value.get("hidden"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true) =>
+                {
+                    "system-hidden"
+                }
+                MessageType::System => "system-visible",
+                MessageType::Error => "error",
+                MessageType::Continuation => "continuation",
+                MessageType::Skill => "skill",
+            })
+            .collect();
+        let mut ids = std::collections::HashSet::new();
+        let duplicate_ids = messages
+            .iter()
+            .any(|message| !ids.insert(&message.message_id));
+        eprintln!("qualification synthetic history kinds={kinds:?}; suffix_exceeds_12={}; duplicate_ids={duplicate_ids}", appended.len() > 12);
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unexpected history count",
