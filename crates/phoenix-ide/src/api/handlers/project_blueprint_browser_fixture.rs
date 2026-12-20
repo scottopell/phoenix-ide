@@ -1272,7 +1272,10 @@ async fn edit_published_member_owned(
         link: link.clone(),
         saved: saved.clone(),
     };
-    std::os::unix::fs::symlink("1-shared", &link).map_err(|e| internal(&e))?;
+    if let Err(error) = std::os::unix::fs::symlink("1-shared", &link) {
+        std::fs::rename(&saved, &link).map_err(|e| internal(&e))?;
+        return Err(internal(&error));
+    }
     phase_marker.store(3, std::sync::atomic::Ordering::SeqCst);
     let refused = Box::pin(
         isolated
@@ -1291,6 +1294,7 @@ async fn edit_published_member_owned(
             if let Err(error) = private.cancel_bounded().await {
                 return Err(fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error));
             }
+            restore.restore().map_err(|e| internal(&e))?;
             return Err(fixture_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "replaced root admitted",
@@ -1298,6 +1302,7 @@ async fn edit_published_member_owned(
         }
         Err(error) => {
             phase_marker.store(6, std::sync::atomic::Ordering::SeqCst);
+            restore.restore().map_err(|e| internal(&e))?;
             return Err(fixture_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("unexpected identity rejection: {error}"),
@@ -1421,9 +1426,9 @@ async fn edit_published_member_owned(
                         .and_then(serde_json::Value::as_bool)
                         == Some(true) =>
                 {
-                    "system-hidden"
+                    "system-hidden-marker"
                 }
-                MessageType::System => "system-visible",
+                MessageType::System => "system-no-hidden-marker",
                 MessageType::Error => "error",
                 MessageType::Continuation => "continuation",
                 MessageType::Skill => "skill",

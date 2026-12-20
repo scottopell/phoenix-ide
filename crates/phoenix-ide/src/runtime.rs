@@ -8246,7 +8246,8 @@ impl RuntimeManager {
         } else {
             drop(guard);
             return match phoenix_time::timer::timeout(std::time::Duration::from_secs(60), finished).await {
-                Ok(_) => Err("qualification materialization timed out".to_string()),
+                Ok(Ok(())) => Err("qualification materialization timed out".to_string()),
+                Ok(Err(_)) => Err("qualification materialization timed out; cleanup failed: completion signal dropped".to_string()),
                 Err(_) => Err("qualification materialization timed out; cleanup failed: cancellation timed out".to_string()),
             };
         };
