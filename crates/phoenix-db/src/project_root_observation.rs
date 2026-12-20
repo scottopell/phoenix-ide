@@ -319,7 +319,30 @@ pub fn validate_blueprint(
 }
 
 #[cfg(unix)]
-fn physical_relationship(first: &Path, second: &Path) -> Result<Option<&'static str>, String> {
+pub(crate) fn physical_relationship(
+    first: &Path,
+    second: &Path,
+) -> Result<Option<&'static str>, String> {
+    #[cfg(target_os = "linux")]
+    check_mount_relationship(first, second)?;
+    physical_identity_relationship(first, second)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn physical_relationship_with_mountinfo(
+    first: &Path,
+    second: &Path,
+    mountinfo: &[u8],
+) -> Result<Option<&'static str>, String> {
+    check_mountinfo(mountinfo, first, second)?;
+    physical_identity_relationship(first, second)
+}
+
+#[cfg(unix)]
+fn physical_identity_relationship(
+    first: &Path,
+    second: &Path,
+) -> Result<Option<&'static str>, String> {
     use std::os::unix::fs::MetadataExt;
     fn identity(path: &Path) -> Result<(u64, u64), String> {
         let metadata = std::fs::metadata(path).map_err(|e| {
@@ -333,8 +356,6 @@ fn physical_relationship(first: &Path, second: &Path) -> Result<Option<&'static 
         }
         Ok((metadata.dev(), metadata.ino()))
     }
-    #[cfg(target_os = "linux")]
-    check_mount_relationship(first, second)?;
     let a = identity(first)?;
     let b = identity(second)?;
     if a == b {

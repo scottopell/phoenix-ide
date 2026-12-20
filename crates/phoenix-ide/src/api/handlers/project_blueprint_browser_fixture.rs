@@ -471,17 +471,15 @@ fn fixture_dir_identity(path: &std::path::Path) -> Result<String, String> {
 
 #[cfg(unix)]
 struct FixtureParents {
+    private_path: std::path::PathBuf,
     private: String,
     worktrees: String,
 }
 
 #[cfg(unix)]
-fn verify_fixture_parents(
-    source: &std::path::Path,
-    parents: &FixtureParents,
-) -> Result<(), String> {
-    if fixture_dir_identity(&source.join(".phoenix"))? != parents.private
-        || fixture_dir_identity(&source.join(".phoenix/worktrees"))? != parents.worktrees
+fn verify_fixture_parents(parents: &FixtureParents) -> Result<(), String> {
+    if fixture_dir_identity(&parents.private_path)? != parents.private
+        || fixture_dir_identity(&parents.private_path.join("worktrees"))? != parents.worktrees
     {
         return Err("fixture parent identity changed".into());
     }
@@ -499,12 +497,12 @@ fn fixture_materialize(
 ) -> Result<FixturePhysicalEvidence, String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let parent = source.join(".phoenix/worktrees");
+    let parent = parents.private_path.join("worktrees");
     if destination.parent() != Some(parent.as_path()) {
         return Err("destination outside fixture-private directory".into());
     }
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
-    verify_fixture_parents(source, parents)?;
+    verify_fixture_parents(parents)?;
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(destination)
@@ -512,7 +510,7 @@ fn fixture_materialize(
     let created = std::fs::metadata(destination).map_err(|e| e.to_string())?;
     let created_identity = format!("{}:{}", created.dev(), created.ino());
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
-    verify_fixture_parents(source, parents)?;
+    verify_fixture_parents(parents)?;
     if fixture_dir_identity(destination)? != created_identity {
         return Err("destination identity changed".into());
     }
@@ -530,7 +528,7 @@ fn fixture_materialize(
         ));
     }
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
-    verify_fixture_parents(source, parents)?;
+    verify_fixture_parents(parents)?;
     let identity = crate::project_root_observation::checkout_identity(destination)?;
     if identity.checkout != created_identity || identity.common_dir != expected.common_dir {
         return Err("common repository changed".into());
@@ -584,7 +582,7 @@ fn fixture_materialize(
         .and_then(|dir| dir.sync_all())
         .map_err(|e| e.to_string())?;
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
-    verify_fixture_parents(source, parents)?;
+    verify_fixture_parents(parents)?;
     if crate::project_root_observation::checkout_identity(destination)? != identity
         || phoenix_core::git::observe_linked_worktree_fingerprint(destination).as_deref()
             != Some(&registration)
@@ -797,7 +795,18 @@ async fn publish_exchange_member(
     State(state): State<AppState>,
     Path((project_id, request_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
-    let claimed = prepare_exchange_member(&state, &project_id, &request_id)
+    publish_exchange_member_with_parents(state, project_id, request_id, None).await
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+async fn publish_exchange_member_with_parents(
+    state: AppState,
+    project_id: String,
+    request_id: String,
+    external: Option<(&std::path::Path, &std::path::Path)>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    let claimed = prepare_exchange_member_with_parents(&state, &project_id, &request_id, external)
         .await
         .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
     let direct = phoenix_db::list_write::query("UPDATE product_creation_jobs SET status = 'published', claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = NULL, provisioning_stage = 'finalize_publication', stage_updated_at_unix_micros = ?1 WHERE request_id = ?2")
@@ -1601,10 +1610,11 @@ async fn exchange_member_runtime_state(
 
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
-async fn prepare_exchange_member(
+async fn prepare_exchange_member_with_parents(
     state: &AppState,
     project_id: &str,
     request_id: &str,
+    external: Option<(&std::path::Path, &std::path::Path)>,
 ) -> Result<phoenix_db::ClaimedProductCreationJob, String> {
     use phoenix_core::domain::llm_types::ServiceTier;
     use phoenix_core::domain::product_creation::ProductCreationProvisioningStage as Stage;
@@ -1641,9 +1651,13 @@ async fn prepare_exchange_member(
         git_dir,
         common_dir,
     };
+    let private_path = external
+        .map(|(private, _)| private.to_path_buf())
+        .unwrap_or_else(|| source.join(".phoenix"));
     let parents = FixtureParents {
-        private: fixture_dir_identity(&source.join(".phoenix"))?,
-        worktrees: fixture_dir_identity(&source.join(".phoenix/worktrees"))?,
+        private: fixture_dir_identity(&private_path)?,
+        worktrees: fixture_dir_identity(&private_path.join("worktrees"))?,
+        private_path,
     };
     let effect = uuid::Uuid::new_v4().to_string();
     let owner = uuid::Uuid::new_v4().to_string();
@@ -1676,7 +1690,9 @@ async fn prepare_exchange_member(
     {
         return Err("Project checkout effect was not settled".into());
     }
-    let parent = source.join(".phoenix/compositions");
+    let parent = external
+        .map(|(_, composition)| composition.to_path_buf())
+        .unwrap_or_else(|| source.join(".phoenix/compositions"));
     match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
         Ok(()) => (),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
@@ -1827,6 +1843,184 @@ fn project_fixture_router(
             tower_http::services::ServeDir::new(workspace.join("ui/dist/assets")),
         )
         .fallback_service(production)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn external_parent_linked_checkout_full_lifecycle() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let mut temp = QualificationTemp {
+        dir: Some(tempfile::tempdir().unwrap()),
+        safe_to_remove: false,
+    };
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let owner = root.join("owner");
+    let supplied = root.join("supplied-git");
+    let shared = root.join("supplied-shared");
+    let composition = root.join("composition");
+    std::fs::create_dir(&owner).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("keep"), "shared-content").unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["init", "-q", "-b", "main"])
+        .arg(&owner)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(owner.join("keep"), "git-content").unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["add", "keep"])
+        .current_dir(&owner)
+        .status()
+        .unwrap()
+        .success());
+    assert!(phoenix_core::git::test_command(&[])
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial"
+        ])
+        .current_dir(&owner)
+        .status()
+        .unwrap()
+        .success());
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["worktree", "add", "--detach"])
+        .arg(&supplied)
+        .arg("HEAD")
+        .current_dir(&owner)
+        .status()
+        .unwrap()
+        .success());
+    let supplied_identity = crate::project_root_observation::checkout_identity(&supplied).unwrap();
+    for path in [
+        owner.join(".phoenix"),
+        owner.join(".phoenix/worktrees"),
+        composition.clone(),
+    ] {
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let dbpath = root.join("fixture.db");
+    let db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_qualification_composition_parent(&composition)
+        .unwrap();
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    let project = uuid::Uuid::new_v4().to_string();
+    let request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(
+        &project,
+        "external parent",
+        &[
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: supplied.to_str().unwrap().into(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared.to_str().unwrap().into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let (status, Json(_receipt)) = accept_member(
+        State(state.clone()),
+        Path(project.clone()),
+        Json(MemberInput {
+            request_id: request.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(!supplied.join(".phoenix").exists());
+    assert!(!shared.join(".phoenix").exists());
+    let Json(receipt) = publish_exchange_member_with_parents(
+        state.clone(),
+        project,
+        request.clone(),
+        Some((&owner.join(".phoenix"), &composition)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["status"], "published");
+    let (reservation, status, destination, kind): (String, String, String, String) = sqlx::query_as(
+        "SELECT r.resource_identity, r.status, p.destination, p.parent_kind FROM project_workspace_preparations p JOIN product_creation_resource_reservations r ON r.id=p.reservation_id WHERE p.request_id=?1"
+    ).bind(&request).fetch_one(db.pool()).await.unwrap();
+    let product: String = sqlx::query_scalar(
+        "SELECT product_conversation_id FROM product_creation_jobs WHERE request_id=?1",
+    )
+    .bind(&request)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        std::path::Path::new(&reservation),
+        owner
+            .join(".phoenix/worktrees")
+            .join(format!("{product}-project-root-0"))
+    );
+    assert_eq!(status, "present");
+    assert_eq!(kind, "external");
+    assert_eq!(
+        std::path::Path::new(&destination),
+        composition.join(&product)
+    );
+    assert_eq!(
+        db.verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap(),
+        destination
+    );
+    assert_eq!(
+        crate::project_root_observation::checkout_identity(&supplied).unwrap(),
+        supplied_identity
+    );
+    assert_eq!(
+        std::fs::read_to_string(supplied.join("keep")).unwrap(),
+        "git-content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.join("keep")).unwrap(),
+        "shared-content"
+    );
+    assert!(!supplied.join(".phoenix").exists());
+    assert!(!shared.join(".phoenix").exists());
+    drop(state);
+    db.pool().close().await;
+    drop(db);
+    let reopened = phoenix_db::Database::open(dbpath.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(reopened
+        .verify_published_project_workspace_for_qualification(&request)
+        .await
+        .is_err());
+    let reopened = reopened
+        .with_qualification_composition_parent(&composition)
+        .unwrap();
+    assert_eq!(
+        reopened
+            .verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap(),
+        destination
+    );
+    reopened.pool().close().await;
+    drop(reopened);
+    temp.safe_to_remove = true;
 }
 
 #[cfg(unix)]
@@ -2551,9 +2745,10 @@ async fn project_blueprint_real_browser() {
     )
     .await
     .unwrap();
-    let cancel_claim = prepare_exchange_member(&state, &lease_project, &cancelled_exchange)
-        .await
-        .unwrap();
+    let cancel_claim =
+        prepare_exchange_member_with_parents(&state, &lease_project, &cancelled_exchange, None)
+            .await
+            .unwrap();
     let cancel_gate = std::sync::Arc::new(QualificationGate::default());
     let cancel_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
@@ -2640,6 +2835,7 @@ async fn project_blueprint_real_browser() {
     let parents = FixtureParents {
         private: fixture_dir_identity(&git.join(".phoenix")).unwrap(),
         worktrees: fixture_dir_identity(&git.join(".phoenix/worktrees")).unwrap(),
+        private_path: git.join(".phoenix"),
     };
     assert!(db
         .admit_project_creation_effect(&lease_request, 0, &lease_claim.claim, "lease-effect")

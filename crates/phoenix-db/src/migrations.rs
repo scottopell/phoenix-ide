@@ -1194,6 +1194,12 @@ const MIGRATIONS: &[Migration] = &[
                   OR (refresh_client_id IS NOT NULL AND refresh_issuer IS NOT NULL AND refresh_endpoint IS NOT NULL)
               );",
     },
+    Migration {
+        version: 223,
+        name: "project_workspace_parent_authority",
+        sql: r"ALTER TABLE project_workspace_preparations ADD COLUMN parent_kind TEXT NOT NULL DEFAULT 'managed' CHECK(parent_kind IN ('managed','external'));
+               CREATE TRIGGER project_workspace_parent_kind_immutable BEFORE UPDATE OF parent_kind ON project_workspace_preparations WHEN NEW.parent_kind IS NOT OLD.parent_kind BEGIN SELECT RAISE(ABORT, 'workspace parent authority is immutable'); END;",
+    },
 
 ];
 
@@ -17784,6 +17790,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (223, "project_workspace_parent_authority"),
         (222, "mcp_oauth_refresh_target"),
         (221, "project_workspace_finalization"),
         (220, "project_workspace_binding"),
@@ -22353,6 +22360,44 @@ pub(crate) mod tests {
                 (222, "mcp_oauth_refresh_target".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn migration_223_preserves_and_locks_managed_parent_authority() {
+        let pool = test_pool().await;
+        setup_conversations_table(&pool).await;
+        run_through_for_test(&pool, 222).await.unwrap();
+        sqlx::raw_sql(r"
+            INSERT INTO named_projects (id, name, created_at_us) VALUES ('project', 'Project', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros)
+                VALUES ('request', 'product', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('request', 'project', 'managed');
+            INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros)
+                VALUES ('reservation', 'request', 1, 'repository', 'resource', 'reserved', 0, 0);
+            INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity)
+                VALUES ('reservation', 'checkout', 'registration', 'common');
+            INSERT INTO project_workspace_preparations (request_id, reservation_id, destination, parent_identity, generation, worker_id, claim_token)
+                VALUES ('request', 'reservation', '/workspace/prepared', 'parent', 1, 'worker', 'token');
+        ").execute(&pool).await.unwrap();
+        assert_eq!(run_through_for_test(&pool, 223).await.unwrap(), 1);
+        let row: (String, String) = sqlx::query_as("SELECT destination, parent_kind FROM project_workspace_preparations WHERE request_id='request'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(row, ("/workspace/prepared".into(), "managed".into()));
+        assert_eq!(run_through_for_test(&pool, 223).await.unwrap(), 0);
+        sqlx::query("UPDATE project_workspace_preparations SET parent_kind='managed' WHERE request_id='request'")
+            .execute(&pool).await.unwrap();
+        let error = sqlx::query("UPDATE project_workspace_preparations SET parent_kind='external' WHERE request_id='request'")
+            .execute(&pool).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("workspace parent authority is immutable"));
+        let kind: String = sqlx::query_scalar(
+            "SELECT parent_kind FROM project_workspace_preparations WHERE request_id='request'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kind, "managed");
     }
 
     #[tokio::test]
