@@ -1220,6 +1220,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn external_parent_rejects_mount_alias_for_each_root() {
+        use std::fmt::Write;
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
@@ -1244,11 +1245,13 @@ mod tests {
                 } else {
                     (i + 3, "/")
                 };
-                data.push_str(&format!(
-                    "{} 1 8:{device} {mount_root} {} rw - ext4 x rw\n",
+                writeln!(
+                    data,
+                    "{} 1 8:{device} {mount_root} {} rw - ext4 x rw",
                     i + 3,
                     path.display()
-                ));
+                )
+                .unwrap();
             }
             data
         };

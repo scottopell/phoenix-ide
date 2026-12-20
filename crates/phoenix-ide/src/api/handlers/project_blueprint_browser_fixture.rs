@@ -2835,6 +2835,7 @@ async fn project_blueprint_real_browser() {
     let parents = FixtureParents {
         private: fixture_dir_identity(&git.join(".phoenix")).unwrap(),
         worktrees: fixture_dir_identity(&git.join(".phoenix/worktrees")).unwrap(),
+        private_path: git.join(".phoenix"),
     };
     assert!(db
         .admit_project_creation_effect(&lease_request, 0, &lease_claim.claim, "lease-effect")
