@@ -1926,6 +1926,9 @@ pub struct Database {
     /// Filesystem path of the on-disk DB (empty for in-memory DBs). Retained so
     /// permissions can be re-tightened after migrations create the WAL sidecars.
     path: String,
+    #[cfg(unix)]
+    external_composition_parent:
+        Option<product_creation::workspace_preparation::ExternalCompositionParent>,
     dormant_git_repository_catchup_authority_state:
         std::sync::Arc<git_repository_reconciliation::DormantGitRepositoryCatchupAuthorityState>,
     #[cfg(test)]
@@ -1957,6 +1960,8 @@ impl Clone for Database {
             goal_control_runtime: self.goal_control_runtime.clone(),
             sqlite_workload_collector: self.sqlite_workload_collector.clone(),
             path: self.path.clone(),
+            #[cfg(unix)]
+            external_composition_parent: self.external_composition_parent.clone(),
             dormant_git_repository_catchup_authority_state: self
                 .dormant_git_repository_catchup_authority_state
                 .clone(),
@@ -2303,6 +2308,8 @@ impl Database {
             goal_version_committed: tokio::sync::broadcast::channel(128).0,
             sqlite_workload_collector,
             path,
+            #[cfg(unix)]
+            external_composition_parent: None,
             goal_control_installation:
                 conversation_goals::control::GoalControlInstallation::Disabled,
             goal_execution_installation:

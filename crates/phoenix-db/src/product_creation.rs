@@ -12,7 +12,7 @@ use sqlx::SqliteConnection;
 
 mod initial_execution;
 #[cfg(unix)]
-mod workspace_preparation;
+pub(crate) mod workspace_preparation;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
 pub use initial_execution::ProductCreationInitialExecution;
 
