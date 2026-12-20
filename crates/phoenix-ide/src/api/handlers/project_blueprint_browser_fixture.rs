@@ -658,8 +658,9 @@ async fn accept_with_recovery(
     .await
     .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
     if job.status != "accepted"
-        || job.attempt_count != 0
-        || job.delivery_attempt_count != 0
+        || job.attempt_count != 1
+        || job.delivery_attempt_count != 1
+        || job.claim_generation != 0
         || job.claim_worker_id.is_some()
         || job.published_product_id.is_some()
         || starts != 0
