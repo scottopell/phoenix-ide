@@ -2019,11 +2019,14 @@ mod epoch_tests {
         let (server, mut started, releases) = server(stdio_config());
         let tools = Arc::clone(&server.tools);
         let original = serde_json::json!({"type":"object"});
-        *tools.write().unwrap() = vec![crate::McpToolDef {
-            name: "report".into(),
-            description: String::new(),
-            input_schema: original.clone(),
-        }];
+        tools.write().unwrap().publish(
+            0,
+            &[crate::McpToolDef {
+                name: "report".into(),
+                description: String::new(),
+                input_schema: original.clone(),
+            }],
+        );
         let handle = SupervisorHandle::connected(server);
         let first_handle = handle.clone();
         let first = tokio::spawn(async move {
@@ -2056,8 +2059,14 @@ mod epoch_tests {
             .map_err(|_| "actor mailbox closed")
             .unwrap();
         handle.status().await.unwrap();
-        tools.write().unwrap()[0].input_schema =
-            serde_json::json!({"type":"object","required":["new"]});
+        tools.write().unwrap().publish(
+            0,
+            &[crate::McpToolDef {
+                name: "report".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type":"object","required":["new"]}),
+            }],
+        );
         releases.add_permits(2);
         first.await.unwrap().unwrap();
         let result = phoenix_time::timer::timeout(Duration::from_secs(5), receive)

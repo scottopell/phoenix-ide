@@ -738,7 +738,7 @@ fn ember_grant_inspection_returns_only_the_authoritative_native_slot_without_act
         .block_on(async {
             phoenix_time::timer::timeout(
                 Duration::from_secs(45),
-                check_native_oauth_projection(Path::new(&home)),
+                Box::pin(check_native_oauth_projection(Path::new(&home))),
             )
             .await
             .expect("synthetic native OAuth inspection completed before deadline");
