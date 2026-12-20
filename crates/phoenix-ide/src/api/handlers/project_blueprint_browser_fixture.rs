@@ -1038,28 +1038,132 @@ async fn edit_published_member(
     axum::Extension(tasks): axum::Extension<EditTasks>,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let uncertain = tasks.uncertain.clone();
     let task = tokio::spawn(async move {
-        let _ = tx.send(edit_published_member_owned(state, project_id, request_id).await);
+        let result = edit_published_member_owned(state, project_id, request_id).await;
+        if result.is_err() {
+            uncertain.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = tx.send(result);
     });
-    tasks.0.lock().unwrap().push(task);
+    tasks.handles.lock().unwrap().push(task);
     rx.await
         .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
 }
 
 #[cfg(unix)]
 #[derive(Clone, Default)]
-struct EditTasks(std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>);
+struct EditTasks {
+    handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    uncertain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 #[cfg(unix)]
 impl EditTasks {
-    async fn join(&self) {
-        let tasks = std::mem::take(&mut *self.0.lock().unwrap());
+    async fn join(&self) -> Result<(), &'static str> {
+        let tasks = std::mem::take(&mut *self.handles.lock().unwrap());
         let mut failed = false;
         for task in tasks {
             failed |= task.await.is_err();
         }
-        assert!(!failed, "qualification edit task panicked");
+        if failed || self.uncertain.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("edit task failed or panicked; runtime quiescence uncertain")
+        } else {
+            Ok(())
+        }
     }
+}
+
+#[cfg(unix)]
+async fn finish_edit_fixture(
+    mut server: tokio::task::JoinHandle<()>,
+    tasks: &EditTasks,
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    let server_result = match phoenix_time::timer::timeout(limit, &mut server).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("fixture server failed: {error}")),
+        Err(_) => {
+            server.abort();
+            Err("fixture server shutdown timed out".to_string())
+        }
+    };
+    let tasks_result = match phoenix_time::timer::timeout(limit, tasks.join()).await {
+        Ok(result) => result.map_err(str::to_string),
+        Err(_) => Err("fixture edit task drain timed out".to_string()),
+    };
+    match (server_result, tasks_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (server, tasks) => Err(format!("server: {server:?}; edits: {tasks:?}")),
+    }
+}
+
+#[cfg(unix)]
+struct QualificationTemp {
+    dir: Option<tempfile::TempDir>,
+    safe_to_remove: bool,
+}
+
+#[cfg(unix)]
+impl QualificationTemp {
+    fn path(&self) -> &std::path::Path {
+        self.dir.as_ref().unwrap().path()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for QualificationTemp {
+    fn drop(&mut self) {
+        if !self.safe_to_remove {
+            let path = self.dir.take().unwrap().keep();
+            eprintln!(
+                "qualification workspace preserved at {}: runtime quiescence uncertain",
+                path.display()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn qualification_cleanup_bounds_failure_and_preserves_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let fixture = QualificationTemp {
+        dir: Some(dir),
+        safe_to_remove: false,
+    };
+    let tasks = EditTasks::default();
+    tasks
+        .handles
+        .lock()
+        .unwrap()
+        .push(tokio::spawn(std::future::pending()));
+    let server = tokio::spawn(async {});
+    let error = finish_edit_fixture(server, &tasks, std::time::Duration::from_millis(20))
+        .await
+        .expect_err("stalled edit must fail cleanup");
+    assert!(error.contains("edit task drain timed out"));
+    drop(fixture);
+    assert!(path.exists());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn qualification_cleanup_reports_server_and_task_failures() {
+    let tasks = EditTasks::default();
+    tasks
+        .handles
+        .lock()
+        .unwrap()
+        .push(tokio::spawn(async { panic!("edit failure") }));
+    let server = tokio::spawn(async { panic!("server failure") });
+    let error = finish_edit_fixture(server, &tasks, std::time::Duration::from_secs(1))
+        .await
+        .expect_err("both failures must be reported");
+    assert!(error.contains("fixture server failed"));
+    assert!(error.contains("edit task failed or panicked"));
 }
 
 #[cfg(unix)]
@@ -1619,7 +1723,10 @@ async fn project_blueprint_real_browser() {
         .unwrap()
         .parent()
         .unwrap();
-    let temp = tempfile::tempdir().unwrap();
+    let mut temp = QualificationTemp {
+        dir: Some(tempfile::tempdir().unwrap()),
+        safe_to_remove: false,
+    };
     let git = temp.path().join("git");
     let shared = temp.path().join("shared");
     let replacement = temp.path().join("replacement");
@@ -1888,9 +1995,12 @@ async fn project_blueprint_real_browser() {
         let _ = child.kill().await;
     }
     let _ = shutdown.send(());
-    let server_result = server.await;
-    edit_tasks.join().await;
-    server_result.expect("qualification server failed");
+    let cleanup =
+        finish_edit_fixture(server, &edit_tasks, std::time::Duration::from_secs(60)).await;
+    if cleanup.is_ok() {
+        temp.safe_to_remove = true;
+    }
+    assert!(cleanup.is_ok(), "qualification cleanup failed: {cleanup:?}; browser completion: {completion:?}; browser status: {status:?}");
     completion.expect("browser completion timed out").unwrap();
     let status = status.expect("browser did not exit").unwrap();
     assert!(status.success(), "browser failed: {status}");
