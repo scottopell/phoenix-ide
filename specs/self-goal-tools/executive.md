@@ -6,6 +6,11 @@ Ordinary agents have two separate own-conversation tools: `create_goal { objecti
 
 The runtime derives the ProductConversation, transcript, execution, generation, and canonical tool identity. Effects and refusals commit at the existing durable tool-round checkpoint. Migration 155 records immutable execution admission and the human-disable epoch; it works with production-default Goal execution/control policies disabled. Admission rows cascade with their owning resources.
 
+Live ordinary requests advertise these tools only with an active direct turn.
+Successor capacity estimates reserve room for both tools. A retained declaration
+without turn admission produces a paired tool refusal before any Goal storage
+operation. The regression is `first_goal_call_without_turn_admission_is_a_paired_refusal`.
+
 | Requirement | Implementation | Regression coverage |
 |---|---|---|
 | REQ-SGT-001 own ordinary authority | Runtime discovery, strict parser, persisted source/execution validation | Runtime discovery/real producer assertions; `forged_pending_source_is_not_an_argument_error_or_a_finalized_success` |

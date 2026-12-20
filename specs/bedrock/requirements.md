@@ -245,7 +245,7 @@ AND SHALL keep results from distinct assistant rounds separate when a provider r
 THE SYSTEM SHALL require unique Phoenix-managed call identities and a one-to-one correspondence between those calls and their results before admitting a completed tool round
 AND SHALL preserve the supplied valid result order.
 
-WHEN a provider response's Phoenix-managed tool blocks and executable call identities do not correspond one-to-one
+WHEN a provider response's Phoenix-managed tool blocks and executable calls include a blank identity or their identities do not correspond one-to-one
 THE SYSTEM SHALL classify the response as invalid before executing or intercepting any of its calls
 AND SHALL apply the existing invalid-response retry and terminal-error policy.
 
