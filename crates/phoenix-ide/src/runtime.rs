@@ -12664,6 +12664,7 @@ mod scope_liveness_tests {
     }
 
     struct PersistedStateRecordingLlm {
+        requests: std::sync::atomic::AtomicUsize,
         db: crate::db::Database,
         conversation_id: String,
         observed_state: std::sync::Mutex<Option<ConvState>>,
@@ -13226,6 +13227,8 @@ mod scope_liveness_tests {
             &self,
             _request: &phoenix_llm::LlmRequest,
         ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let conversation = self
                 .db
                 .get_conversation(&self.conversation_id)
@@ -14922,6 +14925,7 @@ mod scope_liveness_tests {
         let conversation_id = "retry-admission";
         let db = crate::db::Database::open_in_memory().await.expect("db");
         let llm = Arc::new(PersistedStateRecordingLlm {
+            requests: std::sync::atomic::AtomicUsize::new(0),
             db: db.clone(),
             conversation_id: conversation_id.to_string(),
             observed_state: std::sync::Mutex::new(None),
@@ -17292,6 +17296,7 @@ mod scope_liveness_tests {
         let conversation_id = "restart-interaction-response-with-baton";
         let db = crate::db::Database::open_in_memory().await.expect("db");
         let llm = Arc::new(PersistedStateRecordingLlm {
+            requests: std::sync::atomic::AtomicUsize::new(0),
             db: db.clone(),
             conversation_id: conversation_id.to_string(),
             observed_state: std::sync::Mutex::new(None),
@@ -17467,6 +17472,7 @@ mod scope_liveness_tests {
         let conversation_id = "restart-stale-user-wait-response";
         let db = crate::db::Database::open_in_memory().await.expect("db");
         let llm = Arc::new(PersistedStateRecordingLlm {
+            requests: std::sync::atomic::AtomicUsize::new(0),
             db: db.clone(),
             conversation_id: conversation_id.to_string(),
             observed_state: std::sync::Mutex::new(None),
@@ -17609,6 +17615,7 @@ mod scope_liveness_tests {
         let id = "clean-idle-queue-wake";
         let db = crate::db::Database::open_in_memory().await.expect("db");
         let llm = Arc::new(PersistedStateRecordingLlm {
+            requests: std::sync::atomic::AtomicUsize::new(0),
             db: db.clone(),
             conversation_id: id.to_string(),
             observed_state: std::sync::Mutex::new(None),
@@ -17670,7 +17677,23 @@ mod scope_liveness_tests {
         assert!(!messages.iter().any(|message| matches!(
             &message.content, MessageContent::System(system) if system.text.contains(RESTART_SYSTEM_MESSAGE_MARKER)
         )));
+        let mut states = manager
+            .try_get_handle(id)
+            .await
+            .expect("live runtime")
+            .state_rx
+            .clone();
         llm.release.notify_one();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+            states
+                .wait_for(|state| matches!(state.phase, ConvState::Idle | ConvState::Error { .. }))
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("provider response settled");
+        assert!(matches!(states.borrow().phase, ConvState::Idle));
+        assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -18693,6 +18716,7 @@ mod scope_liveness_tests {
         let conversation_id = "restart-occurrence-persisted-requesting";
         let db = crate::db::Database::open_in_memory().await.expect("db");
         let llm = Arc::new(PersistedStateRecordingLlm {
+            requests: std::sync::atomic::AtomicUsize::new(0),
             db: db.clone(),
             conversation_id: conversation_id.to_string(),
             observed_state: std::sync::Mutex::new(None),
