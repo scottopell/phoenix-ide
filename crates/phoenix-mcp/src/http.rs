@@ -1598,7 +1598,7 @@ pub(crate) mod tests {
         }
 
         /// Recorded requests whose path matches, as (method, body) pairs.
-        fn recorded_for_path(&self, path: &str) -> Vec<(String, String)> {
+        pub(crate) fn recorded_for_path(&self, path: &str) -> Vec<(String, String)> {
             self.requests
                 .lock()
                 .unwrap()
@@ -1854,6 +1854,14 @@ pub(crate) mod tests {
 
     pub(crate) async fn pinned_recovery_fixture() -> TestServer {
         TestServer::start(handshake_responses("recovered")).await
+    }
+
+    pub(crate) async fn pinned_rejected_refresh_fixture() -> TestServer {
+        let server = TestServer::start(vec![]).await;
+        let mut rejection = json_doc(&serde_json::json!({"error": "invalid_grant"}));
+        rejection.status = 400;
+        server.route("/token", rejection);
+        server
     }
 
     async fn connect_http(server: &TestServer, auth: HttpAuth) -> Result<crate::McpServer, String> {

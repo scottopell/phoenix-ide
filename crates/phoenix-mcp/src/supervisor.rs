@@ -1,6 +1,6 @@
 use crate::{
     CallContext, McpOneShotError, McpRequestError, McpServer, McpServerConfig, McpToolDef,
-    NativeDispatchGuard, OAuthBearer, OAuthRecoveryKind,
+    NativeDispatchGuard, OAuthBearer, OAuthRecoveryKind, TransportError,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -1162,6 +1162,15 @@ impl Actor {
                                 dispatch_guard.as_ref(),
                             )
                             .await;
+                        if dispatch_guard.is_some()
+                            && matches!(
+                                &result,
+                                Err(McpRequestError::Cancelled
+                                    | McpRequestError::Transport(TransportError::Timeout(_)))
+                            )
+                        {
+                            tracing::debug!(target: "phoenix_mcp::native_call_interrupted", "Native MCP HTTP call stopped locally");
+                        }
                         if let Err(error) = mailbox
                             .send(Command::CallCompleted {
                                 call_id,

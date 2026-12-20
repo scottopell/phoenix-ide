@@ -682,17 +682,25 @@ async fn fixture_handshake_error(Json(message): Json<Value>) -> Response {
 struct CapturedLogs {
     bytes: Arc<Mutex<Vec<u8>>>,
     reload_waiting: Arc<tokio::sync::Notify>,
+    native_call_interrupted: Arc<tokio::sync::Notify>,
 }
 
 impl std::io::Write for CapturedLogs {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         const RELOAD_WAIT_TARGET: &[u8] = br#""target":"phoenix_mcp::reload_slot_wait""#;
+        const INTERRUPTED_TARGET: &[u8] = br#""target":"phoenix_mcp::native_call_interrupted""#;
         self.bytes.lock().unwrap().extend_from_slice(bytes);
         if bytes
             .windows(RELOAD_WAIT_TARGET.len())
             .any(|window| window == RELOAD_WAIT_TARGET)
         {
             self.reload_waiting.notify_waiters();
+        }
+        if bytes
+            .windows(INTERRUPTED_TARGET.len())
+            .any(|window| window == INTERRUPTED_TARGET)
+        {
+            self.native_call_interrupted.notify_one();
         }
         Ok(bytes.len())
     }
@@ -1245,8 +1253,14 @@ async fn check_native_oauth_projection(home: &Path) {
     .expect("bound invocation must finish after cancellation without an upstream reply");
     assert!(!cancelled.is_success());
     assert_eq!(traffic.calls.load(Ordering::Relaxed), 7);
-    let _ = resume.send(());
     assert!(cancelled.output().contains("cancelled"));
+    phoenix_time::timer::timeout(
+        Duration::from_secs(5),
+        logs.native_call_interrupted.notified(),
+    )
+    .await
+    .expect("local HTTP operation must finish on cancellation while upstream is still held");
+    let _ = resume.send(());
     let timed = ember
         .resolve(&after_stream.name, Some(&after_stream.input_schema))
         .await
@@ -1264,6 +1278,12 @@ async fn check_native_oauth_projection(home: &Path) {
     assert!(!timed_out.is_success());
     assert!(timed_out.output().contains("timed out"));
     assert_eq!(traffic.calls.load(Ordering::Relaxed), 8);
+    phoenix_time::timer::timeout(
+        Duration::from_secs(5),
+        logs.native_call_interrupted.notified(),
+    )
+    .await
+    .expect("local HTTP operation must finish at the deadline while upstream is still held");
     let _ = resume.send(());
     assert_eq!(
         manager
