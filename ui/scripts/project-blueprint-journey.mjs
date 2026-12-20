@@ -410,7 +410,7 @@ try {
   assert.notEqual(exchangeRequestId, first.published.requestId);
   await assertPendingMember(staleMemberView, 1);
 
-  async function readInitialExchange(tab, deliveredRequestId) {
+  async function readInitialExchange(tab, deliveredRequestId, { exactlyTwoMessages = true } = {}) {
     const transcript = tab.getByTestId('product-conversation-transcript');
     const objective = '[[scenario:plain_text]] [[ttft:0]] Project member';
     const sent = transcript.locator('.message.user[data-sequence-id]').filter({
@@ -428,10 +428,12 @@ try {
     const userSequence = Number(await sent.getAttribute('data-sequence-id'));
     const assistantSequence = Number(await assistant.getAttribute('data-sequence-id'));
     assert.ok(userSequence > 0 && assistantSequence > userSequence, 'the persisted reply follows the creation objective');
-    assert.equal(await transcript.locator('.message.user[data-sequence-id]').count(), 1,
-      'the settled initial exchange contains only its delivered objective');
-    assert.equal(await transcript.locator('.assistant-message[data-sequence-id][data-message-id]').count(), 1,
-      'the settled initial exchange contains only its persisted reply');
+    if (exactlyTwoMessages) {
+      assert.equal(await transcript.locator('.message.user[data-sequence-id]').count(), 1,
+        'the settled initial exchange contains only its delivered objective');
+      assert.equal(await transcript.locator('.assistant-message[data-sequence-id][data-message-id]').count(), 1,
+        'the settled initial exchange contains only its persisted reply');
+    }
     return {
       messageId: userRowId.slice('message-'.length), assistantMessageId,
       userSequence, assistantSequence,
@@ -607,6 +609,66 @@ try {
   assert.notEqual(firstExchange.assistantMessageId, secondExchange.assistantMessageId);
   assert.notEqual(firstExchange.canonicalRoute, secondExchange.canonicalRoute);
 
+  const editPath = '0-managed/keep';
+  const siblingBeforeEdit = await readRuntimeState(staleMemberView, first.runtimeId);
+  const targetBeforeEdit = await readRuntimeState(staleMemberView, second.runtimeId);
+  const editResponse = await context.request.post(`${memberPath}/${exchangeRequestId}/edit`, {
+    headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 240000,
+  });
+  assert.equal(editResponse.status(), 200, 'the isolated fixture completed B’s file-tool turn');
+  const managedEdit = await editResponse.json();
+  assert.equal(managedEdit.runtimeId, second.runtimeId);
+  for (const id of [managedEdit.messageId, managedEdit.toolMessageId, managedEdit.assistantMessageId]) {
+    assert.ok(typeof id === 'string' && id.trim());
+  }
+  assert.match(managedEdit.toolUseId, /^[a-zA-Z0-9_-]+$/);
+  assert.deepEqual(await readRuntimeState(staleMemberView, first.runtimeId), siblingBeforeEdit,
+    'B’s file-tool turn leaves A’s observed runtime state unchanged');
+  const targetAfterEdit = await readRuntimeState(staleMemberView, second.runtimeId);
+  const initialMessages = targetBeforeEdit.messages;
+  assert.deepEqual(targetAfterEdit.messages.slice(0, initialMessages.length), initialMessages,
+    'B’s original objective and reply are an unchanged persisted prefix');
+  const added = targetAfterEdit.messages.slice(initialMessages.length);
+  assert.deepEqual(added.map(([, , role]) => role), ['user', 'agent', 'tool', 'agent'],
+    'B appends only the file-tool turn, not another initial exchange');
+  const [input, invocation, toolResult, reply] = added;
+  assert.deepEqual([input[0], toolResult[0], reply[0]],
+    [managedEdit.messageId, managedEdit.toolMessageId, managedEdit.assistantMessageId]);
+  const uses = JSON.parse(invocation[3]).filter(block => block.type === 'tool_use');
+  assert.equal(uses.length, 1, 'one real tool call was persisted');
+  assert.equal(uses[0].id, managedEdit.toolUseId);
+  assert.equal(uses[0].name, 'patch');
+  assert.equal(uses[0].input.path, editPath);
+  const result = JSON.parse(toolResult[3]);
+  assert.equal(result.tool_use_id, managedEdit.toolUseId);
+  assert.equal(result.is_error, false, 'the persisted patch result is successful');
+  assert.ok(result.content.includes(editPath) && result.content.includes('git-content-edited'),
+    'the persisted result identifies the managed file and edited content');
+  assert.ok(added.every(([, sequence], index) => sequence > (index ? added[index - 1][1] : initialMessages.at(-1)[1])),
+    'the file-tool messages follow the initial exchange in persisted order');
+  assert.equal(new Set(targetAfterEdit.messages.map(([id]) => id)).size, targetAfterEdit.messages.length);
+
+  async function assertVisibleManagedEdit(tab) {
+    const transcript = tab.getByTestId('product-conversation-transcript');
+    const toolSelector = `[data-tool-id="${managedEdit.toolUseId}"]`;
+    const full = transcript.locator(`.tool-block${toolSelector}`);
+    const compact = transcript.locator(toolSelector).getByRole('button', { name: /expand tool detail$/ });
+    await full.or(compact).waitFor();
+    if (await compact.isVisible()) await compact.click();
+    await full.locator('.tool-block-name').getByText('patch', { exact: true }).waitFor();
+    await full.locator('.tool-block-status.success').waitFor();
+    const output = full.locator('.tool-block-output');
+    await output.waitFor();
+    assert.ok((await output.innerText()).includes(editPath), 'the visible patch result names the managed file');
+    assert.ok((await output.innerText()).includes('git-content-edited'), 'the visible patch result shows the changed content');
+  }
+
+  const editedView = await openCanonicalMember(second, secondExchange.canonicalRoute);
+  const { canonicalRoute: _route, href: _href, ...initialBExchange } = secondExchange;
+  assert.deepEqual(await readInitialExchange(editedView, exchangeRequestId, { exactlyTwoMessages: false }), initialBExchange);
+  await assertVisibleManagedEdit(editedView);
+  await editedView.close();
+
   await discovery.goto(savedURL.href);
   await assertSavedView(discovery, roots);
   await editor.goto(savedURL.href);
@@ -675,7 +737,20 @@ try {
   assert.ok(archivedMembers.body.error?.trim());
   await archivedView.close();
 
-  async function verifyArchivedExchange({ published, runtimeId }, { canonicalRoute, href, ...initialExchange }) {
+  async function openCanonicalMember({ published, runtimeId }, canonicalRoute) {
+    const tab = await newPage();
+    const [read] = await Promise.all([
+      tab.waitForResponse(response => matches(response, 'POST', snapshotPath)),
+      tab.goto(canonicalRoute),
+    ]);
+    assert.equal(read.status(), 200, 'the canonical ordinary route opens in a fresh tab');
+    const snapshot = await read.json();
+    assert.equal(snapshot.product_conversation_id, published.id);
+    assert.equal(snapshot.writable_transcript_row_id, runtimeId);
+    return tab;
+  }
+
+  async function verifyArchivedExchange({ published, runtimeId }, { canonicalRoute, href, ...initialExchange }, edited = false) {
     const alias = await newPage();
     const [resolved] = await Promise.all([
       alias.waitForResponse(response => matches(response, 'POST', snapshotPath)
@@ -689,27 +764,25 @@ try {
     assert.equal(aliasSnapshot.writable_transcript_row_id, runtimeId);
     await alias.close();
 
-    const fresh = await newPage();
-    const [read] = await Promise.all([
-      fresh.waitForResponse(response => matches(response, 'POST', snapshotPath)),
-      fresh.goto(canonicalRoute),
-    ]);
-    assert.equal(read.status(), 200, 'the canonical ordinary route still opens after archive');
-    const snapshot = await read.json();
-    assert.equal(snapshot.product_conversation_id, published.id);
-    assert.equal(snapshot.writable_transcript_row_id, runtimeId);
-    assert.deepEqual(await readInitialExchange(fresh, published.requestId), initialExchange,
+    const fresh = await openCanonicalMember({ published, runtimeId }, canonicalRoute);
+    assert.deepEqual(await readInitialExchange(fresh, published.requestId, { exactlyTwoMessages: !edited }), initialExchange,
       'archive preserves the same ordered, persisted objective and reply');
+    if (edited) {
+      await assertVisibleManagedEdit(fresh);
+      assert.deepEqual((await readRuntimeState(fresh, runtimeId)).messages, targetAfterEdit.messages,
+        'archive preserves B’s exact persisted tool history');
+    }
     assert.equal(await panelOf(fresh).count(), 0);
     assert.equal(new URL(fresh.url()).searchParams.has('qualify-project-blueprint'), false);
     await fresh.close();
   }
   await verifyArchivedExchange(first, firstExchange);
-  await verifyArchivedExchange(second, secondExchange);
+  await verifyArchivedExchange(second, secondExchange, true);
   assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');
   console.log(JSON.stringify({
     projectId, rejectedName, memberId, requestId, exchangeMemberId, exchangeRequestId,
     archivedAttemptRequestId: staleDraft.requestId,
+    managedEdit,
     slug: second.published.slug, runtimeId: second.runtimeId,
     messageId: secondExchange.messageId, assistantMessageId: secondExchange.assistantMessageId,
     userSequence: secondExchange.userSequence, assistantSequence: secondExchange.assistantSequence,

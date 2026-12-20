@@ -736,6 +736,7 @@ enum RuntimeMaterializationAdmission {
     #[cfg(all(test, unix))]
     PublishedProjectQualification {
         request_id: String,
+        file_edit: bool,
         cancellation: tokio_util::sync::CancellationToken,
         finished: tokio::sync::oneshot::Sender<()>,
     },
@@ -7290,6 +7291,20 @@ impl RuntimeManager {
                     &context.tasks_dir_name,
                     ExploreToolPolicy::from_platform(&self.platform),
                 )?;
+                #[cfg(all(test, unix))]
+                let registry = if matches!(
+                    &admission,
+                    RuntimeMaterializationAdmission::PublishedProjectQualification {
+                        file_edit: true,
+                        ..
+                    }
+                ) {
+                    ToolRegistry::for_subagent_explore_no_sandbox().try_with_host_bound_tool(
+                        Arc::new(crate::tools::patch::PatchTool::unrestricted()),
+                    )?
+                } else {
+                    registry
+                };
                 let reminder_tool = crate::reminder_service::tool(self, conv.id.clone());
                 let close_tool = crate::coordinator_tools::close_conversation::self_close_tool(
                     self,
@@ -8208,7 +8223,7 @@ impl RuntimeManager {
         self: &Arc<Self>,
         finalized: creation_worker::FinalizedProjectQualification,
     ) -> Result<(SteeringWakeOutcome, PrivateQualificationRuntime), String> {
-        let (request_id, conversation_id) = finalized.into_selection();
+        let (request_id, conversation_id, file_edit) = finalized.into_selection();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let guard = cancellation.clone().drop_guard();
         let (finished_tx, finished) = tokio::sync::oneshot::channel();
@@ -8217,6 +8232,7 @@ impl RuntimeManager {
             false,
             RuntimeMaterializationAdmission::PublishedProjectQualification {
                 request_id: request_id.clone(),
+                file_edit,
                 cancellation,
                 finished: finished_tx,
             },

@@ -595,13 +595,51 @@ async fn complete_already_accepted_product_creation_delivery(
 pub(crate) struct FinalizedProjectQualification {
     request_id: String,
     conversation_id: String,
+    file_edit: bool,
 }
 
 #[cfg(all(test, unix))]
 impl FinalizedProjectQualification {
-    pub(super) fn into_selection(self) -> (String, String) {
-        (self.request_id, self.conversation_id)
+    pub(super) fn into_selection(self) -> (String, String, bool) {
+        (self.request_id, self.conversation_id, self.file_edit)
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn select_published_project_qualification(
+    manager: &Arc<RuntimeManager>,
+    request_id: &str,
+) -> Result<FinalizedProjectQualification, String> {
+    let job = manager
+        .db()
+        .get_product_creation_job(request_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Project job missing")?;
+    if job.status != "published" {
+        return Err("Project member is not published".into());
+    }
+    let conversation_id = job
+        .published_conversation_id
+        .ok_or("published member missing")?;
+    let workspace = manager
+        .db()
+        .verify_published_project_workspace_for_qualification(request_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let conversation = manager
+        .db()
+        .get_conversation(&conversation_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if conversation.cwd != workspace {
+        return Err("published Project workspace differs from conversation".into());
+    }
+    Ok(FinalizedProjectQualification {
+        request_id: request_id.to_owned(),
+        conversation_id,
+        file_edit: true,
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -625,6 +663,7 @@ pub(crate) async fn stage_project_qualification_objective(
         return Ok(FinalizedProjectQualification {
             request_id: job.request_id.clone(),
             conversation_id: conversation_id.to_owned(),
+            file_edit: false,
         });
     }
     let intent = job.intent.live_intent().map_err(str::to_string)?;
@@ -704,6 +743,7 @@ pub(crate) async fn stage_project_qualification_objective(
     Ok(FinalizedProjectQualification {
         request_id: job.request_id.clone(),
         conversation_id: conversation_id.to_owned(),
+        file_edit: false,
     })
 }
 

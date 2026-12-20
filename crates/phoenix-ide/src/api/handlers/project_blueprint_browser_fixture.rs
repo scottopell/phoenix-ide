@@ -79,6 +79,64 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
     }
 }
 
+const EDIT_TEXT: &str = "Edit the managed Project fixture file.";
+const EDIT_TOOL_ID: &str = "project-qualification-managed-edit";
+
+#[derive(Default)]
+struct ProjectEditLlm(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl phoenix_llm::LlmService for ProjectEditLlm {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        use phoenix_core::domain::llm_types::{ContentBlock, Usage};
+        use std::sync::atomic::Ordering;
+        assert!(request.messages.iter().any(|message| message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text { text } if text == EDIT_TEXT))));
+        let round = self.0.fetch_add(1, Ordering::SeqCst);
+        let (content, end_turn) = match round {
+            0 => (
+                vec![ContentBlock::ToolUse {
+                    id: EDIT_TOOL_ID.into(),
+                    name: "patch".into(),
+                    input: json!({"path":"0-managed/keep", "patches":[{"operation":"replace", "oldText":"git-content", "newText":"git-content-edited"}]}),
+                }],
+                false,
+            ),
+            1 => {
+                assert!(request.messages.iter().any(|message| message.content.iter().any(
+                    |block| matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == EDIT_TOOL_ID)
+                )), "provider did not receive the successful patch result");
+                (
+                    vec![ContentBlock::Text {
+                        text: "Managed fixture edit complete.".into(),
+                    }],
+                    true,
+                )
+            }
+            _ => panic!("unexpected Project edit provider round"),
+        };
+        Ok(phoenix_llm::LlmResponse::non_streaming(
+            content,
+            end_turn,
+            Usage {
+                input_tokens: 150,
+                output_tokens: 80,
+                reasoning_tokens: None,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+            },
+        ))
+    }
+    fn model_id(&self) -> &'static str {
+        "claude-sonnet-5-5"
+    }
+}
+
 #[derive(Deserialize)]
 struct Input {
     name: String,
@@ -954,6 +1012,197 @@ async fn publish_exchange_member(
     Ok(Json(receipt))
 }
 
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+async fn edit_published_member(
+    State(state): State<AppState>,
+    Path((project_id, request_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    use phoenix_core::domain::db_schema::{InputOrigin, MessageContent, MessageType};
+    use phoenix_core::domain::llm_types::ContentBlock;
+    let internal = |e: &dyn std::fmt::Display| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    let belongs: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND project_id=?2)")
+        .bind(&request_id).bind(&project_id).fetch_one(state.db.pool()).await.map_err(|e| internal(&e))?;
+    if !belongs {
+        return Err(fixture_error(StatusCode::NOT_FOUND, "member not found"));
+    }
+    let job = state
+        .db
+        .get_product_creation_job(&request_id)
+        .await
+        .map_err(|e| internal(&e))?
+        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "member not found"))?;
+    let runtime_id = job
+        .published_conversation_id
+        .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "member not published"))?;
+    let provider = std::sync::Arc::new(ProjectEditLlm::default());
+    let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        state.db.clone(),
+        provider.clone(),
+    );
+    let selected = crate::runtime::creation_worker::select_published_project_qualification(
+        &isolated.runtime,
+        &request_id,
+    )
+    .await
+    .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    let before = state
+        .db
+        .get_messages(&runtime_id)
+        .await
+        .map_err(|e| internal(&e))?;
+    let cwd = state
+        .db
+        .get_conversation(&runtime_id)
+        .await
+        .map_err(|e| internal(&e))?
+        .cwd;
+    let cwd = std::path::Path::new(&cwd);
+    let link = cwd.join("0-managed");
+    let saved = cwd.join("0-managed-qualification-saved");
+    let shared_before = std::fs::read(cwd.join("1-shared/keep")).map_err(|e| internal(&e))?;
+    std::fs::rename(&link, &saved).map_err(|e| internal(&e))?;
+    if let Err(error) = std::os::unix::fs::symlink("1-shared", &link) {
+        std::fs::rename(&saved, &link).map_err(|e| internal(&e))?;
+        return Err(internal(&error));
+    }
+    let refused = Box::pin(
+        isolated
+            .runtime
+            .wake_published_project_qualification(selected),
+    )
+    .await;
+    std::fs::remove_file(&link).map_err(|e| internal(&e))?;
+    std::fs::rename(&saved, &link).map_err(|e| internal(&e))?;
+    if let Ok((_, private)) = refused {
+        private.cancel_bounded().await.map_err(|e| internal(&e))?;
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "replaced root admitted",
+        ));
+    }
+    if provider.0.load(std::sync::atomic::Ordering::SeqCst) != 0
+        || state
+            .db
+            .get_messages(&runtime_id)
+            .await
+            .map_err(|e| internal(&e))?
+            .len()
+            != before.len()
+        || std::fs::read(cwd.join("1-shared/keep")).map_err(|e| internal(&e))? != shared_before
+    {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rejected identity changed state",
+        ));
+    }
+    let selected = crate::runtime::creation_worker::select_published_project_qualification(
+        &isolated.runtime,
+        &request_id,
+    )
+    .await
+    .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let entry = crate::state_machine::event::SteerEntry {
+        origin: InputOrigin::UserApi,
+        text: EDIT_TEXT.into(),
+        llm_text: None,
+        images: Vec::new(),
+        files: Vec::new(),
+        message_id: message_id.clone(),
+        user_agent: None,
+        skill_invocation: None,
+    };
+    state
+        .db
+        .append_steering_entry(
+            &runtime_id,
+            &entry,
+            &format!("qualification-edit:{message_id}"),
+        )
+        .await
+        .map_err(|e| internal(&e))?;
+    let (outcome, private) = Box::pin(
+        isolated
+            .runtime
+            .wake_published_project_qualification(selected),
+    )
+    .await
+    .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    let check = async {
+        if !matches!(
+            outcome,
+            crate::runtime::SteeringWakeOutcome::Applied
+                | crate::runtime::SteeringWakeOutcome::NothingToDrain
+        ) {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                &format!("edit wake failed: {outcome:?}"),
+            ));
+        }
+        let mut states = private.handle.state_rx.clone();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let idle =
+                    states.borrow_and_update().phase == crate::state_machine::ConvState::Idle;
+                if idle {
+                    let messages = state
+                        .db
+                        .get_messages(&runtime_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if messages.len() >= before.len() + 4 {
+                        return Ok::<(), String>(());
+                    }
+                }
+                states
+                    .changed()
+                    .await
+                    .map_err(|_| "edit runtime stopped before settlement".to_string())?;
+            }
+        })
+        .await
+        .map_err(|_| fixture_error(StatusCode::GATEWAY_TIMEOUT, "edit did not settle"))?
+        .map_err(|e| internal(&e))?;
+        if isolated.runtime.get_or_create(&runtime_id).await.is_ok()
+            || isolated.runtime.try_get_handle(&runtime_id).await.is_some()
+        {
+            return Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "private edit escaped ordinary admission",
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    let private = finish_qualification_check(private, check).await?;
+    private.retire().await.map_err(|e| internal(&e))?;
+    let messages = state
+        .db
+        .get_messages(&runtime_id)
+        .await
+        .map_err(|e| internal(&e))?;
+    let appended = messages
+        .get(before.len()..)
+        .ok_or_else(|| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, "missing edit history"))?;
+    if appended.len() != 4
+        || appended[0].message_id != message_id
+        || appended[0].message_type != MessageType::User
+        || !matches!(&appended[1].content, MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { id, name, input } if id == EDIT_TOOL_ID && name == "patch" && input["path"] == "0-managed/keep")))
+        || !matches!(&appended[2].content, MessageContent::Tool(result) if result.tool_use_id == EDIT_TOOL_ID && !result.is_error)
+        || appended[3].message_type != MessageType::Agent
+    {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected persisted edit history",
+        ));
+    }
+    Ok(Json(
+        json!({"runtimeId":runtime_id,"messageId":message_id,"toolUseId":EDIT_TOOL_ID,
+        "toolMessageId":appended[2].message_id,"assistantMessageId":appended[3].message_id}),
+    ))
+}
+
 async fn exchange_member_runtime_state(
     State(state): State<AppState>,
     Path(conversation_id): Path<String>,
@@ -1234,6 +1483,10 @@ fn project_fixture_router(state: &AppState, workspace: &std::path::Path) -> axum
         .route(
             "/api/test/projects/blueprints/{id}/members/{request_id}/publish",
             post(publish_by_stable_id),
+        )
+        .route(
+            "/api/test/projects/blueprints/{id}/members/{request_id}/edit",
+            post(edit_published_member),
         )
         .route(
             "/api/test/projects/blueprints/runtime-state/{conversation_id}",
@@ -1634,7 +1887,12 @@ async fn project_blueprint_real_browser() {
             .unwrap();
         assert!(head.status.success());
         assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), pin);
-        assert_eq!(std::fs::read(managed.join("keep")).unwrap(), b"git-content");
+        let expected: &[u8] = if request == second_request {
+            b"git-content-edited"
+        } else {
+            b"git-content"
+        };
+        assert_eq!(std::fs::read(managed.join("keep")).unwrap(), expected);
         managed_paths.push(managed);
         let reservations: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
@@ -1663,6 +1921,42 @@ async fn project_blueprint_real_browser() {
         assert_eq!(count, 2);
     }
     assert_ne!(managed_paths[0], managed_paths[1]);
+    assert_eq!(std::fs::read(git.join("keep")).unwrap(), b"git-content");
+    assert_eq!(
+        std::fs::read(shared.join("keep")).unwrap(),
+        b"shared-content"
+    );
+    assert_eq!(
+        std::fs::read(replacement.join("keep")).unwrap(),
+        b"replacement-content"
+    );
+    let edit = &receipt["managedEdit"];
+    assert_eq!(edit["runtimeId"], second_runtime);
+    assert_eq!(edit["toolUseId"], EDIT_TOOL_ID);
+    let messages = db.get_messages(second_runtime).await.unwrap();
+    let input = messages
+        .iter()
+        .position(|message| message.message_id == edit["messageId"].as_str().unwrap())
+        .unwrap();
+    let appended = &messages[input..];
+    assert_eq!(appended.len(), 4);
+    assert!(
+        matches!(&appended[1].content, phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+        if blocks.iter().any(|block| matches!(block, phoenix_core::domain::llm_types::ContentBlock::ToolUse { id, name, input }
+            if id == EDIT_TOOL_ID && name == "patch" && input["path"] == "0-managed/keep")))
+    );
+    assert_eq!(
+        appended[2].message_id,
+        edit["toolMessageId"].as_str().unwrap()
+    );
+    assert!(
+        matches!(&appended[2].content, phoenix_core::domain::db_schema::MessageContent::Tool(result)
+        if result.tool_use_id == EDIT_TOOL_ID && !result.is_error && result.content().contains("git-content-edited"))
+    );
+    assert_eq!(
+        appended[3].message_id,
+        edit["assistantMessageId"].as_str().unwrap()
+    );
     let refused: i64 =
         sqlx::query_scalar("SELECT count(*) FROM product_creation_jobs WHERE request_id=?1")
             .bind(receipt["archivedAttemptRequestId"].as_str().unwrap())
