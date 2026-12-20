@@ -616,8 +616,24 @@ try {
     headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 420000,
   });
   if (editResponse.status() !== 200) {
-    const body = (await editResponse.text()).slice(0, 4000);
-    assert.fail(`the isolated fixture did not complete B’s file-tool turn (HTTP ${editResponse.status()}): ${body}`);
+    const allowedErrors = [
+      'member lookup',
+      'initial selection and snapshot',
+      'queue and mapping swap',
+      'mapping refusal wake',
+      'mapping refusal cleanup failure',
+      'mapping refusal unexpected admission',
+      'mapping refusal unexpected error',
+      'mapping restoration and state verification',
+      'edit selection and wake',
+      'edit settlement or retirement',
+      'persisted edit history verification',
+      'unknown stage',
+    ].map(stage => `qualification failed at ${stage}`);
+    allowedErrors.push('edit task stopped');
+    const response = await editResponse.json().catch(() => null);
+    const safeError = allowedErrors.find(message => message === response?.error);
+    assert.fail(`the isolated fixture did not complete B’s file-tool turn (HTTP ${editResponse.status()})${safeError ? `: ${safeError}` : ''}`);
   }
   const managedEdit = await editResponse.json();
   assert.equal(managedEdit.runtimeId, second.runtimeId);

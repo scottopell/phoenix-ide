@@ -899,7 +899,6 @@ async fn publish_exchange_member(
     )
     .await
     .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
-    stage.store(9, std::sync::atomic::Ordering::SeqCst);
     let check = async {
         if !matches!(
             outcome,
@@ -1341,6 +1340,7 @@ async fn edit_published_member_owned(
     )
     .await
     .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    stage.store(9, std::sync::atomic::Ordering::SeqCst);
     let check = async {
         if !matches!(
             outcome,
