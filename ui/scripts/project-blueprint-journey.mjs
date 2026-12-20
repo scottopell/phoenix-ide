@@ -628,6 +628,12 @@ try {
       'edit selection and wake',
       'edit settlement or retirement',
       'persisted edit history verification',
+      'edit history append count',
+      'edit history user identity',
+      'edit history tool invocation',
+      'edit history tool result shape',
+      'edit history tool result error',
+      'edit history final agent',
       'unknown stage',
     ].map(stage => `qualification failed at ${stage}`);
     allowedErrors.push('edit task stopped');

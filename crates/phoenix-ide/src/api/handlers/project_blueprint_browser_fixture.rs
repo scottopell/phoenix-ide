@@ -1039,8 +1039,8 @@ async fn edit_published_member(
 ) -> Result<Json<serde_json::Value>, FixtureError> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let uncertain = tasks.uncertain.clone();
-    let stage = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-    let worker_stage = stage.clone();
+    let phase_marker = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let worker_stage = phase_marker.clone();
     let task = tokio::spawn(async move {
         let result = edit_published_member_owned(state, project_id, request_id, worker_stage).await;
         if result.is_err() {
@@ -1053,7 +1053,7 @@ async fn edit_published_member(
         .await
         .map_err(|_| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, "edit task stopped"))?;
     result.map_err(|(status, _)| {
-        let reason = match stage.load(std::sync::atomic::Ordering::SeqCst) {
+        let reason = match phase_marker.load(std::sync::atomic::Ordering::SeqCst) {
             0 => "member lookup",
             1 => "initial selection and snapshot",
             2 => "queue and mapping swap",
@@ -1065,6 +1065,12 @@ async fn edit_published_member(
             8 => "edit selection and wake",
             9 => "edit settlement or retirement",
             10 => "persisted edit history verification",
+            11 => "edit history append count",
+            12 => "edit history user identity",
+            13 => "edit history tool invocation",
+            14 => "edit history tool result shape",
+            15 => "edit history tool result error",
+            16 => "edit history final agent",
             _ => "unknown stage",
         };
         fixture_error(status, &format!("qualification failed at {reason}"))
@@ -1192,7 +1198,7 @@ async fn edit_published_member_owned(
     state: AppState,
     project_id: String,
     request_id: String,
-    stage: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    phase_marker: std::sync::Arc<std::sync::atomic::AtomicU8>,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
     use phoenix_core::domain::db_schema::{InputOrigin, MessageContent, MessageType};
     use phoenix_core::domain::llm_types::ContentBlock;
@@ -1211,7 +1217,7 @@ async fn edit_published_member_owned(
     let runtime_id = job
         .published_conversation_id
         .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "member not published"))?;
-    stage.store(1, std::sync::atomic::Ordering::SeqCst);
+    phase_marker.store(1, std::sync::atomic::Ordering::SeqCst);
     let provider = std::sync::Arc::new(ProjectEditLlm::default());
     let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         state.db.clone(),
@@ -1240,7 +1246,7 @@ async fn edit_published_member_owned(
     let shared_before = std::fs::read(cwd.join("1-shared/keep")).map_err(|e| internal(&e))?;
     let managed_before = std::fs::read(link.join("keep")).map_err(|e| internal(&e))?;
     let original_link = std::fs::read_link(&link).map_err(|e| internal(&e))?;
-    stage.store(2, std::sync::atomic::Ordering::SeqCst);
+    phase_marker.store(2, std::sync::atomic::Ordering::SeqCst);
     let message_id = uuid::Uuid::new_v4().to_string();
     let entry = crate::state_machine::event::SteerEntry {
         origin: InputOrigin::UserApi,
@@ -1267,7 +1273,7 @@ async fn edit_published_member_owned(
         saved: saved.clone(),
     };
     std::os::unix::fs::symlink("1-shared", &link).map_err(|e| internal(&e))?;
-    stage.store(3, std::sync::atomic::Ordering::SeqCst);
+    phase_marker.store(3, std::sync::atomic::Ordering::SeqCst);
     let refused = Box::pin(
         isolated
             .runtime
@@ -1276,12 +1282,12 @@ async fn edit_published_member_owned(
     .await;
     match refused {
         Err(error) if error.contains("cleanup failed:") => {
-            stage.store(4, std::sync::atomic::Ordering::SeqCst);
+            phase_marker.store(4, std::sync::atomic::Ordering::SeqCst);
             return Err(fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error));
         }
         Err(error) if error.contains("workspace mapping changed") => {}
         Ok((_, private)) => {
-            stage.store(5, std::sync::atomic::Ordering::SeqCst);
+            phase_marker.store(5, std::sync::atomic::Ordering::SeqCst);
             if let Err(error) = private.cancel_bounded().await {
                 return Err(fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error));
             }
@@ -1291,14 +1297,14 @@ async fn edit_published_member_owned(
             ));
         }
         Err(error) => {
-            stage.store(6, std::sync::atomic::Ordering::SeqCst);
+            phase_marker.store(6, std::sync::atomic::Ordering::SeqCst);
             return Err(fixture_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("unexpected identity rejection: {error}"),
             ));
         }
     }
-    stage.store(7, std::sync::atomic::Ordering::SeqCst);
+    phase_marker.store(7, std::sync::atomic::Ordering::SeqCst);
     restore.restore().map_err(|e| internal(&e))?;
     if provider.0.load(std::sync::atomic::Ordering::SeqCst) != 0
         || state
@@ -1326,7 +1332,7 @@ async fn edit_published_member_owned(
             "rejected identity changed state",
         ));
     }
-    stage.store(8, std::sync::atomic::Ordering::SeqCst);
+    phase_marker.store(8, std::sync::atomic::Ordering::SeqCst);
     let selected = crate::runtime::creation_worker::select_published_project_qualification(
         &isolated.runtime,
         &request_id,
@@ -1340,7 +1346,7 @@ async fn edit_published_member_owned(
     )
     .await
     .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
-    stage.store(9, std::sync::atomic::Ordering::SeqCst);
+    phase_marker.store(9, std::sync::atomic::Ordering::SeqCst);
     let check = async {
         if !matches!(
             outcome,
@@ -1389,7 +1395,7 @@ async fn edit_published_member_owned(
     .await;
     let private = finish_qualification_check(private, check).await?;
     private.retire().await.map_err(|e| internal(&e))?;
-    stage.store(10, std::sync::atomic::Ordering::SeqCst);
+    phase_marker.store(10, std::sync::atomic::Ordering::SeqCst);
     let messages = state
         .db
         .get_messages(&runtime_id)
@@ -1398,16 +1404,53 @@ async fn edit_published_member_owned(
     let appended = messages
         .get(before.len()..)
         .ok_or_else(|| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, "missing edit history"))?;
-    if appended.len() != 4
-        || appended[0].message_id != message_id
-        || appended[0].message_type != MessageType::User
-        || !matches!(&appended[1].content, MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { id, name, input } if id == EDIT_TOOL_ID && name == "patch" && input["path"] == "0-managed/keep")))
-        || !matches!(&appended[2].content, MessageContent::Tool(result) if result.tool_use_id == EDIT_TOOL_ID && !result.is_error)
-        || appended[3].message_type != MessageType::Agent
+    phase_marker.store(11, std::sync::atomic::Ordering::SeqCst);
+    if appended.len() != 4 {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected history count",
+        ));
+    }
+    phase_marker.store(12, std::sync::atomic::Ordering::SeqCst);
+    if appended[0].message_id != message_id || appended[0].message_type != MessageType::User {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected user",
+        ));
+    }
+    phase_marker.store(13, std::sync::atomic::Ordering::SeqCst);
+    if !matches!(&appended[1].content, MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { id, name, input } if id == EDIT_TOOL_ID && name == "patch" && input["path"] == "0-managed/keep")))
     {
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "unexpected persisted edit history",
+            "unexpected invocation",
+        ));
+    }
+    phase_marker.store(14, std::sync::atomic::Ordering::SeqCst);
+    let MessageContent::Tool(result) = &appended[2].content else {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected result",
+        ));
+    };
+    if result.tool_use_id != EDIT_TOOL_ID {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected result identity",
+        ));
+    }
+    phase_marker.store(15, std::sync::atomic::Ordering::SeqCst);
+    if result.is_error {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tool failed",
+        ));
+    }
+    phase_marker.store(16, std::sync::atomic::Ordering::SeqCst);
+    if appended[3].message_type != MessageType::Agent {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected final agent",
         ));
     }
     Ok(Json(
