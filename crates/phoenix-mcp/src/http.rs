@@ -444,6 +444,7 @@ fn mark_rejected(shared: Option<&SharedBearer>, sent: Option<&OAuthBearer>) -> b
 async fn guarded_bearer(
     cell: Option<&SharedBearer>,
     guard: &NativeDispatchGuard,
+    require_sign_in: bool,
 ) -> Result<(OAuthBearer, HeaderValue), TransportError> {
     match guard.check_current().await {
         Ok(true) => {}
@@ -456,7 +457,12 @@ async fn guarded_bearer(
             return Err(TransportError::NativeEligibilityStoreUnavailable);
         }
     }
-    request_bearer(cell)
+    let bearer = if require_sign_in {
+        required_bearer(cell).ok()
+    } else {
+        request_bearer(cell)
+    };
+    bearer
         .filter(|(bearer, _)| bearer.grant_id == guard.grant_id() && !bearer.rejected)
         .ok_or_else(|| {
             TransportError::NotDispatched(
@@ -689,7 +695,8 @@ impl HttpTransport {
         guard: Option<&NativeDispatchGuard>,
     ) -> Result<(), TransportError> {
         let (builder, sent_session_id) = if let Some(guard) = guard {
-            let (_, header) = guarded_bearer(self.oauth_bearer.as_ref(), guard).await?;
+            let (_, header) =
+                guarded_bearer(self.oauth_bearer.as_ref(), guard, self.require_sign_in).await?;
             self.post_with_bearer(
                 &self.exact_endpoint_client,
                 crate::NOTIFY_TIMEOUT,
@@ -741,7 +748,8 @@ impl McpTransport for HttpTransport {
     ) -> Result<Value, TransportError> {
         let result = self
             .while_active(async {
-                let (bearer, header) = guarded_bearer(self.oauth_bearer.as_ref(), guard).await?;
+                let (bearer, header) =
+                    guarded_bearer(self.oauth_bearer.as_ref(), guard, self.require_sign_in).await?;
                 self.request_active(method, params, timeout, sink, Some((bearer, header)))
                     .await
             })
@@ -1031,10 +1039,13 @@ impl ServerStream {
             .headers(self.base_headers.clone())
             .header(ACCEPT, ACCEPT_EVENT_STREAM);
         let (sent, header) = if self.require_sign_in {
-            Some(
-                required_bearer(self.oauth_bearer.as_ref())
-                    .map_err(|_| "required MCP OAuth bearer is unavailable".to_string())?,
-            )
+            match required_bearer(self.oauth_bearer.as_ref()) {
+                Ok(bearer) => Some(bearer),
+                Err(_) => {
+                    self.sink.on_session_reset();
+                    return Err("required MCP OAuth bearer is unavailable".to_owned());
+                }
+            }
         } else {
             request_bearer(self.oauth_bearer.as_ref())
         }

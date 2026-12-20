@@ -2006,7 +2006,10 @@ enum RefreshRoute<'a> {
         www_authenticate: Option<&'a str>,
         require_saved_public_client: bool,
     },
-    Pinned(&'a NativeDispatchGuard),
+    Pinned {
+        guard: &'a NativeDispatchGuard,
+        require_public_client: bool,
+    },
 }
 
 async fn discover_refresh_target(
@@ -2048,6 +2051,7 @@ async fn discover_refresh_target(
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn exchange_refresh(
     oauth_rt: &OAuthRuntime,
     token: &OAuthTokenRecord,
@@ -2061,7 +2065,7 @@ async fn exchange_refresh(
         ));
     };
     let client = match route {
-        RefreshRoute::Pinned(_) => oauth::pinned_oauth_http_client(),
+        RefreshRoute::Pinned { .. } => oauth::pinned_oauth_http_client(),
         RefreshRoute::Discover { .. } => oauth::oauth_http_client(),
     }
     .map_err(RefreshFailure::Permanent)?;
@@ -2076,7 +2080,10 @@ async fn exchange_refresh(
         None => None,
     };
     let (target, registration) = match route {
-        RefreshRoute::Pinned(guard) => {
+        RefreshRoute::Pinned {
+            guard,
+            require_public_client,
+        } => {
             let unavailable =
                 || RefreshFailure::Permanent("Pinned OAuth refresh target is unavailable".into());
             let target = token.refresh_target.as_ref().ok_or_else(unavailable)?;
@@ -2090,7 +2097,9 @@ async fn exchange_refresh(
                     .map_err(|error| RefreshFailure::Transient(error, Duration::ZERO))?
             }
             .filter(|record| {
-                record.auth_server == target.issuer && record.client_id == target.client_id
+                record.auth_server == target.issuer
+                    && record.client_id == target.client_id
+                    && (!require_public_client || public_client(record))
             })
             .ok_or_else(unavailable)?;
             match guard.check_current().await {
@@ -3589,11 +3598,6 @@ impl McpClientManager {
         }
     }
 
-    /// `InsufficientScopeStepUp`: read the prior grants, discard the narrow
-    /// token, and surface a re-authorization requesting the union of prior
-    /// and challenged scopes. The claim moves into the pending flow so the
-    /// triggering call stays parked until the re-authorized server is
-    /// republished (REQ-MCP-012, deferred `ReAuthCallRetry`).
     #[allow(clippy::too_many_lines)]
     async fn step_up_authorization(
         &self,
@@ -3612,8 +3616,9 @@ impl McpClientManager {
         let config = &permit.config;
         // Prior grants are read BEFORE the token is discarded; persisting
         // scopes on the token makes them available even across a restart.
-        let mut prior_scopes = match self.oauth.store().token(name).await {
-            Ok(Some(token)) => token.token.scopes,
+        let stored = self.oauth.store().token(name).await;
+        let mut prior_scopes = match &stored {
+            Ok(Some(token)) => token.token.scopes.clone(),
             Ok(None) => Vec::new(),
             Err(e) => {
                 tracing::warn!(server = %name, "OAuth token lookup failed during step-up: {e}");
@@ -3656,7 +3661,26 @@ impl McpClientManager {
         {
             return Err("MCP OAuth recovery was superseded".to_owned());
         }
-        if let Err(e) = self.oauth.delete_token(name).await {
+        let removal = if required_sign_in(config).is_some() && stored.is_err() {
+            stored.map(|_| ())
+        } else {
+            self.oauth.delete_token(name).await
+        };
+        if let Err(e) = removal {
+            if required_sign_in(config).is_some() {
+                let error = format!("MCP server '{name}': OAuth grant could not be retired: {e}");
+                handle
+                    .deny_oauth(
+                        permit.epoch,
+                        error.clone(),
+                        OAuthRetryPlan {
+                            scopes: prior_scopes,
+                            www_authenticate: Some(www_authenticate.to_owned()),
+                        },
+                    )
+                    .await;
+                return Err(error);
+            }
             tracing::warn!(server = %name, "Failed to delete narrow OAuth token: {e}");
         }
         match begin_oauth_flow(
@@ -3941,6 +3965,10 @@ impl McpClientManager {
             }
             _ => return Err(unavailable().into()),
         };
+        let required = required_sign_in(config);
+        if required.is_some_and(|required| !matches_required_grant(required, url, &token.token)) {
+            return Err(unavailable().into());
+        }
         let step = if token.is_expired() && token.token.refresh_token.is_some() {
             PinnedRecoveryStep::Refresh
         } else {
@@ -3963,9 +3991,27 @@ impl McpClientManager {
                     Ok(refresh)
                 } else {
                     // The slot mutation lock also covers the rotating token exchange.
-                    exchange_refresh(&self.oauth, &token, RefreshRoute::Pinned(&guard)).await
+                    exchange_refresh(
+                        &self.oauth,
+                        &token,
+                        RefreshRoute::Pinned {
+                            guard: &guard,
+                            require_public_client: required.is_some(),
+                        },
+                    )
+                    .await
                 };
                 let result = match refreshed {
+                    Ok(refresh)
+                        if required.is_some_and(|required| {
+                            !matches_required_grant(required, url, &refresh.token)
+                                || refresh.token.expires_at <= oauth::now_unix()
+                        }) =>
+                    {
+                        Err(RefreshFailure::Rejected(
+                            "refreshed grant does not match configured OAuth".into(),
+                        ))
+                    }
                     Ok(refresh) => {
                         let expires_at = refresh.token.expires_at;
                         let refreshable = refresh.token.refresh_token.is_some();
@@ -4332,6 +4378,14 @@ impl McpClientManager {
     ) -> Result<tokio::task::JoinHandle<()>, String> {
         if handle.snapshot().config == config {
             if let Some((permit, plan)) = handle.retry_oauth().await {
+                if let Some(challenge) = plan.www_authenticate.as_deref().filter(|challenge| {
+                    required_sign_in(&config).is_some()
+                        && oauth::is_insufficient_scope_challenge(challenge)
+                }) {
+                    self.step_up_authorization(&name, &handle, &permit, challenge)
+                        .await?;
+                    return Err("authorization required; open MCP status to sign in".to_owned());
+                }
                 let result = begin_oauth_flow(
                     &self.oauth,
                     &self.pending_oauth_urls,
@@ -5500,6 +5554,7 @@ impl McpClientManager {
                 "MCP tool invocation was superseded by a configuration change".to_owned(),
             ));
         }
+        let sign_in_required = required_sign_in(invocation_config).is_some();
         let permit = match handle.claim_oauth_recovery(observed_epoch).await {
             RecoveryClaim::Leader(permit) => permit,
             RecoveryClaim::Follow(_) | RecoveryClaim::Stale
@@ -5527,6 +5582,9 @@ impl McpClientManager {
                         },
                     )
                     .await;
+                if sign_in_required {
+                    return Ok(());
+                }
                 self.wait_for_ready(handle, &CancellationToken::new())
                     .await?;
                 let current = handle.snapshot();
@@ -5560,6 +5618,9 @@ impl McpClientManager {
                 .await;
             }
             RecoveryClaim::Follow(_) => {
+                if sign_in_required {
+                    return Ok(());
+                }
                 return self.wait_for_ready(handle, &CancellationToken::new()).await;
             }
             RecoveryClaim::Stale => return Ok(()),
@@ -5587,7 +5648,8 @@ impl McpClientManager {
                     );
                     return Err(McpToolCallError::Failed(error));
                 }
-                if matches!(outcome, RefreshServerOutcome::Reprompt(_))
+                if !sign_in_required
+                    && matches!(outcome, RefreshServerOutcome::Reprompt(_))
                     && handle
                         .oauth_retry_plan(permit.epoch)
                         .await
@@ -5608,6 +5670,9 @@ impl McpClientManager {
                     .await
                 {
                     return Err(McpToolCallError::Failed(error));
+                }
+                if sign_in_required {
+                    return Ok(());
                 }
                 self.wait_for_ready(handle, &CancellationToken::new()).await
             }
@@ -5693,6 +5758,12 @@ impl McpClientManager {
         let mut snapshots = handle.subscribe();
         loop {
             let snapshot = snapshots.borrow().clone();
+            if required_sign_in(&snapshot.config).is_some() && snapshot.pending_oauth_url.is_some()
+            {
+                return Err(McpToolCallError::Failed(
+                    "MCP sign-in required; open MCP connections to sign in".to_owned(),
+                ));
+            }
             if snapshot.next_retry_at.is_some() {
                 return Err(McpToolCallError::Failed(
                     snapshot.last_error.unwrap_or_else(|| {
@@ -6390,10 +6461,20 @@ impl McpClientManager {
             }
             if let Err(error) = oauth_rt.delete_token(name).await {
                 if required_sign_in(entry).is_some() {
-                    return Err(format!(
-                        "MCP server '{name}': OAuth token removal failed: {error}"
-                    )
-                    .into());
+                    return Err(ConnectFailure {
+                        message: format!(
+                            "MCP server '{name}': OAuth token removal failed: {error}"
+                        ),
+                        retry: None,
+                        teardown_retry: Some(ConnectTeardown::Refresh(OAuthRefreshContinuation {
+                            minimum: Duration::ZERO,
+                            server,
+                            plan: OAuthRetryPlan {
+                                scopes: prior_scopes,
+                                www_authenticate,
+                            },
+                        })),
+                    });
                 }
             }
         }
@@ -6695,7 +6776,10 @@ impl McpClientManager {
                 else {
                     return None;
                 };
-                oauth.client_id.as_ref()?;
+                oauth
+                    .client_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())?;
                 oauth.require_sign_in = true;
             }
         }
@@ -7171,6 +7255,7 @@ mod tests {
         );
         for value in [
             serde_json::json!({"requireSignIn": true}),
+            serde_json::json!({"clientId": "  ", "requireSignIn": true}),
             serde_json::json!({"clientId": "public-app", "requireSignIn": "true"}),
         ] {
             invalid = http.clone();
@@ -7180,6 +7265,53 @@ mod tests {
         let mut off = http;
         off["oauth"]["requireSignIn"] = Value::Bool(false);
         assert!(required_sign_in(&native(&off).unwrap()).is_none());
+    }
+
+    #[test]
+    fn required_sign_in_only_restores_matching_grant_material() {
+        let url = "https://mcp.example.test/api";
+        let config = OAuthConfig {
+            require_sign_in: true,
+            client_id: Some("public-app".into()),
+            scopes: vec!["fixture.read".into(), "fixture.write".into()],
+            callback: None,
+        };
+        let token = OAuthTokenWrite {
+            server_name: "fixture".into(),
+            resource: url.into(),
+            scopes: vec![
+                "fixture.write".into(),
+                "fixture.read".into(),
+                "extra".into(),
+            ],
+            access_token: "fixture-access".into(),
+            refresh_token: None,
+            expires_at: i64::MAX,
+            loopback_registration_id: None,
+            refresh_target: Some(McpOAuthRefreshTarget {
+                issuer: "https://issuer.example.test".into(),
+                token_endpoint: "https://issuer.example.test/token".into(),
+                client_id: "public-app".into(),
+            }),
+        };
+        assert!(matches_required_grant(&config, url, &token));
+        assert!(!matches_required_grant(
+            &config,
+            "https://mcp.example.test/other",
+            &token
+        ));
+        let mut wrong_client = token.clone();
+        wrong_client.refresh_target.as_mut().unwrap().client_id = "other-app".into();
+        assert!(!matches_required_grant(&config, url, &wrong_client));
+        let mut legacy = token.clone();
+        legacy.refresh_target = None;
+        assert!(!matches_required_grant(&config, url, &legacy));
+        let mut narrower = token.clone();
+        narrower.scopes.retain(|scope| scope != "fixture.write");
+        assert!(!matches_required_grant(&config, url, &narrower));
+        let mut invalid_bearer = token;
+        invalid_bearer.access_token = "not a bearer".into();
+        assert!(!matches_required_grant(&config, url, &invalid_bearer));
     }
 
     #[test]

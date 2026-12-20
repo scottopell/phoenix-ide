@@ -38,6 +38,12 @@ try {
     assert.equal(slot.tool_count, 0);
   };
   await checkPending();
+  const invoke = async () => (await context.request.post('/api/test/mcp/invoke', {
+    headers, timeout: 10000,
+  })).status();
+  phase = 'pre-auth invocation refused';
+  assert.equal(await invoke(), 409);
+
   async function callback(title) {
     const [tab] = await Promise.all([context.waitForEvent('page', { timeout: 10000 }), signIn.click()]);
     await tab.getByRole('heading', { name: title }).waitFor({ timeout: 10000 });
@@ -52,13 +58,18 @@ try {
   await page.getByText('Connected · 1 tool', { exact: true }).waitFor();
   assert.deepEqual((await loadStatus()).tools, ['fixture_read']);
   phase = 'authenticated invocation and refresh';
-  const invoke = async () => (await context.request.post('/api/test/mcp/invoke', { headers })).status();
   assert.equal(await invoke(), 200);
   assert.equal(await invoke(), 409);
   assert.equal(await invoke(), 200);
   phase = 'definitive revocation and reload';
   assert.equal(await invoke(), 409);
-  await page.getByRole('button', { name: 'Reload configuration' }).click();
+  const [reload] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/mcp/reload'
+      && response.request().method() === 'POST'),
+    page.getByRole('button', { name: 'Reload configuration' }).click(),
+  ]);
+  assert.equal(reload.status(), 200);
+  assert.deepEqual((await reload.json()).failed, []);
   await checkPending();
 } catch {
   // Playwright errors can contain full OAuth URLs. Report only a fixed phase name.

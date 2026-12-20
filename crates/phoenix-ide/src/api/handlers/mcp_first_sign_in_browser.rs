@@ -153,6 +153,13 @@ async fn mcp(
     Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result})).into_response()
 }
 
+async fn mcp_session(State(provider): State<Provider>, headers: HeaderMap) -> StatusCode {
+    if !headers.contains_key(header::AUTHORIZATION) {
+        provider.traffic.lock().unwrap().anonymous += 1;
+    }
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
 async fn serve(listener: TcpListener, app: Router) {
     axum::serve(
         listener,
@@ -180,6 +187,8 @@ async fn mcp_first_sign_in_real_browser() {
             .env(CHILD, "1")
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &home)
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("PHOENIX_TMP_DIR", home.join("tmp"))
             .env("PHOENIX_DATA_DIR", home.join("data"))
             .env("PHOENIX_STATE_DIR", home.join("state"))
             .env("PHOENIX_DB_PATH", home.join("unused.db"))
@@ -225,7 +234,7 @@ async fn qualify() {
     let provider = Router::new()
         .route("/authorize", get(authorize))
         .route("/token", post(token))
-        .route("/mcp", post(mcp).get(|| async { StatusCode::METHOD_NOT_ALLOWED }))
+        .route("/mcp", post(mcp).get(mcp_session).delete(mcp_session))
         .route("/.well-known/oauth-protected-resource/mcp", get(|State(p): State<Provider>| async move {
             Json(json!({"resource": p.resource, "authorization_servers": [p.base]}))
         }))
@@ -241,6 +250,10 @@ async fn qualify() {
     state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
     let manager = state.mcp_manager.clone();
     let db = state.db.clone();
+    state.sessions = crate::api::auth::SessionStore::new(
+        db.clone(),
+        crate::api::auth::password_fingerprint(OWNER),
+    );
     manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
         db.clone(),
     )));
