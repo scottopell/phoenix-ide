@@ -374,6 +374,35 @@ fn verify_workspace_paths(
     identities: &[String; 2],
     links: &[String; 2],
 ) -> DbResult<()> {
+    verify_workspace_paths_named(
+        destination,
+        parent_identity,
+        source_identity,
+        source,
+        parent_kind,
+        external,
+        directory_identity,
+        targets,
+        identities,
+        links,
+        ["0-managed", "1-shared"],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_workspace_paths_named(
+    destination: &std::path::Path,
+    parent_identity: &str,
+    source_identity: &str,
+    source: &str,
+    parent_kind: ParentKind,
+    external: Option<&ExternalCompositionParent>,
+    directory_identity: &str,
+    targets: &[std::path::PathBuf; 2],
+    identities: &[String; 2],
+    links: &[String; 2],
+    names: [&str; 2],
+) -> DbResult<()> {
     use std::os::unix::fs::MetadataExt;
     let parent = destination
         .parent()
@@ -394,7 +423,7 @@ fn verify_workspace_paths(
         return Err(DbError::Serialization("workspace directory changed".into()));
     }
     for n in 0..2 {
-        let path = destination.join(["0-managed", "1-shared"][n]);
+        let path = destination.join(names[n]);
         let metadata =
             std::fs::symlink_metadata(&path).map_err(|e| DbError::Serialization(e.to_string()))?;
         if format!("{}:{}", metadata.dev(), metadata.ino()) != links[n]
@@ -470,24 +499,18 @@ fn fd_identity(fd: &std::os::fd::OwnedFd) -> DbResult<String> {
     Ok(format!("{}:{}", m.dev(), m.ino()))
 }
 
-#[allow(
-    clippy::too_many_lines,
-    clippy::too_many_arguments,
-    reason = "verify the entire one-shot composition"
-)]
-fn compose_workspace(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn compose_workspace_links(
     destination: &std::path::Path,
     targets: &[std::path::PathBuf; 2],
-    identities: [String; 2],
+    identities: &[String; 2],
     parent_identity: &str,
-    registration: String,
-    common: String,
-    source: String,
-    source_identity: crate::project_root_observation::CheckoutIdentity,
-    exact_checkout_oid: String,
+    source: &str,
+    source_identity: &str,
     parent_kind: ParentKind,
     external: Option<&ExternalCompositionParent>,
-) -> DbResult<VerifiedWorkspace> {
+    names: [&str; 2],
+) -> DbResult<(String, [String; 2])> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -501,8 +524,8 @@ fn compose_workspace(
         .map_err(|_| DbError::Serialization("NUL in destination".into()))?;
     let parent_fd = open_authorized_parent(
         parent,
-        &source,
-        &source_identity.checkout,
+        source,
+        source_identity,
         targets,
         parent_kind,
         external,
@@ -540,7 +563,6 @@ fn compose_workspace(
     {
         return Err(DbError::Serialization("workspace directory changed".into()));
     }
-    let names = ["0-managed", "1-shared"];
     let mut links = Vec::new();
     for n in 0..2 {
         if crate::project_root_observation::directory_identity(&targets[n])
@@ -570,8 +592,8 @@ fn compose_workspace(
     }
     if fd_identity(&open_authorized_parent(
         parent,
-        &source,
-        &source_identity.checkout,
+        source,
+        source_identity,
         targets,
         parent_kind,
         external,
@@ -603,6 +625,41 @@ fn compose_workspace(
             ));
         }
     }
+    let links = links
+        .try_into()
+        .map_err(|_| DbError::Serialization("incomplete workspace".into()))?;
+    Ok((directory, links))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "verify the entire one-shot composition"
+)]
+fn compose_workspace(
+    destination: &std::path::Path,
+    targets: &[std::path::PathBuf; 2],
+    identities: [String; 2],
+    parent_identity: &str,
+    registration: String,
+    common: String,
+    source: String,
+    source_identity: crate::project_root_observation::CheckoutIdentity,
+    exact_checkout_oid: String,
+    parent_kind: ParentKind,
+    external: Option<&ExternalCompositionParent>,
+) -> DbResult<VerifiedWorkspace> {
+    let (directory, links) = compose_workspace_links(
+        destination,
+        targets,
+        &identities,
+        parent_identity,
+        &source,
+        &source_identity.checkout,
+        parent_kind,
+        external,
+        ["0-managed", "1-shared"],
+    )?;
     let checkout = crate::project_root_observation::checkout_identity(&targets[0])
         .map_err(DbError::Serialization)?;
     let fingerprint = phoenix_core::git::observe_linked_worktree_fingerprint(&targets[0])
@@ -619,9 +676,6 @@ fn compose_workspace(
     )
     .map_err(DbError::Serialization)?;
     verify_checkout_head(&targets[0], &exact_checkout_oid)?;
-    let links: [String; 2] = links
-        .try_into()
-        .map_err(|_| DbError::Serialization("incomplete workspace".into()))?;
     Ok(VerifiedWorkspace {
         directory_identity: directory,
         parent_identity: parent_identity.to_owned(),
@@ -1578,3 +1632,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod direct_qualification;
