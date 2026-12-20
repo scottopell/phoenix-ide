@@ -3451,7 +3451,30 @@ async fn project_blueprint_real_browser() {
         std::fs::read_to_string(shared.join("keep")).unwrap(),
         "shared-content"
     );
-    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1);
+    let mut shared_entries: Vec<_> = std::fs::read_dir(&shared)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    shared_entries.sort();
+    assert!(
+        shared_entries
+            == [
+                "keep",
+                "qualification-exposure-probe",
+                "qualification-source-probe"
+            ]
+            .map(std::ffi::OsString::from),
+        "shared directory inventory differs"
+    );
+    assert!(
+        std::fs::read(shared.join("qualification-source-probe")).unwrap() == b"source-to-exposure",
+        "source probe changed"
+    );
+    assert!(
+        std::fs::read(shared.join("qualification-exposure-probe")).unwrap()
+            == b"exposure-to-source",
+        "exposure probe changed"
+    );
     assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 1);
     assert_eq!(
         std::fs::read_to_string(replacement.join("keep")).unwrap(),
