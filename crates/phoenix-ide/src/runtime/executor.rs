@@ -28423,10 +28423,19 @@ mod steer_drain_detector_tests {
                     ..
                 }
             ));
-            assert_eq!(
-                storage.get_current_state(conversation_id),
-                Some(runtime.state.clone())
-            );
+            if id.trim().is_empty() {
+                let settlements = storage.recorded_settle_active_direct_turn_calls();
+                let [settlement] = settlements.as_slice() else {
+                    panic!("expected one terminal settlement for the admitted turn");
+                };
+                assert_eq!(settlement.state, runtime.state);
+                assert_eq!(settlement.conversation_id, conversation_id);
+            } else {
+                assert_eq!(
+                    storage.get_current_state(conversation_id),
+                    Some(runtime.state.clone())
+                );
+            }
             assert!(runtime.tool_executor.recorded_executions().is_empty());
             assert!(storage
                 .get_messages(conversation_id)
