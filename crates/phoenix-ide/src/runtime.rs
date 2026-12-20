@@ -8227,23 +8227,36 @@ impl RuntimeManager {
         let cancellation = tokio_util::sync::CancellationToken::new();
         let guard = cancellation.clone().drop_guard();
         let (finished_tx, finished) = tokio::sync::oneshot::channel();
-        let handle = Box::pin(self.materialize_runtime(
-            &conversation_id,
-            false,
-            RuntimeMaterializationAdmission::PublishedProjectQualification {
-                request_id: request_id.clone(),
-                file_edit,
-                cancellation,
-                finished: finished_tx,
-            },
-        ))
-        .await?;
+        let materialized = phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(60),
+            Box::pin(self.materialize_runtime(
+                &conversation_id,
+                false,
+                RuntimeMaterializationAdmission::PublishedProjectQualification {
+                    request_id: request_id.clone(),
+                    file_edit,
+                    cancellation,
+                    finished: finished_tx,
+                },
+            )),
+        )
+        .await;
+        let handle = match materialized {
+            Ok(result) => result?,
+            Err(_) => {
+                drop(guard);
+                return match phoenix_time::timer::timeout(std::time::Duration::from_secs(60), finished).await {
+                    Ok(Ok(())) | Ok(Err(_)) => Err("qualification materialization timed out".to_string()),
+                    Err(_) => Err("qualification materialization timed out; cleanup failed: cancellation timed out".to_string()),
+                };
+            }
+        };
         let private = PrivateQualificationRuntime {
             handle,
             guard,
             finished,
         };
-        let wake = async {
+        let wake = phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
             self.db()
                 .verify_published_project_workspace_for_qualification(&request_id)
                 .await
@@ -8272,8 +8285,9 @@ impl RuntimeManager {
                 );
             };
             Ok(outcome)
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| Err("qualification wake timed out".to_string()));
         match wake {
             Ok(outcome) => Ok((outcome, private)),
             Err(error) => match private.cancel_bounded().await {

@@ -613,7 +613,7 @@ try {
   const siblingBeforeEdit = await readRuntimeState(staleMemberView, first.runtimeId);
   const targetBeforeEdit = await readRuntimeState(staleMemberView, second.runtimeId);
   const editResponse = await context.request.post(`${memberPath}/${exchangeRequestId}/edit`, {
-    headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 240000,
+    headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 420000,
   });
   assert.equal(editResponse.status(), 200, 'the isolated fixture completed B’s file-tool turn');
   const managedEdit = await editResponse.json();

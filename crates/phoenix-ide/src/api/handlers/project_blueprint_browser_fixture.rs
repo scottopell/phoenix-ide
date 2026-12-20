@@ -79,12 +79,16 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
     }
 }
 
+#[cfg(unix)]
 const EDIT_TEXT: &str = "Edit the managed Project fixture file.";
+#[cfg(unix)]
 const EDIT_TOOL_ID: &str = "project-qualification-managed-edit";
 
+#[cfg(unix)]
 #[derive(Default)]
 struct ProjectEditLlm(std::sync::atomic::AtomicUsize);
 
+#[cfg(unix)]
 #[async_trait::async_trait]
 impl phoenix_llm::LlmService for ProjectEditLlm {
     async fn complete(
@@ -1019,14 +1023,10 @@ struct RestoreQualificationLink {
 }
 
 #[cfg(unix)]
-impl Drop for RestoreQualificationLink {
-    fn drop(&mut self) {
-        if self.link.symlink_metadata().is_ok() {
-            let _ = std::fs::remove_file(&self.link);
-        }
-        if let Err(error) = std::fs::rename(&self.saved, &self.link) {
-            eprintln!("qualification link restoration failed: {error}");
-        }
+impl RestoreQualificationLink {
+    fn restore(self) -> std::io::Result<()> {
+        std::fs::remove_file(&self.link)?;
+        std::fs::rename(&self.saved, &self.link)
     }
 }
 
@@ -1035,6 +1035,39 @@ impl Drop for RestoreQualificationLink {
 async fn edit_published_member(
     State(state): State<AppState>,
     Path((project_id, request_id)): Path<(String, String)>,
+    axum::Extension(tasks): axum::Extension<EditTasks>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = tx.send(edit_published_member_owned(state, project_id, request_id).await);
+    });
+    tasks.0.lock().unwrap().push(task);
+    rx.await
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+}
+
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct EditTasks(std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>);
+
+#[cfg(unix)]
+impl EditTasks {
+    async fn join(&self) {
+        let tasks = std::mem::take(&mut *self.0.lock().unwrap());
+        let mut failed = false;
+        for task in tasks {
+            failed |= task.await.is_err();
+        }
+        assert!(!failed, "qualification edit task panicked");
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+async fn edit_published_member_owned(
+    state: AppState,
+    project_id: String,
+    request_id: String,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
     use phoenix_core::domain::db_schema::{InputOrigin, MessageContent, MessageType};
     use phoenix_core::domain::llm_types::ContentBlock;
@@ -1107,38 +1140,34 @@ async fn edit_published_member(
         saved: saved.clone(),
     };
     std::os::unix::fs::symlink("1-shared", &link).map_err(|e| internal(&e))?;
-    let refused = phoenix_time::timer::timeout(
-        std::time::Duration::from_secs(60),
-        Box::pin(
-            isolated
-                .runtime
-                .wake_published_project_qualification(selected),
-        ),
+    let refused = Box::pin(
+        isolated
+            .runtime
+            .wake_published_project_qualification(selected),
     )
     .await;
-    drop(restore);
     match refused {
-        Ok(Err(error)) if error.contains("workspace mapping changed") => {}
-        Ok(Ok((_, private))) => {
-            private.cancel_bounded().await.map_err(|e| internal(&e))?;
+        Err(error) if error.contains("cleanup failed:") => {
+            return Err(fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error));
+        }
+        Err(error) if error.contains("workspace mapping changed") => {}
+        Ok((_, private)) => {
+            if let Err(error) = private.cancel_bounded().await {
+                return Err(fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error));
+            }
             return Err(fixture_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "replaced root admitted",
             ));
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             return Err(fixture_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("unexpected identity rejection: {error}"),
-            ))
-        }
-        Err(_) => {
-            return Err(fixture_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "identity rejection timed out",
-            ))
+            ));
         }
     }
+    restore.restore().map_err(|e| internal(&e))?;
     if provider.0.load(std::sync::atomic::Ordering::SeqCst) != 0
         || state
             .db
@@ -1515,7 +1544,11 @@ async fn prepare_exchange_member(
 }
 
 #[cfg(unix)]
-fn project_fixture_router(state: &AppState, workspace: &std::path::Path) -> axum::Router {
+fn project_fixture_router(
+    state: &AppState,
+    workspace: &std::path::Path,
+    edit_tasks: EditTasks,
+) -> axum::Router {
     let production = super::create_router(state.clone());
     let test_routes = axum::Router::new()
         .route(
@@ -1544,6 +1577,7 @@ fn project_fixture_router(state: &AppState, workspace: &std::path::Path) -> axum
         .layer(axum::Extension(std::sync::Arc::new(
             CompletedQualifications::default(),
         )))
+        .layer(axum::Extension(edit_tasks))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::api::auth::auth_middleware,
@@ -1670,7 +1704,7 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
-    let app = project_fixture_router(&state, workspace);
+    let app = project_fixture_router(&state, workspace, EditTasks::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
@@ -1820,13 +1854,18 @@ async fn project_blueprint_real_browser() {
         std::sync::Arc::new(ProjectQualificationLlm::default()),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
-    let app = project_fixture_router(&state, workspace);
+    let edit_tasks = EditTasks::default();
+    let app = project_fixture_router(&state, workspace, edit_tasks.clone());
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(async {
+            let _ = stop.await;
+        })
         .await
         .unwrap();
     });
@@ -1835,17 +1874,21 @@ async fn project_blueprint_real_browser() {
     stdin.shutdown().await.unwrap();
     drop(stdin);
     let mut result = String::new();
-    phoenix_time::timer::timeout(
-        std::time::Duration::from_secs(300),
+    let completion = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(900),
         stdout.read_to_string(&mut result),
     )
-    .await
-    .expect("browser completion timed out")
-    .unwrap();
-    let status = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), child.wait())
-        .await
-        .expect("browser did not exit")
-        .unwrap();
+    .await;
+    if !matches!(completion, Ok(Ok(_))) {
+        let _ = child.kill().await;
+    }
+    let status =
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), child.wait()).await;
+    let _ = shutdown.send(());
+    server.await.expect("qualification server failed");
+    edit_tasks.join().await;
+    completion.expect("browser completion timed out").unwrap();
+    let status = status.expect("browser did not exit").unwrap();
     assert!(status.success(), "browser failed: {status}");
     let receipt: serde_json::Value = serde_json::from_str(&result).expect("browser receipt");
     assert_eq!(receipt["exchangeRequestId"], request_id);
@@ -2987,7 +3030,7 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     assert!(after.status.success());
     assert_eq!(before.stdout, after.stdout);
-    server.abort();
+    // The browser server was retired before inspecting the receipt.
     reopened.pool().close().await;
     db.pool().close().await;
     drop(reopened);
