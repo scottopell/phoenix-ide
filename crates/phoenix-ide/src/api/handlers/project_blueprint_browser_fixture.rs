@@ -1884,9 +1884,13 @@ async fn project_blueprint_real_browser() {
     }
     let status =
         phoenix_time::timer::timeout(std::time::Duration::from_secs(30), child.wait()).await;
+    if status.is_err() {
+        let _ = child.kill().await;
+    }
     let _ = shutdown.send(());
-    server.await.expect("qualification server failed");
+    let server_result = server.await;
     edit_tasks.join().await;
+    server_result.expect("qualification server failed");
     completion.expect("browser completion timed out").unwrap();
     let status = status.expect("browser did not exit").unwrap();
     assert!(status.success(), "browser failed: {status}");
@@ -3030,7 +3034,6 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     assert!(after.status.success());
     assert_eq!(before.stdout, after.stdout);
-    // The browser server was retired before inspecting the receipt.
     reopened.pool().close().await;
     db.pool().close().await;
     drop(reopened);
