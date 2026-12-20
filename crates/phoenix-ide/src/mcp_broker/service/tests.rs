@@ -479,6 +479,7 @@ tools = ["{CALENDAR}", "{OTHER}"]
 
     fn token(&self, bearer: &str) -> McpOAuthTokenWrite {
         McpOAuthTokenWrite {
+            refresh_target: None,
             server_name: SLOT.into(),
             resource_uri: self.upstream.endpoint.clone(),
             scopes: SCOPES.into(),

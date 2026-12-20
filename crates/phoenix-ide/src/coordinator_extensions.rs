@@ -12,8 +12,9 @@ mod policy;
 mod trust;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use binding::{CoordinatorExtensions, ExtensionRuntime};
+pub use config::NativeOAuthServer;
 pub use policy::{EffectiveExtensionPolicy, ExtensionRoots, ExtensionSnapshot, SYSTEM_ROOT};
 pub use trust::{PathTrust, TrustError};

@@ -1184,6 +1184,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_workspace_finalization",
         sql: include_str!("migrations/project_workspace_finalization.sql"),
     },
+    Migration {
+        version: 222,
+        name: "mcp_oauth_refresh_target",
+        sql: r"ALTER TABLE mcp_oauth_tokens ADD COLUMN refresh_issuer TEXT;
+              ALTER TABLE mcp_oauth_tokens ADD COLUMN refresh_endpoint TEXT;
+              ALTER TABLE mcp_oauth_tokens ADD COLUMN refresh_client_id TEXT CHECK (
+                  (refresh_client_id IS NULL AND refresh_issuer IS NULL AND refresh_endpoint IS NULL)
+                  OR (refresh_client_id IS NOT NULL AND refresh_issuer IS NOT NULL AND refresh_endpoint IS NOT NULL)
+              );",
+    },
 
 ];
 
@@ -17774,6 +17784,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (222, "mcp_oauth_refresh_target"),
         (221, "project_workspace_finalization"),
         (220, "project_workspace_binding"),
         (219, "project_workspace_preparation"),
@@ -22319,6 +22330,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn migration_222_records_refresh_target_after_project_workspace_finalization() {
+        let pool = test_pool().await;
+        setup_conversations_table(&pool).await;
+        run_through_for_test(&pool, 221).await.unwrap();
+        let ledger_tail =
+            "SELECT version, name FROM _migrations WHERE version >= 221 ORDER BY version";
+        let applied: Vec<(i64, String)> =
+            sqlx::query_as(ledger_tail).fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            applied,
+            [(221, "project_workspace_finalization".to_owned())]
+        );
+
+        assert_eq!(run_through_for_test(&pool, 222).await.unwrap(), 1);
+        let applied: Vec<(i64, String)> =
+            sqlx::query_as(ledger_tail).fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            applied,
+            [
+                (221, "project_workspace_finalization".to_owned()),
+                (222, "mcp_oauth_refresh_target".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn migrations_are_idempotent() {
         let pool = test_pool().await;
         setup_conversations_table(&pool).await;
@@ -23857,6 +23894,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn migration_209_assigns_durable_ids_to_legacy_oauth_grants() {
         use crate::{Database, McpOAuthRegistrationRow, McpOAuthTokenWrite};
 
@@ -23876,6 +23914,7 @@ pub(crate) mod tests {
             .unwrap();
         let tokens = [
             McpOAuthTokenWrite {
+                refresh_target: None,
                 server_name: "legacy-shared".into(),
                 resource_uri: "https://mcp.example/shared?tenant=demo".into(),
                 scopes: "calendar.read events.read".into(),
@@ -23885,6 +23924,7 @@ pub(crate) mod tests {
                 loopback_registration_id: None,
             },
             McpOAuthTokenWrite {
+                refresh_target: None,
                 server_name: "legacy-loopback".into(),
                 resource_uri: "https://mcp.example/bound".into(),
                 scopes: "notes.read".into(),
@@ -23935,6 +23975,17 @@ pub(crate) mod tests {
                     .unwrap();
                 assert!(row.token == *token);
                 ids.push(row.grant_id);
+                assert_eq!(
+                    db.native_mcp_oauth_grant_candidate(&token.server_name, &token.resource_uri, 0)
+                        .await
+                        .unwrap(),
+                    if token.server_name == "legacy-shared" {
+                        Some(crate::NativeOAuthGrantCandidate::Legacy(row.grant_id))
+                    } else {
+                        None
+                    },
+                    "migration must preserve missing provenance and pending-removal ineligibility",
+                );
             }
             assert_ne!(ids[0], ids[1]);
             if let Some(original_ids) = &original_ids {

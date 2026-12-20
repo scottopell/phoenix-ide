@@ -32,6 +32,30 @@ struct RawActivation {
     skills: Vec<String>,
     #[serde(default)]
     mcp_tools: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    native_http_oauth: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNativeOAuthServer {
+    endpoint: String,
+    grant_id: phoenix_db::McpOAuthGrantId,
+    tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeOAuthServer {
+    pub endpoint: String,
+    pub grant_id: phoenix_db::McpOAuthGrantId,
+    pub tools: BTreeSet<String>,
+}
+
+impl NativeOAuthServer {
+    #[must_use]
+    pub fn allows_tool(&self, tool: &str) -> bool {
+        self.tools.contains(tool)
+    }
 }
 
 /// One scope's explicit activation of definitions for one identity.
@@ -40,12 +64,14 @@ pub struct ScopeActivation {
     pub mcp_servers: BTreeSet<String>,
     pub skills: BTreeSet<String>,
     pub mcp_tools: BTreeMap<String, BTreeSet<String>>,
+    pub native_oauth: BTreeMap<String, NativeOAuthServer>,
 }
 
 /// Validated contents of one scope's policy file.
 #[derive(Debug, Default)]
 pub struct ScopeConfig {
     pub servers: BTreeMap<String, McpServerConfig>,
+    pub declared_server_names: BTreeSet<String>,
     pub activations: BTreeMap<ProductConversationId, ScopeActivation>,
 }
 
@@ -88,7 +114,10 @@ pub fn parse_scope(content: &str, diagnostics: &mut Vec<String>) -> Result<Scope
     if raw.version != SUPPORTED_VERSION {
         return Err(format!("unsupported version {}", raw.version));
     }
-    let mut config = ScopeConfig::default();
+    let mut config = ScopeConfig {
+        declared_server_names: raw.mcp_servers.keys().cloned().collect(),
+        ..ScopeConfig::default()
+    };
     for (name, entry) in raw.mcp_servers {
         match parse_server(&name, &entry) {
             Ok(server) => {
@@ -125,10 +154,57 @@ pub fn parse_scope(content: &str, diagnostics: &mut Vec<String>) -> Result<Scope
                     .into_iter()
                     .map(|(server, tools)| (server, tools.into_iter().collect()))
                     .collect(),
+                native_oauth: parse_native_oauth(activation.native_http_oauth, diagnostics),
             },
         );
     }
     Ok(config)
+}
+
+fn parse_native_oauth(
+    servers: BTreeMap<String, toml::Value>,
+    diagnostics: &mut Vec<String>,
+) -> BTreeMap<String, NativeOAuthServer> {
+    let mut validated = BTreeMap::new();
+    for (name, value) in servers {
+        if !is_valid_extension_name(&name) {
+            diagnostics.push("native OAuth reference dropped: invalid server name".into());
+            continue;
+        }
+        let Ok(server) = value.try_into::<RawNativeOAuthServer>() else {
+            diagnostics.push(format!(
+                "native OAuth reference '{name}' dropped: malformed entry"
+            ));
+            continue;
+        };
+        if !reqwest::Url::parse(&server.endpoint)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            || server.tools.is_empty()
+            || !server.tools.iter().all(|tool| valid_tool_name(tool))
+        {
+            diagnostics.push(format!(
+                "native OAuth reference '{name}' dropped: invalid HTTP endpoint or tool allowlist"
+            ));
+            continue;
+        }
+        validated.insert(
+            name,
+            NativeOAuthServer {
+                endpoint: server.endpoint,
+                grant_id: server.grant_id,
+                tools: server.tools.into_iter().collect(),
+            },
+        );
+    }
+    validated
+}
+
+pub(super) fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
 fn parse_server(name: &str, entry: &toml::Value) -> Result<McpServerConfig, String> {
@@ -182,6 +258,46 @@ mcp_tools = { mock = ["echo"] }
         assert!(act.mcp_servers.contains("mock"));
         assert!(act.skills.contains("tidy"));
         assert!(act.mcp_tools["mock"].contains("echo"));
+    }
+
+    #[test]
+    fn native_oauth_entries_are_typed_and_invalid_entries_are_dropped_individually() {
+        let mut diags = Vec::new();
+        let config = parse_scope(
+            r#"
+version = 1
+[extensions."coord-1".native_http_oauth.trusted]
+endpoint = "https://oauth.example/mcp"
+grant_id = "00000000-0000-0000-0000-000000000001"
+tools = ["read", "write"]
+[extensions."coord-1".native_http_oauth.invalid]
+endpoint = "https://oauth.example/mcp"
+grant_id = "not-a-uuid"
+tools = ["read"]
+[extensions."coord-1".native_http_oauth.empty]
+endpoint = "https://oauth.example/mcp"
+grant_id = "00000000-0000-0000-0000-000000000001"
+tools = []
+[extensions."coord-1".native_http_oauth."bad__name"]
+endpoint = "https://oauth.example/mcp"
+grant_id = "00000000-0000-0000-0000-000000000001"
+tools = ["read"]
+[extensions."coord-1".native_http_oauth.wildcard]
+endpoint = "https://oauth.example/mcp"
+grant_id = "00000000-0000-0000-0000-000000000001"
+tools = ["read", "*"]
+"#,
+            &mut diags,
+        )
+        .unwrap();
+        let identity = ProductConversationId::parse("coord-1").unwrap();
+        let servers = &config.activations[&identity].native_oauth;
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers["trusted"].endpoint, "https://oauth.example/mcp");
+        assert!(servers["trusted"].allows_tool("read"));
+        assert!(!servers["trusted"].allows_tool("admin"));
+        assert_eq!(diags.len(), 4, "{diags:?}");
+        assert!(diags.iter().all(|line| !line.contains("https://")));
     }
 
     #[test]

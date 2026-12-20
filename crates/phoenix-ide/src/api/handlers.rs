@@ -118,6 +118,8 @@ const STREAMING_ROUTES: &[&str] = &[
 
 const MAX_REMOTE_QUERY_REQUEST_BODY_BYTES: usize = 100 * 1024;
 
+const MCP_STATUS_PATH: &str = "/api/mcp/status";
+
 /// Create the API router
 #[allow(clippy::too_many_lines)] // one flat route table
 pub fn create_router(state: AppState) -> Router {
@@ -541,7 +543,7 @@ pub(crate) fn create_router_with_inventory(
             "/api/slack-gateway/inspect",
             post(crate::slack_gateway::http::inspect),
         )
-        .route("/api/mcp/status", get(mcp_status))
+        .route(MCP_STATUS_PATH, get(mcp_status))
         .route("/api/mcp/reload", post(reload_mcp))
         .route("/api/mcp/servers/{name}/disable", post(disable_mcp_server))
         .route("/api/mcp/servers/{name}/enable", post(enable_mcp_server))
@@ -903,6 +905,7 @@ pub(crate) fn create_router_with_inventory(
             state.clone(),
             super::auth::auth_middleware,
         ))
+        .route_layer(middleware::from_fn(mcp_ember_inspection_no_store))
         .route_layer(middleware::from_fn(
             |request: axum::extract::Request, next: middleware::Next| {
                 phoenix_db::operation("http_request", next.run(request))
@@ -9137,6 +9140,27 @@ fn version_json_reports_runtime_socket_activation() {
 #[derive(Deserialize)]
 struct McpStatusQuery {
     broker_grant: Option<String>,
+    ember_grant: Option<String>,
+}
+
+enum McpGrantInspection {
+    Broker(String),
+    Ember(String),
+}
+
+async fn mcp_ember_inspection_no_store(
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let inspection = request.uri().path() == MCP_STATUS_PATH
+        && Query::<McpStatusQuery>::try_from_uri(request.uri())
+            .map_or(true, |Query(query)| query.ember_grant.is_some());
+    let response = next.run(request).await;
+    if inspection {
+        mcp_inspection_response(response)
+    } else {
+        response
+    }
 }
 
 /// Return ordinary status, or a local owner's exact-slot grant projection.
@@ -9144,34 +9168,77 @@ async fn mcp_status(
     State(state): State<AppState>,
     _owner: super::auth::OwnerAuthenticated,
     Query(query): Query<McpStatusQuery>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let Some(slot) = query.broker_grant else {
-        return Json(state.mcp_manager.status().await).into_response();
+    use phoenix_mcp::NativeOAuthGrantReview;
+
+    let inspection = match (query.broker_grant, query.ember_grant) {
+        (None, None) => return Json(state.mcp_manager.status().await).into_response(),
+        (Some(_), Some(_)) => return StatusCode::BAD_REQUEST.into_response(),
+        (Some(slot), None) => McpGrantInspection::Broker(slot),
+        (None, Some(slot)) => McpGrantInspection::Ember(slot),
+    };
+    let slot = match &inspection {
+        McpGrantInspection::Broker(slot) | McpGrantInspection::Ember(slot) => slot,
     };
     let direct_local = peer.is_some_and(|axum::Extension(axum::extract::ConnectInfo(peer))| {
         let direct_loopback =
             peer.ip().is_loopback() && state.deployment.bind_address.ip().is_loopback();
-        !headers
-            .keys()
-            .any(|name| name == "forwarded" || name.as_str().starts_with("x-forwarded-"))
+        let forwarded = headers.keys().any(|name| {
+            let name = name.as_str();
+            name == "forwarded"
+                || name.starts_with("x-forwarded-")
+                || (name == "x-real-ip" && matches!(&inspection, McpGrantInspection::Ember(_)))
+        });
+        !forwarded
             && super::local_reveal::client_is_local(peer.ip(), &headers)
             && (direct_loopback || (state.deployment.tls.enabled && state.password.is_some()))
     });
-    let result = if !direct_local {
+    let response = if !direct_local {
         StatusCode::FORBIDDEN.into_response()
     } else if slot.is_empty() || slot.len() > 256 || slot.chars().any(char::is_control) {
         StatusCode::BAD_REQUEST.into_response()
     } else {
-        Json(crate::mcp_broker::inspect(&state.db, &state.mcp_manager, &slot).await).into_response()
+        match inspection {
+            McpGrantInspection::Broker(slot) => {
+                Json(crate::mcp_broker::inspect(&state.db, &state.mcp_manager, &slot).await)
+                    .into_response()
+            }
+            McpGrantInspection::Ember(slot) => {
+                if raw_query.is_none_or(|raw| raw.contains('&'))
+                    || !phoenix_skills::external::is_valid_extension_name(&slot)
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let projection = match state.mcp_manager.review_native_oauth_grant(&slot).await {
+                    NativeOAuthGrantReview::ReviewRequired(grant_id) => serde_json::json!({
+                        "status": "review_required",
+                        "grant_id": grant_id,
+                    }),
+                    NativeOAuthGrantReview::ReauthorizationRequired => serde_json::json!({
+                        "status": "not_eligible",
+                        "reason": "native_oauth_reauthorization_required",
+                    }),
+                    NativeOAuthGrantReview::Unavailable => serde_json::json!({
+                        "status": "not_eligible",
+                        "reason": "native_oauth_grant_unavailable",
+                    }),
+                };
+                return Json(projection).into_response();
+            }
+        }
     };
-    let mut result = result;
-    result.headers_mut().insert(
+    mcp_inspection_response(response)
+}
+
+fn mcp_inspection_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
-    result
+    response
 }
 
 /// Reload MCP server configurations: disconnect removed servers,
@@ -9227,7 +9294,6 @@ struct McpOAuthCallbackParams {
     state: Option<String>,
     iss: Option<String>,
     error: Option<String>,
-    error_description: Option<String>,
 }
 
 /// Render the minimal page the operator's browser lands on after the
@@ -9260,8 +9326,8 @@ async fn mcp_oauth_callback(
 ) -> Response {
     // An error redirect (operator denied, server rejected) fails the flow it
     // belongs to.
-    if let Some(error) = &params.error {
-        let detail = params.error_description.as_deref().unwrap_or(error);
+    if params.error.is_some() {
+        let detail = "The authorization server denied sign-in or reported an error.";
         if let Some(state_nonce) = &params.state {
             state
                 .mcp_manager
@@ -9286,25 +9352,26 @@ async fn mcp_oauth_callback(
             .into_response();
     };
 
-    match state
+    if let Ok(server_name) = state
         .mcp_manager
         .complete_oauth_authorization(state_nonce, code, params.iss.as_deref())
         .await
     {
-        Ok(server_name) => mcp_oauth_callback_page(
+        return mcp_oauth_callback_page(
             "Authorization complete",
             &format!("Phoenix is connecting to MCP server '{server_name}'."),
         )
-        .into_response(),
-        Err(e) => {
-            tracing::warn!("MCP OAuth callback rejected: {e}");
-            (
-                StatusCode::BAD_REQUEST,
-                mcp_oauth_callback_page("Authorization failed", &e),
-            )
-                .into_response()
-        }
+        .into_response();
     }
+    tracing::warn!("MCP OAuth callback rejected");
+    (
+        StatusCode::BAD_REQUEST,
+        mcp_oauth_callback_page(
+            "Authorization failed",
+            "Phoenix could not complete MCP sign-in. Return to MCP status to try again.",
+        ),
+    )
+        .into_response()
 }
 
 /// Re-enable a previously disabled MCP server.
@@ -13452,7 +13519,6 @@ pub(crate) mod hard_delete_cascade_tests {
                 state: Some("nonexistent".to_string()),
                 iss: None,
                 error: None,
-                error_description: None,
             }),
         )
         .await;
@@ -13466,7 +13532,6 @@ pub(crate) mod hard_delete_cascade_tests {
                 state: None,
                 iss: None,
                 error: None,
-                error_description: None,
             }),
         )
         .await;
@@ -13480,7 +13545,6 @@ pub(crate) mod hard_delete_cascade_tests {
                 state: Some("nonexistent".to_string()),
                 iss: None,
                 error: Some("access_denied".to_string()),
-                error_description: Some("the user said no".to_string()),
             }),
         )
         .await;

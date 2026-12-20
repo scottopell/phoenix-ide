@@ -818,6 +818,16 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     startup.enter("mcp_setup");
     let mcp_manager = Arc::new(crate::tools::mcp::McpClientManager::new());
     mcp_manager.set_oauth_store(Arc::new(mcp_oauth_store::DbOAuthStore::new(db.clone())));
+    if let Ok(path) = runtime_env.user_config_path() {
+        let trust = coordinator_extensions::PathTrust::production();
+        mcp_manager.set_native_oauth_config_reader(Arc::new(move || {
+            let root = trust.resolve_dir(path.parent()?).ok()?;
+            let contents = trust
+                .read_file(&root, path.file_name()?.to_str()?, 1024 * 1024)
+                .ok()?;
+            crate::tools::mcp::McpClientManager::parse_native_mcp_config(&contents, &path).ok()
+        }));
+    }
 
     // Load persisted disabled-server set before discovery starts.
     let disabled = db.get_disabled_mcp_servers().await.unwrap_or_default();
@@ -959,7 +969,8 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             coordinator_extensions::ExtensionSnapshot::load_production(),
             named,
         )
-        .await?;
+        .await?
+        .with_native_manager(Arc::clone(&mcp_manager));
 
     let started_extensions = coordinator_extensions.prepare_named_recovery().await;
 
