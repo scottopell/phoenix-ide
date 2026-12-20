@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { chromium } from 'playwright';
 
 const origin = new URL(process.env.PHOENIX_PROJECT_BASE_URL);
@@ -515,7 +516,7 @@ try {
     const denial = followup.body;
     assert.match(denial.error, /Project workspace is not an executable WorkScope environment/);
     const afterDenial = await readRuntimeState(reopened, runtimeId);
-    assert.deepEqual(afterDenial, beforeDenial,
+    assert.ok(isDeepStrictEqual(afterDenial, beforeDenial),
       'denied follow-up leaves observed messages, turn and effect identities, steering records, and runtime handle unchanged');
     const [afterDenialRead] = await Promise.all([
       reopened.waitForResponse(response => matches(response, 'POST', snapshotPath)),
@@ -566,7 +567,7 @@ try {
   const second = await publishExchange(exchangeMember);
   const beforePublishRetry = await readRuntimeState(staleMemberView, second.runtimeId);
   assert.deepEqual(await publishExchange(exchangeMember), second, 'retry returns the same B publication receipt');
-  assert.deepEqual(await readRuntimeState(staleMemberView, second.runtimeId), beforePublishRetry,
+  assert.ok(isDeepStrictEqual(await readRuntimeState(staleMemberView, second.runtimeId), beforePublishRetry),
     'publish retry leaves the observed persisted runtime state unchanged');
   assert.deepEqual(memberCreationPosts, creationPostsAtCut, 'B publication and retry did not resubmit creation');
   assert.notEqual(first.runtimeId, second.runtimeId);
@@ -647,27 +648,37 @@ try {
     assert.ok(typeof id === 'string' && id.trim());
   }
   assert.match(managedEdit.toolUseId, /^[a-zA-Z0-9_-]+$/);
-  assert.deepEqual(await readRuntimeState(staleMemberView, first.runtimeId), siblingBeforeEdit,
+  assert.ok(isDeepStrictEqual(await readRuntimeState(staleMemberView, first.runtimeId), siblingBeforeEdit),
     'B’s file-tool turn leaves A’s observed runtime state unchanged');
   const targetAfterEdit = await readRuntimeState(staleMemberView, second.runtimeId);
   const initialMessages = targetBeforeEdit.messages;
-  assert.deepEqual(targetAfterEdit.messages.slice(0, initialMessages.length), initialMessages,
+  assert.ok(isDeepStrictEqual(targetAfterEdit.messages.slice(0, initialMessages.length), initialMessages),
     'B’s original objective and reply are an unchanged persisted prefix');
   const added = targetAfterEdit.messages.slice(initialMessages.length);
-  assert.deepEqual(added.map(([, , role]) => role), ['user', 'agent', 'tool', 'agent'],
+  assert.ok(isDeepStrictEqual(added.map(([, , role]) => role), ['user', 'agent', 'tool', 'agent']),
     'B appends only the file-tool turn, not another initial exchange');
   const [input, invocation, toolResult, reply] = added;
-  assert.deepEqual([input[0], toolResult[0], reply[0]],
-    [managedEdit.messageId, managedEdit.toolMessageId, managedEdit.assistantMessageId]);
-  const uses = JSON.parse(invocation[3]).filter(block => block.type === 'tool_use');
+  assert.ok(isDeepStrictEqual([input[0], toolResult[0], reply[0]],
+    [managedEdit.messageId, managedEdit.toolMessageId, managedEdit.assistantMessageId]),
+    'B’s persisted edit message IDs match the receipt');
+  function parseEditMessage(content) {
+    try {
+      return JSON.parse(content);
+    } catch {
+      assert.fail('persisted edit message content must be valid JSON');
+    }
+  }
+  const blocks = parseEditMessage(invocation[3]);
+  assert.ok(Array.isArray(blocks), 'the persisted tool invocation contains agent content blocks');
+  const uses = blocks.filter(block => block?.type === 'tool_use');
   assert.equal(uses.length, 1, 'one real tool call was persisted');
-  assert.equal(uses[0].id, managedEdit.toolUseId);
-  assert.equal(uses[0].name, 'patch');
-  assert.equal(uses[0].input.path, editPath);
-  const result = JSON.parse(toolResult[3]);
-  assert.equal(result.tool_use_id, managedEdit.toolUseId);
-  assert.equal(result.is_error, false, 'the persisted patch result is successful');
-  assert.ok(result.content.includes(editPath) && result.content.includes('git-content-edited'),
+  assert.ok(uses[0].id === managedEdit.toolUseId, 'the persisted invocation matches the receipt tool use ID');
+  assert.ok(uses[0].name === 'patch', 'the persisted invocation uses patch');
+  assert.ok(uses[0].input?.path === editPath, 'the persisted invocation targets the managed file');
+  const result = parseEditMessage(toolResult[3]);
+  assert.ok(result?.tool_use_id === managedEdit.toolUseId, 'the persisted result matches the receipt tool use ID');
+  assert.ok(result.is_error === false, 'the persisted patch result is successful');
+  assert.ok(typeof result.content === 'string' && result.content.includes(editPath) && result.content.includes('git-content-edited'),
     'the persisted result identifies the managed file and edited content');
   assert.ok(added.every(([, sequence], index) => sequence > (index ? added[index - 1][1] : initialMessages.at(-1)[1])),
     'the file-tool messages follow the initial exchange in persisted order');
@@ -794,7 +805,7 @@ try {
       'archive preserves the same ordered, persisted objective and reply');
     if (edited) {
       await assertVisibleManagedEdit(fresh);
-      assert.deepEqual((await readRuntimeState(fresh, runtimeId)).messages, targetAfterEdit.messages,
+      assert.ok(isDeepStrictEqual((await readRuntimeState(fresh, runtimeId)).messages, targetAfterEdit.messages),
         'archive preserves B’s exact persisted tool history');
     }
     assert.equal(await panelOf(fresh).count(), 0);
