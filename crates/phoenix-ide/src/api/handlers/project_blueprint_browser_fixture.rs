@@ -1013,6 +1013,24 @@ async fn publish_exchange_member(
 }
 
 #[cfg(unix)]
+struct RestoreQualificationLink {
+    link: std::path::PathBuf,
+    saved: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreQualificationLink {
+    fn drop(&mut self) {
+        if self.link.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&self.link);
+        }
+        if let Err(error) = std::fs::rename(&self.saved, &self.link) {
+            eprintln!("qualification link restoration failed: {error}");
+        }
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 async fn edit_published_member(
     State(state): State<AppState>,
@@ -1061,47 +1079,8 @@ async fn edit_published_member(
     let link = cwd.join("0-managed");
     let saved = cwd.join("0-managed-qualification-saved");
     let shared_before = std::fs::read(cwd.join("1-shared/keep")).map_err(|e| internal(&e))?;
-    std::fs::rename(&link, &saved).map_err(|e| internal(&e))?;
-    if let Err(error) = std::os::unix::fs::symlink("1-shared", &link) {
-        std::fs::rename(&saved, &link).map_err(|e| internal(&e))?;
-        return Err(internal(&error));
-    }
-    let refused = Box::pin(
-        isolated
-            .runtime
-            .wake_published_project_qualification(selected),
-    )
-    .await;
-    std::fs::remove_file(&link).map_err(|e| internal(&e))?;
-    std::fs::rename(&saved, &link).map_err(|e| internal(&e))?;
-    if let Ok((_, private)) = refused {
-        private.cancel_bounded().await.map_err(|e| internal(&e))?;
-        return Err(fixture_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "replaced root admitted",
-        ));
-    }
-    if provider.0.load(std::sync::atomic::Ordering::SeqCst) != 0
-        || state
-            .db
-            .get_messages(&runtime_id)
-            .await
-            .map_err(|e| internal(&e))?
-            .len()
-            != before.len()
-        || std::fs::read(cwd.join("1-shared/keep")).map_err(|e| internal(&e))? != shared_before
-    {
-        return Err(fixture_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "rejected identity changed state",
-        ));
-    }
-    let selected = crate::runtime::creation_worker::select_published_project_qualification(
-        &isolated.runtime,
-        &request_id,
-    )
-    .await
-    .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    let managed_before = std::fs::read(link.join("keep")).map_err(|e| internal(&e))?;
+    let original_link = std::fs::read_link(&link).map_err(|e| internal(&e))?;
     let message_id = uuid::Uuid::new_v4().to_string();
     let entry = crate::state_machine::event::SteerEntry {
         origin: InputOrigin::UserApi,
@@ -1122,6 +1101,76 @@ async fn edit_published_member(
         )
         .await
         .map_err(|e| internal(&e))?;
+    std::fs::rename(&link, &saved).map_err(|e| internal(&e))?;
+    let restore = RestoreQualificationLink {
+        link: link.clone(),
+        saved: saved.clone(),
+    };
+    std::os::unix::fs::symlink("1-shared", &link).map_err(|e| internal(&e))?;
+    let refused = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        Box::pin(
+            isolated
+                .runtime
+                .wake_published_project_qualification(selected),
+        ),
+    )
+    .await;
+    drop(restore);
+    match refused {
+        Ok(Err(error)) if error.contains("workspace mapping changed") => {}
+        Ok(Ok((_, private))) => {
+            private.cancel_bounded().await.map_err(|e| internal(&e))?;
+            return Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "replaced root admitted",
+            ));
+        }
+        Ok(Err(error)) => {
+            return Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("unexpected identity rejection: {error}"),
+            ))
+        }
+        Err(_) => {
+            return Err(fixture_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "identity rejection timed out",
+            ))
+        }
+    }
+    if provider.0.load(std::sync::atomic::Ordering::SeqCst) != 0
+        || state
+            .db
+            .get_messages(&runtime_id)
+            .await
+            .map_err(|e| internal(&e))?
+            .len()
+            != before.len()
+        || std::fs::read(cwd.join("1-shared/keep")).map_err(|e| internal(&e))? != shared_before
+        || std::fs::read(link.join("keep")).map_err(|e| internal(&e))? != managed_before
+        || std::fs::read_link(&link).map_err(|e| internal(&e))? != original_link
+        || state
+            .db
+            .get_steering_queue(&runtime_id)
+            .await
+            .map_err(|e| internal(&e))?
+            .iter()
+            .map(|entry| &entry.message_id)
+            .collect::<Vec<_>>()
+            != vec![&message_id]
+    {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rejected identity changed state",
+        ));
+    }
+    let selected = crate::runtime::creation_worker::select_published_project_qualification(
+        &isolated.runtime,
+        &request_id,
+    )
+    .await
+    .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
     let (outcome, private) = Box::pin(
         isolated
             .runtime
