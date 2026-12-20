@@ -453,6 +453,7 @@ impl TransitionAuthority {
 }
 
 enum RequiredCompletion {
+    Model(Box<crate::state_machine::transition::TransitionResult>),
     Tool(Box<crate::state_machine::transition::TransitionResult>),
     Child {
         agent_id: String,
@@ -483,6 +484,7 @@ enum BackstopDrainReceipts {
 #[derive(Clone, Copy)]
 enum RequiredSettlementBoundary {
     Startup,
+    Model,
     Tool,
     Child,
     ChildBackstop,
@@ -493,6 +495,7 @@ impl RequiredSettlementBoundary {
     fn settlement(self) -> &'static str {
         match self {
             Self::Startup => "startup_steering_authority",
+            Self::Model => "model_outcome_settlement",
             Self::Tool => "ordinary_tool_outcome_settlement",
             Self::Child => "sub_agent_result_settlement",
             Self::ChildBackstop => "cancellation_backstop_settlement",
@@ -503,6 +506,7 @@ impl RequiredSettlementBoundary {
     fn owner_disappeared(self) -> &'static str {
         match self {
             Self::Startup => "startup_settlement_owner_disappeared",
+            Self::Model => "model_outcome_owner_disappeared",
             Self::Tool => "ordinary_tool_outcome_owner_disappeared",
             Self::Child => "sub_agent_result_owner_disappeared",
             Self::ChildBackstop => "cancellation_backstop_owner_disappeared",
@@ -4405,6 +4409,9 @@ where
                 Some((generation, llm_outcome)) = self.llm_outcome_rx.recv() => {
                     self.process_generation_tagged_llm_outcome(generation, llm_outcome)
                         .await;
+                    if self.fatal_local_authority_fence.fatal_authority_loss_is_latched() {
+                        return self.fatal_local_authority_exit();
+                    }
                     // FM-5 prevention: terminal states exit the loop explicitly.
                     if let StepResult::Terminal(outcome) = self.state.step_result() {
                         tracing::info!(
@@ -4695,7 +4702,12 @@ where
             .take()
             .and_then(|capture| self.observe_llm_attempt(&capture));
         if let Err(error) = self.process_llm_outcome(llm_outcome, observation).await {
-            tracing::warn!(%error, "Outcome rejected by state machine");
+            tracing::warn!(
+                conv_id = %self.context.conversation_id,
+                generation,
+                %error,
+                "Could not apply LLM outcome"
+            );
         }
     }
 
@@ -4803,6 +4815,7 @@ where
         completion: RequiredCompletion,
     ) -> CompletionSettlement {
         let boundary = match &completion {
+            RequiredCompletion::Model(_) => RequiredSettlementBoundary::Model,
             RequiredCompletion::Tool(_) => RequiredSettlementBoundary::Tool,
             RequiredCompletion::Child { .. } => RequiredSettlementBoundary::Child,
         };
@@ -4825,7 +4838,7 @@ where
         );
         let settlement = async {
             let mut events = match completion {
-                RequiredCompletion::Tool(transition) => {
+                RequiredCompletion::Model(transition) | RequiredCompletion::Tool(transition) => {
                     Box::pin(self.apply_transition_result_with_authority(
                         *transition,
                         None,
@@ -4950,7 +4963,14 @@ where
         }
 
         let is_llm_outcome = matches!(&outcome, EffectOutcome::Llm(_));
-        let is_tool_outcome = matches!(&outcome, EffectOutcome::Tool(_));
+        let completion: Option<fn(Box<transition::TransitionResult>) -> RequiredCompletion> =
+            match &outcome {
+                EffectOutcome::Llm(_) | EffectOutcome::RetryTimeout { .. } => {
+                    Some(RequiredCompletion::Model)
+                }
+                EffectOutcome::Tool(_) => Some(RequiredCompletion::Tool),
+                EffectOutcome::SubAgent { .. } | EffectOutcome::Persist(_) => None,
+            };
 
         let replay_update = match &outcome {
             EffectOutcome::Llm(LlmOutcome::Response {
@@ -5013,17 +5033,18 @@ where
         let has_owned_terminal_settlement = self.pending_direct_turn_terminal.is_some()
             || (self.context.is_sub_agent
                 && matches!(result.new_state.step_result(), StepResult::Terminal(_)));
-        let generated_events = if is_tool_outcome && !has_owned_terminal_settlement {
-            match self
-                .settle_required_completion(RequiredCompletion::Tool(Box::new(result)))
-                .await
-            {
-                CompletionSettlement::DurableFactEstablished => Vec::new(),
-                CompletionSettlement::DurableFactUnclassified(error) => return Err(error),
-            }
-        } else {
-            self.apply_transition_result(result).await?
-        };
+        let generated_events =
+            if let Some(completion) = completion.filter(|_| !has_owned_terminal_settlement) {
+                match self
+                    .settle_required_completion(completion(Box::new(result)))
+                    .await
+                {
+                    CompletionSettlement::DurableFactEstablished => Vec::new(),
+                    CompletionSettlement::DurableFactUnclassified(error) => return Err(error),
+                }
+            } else {
+                self.apply_transition_result(result).await?
+            };
         self.commit_foreground_membership();
         for event in generated_events.into_iter().rev() {
             self.event_tx
@@ -24517,6 +24538,116 @@ mod steer_drain_detector_tests {
         }
     }
 
+    fn model_tool_response() -> LlmOutcome {
+        let ConvState::ToolExecuting {
+            current_tool,
+            assistant_message,
+            ..
+        } = ordinary_completion_state()
+        else {
+            unreachable!()
+        };
+        LlmOutcome::Response {
+            content: assistant_message.content,
+            tool_calls: vec![current_tool],
+            end_turn: false,
+            usage: phoenix_llm::Usage::default(),
+            request_id: assistant_message.message_id,
+            provider_replay: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_completion_sqlite_busy_cannot_leave_a_live_waiter() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("busy.db");
+        let path = path.to_str().unwrap();
+        let db = crate::db::Database::open_migrated_for_test(path)
+            .await
+            .unwrap();
+        let id = "busy-turn";
+        let initial = ConvState::LlmRequesting { attempt: 1 };
+        db.create_conversation(id, id, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        db.update_conversation_state(id, &initial).await.unwrap();
+        db.update_steering_queue(id, &[mk_entry("pending", "still owed")])
+            .await
+            .unwrap();
+        let (event_tx, event_rx) = mpsc::channel(32);
+        let (watch_tx, watch_rx) = watch::channel(initial.clone());
+        let mut runtime = ConversationRuntime::new(
+            ConvContext::coordinator(id, "test-model", 200_000, 16_384, Some("anthropic".into())),
+            initial.clone(),
+            crate::runtime::traits::DatabaseStorage::new(db.clone()),
+            Arc::new(MockLlmClient::new("test-model")),
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx,
+            SseBroadcaster::new(128, 0),
+        )
+        .with_state_watcher(watch_tx);
+        let mut broadcasts = runtime.broadcast_tx.subscribe();
+        let response = model_tool_response();
+        let writer = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        runtime
+            .process_generation_tagged_llm_outcome(runtime.llm_request_generation, response)
+            .await;
+        writer.rollback().await.unwrap();
+
+        assert!(runtime
+            .fatal_local_authority_fence
+            .fatal_authority_loss_is_latched());
+        assert!(!watch_rx.has_changed().unwrap());
+        assert!(broadcasts.try_recv().is_err());
+        assert!(runtime.tool_executor.recorded_executions().is_empty());
+        assert!(runtime.llm_client.recorded_requests().is_empty());
+        assert_eq!(
+            runtime.run().await,
+            RuntimeExitDisposition::FatalLocalAuthorityLoss
+        );
+        db.pool().close().await;
+        let reopened = crate::db::Database::open(path).await.unwrap();
+        assert_eq!(reopened.get_conversation(id).await.unwrap().state, initial);
+        assert_eq!(
+            reopened.get_steering_queue(id).await.unwrap()[0].message_id,
+            "pending"
+        );
+        assert!(reopened.get_messages(id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn llm_completion_owns_unpublished_state_until_the_save_finishes() {
+        let initial = ConvState::LlmRequesting { attempt: 1 };
+        let (mut runtime, storage) =
+            build_runtime_with_state_and_queue("llm-owner", initial.clone(), vec![]);
+        let (watch_tx, watch_rx) = watch::channel(initial);
+        runtime = runtime.with_state_watcher(watch_tx);
+        let fence = Arc::clone(&runtime.fatal_local_authority_fence);
+        let (started, release) = storage.gate_state_update();
+        let settlement = tokio::spawn(async move {
+            runtime
+                .process_generation_tagged_llm_outcome(
+                    runtime.llm_request_generation,
+                    model_tool_response(),
+                )
+                .await;
+        });
+        started.await.unwrap();
+        assert!(!watch_rx.has_changed().unwrap());
+        assert!(!fence.is_closed());
+        settlement.abort();
+        assert!(settlement.await.unwrap_err().is_cancelled());
+        assert!(fence.fatal_authority_loss_is_latched());
+        assert!(fence.owners_at_first_close().is_some_and(|count| count > 0));
+        assert!(release.send(()).is_err());
+    }
+
     fn ordinary_completion_state() -> ConvState {
         let mut state = mk_tool_executing();
         if let ConvState::ToolExecuting {
@@ -35379,6 +35510,23 @@ mod retry_timer_epoch_tests {
                 .state,
             ConvState::RecoverableContinuationFailure { .. }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_fire_cannot_lose_its_only_wakeup_on_a_failed_save() {
+        let mut rt = runtime_requesting();
+        rt.process_event(server_overload()).await.unwrap();
+        let (generation, attempt) = rt.retry_outcome_rx.recv().await.unwrap();
+        assert!(!rt.retry_timeout_is_stale(generation));
+        rt.storage.set_fail_state_update(true);
+        assert!(rt
+            .process_outcome(EffectOutcome::RetryTimeout { attempt })
+            .await
+            .is_err());
+        assert!(rt
+            .fatal_local_authority_fence
+            .fatal_authority_loss_is_latched());
+        assert!(rt.llm_client.recorded_requests().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
