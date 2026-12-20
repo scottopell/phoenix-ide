@@ -2223,7 +2223,10 @@ async fn project_blueprint_real_browser() {
         } else {
             b"git-content"
         };
-        assert_eq!(std::fs::read(managed.join("keep")).unwrap(), expected);
+        assert!(
+            std::fs::read(managed.join("keep")).unwrap() == expected,
+            "managed representative contents differ"
+        );
         managed_paths.push(managed);
         let reservations: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
@@ -2252,14 +2255,17 @@ async fn project_blueprint_real_browser() {
         assert_eq!(count, 2);
     }
     assert_ne!(managed_paths[0], managed_paths[1]);
-    assert_eq!(std::fs::read(git.join("keep")).unwrap(), b"git-content");
-    assert_eq!(
-        std::fs::read(shared.join("keep")).unwrap(),
-        b"shared-content"
+    assert!(
+        std::fs::read(git.join("keep")).unwrap() == b"git-content",
+        "source representative contents differ"
     );
-    assert_eq!(
-        std::fs::read(replacement.join("keep")).unwrap(),
-        b"replacement-content"
+    assert!(
+        std::fs::read(shared.join("keep")).unwrap() == b"shared-content",
+        "shared representative contents differ"
+    );
+    assert!(
+        std::fs::read(replacement.join("keep")).unwrap() == b"replacement-content",
+        "replacement representative contents differ"
     );
     let edit = &receipt["managedEdit"];
     assert_eq!(edit["runtimeId"], second_runtime);
