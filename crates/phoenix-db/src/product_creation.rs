@@ -1521,6 +1521,11 @@ impl Database {
             );
         }
         normalize_product_creation_intent(intent)?;
+        if intent.workspace != ProductCreationWorkspace::ManagedWorktree {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Project direct checkout composition is not supported".into(),
+            ));
+        }
         let roots = capture
             .ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?
             .roots();
@@ -7233,6 +7238,25 @@ mod product_creation_tests {
         let project = db.get_project_blueprint("p").await.unwrap().unwrap();
         let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
         let intent = intent("/git", "inspect");
+        let mut direct = intent.clone();
+        direct.workspace = ProductCreationWorkspace::UseThisCheckout;
+        assert!(matches!(
+            db.accept_project_member("direct-refused", "p", &direct, Some(&capture))
+                .await,
+            Err(DbError::ProductCreationIntentInvalid(_))
+        ));
+        assert!(db
+            .load_product_creation_job("direct-refused")
+            .await
+            .unwrap()
+            .is_none());
+        let project_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_projects WHERE request_id = 'direct-refused'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(project_rows, 0);
         sqlx::query("CREATE TRIGGER reject_capture BEFORE INSERT ON product_creation_project_roots WHEN NEW.ordinal = 1 BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(db.pool()).await.unwrap();
         assert!(db
             .accept_project_member("failed", "p", &intent, Some(&capture))
@@ -7252,6 +7276,12 @@ mod product_creation_tests {
                 .await
                 .unwrap(),
             ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            db.accept_project_member("accepted", "p", &direct, None)
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
         ));
         assert!(matches!(
             db.accept_project_member("cancel-first", "p", &intent, Some(&capture))
