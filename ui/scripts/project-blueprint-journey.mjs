@@ -14,16 +14,60 @@ assert.ok([gitRoot, sharedRoot, replacementRoot].every(path => path && isAbsolut
   'distinct absolute fixture paths are required');
 assert.ok(password, 'the disposable owner password is required');
 
+function awaitServerReady() {
+  return new Promise((resolve, reject) => {
+    const input = process.stdin;
+    let line = '';
+    const timer = setTimeout(() => finish(new Error('timed out waiting for ready')), 120000);
+    function finish(error) {
+      clearTimeout(timer);
+      input.off('data', onData);
+      input.off('end', onEnd);
+      input.off('error', finish);
+      input.pause();
+      if (error) reject(error);
+      else resolve();
+    }
+    function onEnd() {
+      finish(new Error('fixture stdin closed before ready'));
+    }
+    function onData(chunk) {
+      line += chunk.toString('utf8');
+      if (line.length > 1024) return finish(new Error('fixture ready line is too long'));
+      const newline = line.indexOf('\n');
+      if (newline === -1) return;
+      try {
+        assert.deepEqual(JSON.parse(line.slice(0, newline)), { phase: 'ready' });
+        assert.equal(line.slice(newline + 1).trim(), '');
+      } catch {
+        return finish(new Error('invalid fixture ready line'));
+      }
+      finish();
+    }
+    if (input.readableEnded || input.destroyed) return onEnd();
+    input.on('data', onData);
+    input.once('end', onEnd);
+    input.once('error', finish);
+  });
+}
+
 const browser = await chromium.launch({ headless: true, timeout: 15000 });
 try {
   const context = await browser.newContext({ baseURL: origin.origin, viewport: { width: 1440, height: 1000 } });
-  const login = await context.request.post('/api/auth/login', { data: { password }, maxRedirects: 0, timeout: 5000 })
-    .catch(() => { throw new Error('owned browser login transport failed'); });
-  assert.equal(login.status(), 200, 'ordinary owner login succeeded');
-  const status = await context.request.get('/api/auth/status', { maxRedirects: 0, timeout: 5000 });
-  assert.equal(status.status(), 200, 'owner status reachable');
-  const auth = await status.json();
-  assert.ok(auth.auth_required === true && auth.authenticated === true, 'authenticated owner session is required');
+  async function loginOwner() {
+    const login = await context.request.post('/api/auth/login', { data: { password }, maxRedirects: 0, timeout: 5000 })
+      .catch(() => { throw new Error('owned browser login transport failed'); });
+    assert.equal(login.status(), 200, 'ordinary owner login succeeded');
+  }
+  async function ownerAuthenticated() {
+    const status = await context.request.get('/api/auth/status', { maxRedirects: 0, timeout: 5000 });
+    assert.equal(status.status(), 200, 'owner status reachable');
+    const auth = await status.json();
+    assert.equal(auth.auth_required, true, 'fixture must require owner authentication');
+    return auth.authenticated === true;
+  }
+  await loginOwner();
+  assert.ok(await ownerAuthenticated(), 'authenticated owner session is required');
 
   const newPage = async () => {
     const page = await context.newPage();
@@ -242,6 +286,13 @@ try {
   await assertSavedView(discovery, changedRoots);
 
   const memberPath = `${projectPath}/members`;
+  const memberCreationPosts = [];
+  context.on('request', request => {
+    const url = new URL(request.url());
+    if (url.origin === origin.origin && url.pathname === memberPath && request.method() === 'POST') {
+      memberCreationPosts.push(request.postDataJSON()?.requestId);
+    }
+  });
   const snapshotPath = '/api/product-conversation-reads/snapshot';
   const memberRegion = tab => panelOf(tab).getByRole('region', { name: 'Project member requests', exact: true });
   const submitMember = tab => Promise.all([
@@ -343,7 +394,7 @@ try {
   assert.equal(replayed.status, 202, 'identical request replays acceptance after a blueprint edit');
   assert.deepEqual(replayed.body, acceptedMember, 'replay keeps the reserved identity and original capture');
 
-  const staleMemberView = await newPage();
+  let staleMemberView = await newPage();
   const [memberRead] = await Promise.all([
     staleMemberView.waitForResponse(response => matches(response, 'GET', memberPath)),
     staleMemberView.goto(savedURL.href),
@@ -387,6 +438,15 @@ try {
     };
   }
 
+  async function readRuntimeState(tab, runtimeId) {
+    const response = await tab.evaluate(async path => {
+      const result = await fetch(path);
+      return { status: result.status, body: await result.json() };
+    }, `/api/test/projects/blueprints/runtime-state/${encodeURIComponent(runtimeId)}`);
+    assert.equal(response.status, 200, 'authenticated fixture state is readable');
+    return response.body;
+  }
+
   async function assertPublishedInitialExchange(tab, memberLink, { slug, id, requestId, runtimeId }) {
     const href = await memberLink.getAttribute('href');
     const [opening] = await Promise.all([
@@ -415,16 +475,7 @@ try {
     assert.equal(await panelOf(reopened).count(), 0, 'ordinary conversation has no qualification panel');
     assert.equal(new URL(reopened.url()).searchParams.has('qualify-project-blueprint'), false);
 
-    const runtimeStatePath = `/api/test/projects/blueprints/runtime-state/${encodeURIComponent(runtimeId)}`;
-    async function readRuntimeState() {
-      const response = await reopened.evaluate(async path => {
-        const result = await fetch(path);
-        return { status: result.status, body: await result.json() };
-      }, runtimeStatePath);
-      assert.equal(response.status, 200, 'authenticated fixture state is readable');
-      return response.body;
-    }
-    const beforeDenial = await readRuntimeState();
+    const beforeDenial = await readRuntimeState(reopened, runtimeId);
     const persistedMessageIds = beforeDenial.messages.map(([id]) => id);
     const objectiveIndex = persistedMessageIds.indexOf(initialExchange.messageId);
     const replyIndex = persistedMessageIds.indexOf(initialExchange.assistantMessageId);
@@ -461,7 +512,7 @@ try {
     assert.equal(followup.status, 400, 'ordinary runtime dispatch specifically refuses the Project workspace');
     const denial = followup.body;
     assert.match(denial.error, /Project workspace is not an executable WorkScope environment/);
-    const afterDenial = await readRuntimeState();
+    const afterDenial = await readRuntimeState(reopened, runtimeId);
     assert.deepEqual(afterDenial, beforeDenial,
       'denied follow-up leaves observed messages, turn and effect identities, steering records, and runtime handle unchanged');
     const [afterDenialRead] = await Promise.all([
@@ -479,7 +530,43 @@ try {
     return { ...initialExchange, href, canonicalRoute: snapshot.canonical_route };
   }
 
+  const creationPostsAtCut = [requestId, first.published.requestId, requestId, exchangeRequestId];
+  assert.deepEqual(memberCreationPosts, creationPostsAtCut, 'B was submitted exactly once before restart');
+
+  // Retire every old document and its streams before the harness joins the old server.
+  await Promise.all([discovery.goto('about:blank'), editor.goto('about:blank'), staleMemberView.close()]);
+  const ready = awaitServerReady();
+  await Promise.all([
+    ready,
+    new Promise((resolve, reject) => {
+      const marker = JSON.stringify({ phase: 'b-accepted', requestId: exchangeRequestId });
+      process.stdout.write(`${marker}\n`, error => error ? reject(error) : resolve());
+    }),
+  ]);
+  if (!await ownerAuthenticated()) await loginOwner();
+  assert.ok(await ownerAuthenticated(), 'authenticated owner session is required after restart');
+
+  staleMemberView = await newPage();
+  const [recoveredMembers] = await Promise.all([
+    staleMemberView.waitForResponse(response => matches(response, 'GET', memberPath)),
+    staleMemberView.goto(savedURL.href),
+  ]);
+  assert.equal(recoveredMembers.status(), 200, 'fresh server reads the persisted members before resuming delivery');
+  assertMembers(await recoveredMembers.json(), [acceptedMember, first.published, exchangeMember]);
+  await assertSavedView(staleMemberView, roots);
+  await assertPendingMember(staleMemberView, 1);
+  const recoveredB = memberRegion(staleMemberView).locator(`[data-member-id="${exchangeMemberId}"]`);
+  await recoveredB.getByText('Pending — conversation not available yet', { exact: true }).waitFor();
+  assert.equal(await recoveredB.getByRole('link').count(), 0, 'B stays pending after restart until explicit publication');
+  await publishedLink(memberRegion(staleMemberView), first.published);
+  assert.deepEqual(memberCreationPosts, creationPostsAtCut, 'restart readback did not resubmit creation');
+
   const second = await publishExchange(exchangeMember);
+  const beforePublishRetry = await readRuntimeState(staleMemberView, second.runtimeId);
+  assert.deepEqual(await publishExchange(exchangeMember), second, 'retry returns the same B publication receipt');
+  assert.deepEqual(await readRuntimeState(staleMemberView, second.runtimeId), beforePublishRetry,
+    'publish retry leaves the observed persisted runtime state unchanged');
+  assert.deepEqual(memberCreationPosts, creationPostsAtCut, 'B publication and retry did not resubmit creation');
   assert.notEqual(first.runtimeId, second.runtimeId);
   assert.notEqual(first.published.slug, second.published.slug);
 
@@ -520,6 +607,11 @@ try {
   assert.notEqual(firstExchange.assistantMessageId, secondExchange.assistantMessageId);
   assert.notEqual(firstExchange.canonicalRoute, secondExchange.canonicalRoute);
 
+  await discovery.goto(savedURL.href);
+  await assertSavedView(discovery, roots);
+  await editor.goto(savedURL.href);
+  await assertSavedView(editor, roots);
+
   // Hold an otherwise valid draft changing the folder back while another tab archives the Project.
   await editButton.click();
   await rootPath(2).fill(replacementRoot);
@@ -540,6 +632,8 @@ try {
   assert.match(staleDraft.requestId, uuid);
   assert.ok(![requestId, first.published.requestId, exchangeRequestId].includes(staleDraft.requestId), 'stale submission was a new request, not a replay');
   assert.deepEqual(staleDraft, { requestId: staleDraft.requestId });
+  assert.deepEqual(memberCreationPosts, [...creationPostsAtCut, staleDraft.requestId],
+    'the only member creation POST after restart was the refused archive control');
   const { error: staleMemberError } = await staleMember.json();
   assert.ok(typeof staleMemberError === 'string' && staleMemberError.trim());
   const staleMemberAlert = memberRegion(staleMemberView).getByRole('alert');
