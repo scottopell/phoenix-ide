@@ -77,14 +77,19 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         async move {
             let result = if context.is_ordinary_parent() {
                 let input = tool.input.to_value();
-                match SelfGoalOperation::parse(tool.name(), input) {
-                    Err(error) => {
+                match (
+                    SelfGoalOperation::parse(tool.name(), input),
+                    active_turn.as_ref(),
+                ) {
+                    (Err(error), _) => {
                         ToolResult::error(tool.id.clone(), format!("Invalid input: {error}")).into()
                     }
-                    Ok(operation) => {
-                        let turn = active_turn
-                            .as_ref()
-                            .ok_or("self-goal tool has no active turn authority")?;
+                    (Ok(_), None) => ToolResult::error(
+                        tool.id.clone(),
+                        "This tool requires an active turn with Goal authority.".into(),
+                    )
+                    .into(),
+                    (Ok(operation), Some(turn)) => {
                         let assistant_message_id = assistant_message_id
                             .as_ref()
                             .ok_or("self-goal tool outside executing state")?;

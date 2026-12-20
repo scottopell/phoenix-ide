@@ -5466,7 +5466,7 @@ where
                 let storage = self.storage.clone();
                 let conversation_id = self.context.conversation_id.clone();
                 let write = async move { storage.record_execution_cancel(&conversation_id).await };
-                if let Err(error) = self.await_ordinary_batch_commit(write).await {
+                if let Err(error) = self.await_commit_with_cancellation(write).await {
                     self.observe_native_cancel_persistence_failure(&terminal_event, &error);
                     return Err(error);
                 }
@@ -5748,7 +5748,7 @@ where
                     .to_string());
             };
             for effect in downstream_dispatch {
-                if self.cancellation_defers_dispatch(&effect) {
+                if self.cancellation_defers_dispatch(&effect)? {
                     continue;
                 }
                 if authority.requires_committed_state() {
@@ -6091,7 +6091,7 @@ where
             let mut state_committed = false;
             let mut new_turn_input_persisted = false;
             for (effect_index, effect) in result.effects.into_iter().enumerate() {
-                if self.cancellation_defers_dispatch(&effect) {
+                if self.cancellation_defers_dispatch(&effect)? {
                     continue;
                 }
                 if authority.requires_committed_state()
@@ -6984,7 +6984,7 @@ where
                     }
                 }
             };
-            self.await_ordinary_batch_commit(write).await?;
+            self.await_commit_with_cancellation(write).await?;
         }
         if let Some(activation) = activation {
             self.release_native_spawn_activation(activation);
@@ -9072,7 +9072,9 @@ where
         if self.has_pending_cancellation()
             && matches!(
                 effect,
-                AuthoritativeEffect::RequestLlm | AuthoritativeEffect::ExecuteTool { .. }
+                AuthoritativeEffect::RequestLlm
+                    | AuthoritativeEffect::ExecuteTool { .. }
+                    | AuthoritativeEffect::RequestContinuation { .. }
             )
         {
             return Ok(None);
@@ -12201,7 +12203,7 @@ where
                         }
                     }
                 };
-                self.await_ordinary_batch_commit(write).await?;
+                self.await_commit_with_cancellation(write).await?;
                 self.note_continuation_checkpoint(&agent_msg);
 
                 merge_trusted_tool_results(
@@ -12583,7 +12585,12 @@ where
         let explore_bash = self.context.explore_bash;
 
         let mut available_tools = tool_executor.definitions_for_language(llm_language).await;
-        self_goal::add_definitions(&mut available_tools, self.context.is_ordinary_parent());
+        self_goal::add_definitions(
+            &mut available_tools,
+            self.context.is_ordinary_parent()
+                && (self.active_direct_turn.is_some()
+                    || matches!(purpose, OrdinaryRequestPurpose::SuccessorCapacity)),
+        );
         if let Some(tool) = available_tools
             .iter_mut()
             .find(|tool| tool.name == "spawn_agents")
@@ -24565,6 +24572,104 @@ mod steer_drain_detector_tests {
     }
 
     #[tokio::test]
+    async fn first_goal_call_without_turn_admission_is_a_paired_refusal() {
+        use phoenix_core::domain::tool_availability::ToolAvailability;
+        let workspace = tempfile::tempdir().unwrap();
+        for (name, input) in [
+            ("enable_auto_continuation", serde_json::json!({})),
+            ("create_goal", serde_json::json!({"objective":"finish"})),
+        ] {
+            let (mut rt, storage) = build_runtime_with_state_and_queue(
+                "unbound",
+                ConvState::LlmRequesting { attempt: 1 },
+                vec![],
+            );
+            rt.context.set_filesystem_root(workspace.path().to_owned());
+            let (_, live) = rt
+                .prepare_overhead_without_recall(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap();
+            assert!(!live.iter().any(|definition| definition.name == name));
+            let (_, retained) = rt.prepare_successor_overhead().await.unwrap();
+            assert!(retained.iter().any(|definition| definition.name == name));
+            storage.seed_tool_admission_policy("unbound", ToolAvailability::all(retained));
+            let tool = ToolCall::new("goal", ToolInput::from_name_and_value(name, input.clone()));
+            rt.process_outcome(EffectOutcome::Llm(LlmOutcome::Response {
+                content: vec![ContentBlock::tool_use("goal", name, input)],
+                tool_calls: vec![tool],
+                end_turn: false,
+                usage: phoenix_llm::Usage::default(),
+                request_id: "unbound-goal".into(),
+                provider_replay: None,
+            }))
+            .await
+            .unwrap();
+            let event = rt
+                .observe_tool_preparation_for_test()
+                .await
+                .unwrap()
+                .unwrap();
+            let Event::ToolComplete {
+                tool_use_id,
+                result,
+            } = &event
+            else {
+                panic!("missing admission must produce a finalized refusal");
+            };
+            assert_eq!(tool_use_id, "goal");
+            assert!(result.is_error());
+            assert!(result.output().contains("active turn"));
+            rt.process_event(event).await.unwrap();
+            assert_eq!(storage.recorded_messages().len(), 2);
+            assert!(!rt.fatal_local_authority_fence.is_closed());
+            assert!(rt.tool_executor.recorded_executions().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_at_first_model_save_drains_unissued_call_without_launch() {
+        use futures::FutureExt as _;
+        let (rt, storage) = build_runtime_with_state_and_queue(
+            "stop-before-tool",
+            ConvState::LlmRequesting { attempt: 1 },
+            vec![],
+        );
+        let (ack, _rx) = mpsc::channel(1);
+        let (events, _, inbox) =
+            crate::runtime::cancellation_inbox::channel(rt.event_tx.clone(), ack);
+        let mut rt = rt.with_cancellation_input_receiver(inbox);
+        events
+            .send(Event::UserCancel {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::UserRequested,
+            })
+            .await
+            .unwrap();
+        rt.process_outcome(EffectOutcome::Llm(model_tool_response()))
+            .await
+            .unwrap();
+        assert!(rt.has_pending_cancellation());
+        assert!(rt.serial_dispatch().preparation.is_none());
+        assert_eq!(rt.settle_cancellation_input().await, None);
+        let observation = rt
+            .foreground_dispatch
+            .observe()
+            .now_or_never()
+            .expect("unissued tool is ready to retire");
+        let event = rt
+            .accept_foreground_observation(observation)
+            .unwrap()
+            .unwrap();
+        rt.process_event(event).await.unwrap();
+        assert_eq!(rt.state, ConvState::Idle);
+        assert!(rt.tool_executor.recorded_executions().is_empty());
+        assert!(storage.recorded_messages().iter().any(|m| matches!(
+            &m.content, MessageContent::Tool(result) if result.tool_use_id == "tool-1" && result.content() == "Skipped due to cancellation"
+        )));
+        assert!(!rt.fatal_local_authority_fence.is_closed());
+    }
+
+    #[tokio::test]
     async fn llm_completion_sqlite_busy_cannot_leave_a_live_waiter() {
         let temp = tempfile::TempDir::new().unwrap();
         let path = temp.path().join("busy.db");
@@ -35517,6 +35622,77 @@ mod retry_timer_epoch_tests {
                 .state,
             ConvState::RecoverableContinuationFailure { .. }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_retry_save_precedes_ordinary_and_continuation_dispatch() {
+        use crate::runtime::cancellation_inbox::{CancellationInput, UserCancellation};
+        use crate::runtime::traits::RuntimeStopOccurrence;
+        use phoenix_core::domain::sm_state::{
+            ServerOverloadPhase, ServerOverloadRetry, ServerOverloadTarget,
+        };
+        for target in [
+            ServerOverloadTarget::Ordinary,
+            ServerOverloadTarget::Continuation {
+                operation_id: "summary".into(),
+                rejected_tool_calls: vec![],
+            },
+        ] {
+            let (tx, rx) = mpsc::channel(1);
+            let mut rt = runtime_requesting().with_cancellation_input_receiver(rx);
+            let now = phoenix_time::utc_now();
+            rt.install_live_state(
+                ConvState::ServerOverloadRetrying {
+                    retry: ServerOverloadRetry {
+                        target,
+                        phase: ServerOverloadPhase::Waiting { retry_at: now },
+                        attempt: 2,
+                        started_at: now,
+                        deadline_at: now + chrono::Duration::seconds(120),
+                        logical_request_id: "logical".into(),
+                        model_id: "test-model".into(),
+                    },
+                },
+                now,
+                false,
+            )
+            .unwrap();
+            let Some(RuntimeStopOccurrence::Resident(occurrence)) = rt.runtime_stop_occurrence()
+            else {
+                panic!("expected cancellable overload retry");
+            };
+            let (started, release) = rt.storage.gate_state_update();
+            let stop = async {
+                started.await.unwrap();
+                tx.send(CancellationInput::Addressed(UserCancellation {
+                    reason: None,
+                    cause: crate::state_machine::event::CancelCause::OwnerRuntimeStop {
+                        occurrence,
+                    },
+                }))
+                .await
+                .unwrap();
+                // Capacity returns only when the executor has read Stop during the write.
+                drop(tx.reserve().await.unwrap());
+                release.send(()).unwrap();
+            };
+            phoenix_time::timer::timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    rt.process_outcome(EffectOutcome::RetryTimeout { attempt: 2 }),
+                    stop
+                )
+                .0
+                .unwrap();
+            })
+            .await
+            .expect("retry save must observe Stop before it completes");
+            assert!(rt.has_pending_cancellation());
+            assert!(rt.llm_task_handle.is_none());
+            assert_eq!(rt.settle_cancellation_input().await, None);
+            assert_eq!(rt.state, ConvState::Idle);
+            assert!(rt.llm_client.recorded_requests().is_empty());
+            assert!(!rt.fatal_local_authority_fence.is_closed());
+        }
     }
 
     #[tokio::test(start_paused = true)]
