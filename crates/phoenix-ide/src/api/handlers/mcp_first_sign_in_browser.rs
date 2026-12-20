@@ -8,7 +8,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use phoenix_core::domain::instance_identity::OwnerPassword;
-use phoenix_mcp::{McpClientManager, McpConnState, McpToolCallError};
+use phoenix_mcp::{McpClientManager, McpConnState};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -311,13 +311,11 @@ async fn qualify() {
                 async move {
                     match caller.call_tool(SLOT, "fixture_read", json!({})).await {
                         Ok(result) if result.contains("fixture-result") => StatusCode::OK,
-                        Err(McpToolCallError::Failed(error))
-                            if error.starts_with("MCP sign-in required") =>
-                        {
+                        Err(error) if error.starts_with("MCP sign-in required") => {
                             assert!(db.get_mcp_oauth_token(SLOT).await.unwrap().is_none());
                             StatusCode::CONFLICT
                         }
-                        Err(McpToolCallError::Failed(error))
+                        Err(error)
                             if error == format!("MCP server '{SLOT}': unauthorized (HTTP 401)") =>
                         {
                             StatusCode::UNAUTHORIZED
