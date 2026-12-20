@@ -7235,6 +7235,15 @@ mod product_creation_tests {
         assert_eq!(project_rows, 0);
     }
 
+    async fn assert_project_direct_retry_conflicts(db: &Database, direct: &ProductCreationIntent) {
+        assert!(matches!(
+            db.accept_project_member("accepted", "p", direct, None)
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
+    }
+
     #[tokio::test]
     async fn project_acceptance_rolls_back_and_replays_after_archive() {
         let db = Database::open_in_memory().await.unwrap();
@@ -7285,12 +7294,7 @@ mod product_creation_tests {
                 .unwrap(),
             ProductCreationAcceptOutcome::Accepted(_)
         ));
-        assert!(matches!(
-            db.accept_project_member("accepted", "p", &direct, None)
-                .await
-                .unwrap(),
-            ProductCreationAcceptOutcome::Conflict
-        ));
+        assert_project_direct_retry_conflicts(&db, &direct).await;
         assert!(matches!(
             db.accept_project_member("cancel-first", "p", &intent, Some(&capture))
                 .await
