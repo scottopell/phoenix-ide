@@ -367,6 +367,53 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         terminal.then_some(RuntimeExitDisposition::Terminal)
     }
 
+    pub(super) async fn settle_retained_model_stop(&mut self) -> Result<(), String> {
+        if !matches!(
+            self.cancellation_custody,
+            CancellationCustody::Pending(ObservedCancellation { cutoff: None, .. })
+        ) {
+            return Ok(());
+        }
+        let observed = self
+            .cancellation_custody
+            .take_pending()
+            .expect("retained Stop");
+        if self.stale_owner_stop(observed.input.cause()) {
+            refuse_during_exit(observed.input);
+            return Ok(());
+        }
+        let (event, receipt) = observed.input.into_parts();
+        self.cancellation_custody = CancellationCustody::Applying(None);
+        let had_retry = self.terminal_transition_retry.is_some();
+        let result =
+            Box::pin(self.process_event_with_authority(
+                event,
+                super::TransitionAuthority::RequiredSettlement,
+            ))
+            .await;
+        self.cancellation_custody = CancellationCustody::Idle;
+        if let CancellationReceipt::Acknowledged {
+            acknowledgement, ..
+        } = receipt
+        {
+            let _ =
+                acknowledgement.send(result.clone().map(|()| AcknowledgedEventOutcome::Settled));
+        }
+        match result {
+            Err(error)
+                if !had_retry
+                    && self.terminal_transition_retry.is_some()
+                    && self.registered_followup_owner_is_usable(
+                        super::TransitionAuthority::OwnedCompletionFollowup,
+                        &error,
+                    ) =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     pub(super) fn cancellation_defers_dispatch(&mut self, effect: &Effect) -> Result<bool, String> {
         if !self.has_pending_cancellation() {
             return Ok(false);

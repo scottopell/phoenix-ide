@@ -4874,6 +4874,9 @@ where
                 ))
                 .await?;
             }
+            if matches!(boundary, RequiredSettlementBoundary::Model) {
+                Box::pin(self.settle_retained_model_stop()).await?;
+            }
             Ok::<(), String>(())
         };
         let settlement = phoenix_db::settling(wait, settlement).await;
@@ -19260,6 +19263,10 @@ mod authoritative_user_message_effect_tests {
             ),
         );
         rt.ordinary_turn_context = None;
+        rt.active_direct_turn = Some(Box::new(crate::runtime::traits::ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(1),
+            generation: 0,
+        }));
         let (actual_system, actual_tools) = rt
             .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
             .await
@@ -24648,9 +24655,9 @@ mod steer_drain_detector_tests {
         rt.process_outcome(EffectOutcome::Llm(model_tool_response()))
             .await
             .unwrap();
-        assert!(rt.has_pending_cancellation());
+        assert!(!rt.has_pending_cancellation());
         assert!(rt.serial_dispatch().preparation.is_none());
-        assert_eq!(rt.settle_cancellation_input().await, None);
+        assert!(matches!(rt.state, ConvState::CancellingTool { .. }));
         let observation = rt
             .foreground_dispatch
             .observe()
@@ -35631,12 +35638,16 @@ mod retry_timer_epoch_tests {
         use phoenix_core::domain::sm_state::{
             ServerOverloadPhase, ServerOverloadRetry, ServerOverloadTarget,
         };
-        for target in [
-            ServerOverloadTarget::Ordinary,
-            ServerOverloadTarget::Continuation {
-                operation_id: "summary".into(),
-                rejected_tool_calls: vec![],
-            },
+        for (target, fail_stop) in [
+            (ServerOverloadTarget::Ordinary, false),
+            (ServerOverloadTarget::Ordinary, true),
+            (
+                ServerOverloadTarget::Continuation {
+                    operation_id: "summary".into(),
+                    rejected_tool_calls: vec![],
+                },
+                false,
+            ),
         ] {
             let (tx, rx) = mpsc::channel(1);
             let mut rt = runtime_requesting().with_cancellation_input_receiver(rx);
@@ -35662,6 +35673,7 @@ mod retry_timer_epoch_tests {
                 panic!("expected cancellable overload retry");
             };
             let (started, release) = rt.storage.gate_state_update();
+            let storage = Arc::clone(&rt.storage);
             let stop = async {
                 started.await.unwrap();
                 tx.send(CancellationInput::Addressed(UserCancellation {
@@ -35674,25 +35686,83 @@ mod retry_timer_epoch_tests {
                 .unwrap();
                 // Capacity returns only when the executor has read Stop during the write.
                 drop(tx.reserve().await.unwrap());
+                storage.set_fail_state_update(fail_stop);
                 release.send(()).unwrap();
             };
-            phoenix_time::timer::timeout(Duration::from_secs(30), async {
+            let outcome = phoenix_time::timer::timeout(Duration::from_secs(30), async {
                 tokio::join!(
                     rt.process_outcome(EffectOutcome::RetryTimeout { attempt: 2 }),
                     stop
                 )
                 .0
-                .unwrap();
             })
             .await
             .expect("retry save must observe Stop before it completes");
-            assert!(rt.has_pending_cancellation());
+            assert!(!rt.has_pending_cancellation());
             assert!(rt.llm_task_handle.is_none());
-            assert_eq!(rt.settle_cancellation_input().await, None);
-            assert_eq!(rt.state, ConvState::Idle);
             assert!(rt.llm_client.recorded_requests().is_empty());
-            assert!(!rt.fatal_local_authority_fence.is_closed());
+            if fail_stop {
+                assert!(outcome
+                    .unwrap_err()
+                    .contains("injected state update failure"));
+                assert!(rt
+                    .fatal_local_authority_fence
+                    .fatal_authority_loss_is_latched());
+                assert!(matches!(storage.get_current_state("conv-retry"),
+                    Some(ConvState::ServerOverloadRetrying { retry }) if matches!(retry.phase, ServerOverloadPhase::InFlight)
+                ));
+            } else {
+                outcome.unwrap();
+                assert_eq!(rt.state, ConvState::Idle);
+                assert!(!rt.fatal_local_authority_fence.is_closed());
+            }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_replacing_retry_dispatch_preserves_terminal_retry_and_diagnostic() {
+        use crate::runtime::cancellation_inbox::{CancellationInput, UserCancellation};
+        let (tx, rx) = mpsc::channel(1);
+        let mut rt = runtime_requesting().with_cancellation_input_receiver(rx);
+        let turn = crate::runtime::traits::ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(92),
+            generation: 1,
+        };
+        rt.storage.set_active_direct_turn(Some(turn.clone()));
+        rt.active_direct_turn = Some(Box::new(turn));
+        rt.process_event(server_overload()).await.unwrap();
+        let ConvState::ServerOverloadRetrying { retry } = &rt.state else {
+            panic!("overload should schedule a retry");
+        };
+        let attempt = retry.attempt;
+        rt.storage.set_settle_active_direct_turn_failures(1);
+        let (acknowledgement, mut reply) = tokio::sync::oneshot::channel();
+        let (_retire, retirement) = tokio::sync::oneshot::channel();
+        tx.try_send(CancellationInput::Acknowledged {
+            cancellation: UserCancellation {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::OwnerStop {
+                    turn_id: 92,
+                    generation: 1,
+                    authenticated: true,
+                },
+            },
+            acknowledgement,
+            retirement,
+        })
+        .unwrap();
+        rt.process_outcome(EffectOutcome::RetryTimeout { attempt })
+            .await
+            .unwrap();
+        assert!(reply.try_recv().unwrap().is_err());
+        assert!(!rt.fatal_local_authority_fence.is_closed());
+        assert!(rt.terminal_transition_retry.is_some());
+        assert!(rt.llm_task_handle.is_none());
+        phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        rt.retry_terminal_transition().await;
+        assert_eq!(rt.state, ConvState::Idle);
+        assert!(rt.active_direct_turn.is_none());
+        assert!(rt.llm_client.recorded_requests().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
