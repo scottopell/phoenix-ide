@@ -1065,6 +1065,7 @@ impl OAuthRequestError {
             | crate::TransportError::RetryableHttp { .. }
             | crate::TransportError::Quiescence(_)
             | crate::TransportError::NotDispatched(_)
+            | crate::TransportError::NativeEligibilityStoreUnavailable
             | crate::TransportError::Rpc { .. } => {
                 Self::Permanent("OAuth request could not be completed under the HTTP policy".into())
             }

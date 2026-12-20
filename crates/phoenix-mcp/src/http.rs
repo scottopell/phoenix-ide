@@ -423,10 +423,16 @@ async fn guarded_bearer(
     cell: Option<&SharedBearer>,
     guard: &NativeDispatchGuard,
 ) -> Result<(OAuthBearer, HeaderValue), TransportError> {
-    if !guard.is_current().await {
-        return Err(TransportError::NotDispatched(
-            "native MCP dispatch authorization is no longer current".into(),
-        ));
+    match guard.check_current().await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(TransportError::NotDispatched(
+                "native MCP dispatch authorization is no longer current".into(),
+            ));
+        }
+        Err(crate::NativeEligibilityStoreUnavailable) => {
+            return Err(TransportError::NativeEligibilityStoreUnavailable);
+        }
     }
     request_bearer(cell)
         .filter(|(bearer, _)| bearer.grant_id == guard.grant_id() && !bearer.rejected)
@@ -1320,7 +1326,7 @@ impl SseFramer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::OAuthBearer;
     use crate::{
@@ -1487,8 +1493,8 @@ mod tests {
 
     type RouteMap = Arc<ResponseRoutes>;
 
-    struct TestServer {
-        url: String,
+    pub(crate) struct TestServer {
+        pub(crate) url: String,
         requests: Arc<Mutex<Vec<RecordedRequest>>>,
         responses: Arc<Mutex<VecDeque<CannedResponse>>>,
         routes: RouteMap,
@@ -1582,7 +1588,7 @@ mod tests {
                 .insert(path.to_string(), responses.into());
         }
 
-        fn recorded(&self) -> Vec<(String, String)> {
+        pub(crate) fn recorded(&self) -> Vec<(String, String)> {
             self.requests
                 .lock()
                 .unwrap()
@@ -1846,6 +1852,10 @@ mod tests {
         ]
     }
 
+    pub(crate) async fn pinned_recovery_fixture() -> TestServer {
+        TestServer::start(handshake_responses("recovered")).await
+    }
+
     async fn connect_http(server: &TestServer, auth: HttpAuth) -> Result<crate::McpServer, String> {
         McpClientManager::connect_one(
             "remote",
@@ -1879,7 +1889,7 @@ mod tests {
 
         let denied = NativeDispatchGuard {
             grant,
-            verify: Arc::new(|| Box::pin(async { false })),
+            verify: Arc::new(|| Box::pin(async { Ok(false) })),
         };
         let error = transport
             .request_bound(
@@ -1897,7 +1907,7 @@ mod tests {
         let other_grant = crate::McpOAuthGrantId::generate();
         let mismatched = NativeDispatchGuard {
             grant: other_grant,
-            verify: Arc::new(|| Box::pin(async { true })),
+            verify: Arc::new(|| Box::pin(async { Ok(true) })),
         };
         let error = transport
             .request_bound(
@@ -1915,7 +1925,7 @@ mod tests {
         server.push_responses(vec![echo_id_response(&serde_json::json!({"tools": []}))]);
         let current = NativeDispatchGuard {
             grant,
-            verify: Arc::new(|| Box::pin(async { true })),
+            verify: Arc::new(|| Box::pin(async { Ok(true) })),
         };
         let result = transport
             .request_bound(
@@ -1945,7 +1955,7 @@ mod tests {
         *bearer.write().unwrap() = Some(OAuthBearer::new("access-token".into(), grant));
         let guard = NativeDispatchGuard {
             grant,
-            verify: Arc::new(|| Box::pin(async { true })),
+            verify: Arc::new(|| Box::pin(async { Ok(true) })),
         };
         let mcp = crate::McpServer::connect_with_routing(
             "remote",
@@ -2009,7 +2019,7 @@ mod tests {
             *bearer.write().unwrap() = Some(OAuthBearer::new("access-token".into(), grant));
             let guard = NativeDispatchGuard {
                 grant,
-                verify: Arc::new(|| Box::pin(async { true })),
+                verify: Arc::new(|| Box::pin(async { Ok(true) })),
             };
             let mcp = crate::McpServer::connect_with_routing(
                 "remote",

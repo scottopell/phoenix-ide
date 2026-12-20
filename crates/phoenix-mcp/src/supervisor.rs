@@ -280,6 +280,7 @@ impl SupervisorHandle {
         cancel: CancellationToken,
         expected_schema: Option<Value>,
     ) -> Result<CallOutcome, McpOneShotError> {
+        let deadline = config.tool_call_deadline()?;
         self.call_bound_retaining_completion(
             config,
             expected_epoch,
@@ -288,6 +289,7 @@ impl SupervisorHandle {
             cancel,
             expected_schema,
             None,
+            deadline,
         )
         .await
         .map_err(|failure| failure.error)
@@ -303,15 +305,9 @@ impl SupervisorHandle {
         cancel: CancellationToken,
         expected_schema: Option<Value>,
         dispatch_guard: Option<NativeDispatchGuard>,
+        deadline: phoenix_time::timer::Instant,
     ) -> Result<CallOutcome, CallFailure> {
         let (reply, mut receive) = oneshot::channel();
-        let deadline = phoenix_time::timer::Instant::now()
-            .checked_add(self.snapshot().config.tool_call_timeout())
-            .ok_or_else(|| {
-                McpOneShotError::NotDispatched(
-                    "MCP tool call timeout exceeds platform deadline range".into(),
-                )
-            })?;
         let call_cancel = cancel.child_token();
         let command = Command::Call {
             config,
@@ -1128,9 +1124,18 @@ impl Actor {
                     return;
                 };
                 if let Some(guard) = &dispatch_guard {
-                    if server.installed_grant() != Some(guard.grant_id())
-                        || !guard.is_current().await
-                    {
+                    let current = server.installed_grant() == Some(guard.grant_id())
+                        && tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                let _ = reply.send(Err(McpOneShotError::NotDispatched(
+                                    "MCP tool call cancelled".into(),
+                                )));
+                                return;
+                            }
+                            current = guard.is_current() => current,
+                        };
+                    if !current {
                         let _ = reply.send(Err(McpOneShotError::NotDispatched(
                             "Verified native MCP OAuth grant was replaced or revoked".into(),
                         )));
@@ -1994,7 +1999,7 @@ mod epoch_tests {
         let handle = SupervisorHandle::connected(server);
         let guard = NativeDispatchGuard {
             grant: crate::McpOAuthGrantId::generate(),
-            verify: Arc::new(|| Box::pin(async { false })),
+            verify: Arc::new(|| Box::pin(async { Ok(false) })),
         };
         let failure = handle
             .call_bound_retaining_completion(
@@ -2005,6 +2010,7 @@ mod epoch_tests {
                 CancellationToken::new(),
                 None,
                 Some(guard),
+                handle.snapshot().config.tool_call_deadline().unwrap(),
             )
             .await;
         let Err(failure) = failure else {

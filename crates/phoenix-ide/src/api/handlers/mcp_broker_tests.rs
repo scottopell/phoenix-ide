@@ -756,6 +756,46 @@ fn ember_grant_inspection_returns_only_the_authoritative_native_slot_without_act
     println!("\n{COMPLETE}");
 }
 
+async fn check_native_preflight_budget(
+    db: &phoenix_db::Database,
+    tool: &dyn crate::tools::Tool,
+    traffic: &FixtureTraffic,
+) {
+    assert_eq!(db.pool().options().get_max_connections(), 1);
+    let posts = traffic.mcp_posts.load(Ordering::Relaxed);
+    let connection = db.pool().acquire().await.unwrap();
+
+    let context = crate::coordinator_extensions::tests::context();
+    let cancel = context.cancel.clone();
+    let call = tool.run(json!({}), context);
+    tokio::pin!(call);
+    tokio::select! {
+        biased;
+        _ = &mut call => panic!("grant preflight must wait for the held connection"),
+        () = std::future::ready(()) => cancel.cancel(),
+    }
+    let cancelled = phoenix_time::timer::timeout(Duration::from_secs(2), call)
+        .await
+        .expect("preflight must observe cancellation while the connection is held");
+    assert!(!cancelled.is_success());
+    assert_eq!(
+        cancelled.output(),
+        "MCP tool call cancelled during preflight"
+    );
+
+    let call = tool.run(json!({}), crate::coordinator_extensions::tests::context());
+    let timed_out = phoenix_time::timer::timeout(Duration::from_secs(8), call)
+        .await
+        .expect("preflight must honor the tool deadline while the connection is held");
+    assert!(!timed_out.is_success());
+    assert_eq!(
+        timed_out.output(),
+        "MCP tool call timed out during preflight"
+    );
+    assert_eq!(traffic.mcp_posts.load(Ordering::Relaxed), posts);
+    drop(connection);
+}
+
 #[allow(clippy::too_many_lines)]
 async fn check_native_oauth_projection(home: &Path) {
     let logs = CapturedLogs::default();
@@ -882,6 +922,7 @@ async fn check_native_oauth_projection(home: &Path) {
         .resolve(&advertised.name, Some(&advertised.input_schema))
         .await
         .unwrap();
+    check_native_preflight_budget(&db, initial_tool.as_ref(), &traffic).await;
     traffic.release_ordinary_get.notify_one();
     phoenix_time::timer::timeout(
         Duration::from_secs(5),
