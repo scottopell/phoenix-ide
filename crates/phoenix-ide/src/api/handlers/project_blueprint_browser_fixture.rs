@@ -1893,6 +1893,13 @@ async fn project_blueprint_real_browser() {
     std::fs::write(shared.join("keep"), "shared-content").unwrap();
     std::fs::write(replacement.join("keep"), "replacement-content").unwrap();
     let source_identity_before = crate::project_root_observation::checkout_identity(&git).unwrap();
+    let source_head = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&git)
+        .output()
+        .unwrap();
+    assert!(source_head.status.success());
+    let source_pin = String::from_utf8(source_head.stdout).unwrap();
     let shared_metadata_before = std::fs::metadata(&shared).unwrap();
     let shared_identity_before = (shared_metadata_before.dev(), shared_metadata_before.ino());
     let worktrees_before = phoenix_core::git::test_command(&[])
@@ -2306,6 +2313,25 @@ async fn project_blueprint_real_browser() {
             .await
             .unwrap();
     assert_eq!(live_count, 1, "one accepted retained Project member");
+    let live_reservations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
+    )
+    .bind(live_request)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(live_reservations, 1, "exactly one live member reservation");
+    let source_reservations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_resource_reservations WHERE resource_identity=?1",
+    )
+    .bind(git.to_str().unwrap())
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        source_reservations, 0,
+        "supplied source is not reserved as owned"
+    );
     let live_conversation = db.get_conversation(live_runtime).await.unwrap();
     assert!(!live_conversation.archived);
     let live_cwd = std::path::Path::new(&live_conversation.cwd);
@@ -2337,6 +2363,10 @@ async fn project_blueprint_real_browser() {
     assert!(
         std::fs::canonicalize(&owned.5).unwrap() == std::fs::canonicalize(live_cwd).unwrap(),
         "published workspace destination differs"
+    );
+    assert!(
+        owned.4 == source_pin.trim(),
+        "live checkout selected a different source revision"
     );
     let live_head = phoenix_core::git::test_command(&[])
         .args(["rev-parse", "HEAD"])
@@ -2404,8 +2434,8 @@ async fn project_blueprint_real_browser() {
     expected_worktrees.extend(managed_paths.iter().cloned());
     actual_worktrees.sort();
     expected_worktrees.sort();
-    assert_eq!(
-        actual_worktrees, expected_worktrees,
+    assert!(
+        actual_worktrees == expected_worktrees,
         "no unexpected worktrees"
     );
     assert!(
