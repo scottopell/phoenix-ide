@@ -9387,14 +9387,17 @@ where
                                 error_kind: crate::db::ErrorKind::ServerError,
                                 message: format!("Failed to start continuation summary: {error}"),
                             };
-                        self.state = ConvState::RecoverableContinuationFailure { failure };
+                        let expected_start = std::mem::replace(
+                            &mut self.state,
+                            ConvState::RecoverableContinuationFailure { failure },
+                        );
                         self.state_updated_at = phoenix_time::utc_now();
                         let terminal = self.active_direct_turn.as_ref().map(|_| {
                             crate::runtime::traits::ActiveDirectTurnTerminal::Failed {
                                 reason: error,
                             }
                         });
-                        let recovery_outcome = match self
+                        let recovery_outcome = self
                             .storage
                             .recover_continuation_start(
                                 &crate::runtime::traits::ContinuationStartRecoverySettlement {
@@ -9406,93 +9409,54 @@ where
                                     state_updated_at: self.state_updated_at,
                                 },
                             )
-                            .await
-                        {
-                            Ok(outcome) => outcome,
-                            Err(recovery_error) => {
+                            .await;
+                        match recovery_outcome {
+                            Ok(crate::db::ContinuationCommitOutcome::Applied) => {}
+                            Ok(crate::db::ContinuationCommitOutcome::Stale) => {
+                                return Err(format!(
+                                    "stale continuation recovery for {}",
+                                    request.operation_id
+                                ));
+                            }
+                            Ok(crate::db::ContinuationCommitOutcome::Duplicate) | Err(_) => {
                                 let persisted = self
                                     .storage
                                     .get_state_snapshot(&self.context.conversation_id)
                                     .await?;
+                                let resume = persisted.state == expected_start;
+                                if !resume
+                                    && !matches!(
+                                        &persisted.state,
+                                        ConvState::RecoverableContinuationFailure { failure }
+                                            if failure.request == request
+                                    )
+                                {
+                                    return Err(format!(
+                                        "cannot establish continuation start or recovery for {}: {recovery_outcome:?}",
+                                        request.operation_id
+                                    ));
+                                }
                                 self.reconcile_live_state(
                                     persisted.state,
                                     persisted.state_updated_at,
                                 )?;
-                                if matches!(
-                                    &self.state,
-                                    ConvState::RecoverableContinuationFailure { failure }
-                                        if failure.request.operation_id == request.operation_id
-                                ) {
-                                    self.active_direct_turn = None;
-                                    self.pending_direct_turn_terminal = None;
-                                    self.direct_turn_cancellation_initiated = None;
+                                if resume {
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
-                                        .persisted_message(message.clone());
+                                        .persisted_message(message);
+                                    drop(reserved_range);
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
                                         .event(|sequence_id| self.direct_state_event(sequence_id));
-                                }
-                                if matches!(
-                                    &self.state,
-                                    ConvState::AwaitingContinuation { request: persisted }
-                                        if persisted.operation_id == request.operation_id
-                                ) {
-                                    tracing::warn!(
-                                        %recovery_error,
-                                        operation_id = %request.operation_id,
-                                        "continuation start committed ambiguously; resuming persisted operation"
-                                    );
-                                    let _ = self
-                                        .broadcast_tx
-                                        .admitted_publication(admitted)
-                                        .persisted_message(message.clone());
-                                    drop(reserved_range);
                                     return Ok(None);
                                 }
-                                self.continuation_effect_disposition =
-                                    ContinuationEffectDisposition::AbortRemaining;
-                                drop(reserved_range);
-                                tracing::error!(
-                                    %recovery_error,
-                                    operation_id = %request.operation_id,
-                                    "continuation start and recovery transactions both failed; restored durable state"
-                                );
-                                return Ok(None);
-                            }
-                        };
-                        if recovery_outcome == crate::db::ContinuationCommitOutcome::Duplicate {
-                            let persisted = self
-                                .storage
-                                .get_state_snapshot(&self.context.conversation_id)
-                                .await?;
-                            self.reconcile_live_state(persisted.state, persisted.state_updated_at)?;
-                            if matches!(
-                                &self.state,
-                                ConvState::AwaitingContinuation { request: persisted_request }
-                                    if persisted_request.operation_id == request.operation_id
-                            ) {
-                                let _ = self
-                                    .broadcast_tx
-                                    .admitted_publication(admitted)
-                                    .persisted_message(message);
-                                drop(reserved_range);
-                                let _ = self
-                                    .broadcast_tx
-                                    .admitted_publication(admitted)
-                                    .event(|sequence_id| self.direct_state_event(sequence_id));
-                                return Ok(None);
                             }
                         }
-                        if self.active_direct_turn.is_some()
-                            && recovery_outcome == crate::db::ContinuationCommitOutcome::Applied
-                        {
-                            self.active_direct_turn = None;
-                            self.pending_direct_turn_terminal = None;
-                            self.direct_turn_cancellation_initiated = None;
-                        }
+                        self.active_direct_turn = None;
+                        self.pending_direct_turn_terminal = None;
+                        self.direct_turn_cancellation_initiated = None;
                         self.continuation_effect_disposition =
                             ContinuationEffectDisposition::AbortRemaining;
                         let _ = self
@@ -19907,45 +19871,47 @@ mod authoritative_user_message_effect_tests {
     }
 
     #[tokio::test]
-    async fn continuation_start_recovery_failure_restores_durable_state_and_aborts_dispatch() {
-        let (mut rt, storage, _rx) = runtime(
+    async fn continuation_start_recovery_failure_cannot_republish_the_consumed_wait() {
+        let (mut rt, storage, mut rx) = runtime(
             DirectTurnMaterializationEligibility::StaleAuthority,
             AuthoritativeUserMessageMaterialization::StaleAuthority,
         );
-        let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
-            operation_id: "double-start-failure".to_string(),
-            rejected_tool_calls: Vec::new(),
-            attempt: 1,
-        };
+        let initial = ConvState::LlmRequesting { attempt: 1 };
+        rt.state = initial.clone();
         storage
             .update_state(
                 &rt.context.conversation_id,
-                &ConvState::LlmRequesting { attempt: 1 },
+                &initial,
                 phoenix_time::utc_now(),
             )
             .await
             .unwrap();
         storage.set_fail_continuation_commit(true);
         storage.set_continuation_start_recovery_error(true);
-        rt.state = ConvState::AwaitingContinuation {
-            request: request.clone(),
-        };
-
-        rt.apply_transition_result(
-            crate::state_machine::transition::TransitionResult::new(rt.state.clone())
-                .with_effect(Effect::BeginContinuation {
-                    request: request.clone(),
-                    content: crate::db::MessageContent::agent(vec![ContentBlock::text("response")]),
-                    display_data: None,
-                    usage_data: phoenix_core::domain::llm_types::Usage::default(),
-                    message_id: request.operation_id.clone(),
-                })
-                .with_effect(Effect::RequestContinuation { request }),
+        rt.process_generation_tagged_llm_outcome(
+            rt.llm_request_generation,
+            LlmOutcome::Response {
+                content: vec![ContentBlock::text("response")],
+                tool_calls: vec![],
+                end_turn: true,
+                usage: phoenix_llm::Usage {
+                    input_tokens: 1_000_000,
+                    ..Default::default()
+                },
+                request_id: "double-start-failure".into(),
+                provider_replay: None,
+            },
         )
-        .await
-        .expect("recovery transaction failure must reconcile to durable authority");
+        .await;
 
-        assert_eq!(rt.state, ConvState::LlmRequesting { attempt: 1 });
+        assert!(rt
+            .fatal_local_authority_fence
+            .fatal_authority_loss_is_latched());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            storage.get_current_state(&rt.context.conversation_id),
+            Some(initial)
+        );
         assert!(rt.llm_task_handle.is_none());
         assert_eq!(
             storage.get_all_messages(&rt.context.conversation_id).len(),
@@ -24675,6 +24641,20 @@ mod steer_drain_detector_tests {
 
     #[tokio::test]
     async fn llm_completion_sqlite_busy_cannot_leave_a_live_waiter() {
+        busy_model_save(model_tool_response()).await;
+    }
+
+    #[tokio::test]
+    async fn continuation_start_sqlite_busy_cannot_leave_a_live_waiter() {
+        let mut response = model_tool_response();
+        let LlmOutcome::Response { usage, .. } = &mut response else {
+            unreachable!()
+        };
+        usage.input_tokens = 1_000_000;
+        busy_model_save(response).await;
+    }
+
+    async fn busy_model_save(response: LlmOutcome) {
         let temp = tempfile::TempDir::new().unwrap();
         let path = temp.path().join("busy.db");
         let path = path.to_str().unwrap();
@@ -24709,7 +24689,6 @@ mod steer_drain_detector_tests {
         )
         .with_state_watcher(watch_tx);
         let mut broadcasts = runtime.broadcast_tx.subscribe();
-        let response = model_tool_response();
         let writer = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
         runtime
             .process_generation_tagged_llm_outcome(runtime.llm_request_generation, response)
@@ -28381,7 +28360,12 @@ mod steer_drain_detector_tests {
         use crate::runtime::traits::MessageStore;
         use phoenix_core::domain::db_schema::UsageData;
         use phoenix_core::domain::retry_policy::GENERIC_MAX_ATTEMPTS;
-        for typed_outcome in [false, true] {
+        for (typed_outcome, id, count) in [
+            (false, "duplicate", 2),
+            (true, "duplicate", 2),
+            (true, "  ", 1),
+            (false, "", 1),
+        ] {
             let conversation_id = if typed_outcome {
                 "typed-invalid-round"
             } else {
@@ -28394,15 +28378,19 @@ mod steer_drain_detector_tests {
                 },
                 vec![],
             );
-            let tool = ToolCall::new(
-                "duplicate",
-                ToolInput::Think(crate::state_machine::state::ThinkInput {
-                    thoughts: "must not run".into(),
-                }),
-            );
-            let content =
-                vec![ContentBlock::tool_use("duplicate", "think", serde_json::json!({})); 2];
-            let tool_calls = vec![tool.clone(), tool];
+            if id.trim().is_empty() {
+                let turn = crate::runtime::traits::ActiveDirectTurn {
+                    turn_id: phoenix_workflow::TurnAuthorityId(401),
+                    generation: 1,
+                };
+                storage.set_active_direct_turn(Some(turn.clone()));
+                runtime.active_direct_turn = Some(Box::new(turn));
+            }
+            let name = "enable_auto_continuation";
+            let input = serde_json::json!({});
+            let tool = ToolCall::new(id, ToolInput::from_name_and_value(name, input.clone()));
+            let content = vec![ContentBlock::tool_use(id, name, input); count];
+            let tool_calls = vec![tool; count];
             if typed_outcome {
                 runtime
                     .process_outcome(EffectOutcome::Llm(LlmOutcome::Response {
@@ -28427,6 +28415,7 @@ mod steer_drain_detector_tests {
                     .await
                     .unwrap();
             }
+            assert!(!runtime.fatal_local_authority_fence.is_closed());
             assert!(matches!(
                 runtime.state,
                 ConvState::Error {

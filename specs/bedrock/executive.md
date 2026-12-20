@@ -203,6 +203,11 @@ under REQ-BED-033. This prevents a live model wait with no remaining producer.
 Restart uses the committed conversation, turn and steering records. A provider
 response lost before its first commit has no independent replay receipt.
 
+Blank provider tool IDs take the invalid-response path before Goal admission
+or execution. If both a continuation start and its recovery write are
+ambiguous, Phoenix requires the matching committed start or recoverable
+failure before publishing. Reloading the original wait cannot settle the response.
+
 During a cancellable model state save the executor reads Stop without
 interrupting the write. A retained Stop takes priority over ordinary and
 continuation requests. If the first tool has yet to launch, the executor

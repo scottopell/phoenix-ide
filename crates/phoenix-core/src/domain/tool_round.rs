@@ -20,6 +20,7 @@ pub struct ToolRoundAssembly {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolRoundError {
+    BlankCall,
     ResultCountMismatch { tool_uses: usize, results: usize },
     DuplicateCall { tool_use_id: String },
     UnknownResult { tool_use_id: String },
@@ -29,6 +30,7 @@ pub enum ToolRoundError {
 impl fmt::Display for ToolRoundError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BlankCall => write!(f, "blank tool_use identity"),
             Self::ResultCountMismatch { tool_uses, results } => write!(
                 f,
                 "tool_use count ({tool_uses}) != tool_result count ({results})"
@@ -96,6 +98,9 @@ pub fn validate_response_tool_calls(
     content: &[ContentBlock],
     tool_calls: &[ToolCall],
 ) -> Result<(), ToolRoundError> {
+    if tool_calls.iter().any(|call| call.id.trim().is_empty()) {
+        return Err(ToolRoundError::BlankCall);
+    }
     validate_tool_round_ids(
         phoenix_tool_ids(content),
         tool_calls.iter().map(|call| call.id.as_str()),
