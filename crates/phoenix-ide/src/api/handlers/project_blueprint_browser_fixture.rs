@@ -580,260 +580,103 @@ async fn assert_replaced_checkout_refused(
 }
 
 #[cfg(unix)]
-type RecoveryRoots = Vec<(
-    i64,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-)>;
+#[derive(Default)]
+struct CompletedQualifications(tokio::sync::Mutex<std::collections::HashSet<String>>);
 
 #[cfg(unix)]
-struct RecoveryCheckpoint {
-    project_id: String,
-    request_id: String,
-    job: phoenix_db::ProductCreationJobRecord,
-    roots: RecoveryRoots,
-    receipt: serde_json::Value,
-}
-
-#[cfg(unix)]
-struct RecoveryControl {
-    database_path: String,
-    checkpoint: tokio::sync::Mutex<Option<RecoveryCheckpoint>>,
-}
-
-#[cfg(unix)]
-async fn recovery_roots(
-    db: &phoenix_db::Database,
-    request_id: &str,
-) -> Result<RecoveryRoots, FixtureError> {
-    sqlx::query_as("SELECT ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
-        .bind(request_id).fetch_all(db.pool()).await
-        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))
-}
-
-#[cfg(unix)]
-#[allow(clippy::too_many_lines)]
-async fn accept_with_recovery(
+async fn publish_by_stable_id(
     State(state): State<AppState>,
-    axum::Extension(control): axum::Extension<std::sync::Arc<RecoveryControl>>,
-    Path(project_id): Path<String>,
-    Json(input): Json<MemberInput>,
-) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
-    let (published, existing): (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM product_creation_projects p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE p.project_id=?1 AND j.status='published'), (SELECT count(*) FROM product_creation_projects WHERE request_id=?2)")
-        .bind(&project_id).bind(&input.request_id).fetch_one(state.db.pool()).await
+    axum::Extension(completed): axum::Extension<std::sync::Arc<CompletedQualifications>>,
+    Path((project_id, request_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    let mut completed = completed.0.lock().await;
+    let belongs: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND project_id=?2)")
+        .bind(&request_id).bind(&project_id).fetch_one(state.db.pool()).await
         .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-    if published != 1 || existing != 0 {
-        return accept_member(State(state), Path(project_id), Json(input)).await;
+    if !belongs {
+        return Err(fixture_error(
+            StatusCode::NOT_FOUND,
+            "accepted member not found",
+        ));
     }
-    let db = phoenix_db::Database::open(&control.database_path)
-        .await
-        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-    let accepting = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
-        db.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm::default()),
-    );
-    let request_id = input.request_id.clone();
-    let result = accept_member(
-        State(accepting.clone()),
-        Path(project_id.clone()),
-        Json(input),
-    )
-    .await?;
-    let job = db
+    let job = state
+        .db
         .get_product_creation_job(&request_id)
         .await
         .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
-        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "accepted request disappeared"))?;
-    let roots = recovery_roots(&db, &request_id).await?;
-    let starts: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM product_creation_project_root_starts WHERE request_id=?1",
-    )
-    .bind(&request_id)
-    .fetch_one(db.pool())
-    .await
-    .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-    if job.status != "accepted"
-        || job.attempt_count != 1
-        || job.delivery_attempt_count != 1
-        || job.claim_generation != 0
-        || job.claim_worker_id.is_some()
-        || job.published_product_id.is_some()
-        || starts != 0
-        || roots.len() != 2
-        || roots[0].1 != "git_checkout"
-        || roots[1].1 != "directory"
-    {
+        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "accepted job not found"))?;
+    if job.status == "published" {
+        if !completed.contains(&request_id) {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                "qualification completion not observed",
+            ));
+        }
+        let runtime_id = job
+            .published_conversation_id
+            .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "published runtime missing"))?;
+        let mut receipt = member_receipt(&state, &request_id).await?;
+        if receipt["status"] != "published" {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                "published binding missing",
+            ));
+        }
+        receipt["runtimeId"] = json!(runtime_id);
+        return Ok(Json(receipt));
+    }
+    if job.status != "accepted" {
         return Err(fixture_error(
             StatusCode::CONFLICT,
-            "recovery cut is not an untouched mixed-root acceptance",
+            "member is not accepted",
         ));
     }
-    let receipt = result.1 .0.clone();
-    drop(accepting);
-    db.pool().close().await;
-    let mut checkpoint = control.checkpoint.lock().await;
-    if checkpoint.is_some() {
-        return Err(fixture_error(
-            StatusCode::CONFLICT,
-            "recovery checkpoint already exists",
-        ));
-    }
-    *checkpoint = Some(RecoveryCheckpoint {
-        project_id,
-        request_id,
-        job,
-        roots,
-        receipt,
-    });
+    let result =
+        publish_exchange_member(State(state), Path((project_id, request_id.clone()))).await?;
+    completed.insert(request_id);
     Ok(result)
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_lines)]
-async fn publish_with_recovery(
-    State(state): State<AppState>,
-    axum::Extension(control): axum::Extension<std::sync::Arc<RecoveryControl>>,
-    Path((project_id, request_id)): Path<(String, String)>,
-) -> Result<Json<serde_json::Value>, FixtureError> {
-    let mut guard = control.checkpoint.lock().await;
-    if guard.as_ref().is_some_and(|checkpoint| {
-        checkpoint.project_id != project_id || checkpoint.request_id != request_id
-    }) {
-        return Err(fixture_error(
-            StatusCode::CONFLICT,
-            "publication does not match recovery checkpoint",
-        ));
-    }
-    let checkpoint = guard.take();
-    drop(guard);
-    let Some(checkpoint) = checkpoint else {
-        let published: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_projects p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE p.project_id=?1 AND j.status='published'")
-            .bind(&project_id).fetch_one(state.db.pool()).await
-            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-        if published != 0 {
-            return Err(fixture_error(
-                StatusCode::CONFLICT,
-                "missing recovery checkpoint",
-            ));
-        }
-        return publish_exchange_member(State(state), Path((project_id, request_id))).await;
-    };
-    let db = phoenix_db::Database::open(&control.database_path)
-        .await
-        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-    let reopened = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
-        db.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm::default()),
-    );
+async fn assert_unclaimed_cut(db: &phoenix_db::Database, request_id: &str) {
     let job = db
-        .get_product_creation_job(&request_id)
+        .get_product_creation_job(request_id)
         .await
-        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
-        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "accepted request did not reopen"))?;
-    if job != checkpoint.job || recovery_roots(&db, &request_id).await? != checkpoint.roots {
-        return Err(fixture_error(
-            StatusCode::CONFLICT,
-            "accepted job or capture changed across reopen",
-        ));
-    }
-    let replay = accept_member(
-        State(reopened.clone()),
-        Path(project_id.clone()),
-        Json(MemberInput {
-            request_id: request_id.clone(),
-        }),
+        .unwrap()
+        .expect("durable accepted B");
+    assert_eq!(job.status, "accepted");
+    assert_eq!(
+        (
+            job.attempt_count,
+            job.delivery_attempt_count,
+            job.claim_generation
+        ),
+        (1, 1, 0)
+    );
+    assert!(job.claim_worker_id.is_none());
+    assert!(job.published_product_id.is_none());
+    let roots: Vec<(i64, String)> = sqlx::query_as("SELECT ordinal, kind FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(request_id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(
+        roots,
+        vec![(0, "git_checkout".into()), (1, "directory".into())]
+    );
+    let starts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_project_root_starts WHERE request_id=?1",
     )
-    .await?;
-    if replay.0 != StatusCode::ACCEPTED
-        || replay.1 .0 != checkpoint.receipt
-        || db
-            .get_product_creation_job(&request_id)
-            .await
-            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
-            != Some(checkpoint.job)
-        || recovery_roots(&db, &request_id).await? != checkpoint.roots
-    {
-        return Err(fixture_error(
-            StatusCode::CONFLICT,
-            "replayed acceptance changed durable state",
-        ));
-    }
-    let published = publish_exchange_member(
-        State(reopened.clone()),
-        Path((project_id.clone(), request_id.clone())),
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(starts, 0);
+    let reservations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
     )
-    .await?;
-    let runtime_id = published.0["runtimeId"]
-        .as_str()
-        .ok_or_else(|| {
-            fixture_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "published runtime missing",
-            )
-        })?
-        .to_owned();
-    let before_replay =
-        exchange_member_runtime_state(State(reopened.clone()), Path(runtime_id.clone()))
-            .await?
-            .0;
-    let job_before_replay = db
-        .get_product_creation_job(&request_id)
-        .await
-        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-    let replay = accept_member(
-        State(reopened.clone()),
-        Path(project_id.clone()),
-        Json(MemberInput {
-            request_id: request_id.clone(),
-        }),
-    )
-    .await?;
-    if exchange_member_runtime_state(State(reopened), Path(runtime_id))
-        .await?
-        .0
-        != before_replay
-        || db
-            .get_product_creation_job(&request_id)
-            .await
-            .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
-            != job_before_replay
-    {
-        return Err(fixture_error(
-            StatusCode::CONFLICT,
-            "published replay changed execution state",
-        ));
-    }
-    if replay.0 != StatusCode::ACCEPTED
-        || ["id", "requestId", "status", "roots", "slug"]
-            .iter()
-            .any(|key| replay.1 .0[key] != published.0[key])
-    {
-        return Err(fixture_error(
-            StatusCode::CONFLICT,
-            "published recovery replay changed the member",
-        ));
-    }
-    if recovery_roots(&db, &request_id).await? != checkpoint.roots {
-        return Err(fixture_error(
-            StatusCode::CONFLICT,
-            "published recovery changed captured roots",
-        ));
-    }
-    let statuses: Vec<String> = sqlx::query_scalar("SELECT j.status FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id=j.request_id WHERE p.project_id=?1 ORDER BY j.status")
-        .bind(&project_id).fetch_all(db.pool()).await
-        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
-    if statuses != ["accepted", "published", "published"] {
-        return Err(fixture_error(
-            StatusCode::CONFLICT,
-            "recovery left unexpected pending or cancelled work",
-        ));
-    }
-    Ok(published)
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(reservations, 0);
 }
 
 #[cfg(unix)]
@@ -1324,6 +1167,53 @@ async fn prepare_exchange_member(
 }
 
 #[cfg(unix)]
+fn project_fixture_router(state: AppState, workspace: &std::path::Path) -> axum::Router {
+    let production = super::create_router(state.clone());
+    let test_routes = axum::Router::new()
+        .route(
+            "/api/test/projects/capability",
+            get(|| async { Json(json!({"enabled": true})) }),
+        )
+        .route("/api/test/projects/blueprints", post(save).get(list))
+        .route("/api/test/projects/blueprints/{id}", get(read).put(edit))
+        .route("/api/test/projects/blueprints/{id}/archive", post(archive))
+        .route(
+            "/api/test/projects/blueprints/{id}/members",
+            get(list_members).post(accept_member),
+        )
+        .route(
+            "/api/test/projects/blueprints/{id}/members/{request_id}/publish",
+            post(publish_by_stable_id),
+        )
+        .route(
+            "/api/test/projects/blueprints/runtime-state/{conversation_id}",
+            get(exchange_member_runtime_state),
+        )
+        .layer(axum::Extension(std::sync::Arc::new(
+            CompletedQualifications::default(),
+        )))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::auth::auth_middleware,
+        ))
+        .with_state(state.clone());
+    let index = workspace.join("ui/dist/index.html");
+    test_routes
+        .route(
+            "/new",
+            get(move || {
+                let index = index.clone();
+                async move { axum::response::Html(std::fs::read_to_string(index).unwrap()) }
+            }),
+        )
+        .nest_service(
+            "/assets",
+            tower_http::services::ServeDir::new(workspace.join("ui/dist/assets")),
+        )
+        .fallback_service(production)
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
@@ -1427,57 +1317,18 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
-    let production = super::create_router(state.clone());
-    let test_routes = axum::Router::new()
-        .route(
-            "/api/test/projects/capability",
-            get(|| async { Json(json!({"enabled": true})) }),
-        )
-        .route("/api/test/projects/blueprints", post(save).get(list))
-        .route("/api/test/projects/blueprints/{id}", get(read).put(edit))
-        .route("/api/test/projects/blueprints/{id}/archive", post(archive))
-        .route(
-            "/api/test/projects/blueprints/{id}/members",
-            get(list_members).post(accept_with_recovery),
-        )
-        .route(
-            "/api/test/projects/blueprints/{id}/members/{request_id}/publish",
-            post(publish_with_recovery),
-        )
-        .route(
-            "/api/test/projects/blueprints/runtime-state/{conversation_id}",
-            get(exchange_member_runtime_state),
-        )
-        .layer(axum::Extension(std::sync::Arc::new(RecoveryControl {
-            database_path: dbpath.to_string_lossy().into_owned(),
-            checkpoint: tokio::sync::Mutex::new(None),
-        })))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            crate::api::auth::auth_middleware,
-        ))
-        .with_state(state.clone());
-    let index = workspace.join("ui/dist/index.html");
-    let app = test_routes
-        .route(
-            "/new",
-            get(move || {
-                let index = index.clone();
-                async move { axum::response::Html(std::fs::read_to_string(index).unwrap()) }
-            }),
-        )
-        .nest_service(
-            "/assets",
-            tower_http::services::ServeDir::new(workspace.join("ui/dist/assets")),
-        )
-        .fallback_service(production);
+    let app = project_fixture_router(state.clone(), workspace);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(async {
+            let _ = stop.await;
+        })
         .await
         .unwrap();
     });
@@ -1549,17 +1400,94 @@ async fn project_blueprint_real_browser() {
             "PHOENIX_PROJECT_PASSWORD",
             crate::api::federation::gate::TEST_OWNER_PASSWORD,
         )
-        .output()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let mut child = output;
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        stdout.read_line(&mut line),
+    )
+    .await
+    .expect("B acceptance barrier timed out")
+    .unwrap();
+    assert!(
+        n > 0 && line.len() < 4096,
+        "missing or oversized B acceptance marker"
+    );
+    let marker: serde_json::Value = serde_json::from_str(&line).expect("B acceptance marker JSON");
+    assert_eq!(marker["phase"], "b-accepted");
+    let request_id = marker["requestId"]
+        .as_str()
+        .expect("B request ID")
+        .to_owned();
+    uuid::Uuid::parse_str(&request_id).expect("B request UUID");
+    assert_unclaimed_cut(&db, &request_id).await;
+
+    let old_runtime = std::sync::Arc::downgrade(&state.runtime);
+    shutdown.send(()).expect("old server still running");
+    tokio::time::timeout(std::time::Duration::from_secs(60), server)
+        .await
+        .expect("old server did not stop")
+        .unwrap();
+    drop(state);
+    tokio::time::timeout(std::time::Duration::from_secs(30), db.pool().close())
+        .await
+        .expect("old pool did not close");
+    drop(db);
+    assert!(
+        old_runtime.upgrade().is_none(),
+        "old runtime survived server teardown"
+    );
+
+    let db = phoenix_db::Database::open(dbpath.to_str().unwrap())
         .await
         .unwrap();
-    assert!(
-        output.status.success(),
-        "browser failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_unclaimed_cut(&db, &request_id).await;
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
     );
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("browser receipt");
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    let app = project_fixture_router(state.clone(), workspace);
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"phase\":\"ready\"}\n").await.unwrap();
+    stdin.shutdown().await.unwrap();
+    drop(stdin);
+    let mut result = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        stdout.read_to_string(&mut result),
+    )
+    .await
+    .expect("browser completion timed out")
+    .unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
+        .await
+        .expect("browser did not exit")
+        .unwrap();
+    assert!(status.success(), "browser failed: {status}");
+    let receipt: serde_json::Value = serde_json::from_str(&result).expect("browser receipt");
+    assert_eq!(receipt["exchangeRequestId"], request_id);
     let id = receipt["projectId"].as_str().unwrap();
+    let statuses: Vec<String> = sqlx::query_scalar("SELECT j.status FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id=j.request_id WHERE p.project_id=?1 ORDER BY j.status")
+        .bind(id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(statuses, ["accepted", "published", "published"]);
     let rejected_name = receipt["rejectedName"].as_str().unwrap();
     assert!(db.get_project_blueprint(id).await.unwrap().is_none());
     let archived: i64 = sqlx::query_scalar("SELECT archived FROM named_projects WHERE id = ?1")
@@ -1645,6 +1573,17 @@ async fn project_blueprint_real_browser() {
         assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), pin);
         assert_eq!(std::fs::read(managed.join("keep")).unwrap(), b"git-content");
         managed_paths.push(managed);
+        let reservations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            reservations, 1,
+            "exactly one managed checkout reservation after retry"
+        );
         assert_eq!(
             std::fs::canonicalize(cwd.join("1-shared")).unwrap(),
             std::fs::canonicalize(shared_root).unwrap()
