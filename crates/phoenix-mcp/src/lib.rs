@@ -3603,6 +3603,19 @@ impl McpClientManager {
         }
     }
 
+    async fn step_up_authorization(
+        &self,
+        name: &str,
+        handle: &SupervisorHandle,
+        permit: &RecoveryPermit,
+        www_authenticate: &str,
+    ) -> Result<(), String> {
+        let gate = self.oauth.mutation_gate(name);
+        let _mutation = gate.lock().await;
+        self.step_up_authorization_locked(name, handle, permit, www_authenticate, None)
+            .await
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn step_up_authorization_locked(
         &self,
@@ -5685,19 +5698,10 @@ impl McpClientManager {
                     .await
             }
             OAuthRecoveryKind::StepUp { www_authenticate } => {
-                let result = {
-                    let gate = self.oauth.mutation_gate(server_name);
-                    let _mutation = gate.lock().await;
-                    self.step_up_authorization_locked(
-                        server_name,
-                        handle,
-                        &permit,
-                        &www_authenticate,
-                        None,
-                    )
+                if let Err(error) = self
+                    .step_up_authorization(server_name, handle, &permit, &www_authenticate)
                     .await
-                };
-                if let Err(error) = result {
+                {
                     return Err(McpToolCallError::Failed(error));
                 }
                 if sign_in_required {
@@ -7328,9 +7332,13 @@ mod tests {
         let mut narrower = token.clone();
         narrower.scopes.retain(|scope| scope != "fixture.write");
         assert!(!matches_required_grant(&config, url, &narrower));
-        let mut invalid_bearer = token;
-        invalid_bearer.access_token = "not a bearer".into();
-        assert!(!matches_required_grant(&config, url, &invalid_bearer));
+        let mut bearer = token;
+        bearer.access_token = "Az09-._~+/==".into();
+        assert!(matches_required_grant(&config, url, &bearer));
+        for invalid in ["", "not a bearer", "a\tb", "=", "a=b", "é"] {
+            bearer.access_token = invalid.into();
+            assert!(!matches_required_grant(&config, url, &bearer));
+        }
     }
 
     #[test]

@@ -473,7 +473,11 @@ async fn guarded_bearer(
 }
 
 pub(super) fn valid_access_token(token: &str) -> bool {
-    !token.trim().is_empty() && HeaderValue::from_str(&format!("Bearer {token}")).is_ok()
+    let value = token.trim_end_matches('=');
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
 }
 
 fn token_header(token: &OAuthBearer) -> Option<HeaderValue> {
@@ -1042,13 +1046,11 @@ impl ServerStream {
             .headers(self.base_headers.clone())
             .header(ACCEPT, ACCEPT_EVENT_STREAM);
         let (sent, header) = if self.require_sign_in {
-            match required_bearer(self.oauth_bearer.as_ref()) {
-                Ok(bearer) => Some(bearer),
-                Err(_) => {
-                    self.sink.on_session_reset();
-                    return Err("required MCP OAuth bearer is unavailable".to_owned());
-                }
-            }
+            let Ok(bearer) = required_bearer(self.oauth_bearer.as_ref()) else {
+                self.sink.on_session_reset();
+                return Err("required MCP OAuth bearer is unavailable".to_owned());
+            };
+            Some(bearer)
         } else {
             request_bearer(self.oauth_bearer.as_ref())
         }
@@ -2096,19 +2098,17 @@ pub(crate) mod tests {
             Err(TransportError::Unauthorized { .. })
         ));
         assert!(matches!(
-            guarded_bearer(&guard, Some(&bearer), false, true).await,
+            guarded_bearer(Some(&bearer), &guard, true).await,
             Err(TransportError::Unauthorized { .. })
         ));
-        assert!(guarded_bearer(&guard, Some(&bearer), false, false)
-            .await
-            .is_ok());
+        assert!(guarded_bearer(Some(&bearer), &guard, false).await.is_ok());
         *bearer.write().unwrap() = Some(OAuthBearer::expiring(
             "fixture-token".into(),
             crate::McpOAuthGrantId::generate(),
             i64::MAX,
         ));
         assert!(matches!(
-            guarded_bearer(&guard, Some(&bearer), false, true).await,
+            guarded_bearer(Some(&bearer), &guard, true).await,
             Err(TransportError::NotDispatched(_))
         ));
     }
