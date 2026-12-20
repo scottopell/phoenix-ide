@@ -4930,10 +4930,25 @@ impl McpClientManager {
         let name = &binding.server_name;
         let gate = self.oauth.mutation_gate(name);
         let serial = gate.lock().await;
-        let Ok(server) = self
-            .native_binding_server(binding, NativeSlotPurpose::Maintenance)
+        let snapshot = match self
+            .native_slot_access()
+            .current_candidate_checked(
+                name,
+                &binding.config,
+                binding.handle.incarnation,
+                binding.epoch,
+                NativeSlotPurpose::Maintenance,
+            )
             .await
-        else {
+        {
+            Ok(Some((NativeOAuthGrantCandidate::RefreshBound(id), snapshot))) if id == grant => {
+                snapshot
+            }
+            // Claim local recovery, not dispatch. The owned step rechecks eligibility before I/O.
+            Err(NativeEligibilityStoreUnavailable) => binding.handle.snapshot(),
+            Ok(_) => return,
+        };
+        let SupervisorState::Ready(server) = snapshot.state else {
             return;
         };
         let rejected = server
@@ -9643,6 +9658,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One ordered fault-injection sequence shares the same grant and fence.
     async fn pinned_recovery_retries_transient_eligibility_read_without_losing_rotation() {
         let server = http::tests::pinned_recovery_fixture().await;
         let name = PINNED_FIXTURE_SLOT;
@@ -9849,6 +9865,69 @@ for line in sys.stdin:
             drop(fence);
             manager.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn pinned_recovery_claims_actor_despite_transient_eligibility_read() {
+        let provider = http::tests::pinned_rejected_refresh_fixture().await;
+        let name = PINNED_FIXTURE_SLOT;
+        let PinnedRecoveryFixture {
+            config,
+            store,
+            manager,
+            handle,
+            epoch,
+            grant,
+            original,
+        } = PinnedRecoveryFixture::new(&provider.url).await;
+        let guard = manager.native_slot_access().maintenance_guard(
+            name,
+            &config,
+            grant,
+            handle.incarnation,
+            epoch,
+        );
+        let mut bearer = OAuthBearer::new(original.access_token, grant);
+        bearer.rejected = true;
+        let serving = McpServer::connect_with_routing(
+            name,
+            config.clone(),
+            Arc::clone(&manager.pending_oauth_urls),
+            Arc::new(std::sync::RwLock::new(Some(bearer))),
+            HttpRouting::Pinned(guard),
+        )
+        .await
+        .unwrap();
+        assert!(handle.publish(epoch, serving).await);
+
+        store.reads_until_failure.store(1, Ordering::SeqCst);
+        manager
+            .recover_pinned_binding(
+                &McpConnectionBinding {
+                    server_name: name.into(),
+                    config,
+                    handle: handle.clone(),
+                    epoch,
+                    native_grant: Some(grant),
+                },
+                PinnedRecoveryStep::Refresh,
+            )
+            .await;
+
+        let snapshot = handle.snapshot();
+        assert_ne!(
+            snapshot.epoch, epoch,
+            "automatic recovery must acquire the actor"
+        );
+        assert!(matches!(snapshot.state, SupervisorState::Failed));
+        assert!(store.token(name).await.unwrap().is_none());
+        assert_eq!(provider.recorded_for_path("/token").len(), 1);
+        assert_eq!(
+            provider.recorded().len(),
+            1,
+            "recovery must not replay a tool call"
+        );
+        manager.shutdown().await;
     }
 
     #[tokio::test]
