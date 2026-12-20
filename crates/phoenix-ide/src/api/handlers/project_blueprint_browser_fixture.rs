@@ -1267,6 +1267,10 @@ async fn edit_published_member_owned(
         )
         .await
         .map_err(|e| internal(&e))?;
+    let before_refusal =
+        exchange_member_runtime_state(State(state.clone()), Path(runtime_id.clone()))
+            .await?
+            .0;
     std::fs::rename(&link, &saved).map_err(|e| internal(&e))?;
     let restore = RestoreQualificationLink {
         link: link.clone(),
@@ -1311,14 +1315,20 @@ async fn edit_published_member_owned(
     }
     phase_marker.store(7, std::sync::atomic::Ordering::SeqCst);
     restore.restore().map_err(|e| internal(&e))?;
-    if provider.0.load(std::sync::atomic::Ordering::SeqCst) != 0
-        || state
-            .db
-            .get_messages(&runtime_id)
-            .await
-            .map_err(|e| internal(&e))?
-            .len()
-            != before.len()
+    if exchange_member_runtime_state(State(state.clone()), Path(runtime_id.clone()))
+        .await?
+        .0
+        != before_refusal
+        || provider.0.load(std::sync::atomic::Ordering::SeqCst) != 0
+        || serde_json::to_value(
+            state
+                .db
+                .get_messages(&runtime_id)
+                .await
+                .map_err(|e| internal(&e))?,
+        )
+        .map_err(|e| internal(&e))?
+            != serde_json::to_value(&before).map_err(|e| internal(&e))?
         || std::fs::read(cwd.join("1-shared/keep")).map_err(|e| internal(&e))? != shared_before
         || std::fs::read(link.join("keep")).map_err(|e| internal(&e))? != managed_before
         || std::fs::read_link(&link).map_err(|e| internal(&e))? != original_link
@@ -1424,39 +1434,6 @@ async fn edit_published_member_owned(
         .ok_or_else(|| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, "missing edit history"))?;
     phase_marker.store(11, std::sync::atomic::Ordering::SeqCst);
     if appended.len() != 4 {
-        let kinds: Vec<_> = appended
-            .iter()
-            .take(12)
-            .map(|message| match message.message_type {
-                MessageType::User => "user",
-                MessageType::Agent => "agent",
-                MessageType::Tool => "tool",
-                MessageType::System
-                    if message
-                        .display_data
-                        .as_ref()
-                        .and_then(|value| value.get("hidden"))
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true) =>
-                {
-                    "system-hidden-marker"
-                }
-                MessageType::System => "system-no-hidden-marker",
-                MessageType::Error => "error",
-                MessageType::Continuation => "continuation",
-                MessageType::Skill => "skill",
-            })
-            .collect();
-        let mut ids = std::collections::HashSet::new();
-        let duplicate_ids = messages
-            .iter()
-            .any(|message| !ids.insert(&message.message_id));
-        let restart_notice = "[server-restart-auto-continue] This conversation was interrupted by a server restart. The last tool execution may have caused the restart. Review the tool results above before deciding what to do next. Do NOT re-execute the same command that was just running.";
-        let leading_restart_notice = appended.first().is_some_and(|message| {
-            matches!(&message.content, MessageContent::System(system) if system.text == restart_notice)
-                && message.display_data.is_none()
-        });
-        eprintln!("qualification synthetic history kinds={kinds:?}; suffix_exceeds_12={}; duplicate_ids={duplicate_ids}; idle_queued_wake=true; leading_exact_restart_notice={leading_restart_notice}", appended.len() > 12);
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unexpected history count",
@@ -2118,6 +2095,8 @@ async fn project_blueprint_real_browser() {
         phoenix_time::timer::timeout(std::time::Duration::from_secs(30), child.wait()).await;
     if status.is_err() {
         let _ = child.start_kill();
+        let _ =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(30), child.wait()).await;
     }
     let _ = shutdown.send(());
     let cleanup =

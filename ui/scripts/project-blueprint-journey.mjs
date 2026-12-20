@@ -686,6 +686,16 @@ try {
 
   async function assertVisibleManagedEdit(tab) {
     const transcript = tab.getByTestId('product-conversation-transcript');
+    const userRow = transcript.locator(`.message.user[id=${JSON.stringify(`message-${managedEdit.messageId}`)}]`);
+    const finalRow = transcript.locator(`.assistant-message[data-message-id=${JSON.stringify(managedEdit.assistantMessageId)}]`);
+    await userRow.getByText('Edit the managed Project fixture file.', { exact: true }).waitFor();
+    await finalRow.getByText('Managed fixture edit complete.', { exact: true }).waitFor();
+    assert.ok(Number(await userRow.getAttribute('data-sequence-id')) === input[1]
+      && Number(await finalRow.getAttribute('data-sequence-id')) === reply[1],
+      'the rendered edit prompt and final reply retain their persisted sequences');
+    const renderedOrder = await userRow.or(finalRow).evaluateAll(rows => rows.map(row => row.id));
+    assert.ok(isDeepStrictEqual(renderedOrder, [`message-${managedEdit.messageId}`, `message-${managedEdit.assistantMessageId}`]),
+      'the rendered edit prompt appears before its final reply');
     const toolSelector = `[data-tool-id="${managedEdit.toolUseId}"]`;
     const full = transcript.locator(`.tool-block${toolSelector}`);
     const compact = transcript.locator(toolSelector).getByRole('button', { name: /expand tool detail$/ });
