@@ -13,6 +13,8 @@ const MOCK_SERVER: &str = r#"
 import sys, json
 label = sys.argv[1] if len(sys.argv) > 1 else "mock"
 schema = {"type": "object", "properties": {"text": {"type": "string"}}}
+if label == "extension-annotation":
+    schema["x-phoenix-catalog-generation"] = "operator annotation"
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -607,6 +609,33 @@ async fn skills_cannot_take_built_in_names_or_authenticated_status() {
         skill_def(with_catalog.definitions().await)
     );
     assert!(skill_def(with.definitions().await).is_none());
+}
+
+#[tokio::test]
+async fn extension_schema_annotations_do_not_affect_admission() {
+    let f = Fixture::new();
+    f.policy_file(
+        &f.user,
+        &f.server_policy("extension-annotation", &["ember"], None),
+    );
+    let runtime = runtime_for(f.snapshot());
+    runtime.connect().await;
+    let executor = executor_for(&runtime, "ember");
+    let schema = echo_schema(&executor).await;
+    assert_eq!(
+        schema["x-phoenix-catalog-generation"],
+        "operator annotation"
+    );
+    let out = call(
+        &executor,
+        "mock__echo",
+        json!({"text": "ordinary"}),
+        Some(schema),
+    )
+    .await
+    .unwrap();
+    assert!(out.is_success());
+    assert!(out.output().contains("extension-annotation:ordinary"));
 }
 
 #[tokio::test]

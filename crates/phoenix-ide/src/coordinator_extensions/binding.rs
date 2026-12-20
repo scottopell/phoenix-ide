@@ -350,9 +350,7 @@ impl CoordinatorExtensions {
             )
             .await;
         }
-        if expected_schema.is_some_and(|schema| schema.get(NATIVE_CATALOG_GENERATION).is_some())
-            || !self.admitted(server, tool).await
-        {
+        if !self.admitted(server, tool).await {
             return None;
         }
         crate::tools::mcp::create_mcp_tool_by_name_with_schema(

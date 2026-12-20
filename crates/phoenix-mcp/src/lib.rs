@@ -818,6 +818,7 @@ impl std::fmt::Display for HandshakeFailure {
 struct ToolCatalog {
     revision: u64,
     listing: Option<(u64, Vec<McpToolDef>)>,
+    native_listing: Option<(u64, Vec<McpToolDef>)>,
 }
 
 impl ToolCatalog {
@@ -826,12 +827,23 @@ impl ToolCatalog {
     }
 
     fn publish(&mut self, revision: u64, tools: &[McpToolDef]) {
-        if self
-            .listing
+        Self::publish_listing(&mut self.listing, revision, tools);
+    }
+
+    fn publish_native(&mut self, revision: u64, tools: &[McpToolDef]) {
+        Self::publish_listing(&mut self.native_listing, revision, tools);
+    }
+
+    fn publish_listing(
+        listing: &mut Option<(u64, Vec<McpToolDef>)>,
+        revision: u64,
+        tools: &[McpToolDef],
+    ) {
+        if listing
             .as_ref()
             .is_none_or(|(listed, _)| *listed <= revision)
         {
-            self.listing = Some((revision, tools.to_vec()));
+            *listing = Some((revision, tools.to_vec()));
         }
     }
 
@@ -841,13 +853,20 @@ impl ToolCatalog {
             .map_or(&[], |(_, tools)| tools.as_slice())
     }
 
-    fn current(&self) -> Option<&[McpToolDef]> {
-        let (revision, tools) = self.listing.as_ref()?;
+    fn current_native(&self) -> Option<&[McpToolDef]> {
+        let (revision, tools) = self.native_listing.as_ref()?;
         (*revision == self.revision).then_some(tools.as_slice())
     }
 }
 
 type SharedToolCatalog = Arc<std::sync::RwLock<ToolCatalog>>;
+
+#[derive(Clone, Copy)]
+enum ToolListing<'a> {
+    Ordinary,
+    Native(&'a NativeDispatchGuard),
+    PinnedHandshake(&'a NativeDispatchGuard),
+}
 
 /// Protocol-layer handling of server-initiated messages forwarded by the
 /// transport: flags `tools/list_changed` for lazy refresh, logs and drops
@@ -1072,15 +1091,19 @@ impl McpServer {
     /// # Panics
     /// Panics if the internal tool cache lock is poisoned.
     pub async fn list_tools(&self) -> Result<Vec<McpToolDef>, McpRequestError> {
-        self.list_tools_guarded(None).await
+        self.list_tools_for(ToolListing::Ordinary).await
     }
 
-    async fn list_tools_guarded(
+    async fn list_tools_for(
         &self,
-        guard: Option<&NativeDispatchGuard>,
+        listing: ToolListing<'_>,
     ) -> Result<Vec<McpToolDef>, McpRequestError> {
         const MAX_PAGES: usize = 20;
 
+        let guard = match listing {
+            ToolListing::Ordinary => None,
+            ToolListing::Native(guard) | ToolListing::PinnedHandshake(guard) => Some(guard),
+        };
         let revision = self.tools.read().unwrap().revision;
         let mut all_defs = Vec::new();
         let mut cursor: Option<String> = None;
@@ -1151,7 +1174,15 @@ impl McpServer {
             );
         }
 
-        self.tools.write().unwrap().publish(revision, &all_defs);
+        let mut catalog = self.tools.write().unwrap();
+        match listing {
+            ToolListing::Ordinary => catalog.publish(revision, &all_defs),
+            ToolListing::Native(_) => catalog.publish_native(revision, &all_defs),
+            ToolListing::PinnedHandshake(_) => {
+                catalog.publish(revision, &all_defs);
+                catalog.publish_native(revision, &all_defs);
+            }
+        }
         Ok(all_defs)
     }
 
@@ -1169,11 +1200,15 @@ impl McpServer {
     }
 
     fn matches_current_schema(&self, name: &str, schema: &Value) -> bool {
-        self.tools.read().unwrap().current().is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool.name == name && tool.input_schema == *schema)
-        })
+        self.tools
+            .read()
+            .unwrap()
+            .current_native()
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool.name == name && tool.input_schema == *schema)
+            })
     }
 
     /// Call a tool on this server via `tools/call`.
@@ -1282,7 +1317,11 @@ impl McpServer {
         guard: Option<&NativeDispatchGuard>,
     ) -> Result<(), McpRequestError> {
         self.initialize_guarded(guard).await?;
-        self.list_tools_guarded(guard).await?;
+        self.list_tools_for(match guard {
+            None => ToolListing::Ordinary,
+            Some(guard) => ToolListing::PinnedHandshake(guard),
+        })
+        .await?;
         Ok(())
     }
 
@@ -1379,7 +1418,7 @@ impl CallContext {
         expected_schema: Option<&Value>,
         guard: Option<&NativeDispatchGuard>,
     ) -> Result<String, McpRequestError> {
-        if let Some(expected) = expected_schema {
+        if let (Some(expected), None) = (expected_schema, guard) {
             if self.tools_changed.load(Ordering::Acquire) {
                 return Err(McpRequestError::NotDispatched(
                     "EUNAVAIL: MCP catalog changed before execution".into(),
@@ -4525,7 +4564,7 @@ impl McpClientManager {
         let server = self.verify_native_binding(binding).await?;
         let catalog = server.tools.read().unwrap();
         catalog
-            .current()
+            .current_native()
             .map(<[McpToolDef]>::to_vec)
             .ok_or_else(|| {
                 McpOneShotError::NotDispatched("Verified MCP catalog is not current".into())
@@ -7445,6 +7484,20 @@ args = ["\u0000"]
             exchange.result
         }
 
+        async fn request_bound(
+            &self,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+            sink: &dyn ServerMessageSink,
+            guard: &NativeDispatchGuard,
+        ) -> Result<Value, TransportError> {
+            if !guard.is_current().await {
+                return Err(TransportError::NotDispatched("Stale test guard".into()));
+            }
+            self.request(method, params, timeout, sink).await
+        }
+
         async fn notify(&self, notification: &Value) -> Result<(), TransportError> {
             self.notifications
                 .lock()
@@ -8260,15 +8313,26 @@ args = ["\u0000"]
         let changed =
             serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
         let (server, _, _) = fake_server(vec![
+            exchange(list(&new)),
             exchange(list(&old)),
             ScriptedExchange {
                 server_messages: vec![changed.clone()],
                 ..exchange(list(&old))
             },
+            exchange(list(&old)),
             exchange(list(&new)),
+            exchange(list(&old)),
         ]);
-        let original_listing = server.list_tools().await.unwrap();
+        let guard = NativeDispatchGuard {
+            grant: McpOAuthGrantId::from_bytes([17; 16]),
+            verify: Arc::new(|| Box::pin(async { true })),
+        };
+        let native = ToolListing::Native(&guard);
+        server.list_tools().await.unwrap();
+        assert!(!server.matches_current_schema("report", &new));
+        let original_listing = server.list_tools_for(native).await.unwrap();
         assert!(server.matches_current_schema("report", &old));
+        assert_eq!(server.tools()[0].input_schema, new);
         let sink = notification_sink(
             &server.name,
             &server.tools,
@@ -8278,17 +8342,25 @@ args = ["\u0000"]
         sink.on_message(changed);
         assert!(server.tools_changed.swap(false, Ordering::AcqRel));
         assert!(!server.matches_current_schema("report", &old));
-        assert!(server.tools.read().unwrap().current().is_none());
+        assert!(server.tools.read().unwrap().current_native().is_none());
 
-        // A second notification arrives before the refresh response is published.
-        server.list_tools().await.unwrap();
+        // A second notification arrives before the guarded refresh response is published.
+        server.list_tools_for(native).await.unwrap();
         assert!(server.tools_changed.swap(false, Ordering::AcqRel));
-        assert!(!server.matches_current_schema("report", &old));
-        assert!(server.tools.read().unwrap().current().is_none());
+        assert!(server.tools.read().unwrap().current_native().is_none());
 
+        // Even a current ordinary refresh is not an exact-endpoint listing.
         server.list_tools().await.unwrap();
+        assert!(server.tools.read().unwrap().current_native().is_none());
+        server.list_tools_for(native).await.unwrap();
         assert!(server.matches_current_schema("report", &new));
-        server.tools.write().unwrap().publish(0, &original_listing);
+        server.list_tools().await.unwrap();
+        server
+            .tools
+            .write()
+            .unwrap()
+            .publish_native(0, &original_listing);
+        assert_eq!(server.tools()[0].input_schema, old);
         assert!(server.matches_current_schema("report", &new));
         assert!(!server.matches_current_schema("report", &old));
     }

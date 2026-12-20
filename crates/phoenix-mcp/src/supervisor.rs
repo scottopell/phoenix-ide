@@ -1250,13 +1250,25 @@ impl Actor {
                 } else {
                     None
                 };
-                let stale = server
+                let cached = if guard.is_some() {
+                    server
+                        .tools
+                        .read()
+                        .unwrap()
+                        .current_native()
+                        .map(<[_]>::to_vec)
+                } else if !server
                     .tools_changed
-                    .swap(false, std::sync::atomic::Ordering::AcqRel);
-                if !stale {
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    Some(server.tools())
+                } else {
+                    None
+                };
+                if let Some(tools) = cached {
                     let _ = reply.send(Ok(DefinitionsOutcome {
                         epoch,
-                        result: Ok(server.tools()),
+                        result: Ok(tools),
                         recoverable: false,
                     }));
                     return;
@@ -1268,8 +1280,14 @@ impl Actor {
                     return;
                 };
                 tokio::spawn(async move {
-                    let result = server.list_tools_guarded(guard.as_ref()).await;
-                    if result.is_err() {
+                    let result = if let Some(guard) = &guard {
+                        server
+                            .list_tools_for(crate::ToolListing::Native(guard))
+                            .await
+                    } else {
+                        server.list_tools().await
+                    };
+                    if guard.is_none() && result.is_err() {
                         server
                             .tools_changed
                             .store(true, std::sync::atomic::Ordering::Release);
