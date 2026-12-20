@@ -2355,10 +2355,16 @@ async fn project_blueprint_real_browser() {
         "reservation destination differs"
     );
     assert!(
-        owned.1 == live_identity.checkout
-            && owned.2 == registration
-            && owned.3 == live_identity.common_dir,
-        "owned checkout physical evidence differs"
+        owned.1 == live_identity.checkout,
+        "owned checkout identity differs"
+    );
+    assert!(
+        owned.2 == format!("{}:{registration}", live_identity.git_dir),
+        "owned registration identity differs"
+    );
+    assert!(
+        owned.3 == live_identity.common_dir,
+        "owned common directory identity differs"
     );
     assert!(
         std::fs::canonicalize(&owned.5).unwrap() == std::fs::canonicalize(live_cwd).unwrap(),
