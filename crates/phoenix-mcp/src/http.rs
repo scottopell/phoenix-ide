@@ -1967,7 +1967,10 @@ mod tests {
                 status_response(401, &[]),
             ],
         );
-        assert!(mcp.list_tools_guarded(Some(&guard)).await.is_err());
+        assert!(mcp
+            .list_tools_for(crate::ToolListing::Native(&guard))
+            .await
+            .is_err());
         assert!(server.recorded_for_path("/redirected").is_empty());
         assert!(mcp.list_tools().await.unwrap().is_empty());
         assert!(mcp.list_tools().await.is_err());
