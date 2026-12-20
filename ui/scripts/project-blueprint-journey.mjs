@@ -615,7 +615,10 @@ try {
   const editResponse = await context.request.post(`${memberPath}/${exchangeRequestId}/edit`, {
     headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 420000,
   });
-  assert.equal(editResponse.status(), 200, 'the isolated fixture completed B’s file-tool turn');
+  if (editResponse.status() !== 200) {
+    const body = (await editResponse.text()).slice(0, 4000);
+    assert.fail(`the isolated fixture did not complete B’s file-tool turn (HTTP ${editResponse.status()}): ${body}`);
+  }
   const managedEdit = await editResponse.json();
   assert.equal(managedEdit.runtimeId, second.runtimeId);
   for (const id of [managedEdit.messageId, managedEdit.toolMessageId, managedEdit.assistantMessageId]) {
