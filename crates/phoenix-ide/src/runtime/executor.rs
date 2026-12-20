@@ -461,6 +461,18 @@ enum RequiredCompletion {
     },
 }
 
+impl RequiredCompletion {
+    fn for_outcome(
+        outcome: &EffectOutcome,
+    ) -> Option<fn(Box<transition::TransitionResult>) -> Self> {
+        match outcome {
+            EffectOutcome::Llm(_) | EffectOutcome::RetryTimeout { .. } => Some(Self::Model),
+            EffectOutcome::Tool(_) => Some(Self::Tool),
+            EffectOutcome::SubAgent { .. } | EffectOutcome::Persist(_) => None,
+        }
+    }
+}
+
 enum SubAgentResultPersistence {
     TranscriptEstablished,
     ParentAcceptanceCommitted,
@@ -4963,14 +4975,7 @@ where
         }
 
         let is_llm_outcome = matches!(&outcome, EffectOutcome::Llm(_));
-        let completion: Option<fn(Box<transition::TransitionResult>) -> RequiredCompletion> =
-            match &outcome {
-                EffectOutcome::Llm(_) | EffectOutcome::RetryTimeout { .. } => {
-                    Some(RequiredCompletion::Model)
-                }
-                EffectOutcome::Tool(_) => Some(RequiredCompletion::Tool),
-                EffectOutcome::SubAgent { .. } | EffectOutcome::Persist(_) => None,
-            };
+        let completion = RequiredCompletion::for_outcome(&outcome);
 
         let replay_update = match &outcome {
             EffectOutcome::Llm(LlmOutcome::Response {
@@ -35518,7 +35523,11 @@ mod retry_timer_epoch_tests {
     async fn retry_fire_cannot_lose_its_only_wakeup_on_a_failed_save() {
         let mut rt = runtime_requesting();
         rt.process_event(server_overload()).await.unwrap();
-        let (generation, attempt) = rt.retry_outcome_rx.recv().await.unwrap();
+        let (generation, attempt) =
+            phoenix_time::timer::timeout(Duration::from_secs(120), rt.retry_outcome_rx.recv())
+                .await
+                .expect("overload retry timer must fire")
+                .expect("timer reports its generation and attempt");
         assert!(!rt.retry_timeout_is_stale(generation));
         rt.storage.set_fail_state_update(true);
         assert!(rt
