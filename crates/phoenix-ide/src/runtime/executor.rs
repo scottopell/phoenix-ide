@@ -18521,11 +18521,13 @@ mod authoritative_user_message_effect_tests {
 
     #[tokio::test]
     async fn continuation_preserves_accepted_handoff_for_both_variants() {
+        let workspace = tempfile::tempdir().unwrap();
         for coordinator in [false, true] {
             let (mut rt, storage, _rx) = runtime(
                 DirectTurnMaterializationEligibility::StaleAuthority,
                 AuthoritativeUserMessageMaterialization::StaleAuthority,
             );
+            rt.context.set_filesystem_root(workspace.path().to_owned());
             rt.context.profile = if coordinator {
                 phoenix_core::domain::sm_state::RuntimeProfile::Ember
             } else {
