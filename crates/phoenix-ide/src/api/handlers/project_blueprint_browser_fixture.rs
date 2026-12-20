@@ -2313,23 +2313,44 @@ async fn project_blueprint_real_browser() {
     let live_shared = live_cwd.join("1-shared");
     assert_ne!(live_managed, git);
     assert!(!managed_paths.contains(&live_managed));
-    assert_eq!(
-        crate::project_root_observation::checkout_identity(&live_managed)
-            .unwrap()
-            .common_dir,
-        source_identity_before.common_dir
+    let live_identity = crate::project_root_observation::checkout_identity(&live_managed).unwrap();
+    assert!(
+        live_identity.common_dir == source_identity_before.common_dir,
+        "live checkout repository differs"
     );
-    assert!(phoenix_core::git::observe_linked_worktree_fingerprint(&live_managed).is_some());
-    let live_reservations: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
-    )
-    .bind(live_request)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        live_reservations, 1,
-        "one owned managed checkout for live member"
+    let registration = phoenix_core::git::observe_linked_worktree_fingerprint(&live_managed)
+        .expect("live checkout registration");
+    let owned: (String, String, String, String, String, String) = sqlx::query_as(
+        "SELECT r.resource_identity, e.checkout_identity, e.registration_identity, e.common_identity, s.exact_checkout_oid, prep.destination          FROM product_creation_jobs j          JOIN product_creation_projects cp ON cp.request_id=j.request_id          JOIN named_projects p ON p.id=cp.project_id AND p.archived=0          JOIN valid_project_workspace_bindings b ON b.request_id=j.request_id AND b.project_id=p.id          JOIN conversations c ON c.id=j.published_conversation_id AND c.work_scope_id=b.work_scope_id AND c.archived=0          JOIN product_conversations pc ON pc.id=j.published_product_id AND pc.kind='ordinary' AND pc.ordinary_lifecycle='open'          JOIN product_creation_project_root_starts s ON s.request_id=j.request_id AND s.ordinal=0          JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=j.request_id AND r.status='present'          JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id          JOIN project_workspace_preparations prep ON prep.request_id=j.request_id AND prep.reservation_id=r.id          WHERE j.request_id=?1 AND j.status='published' AND cp.project_id=?2 AND j.published_product_id=?3 AND j.published_conversation_id=?4",
+    ).bind(live_request).bind(live_project).bind(live_member).bind(live_runtime)
+        .fetch_one(db.pool()).await.unwrap();
+    assert!(
+        std::fs::canonicalize(&owned.0).unwrap() == live_managed,
+        "reservation destination differs"
+    );
+    assert!(
+        owned.1 == live_identity.checkout
+            && owned.2 == registration
+            && owned.3 == live_identity.common_dir,
+        "owned checkout physical evidence differs"
+    );
+    assert!(
+        std::fs::canonicalize(&owned.5).unwrap() == std::fs::canonicalize(live_cwd).unwrap(),
+        "published workspace destination differs"
+    );
+    let live_head = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&live_managed)
+        .output()
+        .unwrap();
+    assert!(live_head.status.success());
+    assert!(
+        String::from_utf8(live_head.stdout).unwrap().trim() == owned.4,
+        "live checkout pin differs"
+    );
+    assert!(
+        std::fs::read(live_managed.join("keep")).unwrap() == b"git-content",
+        "live checkout representative contents differ"
     );
     assert_eq!(
         std::fs::canonicalize(&live_shared).unwrap(),

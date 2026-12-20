@@ -242,6 +242,8 @@ try {
   const retainedBlueprint = await retained.json();
   assert.equal(retainedBlueprint.name, retainedName);
   assert.ok(retainedBlueprint.id && retainedBlueprint.id !== projectId);
+  assert.ok(isDeepStrictEqual(retainedBlueprint.roots, roots),
+    'retained blueprint saves the supplied Git checkout and shared folder in order');
   await panel.getByRole('heading', { name: retainedName, exact: true }).waitFor();
   await page.close();
 
@@ -296,8 +298,8 @@ try {
   });
   const snapshotPath = '/api/product-conversation-reads/snapshot';
   const memberRegion = tab => panelOf(tab).getByRole('region', { name: 'Project member requests', exact: true });
-  const submitMember = tab => Promise.all([
-    tab.waitForResponse(response => matches(response, 'POST', memberPath)),
+  const submitMember = (tab, path = memberPath) => Promise.all([
+    tab.waitForResponse(response => matches(response, 'POST', path)),
     memberRegion(tab).getByRole('button', { name: 'Request Project member', exact: true }).click(),
   ]).then(([response]) => response);
   const accepted = await submitMember(discovery);
@@ -336,16 +338,17 @@ try {
     assert.equal(url.searchParams.get('project-blueprint'), projectId);
   }
   await assertPendingMember(discovery);
-  async function acceptExchange(tab, folder) {
-    const response = await submitMember(tab);
+  async function acceptExchange(tab, folder, path = memberPath) {
+    const response = await submitMember(tab, path);
     assert.equal(response.status(), 202, 'a separate mixed-root member was accepted for the exchange');
     const member = await response.json();
-    assert.match(member.id, uuid);
-    assert.match(member.requestId, uuid);
-    assert.ok(![memberId, projectId].includes(member.id));
-    assert.notEqual(member.requestId, requestId);
-    assert.deepEqual(response.request().postDataJSON(), { requestId: member.requestId });
-    assert.deepEqual(member, {
+    assert.ok(typeof member.id === 'string' && uuid.test(member.id), 'acceptance provides a product identity');
+    assert.ok(typeof member.requestId === 'string' && uuid.test(member.requestId), 'acceptance provides a request identity');
+    assert.ok(![memberId, projectId].includes(member.id) && member.requestId !== requestId,
+      'acceptance reserves distinct member and request identities');
+    assert.ok(isDeepStrictEqual(response.request().postDataJSON(), { requestId: member.requestId }),
+      'the member request supplies only its durable request identity');
+    assert.ok(isDeepStrictEqual(member, {
       id: member.id,
       requestId: member.requestId,
       status: 'pending',
@@ -353,22 +356,23 @@ try {
         { kind: 'managed_git', location: gitRoot },
         { kind: 'shared_folder', location: folder },
       ],
-    });
+    }), 'acceptance captures managed Git and the shared folder in order');
     const row = memberRegion(tab).locator(`[data-member-id="${member.id}"]`);
     await row.getByText('Pending — conversation not available yet', { exact: true }).waitFor();
     assert.equal(await row.getByRole('link').count(), 0);
     return member;
   }
 
-  async function publishExchange(member) {
-    const response = await context.request.post(`${memberPath}/${member.requestId}/publish`, {
+  async function publishExchange(member, path = memberPath) {
+    const response = await context.request.post(`${path}/${member.requestId}/publish`, {
       headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 240000,
     });
     assert.equal(response.status(), 200, 'the isolated fixture published the accepted member');
     const { runtimeId, ...published } = await response.json();
     assert.ok(typeof published.slug === 'string' && published.slug.trim(), 'publication provides an ordinary conversation slug');
-    assert.match(runtimeId, uuid, 'publication provides the current runtime identity');
-    assert.deepEqual(published, { ...member, status: 'published', slug: published.slug });
+    assert.ok(typeof runtimeId === 'string' && uuid.test(runtimeId), 'publication provides the current runtime identity');
+    assert.ok(isDeepStrictEqual(published, { ...member, status: 'published', slug: published.slug }),
+      'publication preserves the member identity and captured roots');
     return { published, runtimeId };
   }
 
@@ -450,7 +454,7 @@ try {
     return response.body;
   }
 
-  async function assertPublishedInitialExchange(tab, memberLink, { slug, id, requestId, runtimeId }) {
+  async function openPublishedInitialExchange(tab, memberLink, { slug, id, requestId, runtimeId }) {
     const href = await memberLink.getAttribute('href');
     const [opening] = await Promise.all([
       tab.waitForResponse(response => matches(response, 'POST', snapshotPath)
@@ -459,8 +463,8 @@ try {
     ]);
     assert.equal(opening.status(), 200, 'published link resolves via the ordinary conversation API');
     const snapshot = await opening.json();
-    assert.equal(snapshot.product_conversation_id, id);
-    assert.equal(snapshot.writable_transcript_row_id, runtimeId, 'published member is the ordinary writable transcript');
+    assert.ok(snapshot.product_conversation_id === id && snapshot.writable_transcript_row_id === runtimeId,
+      'the published link resolves to the expected ordinary writable transcript');
     const initialExchange = await readInitialExchange(tab, requestId);
     await tab.close();
 
@@ -471,13 +475,19 @@ try {
     ]);
     assert.equal(fresh.status(), 200, 'ordinary conversation opens from a fresh tab');
     const freshSnapshot = await fresh.json();
-    assert.equal(freshSnapshot.product_conversation_id, id);
-    assert.equal(freshSnapshot.writable_transcript_row_id, runtimeId);
-    assert.deepEqual(await readInitialExchange(reopened, requestId), initialExchange,
+    assert.ok(freshSnapshot.product_conversation_id === id && freshSnapshot.writable_transcript_row_id === runtimeId,
+      'the fresh ordinary view resolves the same writable transcript');
+    assert.ok(isDeepStrictEqual(await readInitialExchange(reopened, requestId), initialExchange),
       'the fresh ordinary view renders the same persisted initial exchange');
     assert.equal(await panelOf(reopened).count(), 0, 'ordinary conversation has no qualification panel');
     assert.equal(new URL(reopened.url()).searchParams.has('qualify-project-blueprint'), false);
 
+    return { reopened, initialExchange, href, canonicalRoute: snapshot.canonical_route };
+  }
+
+  async function assertPublishedInitialExchange(tab, memberLink, member) {
+    const { id, requestId, runtimeId } = member;
+    const { reopened, initialExchange, href, canonicalRoute } = await openPublishedInitialExchange(tab, memberLink, member);
     const beforeDenial = await readRuntimeState(reopened, runtimeId);
     const persistedMessageIds = beforeDenial.messages.map(([id]) => id);
     const objectiveIndex = persistedMessageIds.indexOf(initialExchange.messageId);
@@ -530,7 +540,7 @@ try {
     assert.deepEqual(afterDeniedFollowup, initialExchange,
       'the ordinary view still renders the same persisted initial exchange');
     await reopened.close();
-    return { ...initialExchange, href, canonicalRoute: snapshot.canonical_route };
+    return { ...initialExchange, href, canonicalRoute };
   }
 
   const creationPostsAtCut = [requestId, first.published.requestId, requestId, exchangeRequestId];
@@ -575,17 +585,23 @@ try {
 
   function assertMembers({ members }, expected) {
     assert.equal(members.length, expected.length);
-    for (const item of expected) assert.deepEqual(members.find(member => member.id === item.id), item);
+    for (const item of expected) {
+      assert.ok(isDeepStrictEqual(members.find(member => member.id === item.id), item),
+        'member readback matches the expected receipt');
+    }
   }
 
   async function publishedLink(region, member) {
     const row = region.locator(`[data-member-id="${member.id}"]`);
     const link = row.getByRole('link', { name: 'Open Project member conversation', exact: true });
     await link.waitFor();
-    assert.equal(await link.getAttribute('href'), `/c/${encodeURIComponent(member.slug)}`);
+    assert.ok(await link.getAttribute('href') === `/c/${encodeURIComponent(member.slug)}`,
+      'the member links to its published conversation');
     assert.equal(await row.getByText('Pending — conversation not available yet', { exact: true }).count(), 0);
-    assert.deepEqual(await row.getByRole('list', { name: 'Captured workspace roots' }).getByRole('listitem').allTextContents(),
-      member.roots.map(root => `${root.kind === 'managed_git' ? 'Managed Git' : 'Shared folder'}: ${root.location}`));
+    assert.ok(isDeepStrictEqual(
+      await row.getByRole('list', { name: 'Captured workspace roots' }).getByRole('listitem').allTextContents(),
+      member.roots.map(root => `${root.kind === 'managed_git' ? 'Managed Git' : 'Shared folder'}: ${root.location}`),
+    ), 'published member renders its captured roots in order');
     return link;
   }
 
@@ -842,10 +858,38 @@ try {
   }
   await verifyArchivedExchange(first, firstExchange);
   await verifyArchivedExchange(second, secondExchange, true);
+
+  const liveProjectId = retainedBlueprint.id;
+  const liveMemberPath = `${endpoint}/${liveProjectId}/members`;
+  await activeLink(retainedName).click();
+  await discoveryPanel.getByRole('heading', { name: retainedName, exact: true }).waitFor();
+  const live = await acceptExchange(discovery, sharedRoot, liveMemberPath);
+  assert.ok(
+    ![liveProjectId, first.published.id, second.published.id].includes(live.id)
+      && ![first.published.requestId, second.published.requestId].includes(live.requestId),
+    'the retained Project has a distinct member and creation request',
+  );
+  const liveURL = discovery.url();
+  const { published: livePublished, runtimeId: liveRuntimeId } = await publishExchange(live, liveMemberPath);
+  assert.ok(![first.runtimeId, second.runtimeId].includes(liveRuntimeId),
+    'the retained Project member has its own runtime');
+  const liveView = await newPage();
+  const [liveRead] = await Promise.all([
+    liveView.waitForResponse(response => matches(response, 'GET', liveMemberPath)),
+    liveView.goto(liveURL),
+  ]);
+  assert.equal(liveRead.status(), 200, 'the retained Project member list opens in a fresh tab');
+  assertMembers(await liveRead.json(), [livePublished]);
+  const liveLink = await publishedLink(memberRegion(liveView), livePublished);
+  const { reopened: liveReopened } = await openPublishedInitialExchange(liveView, liveLink, {
+    ...livePublished, runtimeId: liveRuntimeId,
+  });
+  await liveReopened.close();
   assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');
   console.log(JSON.stringify({
     projectId, rejectedName, memberId, requestId, exchangeMemberId, exchangeRequestId,
     archivedAttemptRequestId: staleDraft.requestId,
+    liveProjectId, liveRequestId: live.requestId, liveMemberId: live.id, liveRuntimeId,
     managedEdit,
     slug: second.published.slug, runtimeId: second.runtimeId,
     messageId: secondExchange.messageId, assistantMessageId: secondExchange.assistantMessageId,
