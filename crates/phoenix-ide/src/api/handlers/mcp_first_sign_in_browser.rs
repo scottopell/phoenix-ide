@@ -187,7 +187,7 @@ async fn mcp_first_sign_in_real_browser() {
             .env(CHILD, "1")
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &home)
-            .env("CODEX_HOME", home.join(".codex"))
+            .env_remove("CODEX_HOME")
             .env("PHOENIX_TMP_DIR", home.join("tmp"))
             .env("PHOENIX_DATA_DIR", home.join("data"))
             .env("PHOENIX_STATE_DIR", home.join("state"))

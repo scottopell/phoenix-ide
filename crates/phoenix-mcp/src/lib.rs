@@ -59,6 +59,11 @@ impl OAuthBearer {
         }
     }
 
+    fn is_unexpired(&self) -> bool {
+        self.expires_at
+            .is_some_and(|expiry| expiry > oauth::now_unix())
+    }
+
     fn expiring(access_token: String, grant_id: McpOAuthGrantId, expires_at: i64) -> Self {
         Self {
             expires_at: Some(expires_at),
@@ -3599,15 +3604,14 @@ impl McpClientManager {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn step_up_authorization(
+    async fn step_up_authorization_locked(
         &self,
         name: &str,
         handle: &SupervisorHandle,
         permit: &RecoveryPermit,
         www_authenticate: &str,
+        retry_plan: Option<OAuthRetryPlan>,
     ) -> Result<(), String> {
-        let gate = self.oauth.mutation_gate(name);
-        let _serial = gate.lock().await;
         let snapshot = handle.snapshot();
         if snapshot.epoch != permit.epoch || !matches!(snapshot.state, SupervisorState::Recovering)
         {
@@ -3629,7 +3633,10 @@ impl McpClientManager {
             &mut prior_scopes,
             configured_oauth_scopes(config).iter().map(String::as_str),
         );
-        let retained = handle.oauth_retry_plan(permit.epoch).await;
+        let retained = match retry_plan {
+            Some(plan) => Some(plan),
+            None => handle.oauth_retry_plan(permit.epoch).await,
+        };
         if let Some(plan) = &retained {
             extend_unique(&mut prior_scopes, plan.scopes.iter().map(String::as_str));
         }
@@ -4382,8 +4389,14 @@ impl McpClientManager {
                     required_sign_in(&config).is_some()
                         && oauth::is_insufficient_scope_challenge(challenge)
                 }) {
-                    self.step_up_authorization(&name, &handle, &permit, challenge)
-                        .await?;
+                    self.step_up_authorization_locked(
+                        &name,
+                        &handle,
+                        &permit,
+                        challenge,
+                        Some(plan.clone()),
+                    )
+                    .await?;
                     return Err("authorization required; open MCP status to sign in".to_owned());
                 }
                 let result = begin_oauth_flow(
@@ -5090,14 +5103,17 @@ impl McpClientManager {
         let SupervisorState::Ready(server) = snapshot.state else {
             return;
         };
-        let rejected = server
+        let needs_refresh = server
             .oauth_bearer
             .read()
             .unwrap()
             .as_ref()
             .filter(|bearer| bearer.grant_id == grant)
-            .map(|bearer| bearer.rejected);
-        let step = match rejected {
+            .map(|bearer| {
+                bearer.rejected
+                    || (required_sign_in(&binding.config).is_some() && !bearer.is_unexpired())
+            });
+        let step = match needs_refresh {
             Some(true) => PinnedRecoveryStep::Refresh,
             Some(false) if matches!(step, PinnedRecoveryStep::Reconnect) => step,
             Some(false) | None => return,
@@ -5294,7 +5310,8 @@ impl McpClientManager {
                 return Err(McpToolCallError::Cancelled);
             }
             Err(error) => {
-                match recovery {
+                let no_replay = required_sign_in(&invocation_config).is_some();
+                let recovery_result = match recovery {
                     CallRecovery::OAuth(kind) => {
                         let manager = Arc::clone(self);
                         let name = server_name.to_string();
@@ -5320,28 +5337,31 @@ impl McpClientManager {
                                 return Err(McpToolCallError::Cancelled);
                             }
                             result = &mut recovery => {
-                                result
-                                    .map_err(|error| McpToolCallError::Failed(format!("MCP OAuth recovery task failed: {error}")))??;
+                                result.unwrap_or_else(|error| Err(McpToolCallError::Failed(
+                                    format!("MCP OAuth recovery task failed: {error}"),
+                                )))
                             }
                         }
                     }
-                    CallRecovery::Transport | CallRecovery::CancelledTransport => {
-                        if let Err(error) = self
-                            .recover_actor(server_name, &handle, first.epoch, Some(&cancel))
-                            .await
-                        {
-                            return Err(if cancel.is_cancelled() {
+                    CallRecovery::Transport | CallRecovery::CancelledTransport => self
+                        .recover_actor(server_name, &handle, first.epoch, Some(&cancel))
+                        .await
+                        .map_err(|error| {
+                            if cancel.is_cancelled() {
                                 McpToolCallError::Cancelled
                             } else {
                                 McpToolCallError::Failed(error)
-                            });
-                        }
-                    }
+                            }
+                        }),
                     CallRecovery::None => unreachable!("handled above"),
-                }
-                if required_sign_in(&invocation_config).is_some() {
+                };
+                if no_replay && !matches!(&recovery_result, Err(McpToolCallError::Cancelled)) {
+                    if recovery_result.is_err() {
+                        tracing::debug!(server = %server_name, "MCP call recovery failed");
+                    }
                     return Err(McpToolCallError::Failed(error.into_message(server_name)));
                 }
+                recovery_result?;
             }
         }
         let retry_handle = if expected_schema.is_some() {
@@ -5665,10 +5685,19 @@ impl McpClientManager {
                     .await
             }
             OAuthRecoveryKind::StepUp { www_authenticate } => {
-                if let Err(error) = self
-                    .step_up_authorization(server_name, handle, &permit, &www_authenticate)
+                let result = {
+                    let gate = self.oauth.mutation_gate(server_name);
+                    let _mutation = gate.lock().await;
+                    self.step_up_authorization_locked(
+                        server_name,
+                        handle,
+                        &permit,
+                        &www_authenticate,
+                        None,
+                    )
                     .await
-                {
+                };
+                if let Err(error) = result {
                     return Err(McpToolCallError::Failed(error));
                 }
                 if sign_in_required {
@@ -6461,20 +6490,10 @@ impl McpClientManager {
             }
             if let Err(error) = oauth_rt.delete_token(name).await {
                 if required_sign_in(entry).is_some() {
-                    return Err(ConnectFailure {
-                        message: format!(
-                            "MCP server '{name}': OAuth token removal failed: {error}"
-                        ),
-                        retry: None,
-                        teardown_retry: Some(ConnectTeardown::Refresh(OAuthRefreshContinuation {
-                            minimum: Duration::ZERO,
-                            server,
-                            plan: OAuthRetryPlan {
-                                scopes: prior_scopes,
-                                www_authenticate,
-                            },
-                        })),
-                    });
+                    return Err(format!(
+                        "MCP server '{name}': OAuth token removal failed: {error}"
+                    )
+                    .into());
                 }
             }
         }

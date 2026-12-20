@@ -450,7 +450,10 @@ jobs:
         timeout-minutes: 10
         run: |
           cd ui && pnpm build && cd ..
-          PHOENIX_PROJECT_BROWSER_QUALIFY=1 PHOENIX_MCP_BROWSER_QUALIFY=1 cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E 'test(project_blueprint_real_browser) | test(mcp_first_sign_in_real_browser)' --no-capture
+          export PHOENIX_PROJECT_BROWSER_QUALIFY=1 PHOENIX_MCP_BROWSER_QUALIFY=1
+          for journey in project_blueprint_real_browser mcp_first_sign_in_real_browser; do
+            cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E "test($journey)" --no-capture
+          done
       - name: Upload Rust evidence
         if: always()
         timeout-minutes: 2

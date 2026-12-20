@@ -416,12 +416,7 @@ fn required_bearer(
     shared: Option<&SharedBearer>,
 ) -> Result<(OAuthBearer, HeaderValue), TransportError> {
     request_bearer(shared)
-        .filter(|(bearer, _)| {
-            !bearer.rejected
-                && bearer
-                    .expires_at
-                    .is_some_and(|expiry| expiry > crate::oauth::now_unix())
-        })
+        .filter(|(bearer, _)| !bearer.rejected && bearer.is_unexpired())
         .ok_or(TransportError::Unauthorized {
             www_authenticate: None,
         })
@@ -457,18 +452,24 @@ async fn guarded_bearer(
             return Err(TransportError::NativeEligibilityStoreUnavailable);
         }
     }
-    let bearer = if require_sign_in {
-        required_bearer(cell).ok()
-    } else {
-        request_bearer(cell)
-    };
-    bearer
-        .filter(|(bearer, _)| bearer.grant_id == guard.grant_id() && !bearer.rejected)
+    let (bearer, header) = request_bearer(cell)
+        .filter(|(bearer, _)| bearer.grant_id == guard.grant_id())
         .ok_or_else(|| {
             TransportError::NotDispatched(
                 "native MCP bearer does not match the authorized grant".into(),
             )
-        })
+        })?;
+    if require_sign_in && (bearer.rejected || !bearer.is_unexpired()) {
+        return Err(TransportError::Unauthorized {
+            www_authenticate: None,
+        });
+    }
+    if bearer.rejected {
+        return Err(TransportError::NotDispatched(
+            "native MCP bearer does not match the authorized grant".into(),
+        ));
+    }
+    Ok((bearer, header))
 }
 
 pub(super) fn valid_access_token(token: &str) -> bool {
@@ -838,7 +839,9 @@ impl McpTransport for HttpTransport {
             let (client, bearer) = if let Some(pinned) = &self.pinned_handshake {
                 let Some((_, bearer)) =
                     request_bearer(self.oauth_bearer.as_ref()).filter(|(bearer, _)| {
-                        bearer.grant_id == pinned.guard.grant_id() && !bearer.rejected
+                        bearer.grant_id == pinned.guard.grant_id()
+                            && !bearer.rejected
+                            && (!self.require_sign_in || bearer.is_unexpired())
                     })
                 else {
                     return Ok(());
@@ -2077,6 +2080,37 @@ pub(crate) mod tests {
         assert_eq!(requests[1].path(), "/stream");
         assert_eq!(requests[1].header("mcp-session-id"), Some("recovered"));
         assert_eq!(requests[2].header("last-event-id"), Some("7"));
+    }
+
+    #[tokio::test]
+    async fn expired_required_bearer_requests_recovery_only_for_the_matching_grant() {
+        let grant = crate::McpOAuthGrantId::generate();
+        let bearer: crate::SharedBearer = Arc::default();
+        let guard = NativeDispatchGuard {
+            grant,
+            verify: Arc::new(|| Box::pin(async { Ok(true) })),
+        };
+        *bearer.write().unwrap() = Some(OAuthBearer::expiring("fixture-token".into(), grant, 0));
+        assert!(matches!(
+            required_bearer(Some(&bearer)),
+            Err(TransportError::Unauthorized { .. })
+        ));
+        assert!(matches!(
+            guarded_bearer(&guard, Some(&bearer), false, true).await,
+            Err(TransportError::Unauthorized { .. })
+        ));
+        assert!(guarded_bearer(&guard, Some(&bearer), false, false)
+            .await
+            .is_ok());
+        *bearer.write().unwrap() = Some(OAuthBearer::expiring(
+            "fixture-token".into(),
+            crate::McpOAuthGrantId::generate(),
+            i64::MAX,
+        ));
+        assert!(matches!(
+            guarded_bearer(&guard, Some(&bearer), false, true).await,
+            Err(TransportError::NotDispatched(_))
+        ));
     }
 
     #[tokio::test]
