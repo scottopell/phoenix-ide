@@ -1839,6 +1839,7 @@ async fn project_blueprint_real_browser() {
     use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
     use phoenix_db::{ConvMode, ConvState, Conversation, ProductCreationPublishInput};
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
@@ -1891,6 +1892,22 @@ async fn project_blueprint_real_browser() {
         .success());
     std::fs::write(shared.join("keep"), "shared-content").unwrap();
     std::fs::write(replacement.join("keep"), "replacement-content").unwrap();
+    let source_identity_before = crate::project_root_observation::checkout_identity(&git).unwrap();
+    let shared_metadata_before = std::fs::metadata(&shared).unwrap();
+    let shared_identity_before = (shared_metadata_before.dev(), shared_metadata_before.ino());
+    let worktrees_before = phoenix_core::git::test_command(&[])
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .current_dir(&git)
+        .output()
+        .unwrap();
+    assert!(worktrees_before.status.success());
+    let initial_worktrees: Vec<_> = worktrees_before
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|field| field.strip_prefix(b"worktree "))
+        .map(|path| std::fs::canonicalize(std::ffi::OsStr::from_bytes(path)).unwrap())
+        .collect();
+    assert_eq!(initial_worktrees, vec![git.clone()]);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -2255,6 +2272,121 @@ async fn project_blueprint_real_browser() {
         assert_eq!(count, 2);
     }
     assert_ne!(managed_paths[0], managed_paths[1]);
+    let live_project = receipt["liveProjectId"].as_str().expect("live Project ID");
+    let live_request = receipt["liveRequestId"].as_str().expect("live request ID");
+    let live_member = receipt["liveMemberId"].as_str().expect("live member ID");
+    let live_runtime = receipt["liveRuntimeId"].as_str().expect("live runtime ID");
+    assert_ne!(live_project, id);
+    assert_ne!(live_request, first_request);
+    assert_ne!(live_request, second_request);
+    let live_capture: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(live_request).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(
+        live_capture,
+        vec![
+            ("git_checkout".into(), git.to_string_lossy().into_owned()),
+            ("directory".into(), shared.to_string_lossy().into_owned())
+        ]
+    );
+    let live_binding: (String, String, String, String) = sqlx::query_as("SELECT p.project_id, j.published_product_id, j.published_conversation_id, j.status FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id=j.request_id WHERE j.request_id=?1")
+        .bind(live_request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        live_binding,
+        (
+            live_project.into(),
+            live_member.into(),
+            live_runtime.into(),
+            "published".into()
+        )
+    );
+    let live_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM product_creation_projects WHERE project_id=?1")
+            .bind(live_project)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(live_count, 1, "one accepted retained Project member");
+    let live_conversation = db.get_conversation(live_runtime).await.unwrap();
+    assert!(!live_conversation.archived);
+    let live_cwd = std::path::Path::new(&live_conversation.cwd);
+    let live_managed = std::fs::canonicalize(live_cwd.join("0-managed")).unwrap();
+    let live_shared = live_cwd.join("1-shared");
+    assert_ne!(live_managed, git);
+    assert!(!managed_paths.contains(&live_managed));
+    assert_eq!(
+        crate::project_root_observation::checkout_identity(&live_managed)
+            .unwrap()
+            .common_dir,
+        source_identity_before.common_dir
+    );
+    assert!(phoenix_core::git::observe_linked_worktree_fingerprint(&live_managed).is_some());
+    let live_reservations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
+    )
+    .bind(live_request)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        live_reservations, 1,
+        "one owned managed checkout for live member"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&live_shared).unwrap(),
+        std::fs::canonicalize(&shared).unwrap()
+    );
+    let mut source_probe = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(shared.join("qualification-source-probe"))
+        .unwrap();
+    std::io::Write::write_all(&mut source_probe, b"source-to-exposure").unwrap();
+    assert!(
+        std::fs::read(live_shared.join("qualification-source-probe")).unwrap()
+            == b"source-to-exposure",
+        "shared source write was not visible in workspace"
+    );
+    let mut exposed_probe = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(live_shared.join("qualification-exposure-probe"))
+        .unwrap();
+    std::io::Write::write_all(&mut exposed_probe, b"exposure-to-source").unwrap();
+    assert!(
+        std::fs::read(shared.join("qualification-exposure-probe")).unwrap()
+            == b"exposure-to-source",
+        "workspace write was not visible in shared source"
+    );
+    let shared_after = std::fs::metadata(&shared).unwrap();
+    assert_eq!(
+        (shared_after.dev(), shared_after.ino()),
+        shared_identity_before
+    );
+    assert_eq!(
+        crate::project_root_observation::checkout_identity(&git).unwrap(),
+        source_identity_before
+    );
+    managed_paths.push(live_managed);
+    let worktrees_after = phoenix_core::git::test_command(&[])
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .current_dir(&git)
+        .output()
+        .unwrap();
+    assert!(worktrees_after.status.success());
+    let mut actual_worktrees: Vec<_> = worktrees_after
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|field| field.strip_prefix(b"worktree "))
+        .map(|path| std::fs::canonicalize(std::ffi::OsStr::from_bytes(path)).unwrap())
+        .collect();
+    let mut expected_worktrees = initial_worktrees;
+    expected_worktrees.extend(managed_paths.iter().cloned());
+    actual_worktrees.sort();
+    expected_worktrees.sort();
+    assert_eq!(
+        actual_worktrees, expected_worktrees,
+        "no unexpected worktrees"
+    );
     assert!(
         std::fs::read(git.join("keep")).unwrap() == b"git-content",
         "source representative contents differ"
