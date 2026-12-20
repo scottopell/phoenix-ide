@@ -17606,11 +17606,24 @@ mod scope_liveness_tests {
         use crate::runtime::recovery::RESTART_SYSTEM_MESSAGE_MARKER;
         use phoenix_core::domain::db_schema::MessageContent;
 
-        let llm = Arc::new(RecordingLlm {
-            requests: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let manager = Arc::new(test_manager_with_recording_llm(Arc::clone(&llm)).await);
         let id = "clean-idle-queue-wake";
+        let db = crate::db::Database::open_in_memory().await.expect("db");
+        let llm = Arc::new(PersistedStateRecordingLlm {
+            db: db.clone(),
+            conversation_id: id.to_string(),
+            observed_state: std::sync::Mutex::new(None),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let manager = Arc::new(RuntimeManager::new(
+            db,
+            Arc::new(ModelRegistry::for_test_with_sonnet(llm.clone())),
+            PlatformCapability::None {
+                details: "test".into(),
+            },
+            Arc::new(McpClientManager::new()),
+            None,
+        ));
         manager
             .db()
             .create_conversation(id, "queued", "/tmp", true, None, None)
@@ -17637,7 +17650,9 @@ mod scope_liveness_tests {
 
         manager.settle_persisted_llm_requests().await.unwrap();
 
-        assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), llm.entered.notified())
+            .await
+            .expect("provider entered");
         assert!(manager
             .db()
             .get_steering_queue(id)
@@ -17648,13 +17663,14 @@ mod scope_liveness_tests {
         assert_eq!(
             messages
                 .iter()
-                .filter(|message| message.id == "clean-queue-message")
+                .filter(|message| message.message_id == "clean-queue-message")
                 .count(),
             1
         );
         assert!(!messages.iter().any(|message| matches!(
             &message.content, MessageContent::System(system) if system.text.contains(RESTART_SYSTEM_MESSAGE_MARKER)
         )));
+        llm.release.notify_one();
     }
 
     #[tokio::test]
@@ -18737,6 +18753,69 @@ mod scope_liveness_tests {
         }
         llm.release.notify_one();
         settle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_wake_preserves_occurrence_restart_marker() {
+        let llm = Arc::new(RecordingLlm {
+            requests: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let manager = Arc::new(test_manager_with_recording_llm(Arc::clone(&llm)).await);
+        let id = "queued-occurrence-marker-failure";
+        manager
+            .db()
+            .create_conversation(id, "occurrence", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        manager
+            .db()
+            .add_message(
+                "occurrence-input",
+                id,
+                &crate::db::MessageContent::user("accepted input"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO steering_execution_occurrences (conversation_id, message_id, source_kind) VALUES (?1, 'occurrence-input', 'seeded_fork')")
+            .bind(id).execute(manager.db().pool()).await.unwrap();
+        manager
+            .db()
+            .append_steering_entry(
+                id,
+                &crate::state_machine::event::SteerEntry {
+                    origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+                    text: "newer input".to_string(),
+                    llm_text: None,
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    message_id: "occurrence-newer".to_string(),
+                    user_agent: None,
+                    skill_invocation: None,
+                },
+                "occurrence-newer-fingerprint",
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER fail_occurrence_restart_marker BEFORE INSERT ON messages WHEN NEW.content LIKE '%server-restart-auto-continue%' BEGIN SELECT RAISE(FAIL, 'injected restart marker failure'); END")
+            .execute(manager.db().pool()).await.unwrap();
+
+        let result = manager.settle_persisted_llm_requests().await;
+        assert!(result
+            .expect_err("occurrence marker failure must abort recovery")
+            .contains("required restart recovery marker"));
+        assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(manager.db().steering_queue_depth(id).await.unwrap(), 1);
+        assert_eq!(
+            manager
+                .db()
+                .latest_execution_occurrence_message_id(id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("occurrence-input")
+        );
     }
 
     #[tokio::test]
