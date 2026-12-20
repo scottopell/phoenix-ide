@@ -39,7 +39,7 @@ enum ConnState { connecting | ready | reconnecting | unauthorized | failed }
 
 -- HTTP authorization scheme. `none` for stdio and for HTTP servers that need
 -- no credentials; `static` for a config-supplied bearer token / headers;
--- `oauth` once a 401 has shown the server requires OAuth 2.1.
+-- `oauth` when explicit native configuration or a 401 requires OAuth 2.1.
 enum AuthScheme { none | static | oauth }
 
 -- Sub-lifecycle within auth_scheme = oauth.
@@ -299,6 +299,9 @@ rule HttpConnected {
         -- and reaches ready directly, never entering the OAuth sub-lifecycle
         -- (REQ-MCP-008); an OAuth server attaches Authorization: Bearer on
         -- every request including this handshake (REQ-MCP-012).
+        -- For a native requireSignIn slot, this event requires an authenticated
+        -- handshake: a missing, expired or rejected bearer never falls back
+        -- to anonymous HTTP. The resulting catalog is the authenticated catalog.
 }
 
 -- Connect or handshake failed (non-auth). Entry retained with the cause.
@@ -525,6 +528,27 @@ rule StdioCrashed {
 ------------------------------------------------------------
 -- Rules: HTTP OAuth authorization
 ------------------------------------------------------------
+
+rule RequiredPublicClientNeedsSignIn {
+    when: RequiredPublicClientHasNoUsableGrant(srv)
+
+    requires: srv.transport = http
+    requires: srv.state in { connecting, reconnecting }
+    requires: srv.auth_scheme != static
+
+    ensures: srv.auth_scheme = oauth
+    ensures: srv.state = unauthorized
+    ensures: srv.oauth_phase = discovering
+
+    @guidance
+        -- REQ-MCP-010, REQ-MCP-012, REQ-MCP-020. This event is produced only
+        -- for a native config.toml HTTP public client with oauth.requireSignIn.
+        -- Check the saved grant's resource, client, scopes and bearer; refresh
+        -- an eligible expired grant. If no usable grant can be restored,
+        -- discover from the resource's well-known metadata without sending
+        -- initialize, tools/list or tools/call. A store failure is not absence.
+        -- Reuse the same pending URL, callback checks and fenced reconnect.
+}
 
 -- First 401 on a server without static creds: it needs OAuth. Enter the
 -- discovery phase. Disjoint from the refresh and static-reject rules below
@@ -1322,6 +1346,13 @@ invariant SchemaBoundInvocationsCannotRetarget {
     -- selected, reload cannot redirect that invocation to a replacement
     -- supervisor or a different schema.
     -- Callers without a schema retain their own invocation contracts.
+}
+
+invariant RequiredPublicClientInvocationIsNotReplayed {
+    -- REQ-MCP-012. A native requireSignIn slot dispatches only with a usable
+    -- bearer at the configured resource endpoint. Any recovery after a failed
+    -- invocation prepares future calls, never a replay of the failed call.
+    -- This does not alter Ember's separate admission and grant pin below.
 }
 
 invariant NativeOAuthInvocationKeepsItsGrantAndServingConnection {

@@ -101,6 +101,7 @@ pub struct HttpTransport {
     name: String,
     client: reqwest::Client,
     exact_endpoint_client: reqwest::Client,
+    require_sign_in: bool,
     pinned_handshake: Option<PinnedHandshake>,
     url: String,
     /// Generic per-request headers plus any static auth credential, resolved
@@ -162,6 +163,7 @@ impl HttpTransport {
             name: name.to_string(),
             client,
             exact_endpoint_client,
+            require_sign_in: matches!(auth, HttpAuth::OAuth(oauth) if oauth.require_sign_in),
             pinned_handshake: None,
             url: url.to_string(),
             base_headers,
@@ -208,11 +210,16 @@ impl HttpTransport {
         // The idle GET feeds the ordinary notification sink; guarded replies
         // are consumed from their own POST response.
         let stream = ServerStream {
-            client: self.client.clone(),
+            client: if self.require_sign_in {
+                self.exact_endpoint_client.clone()
+            } else {
+                self.client.clone()
+            },
             url: self.url.clone(),
             base_headers: self.base_headers.clone(),
             oauth_bearer: self.oauth_bearer.clone(),
-            reset_on_bearer_rejection: self.pinned_handshake.is_some(),
+            require_sign_in: self.require_sign_in,
+            reset_on_bearer_rejection: self.pinned_handshake.is_some() || self.require_sign_in,
             session_id: self.session_id.lock().unwrap().clone(),
             protocol_version: self.protocol_version.lock().unwrap().clone(),
             name: self.name.clone(),
@@ -405,6 +412,21 @@ fn request_bearer(shared: Option<&SharedBearer>) -> Option<(OAuthBearer, HeaderV
     Some((bearer, header))
 }
 
+fn required_bearer(
+    shared: Option<&SharedBearer>,
+) -> Result<(OAuthBearer, HeaderValue), TransportError> {
+    request_bearer(shared)
+        .filter(|(bearer, _)| {
+            !bearer.rejected
+                && bearer
+                    .expires_at
+                    .is_some_and(|expiry| expiry > crate::oauth::now_unix())
+        })
+        .ok_or(TransportError::Unauthorized {
+            www_authenticate: None,
+        })
+}
+
 fn mark_rejected(shared: Option<&SharedBearer>, sent: Option<&OAuthBearer>) -> bool {
     if let (Some(shared), Some(sent)) = (shared, sent) {
         let mut installed = shared.write().unwrap();
@@ -441,6 +463,10 @@ async fn guarded_bearer(
                 "native MCP bearer does not match the authorized grant".into(),
             )
         })
+}
+
+pub(super) fn valid_access_token(token: &str) -> bool {
+    !token.trim().is_empty() && HeaderValue::from_str(&format!("Bearer {token}")).is_ok()
 }
 
 fn token_header(token: &OAuthBearer) -> Option<HeaderValue> {
@@ -552,8 +578,13 @@ impl HttpTransport {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json_rpc_request(id, method, params);
 
-        let (client, sent) = if bound_bearer.is_some() {
-            (&self.exact_endpoint_client, bound_bearer)
+        let (client, sent) = if let Some(bound) = bound_bearer {
+            (&self.exact_endpoint_client, Some(bound))
+        } else if self.require_sign_in {
+            (
+                &self.exact_endpoint_client,
+                Some(required_bearer(self.oauth_bearer.as_ref())?),
+            )
         } else {
             (&self.client, request_bearer(self.oauth_bearer.as_ref()))
         };
@@ -659,6 +690,13 @@ impl HttpTransport {
     ) -> Result<(), TransportError> {
         let (builder, sent_session_id) = if let Some(guard) = guard {
             let (_, header) = guarded_bearer(self.oauth_bearer.as_ref(), guard).await?;
+            self.post_with_bearer(
+                &self.exact_endpoint_client,
+                crate::NOTIFY_TIMEOUT,
+                Some(header),
+            )
+        } else if self.require_sign_in {
+            let (_, header) = required_bearer(self.oauth_bearer.as_ref())?;
             self.post_with_bearer(
                 &self.exact_endpoint_client,
                 crate::NOTIFY_TIMEOUT,
@@ -798,6 +836,11 @@ impl McpTransport for HttpTransport {
                     return Ok(());
                 };
                 (&self.exact_endpoint_client, Some(bearer))
+            } else if self.require_sign_in {
+                let Ok((_, bearer)) = required_bearer(self.oauth_bearer.as_ref()) else {
+                    return Ok(());
+                };
+                (&self.exact_endpoint_client, Some(bearer))
             } else {
                 (&self.client, self.bearer_header())
             };
@@ -877,6 +920,7 @@ struct ServerStream {
     url: String,
     base_headers: HeaderMap,
     oauth_bearer: Option<SharedBearer>,
+    require_sign_in: bool,
     reset_on_bearer_rejection: bool,
     session_id: Option<String>,
     protocol_version: Option<String>,
@@ -986,7 +1030,15 @@ impl ServerStream {
             .get(&self.url)
             .headers(self.base_headers.clone())
             .header(ACCEPT, ACCEPT_EVENT_STREAM);
-        let (sent, header) = request_bearer(self.oauth_bearer.as_ref()).unzip();
+        let (sent, header) = if self.require_sign_in {
+            Some(
+                required_bearer(self.oauth_bearer.as_ref())
+                    .map_err(|_| "required MCP OAuth bearer is unavailable".to_string())?,
+            )
+        } else {
+            request_bearer(self.oauth_bearer.as_ref())
+        }
+        .unzip();
         if let Some(header) = header {
             builder = builder.header(AUTHORIZATION, header);
         }
@@ -6338,7 +6390,7 @@ pub(crate) mod tests {
                 fail_lookup: std::sync::atomic::AtomicBool::new(false),
             });
             assert!(matches!(
-                crate::oauth_refresh(&oauth, "remote", &server.url, None, &original).await,
+                crate::oauth_refresh(&oauth, "remote", &server.url, None, &original, None).await,
                 Err(crate::RefreshFailure::Transient(..))
             ));
             assert_eq!(
@@ -6355,9 +6407,9 @@ pub(crate) mod tests {
             assert_ne!(replacement_id, original.grant_id);
             let current = oauth.store().token("remote").await.unwrap().unwrap();
             let outcome = if retry_with_stale_snapshot {
-                crate::oauth_refresh(&oauth, "remote", &server.url, None, &original).await
+                crate::oauth_refresh(&oauth, "remote", &server.url, None, &original, None).await
             } else {
-                crate::oauth_refresh(&oauth, "remote", &server.url, None, &current).await
+                crate::oauth_refresh(&oauth, "remote", &server.url, None, &current, None).await
             };
             if retry_with_stale_snapshot {
                 assert!(matches!(outcome, Err(crate::RefreshFailure::Transient(..))));
@@ -7345,6 +7397,7 @@ pub(crate) mod tests {
                 client_id: None,
                 callback: None,
                 scopes: vec!["configured".to_string()],
+                ..crate::OAuthConfig::default()
             }),
         )
         .await
@@ -7540,6 +7593,7 @@ pub(crate) mod tests {
                 "configured.read".to_string(),
                 "configured.write".to_string(),
             ],
+            ..crate::OAuthConfig::default()
         });
         connect_http_managed(&manager, &server, auth)
             .await
@@ -7697,7 +7751,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(token.token.loopback_registration_id, Some(cached.id));
-                crate::oauth_refresh(&manager.oauth, "remote", &server.url, None, &token)
+                crate::oauth_refresh(&manager.oauth, "remote", &server.url, None, &token, None)
                     .await
                     .unwrap_or_else(|_| panic!("bound token refresh should succeed"));
                 let refreshed = store.token("remote").await.unwrap().unwrap();
@@ -7822,6 +7876,7 @@ pub(crate) mod tests {
                 occupied.local_addr().unwrap().port()
             )),
             scopes: vec![],
+            ..crate::OAuthConfig::default()
         });
         // The IPv6 listener can bind even though this callback's IPv4 address
         // is occupied: a usable callback must bind its own address family.
@@ -8020,6 +8075,7 @@ pub(crate) mod tests {
                 client_id: Some(client_id.to_string()),
                 callback: None,
                 scopes: Vec::new(),
+                ..crate::OAuthConfig::default()
             }),
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
         };
@@ -8091,6 +8147,7 @@ pub(crate) mod tests {
                 client_id: None,
                 callback: None,
                 scopes: vec![scope.to_string()],
+                ..crate::OAuthConfig::default()
             }),
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
         };

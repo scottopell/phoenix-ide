@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+
+let browser;
+let phase = 'launch';
+try {
+  browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.PHOENIX_CHROME_EXECUTABLE,
+    timeout: 15000,
+  });
+  const baseURL = process.env.PHOENIX_MCP_FIXTURE_BASE;
+  const context = await browser.newContext({ baseURL });
+  const headers = { origin: baseURL };
+  phase = 'owner login';
+  const login = await context.request.post('/api/auth/login', {
+    headers,
+    data: { password: process.env.PHOENIX_MCP_FIXTURE_PASSWORD },
+  });
+  assert.equal(login.status(), 200);
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  phase = 'MCP connections';
+  await page.goto('/settings/mcp');
+  await page.getByRole('heading', { name: 'MCP connections' }).waitFor();
+  const signIn = page.getByRole('link', { name: /^Sign in to public-catalog/ });
+  const loadStatus = async () => {
+    const response = await context.request.get('/api/mcp/status', { headers });
+    assert.equal(response.status(), 200);
+    const servers = await response.json();
+    assert.equal(servers.length, 1);
+    return servers[0];
+  };
+  const checkPending = async () => {
+    await signIn.waitFor();
+    const slot = await loadStatus();
+    assert.equal(slot.state, 'unauthorized');
+    assert.equal(slot.tool_count, 0);
+  };
+  await checkPending();
+  async function callback(title) {
+    const [tab] = await Promise.all([context.waitForEvent('page', { timeout: 10000 }), signIn.click()]);
+    await tab.getByRole('heading', { name: title }).waitFor({ timeout: 10000 });
+    await tab.close();
+  }
+  phase = 'wrong state';
+  await callback('Authorization failed');
+  await checkPending();
+  phase = 'valid OAuth callback';
+  await callback('Authorization complete');
+  await page.getByRole('button', { name: 'Refresh status' }).click();
+  await page.getByText('Connected · 1 tool', { exact: true }).waitFor();
+  assert.deepEqual((await loadStatus()).tools, ['fixture_read']);
+  phase = 'authenticated invocation and refresh';
+  const invoke = async () => (await context.request.post('/api/test/mcp/invoke', { headers })).status();
+  assert.equal(await invoke(), 200);
+  assert.equal(await invoke(), 409);
+  assert.equal(await invoke(), 200);
+  phase = 'definitive revocation and reload';
+  assert.equal(await invoke(), 409);
+  await page.getByRole('button', { name: 'Reload configuration' }).click();
+  await checkPending();
+} catch {
+  // Playwright errors can contain full OAuth URLs. Report only a fixed phase name.
+  console.error(`MCP first-sign-in journey failed at ${phase}`);
+  process.exitCode = 1;
+} finally {
+  await browser?.close();
+}
