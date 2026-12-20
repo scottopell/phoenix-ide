@@ -2646,6 +2646,47 @@ mod epoch_tests {
     }
 
     #[tokio::test]
+    async fn transport_recovery_follower_exits_when_native_sign_in_is_pending() {
+        let mut config = http_config();
+        let McpServerConfig::Http { auth, .. } = &mut config else {
+            unreachable!();
+        };
+        *auth = HttpAuth::OAuth(crate::OAuthConfig {
+            client_id: Some("fixture-public-client".into()),
+            require_sign_in: true,
+            ..crate::OAuthConfig::default()
+        });
+        let (serving, _, _) = server(config);
+        let handle = SupervisorHandle::connected(serving);
+        let RecoveryClaim::Leader(permit) = handle.claim_recovery(0).await else {
+            panic!("first claimant leads recovery");
+        };
+        assert!(
+            handle
+                .await_oauth(
+                    permit.epoch,
+                    "https://issuer.example.test/authorize".into(),
+                    "fixture requires authorization".into(),
+                )
+                .await
+        );
+        assert!(matches!(
+            handle.claim_recovery(0).await,
+            RecoveryClaim::Follow(_)
+        ));
+
+        let manager = crate::McpClientManager::new();
+        let error = phoenix_time::timer::timeout(
+            Duration::from_secs(5),
+            manager.recover_actor("test", &handle, 0, None),
+        )
+        .await
+        .expect("recovery follower must not wait for the operator")
+        .unwrap_err();
+        assert!(error.contains("MCP sign-in required"));
+    }
+
+    #[tokio::test]
     async fn http_completion_is_fenced_by_the_serving_epoch() {
         let (serving, mut started, releases) = server(http_config());
         let handle = SupervisorHandle::connected(serving);

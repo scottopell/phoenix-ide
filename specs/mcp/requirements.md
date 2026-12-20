@@ -357,6 +357,16 @@ system shares an issuer-wide registration among MCP servers using that issuer.
 For dynamic registration with an explicit loopback URL, it shares registrations
 only among MCP servers using the same issuer and exact callback URL.
 
+WHERE a native user HTTP server in `config.toml` supplies the boolean
+`oauth.requireSignIn = true` together with a public `oauth.clientId`, THE SYSTEM
+SHALL use that public client and SHALL initiate discovery without first probing
+`initialize`, listing tools, or invoking a tool if the slot has no usable grant.
+It SHALL present authorization through the existing MCP Connections sign-in
+link. It SHALL reject this opt-in on native stdio or static-auth entries or
+without a public client ID, and SHALL reject a non-boolean setting. Imported
+configuration SHALL NOT opt into this behavior. Omission and `false` preserve
+the ordinary connection path.
+
 **Rationale:** The MCP authorization model prefers pre-registered or
 metadata-document client identity and treats DCR as the fallback. Keying the
 registration by the authorization server -- not the MCP server -- lets multiple
@@ -447,6 +457,15 @@ AND, when a tool call returns HTTP 403 `insufficient_scope` with a
 `WWW-Authenticate` challenge, re-authorize requesting the **union** of the
 previously granted scopes and the newly challenged scope, then retry, rather
 than surfacing a permanent tool failure.
+
+For an `oauth.requireSignIn = true` slot, a usable grant SHALL match the
+canonical resource, the configured public client and all configured scopes.
+THE SYSTEM SHALL refresh an eligible expired grant before starting the HTTP
+handshake; it SHALL NOT fall back to an anonymous or static-auth request when
+there is no usable bearer, including on a credential-store failure. It SHALL
+publish ready and expose the catalog only after an authenticated handshake.
+Recovery SHALL prepare subsequent calls without replaying a failed invocation
+for this slot. This opt-in does not grant any additional tool access to Ember.
 
 Each saved authorization grant SHALL carry a distinct, opaque, non-secret
 `grant_id`. A successful authorization-code exchange SHALL replace the saved
@@ -716,6 +735,9 @@ it for later refreshes without replacing registrations used by other grants.
 Upgrade SHALL preserve existing OAuth registrations and token grants.
 If the registration response reports redirect URIs, the list SHALL include
 the exact configured URI before Phoenix offers sign-in.
+
+The same redirect resolution and loopback listener rules SHALL apply when
+first-sign-in discovery is initiated without an HTTP challenge.
 
 WHERE a client supplies a loopback callback, THE SYSTEM SHALL use that exact
 redirect URI in both authorization and code exchange and bind a listener on

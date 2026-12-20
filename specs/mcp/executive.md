@@ -14,6 +14,26 @@ natively, without the `mcp-remote` subprocess bridge.
 
 ## Status
 
+### Native first sign-in for a public client
+
+A native HTTP slot can require sign-in even if its provider offers an anonymous catalog. Set `requireSignIn = true` under the slot's `oauth` table and supply the provider-issued public `clientId`. Use the provider's exact registered loopback `callbackUrl` and required `scopes` where applicable. Then open **Settings → MCP connections → Sign in**. No tool invocation is needed to start authorization.
+
+```toml
+version = 1
+
+[mcp_servers.example]
+type = "http"
+url = "https://mcp.example.invalid/mcp"
+
+[mcp_servers.example.oauth]
+requireSignIn = true
+clientId = "your-public-client-id"
+callbackUrl = "http://127.0.0.1:8765/oauth-return"
+scopes = "example.read"
+```
+
+This is a public-client flow, not client-secret support or evidence of compatibility with a particular provider. Without the opt-in, discovery and authentication retain their existing behavior.
+
 | Requirement | Title | Status | Notes |
 |---|---|---|---|
 | REQ-MCP-001 | Transport-Tagged Config Discovery | Complete | `read_all_configs` merges native `config.toml` MCP entries before the four JSON sources; `classify_config_entry` tags each as `Stdio` (a `command`) or `Http` (`type: "http"` + `url`, with generic `headers` and an optional `auth` credential), validates an optional positive `timeoutSeconds`, and defaults `tools/call` to five minutes. Reload restarts a server when this config value changes. |

@@ -445,12 +445,15 @@ jobs:
       - name: ./dev.py check (rust) ${{ matrix.part }}
         timeout-minutes: 35
         run: ./dev.py check --lanes rust --rust-phase ${{ matrix.phase }} ${{ matrix.partition && format('--rust-partition {0}', matrix.partition) || '' }} --profile-work --profile-work-dir "$RUST_EVIDENCE_DIR/check"
-      - name: Qualify Project blueprint browser journey
+      - name: Qualify Project blueprint and MCP first sign-in in Chromium
         if: ${{ matrix.partition == '1/4' }}
         timeout-minutes: 10
         run: |
           cd ui && pnpm build && cd ..
-          PHOENIX_PROJECT_BROWSER_QUALIFY=1 cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E 'test(project_blueprint_real_browser)' --no-capture
+          export PHOENIX_PROJECT_BROWSER_QUALIFY=1 PHOENIX_MCP_BROWSER_QUALIFY=1
+          for journey in project_blueprint_real_browser mcp_first_sign_in_real_browser; do
+            cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E "test($journey)" --no-capture
+          done
       - name: Upload Rust evidence
         if: always()
         timeout-minutes: 2
@@ -1077,6 +1080,8 @@ jobs:
       - name: Install UI dependencies
         run: pnpm install --frozen-lockfile
         working-directory: ui
+      - name: Check MCP first-sign-in browser script syntax
+        run: node --check ui/scripts/mcp-first-sign-in-journey.mjs
       - name: ./dev.py check (ui/specs)
         run: ./dev.py check --lanes tsc,ui-lint,vitest,ast-grep,allium,spec-shape,spec-anchors,pkglock,arch-docs
 

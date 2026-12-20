@@ -22543,5 +22543,7 @@ mod retired_disk_cleanup_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod mcp_first_sign_in_browser;
 #[cfg(test)]
 mod project_blueprint_browser_fixture;
