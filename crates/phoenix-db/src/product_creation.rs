@@ -7211,6 +7211,30 @@ mod product_creation_tests {
         assert_staged_dependents(&db, conversation_id, 0).await;
     }
 
+    async fn assert_project_direct_refused(
+        db: &Database,
+        direct: &ProductCreationIntent,
+        capture: &crate::project_root_observation::ValidatedProjectCapture,
+    ) {
+        assert!(matches!(
+            db.accept_project_member("direct-refused", "p", direct, Some(capture))
+                .await,
+            Err(DbError::ProductCreationIntentInvalid(_))
+        ));
+        assert!(db
+            .load_product_creation_job("direct-refused")
+            .await
+            .unwrap()
+            .is_none());
+        let project_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_projects WHERE request_id = 'direct-refused'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(project_rows, 0);
+    }
+
     #[tokio::test]
     async fn project_acceptance_rolls_back_and_replays_after_archive() {
         let db = Database::open_in_memory().await.unwrap();
@@ -7240,23 +7264,7 @@ mod product_creation_tests {
         let intent = intent("/git", "inspect");
         let mut direct = intent.clone();
         direct.workspace = ProductCreationWorkspace::UseThisCheckout;
-        assert!(matches!(
-            db.accept_project_member("direct-refused", "p", &direct, Some(&capture))
-                .await,
-            Err(DbError::ProductCreationIntentInvalid(_))
-        ));
-        assert!(db
-            .load_product_creation_job("direct-refused")
-            .await
-            .unwrap()
-            .is_none());
-        let project_rows: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM product_creation_projects WHERE request_id = 'direct-refused'",
-        )
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        assert_eq!(project_rows, 0);
+        assert_project_direct_refused(&db, &direct, &capture).await;
         sqlx::query("CREATE TRIGGER reject_capture BEFORE INSERT ON product_creation_project_roots WHEN NEW.ordinal = 1 BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(db.pool()).await.unwrap();
         assert!(db
             .accept_project_member("failed", "p", &intent, Some(&capture))
