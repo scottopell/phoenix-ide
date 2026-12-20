@@ -684,6 +684,20 @@ try {
     'the file-tool messages follow the initial exchange in persisted order');
   assert.equal(new Set(targetAfterEdit.messages.map(([id]) => id)).size, targetAfterEdit.messages.length);
 
+  function initialExchangeRows(messages) {
+    const rows = messages.filter(([, , role]) => role === 'user' || role === 'agent');
+    assert.equal(rows.length, 2, 'the persisted initial exchange has exactly two chat rows');
+    return rows;
+  }
+
+  async function assertVisibleMessageOrder(transcript, expected) {
+    const rows = await transcript.locator('.message[id][data-sequence-id]').evaluateAll(elements => elements
+      .filter(row => !row.parentElement?.closest('.message[id][data-sequence-id]') && row.getClientRects().length > 0)
+      .map(row => [row.id, Number(row.getAttribute('data-sequence-id'))]));
+    assert.ok(isDeepStrictEqual(rows, expected.map(([id, sequence]) => [`message-${id}`, sequence])),
+      'the transcript renders exactly the expected message identities in persisted order');
+  }
+
   async function assertVisibleManagedEdit(tab) {
     const transcript = tab.getByTestId('product-conversation-transcript');
     const userRow = transcript.locator(`.message.user[id=${JSON.stringify(`message-${managedEdit.messageId}`)}]`);
@@ -693,16 +707,20 @@ try {
     assert.ok(Number(await userRow.getAttribute('data-sequence-id')) === input[1]
       && Number(await finalRow.getAttribute('data-sequence-id')) === reply[1],
       'the rendered edit prompt and final reply retain their persisted sequences');
-    const renderedOrder = await userRow.or(finalRow).evaluateAll(rows => rows.map(row => row.id));
-    assert.ok(isDeepStrictEqual(renderedOrder, [`message-${managedEdit.messageId}`, `message-${managedEdit.assistantMessageId}`]),
-      'the rendered edit prompt appears before its final reply');
     const toolSelector = `[data-tool-id="${managedEdit.toolUseId}"]`;
-    const full = transcript.locator(`.tool-block${toolSelector}`);
-    const compact = transcript.locator(toolSelector).getByRole('button', { name: /expand tool detail$/ });
+    const ownerSelector = `[data-message-id=${JSON.stringify(invocation[0])}][data-sequence-id="${invocation[1]}"]`;
+    const full = transcript.locator(`.assistant-message${ownerSelector} .tool-block${toolSelector}`);
+    const compact = transcript.locator(`.compact-tool-card${ownerSelector}${toolSelector}`)
+      .getByRole('button', { name: /expand tool detail$/ });
     await full.or(compact).waitFor();
     if (await compact.isVisible()) await compact.click();
     await full.locator('.tool-block-name').getByText('patch', { exact: true }).waitFor();
     await full.locator('.tool-block-status.success').waitFor();
+    await assertVisibleMessageOrder(transcript, [...initialExchangeRows(initialMessages), input, invocation, reply]);
+    const toolOrder = await userRow.or(full).or(finalRow).evaluateAll(elements => elements
+      .map(element => element.classList.contains('tool-block') ? 'patch' : element.id));
+    assert.ok(isDeepStrictEqual(toolOrder, [`message-${managedEdit.messageId}`, 'patch', `message-${managedEdit.assistantMessageId}`]),
+      'the single expanded patch owned by the persisted invocation appears between the edit prompt and final reply');
     const output = full.locator('.tool-block-output');
     await output.waitFor();
     assert.ok((await output.innerText()).includes(editPath), 'the visible patch result names the managed file');
@@ -813,11 +831,11 @@ try {
     const fresh = await openCanonicalMember({ published, runtimeId }, canonicalRoute);
     assert.deepEqual(await readInitialExchange(fresh, published.requestId, { exactlyTwoMessages: !edited }), initialExchange,
       'archive preserves the same ordered, persisted objective and reply');
-    if (edited) {
-      await assertVisibleManagedEdit(fresh);
-      assert.ok(isDeepStrictEqual((await readRuntimeState(fresh, runtimeId)).messages, targetAfterEdit.messages),
-        'archive preserves B’s exact persisted tool history');
-    }
+    if (edited) await assertVisibleManagedEdit(fresh);
+    else await assertVisibleMessageOrder(fresh.getByTestId('product-conversation-transcript'), initialExchangeRows(siblingBeforeEdit.messages));
+    const beforeArchiveMessages = edited ? targetAfterEdit.messages : siblingBeforeEdit.messages;
+    assert.ok(isDeepStrictEqual((await readRuntimeState(fresh, runtimeId)).messages, beforeArchiveMessages),
+      'archive preserves the member’s exact persisted history');
     assert.equal(await panelOf(fresh).count(), 0);
     assert.equal(new URL(fresh.url()).searchParams.has('qualify-project-blueprint'), false);
     await fresh.close();
