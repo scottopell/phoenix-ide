@@ -453,11 +453,24 @@ impl TransitionAuthority {
 }
 
 enum RequiredCompletion {
+    Model(Box<crate::state_machine::transition::TransitionResult>),
     Tool(Box<crate::state_machine::transition::TransitionResult>),
     Child {
         agent_id: String,
         outcome: SubAgentOutcome,
     },
+}
+
+impl RequiredCompletion {
+    fn for_outcome(
+        outcome: &EffectOutcome,
+    ) -> Option<fn(Box<transition::TransitionResult>) -> Self> {
+        match outcome {
+            EffectOutcome::Llm(_) | EffectOutcome::RetryTimeout { .. } => Some(Self::Model),
+            EffectOutcome::Tool(_) => Some(Self::Tool),
+            EffectOutcome::SubAgent { .. } | EffectOutcome::Persist(_) => None,
+        }
+    }
 }
 
 enum SubAgentResultPersistence {
@@ -483,6 +496,7 @@ enum BackstopDrainReceipts {
 #[derive(Clone, Copy)]
 enum RequiredSettlementBoundary {
     Startup,
+    Model,
     Tool,
     Child,
     ChildBackstop,
@@ -493,6 +507,7 @@ impl RequiredSettlementBoundary {
     fn settlement(self) -> &'static str {
         match self {
             Self::Startup => "startup_steering_authority",
+            Self::Model => "model_outcome_settlement",
             Self::Tool => "ordinary_tool_outcome_settlement",
             Self::Child => "sub_agent_result_settlement",
             Self::ChildBackstop => "cancellation_backstop_settlement",
@@ -503,6 +518,7 @@ impl RequiredSettlementBoundary {
     fn owner_disappeared(self) -> &'static str {
         match self {
             Self::Startup => "startup_settlement_owner_disappeared",
+            Self::Model => "model_outcome_owner_disappeared",
             Self::Tool => "ordinary_tool_outcome_owner_disappeared",
             Self::Child => "sub_agent_result_owner_disappeared",
             Self::ChildBackstop => "cancellation_backstop_owner_disappeared",
@@ -4405,6 +4421,9 @@ where
                 Some((generation, llm_outcome)) = self.llm_outcome_rx.recv() => {
                     self.process_generation_tagged_llm_outcome(generation, llm_outcome)
                         .await;
+                    if self.fatal_local_authority_fence.fatal_authority_loss_is_latched() {
+                        return self.fatal_local_authority_exit();
+                    }
                     // FM-5 prevention: terminal states exit the loop explicitly.
                     if let StepResult::Terminal(outcome) = self.state.step_result() {
                         tracing::info!(
@@ -4695,7 +4714,12 @@ where
             .take()
             .and_then(|capture| self.observe_llm_attempt(&capture));
         if let Err(error) = self.process_llm_outcome(llm_outcome, observation).await {
-            tracing::warn!(%error, "Outcome rejected by state machine");
+            tracing::warn!(
+                conv_id = %self.context.conversation_id,
+                generation,
+                %error,
+                "Could not apply LLM outcome"
+            );
         }
     }
 
@@ -4803,6 +4827,7 @@ where
         completion: RequiredCompletion,
     ) -> CompletionSettlement {
         let boundary = match &completion {
+            RequiredCompletion::Model(_) => RequiredSettlementBoundary::Model,
             RequiredCompletion::Tool(_) => RequiredSettlementBoundary::Tool,
             RequiredCompletion::Child { .. } => RequiredSettlementBoundary::Child,
         };
@@ -4825,7 +4850,7 @@ where
         );
         let settlement = async {
             let mut events = match completion {
-                RequiredCompletion::Tool(transition) => {
+                RequiredCompletion::Model(transition) | RequiredCompletion::Tool(transition) => {
                     Box::pin(self.apply_transition_result_with_authority(
                         *transition,
                         None,
@@ -4848,6 +4873,9 @@ where
                     TransitionAuthority::OwnedCompletionFollowup,
                 ))
                 .await?;
+            }
+            if matches!(boundary, RequiredSettlementBoundary::Model) {
+                Box::pin(self.settle_retained_model_stop()).await?;
             }
             Ok::<(), String>(())
         };
@@ -4950,7 +4978,7 @@ where
         }
 
         let is_llm_outcome = matches!(&outcome, EffectOutcome::Llm(_));
-        let is_tool_outcome = matches!(&outcome, EffectOutcome::Tool(_));
+        let completion = RequiredCompletion::for_outcome(&outcome);
 
         let replay_update = match &outcome {
             EffectOutcome::Llm(LlmOutcome::Response {
@@ -5013,17 +5041,18 @@ where
         let has_owned_terminal_settlement = self.pending_direct_turn_terminal.is_some()
             || (self.context.is_sub_agent
                 && matches!(result.new_state.step_result(), StepResult::Terminal(_)));
-        let generated_events = if is_tool_outcome && !has_owned_terminal_settlement {
-            match self
-                .settle_required_completion(RequiredCompletion::Tool(Box::new(result)))
-                .await
-            {
-                CompletionSettlement::DurableFactEstablished => Vec::new(),
-                CompletionSettlement::DurableFactUnclassified(error) => return Err(error),
-            }
-        } else {
-            self.apply_transition_result(result).await?
-        };
+        let generated_events =
+            if let Some(completion) = completion.filter(|_| !has_owned_terminal_settlement) {
+                match self
+                    .settle_required_completion(completion(Box::new(result)))
+                    .await
+                {
+                    CompletionSettlement::DurableFactEstablished => Vec::new(),
+                    CompletionSettlement::DurableFactUnclassified(error) => return Err(error),
+                }
+            } else {
+                self.apply_transition_result(result).await?
+            };
         self.commit_foreground_membership();
         for event in generated_events.into_iter().rev() {
             self.event_tx
@@ -5440,7 +5469,7 @@ where
                 let storage = self.storage.clone();
                 let conversation_id = self.context.conversation_id.clone();
                 let write = async move { storage.record_execution_cancel(&conversation_id).await };
-                if let Err(error) = self.await_ordinary_batch_commit(write).await {
+                if let Err(error) = self.await_commit_with_cancellation(write).await {
                     self.observe_native_cancel_persistence_failure(&terminal_event, &error);
                     return Err(error);
                 }
@@ -5722,7 +5751,7 @@ where
                     .to_string());
             };
             for effect in downstream_dispatch {
-                if self.cancellation_defers_dispatch(&effect) {
+                if self.cancellation_defers_dispatch(&effect)? {
                     continue;
                 }
                 if authority.requires_committed_state() {
@@ -6065,7 +6094,7 @@ where
             let mut state_committed = false;
             let mut new_turn_input_persisted = false;
             for (effect_index, effect) in result.effects.into_iter().enumerate() {
-                if self.cancellation_defers_dispatch(&effect) {
+                if self.cancellation_defers_dispatch(&effect)? {
                     continue;
                 }
                 if authority.requires_committed_state()
@@ -6958,7 +6987,7 @@ where
                     }
                 }
             };
-            self.await_ordinary_batch_commit(write).await?;
+            self.await_commit_with_cancellation(write).await?;
         }
         if let Some(activation) = activation {
             self.release_native_spawn_activation(activation);
@@ -9046,7 +9075,9 @@ where
         if self.has_pending_cancellation()
             && matches!(
                 effect,
-                AuthoritativeEffect::RequestLlm | AuthoritativeEffect::ExecuteTool { .. }
+                AuthoritativeEffect::RequestLlm
+                    | AuthoritativeEffect::ExecuteTool { .. }
+                    | AuthoritativeEffect::RequestContinuation { .. }
             )
         {
             return Ok(None);
@@ -9356,14 +9387,17 @@ where
                                 error_kind: crate::db::ErrorKind::ServerError,
                                 message: format!("Failed to start continuation summary: {error}"),
                             };
-                        self.state = ConvState::RecoverableContinuationFailure { failure };
+                        let expected_start = std::mem::replace(
+                            &mut self.state,
+                            ConvState::RecoverableContinuationFailure { failure },
+                        );
                         self.state_updated_at = phoenix_time::utc_now();
                         let terminal = self.active_direct_turn.as_ref().map(|_| {
                             crate::runtime::traits::ActiveDirectTurnTerminal::Failed {
                                 reason: error,
                             }
                         });
-                        let recovery_outcome = match self
+                        let recovery_outcome = self
                             .storage
                             .recover_continuation_start(
                                 &crate::runtime::traits::ContinuationStartRecoverySettlement {
@@ -9375,93 +9409,54 @@ where
                                     state_updated_at: self.state_updated_at,
                                 },
                             )
-                            .await
-                        {
-                            Ok(outcome) => outcome,
-                            Err(recovery_error) => {
+                            .await;
+                        match recovery_outcome {
+                            Ok(crate::db::ContinuationCommitOutcome::Applied) => {}
+                            Ok(crate::db::ContinuationCommitOutcome::Stale) => {
+                                return Err(format!(
+                                    "stale continuation recovery for {}",
+                                    request.operation_id
+                                ));
+                            }
+                            Ok(crate::db::ContinuationCommitOutcome::Duplicate) | Err(_) => {
                                 let persisted = self
                                     .storage
                                     .get_state_snapshot(&self.context.conversation_id)
                                     .await?;
+                                let resume = persisted.state == expected_start;
+                                if !resume
+                                    && !matches!(
+                                        &persisted.state,
+                                        ConvState::RecoverableContinuationFailure { failure }
+                                            if failure.request == request
+                                    )
+                                {
+                                    return Err(format!(
+                                        "cannot establish continuation start or recovery for {}: {recovery_outcome:?}",
+                                        request.operation_id
+                                    ));
+                                }
                                 self.reconcile_live_state(
                                     persisted.state,
                                     persisted.state_updated_at,
                                 )?;
-                                if matches!(
-                                    &self.state,
-                                    ConvState::RecoverableContinuationFailure { failure }
-                                        if failure.request.operation_id == request.operation_id
-                                ) {
-                                    self.active_direct_turn = None;
-                                    self.pending_direct_turn_terminal = None;
-                                    self.direct_turn_cancellation_initiated = None;
+                                if resume {
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
-                                        .persisted_message(message.clone());
+                                        .persisted_message(message);
+                                    drop(reserved_range);
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
                                         .event(|sequence_id| self.direct_state_event(sequence_id));
-                                }
-                                if matches!(
-                                    &self.state,
-                                    ConvState::AwaitingContinuation { request: persisted }
-                                        if persisted.operation_id == request.operation_id
-                                ) {
-                                    tracing::warn!(
-                                        %recovery_error,
-                                        operation_id = %request.operation_id,
-                                        "continuation start committed ambiguously; resuming persisted operation"
-                                    );
-                                    let _ = self
-                                        .broadcast_tx
-                                        .admitted_publication(admitted)
-                                        .persisted_message(message.clone());
-                                    drop(reserved_range);
                                     return Ok(None);
                                 }
-                                self.continuation_effect_disposition =
-                                    ContinuationEffectDisposition::AbortRemaining;
-                                drop(reserved_range);
-                                tracing::error!(
-                                    %recovery_error,
-                                    operation_id = %request.operation_id,
-                                    "continuation start and recovery transactions both failed; restored durable state"
-                                );
-                                return Ok(None);
-                            }
-                        };
-                        if recovery_outcome == crate::db::ContinuationCommitOutcome::Duplicate {
-                            let persisted = self
-                                .storage
-                                .get_state_snapshot(&self.context.conversation_id)
-                                .await?;
-                            self.reconcile_live_state(persisted.state, persisted.state_updated_at)?;
-                            if matches!(
-                                &self.state,
-                                ConvState::AwaitingContinuation { request: persisted_request }
-                                    if persisted_request.operation_id == request.operation_id
-                            ) {
-                                let _ = self
-                                    .broadcast_tx
-                                    .admitted_publication(admitted)
-                                    .persisted_message(message);
-                                drop(reserved_range);
-                                let _ = self
-                                    .broadcast_tx
-                                    .admitted_publication(admitted)
-                                    .event(|sequence_id| self.direct_state_event(sequence_id));
-                                return Ok(None);
                             }
                         }
-                        if self.active_direct_turn.is_some()
-                            && recovery_outcome == crate::db::ContinuationCommitOutcome::Applied
-                        {
-                            self.active_direct_turn = None;
-                            self.pending_direct_turn_terminal = None;
-                            self.direct_turn_cancellation_initiated = None;
-                        }
+                        self.active_direct_turn = None;
+                        self.pending_direct_turn_terminal = None;
+                        self.direct_turn_cancellation_initiated = None;
                         self.continuation_effect_disposition =
                             ContinuationEffectDisposition::AbortRemaining;
                         let _ = self
@@ -12175,7 +12170,7 @@ where
                         }
                     }
                 };
-                self.await_ordinary_batch_commit(write).await?;
+                self.await_commit_with_cancellation(write).await?;
                 self.note_continuation_checkpoint(&agent_msg);
 
                 merge_trusted_tool_results(
@@ -12557,7 +12552,12 @@ where
         let explore_bash = self.context.explore_bash;
 
         let mut available_tools = tool_executor.definitions_for_language(llm_language).await;
-        self_goal::add_definitions(&mut available_tools, self.context.is_ordinary_parent());
+        self_goal::add_definitions(
+            &mut available_tools,
+            self.context.is_ordinary_parent()
+                && (self.active_direct_turn.is_some()
+                    || matches!(purpose, OrdinaryRequestPurpose::SuccessorCapacity)),
+        );
         if let Some(tool) = available_tools
             .iter_mut()
             .find(|tool| tool.name == "spawn_agents")
@@ -18500,11 +18500,13 @@ mod authoritative_user_message_effect_tests {
 
     #[tokio::test]
     async fn continuation_preserves_accepted_handoff_for_both_variants() {
+        let workspace = tempfile::tempdir().unwrap();
         for coordinator in [false, true] {
             let (mut rt, storage, _rx) = runtime(
                 DirectTurnMaterializationEligibility::StaleAuthority,
                 AuthoritativeUserMessageMaterialization::StaleAuthority,
             );
+            rt.context.set_filesystem_root(workspace.path().to_owned());
             rt.context.profile = if coordinator {
                 phoenix_core::domain::sm_state::RuntimeProfile::Ember
             } else {
@@ -19151,10 +19153,7 @@ mod authoritative_user_message_effect_tests {
             AuthoritativeUserMessageMaterialization::StaleAuthority,
         );
         let directory = tempfile::tempdir().unwrap();
-        rt.context.execution_environment =
-            phoenix_core::domain::sm_state::ConversationExecutionEnvironment::Filesystem {
-                working_dir: directory.path().to_path_buf(),
-            };
+        rt.context.set_filesystem_root(directory.path().to_owned());
         let db = crate::db::Database::open_in_memory().await.unwrap();
         let root = db
             .create_conversation("conv-direct", "root", "/tmp", true, None, None)
@@ -19225,6 +19224,10 @@ mod authoritative_user_message_effect_tests {
             ),
         );
         rt.ordinary_turn_context = None;
+        rt.active_direct_turn = Some(Box::new(crate::runtime::traits::ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(1),
+            generation: 0,
+        }));
         let (actual_system, actual_tools) = rt
             .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
             .await
@@ -19868,45 +19871,47 @@ mod authoritative_user_message_effect_tests {
     }
 
     #[tokio::test]
-    async fn continuation_start_recovery_failure_restores_durable_state_and_aborts_dispatch() {
-        let (mut rt, storage, _rx) = runtime(
+    async fn continuation_start_recovery_failure_cannot_republish_the_consumed_wait() {
+        let (mut rt, storage, mut rx) = runtime(
             DirectTurnMaterializationEligibility::StaleAuthority,
             AuthoritativeUserMessageMaterialization::StaleAuthority,
         );
-        let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
-            operation_id: "double-start-failure".to_string(),
-            rejected_tool_calls: Vec::new(),
-            attempt: 1,
-        };
+        let initial = ConvState::LlmRequesting { attempt: 1 };
+        rt.state = initial.clone();
         storage
             .update_state(
                 &rt.context.conversation_id,
-                &ConvState::LlmRequesting { attempt: 1 },
+                &initial,
                 phoenix_time::utc_now(),
             )
             .await
             .unwrap();
         storage.set_fail_continuation_commit(true);
         storage.set_continuation_start_recovery_error(true);
-        rt.state = ConvState::AwaitingContinuation {
-            request: request.clone(),
-        };
-
-        rt.apply_transition_result(
-            crate::state_machine::transition::TransitionResult::new(rt.state.clone())
-                .with_effect(Effect::BeginContinuation {
-                    request: request.clone(),
-                    content: crate::db::MessageContent::agent(vec![ContentBlock::text("response")]),
-                    display_data: None,
-                    usage_data: phoenix_core::domain::llm_types::Usage::default(),
-                    message_id: request.operation_id.clone(),
-                })
-                .with_effect(Effect::RequestContinuation { request }),
+        rt.process_generation_tagged_llm_outcome(
+            rt.llm_request_generation,
+            LlmOutcome::Response {
+                content: vec![ContentBlock::text("response")],
+                tool_calls: vec![],
+                end_turn: true,
+                usage: phoenix_llm::Usage {
+                    input_tokens: 1_000_000,
+                    ..Default::default()
+                },
+                request_id: "double-start-failure".into(),
+                provider_replay: None,
+            },
         )
-        .await
-        .expect("recovery transaction failure must reconcile to durable authority");
+        .await;
 
-        assert_eq!(rt.state, ConvState::LlmRequesting { attempt: 1 });
+        assert!(rt
+            .fatal_local_authority_fence
+            .fatal_authority_loss_is_latched());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            storage.get_current_state(&rt.context.conversation_id),
+            Some(initial)
+        );
         assert!(rt.llm_task_handle.is_none());
         assert_eq!(
             storage.get_all_messages(&rt.context.conversation_id).len(),
@@ -24517,6 +24522,227 @@ mod steer_drain_detector_tests {
         }
     }
 
+    fn model_tool_response() -> LlmOutcome {
+        let ConvState::ToolExecuting {
+            current_tool,
+            assistant_message,
+            ..
+        } = ordinary_completion_state()
+        else {
+            unreachable!()
+        };
+        LlmOutcome::Response {
+            content: assistant_message.content,
+            tool_calls: vec![current_tool],
+            end_turn: false,
+            usage: phoenix_llm::Usage::default(),
+            request_id: assistant_message.message_id,
+            provider_replay: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn first_goal_call_without_turn_admission_is_a_paired_refusal() {
+        use phoenix_core::domain::tool_availability::ToolAvailability;
+        let workspace = tempfile::tempdir().unwrap();
+        for (name, input) in [
+            ("enable_auto_continuation", serde_json::json!({})),
+            ("create_goal", serde_json::json!({"objective":"finish"})),
+        ] {
+            let (mut rt, storage) = build_runtime_with_state_and_queue(
+                "unbound",
+                ConvState::LlmRequesting { attempt: 1 },
+                vec![],
+            );
+            rt.context.set_filesystem_root(workspace.path().to_owned());
+            let (_, live) = rt
+                .prepare_overhead_without_recall(OrdinaryRequestPurpose::Live)
+                .await
+                .unwrap();
+            assert!(!live.iter().any(|definition| definition.name == name));
+            let (_, retained) = rt.prepare_successor_overhead().await.unwrap();
+            assert!(retained.iter().any(|definition| definition.name == name));
+            storage.seed_tool_admission_policy("unbound", ToolAvailability::all(retained));
+            let tool = ToolCall::new("goal", ToolInput::from_name_and_value(name, input.clone()));
+            rt.process_outcome(EffectOutcome::Llm(LlmOutcome::Response {
+                content: vec![ContentBlock::tool_use("goal", name, input)],
+                tool_calls: vec![tool],
+                end_turn: false,
+                usage: phoenix_llm::Usage::default(),
+                request_id: "unbound-goal".into(),
+                provider_replay: None,
+            }))
+            .await
+            .unwrap();
+            let event = rt
+                .observe_tool_preparation_for_test()
+                .await
+                .unwrap()
+                .unwrap();
+            let Event::ToolComplete {
+                tool_use_id,
+                result,
+            } = &event
+            else {
+                panic!("missing admission must produce a finalized refusal");
+            };
+            assert_eq!(tool_use_id, "goal");
+            assert!(result.is_error());
+            assert!(result.output().contains("active turn"));
+            rt.process_event(event).await.unwrap();
+            assert_eq!(storage.recorded_messages().len(), 2);
+            assert!(!rt.fatal_local_authority_fence.is_closed());
+            assert!(rt.tool_executor.recorded_executions().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_at_first_model_save_drains_unissued_call_without_launch() {
+        use futures::FutureExt as _;
+        let (rt, storage) = build_runtime_with_state_and_queue(
+            "stop-before-tool",
+            ConvState::LlmRequesting { attempt: 1 },
+            vec![],
+        );
+        let (ack, _rx) = mpsc::channel(1);
+        let (events, _, inbox) =
+            crate::runtime::cancellation_inbox::channel(rt.event_tx.clone(), ack);
+        let mut rt = rt.with_cancellation_input_receiver(inbox);
+        events
+            .send(Event::UserCancel {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::UserRequested,
+            })
+            .await
+            .unwrap();
+        rt.process_outcome(EffectOutcome::Llm(model_tool_response()))
+            .await
+            .unwrap();
+        assert!(!rt.has_pending_cancellation());
+        assert!(rt.serial_dispatch().preparation.is_none());
+        assert!(matches!(rt.state, ConvState::CancellingTool { .. }));
+        let observation = rt
+            .foreground_dispatch
+            .observe()
+            .now_or_never()
+            .expect("unissued tool is ready to retire");
+        let event = rt
+            .accept_foreground_observation(observation)
+            .unwrap()
+            .unwrap();
+        rt.process_event(event).await.unwrap();
+        assert_eq!(rt.state, ConvState::Idle);
+        assert!(rt.tool_executor.recorded_executions().is_empty());
+        assert!(storage.recorded_messages().iter().any(|m| matches!(
+            &m.content, MessageContent::Tool(result) if result.tool_use_id == "tool-1" && result.content() == "Skipped due to cancellation"
+        )));
+        assert!(!rt.fatal_local_authority_fence.is_closed());
+    }
+
+    #[tokio::test]
+    async fn llm_completion_sqlite_busy_cannot_leave_a_live_waiter() {
+        busy_model_save(model_tool_response()).await;
+    }
+
+    #[tokio::test]
+    async fn continuation_start_sqlite_busy_cannot_leave_a_live_waiter() {
+        let mut response = model_tool_response();
+        let LlmOutcome::Response { usage, .. } = &mut response else {
+            unreachable!()
+        };
+        usage.input_tokens = 1_000_000;
+        busy_model_save(response).await;
+    }
+
+    async fn busy_model_save(response: LlmOutcome) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("busy.db");
+        let path = path.to_str().unwrap();
+        let db = crate::db::Database::open_migrated_for_test(path)
+            .await
+            .unwrap();
+        let id = "busy-turn";
+        let initial = ConvState::LlmRequesting { attempt: 1 };
+        db.create_conversation(id, id, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        db.update_conversation_state(id, &initial).await.unwrap();
+        db.update_steering_queue(id, &[mk_entry("pending", "still owed")])
+            .await
+            .unwrap();
+        let (event_tx, event_rx) = mpsc::channel(32);
+        let (watch_tx, watch_rx) = watch::channel(initial.clone());
+        let mut runtime = ConversationRuntime::new(
+            ConvContext::coordinator(id, "test-model", 200_000, 16_384, Some("anthropic".into())),
+            initial.clone(),
+            crate::runtime::traits::DatabaseStorage::new(db.clone()),
+            Arc::new(MockLlmClient::new("test-model")),
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx,
+            SseBroadcaster::new(128, 0),
+        )
+        .with_state_watcher(watch_tx);
+        let mut broadcasts = runtime.broadcast_tx.subscribe();
+        let writer = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        runtime
+            .process_generation_tagged_llm_outcome(runtime.llm_request_generation, response)
+            .await;
+        writer.rollback().await.unwrap();
+
+        assert!(runtime
+            .fatal_local_authority_fence
+            .fatal_authority_loss_is_latched());
+        assert!(!watch_rx.has_changed().unwrap());
+        assert!(broadcasts.try_recv().is_err());
+        assert!(runtime.tool_executor.recorded_executions().is_empty());
+        assert!(runtime.llm_client.recorded_requests().is_empty());
+        assert_eq!(
+            runtime.run().await,
+            RuntimeExitDisposition::FatalLocalAuthorityLoss
+        );
+        db.pool().close().await;
+        let reopened = crate::db::Database::open(path).await.unwrap();
+        assert_eq!(reopened.get_conversation(id).await.unwrap().state, initial);
+        assert_eq!(
+            reopened.get_steering_queue(id).await.unwrap()[0].message_id,
+            "pending"
+        );
+        assert!(reopened.get_messages(id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn llm_completion_owns_unpublished_state_until_the_save_finishes() {
+        let initial = ConvState::LlmRequesting { attempt: 1 };
+        let (mut runtime, storage) =
+            build_runtime_with_state_and_queue("llm-owner", initial.clone(), vec![]);
+        let (watch_tx, watch_rx) = watch::channel(initial);
+        runtime = runtime.with_state_watcher(watch_tx);
+        let fence = Arc::clone(&runtime.fatal_local_authority_fence);
+        let (started, release) = storage.gate_state_update();
+        let settlement = tokio::spawn(async move {
+            runtime
+                .process_generation_tagged_llm_outcome(
+                    runtime.llm_request_generation,
+                    model_tool_response(),
+                )
+                .await;
+        });
+        started.await.unwrap();
+        assert!(!watch_rx.has_changed().unwrap());
+        assert!(!fence.is_closed());
+        settlement.abort();
+        assert!(settlement.await.unwrap_err().is_cancelled());
+        assert!(fence.fatal_authority_loss_is_latched());
+        assert!(fence.owners_at_first_close().is_some_and(|count| count > 0));
+        assert!(release.send(()).is_err());
+    }
+
     fn ordinary_completion_state() -> ConvState {
         let mut state = mk_tool_executing();
         if let ConvState::ToolExecuting {
@@ -28134,7 +28360,12 @@ mod steer_drain_detector_tests {
         use crate::runtime::traits::MessageStore;
         use phoenix_core::domain::db_schema::UsageData;
         use phoenix_core::domain::retry_policy::GENERIC_MAX_ATTEMPTS;
-        for typed_outcome in [false, true] {
+        for (typed_outcome, id, count) in [
+            (false, "duplicate", 2),
+            (true, "duplicate", 2),
+            (true, "  ", 1),
+            (false, "", 1),
+        ] {
             let conversation_id = if typed_outcome {
                 "typed-invalid-round"
             } else {
@@ -28147,15 +28378,19 @@ mod steer_drain_detector_tests {
                 },
                 vec![],
             );
-            let tool = ToolCall::new(
-                "duplicate",
-                ToolInput::Think(crate::state_machine::state::ThinkInput {
-                    thoughts: "must not run".into(),
-                }),
-            );
-            let content =
-                vec![ContentBlock::tool_use("duplicate", "think", serde_json::json!({})); 2];
-            let tool_calls = vec![tool.clone(), tool];
+            if id.trim().is_empty() {
+                let turn = crate::runtime::traits::ActiveDirectTurn {
+                    turn_id: phoenix_workflow::TurnAuthorityId(401),
+                    generation: 1,
+                };
+                storage.set_active_direct_turn(Some(turn.clone()));
+                runtime.active_direct_turn = Some(Box::new(turn));
+            }
+            let name = "enable_auto_continuation";
+            let input = serde_json::json!({});
+            let tool = ToolCall::new(id, ToolInput::from_name_and_value(name, input.clone()));
+            let content = vec![ContentBlock::tool_use(id, name, input); count];
+            let tool_calls = vec![tool; count];
             if typed_outcome {
                 runtime
                     .process_outcome(EffectOutcome::Llm(LlmOutcome::Response {
@@ -28180,6 +28415,7 @@ mod steer_drain_detector_tests {
                     .await
                     .unwrap();
             }
+            assert!(!runtime.fatal_local_authority_fence.is_closed());
             assert!(matches!(
                 runtime.state,
                 ConvState::Error {
@@ -28187,10 +28423,19 @@ mod steer_drain_detector_tests {
                     ..
                 }
             ));
-            assert_eq!(
-                storage.get_current_state(conversation_id),
-                Some(runtime.state.clone())
-            );
+            if id.trim().is_empty() {
+                let settlements = storage.recorded_settle_active_direct_turn_calls();
+                let [settlement] = settlements.as_slice() else {
+                    panic!("expected one terminal settlement for the admitted turn");
+                };
+                assert_eq!(settlement.state, runtime.state);
+                assert_eq!(settlement.conversation_id, conversation_id);
+            } else {
+                assert_eq!(
+                    storage.get_current_state(conversation_id),
+                    Some(runtime.state.clone())
+                );
+            }
             assert!(runtime.tool_executor.recorded_executions().is_empty());
             assert!(storage
                 .get_messages(conversation_id)
@@ -35379,6 +35624,161 @@ mod retry_timer_epoch_tests {
                 .state,
             ConvState::RecoverableContinuationFailure { .. }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_retry_save_precedes_ordinary_and_continuation_dispatch() {
+        use crate::runtime::cancellation_inbox::{CancellationInput, UserCancellation};
+        use crate::runtime::traits::RuntimeStopOccurrence;
+        use phoenix_core::domain::sm_state::{
+            ServerOverloadPhase, ServerOverloadRetry, ServerOverloadTarget,
+        };
+        for (target, fail_stop) in [
+            (ServerOverloadTarget::Ordinary, false),
+            (ServerOverloadTarget::Ordinary, true),
+            (
+                ServerOverloadTarget::Continuation {
+                    operation_id: "summary".into(),
+                    rejected_tool_calls: vec![],
+                },
+                false,
+            ),
+        ] {
+            let (tx, rx) = mpsc::channel(1);
+            let mut rt = runtime_requesting().with_cancellation_input_receiver(rx);
+            let now = phoenix_time::utc_now();
+            rt.install_live_state(
+                ConvState::ServerOverloadRetrying {
+                    retry: ServerOverloadRetry {
+                        target,
+                        phase: ServerOverloadPhase::Waiting { retry_at: now },
+                        attempt: 2,
+                        started_at: now,
+                        deadline_at: now + chrono::Duration::seconds(120),
+                        logical_request_id: "logical".into(),
+                        model_id: "test-model".into(),
+                    },
+                },
+                now,
+                false,
+            )
+            .unwrap();
+            let Some(RuntimeStopOccurrence::Resident(occurrence)) = rt.runtime_stop_occurrence()
+            else {
+                panic!("expected cancellable overload retry");
+            };
+            let (started, release) = rt.storage.gate_state_update();
+            let storage = Arc::clone(&rt.storage);
+            let stop = async {
+                started.await.unwrap();
+                tx.send(CancellationInput::Addressed(UserCancellation {
+                    reason: None,
+                    cause: crate::state_machine::event::CancelCause::OwnerRuntimeStop {
+                        occurrence,
+                    },
+                }))
+                .await
+                .unwrap();
+                // Capacity returns only when the executor has read Stop during the write.
+                drop(tx.reserve().await.unwrap());
+                storage.set_fail_state_update(fail_stop);
+                release.send(()).unwrap();
+            };
+            let outcome = phoenix_time::timer::timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    rt.process_outcome(EffectOutcome::RetryTimeout { attempt: 2 }),
+                    stop
+                )
+                .0
+            })
+            .await
+            .expect("retry save must observe Stop before it completes");
+            assert!(!rt.has_pending_cancellation());
+            assert!(rt.llm_task_handle.is_none());
+            assert!(rt.llm_client.recorded_requests().is_empty());
+            if fail_stop {
+                assert!(outcome
+                    .unwrap_err()
+                    .contains("injected state update failure"));
+                assert!(rt
+                    .fatal_local_authority_fence
+                    .fatal_authority_loss_is_latched());
+                assert!(matches!(storage.get_current_state("conv-retry"),
+                    Some(ConvState::ServerOverloadRetrying { retry }) if matches!(retry.phase, ServerOverloadPhase::InFlight)
+                ));
+            } else {
+                outcome.unwrap();
+                assert_eq!(rt.state, ConvState::Idle);
+                assert!(!rt.fatal_local_authority_fence.is_closed());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_replacing_retry_dispatch_preserves_terminal_retry_and_diagnostic() {
+        use crate::runtime::cancellation_inbox::{CancellationInput, UserCancellation};
+        let (tx, rx) = mpsc::channel(1);
+        let mut rt = runtime_requesting().with_cancellation_input_receiver(rx);
+        let turn = crate::runtime::traits::ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(92),
+            generation: 1,
+        };
+        rt.storage.set_active_direct_turn(Some(turn.clone()));
+        rt.active_direct_turn = Some(Box::new(turn));
+        rt.process_event(server_overload()).await.unwrap();
+        let ConvState::ServerOverloadRetrying { retry } = &rt.state else {
+            panic!("overload should schedule a retry");
+        };
+        let attempt = retry.attempt;
+        rt.storage.set_settle_active_direct_turn_failures(1);
+        let (acknowledgement, mut reply) = tokio::sync::oneshot::channel();
+        let (_retire, retirement) = tokio::sync::oneshot::channel();
+        tx.try_send(CancellationInput::Acknowledged {
+            cancellation: UserCancellation {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::OwnerStop {
+                    turn_id: 92,
+                    generation: 1,
+                    authenticated: true,
+                },
+            },
+            acknowledgement,
+            retirement,
+        })
+        .unwrap();
+        rt.process_outcome(EffectOutcome::RetryTimeout { attempt })
+            .await
+            .unwrap();
+        assert!(reply.try_recv().unwrap().is_err());
+        assert!(!rt.fatal_local_authority_fence.is_closed());
+        assert!(rt.terminal_transition_retry.is_some());
+        assert!(rt.llm_task_handle.is_none());
+        phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        rt.retry_terminal_transition().await;
+        assert_eq!(rt.state, ConvState::Idle);
+        assert!(rt.active_direct_turn.is_none());
+        assert!(rt.llm_client.recorded_requests().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_fire_cannot_lose_its_only_wakeup_on_a_failed_save() {
+        let mut rt = runtime_requesting();
+        rt.process_event(server_overload()).await.unwrap();
+        let (generation, attempt) =
+            phoenix_time::timer::timeout(Duration::from_secs(120), rt.retry_outcome_rx.recv())
+                .await
+                .expect("overload retry timer must fire")
+                .expect("timer reports its generation and attempt");
+        assert!(!rt.retry_timeout_is_stale(generation));
+        rt.storage.set_fail_state_update(true);
+        assert!(rt
+            .process_outcome(EffectOutcome::RetryTimeout { attempt })
+            .await
+            .is_err());
+        assert!(rt
+            .fatal_local_authority_fence
+            .fatal_authority_loss_is_latched());
+        assert!(rt.llm_client.recorded_requests().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

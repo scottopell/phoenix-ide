@@ -637,10 +637,13 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         }
     }
 
-    pub(super) fn own_serial_selection(
-        &mut self,
-        tool: &ToolCall,
-    ) -> Result<Arc<DispatchSelection>, String> {
+    pub(in super::super) fn retain_unissued_round(&mut self) -> Result<(), String> {
+        if matches!(
+            self.foreground_dispatch,
+            ForegroundDispatch::OrdinaryBatch(_)
+        ) {
+            return Ok(());
+        }
         let ConvState::ToolExecuting {
             current_tool,
             remaining_tools,
@@ -675,6 +678,14 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                 cancelling: false,
             });
         }
+        Ok(())
+    }
+
+    pub(super) fn own_serial_selection(
+        &mut self,
+        tool: &ToolCall,
+    ) -> Result<Arc<DispatchSelection>, String> {
+        self.retain_unissued_round()?;
         let round = self
             .serial_dispatch_mut()
             .round
