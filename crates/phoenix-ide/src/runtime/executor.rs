@@ -19189,10 +19189,7 @@ mod authoritative_user_message_effect_tests {
             AuthoritativeUserMessageMaterialization::StaleAuthority,
         );
         let directory = tempfile::tempdir().unwrap();
-        rt.context.execution_environment =
-            phoenix_core::domain::sm_state::ConversationExecutionEnvironment::Filesystem {
-                working_dir: directory.path().to_path_buf(),
-            };
+        rt.context.set_filesystem_root(directory.path().to_owned());
         let db = crate::db::Database::open_in_memory().await.unwrap();
         let root = db
             .create_conversation("conv-direct", "root", "/tmp", true, None, None)
