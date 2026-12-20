@@ -1473,7 +1473,7 @@ async fn edit_published_member_owned(
         ));
     }
     phase_marker.store(15, std::sync::atomic::Ordering::SeqCst);
-    if result.is_error {
+    if !result.is_success() {
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "tool failed",
@@ -2261,7 +2261,7 @@ async fn project_blueprint_real_browser() {
     );
     assert!(
         matches!(&appended[2].content, phoenix_core::domain::db_schema::MessageContent::Tool(result)
-        if result.tool_use_id == EDIT_TOOL_ID && !result.is_error && result.content().contains("git-content-edited"))
+        if result.tool_use_id == EDIT_TOOL_ID && result.is_success() && result.output().contains("git-content-edited"))
     );
     assert_eq!(
         appended[3].message_id,
