@@ -1863,6 +1863,9 @@ async fn broker_grant_inspection_refuses_plain_non_loopback_listener_even_with_o
             .status(),
         StatusCode::FORBIDDEN
     );
+    let ember = request(&app, EMBER_ROUTE, Some(OWNER), Some(LOOPBACK), None).await;
+    assert_eq!(ember.status(), StatusCode::FORBIDDEN);
+    assert_eq!(ember.headers()[header::CACHE_CONTROL], "no-store");
     assert!(
         body(request(&app, "/api/mcp/status", Some(OWNER), Some(LOOPBACK), None).await)
             .await
