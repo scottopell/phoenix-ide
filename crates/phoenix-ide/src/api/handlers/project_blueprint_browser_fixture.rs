@@ -1268,9 +1268,23 @@ async fn edit_published_member_owned(
         .await
         .map_err(|e| internal(&e))?;
     let before_refusal =
-        exchange_member_runtime_state(State(state.clone()), Path(runtime_id.clone()))
+        exchange_member_runtime_state(State(isolated.clone()), Path(runtime_id.clone()))
             .await?
             .0;
+    if isolated.runtime.try_get_handle(&runtime_id).await.is_some() {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected runtime before refusal",
+        ));
+    }
+    let queue_before_refusal = serde_json::to_value(
+        state
+            .db
+            .get_steering_queue(&runtime_id)
+            .await
+            .map_err(|e| internal(&e))?,
+    )
+    .map_err(|e| internal(&e))?;
     std::fs::rename(&link, &saved).map_err(|e| internal(&e))?;
     let restore = RestoreQualificationLink {
         link: link.clone(),
@@ -1315,10 +1329,20 @@ async fn edit_published_member_owned(
     }
     phase_marker.store(7, std::sync::atomic::Ordering::SeqCst);
     restore.restore().map_err(|e| internal(&e))?;
-    if exchange_member_runtime_state(State(state.clone()), Path(runtime_id.clone()))
+    if exchange_member_runtime_state(State(isolated.clone()), Path(runtime_id.clone()))
         .await?
         .0
         != before_refusal
+        || isolated.runtime.try_get_handle(&runtime_id).await.is_some()
+        || serde_json::to_value(
+            state
+                .db
+                .get_steering_queue(&runtime_id)
+                .await
+                .map_err(|e| internal(&e))?,
+        )
+        .map_err(|e| internal(&e))?
+            != queue_before_refusal
         || provider.0.load(std::sync::atomic::Ordering::SeqCst) != 0
         || serde_json::to_value(
             state
