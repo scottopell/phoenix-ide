@@ -6,7 +6,7 @@
 //! in both scopes keeps the system definition (and only the system's own
 //! activation of it).
 
-use super::config::{parse_scope, MAX_POLICY_FILE_BYTES, POLICY_FILE_NAME};
+use super::config::{parse_scope, NativeOAuthServer, MAX_POLICY_FILE_BYTES, POLICY_FILE_NAME};
 use super::trust::{PathTrust, TrustError};
 use crate::tools::mcp::McpServerConfig;
 use phoenix_core::domain::product_conversation::ProductConversationId;
@@ -49,6 +49,7 @@ impl ExtensionRoots {
 }
 
 struct LoadedScope {
+    declared_server_names: BTreeSet<String>,
     servers: BTreeMap<String, McpServerConfig>,
     activations: BTreeMap<ProductConversationId, super::config::ScopeActivation>,
     skills: BTreeMap<String, ExternalSkill>,
@@ -63,6 +64,7 @@ struct ScopedServer {
 #[derive(Debug, Clone, Default)]
 struct IdentityActivation {
     servers: BTreeMap<String, Option<BTreeSet<String>>>,
+    native_oauth: BTreeMap<String, NativeOAuthServer>,
     skills: BTreeSet<String>,
 }
 
@@ -174,6 +176,24 @@ impl ExtensionSnapshot {
                         ));
                     }
                 }
+                if *scope == ExtensionScope::User {
+                    for (name, native) in &activation.native_oauth {
+                        if loaded
+                            .iter()
+                            .any(|(_, other)| other.declared_server_names.contains(name))
+                        {
+                            self.diagnostics.push(format!(
+                                "native OAuth server '{name}' for {identity} ignored: an extension definition has the same name"
+                            ));
+                        } else {
+                            resolved.native_oauth.insert(name.clone(), native.clone());
+                        }
+                    }
+                } else if !activation.native_oauth.is_empty() {
+                    self.diagnostics.push(format!(
+                        "system native OAuth configuration for {identity} ignored: only user configuration may activate native OAuth"
+                    ));
+                }
                 for name in &activation.skills {
                     if self.skills.get(name).is_some_and(|s| s.scope() == *scope) {
                         resolved.skills.insert(name.clone());
@@ -187,6 +207,7 @@ impl ExtensionSnapshot {
                 }
                 let entry = self.identities.entry(identity.clone()).or_default();
                 entry.servers.extend(resolved.servers);
+                entry.native_oauth.extend(resolved.native_oauth);
                 entry.skills.extend(resolved.skills);
             }
         }
@@ -228,6 +249,7 @@ impl ExtensionSnapshot {
                 return false;
             }
             activation.skills.clear();
+            activation.native_oauth.clear();
             activation
                 .servers
                 .retain(|_, tools| tools.as_ref().is_some_and(|tools| !tools.is_empty()));
@@ -257,6 +279,7 @@ impl ExtensionSnapshot {
                 ))
             })
             .collect();
+        let native_oauth = activation.native_oauth.clone();
         let skills = ExternalSkillCatalog::new(
             activation
                 .skills
@@ -264,10 +287,11 @@ impl ExtensionSnapshot {
                 .filter_map(|name| self.skills.get(name).cloned())
                 .collect(),
         );
-        (!servers.is_empty() || skills.is_some()).then(|| {
+        (!servers.is_empty() || !native_oauth.is_empty() || skills.is_some()).then(|| {
             Arc::new(EffectiveExtensionPolicy {
                 identity: identity.clone(),
                 servers,
+                native_oauth,
                 skills,
             })
         })
@@ -336,6 +360,7 @@ fn load_scope(
         Err(TrustError::Unsafe(reason)) => return Err(reason),
     }
     Ok(Some(LoadedScope {
+        declared_server_names: config.declared_server_names,
         servers: config.servers,
         activations: config.activations,
         skills,
@@ -355,6 +380,7 @@ struct ActivatedServer {
 pub struct EffectiveExtensionPolicy {
     identity: ProductConversationId,
     servers: BTreeMap<String, ActivatedServer>,
+    native_oauth: BTreeMap<String, NativeOAuthServer>,
     skills: Option<ExternalSkillCatalog>,
 }
 
@@ -379,6 +405,17 @@ impl EffectiveExtensionPolicy {
     #[must_use]
     pub fn server_config(&self, server: &str) -> Option<&McpServerConfig> {
         self.servers.get(server).map(|activated| &activated.config)
+    }
+
+    pub fn native_oauth_servers(&self) -> impl Iterator<Item = (&str, &NativeOAuthServer)> {
+        self.native_oauth
+            .iter()
+            .map(|(name, server)| (name.as_str(), server))
+    }
+
+    #[must_use]
+    pub fn native_oauth_server(&self, server: &str) -> Option<&NativeOAuthServer> {
+        self.native_oauth.get(server)
     }
 
     #[must_use]
@@ -417,5 +454,90 @@ impl EffectiveExtensionPolicy {
             }
         }
         block
+    }
+}
+
+#[cfg(test)]
+mod native_oauth_policy_tests {
+    use super::*;
+    use crate::coordinator_extensions::NativeOAuthServer;
+
+    fn native() -> NativeOAuthServer {
+        NativeOAuthServer {
+            endpoint: "https://oauth.example/mcp".into(),
+            grant_id: phoenix_db::McpOAuthGrantId::generate(),
+            tools: ["read".to_string()].into_iter().collect(),
+        }
+    }
+
+    fn data(native_oauth: BTreeMap<String, NativeOAuthServer>) -> LoadedScope {
+        let identity = ProductConversationId::parse("coord-1").unwrap();
+        let activation = super::super::config::ScopeActivation {
+            native_oauth,
+            ..Default::default()
+        };
+        LoadedScope {
+            declared_server_names: BTreeSet::new(),
+            servers: BTreeMap::new(),
+            activations: [(identity, activation)].into_iter().collect(),
+            skills: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn native_oauth_is_user_only_and_named_coordinators_do_not_retain_it() {
+        let identity = ProductConversationId::parse("coord-1").unwrap();
+        let mut snapshot = ExtensionSnapshot::default();
+        snapshot.merge(&[
+            (
+                ExtensionScope::System,
+                data([("system".into(), native())].into_iter().collect()),
+            ),
+            (
+                ExtensionScope::User,
+                data([("user".into(), native())].into_iter().collect()),
+            ),
+        ]);
+        let policy = snapshot.policy_for(&identity).unwrap();
+        assert!(policy.native_oauth_server("system").is_none());
+        assert!(policy
+            .native_oauth_server("user")
+            .unwrap()
+            .allows_tool("read"));
+        assert!(snapshot
+            .diagnostics()
+            .iter()
+            .any(|line| line.contains("only user configuration")));
+
+        snapshot
+            .restrict_to_provisioned_coordinators(None, &[identity.clone()].into_iter().collect());
+        assert!(snapshot.policy_for(&identity).is_none());
+    }
+
+    #[test]
+    fn system_extension_name_collision_fails_closed_for_native_oauth() {
+        let identity = ProductConversationId::parse("coord-1").unwrap();
+        let mut system = data(BTreeMap::new());
+        system.declared_server_names.insert("same".into());
+        system.servers.insert(
+            "same".into(),
+            crate::tools::mcp::McpServerConfig::Stdio {
+                command: "/bin/true".into(),
+                args: Vec::new(),
+                env: std::collections::HashMap::new(),
+                tool_call_timeout: std::time::Duration::from_secs(1),
+            },
+        );
+        let user = data([("same".into(), native())].into_iter().collect());
+        let mut snapshot = ExtensionSnapshot::default();
+        snapshot.merge(&[
+            (ExtensionScope::System, system),
+            (ExtensionScope::User, user),
+        ]);
+        assert!(snapshot.policy_for(&identity).is_none());
+        assert!(snapshot
+            .diagnostics()
+            .iter()
+            .any(|line| line.contains("same name")));
     }
 }

@@ -55,13 +55,16 @@ pub struct LoopbackRegistration {
     pub credentials: OAuthRegistrationRecord,
 }
 
-pub use phoenix_core::mcp_oauth_grant::McpOAuthGrantId;
+pub use phoenix_core::mcp_oauth_grant::{
+    McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
+};
 
 /// OAuth credentials for one MCP server, audience-bound to `resource`.
 /// `expires_at` is Unix seconds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthTokenWrite {
     pub server_name: String,
+    pub refresh_target: Option<McpOAuthRefreshTarget>,
     pub loopback_registration_id: Option<i64>,
     pub resource: String,
     pub scopes: Vec<String>,
@@ -105,12 +108,29 @@ pub trait OAuthStore: Send + Sync {
         record: &OAuthRegistrationRecord,
     ) -> Result<LoopbackRegistration, String>;
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String>;
+    async fn native_grant_candidate(
+        &self,
+        server_name: &str,
+        resource: &str,
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String>;
+    async fn native_maintenance_candidate(
+        &self,
+        server_name: &str,
+        resource: &str,
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
+        self.native_grant_candidate(server_name, resource).await
+    }
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
     async fn refresh_token(
         &self,
         predecessor: McpOAuthGrantId,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String>;
+    async fn delete_grant(
+        &self,
+        server_name: &str,
+        predecessor: McpOAuthGrantId,
+    ) -> Result<(), String>;
     async fn delete_token(&self, server_name: &str) -> Result<(), String>;
     async fn record_removal(&self, server_name: &str) -> Result<(), String>;
     async fn pending_removals(&self) -> Result<Vec<String>, String>;
@@ -191,6 +211,30 @@ impl OAuthStore for MemoryOAuthStore {
         Ok(self.tokens.lock().unwrap().get(server_name).cloned())
     }
 
+    async fn native_grant_candidate(
+        &self,
+        server_name: &str,
+        resource: &str,
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
+        if self.removals.lock().unwrap().contains(server_name) {
+            return Ok(None);
+        }
+        let tokens = self.tokens.lock().unwrap();
+        let Some(record) = tokens.get(server_name) else {
+            return Ok(None);
+        };
+        if record.token.resource != resource
+            || (record.is_expired() && record.token.refresh_token.is_none())
+        {
+            return Ok(None);
+        }
+        Ok(Some(if record.token.refresh_target.is_some() {
+            NativeOAuthGrantCandidate::RefreshBound(record.grant_id)
+        } else {
+            NativeOAuthGrantCandidate::Legacy(record.grant_id)
+        }))
+    }
+
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
         let grant_id = McpOAuthGrantId::generate();
         self.tokens.lock().unwrap().insert(
@@ -220,6 +264,21 @@ impl OAuthStore for MemoryOAuthStore {
         }
         current.token = token.clone();
         Ok(true)
+    }
+
+    async fn delete_grant(
+        &self,
+        server_name: &str,
+        predecessor: McpOAuthGrantId,
+    ) -> Result<(), String> {
+        let mut tokens = self.tokens.lock().unwrap();
+        if tokens
+            .get(server_name)
+            .is_some_and(|token| token.grant_id == predecessor)
+        {
+            tokens.remove(server_name);
+        }
+        Ok(())
     }
 
     async fn delete_token(&self, server_name: &str) -> Result<(), String> {
@@ -457,6 +516,14 @@ pub fn oauth_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("failed to build OAuth HTTP client: {e}"))
 }
 
+pub(crate) fn pinned_oauth_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(OAUTH_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "failed to build pinned OAuth HTTP client".into())
+}
+
 async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, OAuthRequestError> {
     let response = client
         .get(url)
@@ -486,7 +553,7 @@ async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, OAuthR
     response
         .json()
         .await
-        .map_err(|e| OAuthRequestError::Permanent(format!("metadata invalid JSON: {e}")))
+        .map_err(|_| OAuthRequestError::Permanent("metadata invalid JSON".into()))
 }
 
 fn origin_from_url(url: &str) -> Option<String> {
@@ -820,20 +887,16 @@ pub async fn register_client(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("dynamic client registration failed: {e}"))?;
+        .map_err(|_| "dynamic client registration request failed".to_owned())?;
     let status = response.status();
-    let doc: Value = response.json().await.map_err(|e| {
-        format!("dynamic client registration: invalid JSON response (HTTP {status}): {e}")
-    })?;
     if !status.is_success() {
         return Err(format!(
-            "dynamic client registration rejected (HTTP {status}): {}",
-            doc.get("error_description")
-                .or_else(|| doc.get("error"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
+            "dynamic client registration rejected (HTTP {status})"
         ));
     }
+    let doc: Value = response.json().await.map_err(|_| {
+        format!("dynamic client registration: invalid JSON response (HTTP {status})")
+    })?;
     if strict_loopback
         && doc.get("redirect_uris").is_some_and(|uris| {
             !uris
@@ -987,18 +1050,25 @@ impl std::fmt::Display for OAuthRequestError {
 
 impl OAuthRequestError {
     fn request(error: reqwest::Error) -> Self {
-        match crate::http::HttpTransport::classify_request_error(error, "OAuth request") {
-            crate::TransportError::Protocol(detail) => Self::Permanent(detail),
-            other
-            @ (crate::TransportError::Disconnected(_) | crate::TransportError::Timeout(_)) => {
-                Self::Transport(other.to_string())
+        match crate::http::HttpTransport::classify_request_error(
+            error.without_url(),
+            "OAuth request",
+        ) {
+            crate::TransportError::Timeout(_) => Self::Transport("OAuth request timed out".into()),
+            crate::TransportError::Disconnected(_) => {
+                Self::Transport("OAuth request did not complete".into())
             }
-            other @ (crate::TransportError::Unauthorized { .. }
+            crate::TransportError::Protocol(_)
+            | crate::TransportError::Unauthorized { .. }
             | crate::TransportError::InsufficientScope { .. }
             | crate::TransportError::SessionExpired
             | crate::TransportError::RetryableHttp { .. }
             | crate::TransportError::Quiescence(_)
-            | crate::TransportError::Rpc { .. }) => Self::Permanent(other.to_string()),
+            | crate::TransportError::NotDispatched(_)
+            | crate::TransportError::NativeEligibilityStoreUnavailable
+            | crate::TransportError::Rpc { .. } => {
+                Self::Permanent("OAuth request could not be completed under the HTTP policy".into())
+            }
         }
     }
 
@@ -1071,18 +1141,21 @@ async fn token_grant(
             minimum,
         });
     }
-    let doc = response.json::<Value>().await;
+    if status.is_redirection() {
+        return Err(OAuthRequestError::Permanent(
+            "token endpoint returned a redirect".into(),
+        ));
+    }
     if !status.is_success() {
         return Err(OAuthRequestError::Rejected(format!(
-            "token endpoint rejected the grant (HTTP {status}): {}",
-            doc.as_ref()
-                .ok()
-                .and_then(|doc| doc.get("error_description").or_else(|| doc.get("error")))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
+            "token endpoint rejected the grant (HTTP {status})"
         )));
     }
-    let doc = doc.map_err(OAuthRequestError::request)?;
+    let body = response.bytes().await.map_err(|_| {
+        OAuthRequestError::Transport("token response body could not be read".into())
+    })?;
+    let doc: Value = serde_json::from_slice(&body)
+        .map_err(|_| OAuthRequestError::Permanent("token endpoint returned invalid JSON".into()))?;
     let access_token = doc
         .get("access_token")
         .and_then(Value::as_str)
@@ -1095,9 +1168,9 @@ async fn token_grant(
     // noncompliant (RFC 6749 §5.1) but always means Bearer in practice.
     match doc.get("token_type").and_then(Value::as_str) {
         Some(token_type) if !token_type.eq_ignore_ascii_case("bearer") => {
-            return Err(OAuthRequestError::Permanent(format!(
-                "unsupported token_type '{token_type}'; only Bearer tokens can be attached"
-            )));
+            return Err(OAuthRequestError::Permanent(
+                "unsupported token_type; only Bearer tokens can be attached".into(),
+            ));
         }
         Some(_) => {}
         None => tracing::debug!("token response omitted token_type; assuming Bearer"),

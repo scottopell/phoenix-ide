@@ -1,6 +1,6 @@
 use crate::{
     CallContext, McpOneShotError, McpRequestError, McpServer, McpServerConfig, McpToolDef,
-    OAuthRecoveryKind,
+    NativeDispatchGuard, OAuthBearer, OAuthRecoveryKind, TransportError,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -37,6 +37,7 @@ pub(crate) struct OAuthRetryPlan {
 pub(crate) struct Snapshot {
     pub(crate) recovery_target: RecoveryTarget,
     pub(crate) epoch: u64,
+    pub(crate) native_user_source: bool,
     pub(crate) state: SupervisorState,
     pub(crate) config: McpServerConfig,
     pub(crate) last_error: Option<String>,
@@ -100,6 +101,7 @@ pub(crate) struct DefinitionsOutcome {
 pub(crate) struct SupervisorHandle {
     mailbox: mpsc::Sender<Command>,
     snapshots: watch::Receiver<Snapshot>,
+    pub(crate) incarnation: uuid::Uuid,
 }
 
 impl SupervisorHandle {
@@ -121,6 +123,7 @@ impl SupervisorHandle {
         let initial = Snapshot {
             recovery_target: RecoveryTarget::Configured,
             epoch: 0,
+            native_user_source: false,
             state: state.clone(),
             config,
             last_error: None,
@@ -151,6 +154,7 @@ impl SupervisorHandle {
         Self {
             mailbox,
             snapshots: snapshot,
+            incarnation: uuid::Uuid::new_v4(),
         }
     }
 
@@ -223,9 +227,21 @@ impl SupervisorHandle {
     /// any existing server.  Returns the new epoch for the caller to
     /// use when publishing or failing the connect attempt.
     pub(crate) async fn reconfigure(&self, config: McpServerConfig) -> Result<u64, String> {
+        self.reconfigure_from_source(config, None).await
+    }
+
+    pub(crate) async fn reconfigure_from_source(
+        &self,
+        config: McpServerConfig,
+        source: Option<bool>,
+    ) -> Result<u64, String> {
         let (reply, receive) = oneshot::channel();
         self.mailbox
-            .send(Command::Reconfigure { config, reply })
+            .send(Command::Reconfigure {
+                config,
+                source,
+                reply,
+            })
             .await
             .map_err(|_| stopped())?;
         receive.await.map_err(|_| stopped())?
@@ -264,6 +280,7 @@ impl SupervisorHandle {
         cancel: CancellationToken,
         expected_schema: Option<Value>,
     ) -> Result<CallOutcome, McpOneShotError> {
+        let deadline = config.tool_call_deadline()?;
         self.call_bound_retaining_completion(
             config,
             expected_epoch,
@@ -271,11 +288,14 @@ impl SupervisorHandle {
             arguments,
             cancel,
             expected_schema,
+            None,
+            deadline,
         )
         .await
         .map_err(|failure| failure.error)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_bound_retaining_completion(
         &self,
         config: McpServerConfig,
@@ -284,15 +304,10 @@ impl SupervisorHandle {
         arguments: Value,
         cancel: CancellationToken,
         expected_schema: Option<Value>,
+        dispatch_guard: Option<NativeDispatchGuard>,
+        deadline: phoenix_time::timer::Instant,
     ) -> Result<CallOutcome, CallFailure> {
         let (reply, mut receive) = oneshot::channel();
-        let deadline = phoenix_time::timer::Instant::now()
-            .checked_add(self.snapshot().config.tool_call_timeout())
-            .ok_or_else(|| {
-                McpOneShotError::NotDispatched(
-                    "MCP tool call timeout exceeds platform deadline range".into(),
-                )
-            })?;
         let call_cancel = cancel.child_token();
         let command = Command::Call {
             config,
@@ -300,6 +315,7 @@ impl SupervisorHandle {
             expected_schema,
             tool,
             arguments,
+            dispatch_guard,
             cancel: call_cancel.clone(),
             reply,
         };
@@ -330,9 +346,16 @@ impl SupervisorHandle {
     }
 
     pub(crate) async fn inspect(&self) -> Result<DefinitionsOutcome, String> {
+        self.inspect_guarded(None).await
+    }
+
+    pub(crate) async fn inspect_guarded(
+        &self,
+        binding: Option<(u64, NativeDispatchGuard)>,
+    ) -> Result<DefinitionsOutcome, String> {
         let (reply, receive) = oneshot::channel();
         self.mailbox
-            .send(Command::Inspect { reply })
+            .send(Command::Inspect { binding, reply })
             .await
             .map_err(|_| stopped())?;
         receive.await.unwrap_or_else(|_| Err(stopped()))
@@ -345,6 +368,10 @@ impl SupervisorHandle {
 
     pub(crate) async fn claim_oauth_recovery(&self, observed_epoch: u64) -> RecoveryClaim {
         self.claim(observed_epoch, RecoveryKind::OAuth).await
+    }
+
+    pub(crate) async fn claim_pinned_recovery(&self, observed_epoch: u64) -> RecoveryClaim {
+        self.claim(observed_epoch, RecoveryKind::Pinned).await
     }
 
     async fn claim(&self, observed_epoch: u64, kind: RecoveryKind) -> RecoveryClaim {
@@ -369,9 +396,9 @@ impl SupervisorHandle {
     pub(crate) async fn finish_oauth_recovery(
         &self,
         epoch: u64,
-        access_token: String,
+        bearer: OAuthBearer,
     ) -> Result<bool, String> {
-        self.oauth_recovery(epoch, access_token, OAuthRecoveryNext::Recovering)
+        self.oauth_recovery(epoch, bearer, OAuthRecoveryNext::Recovering)
             .await
             .map(|epoch| epoch.is_some())
     }
@@ -379,24 +406,24 @@ impl SupervisorHandle {
     pub(crate) async fn restart_after_oauth(
         &self,
         epoch: u64,
-        access_token: String,
+        bearer: OAuthBearer,
         config: McpServerConfig,
     ) -> Result<Option<u64>, String> {
-        self.oauth_recovery(epoch, access_token, OAuthRecoveryNext::Reconnect(config))
+        self.oauth_recovery(epoch, bearer, OAuthRecoveryNext::Reconnect(config))
             .await
     }
 
     async fn oauth_recovery(
         &self,
         epoch: u64,
-        access_token: String,
+        bearer: OAuthBearer,
         next: OAuthRecoveryNext,
     ) -> Result<Option<u64>, String> {
         let (reply, receive) = oneshot::channel();
         self.mailbox
             .send(Command::FinishOAuthRecovery {
                 epoch,
-                access_token,
+                bearer,
                 next,
                 reply,
             })
@@ -683,6 +710,7 @@ enum OAuthRecoveryNext {
 enum RecoveryKind {
     Transport,
     OAuth,
+    Pinned,
 }
 
 struct QueuedCall {
@@ -746,6 +774,7 @@ enum Command {
     },
     Reconfigure {
         config: McpServerConfig,
+        source: Option<bool>,
         reply: oneshot::Sender<Result<u64, String>>,
     },
     Call {
@@ -754,6 +783,7 @@ enum Command {
         expected_schema: Option<Value>,
         tool: String,
         arguments: Value,
+        dispatch_guard: Option<NativeDispatchGuard>,
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<CallOutcome, McpOneShotError>>,
     },
@@ -768,6 +798,7 @@ enum Command {
         call_id: u64,
     },
     Inspect {
+        binding: Option<(u64, NativeDispatchGuard)>,
         reply: oneshot::Sender<Result<DefinitionsOutcome, String>>,
     },
     InspectCompleted {
@@ -783,7 +814,7 @@ enum Command {
     },
     FinishOAuthRecovery {
         epoch: u64,
-        access_token: String,
+        bearer: OAuthBearer,
         next: OAuthRecoveryNext,
         reply: oneshot::Sender<Result<Option<u64>, String>>,
     },
@@ -828,6 +859,7 @@ enum Command {
 
 enum RetainedTransport {
     TransportRecovery(Arc<McpServer>),
+    PinnedRecovery(Arc<McpServer>),
     OAuthRecovery { server: Arc<McpServer> },
     Other(Arc<McpServer>),
 }
@@ -837,6 +869,7 @@ impl RetainedTransport {
         match self {
             Self::OAuthRecovery { server, .. }
             | Self::TransportRecovery(server)
+            | Self::PinnedRecovery(server)
             | Self::Other(server) => server,
         }
     }
@@ -1030,7 +1063,11 @@ impl Actor {
             Command::Status { reply } => {
                 let _ = reply.send(self.snapshot.clone());
             }
-            Command::Reconfigure { config, reply } => {
+            Command::Reconfigure {
+                config,
+                source,
+                reply,
+            } => {
                 self.oauth_plan = None;
                 self.retry_attempt = 0;
                 self.snapshot.next_retry_at = None;
@@ -1045,6 +1082,9 @@ impl Actor {
                 match teardown {
                     Ok(()) => {
                         self.snapshot.config = config;
+                        if let Some(native) = source {
+                            self.snapshot.native_user_source = native;
+                        }
                         self.state = SupervisorState::Connecting;
                         self.publish_snapshot(None, None);
                         let _ = reply.send(Ok(self.epoch));
@@ -1061,6 +1101,7 @@ impl Actor {
                 expected_schema,
                 tool,
                 arguments,
+                dispatch_guard,
                 cancel,
                 reply,
             } => {
@@ -1082,6 +1123,25 @@ impl Actor {
                     )));
                     return;
                 };
+                if let Some(guard) = &dispatch_guard {
+                    let current = server.installed_grant() == Some(guard.grant_id())
+                        && tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                let _ = reply.send(Err(McpOneShotError::NotDispatched(
+                                    "MCP tool call cancelled".into(),
+                                )));
+                                return;
+                            }
+                            current = guard.is_current() => current,
+                        };
+                    if !current {
+                        let _ = reply.send(Err(McpOneShotError::NotDispatched(
+                            "Verified native MCP OAuth grant was replaced or revoked".into(),
+                        )));
+                        return;
+                    }
+                }
                 let context = server.call_context();
                 let epoch = self.epoch;
                 let call_id = self.next_call_id;
@@ -1099,8 +1159,18 @@ impl Actor {
                                 arguments,
                                 &cancel,
                                 expected_schema.as_ref(),
+                                dispatch_guard.as_ref(),
                             )
                             .await;
+                        if dispatch_guard.is_some()
+                            && matches!(
+                                &result,
+                                Err(McpRequestError::Cancelled
+                                    | McpRequestError::Transport(TransportError::Timeout(_)))
+                            )
+                        {
+                            tracing::debug!(target: "phoenix_mcp::native_call_interrupted", "Native MCP HTTP call stopped locally");
+                        }
                         if let Err(error) = mailbox
                             .send(Command::CallCompleted {
                                 call_id,
@@ -1174,19 +1244,45 @@ impl Actor {
                     }));
                 }
             }
-            Command::Inspect { reply } => {
+            Command::Inspect { binding, reply } => {
                 let SupervisorState::Ready(server) = &self.state else {
                     let _ = reply.send(Err(self.not_ready_message()));
                     return;
                 };
                 let epoch = self.epoch;
-                let stale = server
+                let guard = if let Some((expected_epoch, guard)) = binding {
+                    if epoch != expected_epoch
+                        || server.installed_grant() != Some(guard.grant_id())
+                        || !guard.is_current().await
+                    {
+                        let _ = reply.send(Err(
+                            "Verified native MCP OAuth grant was replaced or revoked".into(),
+                        ));
+                        return;
+                    }
+                    Some(guard)
+                } else {
+                    None
+                };
+                let cached = if guard.is_some() {
+                    server
+                        .tools
+                        .read()
+                        .unwrap()
+                        .current_native()
+                        .map(<[_]>::to_vec)
+                } else if !server
                     .tools_changed
-                    .swap(false, std::sync::atomic::Ordering::AcqRel);
-                if !stale {
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    Some(server.tools())
+                } else {
+                    None
+                };
+                if let Some(tools) = cached {
                     let _ = reply.send(Ok(DefinitionsOutcome {
                         epoch,
-                        result: Ok(server.tools()),
+                        result: Ok(tools),
                         recoverable: false,
                     }));
                     return;
@@ -1198,8 +1294,14 @@ impl Actor {
                     return;
                 };
                 tokio::spawn(async move {
-                    let result = server.list_tools().await;
-                    if result.is_err() {
+                    let result = if let Some(guard) = &guard {
+                        server
+                            .list_tools_for(crate::ToolListing::Native(guard))
+                            .await
+                    } else {
+                        server.list_tools().await
+                    };
+                    if guard.is_none() && result.is_err() {
                         server
                             .tools_changed
                             .store(true, std::sync::atomic::Ordering::Release);
@@ -1283,13 +1385,18 @@ impl Actor {
                     self.recovery_from = Some(observed_epoch);
                     self.epoch = self.epoch.wrapping_add(1);
                     let teardown = match kind {
-                        RecoveryKind::Transport => {
+                        RecoveryKind::Transport | RecoveryKind::Pinned => {
                             if let SupervisorState::Ready(server) =
                                 std::mem::replace(&mut self.state, SupervisorState::Recovering)
                             {
                                 self.teardown_retry
-                                    .push(RetainedTransport::TransportRecovery(server));
+                                    .push(if matches!(kind, RecoveryKind::Pinned) {
+                                        RetainedTransport::PinnedRecovery(server)
+                                    } else {
+                                        RetainedTransport::TransportRecovery(server)
+                                    });
                             }
+                            self.publish_snapshot(None, None);
                             self.stop_server().await
                         }
                         RecoveryKind::OAuth => {
@@ -1337,7 +1444,7 @@ impl Actor {
             }
             Command::FinishOAuthRecovery {
                 epoch,
-                access_token,
+                bearer,
                 next,
                 reply,
             } => {
@@ -1347,7 +1454,7 @@ impl Actor {
                 }
                 for retained in &mut self.teardown_retry {
                     if let RetainedTransport::OAuthRecovery { server } = retained {
-                        *server.oauth_bearer.write().unwrap() = Some(access_token.clone());
+                        *server.oauth_bearer.write().unwrap() = Some(bearer.clone());
                     }
                 }
                 match self.stop_server().await {
@@ -1406,11 +1513,13 @@ impl Actor {
                     )
                 {
                     self.recovery_from = None;
-                    self.state = SupervisorState::Ready(Arc::new(server));
+                    let server = Arc::new(server);
+                    self.state = SupervisorState::Ready(Arc::clone(&server));
                     self.oauth_plan = None;
                     self.retry_attempt = 0;
                     self.snapshot.next_retry_at = None;
                     self.publish_snapshot(None, None);
+                    server.transport.on_published();
                     let _ = reply.send(true);
                 } else {
                     let server = Arc::new(server);
@@ -1566,6 +1675,7 @@ impl Actor {
                         call.arguments,
                         &call.cancel,
                         call.expected_schema.as_ref(),
+                        None,
                     )
                     .await;
                 if let Err(error) = mailbox
@@ -1635,7 +1745,15 @@ impl Actor {
         let mut failed = Vec::new();
         let mut errors = Vec::new();
         for retained in std::mem::take(&mut self.teardown_retry) {
-            if let Err(error) = retained.server().terminate().await {
+            let retired = match &retained {
+                RetainedTransport::PinnedRecovery(server) => {
+                    server.transport.shutdown_pinned().await
+                }
+                other @ (RetainedTransport::TransportRecovery(_)
+                | RetainedTransport::OAuthRecovery { .. }
+                | RetainedTransport::Other(_)) => other.server().terminate().await,
+            };
+            if let Err(error) = retired {
                 errors.push(error.to_string());
                 failed.push(retained);
             }
@@ -1762,7 +1880,7 @@ mod epoch_tests {
                     failures_remaining: AtomicUsize::new(failures),
                     shutdown_gate: None,
                 }),
-                tools: Arc::new(std::sync::RwLock::new(Vec::new())),
+                tools: crate::SharedToolCatalog::default(),
                 config: stdio_config(),
                 tools_changed: Arc::new(AtomicBool::new(false)),
                 session_reset: Arc::new(tokio::sync::Notify::new()),
@@ -1820,7 +1938,7 @@ mod epoch_tests {
                     started,
                     releases: Arc::clone(&releases),
                 }),
-                tools: Arc::new(std::sync::RwLock::new(Vec::new())),
+                tools: crate::SharedToolCatalog::default(),
                 config,
                 tools_changed: Arc::new(AtomicBool::new(false)),
                 session_reset: Arc::new(tokio::sync::Notify::new()),
@@ -1885,15 +2003,45 @@ mod epoch_tests {
     }
 
     #[tokio::test]
+    async fn queued_native_call_rechecks_grant_at_actual_dispatch() {
+        let (server, mut started, _releases) = server(stdio_config());
+        let handle = SupervisorHandle::connected(server);
+        let guard = NativeDispatchGuard {
+            grant: crate::McpOAuthGrantId::generate(),
+            verify: Arc::new(|| Box::pin(async { Ok(false) })),
+        };
+        let failure = handle
+            .call_bound_retaining_completion(
+                handle.snapshot().config,
+                Some(handle.snapshot().epoch),
+                "report".into(),
+                serde_json::json!({}),
+                CancellationToken::new(),
+                None,
+                Some(guard),
+                handle.snapshot().config.tool_call_deadline().unwrap(),
+            )
+            .await;
+        let Err(failure) = failure else {
+            panic!("guard admitted an ineligible call")
+        };
+        assert!(matches!(failure.error, McpOneShotError::NotDispatched(_)));
+        assert!(started.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn queued_bound_call_rechecks_actor_schema_at_actual_dispatch() {
         let (server, mut started, releases) = server(stdio_config());
         let tools = Arc::clone(&server.tools);
         let original = serde_json::json!({"type":"object"});
-        *tools.write().unwrap() = vec![crate::McpToolDef {
-            name: "report".into(),
-            description: String::new(),
-            input_schema: original.clone(),
-        }];
+        tools.write().unwrap().publish(
+            0,
+            &[crate::McpToolDef {
+                name: "report".into(),
+                description: String::new(),
+                input_schema: original.clone(),
+            }],
+        );
         let handle = SupervisorHandle::connected(server);
         let first_handle = handle.clone();
         let first = tokio::spawn(async move {
@@ -1918,6 +2066,7 @@ mod epoch_tests {
                 expected_schema: Some(original),
                 tool: "report".into(),
                 arguments: serde_json::json!({}),
+                dispatch_guard: None,
                 cancel: CancellationToken::new(),
                 reply,
             })
@@ -1925,8 +2074,14 @@ mod epoch_tests {
             .map_err(|_| "actor mailbox closed")
             .unwrap();
         handle.status().await.unwrap();
-        tools.write().unwrap()[0].input_schema =
-            serde_json::json!({"type":"object","required":["new"]});
+        tools.write().unwrap().publish(
+            0,
+            &[crate::McpToolDef {
+                name: "report".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type":"object","required":["new"]}),
+            }],
+        );
         releases.add_permits(2);
         first.await.unwrap().unwrap();
         let result = phoenix_time::timer::timeout(Duration::from_secs(5), receive)
@@ -2123,7 +2278,7 @@ mod epoch_tests {
     async fn oauth_recovery_has_one_leader_before_authenticated_cleanup() {
         let (serving, attempts) = retry_shutdown_server(0);
         let bearer = Arc::clone(&serving.oauth_bearer);
-        *bearer.write().unwrap() = Some("expired".to_string());
+        *bearer.write().unwrap() = Some(OAuthBearer::for_test("expired"));
         let handle = SupervisorHandle::connected(serving);
         let RecoveryClaim::Leader(permit) = handle.claim_oauth_recovery(0).await else {
             panic!("OAuth recovery leads before teardown");
@@ -2139,11 +2294,18 @@ mod epoch_tests {
             RecoveryClaim::Follow(_)
         ));
         assert!(handle
-            .finish_oauth_recovery(permit.epoch, "fresh".to_string())
+            .finish_oauth_recovery(permit.epoch, OAuthBearer::for_test("fresh"))
             .await
             .unwrap());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert_eq!(bearer.read().unwrap().as_deref(), Some("fresh"));
+        assert_eq!(
+            bearer
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|bearer| bearer.access_token.as_str()),
+            Some("fresh")
+        );
         let (replacement, _, _) = server(http_config());
         assert!(handle.publish(permit.epoch, replacement).await);
         handle.remove().await.unwrap();
@@ -2180,7 +2342,7 @@ mod epoch_tests {
         assert!(matches!(outcome.result, Err(McpRequestError::Cancelled)));
         assert!(matches!(outcome.recovery, CallRecovery::None));
         assert!(handle
-            .finish_oauth_recovery(permit.epoch, "fresh".into())
+            .finish_oauth_recovery(permit.epoch, OAuthBearer::for_test("fresh"))
             .await
             .unwrap());
         handle.remove().await.unwrap();
@@ -2190,32 +2352,50 @@ mod epoch_tests {
     async fn oauth_cleanup_never_rotates_a_stale_transport_bearer() {
         let (serving, _) = retry_shutdown_server(0);
         let current_bearer = Arc::clone(&serving.oauth_bearer);
-        *current_bearer.write().unwrap() = Some("expired".into());
+        *current_bearer.write().unwrap() = Some(OAuthBearer::for_test("expired"));
         let handle = SupervisorHandle::connected(serving);
         let RecoveryClaim::Leader(permit) = handle.claim_oauth_recovery(0).await else {
             panic!("OAuth recovery owner");
         };
         let (stale, _) = retry_shutdown_server(2);
         let stale_bearer = Arc::clone(&stale.oauth_bearer);
-        *stale_bearer.write().unwrap() = Some("old-resource-token".into());
+        *stale_bearer.write().unwrap() = Some(OAuthBearer::for_test("old-resource-token"));
         assert!(!handle.publish(0, stale).await);
         assert!(!handle
-            .finish_oauth_recovery(permit.epoch, "fresh".into())
+            .finish_oauth_recovery(permit.epoch, OAuthBearer::for_test("fresh"))
             .await
             .unwrap());
-        assert_eq!(current_bearer.read().unwrap().as_deref(), Some("expired"));
+        assert_eq!(
+            current_bearer
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|bearer| bearer.access_token.as_str()),
+            Some("expired")
+        );
         assert!(
             handle
                 .await_oauth(permit.epoch, "https://auth.test".into(), "retry".into())
                 .await
         );
         assert!(handle
-            .finish_oauth_recovery(permit.epoch, "fresh".into())
+            .finish_oauth_recovery(permit.epoch, OAuthBearer::for_test("fresh"))
             .await
             .is_err());
-        assert_eq!(current_bearer.read().unwrap().as_deref(), Some("fresh"));
         assert_eq!(
-            stale_bearer.read().unwrap().as_deref(),
+            current_bearer
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|bearer| bearer.access_token.as_str()),
+            Some("fresh")
+        );
+        assert_eq!(
+            stale_bearer
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|bearer| bearer.access_token.as_str()),
             Some("old-resource-token")
         );
         handle.remove().await.unwrap();
@@ -2229,7 +2409,7 @@ mod epoch_tests {
             panic!("OAuth recovery leads before teardown");
         };
         let error = handle
-            .finish_oauth_recovery(permit.epoch, "fresh".to_string())
+            .finish_oauth_recovery(permit.epoch, OAuthBearer::for_test("fresh"))
             .await
             .unwrap_err();
         assert!(error.contains("injected teardown failure"));
@@ -2241,7 +2421,7 @@ mod epoch_tests {
         let bearer = Arc::clone(&replacement.oauth_bearer);
         assert!(handle.publish(epoch, replacement).await);
         assert!(!handle
-            .finish_oauth_recovery(permit.epoch, "stale".to_string())
+            .finish_oauth_recovery(permit.epoch, OAuthBearer::for_test("stale"))
             .await
             .unwrap());
         assert!(bearer.read().unwrap().is_none());
@@ -2283,10 +2463,17 @@ mod epoch_tests {
         assert_eq!(permit.epoch, 2);
         releases.add_permits(1);
         assert!(handle
-            .finish_oauth_recovery(permit.epoch, "fresh".into())
+            .finish_oauth_recovery(permit.epoch, OAuthBearer::for_test("fresh"))
             .await
             .unwrap());
-        assert_eq!(bearer.read().unwrap().as_deref(), Some("fresh"));
+        assert_eq!(
+            bearer
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|bearer| bearer.access_token.as_str()),
+            Some("fresh")
+        );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         let (replacement, _, _) = server(http_config());
         assert!(handle.publish(permit.epoch, replacement).await);
@@ -2335,7 +2522,7 @@ mod epoch_tests {
             let config = permit.config.clone();
             async move {
                 handle
-                    .restart_after_oauth(permit.epoch, "fresh".to_string(), config)
+                    .restart_after_oauth(permit.epoch, OAuthBearer::for_test("fresh"), config)
                     .await
             }
         });
@@ -2348,6 +2535,7 @@ mod epoch_tests {
             .mailbox
             .send(Command::Reconfigure {
                 config: http_config(),
+                source: None,
                 reply,
             })
             .await
@@ -2359,7 +2547,11 @@ mod epoch_tests {
         assert_eq!(handle.snapshot().config, http_config());
         assert_eq!(handle.snapshot().epoch, reload_epoch);
         assert!(handle
-            .restart_after_oauth(callback_epoch, "stale".to_string(), stdio_config())
+            .restart_after_oauth(
+                callback_epoch,
+                OAuthBearer::for_test("stale"),
+                stdio_config()
+            )
             .await
             .unwrap()
             .is_none());

@@ -39,3 +39,18 @@ impl FromStr for McpOAuthGrantId {
         value.parse().map(Self)
     }
 }
+
+/// Saved grant metadata for a native pin, without credential material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeOAuthGrantCandidate {
+    RefreshBound(McpOAuthGrantId),
+    Legacy(McpOAuthGrantId),
+}
+
+/// Authorization-code exchange target that a pinned native refresh may reuse.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpOAuthRefreshTarget {
+    pub issuer: String,
+    pub token_endpoint: String,
+    pub client_id: String,
+}

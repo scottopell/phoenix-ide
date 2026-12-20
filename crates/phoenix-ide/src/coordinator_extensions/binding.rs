@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 const MAX_DESCRIPTION_CHARS: usize = 2000;
 const MAX_SCHEMA_BYTES: usize = 32 * 1024;
+const NATIVE_CATALOG_GENERATION: &str = "x-phoenix-catalog-generation";
 
 /// Process-wide extension state: the immutable snapshot plus the connection
 /// pool for the servers some identity activates. The pool never reads MCP
@@ -18,18 +19,20 @@ pub struct ExtensionRuntime {
     snapshot: ExtensionSnapshot,
     manager: Arc<McpClientManager>,
     named: crate::named_coordinators::NamedCoordinators,
+    native: Option<Arc<McpClientManager>>,
 }
 
 impl ExtensionRuntime {
     fn from_snapshot(
         snapshot: ExtensionSnapshot,
         named: crate::named_coordinators::NamedCoordinators,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> Self {
+        Self {
             snapshot,
             manager: Arc::new(McpClientManager::new()),
             named,
-        })
+            native: None,
+        }
     }
 
     pub(crate) async fn for_provisioned_coordinators(
@@ -42,14 +45,24 @@ impl ExtensionRuntime {
             .await?;
         let enabled_named = named.bound_products(db).await?;
         snapshot.restrict_to_provisioned_coordinators(ember.as_ref(), &enabled_named);
-        Ok(Self::from_snapshot(snapshot, named))
+        Ok(Arc::new(Self::from_snapshot(snapshot, named)))
+    }
+
+    pub(crate) fn with_native_manager(
+        mut self: Arc<Self>,
+        manager: Arc<McpClientManager>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("extension runtime is not yet shared")
+            .native = Some(manager);
+        self
     }
 
     #[cfg(test)]
     pub(crate) fn with_named_instructions_for_test(
         named: crate::named_coordinators::NamedCoordinators,
     ) -> Arc<Self> {
-        Self::from_snapshot(ExtensionSnapshot::empty(), named)
+        Arc::new(Self::from_snapshot(ExtensionSnapshot::empty(), named))
     }
 
     pub(crate) fn named_instructions(&self, name: &str) -> Option<Arc<str>> {
@@ -58,10 +71,10 @@ impl ExtensionRuntime {
 
     #[must_use]
     pub fn new(snapshot: ExtensionSnapshot) -> Arc<Self> {
-        Self::from_snapshot(
+        Arc::new(Self::from_snapshot(
             snapshot,
             crate::named_coordinators::NamedCoordinators::default(),
-        )
+        ))
     }
 
     #[cfg(test)]
@@ -147,6 +160,8 @@ impl ExtensionRuntime {
             .map(|policy| CoordinatorExtensions {
                 policy,
                 manager: Arc::clone(&self.manager),
+                native: self.native.clone(),
+                native_bindings: Arc::default(),
             })
     }
 
@@ -161,6 +176,14 @@ impl ExtensionRuntime {
 pub struct CoordinatorExtensions {
     policy: Arc<EffectiveExtensionPolicy>,
     manager: Arc<McpClientManager>,
+    native: Option<Arc<McpClientManager>>,
+    native_bindings: Arc<std::sync::Mutex<std::collections::HashMap<String, NativeToolSelection>>>,
+}
+
+struct NativeToolSelection {
+    advertised_schema: Value,
+    upstream_schema: Value,
+    binding: crate::tools::mcp::McpConnectionBinding,
 }
 
 impl CoordinatorExtensions {
@@ -169,7 +192,12 @@ impl CoordinatorExtensions {
         policy: Arc<EffectiveExtensionPolicy>,
         manager: Arc<McpClientManager>,
     ) -> Self {
-        Self { policy, manager }
+        Self {
+            policy,
+            manager,
+            native: None,
+            native_bindings: Arc::default(),
+        }
     }
 
     #[must_use]
@@ -182,7 +210,12 @@ impl CoordinatorExtensions {
     #[must_use]
     pub(crate) fn runs_concurrently(&self, name: &str) -> bool {
         name.split_once("__").is_some_and(|(server, tool)| {
-            valid_tool_name(tool) && self.policy.admits_mcp(server, tool)
+            valid_tool_name(tool)
+                && (self.policy.admits_mcp(server, tool)
+                    || self
+                        .policy
+                        .native_oauth_server(server)
+                        .is_some_and(|pin| pin.allows_tool(tool)))
         })
     }
 
@@ -206,8 +239,45 @@ impl CoordinatorExtensions {
     pub async fn definitions(&self, taken: &HashSet<String>) -> Vec<phoenix_llm::ToolDefinition> {
         let mut seen = taken.clone();
         let mut definitions = Vec::new();
+        let mut admitted = Vec::new();
         for (server, tool) in self.manager.tool_definitions().await {
-            if !valid_tool_name(&tool.name) || !self.admitted(&server, &tool.name).await {
+            if self.policy.native_oauth_server(&server).is_none()
+                && self.admitted(&server, &tool.name).await
+            {
+                admitted.push((server, tool, None));
+            }
+        }
+        if let Some(manager) = &self.native {
+            for (server, pin) in self.policy.native_oauth_servers() {
+                let Some(binding) = manager
+                    .bind_native_oauth(server, &pin.endpoint, pin.grant_id)
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(tools) = manager.bound_tool_definitions(&binding).await else {
+                    continue;
+                };
+                for mut tool in tools.into_iter().filter(|tool| pin.allows_tool(&tool.name)) {
+                    let upstream_schema = tool.input_schema.clone();
+                    let Some(object) = tool.input_schema.as_object_mut() else {
+                        continue;
+                    };
+                    object.insert(
+                        NATIVE_CATALOG_GENERATION.into(),
+                        Value::String(binding.catalog_generation()),
+                    );
+                    let selection = NativeToolSelection {
+                        advertised_schema: tool.input_schema.clone(),
+                        upstream_schema,
+                        binding: binding.clone(),
+                    };
+                    admitted.push((server.to_owned(), tool, Some(selection)));
+                }
+            }
+        }
+        for (server, tool, selection) in admitted {
+            if !valid_tool_name(&tool.name) {
                 continue;
             }
             let full_name = format!("{server}__{}", tool.name);
@@ -220,6 +290,12 @@ impl CoordinatorExtensions {
             if !seen.insert(full_name.clone()) {
                 tracing::debug!(tool = %full_name, "external MCP tool name conflicts with an existing tool, skipping");
                 continue;
+            }
+            if let Some(selection) = selection {
+                self.native_bindings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(full_name.clone(), selection);
             }
             let description: String = tool
                 .description
@@ -246,7 +322,35 @@ impl CoordinatorExtensions {
         expected_schema: Option<&Value>,
     ) -> Option<Box<dyn crate::tools::Tool>> {
         let (server, tool) = full_name.split_once("__")?;
-        if !valid_tool_name(tool) || !self.admitted(server, tool).await {
+        if !valid_tool_name(tool) {
+            return None;
+        }
+        if let Some(pin) = self.policy.native_oauth_server(server) {
+            if !pin.allows_tool(tool) {
+                return None;
+            }
+            let manager = self.native.as_ref()?;
+            let expected_schema = expected_schema?;
+            let (binding, upstream_schema) = {
+                let selections = self
+                    .native_bindings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let selected = selections.get(full_name)?;
+                if &selected.advertised_schema != expected_schema {
+                    return None;
+                }
+                (selected.binding.clone(), selected.upstream_schema.clone())
+            };
+            return crate::tools::mcp::create_bound_mcp_tool(
+                manager,
+                binding,
+                full_name,
+                Some(&upstream_schema),
+            )
+            .await;
+        }
+        if !self.admitted(server, tool).await {
             return None;
         }
         crate::tools::mcp::create_mcp_tool_by_name_with_schema(

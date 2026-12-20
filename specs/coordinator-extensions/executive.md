@@ -16,10 +16,13 @@ At startup Phoenix reads both roots through a trusted-path walk (owner and mode
 checked on every directory, symlink and target; the opened handle is validated)
 into an immutable snapshot. `EffectiveExtensionPolicy` is resolved per product
 conversation id and is the single decision both for the advertised tool list and
-for dispatch, including the live MCP fallback. A separate connection pool serves
-the union of activated servers and refuses to expose a server whose connected
-definition differs from the resolved one. External skills are read with a
-separate `external_skill` tool. ADR-377 records the decision.
+for dispatch, including live MCP resolution. A separate connection pool serves
+activated extension-defined servers and refuses to expose a server whose
+connected definition differs from the resolved one. The Ember native OAuth
+reference is a distinct, exact pin to a trusted native user connection, not an
+extension-defined server or a broker grant. External skills use a separate
+`external_skill` tool. ADR-377 and its narrow qualification in ADR-385 record
+the decisions.
 
 ## Status Summary
 
@@ -31,7 +34,8 @@ separate `external_skill` tool. ADR-377 records the decision.
 | **REQ-CEXT-004:** One Effective Policy | ✅ Complete | Two identities share one pool: one lists and calls the mock tool, the other neither lists nor calls it (schema-bound and unbound). Live executor binds by product id. |
 | **REQ-CEXT-005:** Native Names And Built-In Skills Win | ✅ Complete | Name grammar, native-name precedence, built-in skill names and frontmatter audience tested. |
 | **REQ-CEXT-006:** External Content Is Untrusted And Separate | ✅ Complete | Spoofed markup stays an ordinary result; `skill` tool definition identical with and without extensions. |
-| **REQ-CEXT-007:** Startup Snapshot And Isolated Pool | ✅ Complete | `reload_with_configs` never reads config files; OAuth definitions are dropped. |
+| **REQ-CEXT-007:** Startup Snapshot And Isolated Pool | ✅ Complete | `reload_with_configs` never reads config files; OAuth extension definitions are dropped. The separate native-user reference is not an extension definition. |
+| **REQ-CEXT-010:** Ember's Pinned Native-User OAuth Reference | Specified; qualification pending | Exact trusted-user reference, grant pin, endpoint and tool allowlist; see ADR-385. |
 | **REQ-CEXT-008:** Absent Configuration Changes Nothing | ✅ Complete | Definitions and prompt hook identical without a policy; ordinary executors see no extension tools. |
 | **REQ-CEXT-009:** Explicit Tool Allowlist for Named Coordinators | Verified with a mock MCP server | Named lookup and chat exercise product-bound discovery and dispatch; Ember and ordinary work cannot call the mock tool. |
 
@@ -64,6 +68,73 @@ frontmatter (body only; no companion files or arguments). Restart Phoenix to
 apply changes. Names are lowercase letters, digits and hyphens. A name defined
 in both roots keeps the system one. Startup logs list ignored scopes and entries.
 
+### Ember native HTTP OAuth reference
+
+A distinct Ember-only opt-in may reference (but does not copy or redefine) one
+trusted native user OAuth server. First define the HTTP OAuth server under
+`[mcp_servers]` in the native user `config.toml` and complete normal Phoenix
+sign-in. Verify the intended account through that ordinary sign-in experience;
+`grant_id` is opaque lineage metadata, not an account identifier or proof of the
+account.
+
+On the Phoenix host, make a direct owner-authenticated request to the exact
+native server slot. For example, in a trusted local shell, substitute the
+instance's verified same-host base URL and exact server name, then enter the
+owner password at the prompt (it is not written into shell history):
+
+```bash
+base_url='https://phoenix.example:8031'
+server_name='<exact native server name>'
+IFS= read -rs -p 'Phoenix owner password: ' owner_password
+printf '\n' >&2
+printf 'Authorization: Bearer %s\n' "$owner_password" |
+  curl --disable --noproxy '*' --fail-with-body --silent --show-error \
+    --header @- --get --data-urlencode "ember_grant=$server_name" \
+    "$base_url/api/mcp/status"
+unset owner_password
+```
+
+On an instance with owner authentication enabled, use the ordinary owner
+password accepted by the API via its `Authorization: Bearer` header. Use verified
+TLS; do not bypass certificate verification. A direct loopback client to a
+loopback-bound passwordless owner listener can omit the authorization header. The request must reach Phoenix directly from the same
+host, not through a forwarded or remote request path. The inspection query is
+not available through an MCP UI or broker configuration, and does not require
+the broker to be configured or running. A successful eligible response is
+`{"status":"review_required","grant_id":"…"}`; copy only that opaque
+`grant_id` after verifying the intended sign-in account.
+`not_eligible` means that exact slot is missing or ineligible. If the reason is
+`native_oauth_reauthorization_required`, the grant still works for ordinary MCP
+but lacks a recorded refresh target. Complete one new ordinary sign-in, then
+inspect and pin the new grant ID for Ember. This inspection does
+not attest an account, approve tools or expose authorization
+URLs or credentials. Do not share the full request URL, which contains the
+server name, in diagnostics or logs; redact `ember_grant` values from captured
+URLs. The response is marked `Cache-Control: no-store`.
+
+Put the exact server name, endpoint string from native `config.toml`, copied
+`grant_id`, and a nonempty exact tool-name list in the trusted **user**
+`coordinator-extensions.toml` for Ember's persisted product conversation ID:
+
+```toml
+[extensions."<ember product conversation id>".native_http_oauth."<server-name>"]
+endpoint = "<exact endpoint URL from user config.toml>"
+grant_id = "<opaque grant ID from owner inspection>"
+tools = ["<exact tool name>"]
+```
+
+The native user config and trusted extension policy are separate files with
+separate roles: native config defines the source connection; the policy records
+the operator's exact reference and allowlist. Only that trusted user policy can
+activate this reference. Activation-policy edits take effect at Phoenix restart;
+native MCP config changes follow ordinary MCP reconciliation and any changed or
+removed source fails the pin closed. A new authorization/account replacement
+changes the grant ID and requires the operator to review and repin; token refresh
+preserves the ID. After a tool or catalog request is rejected, pinned recovery
+uses the saved refresh target and initializes a fresh session. The failed
+request is not replayed, and Ember must select from the new catalog. Neither a
+ready connection nor a tool list grants Ember access by itself.
+
 ## Verification Summary
 
 Focused tests drive a real stdio mock MCP server (a short Python script on
@@ -76,7 +147,9 @@ creating files owned by another user.
 ## Scope Boundaries
 
 No reload endpoint, no hot reload, no database storage, no OAuth flow for
-extension servers, no companion skill files and no extension UI. For the
+extension-defined servers, no companion skill files and no extension UI. The
+separate Ember native HTTP OAuth reference is governed by REQ-CEXT-010 and does
+not turn native connections into extension-server definitions. For the
 named workflow, see [Named Coordinators](../named-coordinators/executive.md).
 Authority text, not this feature, decides whether Ember should act through a
 state-changing external tool; no code gate enforces that.
