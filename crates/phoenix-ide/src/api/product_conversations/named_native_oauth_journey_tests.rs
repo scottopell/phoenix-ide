@@ -400,17 +400,51 @@ fn mode(path: &Path, bits: u32) {
 }
 
 /// The user-scope `coordinator-extensions.toml` pin under the named spelling.
-fn write_named_pin(user_root: &Path, product: &str, endpoint: &str, grant: &str) {
-    std::fs::write(
-        user_root.join("coordinator-extensions.toml"),
-        format!(
-            "version = 1\n[extensions.\"{product}\".named_native_http_oauth.\"{SLOT}\"]\n\
-             endpoint = \"{endpoint}\"\n\
-             grant_id = \"{grant}\"\n\
-             tools = [\"{TOOL}\"]\n"
-        ),
+fn named_pin(product: &str, endpoint: &str, grant: &str) -> String {
+    format!(
+        "[extensions.{product:?}.named_native_http_oauth.{SLOT}]\n\
+         endpoint = {endpoint:?}\ngrant_id = {grant:?}\ntools = [{TOOL:?}]\n"
     )
-    .unwrap();
+}
+
+fn assert_history_result(history: &Value, transcript: &str, invocation: usize) {
+    let invocation = format!("native-journey-call-{invocation}");
+    let segment = history["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|segment| segment["transcript_row_id"] == transcript)
+        .unwrap();
+    assert!(
+        segment["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["message_type"] == "tool"
+                    && message["content"]["tool_use_id"] == invocation
+                    && message["content"]["is_error"] == false
+                    && message["content"]["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(SENTINEL))
+            }),
+        "missing successful result for {invocation}"
+    );
+}
+
+async fn assert_dispatch_denied(
+    executor: &crate::runtime::traits::ToolRegistryExecutor,
+    transcript: &str,
+    definition: &phoenix_llm::ToolDefinition,
+) {
+    use crate::runtime::{deny_gate::DenyGate, traits::ToolExecutor};
+    let mut context = crate::coordinator_extensions::tests::context();
+    context.conversation_id = transcript.into();
+    let call = DenyGate::check(definition.name.clone(), json!({"query": "fixture"}))
+        .unwrap()
+        .with_input_schema(definition.input_schema.clone());
+    let output = executor.execute(call, context).await.unwrap();
+    assert!(!output.is_success() && output.output().contains("EUNAVAIL"));
 }
 
 #[test]
@@ -491,12 +525,17 @@ async fn check_named_chat_journey(anchor: &Path) {
     // ---- provision the enabled named Coordinators -----------------------
     // Two enabled products: `helper` receives the pin; `other` proves a
     // different named Coordinator needs its own activation.
-    let all_named = NamedCoordinators::parse(&format!(
-        "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = {INSTRUCTIONS:?}\n\
-         [coordinators.other]\nenabled = true\ninstructions = 'Other.'"
-    ))
-    .unwrap();
-    all_named.provision(&db, &state.llm_registry).await.unwrap();
+    let named_config = || {
+        NamedCoordinators::parse(&format!(
+            "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = {INSTRUCTIONS:?}\n\
+             [coordinators.other]\nenabled = true\ninstructions = 'Other.'"
+        ))
+        .unwrap()
+    };
+    named_config()
+        .provision(&db, &state.llm_registry)
+        .await
+        .unwrap();
     let product = db
         .coordinator_product_id_by_name("helper")
         .await
@@ -602,41 +641,38 @@ async fn check_named_chat_journey(anchor: &Path) {
     }
 
     // ---- the operator pin, under the named spelling, user scope only ---
-    write_named_pin(&user_root, product.as_str(), &endpoint, &grant);
+    let policy_file = user_root.join("coordinator-extensions.toml");
+    let helper_pin = named_pin(product.as_str(), &endpoint, &grant);
+    std::fs::write(&policy_file, format!("version = 1\n{helper_pin}")).unwrap();
     let roots = ExtensionRoots {
         system: None,
         user: Some(user_root.clone()),
     };
-    let snapshot = ExtensionSnapshot::load(&roots, &trust);
-    let extensions = ExtensionRuntime::for_provisioned_coordinators(&db, snapshot, all_named)
+    let activate = || {
+        ExtensionRuntime::for_provisioned_coordinators(
+            &db,
+            ExtensionSnapshot::load(&roots, &trust),
+            named_config(),
+        )
+    };
+    let helper_only = activate().await.unwrap();
+    assert!(helper_only.bind(&product).is_some());
+    assert!(helper_only.bind(&other_product).is_none());
+    let other_pin = named_pin(other_product.as_str(), &endpoint, &grant);
+    std::fs::write(
+        policy_file,
+        format!("version = 1\n{helper_pin}\n{other_pin}"),
+    )
+    .unwrap();
+    let extensions = activate()
         .await
         .unwrap()
         .with_native_manager(manager.clone());
     assert!(extensions.prepare_named_recovery().await);
-    assert!(
-        extensions.bind(&product).is_some(),
-        "the pinned named product is activated"
-    );
-    assert!(
-        extensions.bind(&other_product).is_none(),
-        "another named Coordinator requires its own activation"
-    );
 
-    let initial = extensions.bind(&product).unwrap();
     let fresh = extensions.bind(&product).unwrap();
-    let [previous]: [phoenix_llm::ToolDefinition; 1] = initial
-        .definitions(&HashSet::new())
-        .await
-        .try_into()
-        .unwrap();
     let [current]: [phoenix_llm::ToolDefinition; 1] =
         fresh.definitions(&HashSet::new()).await.try_into().unwrap();
-    assert_eq!(current.name, previous.name);
-    assert_ne!(current.input_schema, previous.input_schema);
-    assert!(fresh
-        .resolve(&previous.name, Some(&previous.input_schema))
-        .await
-        .is_none());
     assert!(fresh.resolve(&current.name, None).await.is_none());
     assert!(fresh
         .resolve(
@@ -665,6 +701,28 @@ async fn check_named_chat_journey(anchor: &Path) {
         "the rebuilt runtime binds the named activation"
     );
     state.runtime.start_direct_turn_worker().await.unwrap();
+    use crate::runtime::traits::ToolExecutor as _;
+    let old_executor =
+        state
+            .runtime
+            .named_executor_for_test(product.clone(), &transcript, "helper");
+    let [old_selection]: [phoenix_llm::ToolDefinition; 1] =
+        old_executor.definitions().await.try_into().unwrap();
+    let other_head = db
+        .read_coordinator_product_snapshot_by_id(&other_product, None, 0)
+        .await
+        .unwrap()
+        .aggregate
+        .latest_transcript_row_id;
+    let neighbor = state
+        .runtime
+        .named_executor_for_test(other_product, &other_head, "other");
+    let [neighbor_selection]: [phoenix_llm::ToolDefinition; 1] =
+        neighbor.definitions().await.try_into().unwrap();
+    assert_eq!(neighbor_selection.name, old_selection.name);
+    assert_ne!(neighbor_selection.input_schema, old_selection.input_schema);
+    assert_dispatch_denied(&neighbor, &other_head, &old_selection).await;
+    assert_eq!(traffic.lock().unwrap().calls, 0);
 
     // ---- the owner asks the named Coordinator to use the tool ----------
     owner_chat(
@@ -745,10 +803,7 @@ async fn check_named_chat_journey(anchor: &Path) {
     let history = super::named_history_url(&product);
     let (status, owner_history) = send(&state, "GET", &history, Some(OWNER), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        owner_history.to_string().contains(SENTINEL),
-        "the owner history carries the traced result"
-    );
+    assert_history_result(&owner_history, &transcript, 1);
 
     // ---- the owner asks a follow-up ------------------------------------
     owner_chat(&state, &transcript, "Confirm you are done.").await;
@@ -861,6 +916,16 @@ async fn check_named_chat_journey(anchor: &Path) {
                 .to_string()
                 .contains(SENTINEL)),
         "the continuation transcript carries the traced result"
+    );
+    let (status, continued_history) = send(&state, "GET", &history, Some(OWNER), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_history_result(&continued_history, &transcript, 1);
+    assert_history_result(&continued_history, &successor.id, 2);
+    assert_dispatch_denied(&old_executor, &transcript, &old_selection).await;
+    assert_eq!(
+        traffic.lock().unwrap().calls,
+        2,
+        "retired head must not call upstream"
     );
     let (status, resolved) =
         send(&state, "GET", "/api/coordinators/helper", Some(OWNER), None).await;

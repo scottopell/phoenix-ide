@@ -35,7 +35,7 @@ ADR-386 record the decisions.
 | **REQ-CEXT-005:** Native Names And Built-In Skills Win | ✅ Complete | Name grammar, native-name precedence, built-in skill names and frontmatter audience tested. |
 | **REQ-CEXT-006:** External Content Is Untrusted And Separate | ✅ Complete | Spoofed markup stays an ordinary result; `skill` tool definition identical with and without extensions. |
 | **REQ-CEXT-007:** Startup Snapshot And Isolated Pool | ✅ Complete | `reload_with_configs` never reads config files; OAuth extension definitions are dropped. The separate native-user reference is not an extension definition. |
-| **REQ-CEXT-010:** Coordinator-Pinned Native-User OAuth References | Specified; qualification pending | Exact trusted-user reference, grant pin, endpoint and tool allowlist for Ember (`native_http_oauth`) and for named Coordinators (`named_native_http_oauth`); see ADR-385 and ADR-386. Per-identity activation, per-runtime selection scoping and the negative cases are pending verification; no test run is claimed. |
+| **REQ-CEXT-010:** Coordinator-Pinned Native-User OAuth References | Synthetic coverage | Exact pin admission, named owner chat and continuation, and shared grant/session recovery; see ADR-385 and ADR-386. |
 | **REQ-CEXT-008:** Absent Configuration Changes Nothing | ✅ Complete | Definitions and prompt hook identical without a policy; ordinary executors see no extension tools. |
 | **REQ-CEXT-009:** Explicit Tool Allowlist for Named Coordinators | Verified with a mock MCP server | Named lookup and chat exercise product-bound discovery and dispatch; Ember and ordinary work cannot call the mock tool. |
 
@@ -161,7 +161,9 @@ grant_id = "<opaque grant ID from owner inspection>"
 tools = ["<exact tool name>"]
 ```
 
-Restart Phoenix to load the activation snapshot. Ember and any other named
+Add the named key only to a Phoenix version that supports it; older versions
+reject unknown keys in this file. Restart Phoenix to load the activation snapshot.
+Ember and any other named
 Coordinator require an independent, separately reviewed entry even when they
 name the same saved connection; one entry never grants a second identity. A
 successor transcript of the same named product uses its own selections and the
@@ -180,8 +182,10 @@ identities, and cover each negative case above for the extension-defined server
 surface (REQ-CEXT-001..009). Path-trust tests build real directory trees with
 chosen modes and symlinks. Tests run unprivileged, so the owner check is
 exercised by trusting a different uid set rather than by creating files owned by
-another user. REQ-CEXT-010's reference surface — Ember's pin and the named
-Coordinator pin — has no recorded test run; qualification is pending.
+another user. The native reference tests use a loopback OAuth and MCP server:
+the owner signs in, pins the saved grant, and uses the named chat and continuation
+routes. The grant lifecycle fixture exercises refresh, rejection without replay,
+and replaced credentials without contacting a real provider.
 
 ## Scope Boundaries
 
@@ -194,12 +198,6 @@ extension-server definitions. For the named workflow, see
 [Named Coordinators](../named-coordinators/executive.md).
 Authority text, not this feature, decides whether a Coordinator should act
 through a state-changing external tool; no code gate enforces that.
-
-The named reference workflow — pin resolution through
-`GET /api/coordinators/<name>`, per-runtime selection scoping and the negative
-cases (unlisted tools, stale selections, a moved head, a wrong-kind identity, a
-mismatched endpoint or grant, source collision, removal, replacement grants) —
-has no recorded test run; coverage is pending.
 
 The trusted-owner set is root plus the Phoenix user. A process running as the
 Phoenix user (including an ordinary conversation's shell) can therefore edit
