@@ -108,7 +108,7 @@ fn reject_extended_acl(fd: &std::os::fd::OwnedFd) -> DbResult<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(test, target_os = "macos"))]
 fn require_private_directory(path: &std::path::Path) -> DbResult<()> {
     let fd = open_directory_nofollow(path)?;
     require_private_fd(&fd)
