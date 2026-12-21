@@ -2083,6 +2083,7 @@ fn project_fixture_router(
 async fn unowned_project_member_publishes_exchange_and_reopens() {
     use phoenix_core::domain::product_creation::ProductCreationWorkspace;
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
+    use std::os::unix::fs::MetadataExt as _;
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let (checkout, shared, parent) = (
@@ -2274,7 +2275,6 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .unwrap(),
         fresh_id
     );
-    use std::os::unix::fs::MetadataExt as _;
     let after = std::fs::metadata(&fresh_destination).unwrap();
     assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
     let selected = crate::runtime::creation_worker::select_published_project_qualification(
