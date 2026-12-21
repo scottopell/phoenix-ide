@@ -42,6 +42,11 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `busy_liveness.rs` | Live `ConversationRuntime` + real SQLite write-lock (`BEGIN IMMEDIATE`) and `--faults disk` zombie-actor liveness harness covering 9 transition boundaries (reproduces PR #1640 before fix). |
 | `busy_hunt.rs` | Ephyra+Patina `check_joint` driver hunting for zombie-actor hangs under injected disk I/O errors (`fs-error`, `fsync-error`, `fs-delay`) across tool, text, and stubborn-tool cancellation turns. |
 | `build_busy_liveness.sh` | Temporarily splices `busy_liveness.rs` into `phoenix_ide`, builds `busy_guest`, and restores the tree on exit. |
+| `backpressure_deadlock.rs` | Bounded-channel backpressure probes against production `event_tx` (cap 32) + `acknowledged_event_tx` (cap 1) + `cancellation_inbox` (cap 1), reproducing the `RetryBufferedSubAgentResults` self-deadlock and running a real-SQLite multi-channel storm under `fs-delay`. |
+| `build_backpressure.sh` | Temporarily splices `backpressure_deadlock.rs` into `phoenix_ide`, builds `bp_guest`, and restores the tree on exit. |
+| `http_provider_hangs.rs` | Two-machine real-transport probes driving `phoenix_llm::LlmServiceImpl` (Anthropic SSE streaming) and `phoenix_mcp::McpClientManager` (Streamable HTTP JSON-RPC) against `mock_provider_server.py` under `--faults net,pause,partition` and mid-stream stalls. |
+| `mock_provider_server.py` / `provider_patina.toml` | Real HTTP/1.1 Anthropic SSE + Streamable HTTP MCP server (`[machine.provider]`) supporting multi-byte UTF-8 streaming, fragmented `tool_use` JSON, and 15-minute socket stalls. |
+| `build_http_provider.sh` | Temporarily splices `http_provider_hangs.rs` into `phoenix_ide`, builds `http_guest`, and restores the tree on exit. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 

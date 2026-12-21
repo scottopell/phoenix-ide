@@ -1,0 +1,3 @@
+[machine.provider]
+run = ["python3", "/guest/mock_provider_server.py"]
+ready = "patina ctl wait :9000"
