@@ -174,7 +174,9 @@ impl Database {
                 .unowned_lifecycle_claim_live(request, claim, mode)
                 .await?
             {
-                return Err(DbError::Serialization("unowned claim lost".into()));
+                return Err(DbError::Serialization(
+                    "unowned claim lost; preserve destination and seek operator review".into(),
+                ));
             }
         }
         let destination = self.unowned_verify_for(request, authority, mode).await?;
@@ -189,7 +191,9 @@ impl Database {
                 .unowned_lifecycle_claim_live(request, claim, mode)
                 .await?
             {
-                return Err(DbError::Serialization("unowned claim lost".into()));
+                return Err(DbError::Serialization(
+                    "unowned claim lost; preserve destination and seek operator review".into(),
+                ));
             }
         }
         Ok(destination)
@@ -606,7 +610,34 @@ mod tests {
             .record_product_creation_staging("direct", &claim, "staging", "repo", "oid")
             .await
             .unwrap());
+        let job = db
+            .get_product_creation_job("direct")
+            .await
+            .unwrap()
+            .unwrap();
+        let scope = phoenix_core::work_scope::WorkScopeId::new();
+        let mut conversation = crate::product_creation::tests::published_conversation(
+            "stale-unowned-publication",
+            job.product_conversation_id.clone(),
+            scope,
+            destination.to_str().unwrap(),
+        );
+        conversation.archived = true;
+        let input = crate::product_creation::ProductCreationPublishInput {
+            request_id: "direct".into(),
+            claim: claim.clone(),
+            conversation,
+            authority_kind: phoenix_core::work_scope::AuthorityKind::Direct,
+            environment: phoenix_core::work_scope::EnvironmentContext::UnownedCwd {
+                cwd: destination.to_str().unwrap().into(),
+            },
+            git_publication: None,
+        };
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=1 WHERE request_id='direct'").execute(db.pool()).await.unwrap();
+        assert!(!db
+            .publish_product_creation_inner(&input, Some(destination.to_str().unwrap()), true)
+            .await
+            .unwrap());
         let replacement = db
             .claim_project_product_creation(
                 "direct",
@@ -619,6 +650,31 @@ mod tests {
             .unwrap()
             .unwrap()
             .claim;
+        assert!(!db
+            .publish_product_creation_inner(&input, Some(destination.to_str().unwrap()), true)
+            .await
+            .unwrap());
+        let successor_input = crate::product_creation::ProductCreationPublishInput {
+            claim: replacement.clone(),
+            ..input
+        };
+        assert!(!db
+            .publish_product_creation_inner(
+                &successor_input,
+                Some(destination.to_str().unwrap()),
+                true
+            )
+            .await
+            .unwrap());
+        let partial: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE id='stale-unowned-publication'), (SELECT count(*) FROM work_scopes WHERE project_mapping_request_id='direct'), (SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id='direct')").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(partial, (0, 0, 0));
+        let current = db
+            .get_product_creation_job("direct")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(current.published_conversation_id.is_none());
+        assert!(destination.exists());
         assert!(db.unowned_verify("direct", &authority).await.is_ok());
         assert!(db
             .unowned_prepare(

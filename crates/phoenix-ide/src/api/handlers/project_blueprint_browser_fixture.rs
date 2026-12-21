@@ -2130,7 +2130,7 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .unwrap();
     sqlx::query("CREATE TRIGGER qualification_reject_project_binding BEFORE UPDATE OF project_mapping_request_id ON work_scopes WHEN NEW.project_mapping_request_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected binding interruption'); END")
         .execute(db.pool()).await.unwrap();
-    assert!(prepare_exchange_member_claimed(
+    let interruption = prepare_exchange_member_claimed(
         &state,
         &project,
         &request,
@@ -2138,7 +2138,11 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         Some(claimed.clone()),
     )
     .await
-    .is_err());
+    .unwrap_err();
+    assert!(
+        interruption.contains("injected binding interruption"),
+        "{interruption}"
+    );
     let partial: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM work_scopes WHERE project_mapping_request_id=?1), (SELECT count(*) FROM conversations WHERE product_conversation_id=?2), (SELECT count(*) FROM steering_acceptance_receipts WHERE message_id=?1)")
         .bind(&request).bind(claimed.job.product_conversation_id.as_str()).fetch_one(db.pool()).await.unwrap();
     assert_eq!(partial, (0, 0, 0));

@@ -5351,7 +5351,7 @@ mod product_creation_tests {
         }
     }
 
-    fn published_conversation(
+    pub(super) fn published_conversation(
         id: &str,
         product_id: ProductConversationId,
         scope: WorkScopeId,
