@@ -80,7 +80,7 @@ function membersPath(projectId: string): string {
 }
 
 export async function listProjectMembers(projectId: string, signal?: AbortSignal): Promise<{ members: ProjectMember[] }> {
-  return readJson(await fetch(membersPath(projectId), { signal }));
+  return readJson(await fetch(membersPath(projectId), { signal: signal ?? null }));
 }
 
 export async function requestProjectMember(projectId: string, requestId: string, workspace: ProjectWorkspace): Promise<ProjectMember> {
