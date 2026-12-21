@@ -3038,7 +3038,7 @@ async fn project_blueprint_real_browser() {
             .unwrap()
             .unwrap();
         assert_eq!(
-            before.published_product_id.as_deref(),
+            before.published_product_id.as_ref().map(|id| id.as_str()),
             marker["memberId"].as_str()
         );
         assert_eq!(
