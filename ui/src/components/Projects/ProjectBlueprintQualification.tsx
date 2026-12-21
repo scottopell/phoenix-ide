@@ -189,7 +189,7 @@ function loadMemberAttempt(projectId: string): MemberSubmission {
   }
 }
 
-function ProjectMemberRequests({ projectId, direct, hasGit }: { projectId: string; direct: boolean; hasGit: boolean }) {
+function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false }: { projectId: string; direct: boolean; hasGit: boolean; recoveryOnly?: boolean }) {
   const [submission, setSubmission] = useState<MemberSubmission>(() => loadMemberAttempt(projectId));
   const [workspace, setWorkspace] = useState<ProjectWorkspace>(() => {
     const stored = loadMemberAttempt(projectId);
@@ -233,6 +233,8 @@ function ProjectMemberRequests({ projectId, direct, hasGit }: { projectId: strin
       const generation = ++listGeneration.current;
       if (result.kind === 'loaded') {
         setResult({ kind: 'loaded', members: [...result.members.filter(member => member.id !== accepted.id), accepted] });
+      } else if (recoveryOnly) {
+        setResult({ kind: 'loaded', members: [accepted] });
       } else {
         void listProjectMembers(projectId).then(({ members }) => {
           if (mounted.current && generation === listGeneration.current) setResult({ kind: 'loaded', members });
@@ -261,7 +263,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit }: { projectId: strin
   return (
     <section aria-label="Project member requests">
       <h4>Project member requests</h4>
-      {direct && (hasGit || submission.kind === 'uncertain' || submission.kind === 'submitting') && (
+      {direct && (!recoveryOnly || submission.kind === 'uncertain' || submission.kind === 'submitting') && (hasGit || submission.kind === 'uncertain' || submission.kind === 'submitting') && (
         <fieldset role="radiogroup" disabled={submission.kind === 'submitting' || submission.kind === 'uncertain' || submission.kind === 'storage-error'}>
           <legend>Workspace for this member</legend>
           <label><input type="radio" name="project-member-workspace" checked={workspace === 'managed_worktree'} onChange={() => setWorkspace('managed_worktree')} />Managed worktree</label>
@@ -269,9 +271,9 @@ function ProjectMemberRequests({ projectId, direct, hasGit }: { projectId: strin
           <p>Using this checkout shares changes with other writers; Phoenix does not own the checkout.</p>
         </fieldset>
       )}
-      <button type="button" className="btn-secondary" disabled={(result.kind !== 'loaded' && submission.kind !== 'uncertain') || submission.kind === 'submitting' || submission.kind === 'storage-error'} onClick={() => void submit()}>
+      {(!recoveryOnly || submission.kind === 'uncertain' || submission.kind === 'submitting') && <button type="button" className="btn-secondary" disabled={(result.kind !== 'loaded' && submission.kind !== 'uncertain') || submission.kind === 'submitting' || submission.kind === 'storage-error'} onClick={() => void submit()}>
         Request Project member
-      </button>
+      </button>}
       {result.kind === 'loading' && <p role="status">Loading Project member requests…</p>}
       {submission.kind === 'submitting' && <p role="status">Submitting Project member request…</p>}
       {result.kind === 'error' && <p role="alert" className="new-conv-error">{result.message}</p>}
@@ -315,7 +317,13 @@ function SavedProjectBlueprint({ id, direct, onArchived }: { id: string; direct:
     return () => controller.abort();
   }, [id]);
   if (result.kind === 'loading') return <p role="status">Loading Project blueprint…</p>;
-  if (result.kind === 'error') return <p role="alert" className="new-conv-error">{result.message}</p>;
+  if (result.kind === 'error') {
+    const stored = loadMemberAttempt(id);
+    return <>
+      <p role="alert" className="new-conv-error">{result.message}</p>
+      {stored.kind !== 'idle' && <ProjectMemberRequests key={id} projectId={id} direct={direct} hasGit recoveryOnly />}
+    </>;
+  }
   const { blueprint } = result;
   async function confirmArchive() {
     if (archive?.kind === 'pending') return;

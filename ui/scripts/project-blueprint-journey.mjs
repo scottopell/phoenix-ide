@@ -855,6 +855,15 @@ try {
 
   if (abortedArchiveAttempt) {
     const { tab, body } = abortedArchiveAttempt;
+    await tab.goto('/new');
+    const [archivedReentry] = await Promise.all([
+      tab.waitForResponse(response => matches(response, 'GET', projectPath)),
+      tab.goto(savedURL.href),
+    ]);
+    assert.equal(archivedReentry.status(), 404, 'same-tab reentry cannot load the archived blueprint');
+    await requestMemberButton(tab).waitFor();
+    const members = memberRegion(tab).getByRole('list', { name: 'Accepted Project member requests', exact: true });
+    assert.equal(await members.count(), 0, 'archived reentry does not render a saved member list');
     const retry = await submitMember(tab);
     assert.ok(isDeepStrictEqual(retry.request().postDataJSON(), body),
       'the uncertain retry submits the same direct attempt on the same Project');
@@ -862,19 +871,8 @@ try {
     const refusal = await retry.json();
     assert.ok(refusal.notAccepted === true, 'the server proves the uncertain attempt has no accepted job');
 
-    const managedChoice = workspaceRadio(tab, 'Managed worktree');
-    const previousRequests = new Set(memberCreationPosts);
-    await managedChoice.check();
-    const fresh = await submitMember(tab);
-    assert.equal(fresh.status(), 404, 'the fresh managed attempt is also refused after archive');
-    assert.ok((await fresh.json()).notAccepted === true, 'the fresh attempt has no accepted job');
-    const freshBody = fresh.request().postDataJSON();
-    assert.ok(typeof freshBody?.requestId === 'string' && uuid.test(freshBody.requestId)
-      && !previousRequests.has(freshBody.requestId)
-      && isDeepStrictEqual(freshBody, { requestId: freshBody.requestId }),
-    'definitive replay refusal unlocks the radio and allocates a fresh ID with the new choice');
-    assert.equal(await memberRegion(tab).locator('[data-member-id]').count(), 3,
-      'the uncertain retry and fresh refusal did not add members');
+    await requestMemberButton(tab).waitFor({ state: 'hidden' });
+    assert.equal(await members.count(), 0, 'resolved archived retry does not render a member list');
     await tab.close();
   }
 
