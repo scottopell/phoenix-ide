@@ -11,6 +11,7 @@
 
 use crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db_and_llm;
 use crate::api::AppState;
+use crate::coordinator_extensions::tests::wait_for_named_turn;
 use axum::{
     body::{to_bytes, Body},
     extract::{ConnectInfo, Query, State},
@@ -337,8 +338,7 @@ async fn send(
 
 /// POST the owner chat route on `transcript` and wait for the turn to settle.
 async fn owner_chat(state: &AppState, transcript: &str, text: &str) -> String {
-    use crate::runtime::SseEvent;
-    let mut events = state.runtime.subscribe(transcript).await.unwrap();
+    let events = state.runtime.subscribe(transcript).await.unwrap();
     let message_id = uuid::Uuid::new_v4().to_string();
     let (status, queued) = send(
         state,
@@ -354,31 +354,7 @@ async fn owner_chat(state: &AppState, transcript: &str, text: &str) -> String {
     .await;
     assert_eq!(status, StatusCode::OK, "{queued}");
     assert_eq!(queued["queued"], true, "{queued}");
-    let outcome = phoenix_time::timer::timeout(Duration::from_secs(30), async {
-        let mut requested = false;
-        loop {
-            match events.recv().await.unwrap() {
-                SseEvent::ConversationBecameTerminal { .. } => break,
-                SseEvent::StateChange { state, .. } => {
-                    if requested && matches!(state, crate::db::ConvState::Idle) {
-                        break;
-                    }
-                    requested |= matches!(
-                        state,
-                        crate::db::ConvState::LlmRequesting { .. }
-                            | crate::db::ConvState::SeededLlmRequesting { .. }
-                    );
-                }
-                _ => {}
-            }
-        }
-    })
-    .await;
-    assert!(
-        outcome.is_ok(),
-        "chat turn on {transcript} did not settle: {:?}",
-        state.db.get_conversation(transcript).await.unwrap().state
-    );
+    wait_for_named_turn(state, transcript, events).await;
     let qualified = format!("{transcript}:{message_id}");
     assert!(state
         .db
@@ -848,8 +824,7 @@ async fn check_named_chat_journey(anchor: &Path) {
         panic!("expected a continuation successor");
     };
     {
-        use crate::runtime::SseEvent;
-        let mut events = state.runtime.subscribe(&successor.id).await.unwrap();
+        let events = state.runtime.subscribe(&successor.id).await.unwrap();
         let (status, retried) = send(
             &state,
             "POST",
@@ -860,31 +835,7 @@ async fn check_named_chat_journey(anchor: &Path) {
         .await;
         assert_eq!(status, StatusCode::OK, "{retried}");
         assert_eq!(retried["status"], "already_exists");
-        let outcome = phoenix_time::timer::timeout(Duration::from_secs(30), async {
-            let mut requested = false;
-            loop {
-                match events.recv().await.unwrap() {
-                    SseEvent::ConversationBecameTerminal { .. } => break,
-                    SseEvent::StateChange { state, .. } => {
-                        if requested && matches!(state, crate::db::ConvState::Idle) {
-                            break;
-                        }
-                        requested |= matches!(
-                            state,
-                            crate::db::ConvState::LlmRequesting { .. }
-                                | crate::db::ConvState::SeededLlmRequesting { .. }
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .await;
-        assert!(
-            outcome.is_ok(),
-            "the continuation opening did not settle: {:?}",
-            db.get_conversation(&successor.id).await.unwrap().state
-        );
+        wait_for_named_turn(&state, &successor.id, events).await;
     }
     assert_eq!(
         model.tool_calls.load(Ordering::Relaxed),
@@ -984,7 +935,7 @@ async fn check_named_chat_journey(anchor: &Path) {
         .await
         .is_err());
     assert!(reader
-        .resolve_message_target(&format!("@conv:{}", product))
+        .resolve_message_target(&format!("@conv:{product}"))
         .await
         .is_err());
     assert!(reader
