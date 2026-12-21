@@ -2299,18 +2299,79 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     let original_destination = fresh_destination.with_extension("original-project-workspace");
     std::fs::rename(&fresh_destination, &original_destination).unwrap();
     std::fs::create_dir(&fresh_destination).unwrap();
-    assert!(
-        crate::runtime::creation_worker::start_direct_project_member(
-            &resumed.runtime,
-            &project,
-            &fresh_request
-        )
+    let substituted = crate::runtime::creation_worker::start_direct_project_member(
+        &resumed.runtime,
+        &project,
+        &fresh_request,
+    )
+    .await;
+    assert!(match substituted {
+        Err(_) => true,
+        Ok((id, wake)) => id == fresh_id && wake.is_err(),
+    });
+    assert!(resumed
+        .runtime
+        .wake_private_direct_project(&fresh_id, &fresh_request)
         .await
-        .is_err()
-    );
+        .is_err());
     assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     std::fs::remove_dir(&fresh_destination).unwrap();
     std::fs::rename(&original_destination, &fresh_destination).unwrap();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    resumed
+        .runtime
+        .private_project_test_materialization_barrier(&fresh_id, barrier.clone())
+        .await;
+    let cancelled_start = {
+        let runtime = resumed.runtime.clone();
+        let project = project.clone();
+        let request = fresh_request.clone();
+        tokio::spawn(async move {
+            crate::runtime::creation_worker::start_direct_project_member(
+                &runtime, &project, &request,
+            )
+            .await
+        })
+    };
+    barrier.wait().await;
+    let mut materialization = resumed
+        .runtime
+        .private_project_test_materialization_result(&fresh_id)
+        .await;
+    cancelled_start.abort();
+    assert!(cancelled_start.await.unwrap_err().is_cancelled());
+    let overlapping_retry = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        resumed
+            .runtime
+            .wake_private_direct_project(&fresh_id, &fresh_request),
+    )
+    .await
+    .expect("overlapping admission must return without joining the cancelled owner");
+    assert!(overlapping_retry
+        .unwrap_err()
+        .contains("in progress; retry"));
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    barrier.wait().await;
+    let cancelled_handle =
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                if let Some(result) = materialization.borrow_and_update().clone() {
+                    break result.unwrap();
+                }
+                materialization.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        cancelled_handle.event_tx.closed(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
     let (first, second) = phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
         tokio::join!(
             crate::runtime::creation_worker::start_direct_project_member(
@@ -2382,6 +2443,64 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         crate::runtime::SteeringWakeOutcome::NothingToDrain
     );
     assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let queue_before = reopened_before_wake
+        .get_steering_queue(&fresh_id)
+        .await
+        .unwrap();
+    let rejected_entry = crate::state_machine::event::SteerEntry {
+        origin: InputOrigin::UserApi,
+        text: "transactional rejection".into(),
+        llm_text: None,
+        images: Vec::new(),
+        files: Vec::new(),
+        message_id: "forbidden-project-steering".into(),
+        user_agent: None,
+        skill_invocation: None,
+    };
+    assert!(reopened_before_wake
+        .append_steering_entry(&fresh_id, &rejected_entry, "forbidden-project-steering")
+        .await
+        .is_err());
+    let queue_after = reopened_before_wake
+        .get_steering_queue(&fresh_id)
+        .await
+        .unwrap();
+    assert_eq!(queue_before.len(), queue_after.len());
+    assert!(!queue_after
+        .iter()
+        .any(|entry| entry.message_id == rejected_entry.message_id));
+
+    let ordinary_chat = crate::send_chat_service::SendChatApplicationService::new(
+        resumed.db.clone(),
+        resumed.runtime.clone(),
+    );
+    let rejected = ordinary_chat
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: fresh_id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "ordinary input must not be accepted".into(),
+            message_id: "forbidden-ordinary-input".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::ExpandReferences,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        crate::send_chat_service::SendChatOutcome::Rejected {
+            code: "project_private_admission",
+            ..
+        }
+    ));
+    assert!(!reopened_before_wake
+        .get_messages(&fresh_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.message_id == "forbidden-ordinary-input"));
+
     std::fs::rename(&fresh_destination, &original_destination).unwrap();
     std::fs::create_dir(&fresh_destination).unwrap();
     assert!(resumed.runtime.get_or_create(&fresh_id).await.is_err());
@@ -2404,6 +2523,17 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
         .await
         .unwrap();
+    let (replayed_id, replayed_wake) =
+        crate::runtime::creation_worker::start_direct_project_member(
+            &resumed.runtime,
+            &project,
+            &fresh_request,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed_id, fresh_id);
+    assert!(replayed_wake.is_ok());
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let messages = reopened_before_wake.get_messages(&fresh_id).await.unwrap();
     assert_eq!(
         messages

@@ -3803,10 +3803,11 @@ impl ToolRegistryExecutor {
 impl ToolExecutor for ToolRegistryExecutor {
     fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
         match &self.policy {
-            ToolExecutionPolicy::NoTools => crate::tools::ForegroundExecution::Serial,
             ToolExecutionPolicy::Registry(executor) => executor.foreground_execution(name),
             // Named tools may have external side effects. Preserve call order.
-            ToolExecutionPolicy::Named(_) => crate::tools::ForegroundExecution::Serial,
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
+                crate::tools::ForegroundExecution::Serial
+            }
         }
     }
 
@@ -3838,9 +3839,10 @@ impl ToolExecutor for ToolRegistryExecutor {
 
     fn clearable_tool_names(&self) -> std::collections::HashSet<String> {
         match &self.policy {
-            ToolExecutionPolicy::NoTools => std::collections::HashSet::new(),
             ToolExecutionPolicy::Registry(executor) => executor.clearable_tool_names(),
-            ToolExecutionPolicy::Named(_) => std::collections::HashSet::new(),
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
+                std::collections::HashSet::new()
+            }
         }
     }
 
@@ -3848,17 +3850,15 @@ impl ToolExecutor for ToolRegistryExecutor {
         &self,
     ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
         match &self.policy {
-            ToolExecutionPolicy::NoTools => None,
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_skill_catalog(),
-            ToolExecutionPolicy::Named(_) => None,
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
     }
 
     fn coordinator_extension_prompt(&self) -> Option<String> {
         match &self.policy {
-            ToolExecutionPolicy::NoTools => None,
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_extension_prompt(),
-            ToolExecutionPolicy::Named(_) => None,
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
     }
 

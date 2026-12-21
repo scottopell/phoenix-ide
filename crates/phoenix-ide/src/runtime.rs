@@ -1021,20 +1021,31 @@ impl LiveConversationState {
     }
 }
 
-/// Handle to interact with a running conversation
-struct PrivateProjectHandoff(Option<Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>>);
+enum PrivateProjectGate {
+    Pending(oneshot::Sender<()>),
+    HandedOff,
+    Abandoned,
+}
+
+type SharedPrivateProjectGate = Arc<std::sync::Mutex<PrivateProjectGate>>;
+
+struct PrivateProjectHandoff(Option<SharedPrivateProjectGate>);
 
 impl PrivateProjectHandoff {
     fn release(&mut self) -> Result<(), String> {
         if let Some(gate) = self.0.take() {
-            if let Some(sender) = gate
-                .lock()
-                .map_err(|_| "Project handoff lock poisoned")?
-                .take()
-            {
-                sender
-                    .send(())
-                    .map_err(|_| "Project executor stopped before handoff")?;
+            let mut state = gate.lock().map_err(|_| "Project handoff lock poisoned")?;
+            match std::mem::replace(&mut *state, PrivateProjectGate::Abandoned) {
+                PrivateProjectGate::Pending(sender) => {
+                    sender
+                        .send(())
+                        .map_err(|()| "Project executor stopped before handoff")?;
+                    *state = PrivateProjectGate::HandedOff;
+                }
+                PrivateProjectGate::HandedOff => *state = PrivateProjectGate::HandedOff,
+                PrivateProjectGate::Abandoned => {
+                    return Err("Project executor handoff was abandoned; retry".into())
+                }
             }
         }
         Ok(())
@@ -1044,13 +1055,43 @@ impl PrivateProjectHandoff {
 impl Drop for PrivateProjectHandoff {
     fn drop(&mut self) {
         if let Some(gate) = self.0.take() {
-            if let Ok(mut sender) = gate.lock() {
-                sender.take();
+            if let Ok(mut state) = gate.lock() {
+                if matches!(*state, PrivateProjectGate::Pending(_)) {
+                    *state = PrivateProjectGate::Abandoned;
+                }
             }
         }
     }
 }
 
+fn require_reusable_project_gate(gate: Option<&SharedPrivateProjectGate>) -> Result<(), String> {
+    if let Some(gate) = gate {
+        let state = gate.lock().map_err(|_| "Project handoff lock poisoned")?;
+        if !matches!(*state, PrivateProjectGate::HandedOff) {
+            return Err("Project runtime admission is retiring or in progress; retry".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn private_project_gate_is_reusable_only_after_handoff() {
+    let (sender, mut receiver) = oneshot::channel();
+    let gate = Arc::new(std::sync::Mutex::new(PrivateProjectGate::Pending(sender)));
+    assert!(require_reusable_project_gate(Some(&gate)).is_err());
+    let mut handoff = PrivateProjectHandoff(Some(gate.clone()));
+    handoff.release().unwrap();
+    assert_eq!(receiver.try_recv(), Ok(()));
+    assert!(require_reusable_project_gate(Some(&gate)).is_ok());
+
+    let (sender, _receiver) = oneshot::channel();
+    let abandoned = Arc::new(std::sync::Mutex::new(PrivateProjectGate::Pending(sender)));
+    drop(PrivateProjectHandoff(Some(abandoned.clone())));
+    assert!(require_reusable_project_gate(Some(&abandoned)).is_err());
+}
+
+/// Handle to interact with a running conversation
 #[derive(Clone)]
 pub struct ConversationHandle {
     pub event_tx: ConversationEventSender,
@@ -1073,7 +1114,7 @@ pub struct ConversationHandle {
     /// check even across cheap clones.
     identity: Arc<()>,
     private_project_request: Option<String>,
-    private_project_gate: Option<Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>>,
+    private_project_gate: Option<SharedPrivateProjectGate>,
     /// Live-state observer. The executor writes to the paired sender on every
     /// state transition; readers call `state_rx.borrow().phase` to get the current
     /// executor state without acquiring the `runtimes` lock or touching the DB.
@@ -6329,7 +6370,8 @@ impl RuntimeManager {
                 .map_err(|error| error.to_string())?;
             Box::pin(self.get_or_create(&parent_id)).await?;
         }
-        self.get_or_create_inner(conversation_id, false, None).await
+        self.get_or_create_inner(conversation_id, false, None, None)
+            .await
     }
 
     async fn get_or_create_continuation_maintenance(
@@ -6350,7 +6392,8 @@ impl RuntimeManager {
             self.evict_runtime(conversation_id, EvictionReason::RecoveryReconciliation)
                 .await;
         }
-        self.get_or_create_inner(conversation_id, true, None).await
+        self.get_or_create_inner(conversation_id, true, None, None)
+            .await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6359,12 +6402,13 @@ impl RuntimeManager {
         conversation_id: &str,
         exhausted_maintenance: bool,
         project_request: Option<String>,
+        private_cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ConversationHandle, String> {
         match project_request.as_deref() {
             #[cfg(unix)]
             Some(request_id) => {
                 self.verify_private_project(conversation_id, request_id)
-                    .await?
+                    .await?;
             }
             #[cfg(not(unix))]
             Some(_) => return Err("private Project admission is unavailable".into()),
@@ -6374,6 +6418,7 @@ impl RuntimeManager {
             if handle.private_project_request != project_request {
                 return Err("incompatible cached runtime admission".into());
             }
+            require_reusable_project_gate(handle.private_project_gate.as_ref())?;
             return Ok(handle);
         }
 
@@ -6382,6 +6427,9 @@ impl RuntimeManager {
             if let Some(slot) = creations.get(conversation_id) {
                 if slot.project_request != project_request {
                     return Err("incompatible runtime admission is in progress".into());
+                }
+                if project_request.is_some() {
+                    return Err("Project runtime admission is in progress; retry".into());
                 }
                 (slot.result_tx.subscribe(), false)
             } else {
@@ -6424,6 +6472,7 @@ impl RuntimeManager {
                             }
                             None => RuntimeMaterializationAdmission::Ordinary,
                         },
+                        private_cancellation,
                     ))
                     .instrument(span.clone())
                     .await;
@@ -6986,6 +7035,7 @@ impl RuntimeManager {
         conversation_id: &str,
         exhausted_maintenance: bool,
         admission: RuntimeMaterializationAdmission,
+        private_cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ConversationHandle, String> {
         #[cfg(unix)]
         let private_project_request = match &admission {
@@ -6994,7 +7044,9 @@ impl RuntimeManager {
                     .await?;
                 Some(request_id.clone())
             }
-            _ => None,
+            RuntimeMaterializationAdmission::Ordinary => None,
+            #[cfg(test)]
+            RuntimeMaterializationAdmission::PublishedProjectQualification { .. } => None,
         };
         #[cfg(not(unix))]
         let private_project_request: Option<String> = None;
@@ -7030,6 +7082,7 @@ impl RuntimeManager {
             if handle.private_project_request != private_project_request {
                 return Err("incompatible cached runtime admission".into());
             }
+            require_reusable_project_gate(handle.private_project_gate.as_ref())?;
             return Ok(handle);
         }
 
@@ -7927,7 +7980,12 @@ impl RuntimeManager {
         let cleanup_identity = identity.clone();
         let (private_project_gate, private_project_gate_rx) = if private_project_request.is_some() {
             let (tx, rx) = oneshot::channel();
-            (Some(Arc::new(std::sync::Mutex::new(Some(tx)))), Some(rx))
+            (
+                Some(Arc::new(std::sync::Mutex::new(
+                    PrivateProjectGate::Pending(tx),
+                ))),
+                Some(rx),
+            )
         } else {
             (None, None)
         };
@@ -7976,6 +8034,7 @@ impl RuntimeManager {
                     if existing.private_project_request != private_project_request {
                         return Err("incompatible runtime admission during publication".into());
                     }
+                    require_reusable_project_gate(existing.private_project_gate.as_ref())?;
                     let existing = existing.clone();
                     reservations.remove(conversation_id);
                     return Ok(existing);
@@ -8020,7 +8079,13 @@ impl RuntimeManager {
         tokio::spawn(async move {
             let _sub_agent_retirement = sub_agent_retirement;
             if let Some(gate) = private_project_gate_rx {
-                if gate.await.is_err() {
+                let cancelled = private_cancellation.expect("private Project cancellation owner");
+                let admitted = tokio::select! {
+                    biased;
+                    () = cancelled.cancelled() => false,
+                    result = gate => result.is_ok(),
+                };
+                if !admitted {
                     let mut runtimes = manager_for_cleanup.runtimes.write().await;
                     if runtimes
                         .get(&conv_id)
@@ -8516,6 +8581,7 @@ impl RuntimeManager {
                     cancellation,
                     finished: finished_tx,
                 },
+                None,
             )),
         )
         .await;
@@ -8605,12 +8671,20 @@ impl RuntimeManager {
             }
             return Ok(SteeringWakeOutcome::NothingToDrain);
         }
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let cancellation_guard = cancellation.clone().drop_guard();
         let handle = self
-            .get_or_create_inner(conversation_id, false, Some(request_id.to_owned()))
+            .get_or_create_inner(
+                conversation_id,
+                false,
+                Some(request_id.to_owned()),
+                Some(cancellation),
+            )
             .await?;
         let mut handoff = PrivateProjectHandoff(handle.private_project_gate.clone());
         self.verify_private_project(conversation_id, request_id)
             .await?;
+        cancellation_guard.disarm();
         handoff.release()?;
         deposit_turn_trigger(&handle);
         let AcknowledgedEventOutcome::SteeringWake(outcome) = self
@@ -9158,11 +9232,38 @@ impl RuntimeManager {
     /// about to be deleted would be wasted work (the executor would
     /// observe the row gone seconds later).
     pub async fn try_get_handle(&self, conversation_id: &str) -> Option<ConversationHandle> {
+        self.require_ordinary_runtime(conversation_id).await.ok()?;
         let runtimes = self.runtimes.read().await;
         runtimes
             .get(conversation_id)
             .filter(|handle| handle.private_project_request.is_none())
             .cloned()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn private_project_test_materialization_barrier(
+        &self,
+        conversation_id: &str,
+        barrier: Arc<tokio::sync::Barrier>,
+    ) {
+        self.runtime_materialization_barriers
+            .lock()
+            .await
+            .insert(conversation_id.to_owned(), barrier);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn private_project_test_materialization_result(
+        &self,
+        conversation_id: &str,
+    ) -> watch::Receiver<Option<RuntimeMaterializationResult>> {
+        self.runtime_creations
+            .lock()
+            .await
+            .get(conversation_id)
+            .unwrap()
+            .result_tx
+            .subscribe()
     }
 
     #[cfg(all(test, unix))]

@@ -113,6 +113,14 @@ pub(crate) fn channel(
 }
 
 impl ConversationEventSender {
+    #[cfg(test)]
+    pub async fn closed(&self) {
+        match &self.0 {
+            EventDestination::Runtime { ordinary, .. }
+            | EventDestination::TestReceiver(ordinary) => ordinary.closed().await,
+        }
+    }
+
     pub fn try_send(&self, event: Event) -> Result<(), Box<mpsc::error::TrySendError<Event>>> {
         let result = match &self.0 {
             EventDestination::Runtime {
