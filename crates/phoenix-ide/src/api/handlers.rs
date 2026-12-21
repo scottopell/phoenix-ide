@@ -6620,11 +6620,18 @@ pub(super) async fn require_ordinary_mutation_admission(
         .await
         .map_err(map_admission_db_error)?;
     map_ordinary_mutation_admission(&admission, operation)?;
-    state
+    if state
         .runtime
-        .require_ordinary_runtime(id)
+        .db()
+        .conversation_has_project_mapping(id)
         .await
-        .map_err(|_| AppError::BadRequest(format!("Conversation is unavailable for {operation}")))
+        .map_err(map_admission_db_error)?
+    {
+        return Err(AppError::BadRequest(format!(
+            "Conversation is unavailable for {operation}"
+        )));
+    }
+    Ok(())
 }
 
 async fn admit_model_change(state: &AppState, id: &str) -> Result<(), AppError> {

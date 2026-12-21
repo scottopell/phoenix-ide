@@ -8087,11 +8087,13 @@ impl RuntimeManager {
                 };
                 if !admitted {
                     let mut runtimes = manager_for_cleanup.runtimes.write().await;
+                    let mut reservations = manager_for_cleanup.evicted_broadcasters.write().await;
                     if runtimes
                         .get(&conv_id)
                         .is_some_and(|h| Arc::ptr_eq(&h.identity, &cleanup_identity))
                     {
-                        runtimes.remove(&conv_id);
+                        let handle = runtimes.remove(&conv_id).expect("checked runtime identity");
+                        reservations.insert(conv_id.clone(), handle.broadcast_tx);
                     }
                     return;
                 }

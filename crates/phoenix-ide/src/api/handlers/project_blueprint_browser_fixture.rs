@@ -2322,7 +2322,9 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .runtime
         .private_project_test_materialization_barrier(&fresh_id, barrier.clone())
         .await;
-    let cancelled_start = {
+    let subscribed_broadcaster = resumed.runtime.conversation_broadcaster(&fresh_id).await;
+    let _subscriber = subscribed_broadcaster.subscribe();
+    let mut cancelled_start = {
         let runtime = resumed.runtime.clone();
         let project = project.clone();
         let request = fresh_request.clone();
@@ -2333,7 +2335,18 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
             .await
         })
     };
-    barrier.wait().await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! {
+            _ = barrier.wait() => {},
+            result = &mut cancelled_start => match result {
+                Ok(Ok((_id, wake))) => panic!("admission ended before barrier: wake failed={}", wake.is_err()),
+                Ok(Err(error)) => panic!("admission failed before barrier: {error}"),
+                Err(error) => panic!("admission task failed before barrier: {error}"),
+            },
+        }
+    })
+    .await
+    .expect("admission did not reach materialization barrier");
     let mut materialization = resumed
         .runtime
         .private_project_test_materialization_result(&fresh_id)
@@ -2352,7 +2365,9 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .unwrap_err()
         .contains("in progress; retry"));
     assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    barrier.wait().await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), barrier.wait())
+        .await
+        .expect("cancelled materialization did not reach release barrier");
     let cancelled_handle =
         phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
             loop {
@@ -2388,6 +2403,12 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     })
     .await
     .unwrap();
+    let retry_broadcaster = resumed.runtime.conversation_broadcaster(&fresh_id).await;
+    assert_eq!(
+        subscribed_broadcaster.stream_incarnation(),
+        retry_broadcaster.stream_incarnation()
+    );
+    assert_eq!(retry_broadcaster.receiver_count(), 1);
     for result in [first, second] {
         let (id, wake) = result.unwrap();
         assert_eq!(id, fresh_id);
@@ -2448,7 +2469,7 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .await
         .unwrap();
     let rejected_entry = crate::state_machine::event::SteerEntry {
-        origin: InputOrigin::UserApi,
+        origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
         text: "transactional rejection".into(),
         llm_text: None,
         images: Vec::new(),
@@ -2469,6 +2490,55 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     assert!(!queue_after
         .iter()
         .any(|entry| entry.message_id == rejected_entry.message_id));
+
+    let submitted = phoenix_core::domain::sm_event::SubmittedDirectTurnIdentity {
+        origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+        text: "transactional turn rejection".into(),
+        images: Vec::new(),
+        files: Vec::new(),
+        message_id: "forbidden-project-turn".into(),
+        user_agent: None,
+        skill_invocation: None,
+        expansion_policy:
+            phoenix_core::domain::sm_event::SubmittedDirectTurnExpansionPolicy::ExpandReferences,
+    };
+    let payload = phoenix_core::domain::sm_event::PreparedDirectTurnPayload::from_parts(
+        submitted.clone(),
+        phoenix_core::domain::sm_event::PreparedDirectTurnDelivery {
+            text: submitted.text.clone(),
+            llm_text: None,
+            images: Vec::new(),
+            files: Vec::new(),
+            user_agent: None,
+            skill_invocation: None,
+        },
+    );
+    let authority = phoenix_workflow::ConversationAuthority(fresh_id.clone());
+    let client_key = phoenix_workflow::ClientTurnKey::new(submitted.message_id.clone()).unwrap();
+    let repo = reopened_before_wake.workflow_repository();
+    let acceptance = repo
+        .accept_authoritative_turn(&phoenix_db::workflow::AcceptAuthoritativeTurn {
+            client_key: client_key.clone(),
+            prepared: phoenix_workflow::PreparedTurn::from_exact_payload(
+                &authority,
+                payload.to_exact_bytes().unwrap(),
+            ),
+            disposition: phoenix_workflow::AcceptedDisposition::Runtime,
+            accepted_at: phoenix_workflow::Timestamp(1),
+        })
+        .await
+        .established()
+        .expect("turn rejection must be classified");
+    assert!(matches!(
+        acceptance,
+        Err(phoenix_db::DbError::ProductCreationClaimLost)
+    ));
+    assert!(matches!(
+        repo.lookup_scoped_direct_turn_replay(&authority, &client_key, &submitted)
+            .await
+            .unwrap(),
+        phoenix_db::workflow::ScopedDirectTurnReplayLookup::Missing
+    ));
 
     let ordinary_chat = crate::send_chat_service::SendChatApplicationService::new(
         resumed.db.clone(),
