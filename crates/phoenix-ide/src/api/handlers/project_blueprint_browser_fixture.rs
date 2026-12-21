@@ -2098,17 +2098,13 @@ fn project_fixture_router(
 async fn unowned_project_member_publishes_exchange_and_reopens() {
     use phoenix_core::domain::product_creation::ProductCreationWorkspace;
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
-    #[cfg(target_os = "linux")]
     let temp = tempfile::tempdir().unwrap();
-    #[cfg(target_os = "linux")]
     let root = std::fs::canonicalize(temp.path()).unwrap();
-    #[cfg(target_os = "linux")]
     let (checkout, shared, parent) = (
         root.join("checkout"),
         root.join("shared"),
         root.join("composition"),
     );
-    #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::create_dir(&checkout).unwrap();
@@ -2118,15 +2114,6 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
             .create(&parent)
             .unwrap();
     }
-    #[cfg(target_os = "macos")]
-    let fixture = phoenix_db::MacProjectFixture::create().unwrap();
-    #[cfg(target_os = "macos")]
-    let (root, checkout, shared, parent) = (
-        fixture.common().to_owned(),
-        fixture.checkout().to_owned(),
-        fixture.shared().to_owned(),
-        fixture.parent().to_owned(),
-    );
     assert!(phoenix_core::git::test_command(&[])
         .args(["init", "-q"])
         .arg(&checkout)
@@ -2163,7 +2150,9 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     }
     #[cfg(target_os = "macos")]
     {
-        fixture.attach(&mut db);
+        db = db
+            .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+            .unwrap();
     }
     let project = uuid::Uuid::new_v4().to_string();
     let request = uuid::Uuid::new_v4().to_string();
@@ -2231,11 +2220,9 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     #[cfg(target_os = "linux")]
     let db = db.with_qualification_composition_parent(&parent).unwrap();
     #[cfg(target_os = "macos")]
-    let db = {
-        let mut db = db;
-        fixture.attach(&mut db);
-        db
-    };
+    let db = db
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
     assert_eq!(
         db.read_prepared_project_workspace(&request, &claimed.claim)
             .await
@@ -2511,11 +2498,39 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .with_qualification_composition_parent(&parent)
         .unwrap();
     #[cfg(target_os = "macos")]
-    let reopened = {
-        let mut reopened = reopened;
-        fixture.attach(&mut reopened);
-        reopened
-    };
+    {
+        let saved_parent = root.join("composition-before-reattach");
+        std::fs::rename(&parent, &saved_parent).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(
+            &parent,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+        let workspace = std::path::Path::new(&destination);
+        let saved_workspace = saved_parent.join(workspace.file_name().unwrap());
+        std::fs::rename(&saved_workspace, workspace).unwrap();
+        let replaced = reopened
+            .clone()
+            .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+            .unwrap();
+        let error = replaced
+            .verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("workspace directory changed"),
+            "{error}"
+        );
+        drop(replaced);
+        std::fs::rename(workspace, &saved_workspace).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        std::fs::rename(&saved_parent, &parent).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    let reopened = reopened
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
     assert_eq!(
         reopened
             .verify_published_project_workspace_for_qualification(&request)
@@ -2523,6 +2538,51 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
             .unwrap(),
         destination
     );
+    #[cfg(target_os = "macos")]
+    {
+        let saved_shared = root.join("shared-saved");
+        std::fs::rename(&shared, &saved_shared).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let error = reopened
+            .verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("workspace mapping changed"),
+            "{error}"
+        );
+        std::fs::remove_dir(&shared).unwrap();
+        std::fs::rename(&saved_shared, &shared).unwrap();
+        let saved_parent = root.join("composition-saved");
+        std::fs::rename(&parent, &saved_parent).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(
+            &parent,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+        let workspace = std::path::Path::new(&destination);
+        let saved_workspace = saved_parent.join(workspace.file_name().unwrap());
+        std::fs::rename(&saved_workspace, workspace).unwrap();
+        let error = reopened
+            .verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("external parent changed"),
+            "{error}"
+        );
+        std::fs::rename(workspace, &saved_workspace).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        std::fs::rename(&saved_parent, &parent).unwrap();
+        assert_eq!(
+            reopened
+                .verify_published_project_workspace_for_qualification(&request)
+                .await
+                .unwrap(),
+            destination
+        );
+    }
     let job = reopened
         .get_product_creation_job(&request)
         .await
