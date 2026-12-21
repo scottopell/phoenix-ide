@@ -257,7 +257,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit, knownMembers, recove
       }
     }).finally(() => { if (timeout !== undefined) window.clearTimeout(timeout); });
     return () => { if (timeout !== undefined) window.clearTimeout(timeout); controller.abort(); };
-  }, [projectId]);
+  }, [projectId, knownMembers]);
 
   async function submit() {
     if ((result.kind !== 'loaded' && submission.kind !== 'uncertain') || inFlight.current || submission.kind === 'submitting' || submission.kind === 'storage-error') return;
