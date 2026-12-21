@@ -119,6 +119,7 @@ impl Database {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn unowned_verify(
         &self,
         request: &str,
@@ -282,6 +283,40 @@ impl Database {
         }
         Ok(())
     }
+    pub async fn prepare_direct_project_workspace(
+        &self,
+        claimed: &ClaimedProductCreationJob,
+    ) -> DbResult<String> {
+        let authority = self.external_composition_parent.as_ref().ok_or_else(|| {
+            DbError::Serialization("external parent authority unavailable".into())
+        })?;
+        let job = self
+            .get_product_creation_job(&claimed.job.request_id)
+            .await?
+            .ok_or_else(|| DbError::Serialization("Project job missing".into()))?;
+        if job.product_conversation_id != claimed.job.product_conversation_id {
+            return Err(DbError::Serialization(
+                "Project product identifier changed".into(),
+            ));
+        }
+        let id = uuid::Uuid::parse_str(job.product_conversation_id.as_str())
+            .map_err(|_| DbError::Serialization("invalid Project product identifier".into()))?;
+        let destination = authority.path.join(id.to_string());
+        let destination = destination
+            .to_str()
+            .ok_or_else(|| DbError::Serialization("non UTF-8 workspace destination".into()))?;
+        self.unowned_prepare(
+            &claimed.job.request_id,
+            &claimed.claim,
+            destination,
+            authority,
+        )
+        .await?;
+        self.read_prepared_project_workspace(&claimed.job.request_id, &claimed.claim)
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn prepare_unowned_project_for_qualification(
         &self,
         request: &str,
@@ -295,6 +330,7 @@ impl Database {
             .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn verify_unowned_project_for_qualification(
         &self,
         request: &str,
@@ -306,7 +342,7 @@ impl Database {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "test-support"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
