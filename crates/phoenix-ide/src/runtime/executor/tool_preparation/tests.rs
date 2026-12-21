@@ -120,7 +120,7 @@ async fn cancellation_while_read_held(mut runtime: TestRuntime, (entered, releas
     let storage = Arc::clone(&runtime.storage);
     let llm = Arc::clone(&runtime.llm_client);
     let (events, receiver) = mpsc::channel(8);
-    runtime.event_tx = events.clone();
+    runtime.event_tx = crate::runtime::executor::DetachedEventSender::new(events.clone());
     runtime.event_rx = receiver;
     let (state_tx, mut states) = watch::channel(runtime.state.clone());
     let task = tokio::spawn(runtime.with_state_watcher(state_tx).run());
@@ -622,7 +622,7 @@ async fn ordinary_live_catalog_wait_cannot_launch_after_cancellation() {
         .unwrap()
         .unwrap();
     let (events, receiver) = mpsc::channel(4);
-    runtime.event_tx = events.clone();
+    runtime.event_tx = crate::runtime::executor::DetachedEventSender::new(events.clone());
     runtime.event_rx = receiver;
     let (state_tx, mut states) = watch::channel(runtime.state.clone());
     let task = tokio::spawn(runtime.with_state_watcher(state_tx).run());
@@ -703,7 +703,7 @@ async fn required_read_failure_stops_the_owning_actor(read: RequiredRead) {
     let storage = Arc::clone(&runtime.storage);
     let llm = Arc::clone(&runtime.llm_client);
     let (events, receiver) = mpsc::channel(4);
-    runtime.event_tx = events.clone();
+    runtime.event_tx = crate::runtime::executor::DetachedEventSender::new(events.clone());
     runtime.event_rx = receiver;
     let mut task = tokio::spawn(runtime.run());
     events

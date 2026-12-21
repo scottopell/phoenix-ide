@@ -761,7 +761,7 @@ fn anthropic_beta_tokens(
 /// Emits `TokenChunk::Text` events via `chunk_tx` as text tokens arrive,
 /// then returns the fully assembled `LlmResponse`.
 #[allow(clippy::too_many_arguments)]
-pub async fn complete_streaming(
+pub(crate) async fn complete_streaming(
     spec: &ModelSpec,
     request_name: &super::models::RequestModelName,
     auth: &super::ResolvedAuth,
@@ -770,12 +770,12 @@ pub async fn complete_streaming(
     request_tags: &BTreeMap<String, String>,
     request: &LlmRequest,
     chunk_tx: &tokio::sync::mpsc::Sender<super::TokenChunk>,
+    stream_read_timeout: Duration,
 ) -> Result<LlmResponse, LlmError> {
-    use futures::StreamExt;
-
     let base_url = resolve_anthropic_url(base_url_override);
     let client = Client::builder()
         .timeout(Duration::from_mins(10))
+        .read_timeout(stream_read_timeout)
         .build()
         .map_err(|e| LlmError::network(format!("Failed to create HTTP client: {e}")))?;
 
@@ -848,8 +848,9 @@ pub async fn complete_streaming(
     let mut sse = super::sse::SseParser::new();
     let mut stream = response.bytes_stream();
 
-    'outer: while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| LlmError::network(format!("Stream error: {e}")))?;
+    'outer: while let Some(chunk) =
+        super::sse::next_sse_chunk(&mut stream, stream_read_timeout).await?
+    {
         let events = sse
             .push(&chunk)
             .map_err(|e| LlmError::invalid_response(format!("SSE stream rejected: {e}")))?;

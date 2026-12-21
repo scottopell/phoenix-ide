@@ -331,8 +331,10 @@ async fn stop_retires_live_siblings_while_sqlite_save_and_preparation_are_blocke
     let event = fixture.result(1).await;
     let held = fixture.hold_connections(0).await;
     let (acknowledged, _) = mpsc::channel(4);
-    let (events, _, inbox) =
-        crate::runtime::cancellation_inbox::channel(fixture.runtime.event_tx.clone(), acknowledged);
+    let (events, _, inbox) = crate::runtime::cancellation_inbox::channel(
+        fixture.runtime.event_tx.clone_for_detached_task(),
+        acknowledged,
+    );
     fixture.runtime = fixture.runtime.with_cancellation_input_receiver(inbox);
     let llm = Arc::clone(&fixture.runtime.llm_client);
     let mut publications = fixture.runtime.broadcast_tx.subscribe();

@@ -29,7 +29,7 @@ async fn register_actor(
     let (acknowledged_event_tx, acknowledged_event_rx) = mpsc::channel(32);
     let (event_tx, acknowledged_event_tx, cancellation_input_rx) =
         crate::runtime::cancellation_inbox::channel(
-            runtime.event_tx.clone(),
+            runtime.event_tx.clone_for_detached_task(),
             acknowledged_event_tx,
         );
     runtime = runtime.with_cancellation_input_receiver(cancellation_input_rx);

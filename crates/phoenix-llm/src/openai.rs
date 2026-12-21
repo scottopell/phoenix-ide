@@ -1640,7 +1640,6 @@ fn finalize_responses_stream(
 }
 
 /// Complete with streaming, emitting `TokenChunk::Text` events via `chunk_tx`.
-#[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 pub async fn complete_streaming(
     spec: &ModelSpec,
@@ -1653,6 +1652,37 @@ pub async fn complete_streaming(
     chunk_tx: &tokio::sync::mpsc::Sender<super::TokenChunk>,
     use_codex_backend: bool,
     ws_sessions: Option<&Arc<Mutex<CodexWsSessions>>>,
+) -> Result<LlmResponse, LlmError> {
+    complete_streaming_with_read_timeout(
+        spec,
+        request_name,
+        api_key,
+        base_url_override,
+        custom_headers,
+        request_tags,
+        request,
+        chunk_tx,
+        use_codex_backend,
+        ws_sessions,
+        super::sse::DEFAULT_SSE_STREAM_READ_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_streaming_with_read_timeout(
+    spec: &ModelSpec,
+    request_name: &RequestModelName,
+    api_key: &str,
+    base_url_override: Option<&str>,
+    custom_headers: &[(String, String)],
+    request_tags: &BTreeMap<String, String>,
+    request: &LlmRequest,
+    chunk_tx: &tokio::sync::mpsc::Sender<super::TokenChunk>,
+    use_codex_backend: bool,
+    ws_sessions: Option<&Arc<Mutex<CodexWsSessions>>>,
+    stream_read_timeout: Duration,
 ) -> Result<LlmResponse, LlmError> {
     tool_search::validate_mode(spec, request, use_codex_backend, base_url_override)?;
     validate_responses_replay(request, request_name.as_str())?;
@@ -1744,6 +1774,7 @@ pub async fn complete_streaming(
 
     let client = Client::builder()
         .timeout(Duration::from_mins(10))
+        .read_timeout(stream_read_timeout)
         .build()
         .map_err(|e| LlmError::network(format!("Failed to create HTTP client: {e}")))?;
 
@@ -1807,8 +1838,9 @@ pub async fn complete_streaming(
     let mut sse = super::sse::SseParser::new();
     let mut stream = response.bytes_stream();
 
-    'outer: while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| LlmError::network(format!("Stream error: {e}")))?;
+    'outer: while let Some(chunk) =
+        super::sse::next_sse_chunk(&mut stream, stream_read_timeout).await?
+    {
         let events = sse
             .push(&chunk)
             .map_err(|e| LlmError::invalid_response(format!("SSE stream rejected: {e}")))?;
@@ -3652,7 +3684,7 @@ pub async fn complete_chat(
 
 /// Complete using the `OpenAI` Chat Completions API (streaming).
 #[allow(clippy::too_many_arguments)]
-pub async fn complete_streaming_chat(
+pub(crate) async fn complete_streaming_chat(
     spec: &ModelSpec,
     request_name: &RequestModelName,
     api_key: &str,
@@ -3661,9 +3693,8 @@ pub async fn complete_streaming_chat(
     request_tags: &BTreeMap<String, String>,
     request: &LlmRequest,
     chunk_tx: &tokio::sync::mpsc::Sender<super::TokenChunk>,
+    stream_read_timeout: Duration,
 ) -> Result<LlmResponse, LlmError> {
-    use futures::StreamExt;
-
     validate_chat_replay(request, request_name.as_str())?;
     let url = resolve_chat_endpoint(base_url_override);
     let mut chat_request = streaming_chat_request(
@@ -3677,6 +3708,7 @@ pub async fn complete_streaming_chat(
 
     let client = Client::builder()
         .timeout(Duration::from_mins(10))
+        .read_timeout(stream_read_timeout)
         .build()
         .map_err(|e| LlmError::network(format!("Failed to create HTTP client: {e}")))?;
 
@@ -3716,8 +3748,9 @@ pub async fn complete_streaming_chat(
     let mut sse = super::sse::SseParser::new();
     let mut stream = response.bytes_stream();
 
-    'outer: while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| LlmError::network(format!("Stream error: {e}")))?;
+    'outer: while let Some(chunk) =
+        super::sse::next_sse_chunk(&mut stream, stream_read_timeout).await?
+    {
         let events = sse
             .push(&chunk)
             .map_err(|e| LlmError::invalid_response(format!("SSE stream rejected: {e}")))?;

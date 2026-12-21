@@ -1,0 +1,18 @@
+id: no-actor-self-event-send
+language: Rust
+severity: error
+message: |
+  Do not send directly on `self.event_tx` from the conversation actor task:
+  the actor is the sole consumer of `self.event_rx`, so awaiting a send on the
+  bounded inbox self-deadlocks whenever external traffic fills the channel.
+  Dispatch internal events directly in-process via `dispatch_internal_events`
+  or clone the sender into a detached spawned task via
+  `self.event_tx.clone_for_detached_task()`.
+note: "Prevents bounded-channel actor self-deadlocks in ConversationRuntime"
+rule:
+  any:
+    - pattern: self.event_tx.send($$$)
+    - pattern: self.event_tx.try_send($$$)
+files:
+  - "crates/phoenix-ide/src/runtime/executor.rs"
+  - "crates/phoenix-ide/src/runtime/executor/**/*.rs"

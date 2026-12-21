@@ -2976,6 +2976,22 @@ impl PendingSubAgentActivation {
     }
 }
 
+/// Wrapper around the actor's own bounded `mpsc::Sender<Event>` that only permits
+/// handing out clones to detached spawned tasks. Exposing no `.send()` method on
+/// `&self` makes awaiting a self-send on the actor task (which deadlocks whenever
+/// the 32-slot inbox is full) unrepresentable at compile time.
+pub(super) struct DetachedEventSender(mpsc::Sender<Event>);
+
+impl DetachedEventSender {
+    pub(super) const fn new(tx: mpsc::Sender<Event>) -> Self {
+        Self(tx)
+    }
+
+    pub(super) fn clone_for_detached_task(&self) -> mpsc::Sender<Event> {
+        self.0.clone()
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)] // independent runtime concerns; conversation lifecycle is ConvState
 pub struct ConversationRuntime<S, L, T>
 where
@@ -3046,7 +3062,7 @@ where
     /// Active PTY terminal sessions — passed to `ToolContext` for `read_terminal` tool.
     terminals: crate::terminal::ActiveTerminals,
     event_rx: mpsc::Receiver<Event>,
-    event_tx: mpsc::Sender<Event>,
+    event_tx: DetachedEventSender,
     acknowledged_event_rx: mpsc::Receiver<AcknowledgedRuntimeRequest>,
     actor_database: Option<crate::db::Database>,
     cancellation_input_rx: Option<mpsc::Receiver<super::cancellation_inbox::CancellationInput>>,
@@ -3407,7 +3423,7 @@ where
             llm_registry,
             terminals,
             event_rx,
-            event_tx,
+            event_tx: DetachedEventSender::new(event_tx),
             broadcast_tx,
             acknowledged_event_rx,
             actor_database: None,
@@ -5392,7 +5408,7 @@ where
                     Ok(false) => {}
                     Err(error) => {
                         self.sub_agent_result_buffer.push(current_event);
-                        let event_tx = self.event_tx.clone();
+                        let event_tx = self.event_tx.clone_for_detached_task();
                         tokio::spawn(async move {
                             phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
                             let _ = event_tx.send(Event::RetryBufferedSubAgentResults).await;
@@ -5540,7 +5556,7 @@ where
                             && self.sub_agent_result_is_pending(agent_id)
                     }) {
                         self.sub_agent_result_buffer.push(terminal_event.clone());
-                        let event_tx = self.event_tx.clone();
+                        let event_tx = self.event_tx.clone_for_detached_task();
                         tokio::spawn(async move {
                             phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
                             let _ = event_tx.send(Event::RetryBufferedSubAgentResults).await;
@@ -5549,7 +5565,7 @@ where
                             continue;
                         }
                     } else if matches!(terminal_event, Event::PersistedSubAgentBootstrap) {
-                        let event_tx = self.event_tx.clone();
+                        let event_tx = self.event_tx.clone_for_detached_task();
                         tokio::spawn(async move {
                             phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
                             let _ = event_tx.send(Event::PersistedSubAgentBootstrap).await;
@@ -13131,7 +13147,7 @@ where
             _ => None,
         };
         let storage = self.storage.clone();
-        let event_tx = self.event_tx.clone();
+        let event_tx = self.event_tx.clone_for_detached_task();
         let conv_id = self.context.conversation_id.clone();
         let root_conv_id = self.context.root_conversation_id.clone();
         let request_id = match &self.state {
@@ -18606,7 +18622,9 @@ mod authoritative_user_message_effect_tests {
             DirectTurnMaterializationEligibility::StaleAuthority,
             AuthoritativeUserMessageMaterialization::StaleAuthority,
         );
-        (rt.event_tx, rt.event_rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(8);
+        rt.event_tx = DetachedEventSender::new(tx);
+        rt.event_rx = rx;
         rt.context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
         rt.context.context_window = 1_000_000;
         rt.context.output_budget = 128_000;
@@ -19008,7 +19026,7 @@ mod authoritative_user_message_effect_tests {
                 storage.load_hydrated_prompt_snapshot(&conv).await.unwrap(),
             ));
             let (tx, rx) = mpsc::channel(16);
-            rt.event_tx = tx;
+            rt.event_tx = DetachedEventSender::new(tx);
             rt.event_rx = rx;
             rt.execute_effect(Effect::RequestLlm).await.unwrap();
             rt.llm_task_handle.take().unwrap().await.unwrap();
@@ -19096,7 +19114,7 @@ mod authoritative_user_message_effect_tests {
             .await
             .unwrap();
         let (tx, rx) = mpsc::channel(16);
-        rt.event_tx = tx;
+        rt.event_tx = DetachedEventSender::new(tx);
         rt.event_rx = rx;
         let event = rt
             .execute_effect(Effect::RequestLlm)
@@ -19505,7 +19523,7 @@ mod authoritative_user_message_effect_tests {
                 stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
             });
             let (tx, rx) = mpsc::channel(16);
-            rt.event_tx = tx;
+            rt.event_tx = DetachedEventSender::new(tx);
             rt.event_rx = rx;
             let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
                 operation_id: operation_id.into(),
@@ -19548,7 +19566,7 @@ mod authoritative_user_message_effect_tests {
             stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
         });
         let (tx, rx) = mpsc::channel(16);
-        rt.event_tx = tx;
+        rt.event_tx = DetachedEventSender::new(tx);
         rt.event_rx = rx;
         rt.context.context_window = 100_000;
         rt.context.output_budget = 32_768;
@@ -19601,7 +19619,7 @@ mod authoritative_user_message_effect_tests {
         rt.context.output_budget = 131_072;
         rt.context.context_window = 1_048_576;
         let (tx, rx) = mpsc::channel(16);
-        rt.event_tx = tx;
+        rt.event_tx = DetachedEventSender::new(tx);
         rt.event_rx = rx;
         rt.execute_effect(Effect::RequestLlm).await.unwrap();
         rt.llm_task_handle.take().unwrap().await.unwrap();
@@ -19632,7 +19650,7 @@ mod authoritative_user_message_effect_tests {
             AuthoritativeUserMessageMaterialization::StaleAuthority,
         );
         let (event_tx, event_rx) = mpsc::channel(8);
-        rt.event_tx = event_tx;
+        rt.event_tx = DetachedEventSender::new(event_tx);
         rt.event_rx = event_rx;
         let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
             operation_id: "empty-summary-metrics".to_string(),
@@ -19679,7 +19697,7 @@ mod authoritative_user_message_effect_tests {
             AuthoritativeUserMessageMaterialization::StaleAuthority,
         );
         let (event_tx, event_rx) = mpsc::channel(8);
-        rt.event_tx = event_tx;
+        rt.event_tx = DetachedEventSender::new(event_tx);
         rt.event_rx = event_rx;
         let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
             operation_id: "timeout-before-metrics".to_string(),
@@ -24612,7 +24630,7 @@ mod steer_drain_detector_tests {
         );
         let (ack, _rx) = mpsc::channel(1);
         let (events, _, inbox) =
-            crate::runtime::cancellation_inbox::channel(rt.event_tx.clone(), ack);
+            crate::runtime::cancellation_inbox::channel(rt.event_tx.clone_for_detached_task(), ack);
         let mut rt = rt.with_cancellation_input_receiver(inbox);
         events
             .send(Event::UserCancel {
@@ -25032,7 +25050,7 @@ mod steer_drain_detector_tests {
         let (mut runtime, storage) =
             build_runtime_with_state_and_queue("tool-followup-child-retry", initial, vec![]);
         let (event_tx, event_rx) = mpsc::channel(32);
-        runtime.event_tx = event_tx;
+        runtime.event_tx = DetachedEventSender::new(event_tx);
         runtime.event_rx = event_rx;
         for id in ["child-a", "child-b"] {
             runtime.sub_agent_result_buffer.push(Event::SubAgentResult {
@@ -25072,7 +25090,7 @@ mod steer_drain_detector_tests {
             vec![],
         );
         let (event_tx, event_rx) = mpsc::channel(32);
-        runtime.event_tx = event_tx;
+        runtime.event_tx = DetachedEventSender::new(event_tx);
         runtime.event_rx = event_rx;
         storage.set_fail_prompt_projection_load(true);
         let (started, release) = storage.gate_state_update();
@@ -25147,7 +25165,7 @@ mod steer_drain_detector_tests {
             vec![],
         );
         let (event_tx, event_rx) = mpsc::channel(32);
-        runtime.event_tx = event_tx.clone();
+        runtime.event_tx = DetachedEventSender::new(event_tx.clone());
         runtime.event_rx = event_rx;
         storage.set_fail_prompt_projection_load(true);
         let fence = Arc::clone(&runtime.fatal_local_authority_fence);
@@ -25189,7 +25207,7 @@ mod steer_drain_detector_tests {
         let (mut runtime, storage) =
             build_runtime_with_state_and_queue("tool-followup-cancel", initial.clone(), vec![]);
         let (event_tx, event_rx) = mpsc::channel(32);
-        runtime.event_tx = event_tx;
+        runtime.event_tx = DetachedEventSender::new(event_tx);
         runtime.event_rx = event_rx;
         storage.set_fail_prompt_projection_load(true);
         let (checkpoint_started, checkpoint_release) = storage.gate_state_update();
@@ -26065,7 +26083,7 @@ mod steer_drain_detector_tests {
             )
             .await;
             let (event_tx, event_rx) = mpsc::channel(8);
-            runtime.event_tx = event_tx;
+            runtime.event_tx = DetachedEventSender::new(event_tx);
             runtime.event_rx = event_rx;
             let initial = runtime.state.clone();
             let (watch_tx, watch_rx) = watch::channel(initial.clone());
@@ -26120,7 +26138,7 @@ mod steer_drain_detector_tests {
                 runtime.state = mk_awaiting_with_pending("child");
             }
             let (event_tx, event_rx) = mpsc::channel(8);
-            runtime.event_tx = event_tx.clone();
+            runtime.event_tx = DetachedEventSender::new(event_tx.clone());
             runtime.event_rx = event_rx;
             let fence = runtime.fatal_local_authority_fence.clone();
             let llm = runtime.llm_client.clone();
@@ -26170,7 +26188,7 @@ mod steer_drain_detector_tests {
         let (mut runtime, storage) =
             build_runtime_with_state_and_queue(id, mk_awaiting_with_pending("child"), vec![]);
         let (event_tx, event_rx) = mpsc::channel(8);
-        runtime.event_tx = event_tx;
+        runtime.event_tx = DetachedEventSender::new(event_tx);
         runtime.event_rx = event_rx;
         storage.fail_sub_agent_acceptance_once();
         storage.set_fail_prompt_projection_load(true);
@@ -27466,7 +27484,7 @@ mod steer_drain_detector_tests {
                 let (mut runtime, storage) =
                     build_runtime_with_state_and_queue(id, initial.clone(), vec![]);
                 let (event_tx, event_rx) = mpsc::channel(16);
-                runtime.event_tx = event_tx;
+                runtime.event_tx = DetachedEventSender::new(event_tx);
                 runtime.event_rx = event_rx;
                 if queued {
                     let entry = mk_entry("prep-failure-steer", "queued next turn");
@@ -27544,7 +27562,7 @@ mod steer_drain_detector_tests {
             .await;
             let initial = runtime.state.clone();
             let (event_tx, event_rx) = mpsc::channel(16);
-            runtime.event_tx = event_tx;
+            runtime.event_tx = DetachedEventSender::new(event_tx);
             runtime.event_rx = event_rx;
             if queued {
                 let entry = mk_entry("write-retry-steer", "queued next turn");
@@ -35496,7 +35514,7 @@ mod retry_timer_epoch_tests {
         rt.llm_client
             .queue_error(phoenix_llm::LlmError::server_overloaded("capacity"));
         let (event_tx, mut event_rx) = mpsc::channel(4);
-        rt.event_tx = event_tx;
+        rt.event_tx = DetachedEventSender::new(event_tx);
 
         let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
             operation_id: "continuation-operation-identity".into(),
@@ -38919,7 +38937,7 @@ mod tool_generation_guard_tests {
         }
         let (entered, release) = rt.storage.hold_next_tool_policy_read();
         let (event_tx, event_rx) = mpsc::channel(8);
-        rt.event_tx = event_tx.clone();
+        rt.event_tx = DetachedEventSender::new(event_tx.clone());
         rt.event_rx = event_rx;
         let (state_tx, mut states) = watch::channel(rt.state.clone());
         let task = tokio::spawn(rt.with_state_watcher(state_tx).run());

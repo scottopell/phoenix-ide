@@ -372,8 +372,10 @@ async fn a_stop_during_the_wait_launches_nothing_afterwards() {
     let directory = tempfile::tempdir().unwrap();
     let (runtime, db) = starved_batch(directory.path(), "stopped").await;
     let (acknowledged, _acknowledged) = mpsc::channel(4);
-    let (events, _acknowledged_events, inbox) =
-        crate::runtime::cancellation_inbox::channel(runtime.event_tx.clone(), acknowledged);
+    let (events, _acknowledged_events, inbox) = crate::runtime::cancellation_inbox::channel(
+        runtime.event_tx.clone_for_detached_task(),
+        acknowledged,
+    );
     let mut runtime = runtime.with_cancellation_input_receiver(inbox);
     let llm = Arc::clone(&runtime.llm_client);
     let tools = Arc::clone(&runtime.tool_executor);
@@ -470,8 +472,10 @@ async fn a_stop_during_a_reads_wait_asks_the_model_nothing() {
     let directory = tempfile::tempdir().unwrap();
     let (runtime, db) = last_settlement(directory.path(), "read-stop").await;
     let (acknowledged, _acknowledged) = mpsc::channel(4);
-    let (events, _acknowledged_events, inbox) =
-        crate::runtime::cancellation_inbox::channel(runtime.event_tx.clone(), acknowledged);
+    let (events, _acknowledged_events, inbox) = crate::runtime::cancellation_inbox::channel(
+        runtime.event_tx.clone_for_detached_task(),
+        acknowledged,
+    );
     let mut runtime = runtime.with_cancellation_input_receiver(inbox);
     let llm = Arc::clone(&runtime.llm_client);
     settle_while_starved(&mut runtime, &db, async {
