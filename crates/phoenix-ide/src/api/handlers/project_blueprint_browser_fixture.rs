@@ -1989,7 +1989,7 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     db.accept_unowned_project_for_qualification(&request, &project, &intent, Some(&capture))
         .await
         .unwrap();
-    let now = chrono::Utc::now();
+    let now = phoenix_time::utc_now();
     let claimed = db
         .claim_project_product_creation(
             &request,
@@ -2038,7 +2038,7 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     )
     .await
     .unwrap();
-    let now = chrono::Utc::now();
+    let now = phoenix_time::utc_now();
     let expired = db
         .claim_project_product_creation(
             &expired_request,
