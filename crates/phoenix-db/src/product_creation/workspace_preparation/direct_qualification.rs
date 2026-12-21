@@ -1,19 +1,20 @@
 use super::*;
 use crate::project_root_observation::{self, CheckoutIdentity};
 use crate::{ProjectBlueprint, ProjectBlueprintRoot, ProjectRootKind};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const NAMES: [&str; 2] = ["0-direct", "1-shared"];
 
-struct DirectRoots {
+pub(super) struct DirectRoots {
     targets: [PathBuf; 2],
     checkout: CheckoutIdentity,
     identities: [String; 2],
 }
 
 impl DirectRoots {
-    fn capture(checkout: &Path, shared: &Path) -> DbResult<Self> {
+    pub(super) fn capture(checkout: &Path, shared: &Path) -> DbResult<Self> {
         let blueprint = ProjectBlueprint {
             id: "fixture".into(),
             name: "fixture".into(),
@@ -60,7 +61,7 @@ impl DirectRoots {
     }
 }
 
-struct DirectWorkspace {
+pub(super) struct DirectWorkspace {
     destination: PathBuf,
     parent_identity: String,
     directory_identity: String,
@@ -69,17 +70,18 @@ struct DirectWorkspace {
 }
 
 impl DirectWorkspace {
-    fn compose(
+    pub(super) fn compose(
         destination: &Path,
         roots: DirectRoots,
         authority: &ExternalCompositionParent,
+        parent_identity: &str,
     ) -> DbResult<Self> {
         roots.verify()?;
         let (directory_identity, links) = compose_workspace_links(
             destination,
             &roots.targets,
             &roots.identities,
-            &authority.identity,
+            parent_identity,
             roots.targets[0]
                 .to_str()
                 .ok_or_else(|| DbError::Serialization("non UTF-8 checkout".into()))?,
@@ -90,7 +92,7 @@ impl DirectWorkspace {
         )?;
         let result = Self {
             destination: destination.to_owned(),
-            parent_identity: authority.identity.clone(),
+            parent_identity: parent_identity.to_owned(),
             directory_identity,
             links,
             roots,
@@ -99,7 +101,7 @@ impl DirectWorkspace {
         Ok(result)
     }
 
-    fn verify(&self, authority: &ExternalCompositionParent) -> DbResult<()> {
+    pub(super) fn verify(&self, authority: &ExternalCompositionParent) -> DbResult<()> {
         self.roots.verify()?;
         verify_workspace_paths_named(
             &self.destination,
@@ -119,7 +121,7 @@ impl DirectWorkspace {
     }
 }
 
-fn git(path: &Path, args: &[&str]) -> Vec<u8> {
+pub(super) fn git(path: &Path, args: &[&str]) -> Vec<u8> {
     let output = phoenix_core::git::test_command(&[])
         .args(args)
         .current_dir(path)
@@ -133,6 +135,7 @@ fn git(path: &Path, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn direct_checkout_shared_directory_composition_reopens_and_rejects_substitution() {
     let tmp = tempfile::tempdir().unwrap();
@@ -168,7 +171,8 @@ fn direct_checkout_shared_directory_composition_reopens_and_rejects_substitution
     let authority = ExternalCompositionParent::observe(&parent).unwrap();
     let roots = DirectRoots::capture(&checkout, &shared).unwrap();
     let destination = parent.join("workspace");
-    let workspace = DirectWorkspace::compose(&destination, roots, &authority).unwrap();
+    let workspace =
+        DirectWorkspace::compose(&destination, roots, &authority, &authority.identity).unwrap();
     let fresh_authority = ExternalCompositionParent::observe(&parent).unwrap();
     workspace.verify(&fresh_authority).unwrap();
     assert_eq!(
@@ -200,7 +204,8 @@ fn direct_checkout_shared_directory_composition_reopens_and_rejects_substitution
     assert!(DirectWorkspace::compose(
         &occupied,
         DirectRoots::capture(&checkout, &shared).unwrap(),
-        &fresh_authority
+        &fresh_authority,
+        &fresh_authority.identity,
     )
     .is_err());
     assert_eq!(std::fs::read(occupied.join("sentinel")).unwrap(), b"intact");
