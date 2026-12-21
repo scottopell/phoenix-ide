@@ -24,6 +24,7 @@ function awaitServerReady() {
       clearTimeout(timer);
       input.off('data', onData);
       input.off('end', onEnd);
+      input.off('close', onEnd);
       input.off('error', finish);
       input.pause();
       if (error) reject(error);
@@ -39,7 +40,7 @@ function awaitServerReady() {
       if (newline === -1) return;
       try {
         assert.deepEqual(JSON.parse(line.slice(0, newline)), { phase: 'ready' });
-        assert.equal(line.slice(newline + 1).trim(), '');
+        assert.equal(newline, line.length - 1);
       } catch {
         return finish(new Error('invalid fixture ready line'));
       }
@@ -48,8 +49,20 @@ function awaitServerReady() {
     if (input.readableEnded || input.destroyed) return onEnd();
     input.on('data', onData);
     input.once('end', onEnd);
+    input.once('close', onEnd);
     input.once('error', finish);
+    input.resume();
   });
+}
+
+async function pauseForServerReopen(marker) {
+  const ready = awaitServerReady();
+  await Promise.all([
+    ready,
+    new Promise((resolve, reject) => {
+      process.stdout.write(`${JSON.stringify(marker)}\n`, error => error ? reject(error) : resolve());
+    }),
+  ]);
 }
 
 const browser = await chromium.launch({ headless: true, timeout: 15000 });
@@ -298,9 +311,14 @@ try {
   });
   const snapshotPath = '/api/product-conversation-reads/snapshot';
   const memberRegion = tab => panelOf(tab).getByRole('region', { name: 'Project member requests', exact: true });
+  const workspaceRadio = (tab, name) => memberRegion(tab)
+    .getByRole('radiogroup', { name: 'Workspace for this member', exact: true })
+    .getByRole('radio', { name, exact: true });
+  const requestMemberButton = tab => memberRegion(tab)
+    .getByRole('button', { name: 'Request Project member', exact: true });
   const submitMember = (tab, path = memberPath) => Promise.all([
     tab.waitForResponse(response => matches(response, 'POST', path)),
-    memberRegion(tab).getByRole('button', { name: 'Request Project member', exact: true }).click(),
+    requestMemberButton(tab).click(),
   ]).then(([response]) => response);
   const accepted = await submitMember(discovery);
   assert.equal(accepted.status(), 202, 'mixed-root member request was durably accepted');
@@ -315,6 +333,7 @@ try {
     id: memberId,
     requestId,
     status: 'pending',
+    workspace: 'managed_worktree',
     roots: [
       { kind: 'managed_git', location: gitRoot },
       { kind: 'shared_folder', location: replacementRoot },
@@ -338,7 +357,8 @@ try {
     assert.equal(url.searchParams.get('project-blueprint'), projectId);
   }
   await assertPendingMember(discovery);
-  async function acceptExchange(tab, folder, path = memberPath) {
+  async function acceptExchange(tab, folder, path = memberPath, workspace = 'managed_worktree') {
+    const direct = workspace === 'use_this_checkout';
     const response = await submitMember(tab, path);
     assert.equal(response.status(), 202, 'a separate mixed-root member was accepted for the exchange');
     const member = await response.json();
@@ -346,17 +366,19 @@ try {
     assert.ok(typeof member.requestId === 'string' && uuid.test(member.requestId), 'acceptance provides a request identity');
     assert.ok(![memberId, projectId].includes(member.id) && member.requestId !== requestId,
       'acceptance reserves distinct member and request identities');
-    assert.ok(isDeepStrictEqual(response.request().postDataJSON(), { requestId: member.requestId }),
-      'the member request supplies only its durable request identity');
+    const expectedRequest = direct ? { requestId: member.requestId, workspace } : { requestId: member.requestId };
+    assert.ok(isDeepStrictEqual(response.request().postDataJSON(), expectedRequest),
+      'the member request sends the expected identity and choice without workspace paths');
     assert.ok(isDeepStrictEqual(member, {
       id: member.id,
       requestId: member.requestId,
       status: 'pending',
+      workspace,
       roots: [
-        { kind: 'managed_git', location: gitRoot },
+        { kind: direct ? 'direct_git' : 'managed_git', location: gitRoot },
         { kind: 'shared_folder', location: folder },
       ],
-    }), 'acceptance captures managed Git and the shared folder in order');
+    }), 'acceptance captures the selected workspace and ordered Git and shared folder roots');
     const row = memberRegion(tab).locator(`[data-member-id="${member.id}"]`);
     await row.getByText('Pending — conversation not available yet', { exact: true }).waitFor();
     assert.equal(await row.getByRole('link').count(), 0);
@@ -423,7 +445,7 @@ try {
     });
     await sent.waitFor();
     const userRowId = await sent.getAttribute('id');
-    assert.equal(userRowId, `message-${deliveredRequestId}`, 'the visible input is the delivered creation objective');
+    assert.ok(userRowId === `message-${deliveredRequestId}`, 'the visible input is the delivered creation objective');
     const assistant = transcript.locator('.assistant-message[data-sequence-id][data-message-id]').filter({
       has: tab.getByText(/^I've analyzed the situation and here's what I found\./),
     });
@@ -548,14 +570,7 @@ try {
 
   // Retire every old document and its streams before the harness joins the old server.
   await Promise.all([discovery.goto('about:blank'), editor.goto('about:blank'), staleMemberView.close()]);
-  const ready = awaitServerReady();
-  await Promise.all([
-    ready,
-    new Promise((resolve, reject) => {
-      const marker = JSON.stringify({ phase: 'b-accepted', requestId: exchangeRequestId });
-      process.stdout.write(`${marker}\n`, error => error ? reject(error) : resolve());
-    }),
-  ]);
+  await pauseForServerReopen({ phase: 'b-accepted', requestId: exchangeRequestId });
   if (!await ownerAuthenticated()) await loginOwner();
   assert.ok(await ownerAuthenticated(), 'authenticated owner session is required after restart');
 
@@ -592,6 +607,7 @@ try {
   }
 
   async function publishedLink(region, member) {
+    const capturedRootLabels = { managed_git: 'Managed Git', direct_git: 'Direct Git', shared_folder: 'Shared folder' };
     const row = region.locator(`[data-member-id="${member.id}"]`);
     const link = row.getByRole('link', { name: 'Open Project member conversation', exact: true });
     await link.waitFor();
@@ -600,7 +616,7 @@ try {
     assert.equal(await row.getByText('Pending — conversation not available yet', { exact: true }).count(), 0);
     assert.ok(isDeepStrictEqual(
       await row.getByRole('list', { name: 'Captured workspace roots' }).getByRole('listitem').allTextContents(),
-      member.roots.map(root => `${root.kind === 'managed_git' ? 'Managed Git' : 'Shared folder'}: ${root.location}`),
+      member.roots.map(root => `${capturedRootLabels[root.kind]}: ${root.location}`),
     ), 'published member renders its captured roots in order');
     return link;
   }
@@ -754,6 +770,40 @@ try {
   await editor.goto(savedURL.href);
   await assertSavedView(editor, roots);
 
+  let abortedArchiveAttempt;
+  if (process.platform === 'linux') {
+    const tab = await newPage();
+    await tab.goto(savedURL.href);
+    const directChoice = workspaceRadio(tab, 'Use this checkout');
+    await directChoice.check();
+    const url = new URL(memberPath, origin).href;
+    let body;
+    const abortUnsent = async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      body = route.request().postDataJSON();
+      await route.abort('failed');
+    };
+    await tab.route(url, abortUnsent);
+    await requestMemberButton(tab).click();
+    const alert = memberRegion(tab).getByRole('alert');
+    await alert.waitFor();
+    assert.ok(/uncertain/i.test(await alert.textContent() ?? '') && await directChoice.isDisabled(),
+      'an unsent direct request leaves an uncertain attempt with a locked choice');
+    await tab.unroute(url, abortUnsent);
+    assert.ok(typeof body?.requestId === 'string' && uuid.test(body.requestId)
+      && isDeepStrictEqual(body, { requestId: body.requestId, workspace: 'use_this_checkout' }),
+    'the intercepted direct attempt has the expected request identity and choice');
+    const beforeArchive = await newPage();
+    const [read] = await Promise.all([
+      beforeArchive.waitForResponse(response => matches(response, 'GET', memberPath)),
+      beforeArchive.goto(savedURL.href),
+    ]);
+    assert.equal(read.status(), 200, 'fresh member inventory is readable before archive');
+    assertMembers(await read.json(), [acceptedMember, first.published, second.published]);
+    await beforeArchive.close();
+    abortedArchiveAttempt = { tab, body };
+  }
+
   // Hold an otherwise valid draft changing the folder back while another tab archives the Project.
   await editButton.click();
   await rootPath(2).fill(replacementRoot);
@@ -774,16 +824,57 @@ try {
   assert.match(staleDraft.requestId, uuid);
   assert.ok(![requestId, first.published.requestId, exchangeRequestId].includes(staleDraft.requestId), 'stale submission was a new request, not a replay');
   assert.deepEqual(staleDraft, { requestId: staleDraft.requestId });
-  assert.deepEqual(memberCreationPosts, [...creationPostsAtCut, staleDraft.requestId],
-    'the only member creation POST after restart was the refused archive control');
-  const { error: staleMemberError } = await staleMember.json();
+  assert.ok(isDeepStrictEqual(memberCreationPosts, [
+    ...creationPostsAtCut, ...(abortedArchiveAttempt ? [abortedArchiveAttempt.body.requestId] : []), staleDraft.requestId,
+  ]), 'only the intercepted attempt and stale refusal can add member POSTs before archived retry checks');
+  const { error: staleMemberError, notAccepted: staleNotAccepted } = await staleMember.json();
+  assert.ok(staleNotAccepted === true, 'the archived member request is definitively not accepted');
   assert.ok(typeof staleMemberError === 'string' && staleMemberError.trim());
   const staleMemberAlert = memberRegion(staleMemberView).getByRole('alert');
   await staleMemberAlert.waitFor();
-  assert.equal(await staleMemberAlert.textContent(), staleMemberError);
+  assert.ok(await staleMemberAlert.textContent() === staleMemberError, 'the app renders the definite refusal');
   await assertPendingMember(staleMemberView, 1);
   assert.equal(await memberRegion(staleMemberView).locator('[data-member-id]').count(), 3, 'refusal did not show another member');
+  if (process.platform === 'linux') {
+    await workspaceRadio(staleMemberView, 'Use this checkout').check();
+    const earlierRequests = new Set(memberCreationPosts);
+    const refusedFresh = await submitMember(staleMemberView);
+    assert.equal(refusedFresh.status(), 404, 'a fresh direct choice still cannot reopen an archived Project');
+    assert.ok((await refusedFresh.json()).notAccepted === true, 'the fresh direct request is definitively not accepted');
+    const freshDraft = refusedFresh.request().postDataJSON();
+    assert.ok(
+      typeof freshDraft?.requestId === 'string' && uuid.test(freshDraft.requestId)
+        && !earlierRequests.has(freshDraft.requestId)
+        && isDeepStrictEqual(freshDraft, { requestId: freshDraft.requestId, workspace: 'use_this_checkout' }),
+      'definite refusal releases the old attempt for a fresh request identity and workspace choice',
+    );
+    assert.equal(await memberRegion(staleMemberView).locator('[data-member-id]').count(), 3,
+      'neither definite refusal added a member');
+  }
   await staleMemberView.close();
+
+  if (abortedArchiveAttempt) {
+    const { tab, body } = abortedArchiveAttempt;
+    await tab.goto('/new');
+    const [archivedReentry] = await Promise.all([
+      tab.waitForResponse(response => matches(response, 'GET', projectPath)),
+      tab.goto(savedURL.href),
+    ]);
+    assert.equal(archivedReentry.status(), 404, 'same-tab reentry cannot load the archived blueprint');
+    await requestMemberButton(tab).waitFor();
+    const members = memberRegion(tab).getByRole('list', { name: 'Accepted Project member requests', exact: true });
+    assert.equal(await members.count(), 0, 'archived reentry does not render a saved member list');
+    const retry = await submitMember(tab);
+    assert.ok(isDeepStrictEqual(retry.request().postDataJSON(), body),
+      'the uncertain retry submits the same direct attempt on the same Project');
+    assert.equal(retry.status(), 404, 'the previously unsent attempt is refused after archive');
+    const refusal = await retry.json();
+    assert.ok(refusal.notAccepted === true, 'the server proves the uncertain attempt has no accepted job');
+
+    await requestMemberButton(tab).waitFor({ state: 'hidden' });
+    assert.equal(await members.count(), 0, 'resolved archived retry does not render a member list');
+    await tab.close();
+  }
 
   const staleEdit = await replace();
   assert.equal(staleEdit.status(), 404, 'stale valid replacement cannot resurrect the archived Project');
@@ -873,23 +964,313 @@ try {
   const { published: livePublished, runtimeId: liveRuntimeId } = await publishExchange(live, liveMemberPath);
   assert.ok(![first.runtimeId, second.runtimeId].includes(liveRuntimeId),
     'the retained Project member has its own runtime');
-  const liveView = await newPage();
-  const [liveRead] = await Promise.all([
-    liveView.waitForResponse(response => matches(response, 'GET', liveMemberPath)),
-    liveView.goto(liveURL),
-  ]);
-  assert.equal(liveRead.status(), 200, 'the retained Project member list opens in a fresh tab');
-  assertMembers(await liveRead.json(), [livePublished]);
+  async function openRetainedProject(expected, tab) {
+    tab ??= await newPage();
+    const [read] = await Promise.all([
+      tab.waitForResponse(response => matches(response, 'GET', liveMemberPath)),
+      tab.goto(liveURL),
+    ]);
+    assert.equal(read.status(), 200, 'the retained Project member list opens in a fresh tab');
+    assertMembers(await read.json(), expected);
+    return tab;
+  }
+
+  const liveView = await openRetainedProject([livePublished]);
   const liveLink = await publishedLink(memberRegion(liveView), livePublished);
-  const { reopened: liveReopened } = await openPublishedInitialExchange(liveView, liveLink, {
+  const { reopened: liveReopened, initialExchange: liveInitialExchange } = await openPublishedInitialExchange(liveView, liveLink, {
     ...livePublished, runtimeId: liveRuntimeId,
   });
+  const liveHistoryBeforeReopen = process.platform === 'linux'
+    ? (await readRuntimeState(liveReopened, liveRuntimeId)).messages : null;
   await liveReopened.close();
+
+  let directReceipt = {};
+  if (process.platform === 'linux') {
+    const composer = await openRetainedProject([livePublished]);
+    const managedChoice = workspaceRadio(composer, 'Managed worktree');
+    const directChoice = workspaceRadio(composer, 'Use this checkout');
+    await managedChoice.waitFor();
+    assert.ok(await managedChoice.isChecked(), 'managed worktree is the default member-wide workspace choice');
+    await directChoice.check();
+    assert.ok(await directChoice.isChecked() && !await managedChoice.isChecked(),
+      'direct use replaces the managed choice for the whole member');
+
+    const memberURL = new URL(liveMemberPath, origin).href;
+    const retainedPosts = [];
+    context.on('request', request => {
+      if (request.url() === memberURL && request.method() === 'POST') retainedPosts.push(request.postDataJSON());
+    });
+    let lostAcceptance;
+    const loseAcceptedResponse = async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      try {
+        const response = await route.fetch({ maxRedirects: 0, timeout: 10000 });
+        if (response.status() === 202) lostAcceptance = await response.json();
+      } catch {
+        // An absent receipt fails the fixed assertion below.
+      } finally {
+        await route.abort('failed');
+      }
+    };
+    await composer.route(memberURL, loseAcceptedResponse);
+    await requestMemberButton(composer).click();
+    const uncertain = memberRegion(composer).getByRole('alert');
+    await uncertain.waitFor();
+    const uncertainty = await uncertain.textContent() ?? '';
+    assert.ok(/uncertain/i.test(uncertainty) && /retry/i.test(uncertainty),
+      'a lost accepted response prompts an identical retry rather than a fresh choice');
+    await composer.unroute(memberURL, loseAcceptedResponse);
+    assert.ok(
+      lostAcceptance?.status === 'pending' && retainedPosts.length === 1
+        && isDeepStrictEqual(retainedPosts[0], { requestId: lostAcceptance.requestId, workspace: 'use_this_checkout' }),
+      'the server accepted exactly one direct request before its browser response was dropped',
+    );
+
+    await panelOf(composer).getByRole('button', { name: 'Edit Project blueprint', exact: true }).click();
+    await panelOf(composer).getByRole('button', { name: 'Cancel edit', exact: true }).click();
+    await directChoice.waitFor();
+    assert.ok(await directChoice.isChecked(), 'returning from Edit retains the uncertain direct choice');
+    async function editRetainedFirstRoot(tab, kind, location, wantedRoots) {
+      const panel = panelOf(tab);
+      await panel.getByRole('button', { name: 'Edit Project blueprint', exact: true }).click();
+      await panel.getByRole('combobox', { name: 'Root 1 type', exact: true }).selectOption(kind);
+      await panel.getByRole('textbox', { name: 'Root 1 path', exact: true }).fill(location);
+      const [saved] = await Promise.all([
+        tab.waitForResponse(response => matches(response, 'PUT', `${endpoint}/${liveProjectId}`)),
+        panel.getByRole('button', { name: 'Save blueprint changes', exact: true }).click(),
+      ]);
+      assert.equal(saved.status(), 200, 'the retained Project recipe edit succeeds');
+      assert.ok(isDeepStrictEqual(await saved.json(), { ...retainedBlueprint, roots: wantedRoots }),
+        'the retained Project saves the exact ordered recipe');
+      await panel.getByRole('button', { name: 'Edit Project blueprint', exact: true }).waitFor();
+    }
+    await editRetainedFirstRoot(composer, 'directory', replacementRoot, [
+      { kind: 'directory', location: replacementRoot }, { kind: 'directory', location: sharedRoot },
+    ]);
+    const knownRow = memberRegion(composer).locator(`[data-member-id="${lostAcceptance.id}"]`);
+    await knownRow.getByText(`Direct Git: ${gitRoot}`, { exact: true }).waitFor();
+    assert.ok(await directChoice.isChecked() && await directChoice.isDisabled(),
+      'the folders-only recipe retains the locked direct choice for the unresolved attempt');
+
+    const contradictKnownCapture = async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      try {
+        const response = await route.fetch({ maxRedirects: 0, timeout: 10000 });
+        if (response.status() !== 202) return await route.fulfill({ response });
+        const accepted = await response.json();
+        const conflicting = { ...accepted, roots: [accepted.roots[0], { ...accepted.roots[1], location: replacementRoot }] };
+        await route.fulfill({ status: 202, json: conflicting });
+      } catch {
+        await route.abort('failed');
+      }
+    };
+    await composer.route(memberURL, contradictKnownCapture);
+    const contradiction = await submitMember(composer, liveMemberPath);
+    await composer.unroute(memberURL, contradictKnownCapture);
+    assert.equal(contradiction.status(), 202, 'a contradictory but structured receipt arrives as an acceptance');
+    assert.ok(isDeepStrictEqual(await contradiction.json().catch(() => null), {
+      ...lostAcceptance, roots: [lostAcceptance.roots[0], { kind: 'shared_folder', location: replacementRoot }],
+    }), 'the contradictory receipt changes only the known shared folder capture');
+    await uncertain.filter({ hasText: /uncertain/i })
+      .filter({ hasText: 'Inconsistent Project member receipt' }).waitFor();
+    assert.ok(await directChoice.isChecked() && await directChoice.isDisabled(),
+      'a contradictory known receipt keeps the saved direct attempt locked');
+
+    const savedAttempt = await composer.evaluate(({ projectId, requestId }) =>
+      Object.entries(sessionStorage).find(([, value]) => {
+        try {
+          const entry = JSON.parse(value);
+          return entry?.projectId === projectId && entry.requestId === requestId && entry.workspace === 'use_this_checkout';
+        } catch {
+          return false;
+        }
+      }) ?? null, { projectId: liveProjectId, requestId: lostAcceptance.requestId });
+    assert.ok(savedAttempt !== null, 'the browser has saved the genuine direct attempt for replay');
+
+    const beforeRetry = await openRetainedProject([livePublished, lostAcceptance]);
+    await beforeRetry.close();
+    await composer.goto('/new');
+    const failInventory = route => route.request().method() === 'GET'
+      ? route.fulfill({ status: 503, json: { error: 'Project member inventory unavailable.' } })
+      : route.fallback();
+    await composer.route(memberURL, failInventory);
+    const [initialInventory] = await Promise.all([
+      composer.waitForResponse(response => matches(response, 'GET', liveMemberPath)),
+      composer.goto(liveURL),
+    ]);
+    assert.equal(initialInventory.status(), 503, 'the retry tab cannot load its initial member inventory');
+    await directChoice.waitFor();
+    assert.ok(await directChoice.isChecked(), 'same-tab Project reentry retains the uncertain direct choice');
+
+    let actualReplay;
+    const corruptAcceptedRoots = async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      try {
+        const response = await route.fetch({ maxRedirects: 0, timeout: 10000 });
+        if (response.status() !== 202) return await route.fulfill({ response });
+        actualReplay = await response.json();
+        await route.fulfill({ status: 202, json: { ...actualReplay, roots: [null] } });
+      } catch {
+        await route.abort('failed');
+      }
+    };
+    await composer.route(memberURL, corruptAcceptedRoots);
+    const malformed = await submitMember(composer, liveMemberPath);
+    await composer.unroute(memberURL, corruptAcceptedRoots);
+    assert.equal(malformed.status(), 202, 'the browser receives a malformed acceptance with HTTP 202');
+    const malformedReceipt = await malformed.json().catch(() => null);
+    assert.ok(
+      isDeepStrictEqual(actualReplay, lostAcceptance)
+        && isDeepStrictEqual(malformedReceipt, { ...lostAcceptance, roots: [null] }),
+      'the intercepted replay changes only the accepted receipt roots',
+    );
+    await uncertain.filter({ hasText: /uncertain/i })
+      .filter({ hasText: 'Invalid Project member receipt' }).waitFor();
+    assert.ok(await directChoice.isChecked() && await directChoice.isDisabled()
+      && await managedChoice.isDisabled(), 'a malformed acceptance keeps the uncertain direct choice locked');
+
+    const receiptRows = memberRegion(composer).locator('[data-member-id]');
+    assert.equal(await receiptRows.count(), 0, 'the retry tab has no previously loaded member rows');
+    const [refresh, direct] = await Promise.all([
+      composer.waitForResponse(response => matches(response, 'GET', liveMemberPath)),
+      acceptExchange(composer, sharedRoot, liveMemberPath, 'use_this_checkout'),
+    ]);
+    assert.equal(refresh.status(), 503, 'member inventory remains unavailable after the valid replay');
+    await memberRegion(composer).getByRole('status')
+      .filter({ hasText: 'Full member inventory is unavailable or loading' }).waitFor();
+    const receiptRow = memberRegion(composer).locator(`[data-member-id="${direct.id}"]`);
+    await receiptRow.getByRole('status').filter({ hasText: 'Pending — conversation not available yet' }).waitFor();
+    assert.equal(await receiptRows.count(), 1, 'the retry tab shows only the genuine replay receipt');
+    assert.ok(isDeepStrictEqual(
+      await receiptRow.getByRole('list', { name: 'Captured workspace roots' }).getByRole('listitem').allTextContents(),
+      [`Direct Git: ${gitRoot}`, `Shared folder: ${sharedRoot}`],
+    ), 'the visible replay receipt retains both captured roots in order');
+    await composer.unroute(memberURL, failInventory);
+    assert.ok(
+      isDeepStrictEqual(direct, lostAcceptance) && retainedPosts.length === 4
+        && retainedPosts.every(post => isDeepStrictEqual(post, retainedPosts[0])),
+      'all retries submit the identical Project request and the final retry returns its existing capture',
+    );
+    await memberRegion(composer).getByRole('radiogroup', { name: 'Workspace for this member', exact: true })
+      .waitFor({ state: 'hidden' });
+    // Observe the fresh draft without forwarding it or allocating another durable member.
+    const refuseFreshDraft = route => route.request().method() === 'POST'
+      ? route.fulfill({ status: 503, json: { error: 'Injected fresh member submission failure.' } })
+      : route.fallback();
+    await composer.route(memberURL, refuseFreshDraft);
+    const fresh = await submitMember(composer, liveMemberPath);
+    assert.equal(fresh.status(), 503, 'the fresh folders-only POST is intercepted before admission');
+    const freshDraft = fresh.request().postDataJSON();
+    assert.ok(
+      typeof freshDraft?.requestId === 'string' && uuid.test(freshDraft.requestId)
+        && ![direct.requestId, live.requestId, requestId, first.published.requestId, second.published.requestId].includes(freshDraft.requestId)
+        && isDeepStrictEqual(freshDraft, { requestId: freshDraft.requestId }),
+      'a fresh folders-only member uses a new request ID and does not send a hidden direct choice',
+    );
+    await composer.close();
+    const afterRetry = await openRetainedProject([livePublished, direct]);
+    // Reuse the actual saved attempt in disposable tabs; only the inventory GET is synthetic.
+    const { slug: _publishedSlug, ...publishedCapture } = livePublished;
+    for (const { members, remainsIncomplete } of [
+      { members: [direct], remainsIncomplete: true },
+      { members: [{ ...publishedCapture, status: 'pending' }, direct], remainsIncomplete: false },
+    ]) {
+      const staleTab = await newPage();
+      await staleTab.goto('/new');
+      await staleTab.evaluate(([key, value]) => sessionStorage.setItem(key, value), savedAttempt);
+      await openRetainedProject([livePublished, direct], staleTab);
+      const staleRegion = memberRegion(staleTab);
+      await publishedLink(staleRegion, livePublished);
+      const incomplete = staleRegion.getByRole('status')
+        .filter({ hasText: 'Full member inventory is unavailable or loading' });
+      let releaseRefresh;
+      const refreshGate = new Promise(resolve => { releaseRefresh = resolve; });
+      await staleTab.route(memberURL, async route => {
+        if (route.request().method() !== 'GET') return route.fallback();
+        await refreshGate;
+        return route.fulfill({ status: 200, json: { members } });
+      });
+      const [refreshed] = await Promise.all([
+        staleTab.waitForResponse(response => matches(response, 'GET', liveMemberPath)),
+        (async () => {
+          try {
+            const replay = await acceptExchange(staleTab, sharedRoot, liveMemberPath, 'use_this_checkout');
+            assert.ok(isDeepStrictEqual(replay, direct), 'the stale-inventory probe receives a genuine existing receipt');
+            await incomplete.waitFor();
+          } finally {
+            releaseRefresh();
+          }
+        })(),
+      ]);
+      assert.equal(refreshed.status(), 200, 'the stale inventory response is delivered');
+      const completedIncomplete = incomplete.filter({ hasText: 'Refresh complete.' });
+      if (remainsIncomplete) {
+        await completedIncomplete.waitFor();
+      } else {
+        await incomplete.waitFor({ state: 'hidden' });
+      }
+      await publishedLink(staleRegion, livePublished);
+      if (remainsIncomplete) {
+        assert.ok(await completedIncomplete.isVisible(), 'the omitted member leaves the completed inventory incomplete');
+      }
+      assert.equal(await staleRegion.locator('[data-member-id]').count(), 2,
+        'stale inventory neither removes nor duplicates a known published member');
+      await staleTab.close();
+    }
+    assert.ok(retainedPosts.length === 7
+      && retainedPosts.slice(5).every(post => isDeepStrictEqual(post, retainedPosts[0])),
+    'both stale-inventory probes replay the original direct request without creating a new one');
+    await (await openRetainedProject([livePublished, direct])).close();
+    await editRetainedFirstRoot(afterRetry, 'git_checkout', gitRoot, retainedBlueprint.roots);
+    assert.ok(
+      ![liveProjectId, live.id, first.published.id, second.published.id].includes(direct.id)
+        && ![live.requestId, first.published.requestId, second.published.requestId].includes(direct.requestId),
+      'direct use has its own product and request identity',
+    );
+    const { published: directPublished, runtimeId: directRuntimeId } = await publishExchange(direct, liveMemberPath);
+    assert.ok(![liveRuntimeId, first.runtimeId, second.runtimeId].includes(directRuntimeId),
+      'the direct member has its own runtime');
+    const { messages: directHistoryBeforeReopen } = await readRuntimeState(afterRetry, directRuntimeId);
+    const directCreationPostsAtCut = [...memberCreationPosts];
+    await Promise.all(context.pages().map(tab => tab.close()));
+    await pauseForServerReopen({
+      phase: 'direct-published', requestId: direct.requestId, memberId: direct.id, runtimeId: directRuntimeId,
+    });
+    if (!await ownerAuthenticated()) await loginOwner();
+    assert.ok(await ownerAuthenticated(), 'authenticated owner session is required after direct publication reopen');
+
+    const retainedMembers = [livePublished, directPublished];
+    const managedView = await openRetainedProject(retainedMembers);
+    const managedLink = await publishedLink(memberRegion(managedView), livePublished);
+    const managedAfter = await openPublishedInitialExchange(managedView, managedLink, {
+      ...livePublished, runtimeId: liveRuntimeId,
+    });
+    assert.ok(isDeepStrictEqual(managedAfter.initialExchange, liveInitialExchange),
+      'the retained managed member renders the same initial exchange after server reopen');
+    assert.ok(isDeepStrictEqual((await readRuntimeState(managedAfter.reopened, liveRuntimeId)).messages, liveHistoryBeforeReopen),
+      'the retained managed member preserves its exact persisted history after server reopen');
+    await managedAfter.reopened.close();
+
+    const directView = await openRetainedProject(retainedMembers);
+    const directLink = await publishedLink(memberRegion(directView), directPublished);
+    const { reopened: directReopened } = await openPublishedInitialExchange(directView, directLink, {
+      ...directPublished, runtimeId: directRuntimeId,
+    });
+    assert.ok(isDeepStrictEqual((await readRuntimeState(directReopened, directRuntimeId)).messages, directHistoryBeforeReopen),
+      'the direct member preserves its exact persisted history after server reopen');
+    await directReopened.close();
+    assert.ok(isDeepStrictEqual(memberCreationPosts, directCreationPostsAtCut),
+      'direct member server reopen and readback did not resubmit creation');
+    assert.equal(retainedPosts.length, 7, 'retained member reopen and readback did not resubmit creation');
+    directReceipt = { directRequestId: direct.requestId, directMemberId: direct.id, directRuntimeId };
+  }
   assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');
   console.log(JSON.stringify({
     projectId, rejectedName, memberId, requestId, exchangeMemberId, exchangeRequestId,
     archivedAttemptRequestId: staleDraft.requestId,
+    ...(abortedArchiveAttempt ? { archivedUncertainRequestId: abortedArchiveAttempt.body.requestId } : {}),
     liveProjectId, liveRequestId: live.requestId, liveMemberId: live.id, liveRuntimeId,
+    ...directReceipt,
     managedEdit,
     slug: second.published.slug, runtimeId: second.runtimeId,
     messageId: secondExchange.messageId, assistantMessageId: secondExchange.assistantMessageId,

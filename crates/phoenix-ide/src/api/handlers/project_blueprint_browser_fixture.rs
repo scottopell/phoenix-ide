@@ -282,14 +282,48 @@ async fn archive(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MemberInput {
     request_id: String,
+    #[serde(default)]
+    workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace,
 }
 
 type FixtureError = (StatusCode, Json<serde_json::Value>);
 fn fixture_error(status: StatusCode, message: &(impl ToString + ?Sized)) -> FixtureError {
     (status, Json(json!({"error": message.to_string()})))
+}
+
+fn member_not_accepted(status: StatusCode, message: &(impl ToString + ?Sized)) -> FixtureError {
+    (
+        status,
+        Json(json!({"error": message.to_string(), "notAccepted": true})),
+    )
+}
+
+async fn archived_request_not_accepted(
+    db: &phoenix_db::Database,
+    project_id: &str,
+    request_id: &str,
+) -> Result<bool, FixtureError> {
+    let mut tx = db
+        .pool()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let (archived, accepted): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM named_projects WHERE id = ?1 AND archived = 1), \
+         EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id = ?2)",
+    )
+    .bind(project_id)
+    .bind(request_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    tx.rollback()
+        .await
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(archived && !accepted)
 }
 
 #[cfg(unix)]
@@ -326,7 +360,14 @@ async fn member_receipt(
     .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
     let roots: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal")
         .bind(request_id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let roots: Vec<_> = roots.into_iter().map(|(kind, location)| json!({"kind": if kind == "git_checkout" { "managed_git" } else { "shared_folder" }, "location": location})).collect();
+    let job = state
+        .db
+        .get_product_creation_job(request_id)
+        .await
+        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
+    let workspace = job.intent.workspace;
+    let roots: Vec<_> = roots.into_iter().map(|(kind, location)| json!({"kind": if kind == "git_checkout" { if workspace == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout { "direct_git" } else { "managed_git" } } else { "shared_folder" }, "location": location})).collect();
     let published_slug: Option<String> = sqlx::query_scalar(
         "SELECT c.slug FROM product_creation_jobs j JOIN conversations c ON c.id = j.published_conversation_id JOIN valid_project_workspace_bindings b ON b.request_id = j.request_id WHERE j.request_id = ?1 AND j.status = 'published'",
     )
@@ -337,10 +378,12 @@ async fn member_receipt(
     .flatten();
     if let Some(slug) = published_slug {
         Ok(
-            json!({"id": product_id, "requestId": request_id, "status": "published", "slug": slug, "roots": roots}),
+            json!({"id": product_id, "requestId": request_id, "status": "published", "slug": slug, "workspace": workspace, "roots": roots}),
         )
     } else {
-        Ok(json!({"id": product_id, "requestId": request_id, "status": "pending", "roots": roots}))
+        Ok(
+            json!({"id": product_id, "requestId": request_id, "status": "pending", "workspace": workspace, "roots": roots}),
+        )
     }
 }
 
@@ -386,8 +429,16 @@ async fn accept_member(
             .db
             .get_project_blueprint(&id)
             .await
-            .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-            .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Project not found"))?;
+            .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        let Some(project) = project else {
+            return Err(
+                if archived_request_not_accepted(&state.db, &id, &input.request_id).await? {
+                    member_not_accepted(StatusCode::NOT_FOUND, "Project not found")
+                } else {
+                    fixture_error(StatusCode::NOT_FOUND, "Project not found")
+                },
+            );
+        };
         Some(
             tokio::task::spawn_blocking(move || {
                 crate::project_root_observation::validate_project_capture(&project)
@@ -408,14 +459,33 @@ async fn accept_member(
         effort: None,
         images: Vec::new(),
         llm_language: phoenix_core::llm_language::LlmLanguage::default(),
-        workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+        workspace: input.workspace,
     };
-    match state
+    #[cfg(target_os = "linux")]
+    let outcome = if input.workspace
+        == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout
+    {
+        state
+            .db
+            .accept_unowned_project_for_qualification(
+                &input.request_id,
+                &id,
+                &intent,
+                capture.as_ref(),
+            )
+            .await
+    } else {
+        state
+            .db
+            .accept_project_member(&input.request_id, &id, &intent, capture.as_ref())
+            .await
+    };
+    #[cfg(not(target_os = "linux"))]
+    let outcome = state
         .db
         .accept_project_member(&input.request_id, &id, &intent, capture.as_ref())
-        .await
-        .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?
-    {
+        .await;
+    match outcome.map_err(|e| fixture_error(StatusCode::CONFLICT, &e))? {
         ProductCreationAcceptOutcome::Accepted(_) | ProductCreationAcceptOutcome::Replayed(_) => {
             Ok((
                 StatusCode::ACCEPTED,
@@ -644,9 +714,14 @@ async fn assert_replaced_checkout_refused(
 struct CompletedQualifications(tokio::sync::Mutex<std::collections::HashSet<String>>);
 
 #[cfg(unix)]
+#[derive(Clone)]
+struct QualificationParent(std::path::PathBuf);
+
+#[cfg(unix)]
 async fn publish_by_stable_id(
     State(state): State<AppState>,
     axum::Extension(completed): axum::Extension<std::sync::Arc<CompletedQualifications>>,
+    axum::Extension(parent): axum::Extension<QualificationParent>,
     Path((project_id, request_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
     let mut completed = completed.0.lock().await;
@@ -729,8 +804,19 @@ async fn publish_by_stable_id(
             "member is not accepted",
         ));
     }
-    let result =
-        publish_exchange_member(State(state), Path((project_id, request_id.clone()))).await?;
+    let result = if job.intent.workspace
+        == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout
+    {
+        publish_exchange_member_with_parents(
+            state,
+            project_id,
+            request_id.clone(),
+            Some((&parent.0, &parent.0)),
+        )
+        .await?
+    } else {
+        publish_exchange_member(State(state), Path((project_id, request_id.clone()))).await?
+    };
     completed.insert(request_id);
     Ok(result)
 }
@@ -1862,12 +1948,13 @@ fn project_fixture_router(
     state: &AppState,
     workspace: &std::path::Path,
     edit_tasks: EditTasks,
+    parent: std::path::PathBuf,
 ) -> axum::Router {
     let production = super::create_router(state.clone());
     let test_routes = axum::Router::new()
         .route(
             "/api/test/projects/capability",
-            get(|| async { Json(json!({"enabled": true})) }),
+            get(|| async { Json(json!({"enabled": true, "direct": cfg!(target_os = "linux")})) }),
         )
         .route("/api/test/projects/blueprints", post(save).get(list))
         .route("/api/test/projects/blueprints/{id}", get(read).put(edit))
@@ -1892,6 +1979,7 @@ fn project_fixture_router(
             CompletedQualifications::default(),
         )))
         .layer(axum::Extension(edit_tasks))
+        .layer(axum::Extension(QualificationParent(parent)))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::api::auth::auth_middleware,
@@ -2411,6 +2499,7 @@ async fn external_parent_linked_checkout_full_lifecycle() {
         Path(project.clone()),
         Json(MemberInput {
             request_id: request.clone(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
@@ -2494,6 +2583,102 @@ async fn external_parent_linked_checkout_full_lifecycle() {
     temp.safe_to_remove = true;
 }
 
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+async fn assert_retained_direct(
+    db: &phoenix_db::Database,
+    receipt: &serde_json::Value,
+    project: &str,
+    git: &std::path::Path,
+    shared: &std::path::Path,
+) {
+    let request = receipt["directRequestId"].as_str().unwrap();
+    let member = receipt["directMemberId"].as_str().unwrap();
+    let runtime = receipt["directRuntimeId"].as_str().unwrap();
+    let mapping: (String, String, String, String) = sqlx::query_as("SELECT p.project_id, p.git_policy, j.published_product_id, j.published_conversation_id FROM product_creation_projects p JOIN product_creation_jobs j ON j.request_id=p.request_id WHERE p.request_id=?1 AND j.status='published'")
+        .bind(request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        mapping,
+        (
+            project.into(),
+            "direct".into(),
+            member.into(),
+            runtime.into()
+        )
+    );
+    let binding: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings b JOIN conversations c ON c.work_scope_id=b.work_scope_id WHERE b.request_id=?1 AND c.id=?2 AND c.archived=0")
+        .bind(request).bind(runtime).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(binding, 1);
+    let starts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_project_root_starts WHERE request_id=?1",
+    )
+    .bind(request)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(starts, 0);
+    assert!(db
+        .get_product_creation_resource_reservations(request)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(db
+        .claim_project_product_creation(
+            request,
+            "stale-browser",
+            "stale-browser-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(1)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    let destination = std::path::PathBuf::from(
+        db.verify_published_project_workspace_for_qualification(request)
+            .await
+            .unwrap(),
+    );
+    std::fs::write(destination.join("0-direct/from-view"), "direct-view").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(git.join("from-view")).unwrap(),
+        "direct-view"
+    );
+    std::fs::write(git.join("from-origin"), "direct-origin").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(destination.join("0-direct/from-origin")).unwrap(),
+        "direct-origin"
+    );
+    std::fs::write(destination.join("1-shared/direct-from-view"), "shared-view").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(shared.join("direct-from-view")).unwrap(),
+        "shared-view"
+    );
+    std::fs::write(shared.join("direct-from-origin"), "shared-origin").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(destination.join("1-shared/direct-from-origin")).unwrap(),
+        "shared-origin"
+    );
+    let direct = destination.join("0-direct");
+    let shared_link = destination.join("1-shared");
+    let held = destination.join("held");
+    std::fs::rename(&direct, &held).unwrap();
+    std::fs::rename(&shared_link, &direct).unwrap();
+    std::fs::rename(&held, &shared_link).unwrap();
+    assert!(db
+        .verify_published_project_workspace_for_qualification(request)
+        .await
+        .is_err());
+    std::fs::rename(&direct, &held).unwrap();
+    std::fs::rename(&shared_link, &direct).unwrap();
+    std::fs::rename(&held, &shared_link).unwrap();
+    assert_eq!(
+        db.verify_published_project_workspace_for_qualification(request)
+            .await
+            .unwrap(),
+        destination.to_str().unwrap()
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -2505,7 +2690,7 @@ async fn project_blueprint_real_browser() {
     use phoenix_db::{ConvMode, ConvState, Conversation, ProductCreationPublishInput};
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
@@ -2522,6 +2707,11 @@ async fn project_blueprint_real_browser() {
     let git = temp.path().join("git");
     let shared = temp.path().join("shared");
     let replacement = temp.path().join("replacement");
+    let direct_parent = temp.path().join("direct-compositions");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&direct_parent)
+        .unwrap();
     std::fs::create_dir(&git).unwrap();
     std::fs::create_dir(&shared).unwrap();
     std::fs::create_dir(&replacement).unwrap();
@@ -2580,6 +2770,24 @@ async fn project_blueprint_real_browser() {
         .map(|path| std::fs::canonicalize(std::ffi::OsStr::from_bytes(path)).unwrap())
         .collect();
     assert_eq!(initial_worktrees, vec![git.clone()]);
+    let branch_refs = |checkout: &std::path::Path| {
+        let output = phoenix_core::git::test_command(&[])
+            .args([
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+            ])
+            .current_dir(checkout)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let initial_branches = branch_refs(&git);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -2604,6 +2812,10 @@ async fn project_blueprint_real_browser() {
     let db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db
+        .with_qualification_composition_parent(&direct_parent)
+        .unwrap();
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
         std::sync::Arc::new(ProjectQualificationLlm::default()),
@@ -2626,7 +2838,12 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
-    let app = project_fixture_router(&state, workspace, EditTasks::default());
+    let app = project_fixture_router(
+        &state,
+        workspace,
+        EditTasks::default(),
+        direct_parent.clone(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
@@ -2761,6 +2978,10 @@ async fn project_blueprint_real_browser() {
     let db = phoenix_db::Database::open(dbpath.to_str().unwrap())
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db
+        .with_qualification_composition_parent(&direct_parent)
+        .unwrap();
     assert_unclaimed_cut(&db, &request_id).await;
     assert_eq!(
         db.get_product_creation_job(&request_id).await.unwrap(),
@@ -2777,7 +2998,7 @@ async fn project_blueprint_real_browser() {
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
     let edit_tasks = EditTasks::default();
-    let app = project_fixture_router(&state, workspace, edit_tasks.clone());
+    let app = project_fixture_router(&state, workspace, edit_tasks.clone(), direct_parent.clone());
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -2793,6 +3014,100 @@ async fn project_blueprint_real_browser() {
     });
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"{\"phase\":\"ready\"}\n").await.unwrap();
+    #[cfg(target_os = "linux")]
+    let (db, state, shutdown, server, edit_tasks, direct_marker) = {
+        let mut line = String::new();
+        let n = phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(600),
+            stdout.read_line(&mut line),
+        )
+        .await
+        .expect("direct publication barrier timed out")
+        .unwrap();
+        assert!(
+            n > 0 && line.len() < 4096,
+            "missing or oversized direct publication marker"
+        );
+        let marker: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(marker["phase"], "direct-published");
+        let direct_request = marker["requestId"].as_str().unwrap();
+        uuid::Uuid::parse_str(direct_request).unwrap();
+        let before = db
+            .get_product_creation_job(direct_request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            before
+                .published_product_id
+                .as_ref()
+                .map(ProductConversationId::as_str),
+            marker["memberId"].as_str()
+        );
+        assert_eq!(
+            before.published_conversation_id.as_deref(),
+            marker["runtimeId"].as_str()
+        );
+        let destination = db
+            .verify_published_project_workspace_for_qualification(direct_request)
+            .await
+            .unwrap();
+        let old_runtime = std::sync::Arc::downgrade(&state.runtime);
+        shutdown.send(()).expect("direct server still running");
+        finish_edit_fixture(server, &edit_tasks, std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        drop(state);
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), db.pool().close())
+            .await
+            .expect("direct pool did not close");
+        drop(db);
+        assert!(
+            old_runtime.upgrade().is_none(),
+            "direct runtime survived teardown"
+        );
+        let db = phoenix_db::Database::open(dbpath.to_str().unwrap())
+            .await
+            .unwrap()
+            .with_qualification_composition_parent(&direct_parent)
+            .unwrap();
+        assert_eq!(
+            db.get_product_creation_job(direct_request)
+                .await
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        assert_eq!(
+            db.verify_published_project_workspace_for_qualification(direct_request)
+                .await
+                .unwrap(),
+            destination
+        );
+        let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+            db.clone(),
+            std::sync::Arc::new(ProjectQualificationLlm::default()),
+        );
+        crate::api::federation::gate::enable_test_federation(&mut state);
+        let edit_tasks = EditTasks::default();
+        let app =
+            project_fixture_router(&state, workspace, edit_tasks.clone(), direct_parent.clone());
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = stop.await;
+            })
+            .await
+            .unwrap();
+        });
+        stdin.write_all(b"{\"phase\":\"ready\"}\n").await.unwrap();
+        (db, state, shutdown, server, edit_tasks, marker)
+    };
     stdin.shutdown().await.unwrap();
     drop(stdin);
     let mut result = String::new();
@@ -2819,6 +3134,14 @@ async fn project_blueprint_real_browser() {
     let status = status.expect("browser did not exit").unwrap();
     assert!(status.success(), "browser failed: {status}");
     let receipt: serde_json::Value = serde_json::from_str(&result).expect("browser receipt");
+    #[cfg(target_os = "linux")]
+    for (marker_key, receipt_key) in [
+        ("requestId", "directRequestId"),
+        ("memberId", "directMemberId"),
+        ("runtimeId", "directRuntimeId"),
+    ] {
+        assert_eq!(direct_marker[marker_key], receipt[receipt_key]);
+    }
     assert_eq!(receipt["exchangeRequestId"], request_id);
     let id = receipt["projectId"].as_str().unwrap();
     let statuses: Vec<String> = sqlx::query_scalar("SELECT j.status FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id=j.request_id WHERE p.project_id=?1 ORDER BY j.status")
@@ -2832,6 +3155,14 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(archived, 1);
+    assert!(!archived_request_not_accepted(&db, id, &request_id)
+        .await
+        .unwrap());
+    assert!(
+        archived_request_not_accepted(&db, id, &uuid::Uuid::new_v4().to_string())
+            .await
+            .unwrap()
+    );
 
     let first_request = receipt["firstExchangeRequestId"].as_str().unwrap();
     let second_request = receipt["exchangeRequestId"].as_str().unwrap();
@@ -2945,6 +3276,8 @@ async fn project_blueprint_real_browser() {
     }
     assert_ne!(managed_paths[0], managed_paths[1]);
     let live_project = receipt["liveProjectId"].as_str().expect("live Project ID");
+    #[cfg(target_os = "linux")]
+    assert_retained_direct(&db, &receipt, live_project, &git, &shared).await;
     let live_request = receipt["liveRequestId"].as_str().expect("live request ID");
     let live_member = receipt["liveMemberId"].as_str().expect("live member ID");
     let live_runtime = receipt["liveRuntimeId"].as_str().expect("live runtime ID");
@@ -2977,7 +3310,11 @@ async fn project_blueprint_real_browser() {
             .fetch_one(db.pool())
             .await
             .unwrap();
-    assert_eq!(live_count, 1, "one accepted retained Project member");
+    assert_eq!(
+        live_count,
+        if cfg!(target_os = "linux") { 2 } else { 1 },
+        "retained Project member count"
+    );
     let live_reservations: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1",
     )
@@ -3109,6 +3446,40 @@ async fn project_blueprint_real_browser() {
         actual_worktrees == expected_worktrees,
         "no unexpected worktrees"
     );
+    let mut expected_branches = initial_branches
+        .iter()
+        .map(|entry| entry.split_once(' ').unwrap().0.to_owned())
+        .collect::<Vec<_>>();
+    for path in &managed_paths {
+        let branch = phoenix_core::git::test_command(&[])
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        if branch.status.success() {
+            expected_branches.push(String::from_utf8(branch.stdout).unwrap().trim().to_owned());
+        } else {
+            assert_eq!(branch.status.code(), Some(1));
+        }
+    }
+    expected_branches.sort();
+    expected_branches.dedup();
+    let actual_branch_values = branch_refs(&git);
+    for entry in &initial_branches {
+        assert!(
+            actual_branch_values.contains(entry),
+            "existing branch ref changed: {entry}"
+        );
+    }
+    let mut actual_branches = actual_branch_values
+        .iter()
+        .map(|entry| entry.split_once(' ').unwrap().0.to_owned())
+        .collect::<Vec<_>>();
+    actual_branches.sort();
+    assert_eq!(
+        actual_branches, expected_branches,
+        "no unexpected branch refs"
+    );
     assert!(
         std::fs::read(git.join("keep")).unwrap() == b"git-content",
         "source representative contents differ"
@@ -3158,6 +3529,23 @@ async fn project_blueprint_real_browser() {
         refused, 0,
         "archived Project must not accept the attempted request"
     );
+    #[cfg(target_os = "linux")]
+    {
+        let request = receipt["archivedUncertainRequestId"].as_str().unwrap();
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM product_creation_jobs WHERE request_id=?1), \
+             (SELECT count(*) FROM product_creation_projects WHERE request_id=?1)",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            counts,
+            (0, 0),
+            "refused uncertain request must not have a job or capture"
+        );
+    }
     let accepted_members: i64 =
         sqlx::query_scalar("SELECT count(*) FROM product_creation_projects WHERE project_id=?1")
             .bind(id)
@@ -3202,6 +3590,7 @@ async fn project_blueprint_real_browser() {
         Path(lease_project.clone()),
         Json(MemberInput {
             request_id: lease_request.clone(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
@@ -3212,6 +3601,7 @@ async fn project_blueprint_real_browser() {
         Path(lease_project.clone()),
         Json(MemberInput {
             request_id: cancelled_exchange.clone(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
@@ -3870,6 +4260,7 @@ async fn project_blueprint_real_browser() {
         Path(control_project.clone()),
         Json(MemberInput {
             request_id: cancelled_request.clone(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
@@ -3975,6 +4366,7 @@ async fn project_blueprint_real_browser() {
         Path(control_project),
         Json(MemberInput {
             request_id: control_request.clone(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
@@ -4123,14 +4515,17 @@ async fn project_blueprint_real_browser() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     shared_entries.sort();
-    assert!(
-        shared_entries
-            == [
-                "keep",
-                "qualification-exposure-probe",
-                "qualification-source-probe"
-            ]
-            .map(std::ffi::OsString::from),
+    let mut expected_shared = vec![
+        std::ffi::OsString::from("keep"),
+        std::ffi::OsString::from("qualification-exposure-probe"),
+        std::ffi::OsString::from("qualification-source-probe"),
+    ];
+    #[cfg(target_os = "linux")]
+    expected_shared
+        .extend(["direct-from-origin", "direct-from-view"].map(std::ffi::OsString::from));
+    expected_shared.sort();
+    assert_eq!(
+        shared_entries, expected_shared,
         "shared directory inventory differs"
     );
     assert!(
@@ -4153,6 +4548,13 @@ async fn project_blueprint_real_browser() {
         .output()
         .unwrap();
     assert!(after.status.success());
+    #[cfg(target_os = "linux")]
+    {
+        let mut expected = before.stdout.clone();
+        expected.extend_from_slice(b"?? from-origin\n?? from-view\n");
+        assert_eq!(expected, after.stdout);
+    }
+    #[cfg(not(target_os = "linux"))]
     assert_eq!(before.stdout, after.stdout);
     reopened.pool().close().await;
     db.pool().close().await;
