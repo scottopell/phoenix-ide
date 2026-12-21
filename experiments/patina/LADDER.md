@@ -93,3 +93,23 @@ Exercised `phoenix-db`'s real 10-connection SQLite pool (`MAX_CONNECTIONS = 10`,
 | Heavy (`14w/10r/3rec`, `8 KiB`, `150‰` delay) | `6.720 s` (`690 ms`) | `136.92 ms` | `4,236.42 ms` | 103,296 | 57 | 18,911 | 31.5 / 12.8 MiB | 134.2 MiB |
 | Ephyra worst (`12w/10r/2rec`, `16 KiB`, `0‰`) | `271.2 ms` (`1,109 ms`) | `14.76 ms` | `168.79 ms` | 111,063 | 34 | 22,587 | 51.4 / 14.9 MiB | 134.2 MiB |
 | Ephyra worst (`12w/10r/2rec`, `16 KiB`, `200‰`) | `10.408 s` (`950 ms`) | **`1,196.63 ms`** | **`5,111.45 ms`** | 111,011 | **85** | 19,411 | 42.8 / 17.1 MiB | 138.3 MiB |
+
+## Rung 7 (Experimental Perf): Super-linear scaling, CPU flamegraphs & `ENOMEM` survival
+
+Measured deterministic N vs 2N scaling (`N = 50, 100, 200, 400`, 1 KiB user/agent/tool messages) via `patina inspect profile`, captured a zero-`perf_event_open` CPU flamegraph via `--profile-cpu` + `patina inspect folded` (42.1M deterministic samples on `N = 200`), and stressed 12 × 64 KiB tool outputs under `--faults mem` (`mem-error-permille=5`, 20 seeds) and hard `mem-limit-mb` ceilings (16–128 MiB) with out-of-band `PRAGMA integrity_check` + `foreign_key_check` verification (`check_disk_integrity.sh`).
+
+**Key findings:**
+- **Zero O(N²) cliffs from 50 → 400 messages:** `add_message_with_seq` (`2.00× / 2.01× / 2.04×`), `get_messages` (`1.63× / 1.80× / 1.91×`), and `Fts5Retriever::reconcile` (`1.48× / 1.75× / 1.93×`) all scale cleanly O(N); incremental `get_messages_after` (`0.20–0.24 ms`) and FTS5 `retrieve` (`0.28–0.32 ms`) stay O(1); `peak mapped` stayed flat at `132.5 MiB`.
+- **Top deterministic CPU flamegraph hotspots (`N = 200`, 42.1M samples):**
+  1. `sqlite3ReadSchema` / `sqlite3Init` / `sqlite3Reprepare` (per-connection schema parsing on pool connections)
+  2. `fts5PorterTokenize` / `fts5UnicodeTokenize` (synchronous FTS5 indexing on append)
+  3. `serde_json::ser::to_string` inside `Database::add_message_with_seq_and_origin`
+  4. `pagerWalFrames` / `walChecksumBytes` (WAL frame checksumming)
+- **100% SQLite integrity under OOM / `ENOMEM`:** **20/20** `--faults mem` runs (16 completed, 4 OOM-aborted) and **7/7** hard `mem-limit-mb` runs (OOM-exit at 16–48 MiB, clean completion at ≥64 MiB) left zero database corruption (`DB_OK` on every run).
+
+| Scale `N` | `append` | `get_messages` | `get_messages_after` | FTS `retrieve` | `reconcile` | Syscalls | `fsync` | Read / Write | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 50 | `20.08 ms` | `0.46 ms` | `0.21 ms` | `0.29 ms` | `1.48 ms` | 35,265 | 4 | 9.6 / 4.1 MiB | 132.5 MiB |
+| 100 | `40.09 ms` (`2.00×`) | `0.75 ms` (`1.63×`) | `0.21 ms` | `0.31 ms` | `2.19 ms` (`1.48×`) | 52,723 | 9 | 15.6 / 8.1 MiB | 132.5 MiB |
+| 200 | `80.63 ms` (`2.01×`) | `1.35 ms` (`1.80×`) | `0.20 ms` | `0.32 ms` | `3.83 ms` (`1.75×`) | 88,389 | 15 | 28.1 / 16.5 MiB | 132.5 MiB |
+| 400 | `164.71 ms` (`2.04×`) | `2.58 ms` (`1.91×`) | `0.24 ms` | `0.28 ms` | `7.38 ms` (`1.93×`) | 162,347 | 31 | 58.3 / 34.2 MiB | 132.5 MiB |

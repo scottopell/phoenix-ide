@@ -37,6 +37,8 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `pool_contention.rs` | Real-SQLite 10-slot pool contention probe running concurrent writers, readers, FTS reconcilers, and a high-priority Stop-write latency probe. |
 | `pool_hunt.rs` | Experimental Ephyra+Patina targeted performance search steering `ephyra::target(stop_max_ms + write_max_ms)` on guest-measured contention latency to evolve worst-case SQLite contention workloads. |
 | `build_pool_contention.sh` | Temporarily splices `pool_contention.rs` into `phoenix-db`, builds `pool_guest`, and restores the tree on exit. |
+| `scaling_oom.rs` | Deterministic N vs 2N scaling curve (`append`, `get_messages`, `get_messages_after`, FTS `retrieve`/`reconcile`) and large 64 KiB tool-output `ENOMEM`/`mem-limit-mb` survival harness. |
+| `build_scaling_oom.sh` | Temporarily splices `scaling_oom.rs` into `phoenix-db`, builds `scale_guest`, and restores the tree on exit. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 
