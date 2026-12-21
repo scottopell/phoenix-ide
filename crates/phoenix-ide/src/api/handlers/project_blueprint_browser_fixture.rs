@@ -2499,7 +2499,7 @@ async fn external_parent_linked_checkout_full_lifecycle() {
         Path(project.clone()),
         Json(MemberInput {
             request_id: request.clone(),
-            workspace: Default::default(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
@@ -3038,7 +3038,10 @@ async fn project_blueprint_real_browser() {
             .unwrap()
             .unwrap();
         assert_eq!(
-            before.published_product_id.as_ref().map(|id| id.as_str()),
+            before
+                .published_product_id
+                .as_ref()
+                .map(ProductConversationId::as_str),
             marker["memberId"].as_str()
         );
         assert_eq!(
@@ -3587,7 +3590,7 @@ async fn project_blueprint_real_browser() {
         Path(lease_project.clone()),
         Json(MemberInput {
             request_id: lease_request.clone(),
-            workspace: Default::default(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
@@ -3598,7 +3601,7 @@ async fn project_blueprint_real_browser() {
         Path(lease_project.clone()),
         Json(MemberInput {
             request_id: cancelled_exchange.clone(),
-            workspace: Default::default(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
@@ -4257,7 +4260,7 @@ async fn project_blueprint_real_browser() {
         Path(control_project.clone()),
         Json(MemberInput {
             request_id: cancelled_request.clone(),
-            workspace: Default::default(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
@@ -4363,7 +4366,7 @@ async fn project_blueprint_real_browser() {
         Path(control_project),
         Json(MemberInput {
             request_id: control_request.clone(),
-            workspace: Default::default(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }),
     )
     .await
