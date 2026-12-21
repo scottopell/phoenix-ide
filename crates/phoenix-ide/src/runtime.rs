@@ -489,6 +489,7 @@ type RuntimeMaterializationResult = Result<ConversationHandle, String>;
 
 struct RuntimeMaterializationSlot {
     result_tx: watch::Sender<Option<RuntimeMaterializationResult>>,
+    project_request: Option<String>,
 }
 
 pub(crate) fn is_invalid_runtime_cwd_error(error: &str) -> bool {
@@ -733,6 +734,10 @@ enum SteeringAppendAuthority<'a> {
 
 enum RuntimeMaterializationAdmission {
     Ordinary,
+    #[cfg(unix)]
+    PrivateDirectProject {
+        request_id: String,
+    },
     #[cfg(all(test, unix))]
     PublishedProjectQualification {
         request_id: String,
@@ -1017,6 +1022,35 @@ impl LiveConversationState {
 }
 
 /// Handle to interact with a running conversation
+struct PrivateProjectHandoff(Option<Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>>);
+
+impl PrivateProjectHandoff {
+    fn release(&mut self) -> Result<(), String> {
+        if let Some(gate) = self.0.take() {
+            if let Some(sender) = gate
+                .lock()
+                .map_err(|_| "Project handoff lock poisoned")?
+                .take()
+            {
+                sender
+                    .send(())
+                    .map_err(|_| "Project executor stopped before handoff")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PrivateProjectHandoff {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0.take() {
+            if let Ok(mut sender) = gate.lock() {
+                sender.take();
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ConversationHandle {
     pub event_tx: ConversationEventSender,
@@ -1038,6 +1072,8 @@ pub struct ConversationHandle {
     /// handle share the same pointer so `Arc::ptr_eq` is a reliable identity
     /// check even across cheap clones.
     identity: Arc<()>,
+    private_project_request: Option<String>,
+    private_project_gate: Option<Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>>,
     /// Live-state observer. The executor writes to the paired sender on every
     /// state transition; readers call `state_rx.borrow().phase` to get the current
     /// executor state without acquiring the `runtimes` lock or touching the DB.
@@ -6153,6 +6189,111 @@ impl RuntimeManager {
         Ok(ToolRegistry::coordinator(coordinator_tools, catalog))
     }
 
+    async fn project_mapping_request(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>, String> {
+        let mapping: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT scope.project_mapping_request_id FROM conversations conversation JOIN work_scopes scope ON scope.id = conversation.work_scope_id WHERE conversation.id = ?1",
+        )
+        .bind(conversation_id)
+        .fetch_optional(self.db().pool())
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(mapping.flatten())
+    }
+
+    pub(crate) async fn require_ordinary_runtime(
+        &self,
+        conversation_id: &str,
+    ) -> Result<(), String> {
+        if self
+            .project_mapping_request(conversation_id)
+            .await?
+            .is_some()
+        {
+            return Err("Project workspace requires private admission".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn verify_private_project(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<(), String> {
+        if self
+            .project_mapping_request(conversation_id)
+            .await?
+            .as_deref()
+            != Some(request_id)
+        {
+            return Err("Project workspace mapping does not match admission".into());
+        }
+        let job = self
+            .db()
+            .get_product_creation_job(request_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Project job missing")?;
+        if job.status != "published"
+            || job.published_conversation_id.as_deref() != Some(conversation_id)
+        {
+            return Err("Project admission requires the published member".into());
+        }
+        let workspace = self
+            .db()
+            .verify_published_direct_project_workspace(request_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let conversation = self
+            .db()
+            .get_conversation(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if conversation.cwd != workspace {
+            return Err("published Project workspace differs from conversation".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn require_no_private_project_recovery(
+        &self,
+        conversation_id: &str,
+    ) -> Result<(), String> {
+        let conversation = self
+            .db()
+            .get_conversation(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let terminal = self
+            .db()
+            .workflow_repository()
+            .load_active_terminal_obligation(&phoenix_workflow::ConversationAuthority(
+                conversation_id.to_owned(),
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+        let committed = self
+            .db()
+            .has_committed_steering_turn(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let occurrence = self.execution_occurrence_recovery(conversation_id).await?;
+        if conversation.state != ConvState::Idle
+            || terminal.is_some()
+            || committed
+            || occurrence
+                .as_ref()
+                .is_some_and(ExecutionOccurrenceRecovery::needs_resume)
+        {
+            return Err("private Project runtime requires unsupported startup recovery".into());
+        }
+        Ok(())
+    }
+
     /// Get or materialize the in-memory runtime for a durable conversation.
     ///
     /// Materialization is single-flight per conversation. Unrelated conversations
@@ -6163,7 +6304,11 @@ impl RuntimeManager {
         conversation_id: &str,
     ) -> Result<ConversationHandle, String> {
         self.require_local_authority_admission()?;
+        self.require_ordinary_runtime(conversation_id).await?;
         if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
+            if handle.private_project_request.is_some() {
+                return Err("Project workspace requires private admission".into());
+            }
             return Ok(handle);
         }
         let conversation = self
@@ -6184,7 +6329,7 @@ impl RuntimeManager {
                 .map_err(|error| error.to_string())?;
             Box::pin(self.get_or_create(&parent_id)).await?;
         }
-        self.get_or_create_inner(conversation_id, false).await
+        self.get_or_create_inner(conversation_id, false, None).await
     }
 
     async fn get_or_create_continuation_maintenance(
@@ -6205,7 +6350,7 @@ impl RuntimeManager {
             self.evict_runtime(conversation_id, EvictionReason::RecoveryReconciliation)
                 .await;
         }
-        self.get_or_create_inner(conversation_id, true).await
+        self.get_or_create_inner(conversation_id, true, None).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6213,18 +6358,38 @@ impl RuntimeManager {
         self: &Arc<Self>,
         conversation_id: &str,
         exhausted_maintenance: bool,
+        project_request: Option<String>,
     ) -> Result<ConversationHandle, String> {
+        match project_request.as_deref() {
+            #[cfg(unix)]
+            Some(request_id) => {
+                self.verify_private_project(conversation_id, request_id)
+                    .await?
+            }
+            #[cfg(not(unix))]
+            Some(_) => return Err("private Project admission is unavailable".into()),
+            None => self.require_ordinary_runtime(conversation_id).await?,
+        }
         if let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() {
+            if handle.private_project_request != project_request {
+                return Err("incompatible cached runtime admission".into());
+            }
             return Ok(handle);
         }
 
         let (mut result_rx, is_owner) = {
             let mut creations = self.runtime_creations.lock().await;
             if let Some(slot) = creations.get(conversation_id) {
+                if slot.project_request != project_request {
+                    return Err("incompatible runtime admission is in progress".into());
+                }
                 (slot.result_tx.subscribe(), false)
             } else {
                 let (result_tx, result_rx) = watch::channel(None);
-                let slot = Arc::new(RuntimeMaterializationSlot { result_tx });
+                let slot = Arc::new(RuntimeMaterializationSlot {
+                    result_tx,
+                    project_request: project_request.clone(),
+                });
                 creations.insert(conversation_id.to_string(), slot);
                 (result_rx, true)
             }
@@ -6248,7 +6413,17 @@ impl RuntimeManager {
                     let result = Box::pin(worker_manager.materialize_runtime(
                         &worker_conversation_id,
                         exhausted_maintenance,
-                        RuntimeMaterializationAdmission::Ordinary,
+                        match project_request {
+                            #[cfg(unix)]
+                            Some(request_id) => {
+                                RuntimeMaterializationAdmission::PrivateDirectProject { request_id }
+                            }
+                            #[cfg(not(unix))]
+                            Some(_) => {
+                                return Err("private Project admission is unavailable".to_string())
+                            }
+                            None => RuntimeMaterializationAdmission::Ordinary,
+                        },
                     ))
                     .instrument(span.clone())
                     .await;
@@ -6812,6 +6987,17 @@ impl RuntimeManager {
         exhausted_maintenance: bool,
         admission: RuntimeMaterializationAdmission,
     ) -> Result<ConversationHandle, String> {
+        #[cfg(unix)]
+        let private_project_request = match &admission {
+            RuntimeMaterializationAdmission::PrivateDirectProject { request_id } => {
+                self.verify_private_project(conversation_id, request_id)
+                    .await?;
+                Some(request_id.clone())
+            }
+            _ => None,
+        };
+        #[cfg(not(unix))]
+        let private_project_request: Option<String> = None;
         #[cfg(all(test, unix))]
         if let RuntimeMaterializationAdmission::PublishedProjectQualification {
             request_id, ..
@@ -6840,6 +7026,9 @@ impl RuntimeManager {
                 RuntimeMaterializationAdmission::PublishedProjectQualification { .. }
             ) {
                 return Err("qualification runtime already exists".into());
+            }
+            if handle.private_project_request != private_project_request {
+                return Err("incompatible cached runtime admission".into());
             }
             return Ok(handle);
         }
@@ -6926,18 +7115,27 @@ impl RuntimeManager {
             }
             None => (false, None),
         };
-        let terminal_recovery = match self
-            .settle_database_terminal_obligation(conversation_id)
-            .await
-        {
-            Ok(recovery) => recovery,
-            Err(DatabaseTerminalRecoveryError::Unclassifiable(error)) => {
-                self.signal_fatal_local_authority("runtime_materialization_terminal_recovery");
-                return Err(format!(
-                    "fatal local terminal authority is unclassifiable: {error}"
-                ));
+        #[cfg(unix)]
+        if private_project_request.is_some() {
+            self.require_no_private_project_recovery(conversation_id)
+                .await?;
+        }
+        let terminal_recovery = if private_project_request.is_some() {
+            DatabaseTerminalRecovery::NoObligation
+        } else {
+            match self
+                .settle_database_terminal_obligation(conversation_id)
+                .await
+            {
+                Ok(recovery) => recovery,
+                Err(DatabaseTerminalRecoveryError::Unclassifiable(error)) => {
+                    self.signal_fatal_local_authority("runtime_materialization_terminal_recovery");
+                    return Err(format!(
+                        "fatal local terminal authority is unclassifiable: {error}"
+                    ));
+                }
+                Err(error) => return Err(error.to_string()),
             }
-            Err(error) => return Err(error.to_string()),
         };
         let terminal_committed = terminal_recovery.committed();
         self.complete_database_terminal_recovery(conversation_id, terminal_recovery)
@@ -7111,6 +7309,13 @@ impl RuntimeManager {
                     context.resource_authority = authority.authority;
                     context.work_scope_worktree = authority.worktree_path().map(PathBuf::from);
                 }
+                #[cfg(unix)]
+                RuntimeMaterializationAdmission::PrivateDirectProject { request_id } => {
+                    self.verify_private_project(conversation_id, request_id)
+                        .await?;
+                    context.resource_authority = crate::work_scope::ResourceAuthority::Restricted;
+                    context.work_scope_worktree = None;
+                }
                 #[cfg(all(test, unix))]
                 RuntimeMaterializationAdmission::PublishedProjectQualification {
                     request_id,
@@ -7221,7 +7426,9 @@ impl RuntimeManager {
         };
         let agent_catalog: Arc<[phoenix_agents::AgentDefinition]> =
             Arc::from(agent_config.agents.clone());
-        let tool_executor = if let Some(named) = named {
+        let tool_executor = if private_project_request.is_some() {
+            ToolRegistryExecutor::no_tools()
+        } else if let Some(named) = named {
             ToolRegistryExecutor::named_coordinator(
                 self.db.clone(),
                 Arc::clone(&self.coordinator_extensions),
@@ -7365,8 +7572,18 @@ impl RuntimeManager {
         // REQ-BED-007 says resume from idle, but we need to handle interrupted turns
         let (startup_llm_recovery_ack_tx, startup_llm_recovery_ack_rx) = oneshot::channel();
         let startup_llm_recovery_ack = Arc::new(AsyncMutex::new(Some(startup_llm_recovery_ack_rx)));
+        if private_project_request.is_some()
+            && (conv.state != ConvState::Idle
+                || active_direct_turn.is_some()
+                || has_resumable_occurrence
+                || recovered_terminal_obligation.is_some())
+        {
+            return Err("private Project runtime does not support startup recovery".into());
+        }
         let (mut initial_state, mut initial_state_updated_at, mut needs_auto_continue) =
-            if let Some(obligation) = &recovered_terminal_obligation {
+            if private_project_request.is_some() {
+                (conv.state.clone(), conv.state_updated_at, false)
+            } else if let Some(obligation) = &recovered_terminal_obligation {
                 (
                     obligation.projection.state.clone(),
                     obligation.projection.state_updated_at,
@@ -7479,6 +7696,14 @@ impl RuntimeManager {
             && !self
                 .has_persisted_llm_request_owner(conversation_id)
                 .await?;
+        if private_project_request.is_some()
+            && (!matches!(initial_state, ConvState::Idle)
+                || active_direct_turn.is_some()
+                || has_resumable_occurrence
+                || resumable_owner)
+        {
+            return Err("private Project runtime does not support startup recovery".into());
+        }
         let materialized_baton = matches!(
             active_direct_turn,
             Some(LoadedActiveDirectTurn::Materialized { .. })
@@ -7533,6 +7758,9 @@ impl RuntimeManager {
             None
         };
 
+        if private_project_request.is_some() && active_direct_turn.is_some() {
+            return Err("private Project runtime does not support active direct turns".into());
+        }
         let named_runtime = context.is_named_coordinator();
         let (handoff_review_tx, handoff_review_rx) = mpsc::channel(1);
         let runtime: ProductionRuntime = ConversationRuntime::new(
@@ -7617,6 +7845,12 @@ impl RuntimeManager {
             runtime
         };
 
+        let runtime = if private_project_request.is_some() {
+            runtime.with_startup_steering_parked()
+        } else {
+            runtime
+        };
+
         // Create the live-state watch channel seeded with the initial state.
         // The executor writes to `state_tx` on every transition; the handle
         // exposes `state_rx` to HTTP handlers via `effective_conversation_state`.
@@ -7691,6 +7925,12 @@ impl RuntimeManager {
         // removing a replacement entry created after eviction.
         let identity = Arc::new(());
         let cleanup_identity = identity.clone();
+        let (private_project_gate, private_project_gate_rx) = if private_project_request.is_some() {
+            let (tx, rx) = oneshot::channel();
+            (Some(Arc::new(std::sync::Mutex::new(Some(tx)))), Some(rx))
+        } else {
+            (None, None)
+        };
         let handle = ConversationHandle {
             event_tx: event_tx.clone(),
             acknowledged_event_tx: acknowledged_event_tx.clone(),
@@ -7698,6 +7938,8 @@ impl RuntimeManager {
             turn_trigger: turn_trigger.clone(),
             broadcast_tx: broadcaster.clone(),
             identity: identity.clone(),
+            private_project_request: private_project_request.clone(),
+            private_project_gate: private_project_gate.clone(),
             state_rx: state_rx.clone(),
             startup_llm_recovery_ack: Arc::clone(&startup_llm_recovery_ack),
             sub_agent_run: live_sub_agent_run.clone(),
@@ -7731,6 +7973,9 @@ impl RuntimeManager {
                     ) {
                         return Err("qualification runtime already exists".into());
                     }
+                    if existing.private_project_request != private_project_request {
+                        return Err("incompatible runtime admission during publication".into());
+                    }
                     let existing = existing.clone();
                     reservations.remove(conversation_id);
                     return Ok(existing);
@@ -7744,6 +7989,8 @@ impl RuntimeManager {
                         turn_trigger,
                         broadcast_tx: broadcaster,
                         identity,
+                        private_project_request: private_project_request.clone(),
+                        private_project_gate: private_project_gate.clone(),
                         state_rx,
                         startup_llm_recovery_ack: Arc::clone(&startup_llm_recovery_ack),
                         sub_agent_run: live_sub_agent_run.clone(),
@@ -7762,7 +8009,8 @@ impl RuntimeManager {
                 finished,
                 ..
             } => Some((cancellation, finished)),
-            RuntimeMaterializationAdmission::Ordinary => None,
+            RuntimeMaterializationAdmission::Ordinary
+            | RuntimeMaterializationAdmission::PrivateDirectProject { .. } => None,
         };
         #[cfg(all(test, unix))]
         let private_shutdown_tx = handle.event_tx.clone();
@@ -7771,6 +8019,18 @@ impl RuntimeManager {
             .map(|run| run.retired.clone().drop_guard());
         tokio::spawn(async move {
             let _sub_agent_retirement = sub_agent_retirement;
+            if let Some(gate) = private_project_gate_rx {
+                if gate.await.is_err() {
+                    let mut runtimes = manager_for_cleanup.runtimes.write().await;
+                    if runtimes
+                        .get(&conv_id)
+                        .is_some_and(|h| Arc::ptr_eq(&h.identity, &cleanup_identity))
+                    {
+                        runtimes.remove(&conv_id);
+                    }
+                    return;
+                }
+            }
             #[cfg(all(test, unix))]
             if let Some((cancellation, finished)) = private_lifetime {
                 let disposition = {
@@ -7889,6 +8149,8 @@ impl RuntimeManager {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                private_project_request: None,
+                private_project_gate: None,
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
                 sub_agent_run: None,
@@ -7919,6 +8181,8 @@ impl RuntimeManager {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                private_project_request: None,
+                private_project_gate: None,
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
                 sub_agent_run: None,
@@ -8125,9 +8389,15 @@ impl RuntimeManager {
         conversation_id: &str,
         cause: crate::state_machine::event::CancelCause,
     ) -> Result<bool, String> {
+        self.require_ordinary_runtime(conversation_id).await?;
         let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() else {
             return Ok(false);
         };
+        if handle.private_project_request.is_some() {
+            return Err(
+                "private Project runtime cannot be stopped through ordinary admission".into(),
+            );
+        }
         if !handle.state_rx.borrow().phase.allows_user_cancel() {
             return Ok(false);
         }
@@ -8303,6 +8573,53 @@ impl RuntimeManager {
                 Err(cleanup) => Err(format!("{error}; cleanup failed: {cleanup}")),
             },
         }
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code, reason = "private Project dispatch is not enabled")]
+    pub(crate) async fn wake_private_direct_project(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<SteeringWakeOutcome, String> {
+        let _acceptance_guard = self.lock_message_acceptance(conversation_id).await;
+        self.verify_private_project(conversation_id, request_id)
+            .await?;
+        if !self
+            .db
+            .has_steering_entries(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let active = self
+                .runtimes
+                .read()
+                .await
+                .get(conversation_id)
+                .is_some_and(|handle| {
+                    handle.private_project_request.as_deref() == Some(request_id)
+                });
+            if !active {
+                self.require_no_private_project_recovery(conversation_id)
+                    .await?;
+            }
+            return Ok(SteeringWakeOutcome::NothingToDrain);
+        }
+        let handle = self
+            .get_or_create_inner(conversation_id, false, Some(request_id.to_owned()))
+            .await?;
+        let mut handoff = PrivateProjectHandoff(handle.private_project_gate.clone());
+        self.verify_private_project(conversation_id, request_id)
+            .await?;
+        handoff.release()?;
+        deposit_turn_trigger(&handle);
+        let AcknowledgedEventOutcome::SteeringWake(outcome) = self
+            .deliver_acknowledged_event(conversation_id, &handle, Event::SteeringQueueChanged)
+            .await?
+        else {
+            return Err("Project steering wake received a non-steering acknowledgement".into());
+        };
+        Ok(outcome)
     }
 
     pub(crate) async fn wake_deferred_steering(
@@ -8842,7 +9159,23 @@ impl RuntimeManager {
     /// observe the row gone seconds later).
     pub async fn try_get_handle(&self, conversation_id: &str) -> Option<ConversationHandle> {
         let runtimes = self.runtimes.read().await;
-        runtimes.get(conversation_id).cloned()
+        runtimes
+            .get(conversation_id)
+            .filter(|handle| handle.private_project_request.is_none())
+            .cloned()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn private_project_test_handle(
+        &self,
+        conversation_id: &str,
+    ) -> Option<ConversationHandle> {
+        self.runtimes
+            .read()
+            .await
+            .get(conversation_id)
+            .filter(|handle| handle.private_project_request.is_some())
+            .cloned()
     }
 
     /// Subscribe to the authoritative in-memory state for one conversation.
@@ -11740,6 +12073,8 @@ mod scope_liveness_tests {
             turn_trigger: TurnTriggerSlot::default(),
             broadcast_tx,
             identity: Arc::new(()),
+            private_project_request: None,
+            private_project_gate: None,
             state_rx,
             startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
             sub_agent_run,
@@ -11881,6 +12216,8 @@ mod scope_liveness_tests {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                private_project_request: None,
+                private_project_gate: None,
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
                 sub_agent_run: None,
@@ -13333,6 +13670,8 @@ mod scope_liveness_tests {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                private_project_request: None,
+                private_project_gate: None,
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
                 sub_agent_run: None,
@@ -13789,6 +14128,8 @@ mod scope_liveness_tests {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                private_project_request: None,
+                private_project_gate: None,
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
                 sub_agent_run: None,
@@ -14019,6 +14360,8 @@ mod scope_liveness_tests {
                         &manager.fatal_local_authority_fence,
                     )),
                 identity: Arc::new(()),
+                private_project_request: None,
+                private_project_gate: None,
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
                 sub_agent_run: None,
@@ -14264,6 +14607,7 @@ mod scope_liveness_tests {
         manager.runtime_creations.lock().await.insert(
             conversation_id.to_string(),
             Arc::new(RuntimeMaterializationSlot {
+                project_request: None,
                 result_tx: result_tx.clone(),
             }),
         );
@@ -15380,6 +15724,8 @@ mod scope_liveness_tests {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                private_project_request: None,
+                private_project_gate: None,
                 state_rx,
                 startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
                 sub_agent_run: None,

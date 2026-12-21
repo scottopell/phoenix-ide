@@ -710,6 +710,20 @@ pub(crate) async fn select_published_project_qualification(
 
 #[cfg(unix)]
 #[allow(dead_code, reason = "private Project dispatch is not enabled")]
+pub(crate) async fn start_direct_project_member(
+    manager: &Arc<RuntimeManager>,
+    project_id: &str,
+    request_id: &str,
+) -> Result<(String, Result<crate::runtime::SteeringWakeOutcome, String>), String> {
+    let conversation_id = create_direct_project_member(manager, project_id, request_id).await?;
+    let wake = manager
+        .wake_private_direct_project(&conversation_id, request_id)
+        .await;
+    Ok((conversation_id, wake))
+}
+
+#[cfg(unix)]
+#[allow(dead_code, reason = "private Project dispatch is not enabled")]
 pub(crate) async fn create_direct_project_member(
     manager: &Arc<RuntimeManager>,
     project_id: &str,

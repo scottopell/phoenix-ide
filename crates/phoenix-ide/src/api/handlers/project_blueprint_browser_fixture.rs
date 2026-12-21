@@ -15,6 +15,8 @@ struct ProjectQualificationLlm {
 }
 
 struct QualificationGate {
+    calls: std::sync::atomic::AtomicUsize,
+    expect_no_tools: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
     provider_dropped: tokio::sync::Notify,
@@ -23,6 +25,8 @@ struct QualificationGate {
 impl Default for QualificationGate {
     fn default() -> Self {
         Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            expect_no_tools: std::sync::atomic::AtomicBool::new(false),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Semaphore::new(0),
             provider_dropped: tokio::sync::Notify::new(),
@@ -48,6 +52,16 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
             && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Project member")))),
             "qualification provider did not receive the initial objective");
         if let Some(gate) = &self.gate {
+            if gate
+                .expect_no_tools
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                assert!(
+                    request.tool_availability.declarations().is_empty(),
+                    "private Project runtime exposed tools"
+                );
+            }
+            gate.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _notice = ProviderDropNotice(gate.clone());
             gate.entered.notify_one();
             gate.release
@@ -2261,9 +2275,14 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     let reopened_before_wake = reopened_before_wake
         .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
         .unwrap();
+    let gate = std::sync::Arc::new(QualificationGate::default());
+    gate.expect_no_tools
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let resumed = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_before_wake.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm::default()),
+        std::sync::Arc::new(ProjectQualificationLlm {
+            gate: Some(gate.clone()),
+        }),
     );
     assert_eq!(
         crate::runtime::creation_worker::create_direct_project_member(
@@ -2277,23 +2296,59 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     );
     let after = std::fs::metadata(&fresh_destination).unwrap();
     assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
-    let selected = crate::runtime::creation_worker::select_published_project_qualification(
-        &resumed.runtime,
-        &fresh_request,
-    )
+    let original_destination = fresh_destination.with_extension("original-project-workspace");
+    std::fs::rename(&fresh_destination, &original_destination).unwrap();
+    std::fs::create_dir(&fresh_destination).unwrap();
+    assert!(
+        crate::runtime::creation_worker::start_direct_project_member(
+            &resumed.runtime,
+            &project,
+            &fresh_request
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    std::fs::remove_dir(&fresh_destination).unwrap();
+    std::fs::rename(&original_destination, &fresh_destination).unwrap();
+    let (first, second) = phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(
+            crate::runtime::creation_worker::start_direct_project_member(
+                &resumed.runtime,
+                &project,
+                &fresh_request
+            ),
+            crate::runtime::creation_worker::start_direct_project_member(
+                &resumed.runtime,
+                &project,
+                &fresh_request
+            ),
+        )
+    })
     .await
     .unwrap();
-    let (outcome, runtime) = resumed
-        .runtime
-        .wake_published_project_qualification(selected)
+    for result in [first, second] {
+        let (id, wake) = result.unwrap();
+        assert_eq!(id, fresh_id);
+        assert!(matches!(
+            wake.unwrap(),
+            crate::runtime::SteeringWakeOutcome::Applied
+                | crate::runtime::SteeringWakeOutcome::NothingToDrain
+        ));
+    }
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), gate.entered.notified())
         .await
         .unwrap();
-    assert!(matches!(
-        outcome,
-        crate::runtime::SteeringWakeOutcome::Applied
-            | crate::runtime::SteeringWakeOutcome::NothingToDrain
-    ));
-    let mut states = runtime.handle.state_rx.clone();
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(resumed.runtime.get_or_create(&fresh_id).await.is_err());
+    assert!(resumed.runtime.try_get_handle(&fresh_id).await.is_none());
+    let handle = resumed
+        .runtime
+        .private_project_test_handle(&fresh_id)
+        .await
+        .unwrap();
+    let mut states = handle.state_rx.clone();
+    gate.release.add_permits(1);
     phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
         loop {
             if states.borrow_and_update().phase == crate::state_machine::ConvState::Idle {
@@ -2313,7 +2368,42 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     })
     .await
     .unwrap();
-    runtime.retire().await.unwrap();
+    let (replayed_id, replayed_wake) =
+        crate::runtime::creation_worker::start_direct_project_member(
+            &resumed.runtime,
+            &project,
+            &fresh_request,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed_id, fresh_id);
+    assert_eq!(
+        replayed_wake.unwrap(),
+        crate::runtime::SteeringWakeOutcome::NothingToDrain
+    );
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    std::fs::rename(&fresh_destination, &original_destination).unwrap();
+    std::fs::create_dir(&fresh_destination).unwrap();
+    assert!(resumed.runtime.get_or_create(&fresh_id).await.is_err());
+    assert!(resumed.runtime.try_get_handle(&fresh_id).await.is_none());
+    assert!(resumed
+        .runtime
+        .wake_private_direct_project(&fresh_id, &fresh_request)
+        .await
+        .is_err());
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    std::fs::remove_dir(&fresh_destination).unwrap();
+    std::fs::rename(&original_destination, &fresh_destination).unwrap();
+    resumed
+        .runtime
+        .evict_runtime(
+            &fresh_id,
+            crate::runtime::EvictionReason::SteeringReconciliation,
+        )
+        .await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        .await
+        .unwrap();
     let messages = reopened_before_wake.get_messages(&fresh_id).await.unwrap();
     assert_eq!(
         messages
