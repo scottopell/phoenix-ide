@@ -113,3 +113,28 @@ Measured deterministic N vs 2N scaling (`N = 50, 100, 200, 400`, 1 KiB user/agen
 | 100 | `40.09 ms` (`2.00×`) | `0.75 ms` (`1.63×`) | `0.21 ms` | `0.31 ms` | `2.19 ms` (`1.48×`) | 52,723 | 9 | 15.6 / 8.1 MiB | 132.5 MiB |
 | 200 | `80.63 ms` (`2.01×`) | `1.35 ms` (`1.80×`) | `0.20 ms` | `0.32 ms` | `3.83 ms` (`1.75×`) | 88,389 | 15 | 28.1 / 16.5 MiB | 132.5 MiB |
 | 400 | `164.71 ms` (`2.04×`) | `2.58 ms` (`1.91×`) | `0.24 ms` | `0.28 ms` | `7.38 ms` (`1.93×`) | 162,347 | 31 | 58.3 / 34.2 MiB | 132.5 MiB |
+
+## Rung 8: Live `ConversationRuntime` survival under `SQLITE_BUSY` & disk write failures (PR #1640 class)
+
+Added a live-actor liveness harness (`busy_liveness.rs`, `busy_hunt.rs`) combining a real `ConversationRuntime` + real `DatabaseStorage` (`/work/phoenix.db`) with a concurrent SQLite writer holding `BEGIN IMMEDIATE` for `6.5s–9.0s` of virtual time (~10ms wall time under Patina, deterministically exhausting SQLite's 5s `busy_timeout`) plus Patina `--faults disk` (`fs-error`, `fsync-error`, `fs-delay`).
+
+**Universal liveness invariant:** after the write failure clears, the actor MUST either settle cleanly to `Idle`/`Error`/`Failed` OR latch `FatalLocalAuthorityFence` and exit with `RuntimeExitDisposition::FatalLocalAuthorityLoss` — never swallow a DB write error after consuming a one-shot wakeup and stay alive wedged in a waiting state.
+
+**Results:**
+- **Deterministic pre-fix reproduction of PR #1640 (`a2e3e2f0e`):** `busy_llm_tool_call_liveness` caught PR #1640's exact production bug on seed 1 (`patina replay` identical): `ZOMBIE ACTOR BUG ... stayed alive wedged in state=LlmRequesting (fence_latched=false) for 10s after SQLITE_BUSY cleared!`
+- **On `main` (post-PR #1640): 9/9 deterministic `SQLITE_BUSY` scenarios passed + 200/200 Ephyra+Patina live-actor disk-fault evaluations passed (`119,455` unique ELF edges, 24 targeted coverage improvements, 28.34s, 0 zombie actors).**
+- **Bonus observation (corrupted-DB edge case):** If a parent in `AwaitingSubAgents` receives `Event::SubAgentResult` when its `sub_agent_runs` row or `spawn_agents` tool message is permanently missing from SQLite, `executor.rs` (`RetryBufferedSubAgentResults`) treats that non-transient error like `SQLITE_BUSY` and retries every 50ms indefinitely instead of bounding retries.
+
+| Scenario (`busy_liveness.rs`) | Target commit | Observed outcome |
+| --- | --- | --- |
+| `busy_llm_tool_call_liveness` (PR #1640 repro) | `a2e3e2f0e` (pre-#1640) | **CAUGHT ZOMBIE BUG** (`wedged in LlmRequesting`, `fence_latched=false`, replay identical) |
+| `busy_llm_tool_call_liveness` | `main` (post-#1640) | **OK** (`FatalLocalAuthorityLoss`, `model_outcome_settlement`) |
+| `busy_llm_text_end_turn_liveness` | `main` | **OK** (`FatalLocalAuthorityLoss`, `model_outcome_settlement`) |
+| `busy_cancelling_tool_backstop_liveness` (3s backstop) | `main` | **OK** (`FatalLocalAuthorityLoss`, `ordinary_tool_outcome_settlement`) |
+| `busy_retry_timeout_liveness` (`ServerOverloadRetrying`) | `main` | **OK** (`FatalLocalAuthorityLoss`, `model_outcome_settlement`) |
+| `busy_awaiting_recovery_overload_deadline_liveness` | `main` | **OK** (re-armed deadline, self-healed to `Error`) |
+| `busy_sub_agent_timeout_liveness` (20m virtual timeout) | `main` | **OK** (re-armed deadline, self-healed to `Error`) |
+| `busy_sub_agent_result_liveness` (parent acceptance) | `main` | **OK** (re-buffered + retried cleanly to `Idle`) |
+| `busy_credential_settlement_liveness` | `main` | **OK** (self-healed to `Error`) |
+| `busy_subagent_credential_recovery_expired_liveness` (10m bound) | `main` | **OK** (self-healed to `Failed`) |
+| `busy_hunt.rs` (`disk_fault_live_actor`, 200 Ephyra evals) | `main` | **200/200 ok** (`119,455` ELF edges, 0 zombie actors) |

@@ -39,6 +39,9 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `build_pool_contention.sh` | Temporarily splices `pool_contention.rs` into `phoenix-db`, builds `pool_guest`, and restores the tree on exit. |
 | `scaling_oom.rs` | Deterministic N vs 2N scaling curve (`append`, `get_messages`, `get_messages_after`, FTS `retrieve`/`reconcile`) and large 64 KiB tool-output `ENOMEM`/`mem-limit-mb` survival harness. |
 | `build_scaling_oom.sh` | Temporarily splices `scaling_oom.rs` into `phoenix-db`, builds `scale_guest`, and restores the tree on exit. |
+| `busy_liveness.rs` | Live `ConversationRuntime` + real SQLite write-lock (`BEGIN IMMEDIATE`) and `--faults disk` zombie-actor liveness harness covering 9 transition boundaries (reproduces PR #1640 before fix). |
+| `busy_hunt.rs` | Ephyra+Patina `check_joint` driver hunting for zombie-actor hangs under injected disk I/O errors (`fs-error`, `fsync-error`, `fs-delay`) across tool, text, and stubborn-tool cancellation turns. |
+| `build_busy_liveness.sh` | Temporarily splices `busy_liveness.rs` into `phoenix_ide`, builds `busy_guest`, and restores the tree on exit. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 
