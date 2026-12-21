@@ -418,6 +418,7 @@ struct Fixture {
     db: Database,
 }
 
+#[derive(Clone, Copy)]
 struct SocketPolicy<'a> {
     alias: &'a str,
     key: [u8; 32],
