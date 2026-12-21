@@ -162,6 +162,8 @@ pub(crate) struct ExternalCompositionParent {
     path: std::path::PathBuf,
     #[cfg(target_os = "linux")]
     identity: String,
+    #[cfg(all(test, target_os = "macos"))]
+    fixture: Option<std::sync::Arc<mac_fixture_authority::Custody>>,
 }
 
 impl ExternalCompositionParent {
@@ -180,6 +182,8 @@ impl ExternalCompositionParent {
             path: path.to_owned(),
             #[cfg(target_os = "linux")]
             identity,
+            #[cfg(all(test, target_os = "macos"))]
+            fixture: None,
         })
     }
 
@@ -235,11 +239,18 @@ impl ExternalCompositionParent {
             &std::path::Path,
         ) -> Result<Option<&'static str>, String>,
     ) -> DbResult<std::os::fd::OwnedFd> {
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(custody) = &self.fixture {
+            return custody.open(&self.path, _targets, _relationship);
+        }
         Err(DbError::Serialization(
             "external composition physical separation unavailable on this platform".into(),
         ))
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_fixture_authority;
 
 fn open_private_parent(
     parent: &std::path::Path,

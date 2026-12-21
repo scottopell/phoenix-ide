@@ -61,7 +61,8 @@ jobs:
           cargo nextest --config-file "$RUNNER_TEMP/nextest.toml" run \
             -p phoenix-core -p phoenix-db -p phoenix-tools -p phoenix_ide --lib -j 1 --success-output final -E '
               (package(phoenix-db) and (test(product_creation::workspace_preparation::tests::extended_acl_is_rejected)
-                or test(product_creation::workspace_preparation::tests::external_parent_admission_and_revalidation_fail_closed)))
+                or test(product_creation::workspace_preparation::tests::external_parent_admission_and_revalidation_fail_closed)
+                or test(product_creation::workspace_preparation::mac_fixture_authority::controlled_apfs_external_parent_revalidates_and_rejects_substitution)))
               or (package(phoenix-core) and (test(process_identity::tests) or test(domain::tool_wire::bash_tmux_wire_tests)))
               or (package(phoenix-tools) and (test(bash::operations::tests) or test(bash::launch_protocol::tests)
                 or test(bash::ring::tests) or test(bash::registry::tests) or test(bash::reaper::tests)
