@@ -254,6 +254,18 @@ mod tests {
             .unwrap()
             .success());
         std::fs::write(checkout.join("existing"), b"keep").unwrap();
+        let inventory = phoenix_core::git::test_command(&[])
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&checkout)
+            .output()
+            .unwrap();
+        assert!(inventory.status.success());
+        let before_status = phoenix_core::git::test_command(&[])
+            .args(["status", "--porcelain=v1", "--untracked-files=all"])
+            .current_dir(&checkout)
+            .output()
+            .unwrap();
+        assert!(before_status.status.success());
         let database = root.join("test.db");
         let db = Database::open(database.to_str().unwrap()).await.unwrap();
         sqlx::query("INSERT INTO named_projects (id,name,created_at_us) VALUES ('p','Project',0)")
@@ -290,7 +302,77 @@ mod tests {
             .unwrap()
             .unwrap()
             .claim;
+        db.accept_unowned_project_for_qualification("uncertain", "p", &intent, Some(&capture))
+            .await
+            .unwrap();
+        let uncertain = db
+            .claim_project_product_creation(
+                "uncertain",
+                "worker",
+                "uncertain-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .claim;
+        let stale = ProductCreationClaim {
+            worker_id: uncertain.worker_id.clone(),
+            token: "stale".into(),
+            generation: uncertain.generation,
+            lease_until: uncertain.lease_until,
+        };
+        let uncertain_destination = parent.join("uncertain");
         let authority = ExternalCompositionParent::observe(&parent).unwrap();
+        assert!(!db
+            .unowned_admit(
+                "uncertain",
+                &stale,
+                uncertain_destination.to_str().unwrap(),
+                &authority.identity
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .unowned_admit(
+                "uncertain",
+                &uncertain,
+                uncertain_destination.to_str().unwrap(),
+                &authority.identity
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .unowned_admit(
+                "uncertain",
+                &uncertain,
+                parent.join("second-uncertain").to_str().unwrap(),
+                &authority.identity
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .cancel_product_creation("uncertain", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        assert!(!db
+            .request_product_creation_deletion("uncertain", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        assert!(db.unowned_verify("uncertain", &authority).await.is_err());
+        assert!(!uncertain_destination.exists());
+        let uncertain_facts = db.unowned_facts("uncertain").await.unwrap();
+        assert!(!db
+            .unowned_settle(
+                "uncertain",
+                &stale,
+                &uncertain_facts,
+                "invalid",
+                &["invalid".into(), "invalid".into()]
+            )
+            .await
+            .unwrap());
         let destination = parent.join("workspace");
         db.unowned_prepare("direct", &claim, destination.to_str().unwrap(), &authority)
             .await
@@ -305,6 +387,31 @@ mod tests {
             .await
             .is_err());
         assert!(!parent.join("second").exists());
+        assert_eq!(
+            phoenix_core::git::test_command(&[])
+                .args(["worktree", "list", "--porcelain"])
+                .current_dir(&checkout)
+                .output()
+                .unwrap()
+                .stdout,
+            inventory.stdout
+        );
+        assert_eq!(
+            phoenix_core::git::test_command(&[])
+                .args(["status", "--porcelain=v1", "--untracked-files=all"])
+                .current_dir(&checkout)
+                .output()
+                .unwrap()
+                .stdout,
+            before_status.stdout
+        );
+        let managed_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_project_root_starts WHERE request_id='direct'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(managed_count, 0);
         assert!(db
             .get_product_creation_resource_reservations("direct")
             .await
