@@ -1034,11 +1034,38 @@ try {
     await openRetainedProject([livePublished, lostAcceptance], composer);
     await directChoice.waitFor();
     assert.ok(await directChoice.isChecked(), 'same-tab Project reentry retains the uncertain direct choice');
+
+    let actualReplay;
+    const corruptAcceptedRoots = async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      try {
+        const response = await route.fetch({ maxRedirects: 0, timeout: 10000 });
+        if (response.status() !== 202) return await route.fulfill({ response });
+        actualReplay = await response.json();
+        await route.fulfill({ status: 202, json: { ...actualReplay, roots: [null] } });
+      } catch {
+        await route.abort('failed');
+      }
+    };
+    await composer.route(memberURL, corruptAcceptedRoots);
+    const malformed = await submitMember(composer, liveMemberPath);
+    await composer.unroute(memberURL, corruptAcceptedRoots);
+    assert.equal(malformed.status(), 202, 'the browser receives a malformed acceptance with HTTP 202');
+    const malformedReceipt = await malformed.json().catch(() => null);
+    assert.ok(
+      isDeepStrictEqual(actualReplay, lostAcceptance)
+        && isDeepStrictEqual(malformedReceipt, { ...lostAcceptance, roots: [null] }),
+      'the intercepted replay changes only the accepted receipt roots',
+    );
+    await uncertain.filter({ hasText: /uncertain/i }).waitFor();
+    assert.ok(await directChoice.isChecked() && await directChoice.isDisabled()
+      && await managedChoice.isDisabled(), 'a malformed acceptance keeps the uncertain direct choice locked');
+
     const direct = await acceptExchange(composer, sharedRoot, liveMemberPath, 'use_this_checkout');
     assert.ok(
-      isDeepStrictEqual(direct, lostAcceptance) && retainedPosts.length === 2
-        && isDeepStrictEqual(retainedPosts[1], retainedPosts[0]),
-      'retry submits the identical Project request and returns its existing capture',
+      isDeepStrictEqual(direct, lostAcceptance) && retainedPosts.length === 3
+        && retainedPosts.every(post => isDeepStrictEqual(post, retainedPosts[0])),
+      'both retries submit the identical Project request and the final retry returns its existing capture',
     );
     const afterRetry = await openRetainedProject([livePublished, direct]);
     await afterRetry.close();
@@ -1081,7 +1108,7 @@ try {
     await directReopened.close();
     assert.ok(isDeepStrictEqual(memberCreationPosts, directCreationPostsAtCut),
       'direct member server reopen and readback did not resubmit creation');
-    assert.equal(retainedPosts.length, 2, 'retained member reopen and readback did not resubmit creation');
+    assert.equal(retainedPosts.length, 3, 'retained member reopen and readback did not resubmit creation');
     directReceipt = { directRequestId: direct.requestId, directMemberId: direct.id, directRuntimeId };
   }
   assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');

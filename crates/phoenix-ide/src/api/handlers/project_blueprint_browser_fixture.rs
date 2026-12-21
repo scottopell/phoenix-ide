@@ -2770,6 +2770,20 @@ async fn project_blueprint_real_browser() {
         .map(|path| std::fs::canonicalize(std::ffi::OsStr::from_bytes(path)).unwrap())
         .collect();
     assert_eq!(initial_worktrees, vec![git.clone()]);
+    let branch_refs = |checkout: &std::path::Path| {
+        let output = phoenix_core::git::test_command(&[])
+            .args(["for-each-ref", "--format=%(refname)", "refs/heads"])
+            .current_dir(checkout)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let initial_branches = branch_refs(&git);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -3424,6 +3438,27 @@ async fn project_blueprint_real_browser() {
     assert!(
         actual_worktrees == expected_worktrees,
         "no unexpected worktrees"
+    );
+    let mut expected_branches = initial_branches;
+    for path in &managed_paths {
+        let branch = phoenix_core::git::test_command(&[])
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        if branch.status.success() {
+            expected_branches.push(String::from_utf8(branch.stdout).unwrap().trim().to_owned());
+        } else {
+            assert_eq!(branch.status.code(), Some(1));
+        }
+    }
+    expected_branches.sort();
+    expected_branches.dedup();
+    let mut actual_branches = branch_refs(&git);
+    actual_branches.sort();
+    assert_eq!(
+        actual_branches, expected_branches,
+        "no unexpected branch refs"
     );
     assert!(
         std::fs::read(git.join("keep")).unwrap() == b"git-content",
