@@ -468,12 +468,28 @@ async fn controlled_apfs_unowned_preparation_survives_database_reopen() {
         .await
         .is_err());
     reopened.external_composition_parent = Some(custody.authority());
+    let verified_destination = reopened
+        .verify_unowned_project_for_qualification("direct")
+        .await
+        .unwrap();
+    assert_eq!(verified_destination, destination.to_str().unwrap());
+    let verified_destination = std::path::Path::new(&verified_destination);
     assert_eq!(
-        reopened
-            .verify_unowned_project_for_qualification("direct")
-            .await
-            .unwrap(),
-        destination.to_str().unwrap()
+        std::fs::read(verified_destination.join("0-direct/existing")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        std::fs::read(verified_destination.join("1-shared/existing")).unwrap(),
+        b"shared-before"
+    );
+    std::fs::write(
+        verified_destination.join("1-shared/after-reopen"),
+        b"shared-after-reopen",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(shared.join("after-reopen")).unwrap(),
+        b"shared-after-reopen"
     );
     assert_eq!(
         reopened
