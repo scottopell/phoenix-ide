@@ -275,11 +275,15 @@ mod tests {
             .unwrap();
         assert!(before_status.status.success());
         let database = root.join("test.db");
-        let db = Database::open(database.to_str().unwrap()).await.unwrap();
-        sqlx::query("INSERT INTO named_projects (id,name,created_at_us) VALUES ('p','Project',0)")
-            .execute(db.pool())
+        let db = Database::open_migrated_for_test(database.to_str().unwrap())
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO named_projects (id,name,created_at,updated_at) VALUES ('p','Project',0,0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO named_project_roots (project_id,ordinal,kind,location) VALUES ('p',0,'git_checkout',?1),('p',1,'directory',?2)")
           .bind(checkout.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
         let project = db.get_project_blueprint("p").await.unwrap().unwrap();
