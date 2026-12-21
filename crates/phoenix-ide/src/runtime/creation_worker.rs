@@ -14,6 +14,76 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(unix)]
+#[allow(dead_code, reason = "private Project dispatch is not enabled")]
+pub(crate) async fn stage_direct_project_member(
+    db: &phoenix_db::Database,
+    claimed: &phoenix_db::ClaimedProductCreationJob,
+    prepared: bool,
+) -> Result<(), String> {
+    use phoenix_core::domain::product_creation::ProductCreationWorkspace;
+    use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
+
+    let job = &claimed.job;
+    if job.intent.workspace != ProductCreationWorkspace::UseThisCheckout {
+        return Err("Project workspace is not a direct checkout".into());
+    }
+    let destination = if prepared {
+        db.read_prepared_project_workspace(&job.request_id, &claimed.claim)
+            .await
+    } else {
+        db.prepare_direct_project_workspace(claimed).await
+    }
+    .map_err(|error| error.to_string())?;
+    let now = phoenix_time::utc_now();
+    let conversation = crate::db::Conversation {
+        id: uuid::Uuid::new_v4().to_string(),
+        product_conversation_id: job.product_conversation_id.clone(),
+        slug: Some(generate_slug()),
+        title: (!job.intent.objective.trim().is_empty())
+            .then(|| title_from_text(&job.intent.objective)),
+        cwd: destination.clone(),
+        parent_conversation_id: None,
+        user_initiated: true,
+        state: ConvState::Idle,
+        state_updated_at: now,
+        created_at: now,
+        updated_at: now,
+        archived: true,
+        model: job.intent.model.clone(),
+        effort: job.intent.effort,
+        service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
+        project_id: None,
+        conv_mode: ConvMode::Direct,
+        runtime_role: RuntimeRole::User,
+        attached_work_scope_id: Some(WorkScopeId::new()),
+        desired_base_branch: None,
+        message_count: 0,
+        transcript_generation: 1,
+        seed_parent_id: None,
+        seed_label: None,
+        continued_in_conv_id: None,
+        llm_language: job.intent.llm_language,
+        spawned_from_conversation_id: None,
+    };
+    let input = phoenix_db::ProductCreationPublishInput {
+        request_id: job.request_id.clone(),
+        claim: claimed.claim.clone(),
+        conversation,
+        authority_kind: AuthorityKind::Work,
+        environment: EnvironmentContext::UnownedCwd { cwd: destination },
+        git_publication: None,
+    };
+    if !db
+        .stage_prepared_project(&input)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("Project staging claim lost".into());
+    }
+    Ok(())
+}
+
 const PRODUCT_CREATION_OWNER_MARKER: &str = "phoenix-product-creation-owner";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

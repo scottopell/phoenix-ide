@@ -2505,6 +2505,14 @@ impl Database {
         &self,
         input: &ProductCreationPublishInput,
     ) -> DbResult<bool> {
+        self.stage_prepared_project(input).await
+    }
+
+    #[cfg(unix)]
+    pub async fn stage_prepared_project(
+        &self,
+        input: &ProductCreationPublishInput,
+    ) -> DbResult<bool> {
         let destination = self
             .read_prepared_project_workspace(&input.request_id, &input.claim)
             .await?;

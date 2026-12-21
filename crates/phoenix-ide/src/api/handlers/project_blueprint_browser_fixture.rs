@@ -1852,159 +1852,145 @@ async fn prepare_exchange_member_claimed(
         .bind(request_id).fetch_one(db.pool()).await.map_err(|e| e.to_string())?;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let direct = false;
-    let destination = if was_prepared {
-        db.read_prepared_project_workspace(request_id, &claimed.claim)
-            .await
-            .map_err(|e| e.to_string())?
-    } else if direct {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let parent = external
-                .map(|(_, parent)| parent)
-                .ok_or("external parent required")?;
-            let destination = parent.join(claimed.job.product_conversation_id.as_str());
-            db.prepare_unowned_project_for_qualification(
-                request_id,
-                &claimed.claim,
-                destination.to_str().ok_or("invalid destination")?,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+    if direct {
+        crate::runtime::creation_worker::stage_direct_project_member(db, &claimed, was_prepared)
+            .await?;
+    } else {
+        let destination = if was_prepared {
             db.read_prepared_project_workspace(request_id, &claimed.claim)
                 .await
                 .map_err(|e| e.to_string())?
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        return Err("unowned qualification requires Linux".into());
-    } else {
-        let start =
-            crate::runtime::creation_worker::prepare_project_root_start(db, &claimed, 0).await?;
-        let (source, checkout, git_dir, common_dir): (String, String, String, String) = sqlx::query_as(
+        } else {
+            let start =
+                crate::runtime::creation_worker::prepare_project_root_start(db, &claimed, 0)
+                    .await?;
+            let (source, checkout, git_dir, common_dir): (String, String, String, String) = sqlx::query_as(
         "SELECT resolved_path, checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0 AND kind='git_checkout'",
     ).bind(request_id).fetch_one(db.pool()).await.map_err(|e| e.to_string())?;
-        let source = std::path::PathBuf::from(source);
-        let source_identity = crate::project_root_observation::CheckoutIdentity {
-            checkout,
-            git_dir,
-            common_dir,
-        };
-        let private_path = external
-            .map(|(private, _)| private.to_path_buf())
-            .unwrap_or_else(|| source.join(".phoenix"));
-        let parents = FixtureParents {
-            private: fixture_dir_identity(&private_path)?,
-            worktrees: fixture_dir_identity(&private_path.join("worktrees"))?,
-            private_path,
-        };
-        let effect = uuid::Uuid::new_v4().to_string();
-        let owner = uuid::Uuid::new_v4().to_string();
-        if !db
-            .admit_project_creation_effect(request_id, 0, &claimed.claim, &effect)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            return Err("Project checkout effect was not admitted".into());
-        }
-        let evidence = fixture_materialize(
-            &source,
-            std::path::Path::new(&start.2),
-            &start.0,
-            &owner,
-            &source_identity,
-            &parents,
-        )?;
-        let physical = phoenix_db::ProjectCreationPhysicalEvidence {
-            ownership_token: &owner,
-            exact_checkout_oid: &start.0,
-            checkout_identity: &evidence.checkout,
-            registration_identity: &evidence.registration,
-            common_identity: &evidence.common,
-        };
-        if !db
-            .settle_project_creation_effect(request_id, 0, &claimed.claim, &effect, &physical)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            return Err("Project checkout effect was not settled".into());
-        }
-        let parent = external
-            .map(|(_, composition)| composition.to_path_buf())
-            .unwrap_or_else(|| source.join(".phoenix/compositions"));
-        match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
-            Ok(()) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error.to_string()),
-        }
-        let destination = parent.join(claimed.job.product_conversation_id.as_str());
-        db.prepare_project_workspace(request_id, &claimed.claim, &destination)
-            .await
-            .map_err(|e| e.to_string())?;
-        let destination = db
-            .read_prepared_project_workspace(request_id, &claimed.claim)
-            .await
-            .map_err(|e| e.to_string())?;
-        for stage in [
-            Stage::ResolveRepository,
-            Stage::ResolveStartingPin,
-            Stage::MaterializeWorktree,
-            Stage::FinalizeAttachments,
-            Stage::CommitMetadata,
-        ] {
+            let source = std::path::PathBuf::from(source);
+            let source_identity = crate::project_root_observation::CheckoutIdentity {
+                checkout,
+                git_dir,
+                common_dir,
+            };
+            let private_path = external
+                .map(|(private, _)| private.to_path_buf())
+                .unwrap_or_else(|| source.join(".phoenix"));
+            let parents = FixtureParents {
+                private: fixture_dir_identity(&private_path)?,
+                worktrees: fixture_dir_identity(&private_path.join("worktrees"))?,
+                private_path,
+            };
+            let effect = uuid::Uuid::new_v4().to_string();
+            let owner = uuid::Uuid::new_v4().to_string();
             if !db
-                .advance_product_creation_provisioning_stage(request_id, &claimed.claim, stage)
+                .admit_project_creation_effect(request_id, 0, &claimed.claim, &effect)
                 .await
                 .map_err(|e| e.to_string())?
             {
-                return Err("Project preparation claim lost".into());
+                return Err("Project checkout effect was not admitted".into());
             }
+            let evidence = fixture_materialize(
+                &source,
+                std::path::Path::new(&start.2),
+                &start.0,
+                &owner,
+                &source_identity,
+                &parents,
+            )?;
+            let physical = phoenix_db::ProjectCreationPhysicalEvidence {
+                ownership_token: &owner,
+                exact_checkout_oid: &start.0,
+                checkout_identity: &evidence.checkout,
+                registration_identity: &evidence.registration,
+                common_identity: &evidence.common,
+            };
+            if !db
+                .settle_project_creation_effect(request_id, 0, &claimed.claim, &effect, &physical)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Err("Project checkout effect was not settled".into());
+            }
+            let parent = external
+                .map(|(_, composition)| composition.to_path_buf())
+                .unwrap_or_else(|| source.join(".phoenix/compositions"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error.to_string()),
+            }
+            let destination = parent.join(claimed.job.product_conversation_id.as_str());
+            db.prepare_project_workspace(request_id, &claimed.claim, &destination)
+                .await
+                .map_err(|e| e.to_string())?;
+            let destination = db
+                .read_prepared_project_workspace(request_id, &claimed.claim)
+                .await
+                .map_err(|e| e.to_string())?;
+            for stage in [
+                Stage::ResolveRepository,
+                Stage::ResolveStartingPin,
+                Stage::MaterializeWorktree,
+                Stage::FinalizeAttachments,
+                Stage::CommitMetadata,
+            ] {
+                if !db
+                    .advance_product_creation_provisioning_stage(request_id, &claimed.claim, stage)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err("Project preparation claim lost".into());
+                }
+            }
+            destination
+        };
+        let runtime_id = uuid::Uuid::new_v4().to_string();
+        let now = phoenix_time::utc_now();
+        let conversation = Conversation {
+            id: runtime_id.clone(),
+            product_conversation_id: claimed.job.product_conversation_id.clone(),
+            slug: Some(runtime_id),
+            title: Some("Mixed Project member".into()),
+            cwd: destination.clone(),
+            parent_conversation_id: None,
+            user_initiated: true,
+            state: ConvState::Idle,
+            state_updated_at: now,
+            created_at: now,
+            updated_at: now,
+            archived: true,
+            model: Some("claude-sonnet-5-5".into()),
+            effort: None,
+            service_tier: ServiceTier::Standard,
+            project_id: None,
+            conv_mode: ConvMode::Direct,
+            runtime_role: RuntimeRole::User,
+            attached_work_scope_id: Some(WorkScopeId::new()),
+            desired_base_branch: None,
+            message_count: 0,
+            transcript_generation: 1,
+            seed_parent_id: None,
+            seed_label: None,
+            continued_in_conv_id: None,
+            llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+            spawned_from_conversation_id: None,
+        };
+        let input = ProductCreationPublishInput {
+            request_id: request_id.into(),
+            claim: claimed.claim,
+            conversation,
+            authority_kind: AuthorityKind::Work,
+            environment: EnvironmentContext::UnownedCwd { cwd: destination },
+            git_publication: None,
+        };
+        if !db
+            .publish_prepared_project_for_qualification(&input)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Project staging claim lost".into());
         }
-        destination
-    };
-    let runtime_id = uuid::Uuid::new_v4().to_string();
-    let now = phoenix_time::utc_now();
-    let conversation = Conversation {
-        id: runtime_id.clone(),
-        product_conversation_id: claimed.job.product_conversation_id.clone(),
-        slug: Some(runtime_id),
-        title: Some("Mixed Project member".into()),
-        cwd: destination.clone(),
-        parent_conversation_id: None,
-        user_initiated: true,
-        state: ConvState::Idle,
-        state_updated_at: now,
-        created_at: now,
-        updated_at: now,
-        archived: true,
-        model: Some("claude-sonnet-5-5".into()),
-        effort: None,
-        service_tier: ServiceTier::Standard,
-        project_id: None,
-        conv_mode: ConvMode::Direct,
-        runtime_role: RuntimeRole::User,
-        attached_work_scope_id: Some(WorkScopeId::new()),
-        desired_base_branch: None,
-        message_count: 0,
-        transcript_generation: 1,
-        seed_parent_id: None,
-        seed_label: None,
-        continued_in_conv_id: None,
-        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
-        spawned_from_conversation_id: None,
-    };
-    let input = ProductCreationPublishInput {
-        request_id: request_id.into(),
-        claim: claimed.claim,
-        conversation,
-        authority_kind: AuthorityKind::Work,
-        environment: EnvironmentContext::UnownedCwd { cwd: destination },
-        git_publication: None,
-    };
-    if !db
-        .publish_prepared_project_for_qualification(&input)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        return Err("Project staging claim lost".into());
     }
     let job = db
         .get_product_creation_job(request_id)
@@ -2201,13 +2187,8 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .unwrap()
         .unwrap();
     let prepared_destination = parent.join(claimed.job.product_conversation_id.as_str());
-    db.prepare_unowned_project_for_qualification(
-        &request,
-        &claimed.claim,
-        prepared_destination.to_str().unwrap(),
-    )
-    .await
-    .unwrap();
+    let selected = db.prepare_direct_project_workspace(&claimed).await.unwrap();
+    assert_eq!(selected, prepared_destination.to_str().unwrap());
     db.pool().close().await;
     drop(db);
     let db = phoenix_db::Database::open(dbpath.to_str().unwrap())
@@ -2233,6 +2214,67 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         db.clone(),
         std::sync::Arc::new(ProjectQualificationLlm::default()),
     );
+    let fresh_request = uuid::Uuid::new_v4().to_string();
+    db.accept_unowned_project_for_qualification(&fresh_request, &project, &intent, Some(&capture))
+        .await
+        .unwrap();
+    let fresh = db
+        .claim_project_product_creation(
+            &fresh_request,
+            "fresh-test",
+            "fresh-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    crate::runtime::creation_worker::stage_direct_project_member(&db, &fresh, false)
+        .await
+        .unwrap();
+    let fresh_destination = parent.join(fresh.job.product_conversation_id.as_str());
+    assert!(fresh_destination.is_dir());
+    let staged: (String, bool) =
+        sqlx::query_as("SELECT j.staging_path, c.archived FROM product_creation_jobs j JOIN conversations c ON c.product_conversation_id=j.product_conversation_id WHERE j.request_id=?1")
+            .bind(&fresh_request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(staged, (fresh_destination.to_str().unwrap().into(), true));
+    let fresh_job = db
+        .get_product_creation_job(&fresh_request)
+        .await
+        .unwrap()
+        .unwrap();
+    if let Some(retry_at) = fresh_job.delivery_retry_at {
+        if let Ok(delay) = (retry_at - phoenix_time::utc_now()).to_std() {
+            // test-timing-allow: the durable retry timestamp is the delivery admission boundary.
+            phoenix_time::timer::sleep(delay).await;
+        }
+    }
+    let fresh_delivery = db
+        .claim_project_delivery_for_qualification(
+            &fresh_request,
+            "fresh-delivery",
+            "fresh-delivery-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let Json(fresh_receipt) =
+        finish_exchange_member_claimed(state.clone(), fresh_request.clone(), fresh_delivery)
+            .await
+            .unwrap();
+    assert_eq!(fresh_receipt["status"], "published");
+    let fresh_counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE product_conversation_id=?1), (SELECT count(*) FROM steering_acceptance_receipts WHERE message_id=?2)")
+        .bind(fresh.job.product_conversation_id.as_str())
+        .bind(&fresh_request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(fresh_counts, (1, 1));
     let expired_request = uuid::Uuid::new_v4().to_string();
     db.accept_unowned_project_for_qualification(
         &expired_request,
