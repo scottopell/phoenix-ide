@@ -821,6 +821,15 @@ async fn publish_exchange_member_claimed(
         prepare_exchange_member_claimed(&state, &project_id, &request_id, external, prepared)
             .await
             .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    finish_exchange_member_claimed(state, request_id, claimed).await
+}
+
+#[cfg(unix)]
+async fn finish_exchange_member_claimed(
+    state: AppState,
+    request_id: String,
+    claimed: phoenix_db::ClaimedProductCreationJob,
+) -> Result<Json<serde_json::Value>, FixtureError> {
     let direct = phoenix_db::list_write::query("UPDATE product_creation_jobs SET status = 'published', claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = NULL, provisioning_stage = 'finalize_publication', stage_updated_at_unix_micros = ?1 WHERE request_id = ?2")
         .bind(phoenix_time::utc_now().timestamp_micros()).bind(&request_id).execute(state.db.pool()).await;
     let expected = "project publication requires accepted delivery and live claim";
@@ -2162,15 +2171,66 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .execute(db.pool())
         .await
         .unwrap();
-    let Json(receipt) = publish_exchange_member_claimed(
-        state.clone(),
-        project.clone(),
-        request.clone(),
+    let delivery = prepare_exchange_member_claimed(
+        &state,
+        &project,
+        &request,
         Some((&checkout, &parent)),
         Some(claimed.clone()),
     )
     .await
     .unwrap();
+    sqlx::query(
+        "UPDATE product_creation_jobs SET claim_lease_until_unix_micros=?1 WHERE request_id=?2",
+    )
+    .bind(phoenix_time::utc_now().timestamp_micros() - 1)
+    .bind(&request)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let recovered = db
+        .claim_project_delivery_for_qualification(
+            &request,
+            "recovered-delivery",
+            "recovered-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db
+        .verify_project_workspace_for_delivery(&request, &delivery.claim)
+        .await
+        .is_err());
+    assert_eq!(
+        db.verify_project_workspace_for_delivery(&request, &recovered.claim)
+            .await
+            .unwrap(),
+        prepared_destination.to_str().unwrap()
+    );
+    let stale_runtime = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        state.db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm { gate: None }),
+    );
+    assert!(
+        crate::runtime::creation_worker::stage_project_qualification_objective(
+            &stale_runtime.runtime,
+            &delivery,
+        )
+        .await
+        .is_err()
+    );
+    let receipts_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM steering_acceptance_receipts WHERE message_id=?1")
+            .bind(&request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(receipts_before, 0);
+    let Json(receipt) = finish_exchange_member_claimed(state.clone(), request.clone(), recovered)
+        .await
+        .unwrap();
     assert_eq!(receipt["status"], "published");
     assert!(prepare_exchange_member_claimed(
         &state,
