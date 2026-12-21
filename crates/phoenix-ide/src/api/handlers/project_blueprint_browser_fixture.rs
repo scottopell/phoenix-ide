@@ -2312,8 +2312,8 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     )
     .await
     .unwrap();
-    let queued_before = db.get_steering_queue(&retired_id).await.unwrap();
-    assert_eq!(queued_before.len(), 1);
+    let retired_queue = db.get_steering_queue(&retired_id).await.unwrap();
+    assert_eq!(retired_queue.len(), 1);
     let (_, wake) = crate::runtime::creation_worker::start_direct_project_member(
         &resumed.runtime,
         &project,
