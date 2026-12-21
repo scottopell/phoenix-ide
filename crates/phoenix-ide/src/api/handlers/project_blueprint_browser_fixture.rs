@@ -2258,17 +2258,15 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         std::fs::read(std::path::Path::new(&destination).join("1-shared/keep")).unwrap(),
         b"shared"
     );
-    for column in [
-        "staging_path",
-        "staging_repo_root",
-        "staging_exact_oid",
-        "pin_exact_checkout_oid",
-        "pin_logical_base",
-        "pin_freshness",
+    for update in [
+        "UPDATE product_creation_jobs SET staging_path = 'changed' WHERE request_id = ?1",
+        "UPDATE product_creation_jobs SET staging_repo_root = 'changed' WHERE request_id = ?1",
+        "UPDATE product_creation_jobs SET staging_exact_oid = 'changed' WHERE request_id = ?1",
+        "UPDATE product_creation_jobs SET pin_exact_checkout_oid = 'changed' WHERE request_id = ?1",
+        "UPDATE product_creation_jobs SET pin_logical_base = 'changed' WHERE request_id = ?1",
+        "UPDATE product_creation_jobs SET pin_freshness = 'changed' WHERE request_id = ?1",
     ] {
-        let update =
-            format!("UPDATE product_creation_jobs SET {column} = 'changed' WHERE request_id = ?1");
-        let error = sqlx::query(&update)
+        let error = sqlx::query(update)
             .bind(&request)
             .execute(db.pool())
             .await
