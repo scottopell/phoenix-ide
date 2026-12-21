@@ -440,19 +440,28 @@ async fn http_llm_mid_stream_stall_stop_aborts_promptly() {
     .expect("never observed partial-before-stall SSE delta before Stop");
     wait_provider_stat_at_least(&base, "stall_sse_started", 1, Duration::from_secs(5)).await;
 
+    let stop_budget = Duration::from_secs(2);
     let t_stop = phoenix_time::Instant::now();
-    runtime
-        .send_event(
-            conv_id,
-            Event::UserCancel {
-                reason: Some("stop stalled stream".into()),
-                cause: CancelCause::UserRequested,
-            },
-        )
-        .await
-        .expect("send UserCancel");
-    let st = wait_for_settled_state(&runtime, &db, conv_id, Duration::from_secs(2)).await;
+    let st = phoenix_time::timer::timeout(stop_budget, async {
+        runtime
+            .send_event(
+                conv_id,
+                Event::UserCancel {
+                    reason: Some("stop stalled stream".into()),
+                    cause: CancelCause::UserRequested,
+                },
+            )
+            .await
+            .expect("send UserCancel");
+        wait_for_settled_state(&runtime, &db, conv_id, stop_budget).await
+    })
+    .await
+    .expect("Stop delivery + Idle settlement exceeded 2s budget on stalled SSE stream");
     let stop_ms = t_stop.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        stop_ms <= 2_000.0,
+        "Stop latency exceeded 2000ms budget: {stop_ms:.2}ms"
+    );
     assert!(
         matches!(st, ConvState::Idle),
         "Stop on stalled SSE stream did not return to Idle: {st:?}"
@@ -523,6 +532,7 @@ async fn http_llm_mid_stream_stall_times_out_cleanly() {
     .await
     .unwrap();
 
+    let stalls_before = fetch_provider_stat(&base, "stall_sse_started").await;
     let t0 = phoenix_time::Instant::now();
     runtime
         .send_event(
@@ -544,9 +554,31 @@ async fn http_llm_mid_stream_stall_times_out_cleanly() {
     // (10m DEFAULT_LLM_ATTEMPT_DEADLINE × retries; Patina fast-forwards it in seconds!).
     let st = wait_for_settled_state(&runtime, &db, conv_id, Duration::from_secs(40 * 60)).await;
     let timeout_s = t0.elapsed().as_secs_f64();
+    let stalls_after = fetch_provider_stat(&base, "stall_sse_started").await;
     assert!(
-        matches!(st, ConvState::Error { .. }),
-        "expected Error after stalled SSE timeout, got {st:?}"
+        stalls_after > stalls_before,
+        "stalled SSE request never reached provider (before={stalls_before}, after={stalls_after})"
+    );
+    match &st {
+        ConvState::Error {
+            message,
+            error_kind,
+            ..
+        } => {
+            let msg_lower = message.to_lowercase();
+            assert!(
+                matches!(
+                    error_kind,
+                    crate::db::ErrorKind::TimedOut | crate::db::ErrorKind::Network
+                ) && (msg_lower.contains("timed out") || msg_lower.contains("timeout")),
+                "expected timeout classification after stalled SSE, got kind={error_kind:?} msg={message:?}"
+            );
+        }
+        other => panic!("expected Error after stalled SSE timeout, got {other:?}"),
+    }
+    assert!(
+        timeout_s >= 60.0,
+        "stalled SSE failed too early ({timeout_s:.2}s) — expected real timeout deadline to elapse"
     );
 
     // Dismiss error and confirm fresh turn succeeds
@@ -644,19 +676,28 @@ async fn http_mcp_stall_stop_and_timeout_liveness() {
 
     // Confirm the MCP HTTP request actually reached the provider's stall_tool before Stop.
     wait_provider_stat_at_least(&base, "stall_mcp_started", 1, Duration::from_secs(10)).await;
+    let mcp_stop_budget = Duration::from_secs(5);
     let t_stop = phoenix_time::Instant::now();
-    runtime
-        .send_event(
-            conv_id,
-            Event::UserCancel {
-                reason: Some("stop stalled MCP".into()),
-                cause: CancelCause::UserRequested,
-            },
-        )
-        .await
-        .expect("send UserCancel");
-    let st1 = wait_for_settled_state(&runtime, &db, conv_id, Duration::from_secs(5)).await;
+    let st1 = phoenix_time::timer::timeout(mcp_stop_budget, async {
+        runtime
+            .send_event(
+                conv_id,
+                Event::UserCancel {
+                    reason: Some("stop stalled MCP".into()),
+                    cause: CancelCause::UserRequested,
+                },
+            )
+            .await
+            .expect("send UserCancel");
+        wait_for_settled_state(&runtime, &db, conv_id, mcp_stop_budget).await
+    })
+    .await
+    .expect("Stop delivery + Idle settlement exceeded 5s budget on stalled MCP call");
     let stop_ms = t_stop.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        stop_ms <= 5_000.0,
+        "MCP Stop latency exceeded 5000ms budget: {stop_ms:.2}ms"
+    );
     assert!(matches!(st1, ConvState::Idle), "MCP Stop failed: {st1:?}");
 
     // Part 2: Stall MCP tool call with NO Stop -> 15s tool_call_timeout fires cleanly -> LLM replies
