@@ -506,7 +506,7 @@ async fn check_named_chat_journey(anchor: &Path) {
         ExtensionRoots, ExtensionRuntime, ExtensionSnapshot, PathTrust,
     };
     use crate::named_coordinators::NamedCoordinators;
-    use crate::runtime::RuntimeManager;
+    use crate::runtime::{traits::ToolExecutor as _, RuntimeManager};
 
     mode(anchor, 0o700);
     let user_root = anchor.join("phoenix-ide");
@@ -701,7 +701,6 @@ async fn check_named_chat_journey(anchor: &Path) {
         "the rebuilt runtime binds the named activation"
     );
     state.runtime.start_direct_turn_worker().await.unwrap();
-    use crate::runtime::traits::ToolExecutor as _;
     let old_executor =
         state
             .runtime
@@ -922,10 +921,19 @@ async fn check_named_chat_journey(anchor: &Path) {
     assert_history_result(&continued_history, &transcript, 1);
     assert_history_result(&continued_history, &successor.id, 2);
     assert_dispatch_denied(&old_executor, &transcript, &old_selection).await;
+    let successor_executor =
+        state
+            .runtime
+            .named_executor_for_test(product.clone(), &successor.id, "helper");
+    let [successor_selection]: [phoenix_llm::ToolDefinition; 1] =
+        successor_executor.definitions().await.try_into().unwrap();
+    assert_eq!(successor_selection.name, old_selection.name);
+    assert_ne!(successor_selection.input_schema, old_selection.input_schema);
+    assert_dispatch_denied(&successor_executor, &successor.id, &old_selection).await;
     assert_eq!(
         traffic.lock().unwrap().calls,
         2,
-        "retired head must not call upstream"
+        "a predecessor's selection must not call upstream from either head"
     );
     let (status, resolved) =
         send(&state, "GET", "/api/coordinators/helper", Some(OWNER), None).await;
