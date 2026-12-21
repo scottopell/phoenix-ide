@@ -41,6 +41,19 @@ impl ContentionSpec {
     }
 }
 
+fn record_db_error(
+    err: &impl std::fmt::Display,
+    busy_errors: &AtomicUsize,
+    other_errors: &AtomicUsize,
+) {
+    let s = err.to_string().to_lowercase();
+    if s.contains("locked") || s.contains("busy") {
+        busy_errors.fetch_add(1, Ordering::Relaxed);
+    } else {
+        other_errors.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run via experiments/patina"]
 async fn sqlite_pool_contention_probe() {
@@ -80,8 +93,9 @@ async fn sqlite_pool_contention_probe() {
     let other_errors = Arc::new(AtomicUsize::new(0));
     let max_write_us = Arc::new(AtomicU64::new(0));
     let max_stop_us = Arc::new(AtomicU64::new(0));
+    // +2: Stop-write probe + coordinator (measures guest contention phase strictly after barrier)
     let barrier = Arc::new(tokio::sync::Barrier::new(
-        spec.writers + spec.readers + spec.reconcilers + 1,
+        spec.writers + spec.readers + spec.reconcilers + 2,
     ));
 
     let mut handles = Vec::new();
@@ -113,12 +127,7 @@ async fn sqlite_pool_contention_probe() {
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 max_write_us.fetch_max(elapsed_us, Ordering::Relaxed);
                 if let Err(e) = res {
-                    let s = e.to_string().to_lowercase();
-                    if s.contains("locked") || s.contains("busy") {
-                        busy_errors.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        other_errors.fetch_add(1, Ordering::Relaxed);
-                    }
+                    record_db_error(&e, &busy_errors, &other_errors);
                 }
                 if i % 2 == 0 {
                     let steer = SteerEntry {
@@ -135,12 +144,7 @@ async fn sqlite_pool_contention_probe() {
                         .append_steering_entry(&cid, &steer, &format!("fp-{w}-{i}"))
                         .await
                     {
-                        let s = e.to_string().to_lowercase();
-                        if s.contains("locked") || s.contains("busy") {
-                            busy_errors.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            other_errors.fetch_add(1, Ordering::Relaxed);
-                        }
+                        record_db_error(&e, &busy_errors, &other_errors);
                     }
                 }
             }
@@ -152,6 +156,7 @@ async fn sqlite_pool_contention_probe() {
         let db = Arc::clone(&db);
         let barrier = Arc::clone(&barrier);
         let busy_errors = Arc::clone(&busy_errors);
+        let other_errors = Arc::clone(&other_errors);
         let writers = spec.writers.max(1);
         let iters = spec.writes_per_worker;
         handles.push(tokio::spawn(async move {
@@ -159,8 +164,12 @@ async fn sqlite_pool_contention_probe() {
             barrier.wait().await;
             for i in 0..iters {
                 let cid = format!("cw-{}", (r + i) % writers);
-                let _ = db.get_messages(&cid).await;
-                let _ = db.list_conversations().await;
+                if let Err(e) = db.get_messages(&cid).await {
+                    record_db_error(&e, &busy_errors, &other_errors);
+                }
+                if let Err(e) = db.list_conversations().await {
+                    record_db_error(&e, &busy_errors, &other_errors);
+                }
                 if let Err(e) = ret
                     .retrieve(RetrievalRequest::natural_language(
                         &format!("token{}_0", r % writers),
@@ -169,10 +178,7 @@ async fn sqlite_pool_contention_probe() {
                     ))
                     .await
                 {
-                    let s = e.to_string().to_lowercase();
-                    if s.contains("locked") || s.contains("busy") {
-                        busy_errors.fetch_add(1, Ordering::Relaxed);
-                    }
+                    record_db_error(&e, &busy_errors, &other_errors);
                 }
             }
         }));
@@ -183,14 +189,12 @@ async fn sqlite_pool_contention_probe() {
         let db = Arc::clone(&db);
         let barrier = Arc::clone(&barrier);
         let busy_errors = Arc::clone(&busy_errors);
+        let other_errors = Arc::clone(&other_errors);
         handles.push(tokio::spawn(async move {
             let ret = Fts5Retriever::new(db.pool().clone(), db.sqlite_workload_collector.clone());
             barrier.wait().await;
             if let Err(e) = ret.reconcile().await {
-                let s = e.to_string().to_lowercase();
-                if s.contains("locked") || s.contains("busy") {
-                    busy_errors.fetch_add(1, Ordering::Relaxed);
-                }
+                record_db_error(&e, &busy_errors, &other_errors);
             }
         }));
     }
@@ -200,6 +204,7 @@ async fn sqlite_pool_contention_probe() {
         let db = Arc::clone(&db);
         let barrier = Arc::clone(&barrier);
         let busy_errors = Arc::clone(&busy_errors);
+        let other_errors = Arc::clone(&other_errors);
         let max_stop_us = Arc::clone(&max_stop_us);
         handles.push(tokio::spawn(async move {
             barrier.wait().await;
@@ -214,26 +219,26 @@ async fn sqlite_pool_contention_probe() {
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 max_stop_us.fetch_max(elapsed_us, Ordering::Relaxed);
                 if let Err(e) = res {
-                    let s = e.to_string().to_lowercase();
-                    if s.contains("locked") || s.contains("busy") {
-                        busy_errors.fetch_add(1, Ordering::Relaxed);
-                    }
+                    record_db_error(&e, &busy_errors, &other_errors);
                 }
                 phoenix_time::timer::sleep(Duration::from_millis(5)).await;
             }
         }));
     }
 
+    barrier.wait().await;
+    let t_contention = phoenix_time::Instant::now();
     for h in handles {
         h.await.expect("contention task panicked");
     }
+    let contention_ms = t_contention.elapsed().as_secs_f64() * 1000.0;
 
     let busy = busy_errors.load(Ordering::Relaxed);
     let other = other_errors.load(Ordering::Relaxed);
     let stop_ms = max_stop_us.load(Ordering::Relaxed) as f64 / 1000.0;
     let write_ms = max_write_us.load(Ordering::Relaxed) as f64 / 1000.0;
     emit(&format!(
-        "CONTENTION spec={spec_str} stop_max_ms={stop_ms:.2} write_max_ms={write_ms:.2} busy_errors={busy} other_errors={other}"
+        "CONTENTION spec={spec_str} stop_max_ms={stop_ms:.2} write_max_ms={write_ms:.2} contention_ms={contention_ms:.2} busy_errors={busy} other_errors={other}"
     ));
 
     // Zero SQLITE_BUSY exhaustion allowed under normal concurrency!

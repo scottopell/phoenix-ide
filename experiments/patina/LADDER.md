@@ -80,7 +80,7 @@ Ran two separate Phoenix instances across Patina's multi-machine fault engine (`
 
 ## Rung 6 (Experimental Perf): SQLite pool starvation & write-lock amplification
 
-Exercised `phoenix-db`'s real 10-connection SQLite pool (`MAX_CONNECTIONS = 10`, WAL, `synchronous=NORMAL`, `busy_timeout=5s`) under concurrent message writers (`add_message_with_seq` + `append_steering_entry`), UI/scanner readers (`get_messages` + `list_conversations` + FTS5 `retrieve`), concurrent `Fts5Retriever::reconcile()`, and a high-priority Stop-write latency probe (`update_conversation_state`). Used **`ephyra::target(resp.wall_ms as f64)`** inside `ephyra-patina`'s `check_joint` loop (160 evaluations across 4 workers) to actively evolve the worst-case contention workload, then captured zero-noise 4-bucket profiles via `patina inspect profile`.
+Exercised `phoenix-db`'s real 10-connection SQLite pool (`MAX_CONNECTIONS = 10`, WAL, `synchronous=NORMAL`, `busy_timeout=5s`) under concurrent message writers (`add_message_with_seq` + `append_steering_entry`), UI/scanner readers (`get_messages` + `list_conversations` + FTS5 `retrieve`), concurrent `Fts5Retriever::reconcile()`, and a high-priority Stop-write latency probe (`update_conversation_state`). Used **`ephyra::target(...)`** inside `ephyra-patina`'s `check_joint` loop (160 evaluations across 4 workers; updated to target guest-measured `stop_max_ms + write_max_ms` rather than host `wall_ms` to avoid virtual-clock inversion) to actively evolve the worst-case contention workload, then captured zero-noise 4-bucket profiles via `patina inspect profile`.
 
 **Key findings:**
 - **Zero `SQLITE_BUSY` exhaustion across all 160 Ephyra evaluations** — `busy_timeout=5s` + WAL held without failing requests.
