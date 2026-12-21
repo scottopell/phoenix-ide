@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ConfirmDialog } from '../ConfirmDialog';
 import {
   archiveProjectBlueprint,
+  ProjectMemberRejection,
   blueprintQualificationEnabled,
   listProjectBlueprints,
   listProjectMembers,
@@ -13,6 +14,7 @@ import {
   type ProjectMember,
   type ProjectBlueprint,
   type ProjectRoot,
+  type ProjectWorkspace,
 } from './projectBlueprintQualificationApi';
 
 export function ProjectBlueprintQualification() {
@@ -21,18 +23,18 @@ export function ProjectBlueprintQualification() {
 }
 
 function ProjectBlueprintCapability() {
-  const [enabled, setEnabled] = useState(false);
+  const [capability, setCapability] = useState({ enabled: false, direct: false });
   useEffect(() => {
     const controller = new AbortController();
     void blueprintQualificationEnabled(controller.signal).then(value => {
-      if (!controller.signal.aborted) setEnabled(value);
+      if (!controller.signal.aborted) setCapability(value);
     }).catch(() => { /* Without the test-server capability this panel stays unmounted. */ });
     return () => controller.abort();
   }, []);
-  return enabled ? <ProjectBlueprintPanel /> : null;
+  return capability.enabled ? <ProjectBlueprintPanel direct={capability.direct} /> : null;
 }
 
-function ProjectBlueprintPanel() {
+function ProjectBlueprintPanel({ direct }: { direct: boolean }) {
   const [params, setParams] = useSearchParams();
   const id = params.get('project-blueprint');
   function selectBlueprint(id: string | null) {
@@ -53,7 +55,7 @@ function ProjectBlueprintPanel() {
         </>
       ) : (
         <>
-          <SavedProjectBlueprint key={id} id={id} onArchived={() => selectBlueprint(null)} />
+          <SavedProjectBlueprint key={id} id={id} direct={direct} onArchived={() => selectBlueprint(null)} />
           <button className="btn-secondary" type="button" onClick={() => selectBlueprint(null)}>New Project blueprint</button>
         </>
       )}
@@ -159,42 +161,122 @@ function ProjectBlueprintForm({ mode }: { mode: BlueprintFormMode }) {
   );
 }
 
-function ProjectMemberRequests({ projectId }: { projectId: string }) {
+type MemberAttempt = { projectId: string; requestId: string; workspace: ProjectWorkspace };
+type MemberSubmission =
+  | { kind: 'idle' }
+  | { kind: 'submitting'; attempt: MemberAttempt }
+  | { kind: 'uncertain'; attempt: MemberAttempt; message: string }
+  | { kind: 'rejected'; message: string }
+  | { kind: 'storage-error' };
+
+function memberAttemptKey(projectId: string) {
+  return `project-qualification-member-attempt:${projectId}`;
+}
+
+function loadMemberAttempt(projectId: string): MemberSubmission {
+  try {
+    const stored = sessionStorage.getItem(memberAttemptKey(projectId));
+    if (stored === null) return { kind: 'idle' };
+    const attempt = JSON.parse(stored) as Partial<MemberAttempt> | null;
+    if (!attempt || attempt.projectId !== projectId || typeof attempt.requestId !== 'string'
+      || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(attempt.requestId)
+      || (attempt.workspace !== 'managed_worktree' && attempt.workspace !== 'use_this_checkout')) {
+      return { kind: 'storage-error' };
+    }
+    return { kind: 'uncertain', attempt: attempt as MemberAttempt, message: 'The previous request outcome is uncertain. Retry the same request.' };
+  } catch {
+    return { kind: 'storage-error' };
+  }
+}
+
+function ProjectMemberRequests({ projectId, direct, hasGit }: { projectId: string; direct: boolean; hasGit: boolean }) {
+  const [submission, setSubmission] = useState<MemberSubmission>(() => loadMemberAttempt(projectId));
+  const [workspace, setWorkspace] = useState<ProjectWorkspace>(() => {
+    const stored = loadMemberAttempt(projectId);
+    return stored.kind === 'uncertain' ? stored.attempt.workspace : 'managed_worktree';
+  });
   const [result, setResult] = useState<{ kind: 'loading' } | { kind: 'loaded'; members: ProjectMember[] } | { kind: 'error'; message: string }>({ kind: 'loading' });
-  const [submission, setSubmission] = useState<{ kind: 'idle' } | { kind: 'submitting'; requestId: string } | { kind: 'error'; requestId: string; message: string }>({ kind: 'idle' });
+  const mounted = useRef(false);
+  const inFlight = useRef(false);
+  const listGeneration = useRef(0);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
+    const generation = ++listGeneration.current;
     void listProjectMembers(projectId, controller.signal).then(({ members }) => {
-      if (!controller.signal.aborted) setResult({ kind: 'loaded', members });
+      if (!controller.signal.aborted && generation === listGeneration.current) setResult({ kind: 'loaded', members });
     }).catch(error => {
-      if (!controller.signal.aborted) setResult({ kind: 'error', message: error instanceof Error ? error.message : 'Unable to read Project member requests.' });
+      if (!controller.signal.aborted && generation === listGeneration.current) setResult({ kind: 'error', message: error instanceof Error ? error.message : 'Unable to read Project member requests.' });
     });
     return () => controller.abort();
   }, [projectId]);
 
   async function submit() {
-    if (result.kind !== 'loaded' || submission.kind === 'submitting') return;
-    const requestId = submission.kind === 'error' ? submission.requestId : crypto.randomUUID();
-    setSubmission({ kind: 'submitting', requestId });
+    if ((result.kind !== 'loaded' && submission.kind !== 'uncertain') || inFlight.current || submission.kind === 'submitting' || submission.kind === 'storage-error') return;
+    const retry = submission.kind === 'uncertain';
+    const attempt: MemberAttempt = retry ? submission.attempt : { projectId, requestId: crypto.randomUUID(), workspace };
     try {
-      const accepted = await requestProjectMember(projectId, requestId);
-      setResult({ kind: 'loaded', members: [...result.members.filter(member => member.id !== accepted.id), accepted] });
+      sessionStorage.setItem(memberAttemptKey(projectId), JSON.stringify(attempt));
+    } catch {
+      setSubmission({ kind: 'storage-error' });
+      return;
+    }
+    inFlight.current = true;
+    setSubmission({ kind: 'submitting', attempt });
+    try {
+      const accepted = await requestProjectMember(attempt.projectId, attempt.requestId, attempt.workspace);
+      if (!mounted.current) return;
+      sessionStorage.removeItem(memberAttemptKey(projectId));
+      const generation = ++listGeneration.current;
+      if (result.kind === 'loaded') {
+        setResult({ kind: 'loaded', members: [...result.members.filter(member => member.id !== accepted.id), accepted] });
+      } else {
+        void listProjectMembers(projectId).then(({ members }) => {
+          if (mounted.current && generation === listGeneration.current) setResult({ kind: 'loaded', members });
+        }).catch(error => {
+          if (mounted.current && generation === listGeneration.current) setResult({ kind: 'error', message: error instanceof Error ? error.message : 'Unable to load Project members.' });
+        });
+      }
       setSubmission({ kind: 'idle' });
     } catch (error) {
-      setSubmission({ kind: 'error', requestId, message: error instanceof Error ? error.message : 'Unable to request a Project member.' });
+      if (!mounted.current) return;
+      if (error instanceof ProjectMemberRejection) {
+        try {
+          sessionStorage.removeItem(memberAttemptKey(projectId));
+          setSubmission({ kind: 'rejected', message: error.message });
+        } catch {
+          setSubmission({ kind: 'storage-error' });
+        }
+      } else {
+        setSubmission({ kind: 'uncertain', attempt, message: `${error instanceof Error ? error.message : 'Unable to request a Project member.'} The outcome is uncertain; retry the same request.` });
+      }
+    } finally {
+      inFlight.current = false;
     }
   }
 
   return (
     <section aria-label="Project member requests">
       <h4>Project member requests</h4>
-      <button type="button" className="btn-secondary" disabled={result.kind !== 'loaded' || submission.kind === 'submitting'} onClick={() => void submit()}>
+      {direct && (hasGit || submission.kind === 'uncertain' || submission.kind === 'submitting') && (
+        <fieldset role="radiogroup" disabled={submission.kind === 'submitting' || submission.kind === 'uncertain' || submission.kind === 'storage-error'}>
+          <legend>Workspace for this member</legend>
+          <label><input type="radio" name="project-member-workspace" checked={workspace === 'managed_worktree'} onChange={() => setWorkspace('managed_worktree')} />Managed worktree</label>
+          <label><input type="radio" name="project-member-workspace" checked={workspace === 'use_this_checkout'} onChange={() => setWorkspace('use_this_checkout')} />Use this checkout</label>
+          <p>Using this checkout shares changes with other writers; Phoenix does not own the checkout.</p>
+        </fieldset>
+      )}
+      <button type="button" className="btn-secondary" disabled={(result.kind !== 'loaded' && submission.kind !== 'uncertain') || submission.kind === 'submitting' || submission.kind === 'storage-error'} onClick={() => void submit()}>
         Request Project member
       </button>
       {result.kind === 'loading' && <p role="status">Loading Project member requests…</p>}
       {submission.kind === 'submitting' && <p role="status">Submitting Project member request…</p>}
       {result.kind === 'error' && <p role="alert" className="new-conv-error">{result.message}</p>}
-      {submission.kind === 'error' && <p role="alert" className="new-conv-error">{submission.message}</p>}
+      {(submission.kind === 'uncertain' || submission.kind === 'rejected') && <p role="alert" className="new-conv-error">{submission.message}</p>}
+      {submission.kind === 'storage-error' && <p role="alert" className="new-conv-error">Unable to preserve the request identity in this tab. No new request can be started.</p>}
       {result.kind === 'loaded' && result.members.length > 0 && (
         <ul aria-label="Accepted Project member requests">
           {result.members.map(member => (
@@ -207,7 +289,7 @@ function ProjectMemberRequests({ projectId }: { projectId: string }) {
               <ol aria-label="Captured workspace roots">
                 {member.roots.map(root => (
                   <li key={root.location}>
-                    {root.kind === 'managed_git' ? 'Managed Git' : 'Shared folder'}: <code>{root.location}</code>
+                    {root.kind === 'managed_git' ? 'Managed Git' : root.kind === 'direct_git' ? 'Direct Git' : 'Shared folder'}: <code>{root.location}</code>
                   </li>
                 ))}
               </ol>
@@ -219,7 +301,7 @@ function ProjectMemberRequests({ projectId }: { projectId: string }) {
   );
 }
 
-function SavedProjectBlueprint({ id, onArchived }: { id: string; onArchived: () => void }) {
+function SavedProjectBlueprint({ id, direct, onArchived }: { id: string; direct: boolean; onArchived: () => void }) {
   const [archive, setArchive] = useState<{ kind: 'confirm' | 'pending' } | { kind: 'error'; message: string } | null>(null);
   const [editing, setEditing] = useState(false);
   const [result, setResult] = useState<{ kind: 'loading' } | { kind: 'saved'; blueprint: ProjectBlueprint } | { kind: 'error'; message: string }>({ kind: 'loading' });
@@ -268,7 +350,7 @@ function SavedProjectBlueprint({ id, onArchived }: { id: string; onArchived: () 
             ))}
           </ol>
           <button type="button" className="btn-secondary" onClick={() => setEditing(true)}>Edit Project blueprint</button>
-          <ProjectMemberRequests projectId={id} />
+          <ProjectMemberRequests key={id} projectId={id} direct={direct} hasGit={blueprint.roots.some(root => root.kind === 'git_checkout')} />
           <button type="button" className="btn-secondary" onClick={() => setArchive({ kind: 'confirm' })}>Archive Project blueprint</button>
           {archive && <ConfirmDialog
             visible
