@@ -806,9 +806,21 @@ async fn publish_exchange_member_with_parents(
     request_id: String,
     external: Option<(&std::path::Path, &std::path::Path)>,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
-    let claimed = prepare_exchange_member_with_parents(&state, &project_id, &request_id, external)
-        .await
-        .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
+    publish_exchange_member_claimed(state, project_id, request_id, external, None).await
+}
+
+#[cfg(unix)]
+async fn publish_exchange_member_claimed(
+    state: AppState,
+    project_id: String,
+    request_id: String,
+    external: Option<(&std::path::Path, &std::path::Path)>,
+    prepared: Option<phoenix_db::ClaimedProductCreationJob>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    let claimed =
+        prepare_exchange_member_claimed(&state, &project_id, &request_id, external, prepared)
+            .await
+            .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?;
     let direct = phoenix_db::list_write::query("UPDATE product_creation_jobs SET status = 'published', claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, delivery_retry_at_unix_micros = NULL, provisioning_stage = 'finalize_publication', stage_updated_at_unix_micros = ?1 WHERE request_id = ?2")
         .bind(phoenix_time::utc_now().timestamp_micros()).bind(&request_id).execute(state.db.pool()).await;
     let expected = "project publication requires accepted delivery and live claim";
@@ -1616,6 +1628,17 @@ async fn prepare_exchange_member_with_parents(
     request_id: &str,
     external: Option<(&std::path::Path, &std::path::Path)>,
 ) -> Result<phoenix_db::ClaimedProductCreationJob, String> {
+    prepare_exchange_member_claimed(state, project_id, request_id, external, None).await
+}
+
+#[cfg(unix)]
+async fn prepare_exchange_member_claimed(
+    state: &AppState,
+    project_id: &str,
+    request_id: &str,
+    external: Option<(&std::path::Path, &std::path::Path)>,
+    prepared: Option<phoenix_db::ClaimedProductCreationJob>,
+) -> Result<phoenix_db::ClaimedProductCreationJob, String> {
     use phoenix_core::domain::llm_types::ServiceTier;
     use phoenix_core::domain::product_creation::ProductCreationProvisioningStage as Stage;
     use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
@@ -1629,8 +1652,11 @@ async fn prepare_exchange_member_with_parents(
         return Err("request does not belong to Project".into());
     }
     let token = uuid::Uuid::new_v4().to_string();
-    let claimed = db
-        .claim_project_product_creation(
+    let was_prepared = prepared.is_some();
+    let claimed = if let Some(prepared) = prepared {
+        prepared
+    } else {
+        db.claim_project_product_creation(
             request_id,
             "qualification",
             &token,
@@ -1639,88 +1665,121 @@ async fn prepare_exchange_member_with_parents(
         )
         .await
         .map_err(|e| e.to_string())?
-        .ok_or("Project request is not claimable")?;
-    let start =
-        crate::runtime::creation_worker::prepare_project_root_start(db, &claimed, 0).await?;
-    let (source, checkout, git_dir, common_dir): (String, String, String, String) = sqlx::query_as(
+        .ok_or("Project request is not claimable")?
+    };
+    #[cfg(target_os = "linux")]
+    let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND git_policy='direct')")
+        .bind(request_id).fetch_one(db.pool()).await.map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "linux"))]
+    let direct = false;
+    let destination = if was_prepared {
+        db.read_prepared_project_workspace(request_id, &claimed.claim)
+            .await
+            .map_err(|e| e.to_string())?
+    } else if direct {
+        #[cfg(target_os = "linux")]
+        {
+            let parent = external
+                .map(|(_, parent)| parent)
+                .ok_or("external parent required")?;
+            let destination = parent.join(claimed.job.product_conversation_id.as_str());
+            db.prepare_unowned_project_for_qualification(
+                request_id,
+                &claimed.claim,
+                destination.to_str().ok_or("invalid destination")?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            db.read_prepared_project_workspace(request_id, &claimed.claim)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("unowned qualification requires Linux".into());
+    } else {
+        let start =
+            crate::runtime::creation_worker::prepare_project_root_start(db, &claimed, 0).await?;
+        let (source, checkout, git_dir, common_dir): (String, String, String, String) = sqlx::query_as(
         "SELECT resolved_path, checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=0 AND kind='git_checkout'",
     ).bind(request_id).fetch_one(db.pool()).await.map_err(|e| e.to_string())?;
-    let source = std::path::PathBuf::from(source);
-    let source_identity = crate::project_root_observation::CheckoutIdentity {
-        checkout,
-        git_dir,
-        common_dir,
-    };
-    let private_path = external
-        .map(|(private, _)| private.to_path_buf())
-        .unwrap_or_else(|| source.join(".phoenix"));
-    let parents = FixtureParents {
-        private: fixture_dir_identity(&private_path)?,
-        worktrees: fixture_dir_identity(&private_path.join("worktrees"))?,
-        private_path,
-    };
-    let effect = uuid::Uuid::new_v4().to_string();
-    let owner = uuid::Uuid::new_v4().to_string();
-    if !db
-        .admit_project_creation_effect(request_id, 0, &claimed.claim, &effect)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        return Err("Project checkout effect was not admitted".into());
-    }
-    let evidence = fixture_materialize(
-        &source,
-        std::path::Path::new(&start.2),
-        &start.0,
-        &owner,
-        &source_identity,
-        &parents,
-    )?;
-    let physical = phoenix_db::ProjectCreationPhysicalEvidence {
-        ownership_token: &owner,
-        exact_checkout_oid: &start.0,
-        checkout_identity: &evidence.checkout,
-        registration_identity: &evidence.registration,
-        common_identity: &evidence.common,
-    };
-    if !db
-        .settle_project_creation_effect(request_id, 0, &claimed.claim, &effect, &physical)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        return Err("Project checkout effect was not settled".into());
-    }
-    let parent = external
-        .map(|(_, composition)| composition.to_path_buf())
-        .unwrap_or_else(|| source.join(".phoenix/compositions"));
-    match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
-        Ok(()) => (),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(error) => return Err(error.to_string()),
-    }
-    let destination = parent.join(claimed.job.product_conversation_id.as_str());
-    db.prepare_project_workspace(request_id, &claimed.claim, &destination)
-        .await
-        .map_err(|e| e.to_string())?;
-    let destination = db
-        .read_prepared_project_workspace(request_id, &claimed.claim)
-        .await
-        .map_err(|e| e.to_string())?;
-    for stage in [
-        Stage::ResolveRepository,
-        Stage::ResolveStartingPin,
-        Stage::MaterializeWorktree,
-        Stage::FinalizeAttachments,
-        Stage::CommitMetadata,
-    ] {
+        let source = std::path::PathBuf::from(source);
+        let source_identity = crate::project_root_observation::CheckoutIdentity {
+            checkout,
+            git_dir,
+            common_dir,
+        };
+        let private_path = external
+            .map(|(private, _)| private.to_path_buf())
+            .unwrap_or_else(|| source.join(".phoenix"));
+        let parents = FixtureParents {
+            private: fixture_dir_identity(&private_path)?,
+            worktrees: fixture_dir_identity(&private_path.join("worktrees"))?,
+            private_path,
+        };
+        let effect = uuid::Uuid::new_v4().to_string();
+        let owner = uuid::Uuid::new_v4().to_string();
         if !db
-            .advance_product_creation_provisioning_stage(request_id, &claimed.claim, stage)
+            .admit_project_creation_effect(request_id, 0, &claimed.claim, &effect)
             .await
             .map_err(|e| e.to_string())?
         {
-            return Err("Project preparation claim lost".into());
+            return Err("Project checkout effect was not admitted".into());
         }
-    }
+        let evidence = fixture_materialize(
+            &source,
+            std::path::Path::new(&start.2),
+            &start.0,
+            &owner,
+            &source_identity,
+            &parents,
+        )?;
+        let physical = phoenix_db::ProjectCreationPhysicalEvidence {
+            ownership_token: &owner,
+            exact_checkout_oid: &start.0,
+            checkout_identity: &evidence.checkout,
+            registration_identity: &evidence.registration,
+            common_identity: &evidence.common,
+        };
+        if !db
+            .settle_project_creation_effect(request_id, 0, &claimed.claim, &effect, &physical)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Project checkout effect was not settled".into());
+        }
+        let parent = external
+            .map(|(_, composition)| composition.to_path_buf())
+            .unwrap_or_else(|| source.join(".phoenix/compositions"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.to_string()),
+        }
+        let destination = parent.join(claimed.job.product_conversation_id.as_str());
+        db.prepare_project_workspace(request_id, &claimed.claim, &destination)
+            .await
+            .map_err(|e| e.to_string())?;
+        let destination = db
+            .read_prepared_project_workspace(request_id, &claimed.claim)
+            .await
+            .map_err(|e| e.to_string())?;
+        for stage in [
+            Stage::ResolveRepository,
+            Stage::ResolveStartingPin,
+            Stage::MaterializeWorktree,
+            Stage::FinalizeAttachments,
+            Stage::CommitMetadata,
+        ] {
+            if !db
+                .advance_product_creation_provisioning_stage(request_id, &claimed.claim, stage)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Err("Project preparation claim lost".into());
+            }
+        }
+        destination
+    };
     let runtime_id = uuid::Uuid::new_v4().to_string();
     let now = phoenix_time::utc_now();
     let conversation = Conversation {
@@ -1843,6 +1902,356 @@ fn project_fixture_router(
             tower_http::services::ServeDir::new(workspace.join("ui/dist/assets")),
         )
         .fallback_service(production)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn unowned_project_member_publishes_exchange_and_reopens() {
+    use phoenix_core::domain::product_creation::ProductCreationWorkspace;
+    use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let checkout = root.join("checkout");
+    let shared = root.join("shared");
+    let parent = root.join("composition");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["init", "-q"])
+        .arg(&checkout)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(checkout.join("keep"), b"checkout").unwrap();
+    std::fs::write(shared.join("keep"), b"shared").unwrap();
+    let dbpath = root.join("fixture.db");
+    let git_inventory = || {
+        [
+            vec!["worktree", "list", "--porcelain"],
+            vec!["branch", "--list", "--format=%(refname):%(objectname)"],
+        ]
+        .into_iter()
+        .map(|args| {
+            let output = phoenix_core::git::test_command(&[])
+                .args(args)
+                .current_dir(&checkout)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        })
+        .collect::<Vec<_>>()
+    };
+    let inventory_before = git_inventory();
+    let db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_qualification_composition_parent(&parent)
+        .unwrap();
+    let project = uuid::Uuid::new_v4().to_string();
+    let request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(
+        &project,
+        "unowned",
+        &[
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: checkout.to_str().unwrap().into(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared.to_str().unwrap().into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let blueprint = db.get_project_blueprint(&project).await.unwrap().unwrap();
+    let capture = crate::project_root_observation::validate_project_capture(&blueprint).unwrap();
+    let intent = ProductCreationIntent {
+        access_plan: None,
+        origin: ProductCreationOrigin::UserApi,
+        cwd: project.clone(),
+        objective: "[[scenario:plain_text]] [[ttft:0]] Project member".into(),
+        model: Some("claude-sonnet-5-5".into()),
+        effort: None,
+        images: Vec::new(),
+        llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+        workspace: ProductCreationWorkspace::UseThisCheckout,
+    };
+    db.accept_unowned_project_for_qualification(&request, &project, &intent, Some(&capture))
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    let claimed = db
+        .claim_project_product_creation(
+            &request,
+            "unowned-test",
+            "unowned-token",
+            now,
+            chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let prepared_destination = parent.join(claimed.job.product_conversation_id.as_str());
+    db.prepare_unowned_project_for_qualification(
+        &request,
+        &claimed.claim,
+        prepared_destination.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    db.pool().close().await;
+    drop(db);
+    let db = phoenix_db::Database::open(dbpath.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(db
+        .read_prepared_project_workspace(&request, &claimed.claim)
+        .await
+        .is_err());
+    let db = db.with_qualification_composition_parent(&parent).unwrap();
+    assert_eq!(
+        db.read_prepared_project_workspace(&request, &claimed.claim)
+            .await
+            .unwrap(),
+        prepared_destination.to_str().unwrap()
+    );
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    let expired_request = uuid::Uuid::new_v4().to_string();
+    db.accept_unowned_project_for_qualification(
+        &expired_request,
+        &project,
+        &intent,
+        Some(&capture),
+    )
+    .await
+    .unwrap();
+    let now = chrono::Utc::now();
+    let expired = db
+        .claim_project_product_creation(
+            &expired_request,
+            "old",
+            "old-token",
+            now,
+            chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let expired_destination = parent.join(expired.job.product_conversation_id.as_str());
+    db.prepare_unowned_project_for_qualification(
+        &expired_request,
+        &expired.claim,
+        expired_destination.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE product_creation_jobs SET claim_lease_until_unix_micros=?1 WHERE request_id=?2",
+    )
+    .bind(now.timestamp_micros() - 1)
+    .bind(&expired_request)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert!(db
+        .verify_unowned_project_for_qualification(&expired_request)
+        .await
+        .is_ok());
+    assert!(prepare_exchange_member_claimed(
+        &state,
+        &project,
+        &expired_request,
+        Some((&checkout, &parent)),
+        Some(expired.clone())
+    )
+    .await
+    .is_err());
+    let job = db
+        .get_product_creation_job(&expired_request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(job.published_conversation_id.is_none());
+    assert!(expired_destination.exists());
+    let replacement = db
+        .claim_project_product_creation(
+            &expired_request,
+            "new",
+            "new-token",
+            now,
+            chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(prepare_exchange_member_claimed(
+        &state,
+        &project,
+        &expired_request,
+        Some((&checkout, &parent)),
+        Some(expired),
+    )
+    .await
+    .is_err());
+    assert!(db
+        .prepare_unowned_project_for_qualification(
+            &expired_request,
+            &replacement.claim,
+            expired_destination.to_str().unwrap()
+        )
+        .await
+        .is_err());
+    assert!(prepare_exchange_member_claimed(
+        &state,
+        &project,
+        &expired_request,
+        Some((&checkout, &parent)),
+        Some(replacement)
+    )
+    .await
+    .is_err());
+    assert!(expired_destination.exists());
+    let scope_count_before: i64 = sqlx::query_scalar("SELECT count(*) FROM work_scopes")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER qualification_reject_project_binding BEFORE UPDATE OF project_mapping_request_id ON work_scopes WHEN NEW.project_mapping_request_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected binding interruption'); END")
+        .execute(db.pool()).await.unwrap();
+    assert!(prepare_exchange_member_claimed(
+        &state,
+        &project,
+        &request,
+        Some((&checkout, &parent)),
+        Some(claimed.clone()),
+    )
+    .await
+    .is_err());
+    let partial: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM work_scopes WHERE project_mapping_request_id=?1), (SELECT count(*) FROM conversations WHERE product_conversation_id=?2), (SELECT count(*) FROM steering_acceptance_receipts WHERE message_id=?1)")
+        .bind(&request).bind(claimed.job.product_conversation_id.as_str()).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(partial, (0, 0, 0));
+    let scope_count_after: i64 = sqlx::query_scalar("SELECT count(*) FROM work_scopes")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(scope_count_after, scope_count_before);
+    let job = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(job.published_conversation_id.is_none());
+    assert!(prepared_destination.exists());
+    sqlx::query("DROP TRIGGER qualification_reject_project_binding")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let Json(receipt) = publish_exchange_member_claimed(
+        state.clone(),
+        project.clone(),
+        request.clone(),
+        Some((&checkout, &parent)),
+        Some(claimed.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["status"], "published");
+    assert!(prepare_exchange_member_claimed(
+        &state,
+        &project,
+        &request,
+        Some((&checkout, &parent)),
+        Some(claimed.clone())
+    )
+    .await
+    .is_err());
+    let delivered: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE product_conversation_id=?1), (SELECT count(*) FROM steering_acceptance_receipts WHERE message_id=?2)")
+        .bind(claimed.job.product_conversation_id.as_str()).bind(&request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(delivered, (1, 1));
+    let destination = db
+        .verify_published_project_workspace_for_qualification(&request)
+        .await
+        .unwrap();
+    std::fs::write(
+        std::path::Path::new(&destination).join("0-direct/written"),
+        b"written",
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(checkout.join("written")).unwrap(), b"written");
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&destination).join("1-shared/keep")).unwrap(),
+        b"shared"
+    );
+    for column in [
+        "staging_path",
+        "staging_repo_root",
+        "staging_exact_oid",
+        "pin_exact_checkout_oid",
+        "pin_logical_base",
+        "pin_freshness",
+    ] {
+        let update =
+            format!("UPDATE product_creation_jobs SET {column} = 'changed' WHERE request_id = ?1");
+        let error = sqlx::query(&update)
+            .bind(&request)
+            .execute(db.pool())
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unowned project member staging is immutable"));
+    }
+    assert_eq!(
+        db.verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap(),
+        destination
+    );
+    let managed: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM project_workspace_preparations WHERE request_id=?1) + (SELECT count(*) FROM product_creation_project_root_starts WHERE request_id=?1) + (SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1)")
+        .bind(&request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(managed, 0);
+    drop(state);
+    assert_eq!(git_inventory(), inventory_before);
+    assert_eq!(std::fs::read(checkout.join("keep")).unwrap(), b"checkout");
+    assert_eq!(std::fs::read(shared.join("keep")).unwrap(), b"shared");
+    assert!(expired_destination.exists());
+    db.pool().close().await;
+    drop(db);
+    let reopened = phoenix_db::Database::open(dbpath.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(reopened
+        .verify_published_project_workspace_for_qualification(&request)
+        .await
+        .is_err());
+    let reopened = reopened
+        .with_qualification_composition_parent(&parent)
+        .unwrap();
+    assert_eq!(
+        reopened
+            .verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap(),
+        destination
+    );
+    let job = reopened
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(job.published_conversation_id.is_some());
 }
 
 #[cfg(target_os = "linux")]

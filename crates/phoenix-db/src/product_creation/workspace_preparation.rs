@@ -924,6 +924,16 @@ impl Database {
         if mode != 2 && claim.is_none() {
             return Err(DbError::Serialization("missing claim".into()));
         }
+        #[cfg(all(target_os = "linux", feature = "test-support"))]
+        {
+            let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND git_policy='direct')")
+                .bind(request_id).fetch_one(&self.pool).await?;
+            if direct {
+                return self
+                    .verify_unowned_for_lifecycle(request_id, claim, mode)
+                    .await;
+            }
+        }
         let now = self.product_creation_fence_now();
         let facts: (String, String, String, String, String, String, String, String, String, String) = sqlx::query_as("SELECT p.destination, p.directory_identity, r.resource_identity, e.checkout_identity, x.resolved_path, x.directory_identity, e.registration_identity, e.common_identity, g.resolved_path, p.parent_identity FROM project_workspace_preparations p JOIN product_creation_jobs j ON j.request_id=p.request_id JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 AND s.reservation_id=p.reservation_id JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=p.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' WHERE (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2 AND p.request_id=?1 AND p.directory_identity IS NOT NULL AND ((?6 IN (0,1) AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?5 AND ((?6=0 AND j.status='claimed' AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4) OR (?6=1 AND j.status='delivery_pending' AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.request_id=j.request_id)))) OR (?6=2 AND j.status='published' AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b JOIN conversations c ON c.work_scope_id=b.work_scope_id AND c.id=j.published_conversation_id AND c.archived=0 WHERE b.request_id=j.request_id)))")
             .bind(request_id).bind(claim.map(|c| c.generation)).bind(claim.map(|c| &c.worker_id)).bind(claim.map(|c| &c.token)).bind(now).bind(mode).fetch_one(&self.pool).await?;

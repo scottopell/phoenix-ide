@@ -2493,7 +2493,8 @@ impl Database {
         &self,
         input: &ProductCreationPublishInput,
     ) -> DbResult<bool> {
-        self.publish_product_creation_inner(input, None).await
+        self.publish_product_creation_inner(input, None, false)
+            .await
     }
 
     #[cfg(all(unix, feature = "test-support"))]
@@ -2517,7 +2518,9 @@ impl Database {
                 "invalid staged Project publication".into(),
             ));
         }
-        self.publish_product_creation_inner(input, Some(&destination))
+        let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND git_policy='direct')")
+            .bind(&input.request_id).fetch_one(&self.pool).await?;
+        self.publish_product_creation_inner(input, Some(&destination), direct)
             .await
     }
 
@@ -2526,6 +2529,7 @@ impl Database {
         &self,
         input: &ProductCreationPublishInput,
         project_destination: Option<&str>,
+        direct: bool,
     ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let project: bool = sqlx::query_scalar(
@@ -2540,15 +2544,23 @@ impl Database {
                 "Project publication requires a complete workspace mapping".into(),
             ));
         }
-        let now = unix_micros_now();
-        let claimed: Option<(String, String)> = sqlx::query_as(
-            "SELECT request_id, product_conversation_id FROM product_creation_jobs
+        let now = self.product_creation_fence_now();
+        let claimed: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT request_id, product_conversation_id, claim_lease_until_unix_micros FROM product_creation_jobs
              WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                AND claim_worker_id = ?3 AND claim_token = ?4
                AND claim_lease_until_unix_micros > ?5
-               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
-               AND provisioning_stage = 'commit_metadata'
+               AND ((?6 = 0 AND provisioning_stage = 'commit_metadata' AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id))
+                 OR (?6 = 1 AND provisioning_stage = 'validate_intent' AND EXISTS (
+                   SELECT 1 FROM project_unowned_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
+                   WHERE u.request_id=product_creation_jobs.request_id AND u.destination=?7 AND u.generation=?2 AND u.worker_id=?3 AND u.claim_token=?4 AND u.directory_identity IS NOT NULL
+                     AND u.checkout_link_identity IS NOT NULL AND u.shared_link_identity IS NOT NULL
+                     AND product_creation_jobs.staging_path IS NULL AND product_creation_jobs.staging_repo_root IS NULL AND product_creation_jobs.staging_exact_oid IS NULL
+                     AND product_creation_jobs.pin_exact_checkout_oid IS NULL AND product_creation_jobs.pin_logical_base IS NULL AND product_creation_jobs.pin_freshness IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id OR (r.resource_identity=u.destination AND r.status <> 'released'))
+                     AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts s WHERE s.request_id=u.request_id)
+                     AND NOT EXISTS (SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=u.request_id OR w.destination=u.destination))))
                AND stage_updated_at_unix_micros <= ?5",
         )
         .bind(&input.request_id)
@@ -2556,9 +2568,11 @@ impl Database {
         .bind(&input.claim.worker_id)
         .bind(&input.claim.token)
         .bind(now)
+        .bind(direct)
+        .bind(project_destination)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((_, stored_product_conversation_id)) = claimed else {
+        let Some((_, stored_product_conversation_id, lease_until)) = claimed else {
             tx.rollback().await?;
             return Ok(false);
         };
@@ -2627,7 +2641,7 @@ impl Database {
         .bind(&input.conversation.id)
         .execute(&mut *tx)
         .await?;
-        let commit_now = unix_micros_now();
+        let commit_now = self.product_creation_fence_now();
         let updated = crate::list_write::query(
             "UPDATE product_creation_jobs
              SET status = 'delivery_pending', retry_at_unix_micros = NULL, staging_path = ?2,
@@ -2642,7 +2656,7 @@ impl Database {
              WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?9
                AND claim_worker_id = ?10 AND claim_token = ?11
                AND claim_lease_until_unix_micros > ?8
-               AND provisioning_stage = 'commit_metadata'
+               AND ((?13 = 0 AND provisioning_stage = 'commit_metadata') OR (?13 = 1 AND provisioning_stage = 'validate_intent'))
                AND stage_updated_at_unix_micros <= ?8",
         )
         .bind(&input.request_id)
@@ -2678,6 +2692,7 @@ impl Database {
         .bind(&input.claim.worker_id)
         .bind(&input.claim.token)
         .bind(project)
+        .bind(direct)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() != 1 {
@@ -2688,9 +2703,12 @@ impl Database {
             let bound = sqlx::query(
                 "UPDATE work_scopes SET project_mapping_request_id = ?1
                  WHERE id = ?2 AND cwd = ?3 AND project_mapping_request_id IS NULL
-                   AND EXISTS (SELECT 1 FROM project_workspace_preparations p
+                   AND ((?7 = 0 AND EXISTS (SELECT 1 FROM project_workspace_preparations p
                        WHERE p.request_id = ?1 AND p.destination = ?3
-                         AND p.generation = ?4 AND p.worker_id = ?5 AND p.claim_token = ?6)",
+                         AND p.generation = ?4 AND p.worker_id = ?5 AND p.claim_token = ?6))
+                     OR (?7 = 1 AND EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id=?1 AND u.destination=?3
+                       AND u.generation=?4 AND u.worker_id=?5 AND u.claim_token=?6
+                       AND u.directory_identity IS NOT NULL AND u.checkout_link_identity IS NOT NULL AND u.shared_link_identity IS NOT NULL)))",
             )
             .bind(&input.request_id)
             .bind(scope_id.as_str())
@@ -2698,6 +2716,7 @@ impl Database {
             .bind(input.claim.generation)
             .bind(&input.claim.worker_id)
             .bind(&input.claim.token)
+            .bind(direct)
             .execute(&mut *tx)
             .await?;
             if bound.rows_affected() != 1 {
@@ -2705,6 +2724,10 @@ impl Database {
                     "Project workspace binding changed".into(),
                 ));
             }
+        }
+        if direct && lease_until <= self.product_creation_fence_now() {
+            tx.rollback().await?;
+            return Ok(false);
         }
         tx.commit().await?;
         Ok(true)

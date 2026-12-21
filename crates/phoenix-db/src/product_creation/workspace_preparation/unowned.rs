@@ -85,20 +85,27 @@ impl Database {
 
 impl Database {
     async fn unowned_facts(&self, request: &str) -> DbResult<Evidence> {
+        self.unowned_facts_for(request, 0).await
+    }
+
+    async fn unowned_facts_for(&self, request: &str, mode: i64) -> DbResult<Evidence> {
         let row: (String,String,String,String,String,String,String,String) = sqlx::query_as(
           "SELECT u.destination,u.parent_identity,g.resolved_path,g.checkout_identity,g.git_dir_identity,g.common_dir_identity,s.resolved_path,s.directory_identity
            FROM project_unowned_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
-           JOIN product_creation_jobs j ON j.request_id=u.request_id AND j.status='claimed' AND j.provisioning_stage='validate_intent'
+           JOIN product_creation_jobs j ON j.request_id=u.request_id
+             AND ((?2=0 AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.staging_path IS NULL)
+               OR (?2=1 AND j.status='delivery_pending' AND j.staging_path=u.destination AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.request_id=j.request_id))
+               OR (?2=2 AND j.status='published' AND j.staging_path=u.destination AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b JOIN conversations c ON c.work_scope_id=b.work_scope_id AND c.id=j.published_conversation_id AND c.archived=0 WHERE b.request_id=j.request_id)))
            JOIN product_creation_project_roots g ON g.request_id=u.request_id AND g.ordinal=0 AND g.kind='git_checkout'
            JOIN product_creation_project_roots s ON s.request_id=u.request_id AND s.ordinal=1 AND s.kind='directory'
            WHERE u.request_id=?1 AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=u.request_id)=2
            AND j.pin_exact_checkout_oid IS NULL AND j.pin_logical_base IS NULL AND j.pin_freshness IS NULL
-            AND j.staging_path IS NULL AND j.staging_repo_root IS NULL AND j.staging_exact_oid IS NULL
+            AND j.staging_repo_root IS NULL AND j.staging_exact_oid IS NULL
            AND NOT EXISTS(SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id OR (r.resource_identity=u.destination AND r.status <> 'released'))
            AND NOT EXISTS(SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=u.request_id)
            AND NOT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=u.request_id OR a.resource_identity=u.destination)
            AND NOT EXISTS(SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=u.request_id OR w.destination=u.destination)")
-          .bind(request).fetch_one(&self.pool).await?;
+          .bind(request).bind(mode).fetch_one(&self.pool).await?;
         Ok(Evidence {
             destination: row.0,
             parent: row.1,
@@ -117,7 +124,16 @@ impl Database {
         request: &str,
         authority: &ExternalCompositionParent,
     ) -> DbResult<String> {
-        let facts = self.unowned_facts(request).await?;
+        self.unowned_verify_for(request, authority, 0).await
+    }
+
+    async fn unowned_verify_for(
+        &self,
+        request: &str,
+        authority: &ExternalCompositionParent,
+        mode: i64,
+    ) -> DbResult<String> {
+        let facts = self.unowned_facts_for(request, mode).await?;
         let (directory, first, second): (String,String,String) = sqlx::query_as("SELECT directory_identity,checkout_link_identity,shared_link_identity FROM project_unowned_preparations WHERE request_id=?1 AND directory_identity IS NOT NULL")
           .bind(request).fetch_one(&self.pool).await?;
         crate::project_root_observation::verify_checkout_identity(
@@ -141,6 +157,48 @@ impl Database {
             ["0-direct", "1-shared"],
         )?;
         Ok(facts.destination)
+    }
+
+    pub(super) async fn verify_unowned_for_lifecycle(
+        &self,
+        request: &str,
+        claim: Option<&ProductCreationClaim>,
+        mode: i64,
+    ) -> DbResult<String> {
+        let authority = self.external_composition_parent.as_ref().ok_or_else(|| {
+            DbError::Serialization("external parent authority unavailable".into())
+        })?;
+        if mode != 2 {
+            let claim = claim.ok_or_else(|| DbError::Serialization("missing claim".into()))?;
+            if !self
+                .unowned_lifecycle_claim_live(request, claim, mode)
+                .await?
+            {
+                return Err(DbError::Serialization("unowned claim lost".into()));
+            }
+        }
+        let destination = self.unowned_verify_for(request, authority, mode).await?;
+        if let Some(claim) = claim {
+            if !self
+                .unowned_lifecycle_claim_live(request, claim, mode)
+                .await?
+            {
+                return Err(DbError::Serialization("unowned claim lost".into()));
+            }
+        }
+        Ok(destination)
+    }
+
+    async fn unowned_lifecycle_claim_live(
+        &self,
+        request: &str,
+        claim: &ProductCreationClaim,
+        mode: i64,
+    ) -> DbResult<bool> {
+        let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs j JOIN project_unowned_preparations u ON u.request_id=j.request_id WHERE j.request_id=?1 AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?5 AND ((?6=0 AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND u.generation=?2 AND u.worker_id=?3 AND u.claim_token=?4) OR (?6=1 AND j.status='delivery_pending' AND j.provisioning_stage='bootstrap_initial_turn')))")
+            .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
+            .bind(self.product_creation_fence_now()).bind(mode).fetch_one(&self.pool).await?;
+        Ok(live)
     }
 
     async fn unowned_prepare(
