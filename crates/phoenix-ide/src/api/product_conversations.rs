@@ -1771,6 +1771,8 @@ pub(crate) fn db_to_app(error: DbError) -> AppError {
 
 pub(crate) mod list_hub;
 #[cfg(test)]
+mod named_native_oauth_journey_tests;
+#[cfg(test)]
 mod proptests;
 
 #[cfg(test)]

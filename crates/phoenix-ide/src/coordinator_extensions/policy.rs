@@ -65,6 +65,7 @@ struct ScopedServer {
 struct IdentityActivation {
     servers: BTreeMap<String, Option<BTreeSet<String>>>,
     native_oauth: BTreeMap<String, NativeOAuthServer>,
+    named_native_oauth: BTreeMap<String, NativeOAuthServer>,
     skills: BTreeSet<String>,
 }
 
@@ -176,8 +177,20 @@ impl ExtensionSnapshot {
                         ));
                     }
                 }
-                if *scope == ExtensionScope::User {
-                    for (name, native) in &activation.native_oauth {
+                for (pins, admitted) in [
+                    (&activation.native_oauth, &mut resolved.native_oauth),
+                    (
+                        &activation.named_native_oauth,
+                        &mut resolved.named_native_oauth,
+                    ),
+                ] {
+                    if *scope != ExtensionScope::User && !pins.is_empty() {
+                        self.diagnostics.push(format!(
+                            "system native OAuth configuration for {identity} ignored: only user configuration may activate native OAuth"
+                        ));
+                        continue;
+                    }
+                    for (name, pin) in pins {
                         if loaded
                             .iter()
                             .any(|(_, other)| other.declared_server_names.contains(name))
@@ -186,13 +199,9 @@ impl ExtensionSnapshot {
                                 "native OAuth server '{name}' for {identity} ignored: an extension definition has the same name"
                             ));
                         } else {
-                            resolved.native_oauth.insert(name.clone(), native.clone());
+                            admitted.insert(name.clone(), pin.clone());
                         }
                     }
-                } else if !activation.native_oauth.is_empty() {
-                    self.diagnostics.push(format!(
-                        "system native OAuth configuration for {identity} ignored: only user configuration may activate native OAuth"
-                    ));
                 }
                 for name in &activation.skills {
                     if self.skills.get(name).is_some_and(|s| s.scope() == *scope) {
@@ -208,6 +217,7 @@ impl ExtensionSnapshot {
                 let entry = self.identities.entry(identity.clone()).or_default();
                 entry.servers.extend(resolved.servers);
                 entry.native_oauth.extend(resolved.native_oauth);
+                entry.named_native_oauth.extend(resolved.named_native_oauth);
                 entry.skills.extend(resolved.skills);
             }
         }
@@ -242,6 +252,7 @@ impl ExtensionSnapshot {
         enabled_named: &BTreeSet<ProductConversationId>,
     ) {
         self.identities.retain(|id, activation| {
+            let named_pins = std::mem::take(&mut activation.named_native_oauth);
             if ember == Some(id) {
                 return true;
             }
@@ -249,11 +260,11 @@ impl ExtensionSnapshot {
                 return false;
             }
             activation.skills.clear();
-            activation.native_oauth.clear();
+            activation.native_oauth = named_pins;
             activation
                 .servers
                 .retain(|_, tools| tools.as_ref().is_some_and(|tools| !tools.is_empty()));
-            !activation.servers.is_empty()
+            !activation.servers.is_empty() || !activation.native_oauth.is_empty()
         });
     }
 
@@ -512,6 +523,47 @@ mod native_oauth_policy_tests {
         snapshot
             .restrict_to_provisioned_coordinators(None, &[identity.clone()].into_iter().collect());
         assert!(snapshot.policy_for(&identity).is_none());
+    }
+
+    #[test]
+    fn named_pins_require_the_new_user_spelling_and_an_enabled_product() {
+        let ember = ProductConversationId::parse("ember-id").unwrap();
+        let helper = ProductConversationId::parse("helper-id").unwrap();
+        let disabled = ProductConversationId::parse("disabled-id").unwrap();
+        let pin = native();
+        let entry = |legacy: &str, named: &str| super::super::config::ScopeActivation {
+            native_oauth: [(legacy.into(), pin.clone())].into_iter().collect(),
+            named_native_oauth: [(named.into(), pin.clone())].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut user = data(BTreeMap::new());
+        user.activations = [
+            (ember.clone(), entry("ember-only", "wrong-kind")),
+            (helper.clone(), entry("inert-legacy", "helper-only")),
+            (disabled.clone(), entry("inert-legacy", "disabled")),
+        ]
+        .into_iter()
+        .collect();
+        let mut system = data(BTreeMap::new());
+        system.activations = [(helper.clone(), entry("system", "system-named"))]
+            .into_iter()
+            .collect();
+        let mut snapshot = ExtensionSnapshot::default();
+        snapshot.merge(&[
+            (ExtensionScope::System, system),
+            (ExtensionScope::User, user),
+        ]);
+        snapshot
+            .restrict_to_provisioned_coordinators(Some(&ember), &BTreeSet::from([helper.clone()]));
+
+        for (id, expected) in [(&ember, "ember-only"), (&helper, "helper-only")] {
+            let policy = snapshot.policy_for(id).unwrap();
+            assert_eq!(
+                policy.native_oauth_servers().collect::<Vec<_>>(),
+                [(expected, &pin)]
+            );
+        }
+        assert!(snapshot.policy_for(&disabled).is_none());
     }
 
     #[test]

@@ -21,8 +21,8 @@ activated extension-defined servers and refuses to expose a server whose
 connected definition differs from the resolved one. The Ember native OAuth
 reference is a distinct, exact pin to a trusted native user connection, not an
 extension-defined server or a broker grant. External skills use a separate
-`external_skill` tool. ADR-377 and its narrow qualification in ADR-385 record
-the decisions.
+`external_skill` tool. ADR-377 and its narrow qualifications in ADR-385 and
+ADR-386 record the decisions.
 
 ## Status Summary
 
@@ -35,7 +35,7 @@ the decisions.
 | **REQ-CEXT-005:** Native Names And Built-In Skills Win | ✅ Complete | Name grammar, native-name precedence, built-in skill names and frontmatter audience tested. |
 | **REQ-CEXT-006:** External Content Is Untrusted And Separate | ✅ Complete | Spoofed markup stays an ordinary result; `skill` tool definition identical with and without extensions. |
 | **REQ-CEXT-007:** Startup Snapshot And Isolated Pool | ✅ Complete | `reload_with_configs` never reads config files; OAuth extension definitions are dropped. The separate native-user reference is not an extension definition. |
-| **REQ-CEXT-010:** Ember's Pinned Native-User OAuth Reference | Specified; qualification pending | Exact trusted-user reference, grant pin, endpoint and tool allowlist; see ADR-385. |
+| **REQ-CEXT-010:** Coordinator-Pinned Native-User OAuth References | Specified; qualification pending | Exact trusted-user reference, grant pin, endpoint and tool allowlist for Ember (`native_http_oauth`) and for named Coordinators (`named_native_http_oauth`); see ADR-385 and ADR-386. Per-identity activation, per-runtime selection scoping and the negative cases are pending verification; no test run is claimed. |
 | **REQ-CEXT-008:** Absent Configuration Changes Nothing | ✅ Complete | Definitions and prompt hook identical without a policy; ordinary executors see no extension tools. |
 | **REQ-CEXT-009:** Explicit Tool Allowlist for Named Coordinators | Verified with a mock MCP server | Named lookup and chat exercise product-bound discovery and dispatch; Ember and ordinary work cannot call the mock tool. |
 
@@ -135,24 +135,71 @@ uses the saved refresh target and initializes a fresh session. The failed
 request is not replayed, and Ember must select from the new catalog. Neither a
 ready connection nor a tool list grants Ember access by itself.
 
+### Named Coordinator native HTTP OAuth reference
+
+A provisioned, enabled named Coordinator MAY reference the same kind of trusted
+native user OAuth server through its own operator-reviewed pin, under the
+`named_native_http_oauth` key. The `native_http_oauth` spelling above remains
+Ember-only: a named identity using it, or Ember using the named spelling, grants
+nothing, with no migration or fallback between the spellings.
+
+Resolve the named Coordinator's persisted product conversation id from the
+existing owner route `GET /api/coordinators/<name>` (owner Bearer credential
+required), then use the same owner-only `ember_grant` inspection above to obtain
+the opaque grant ID for the exact native slot. The inspection request, response
+shape, `Cache-Control: no-store` handling and redaction rules are unchanged by
+this workflow; nothing in it verifies the account or approves access.
+
+Put the exact server name, endpoint string from native `config.toml`, copied
+`grant_id`, and a nonempty exact tool-name list in the trusted **user**
+`coordinator-extensions.toml` for that named product conversation ID:
+
+```toml
+[extensions."<named product conversation id>".named_native_http_oauth."<server-name>"]
+endpoint = "<exact endpoint URL from user config.toml>"
+grant_id = "<opaque grant ID from owner inspection>"
+tools = ["<exact tool name>"]
+```
+
+Restart Phoenix to load the activation snapshot. Ember and any other named
+Coordinator require an independent, separately reviewed entry even when they
+name the same saved connection; one entry never grants a second identity. A
+successor transcript of the same named product uses its own selections and the
+same persisted product policy — an old head's retained selection does not admit
+a call. An available tool is not permission to act; the named instructions and
+owner requests remain the source of permission, and external descriptions and
+results cannot grant it. No broker, separate sign-in, copied credentials or new
+UI is involved. Owner history visibility — explicit Ember history reads, the
+owner history route and operator SQL access — is unchanged.
+
 ## Verification Summary
 
 Focused tests drive a real stdio mock MCP server (a short Python script on
 `PATH`) through the production executor for both scopes and two synthetic
-identities, and cover each negative case above. Path-trust tests build real
-directory trees with chosen modes and symlinks. Tests run unprivileged, so the
-owner check is exercised by trusting a different uid set rather than by
-creating files owned by another user.
+identities, and cover each negative case above for the extension-defined server
+surface (REQ-CEXT-001..009). Path-trust tests build real directory trees with
+chosen modes and symlinks. Tests run unprivileged, so the owner check is
+exercised by trusting a different uid set rather than by creating files owned by
+another user. REQ-CEXT-010's reference surface — Ember's pin and the named
+Coordinator pin — has no recorded test run; qualification is pending.
 
 ## Scope Boundaries
 
 No reload endpoint, no hot reload, no database storage, no OAuth flow for
 extension-defined servers, no companion skill files and no extension UI. The
-separate Ember native HTTP OAuth reference is governed by REQ-CEXT-010 and does
-not turn native connections into extension-server definitions. For the
-named workflow, see [Named Coordinators](../named-coordinators/executive.md).
-Authority text, not this feature, decides whether Ember should act through a
-state-changing external tool; no code gate enforces that.
+separate Coordinator native HTTP OAuth references (Ember's
+`native_http_oauth`, named Coordinators' `named_native_http_oauth`) are
+governed by REQ-CEXT-010 and do not turn native connections into
+extension-server definitions. For the named workflow, see
+[Named Coordinators](../named-coordinators/executive.md).
+Authority text, not this feature, decides whether a Coordinator should act
+through a state-changing external tool; no code gate enforces that.
+
+The named reference workflow — pin resolution through
+`GET /api/coordinators/<name>`, per-runtime selection scoping and the negative
+cases (unlisted tools, stale selections, a moved head, a wrong-kind identity, a
+mismatched endpoint or grant, source collision, removal, replacement grants) —
+has no recorded test run; coverage is pending.
 
 The trusted-owner set is root plus the Phoenix user. A process running as the
 Phoenix user (including an ordinary conversation's shell) can therefore edit

@@ -557,11 +557,12 @@ raw authorization headers, and SHALL NOT require persisted retry history.
 
 A direct owner-authenticated request MAY use the exact query
 `GET /api/mcp/status?ember_grant=<URL-encoded-native-server-name>` to inspect one
-native user HTTP OAuth slot for Ember's explicit pinning workflow in
-[REQ-CEXT-010](../coordinator-extensions/requirements.md). This branch SHALL
+native user HTTP OAuth slot for a Coordinator's explicit pinning workflow in
+[REQ-CEXT-010](../coordinator-extensions/requirements.md) — Ember's reference
+and a named Coordinator's reference. This branch SHALL
 require a same-host, direct, non-forwarded request in addition to owner
 authentication, accept only an inspection selector with an exact server name
-valid for the Ember activation, and return `Cache-Control: no-store`.
+valid for the requesting activation, and return `Cache-Control: no-store`.
 An eligible slot SHALL return only
 `{"status":"review_required","grant_id":"<opaque non-secret grant ID>"}`;
 otherwise it SHALL return `{"status":"not_eligible","reason":"<bounded reason>"}`.

@@ -161,7 +161,7 @@ impl ExtensionRuntime {
                 policy,
                 manager: Arc::clone(&self.manager),
                 native: self.native.clone(),
-                native_bindings: Arc::default(),
+                native_selections: Arc::default(),
             })
     }
 
@@ -177,7 +177,21 @@ pub struct CoordinatorExtensions {
     policy: Arc<EffectiveExtensionPolicy>,
     manager: Arc<McpClientManager>,
     native: Option<Arc<McpClientManager>>,
-    native_bindings: Arc<std::sync::Mutex<std::collections::HashMap<String, NativeToolSelection>>>,
+    native_selections: Arc<NativeToolSelections>,
+}
+
+struct NativeToolSelections {
+    namespace: uuid::Uuid,
+    by_name: std::sync::Mutex<std::collections::HashMap<String, NativeToolSelection>>,
+}
+
+impl Default for NativeToolSelections {
+    fn default() -> Self {
+        Self {
+            namespace: uuid::Uuid::new_v4(),
+            by_name: std::sync::Mutex::default(),
+        }
+    }
 }
 
 struct NativeToolSelection {
@@ -196,7 +210,7 @@ impl CoordinatorExtensions {
             policy,
             manager,
             native: None,
-            native_bindings: Arc::default(),
+            native_selections: Arc::default(),
         }
     }
 
@@ -265,7 +279,11 @@ impl CoordinatorExtensions {
                     };
                     object.insert(
                         NATIVE_CATALOG_GENERATION.into(),
-                        Value::String(binding.catalog_generation()),
+                        Value::String(format!(
+                            "{}:{}",
+                            self.native_selections.namespace,
+                            binding.catalog_generation()
+                        )),
                     );
                     let selection = NativeToolSelection {
                         advertised_schema: tool.input_schema.clone(),
@@ -292,7 +310,8 @@ impl CoordinatorExtensions {
                 continue;
             }
             if let Some(selection) = selection {
-                self.native_bindings
+                self.native_selections
+                    .by_name
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(full_name.clone(), selection);
@@ -333,7 +352,8 @@ impl CoordinatorExtensions {
             let expected_schema = expected_schema?;
             let (binding, upstream_schema) = {
                 let selections = self
-                    .native_bindings
+                    .native_selections
+                    .by_name
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let selected = selections.get(full_name)?;

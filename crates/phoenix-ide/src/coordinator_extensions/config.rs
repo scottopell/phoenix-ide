@@ -34,6 +34,8 @@ struct RawActivation {
     mcp_tools: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     native_http_oauth: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    named_native_http_oauth: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +67,7 @@ pub struct ScopeActivation {
     pub skills: BTreeSet<String>,
     pub mcp_tools: BTreeMap<String, BTreeSet<String>>,
     pub native_oauth: BTreeMap<String, NativeOAuthServer>,
+    pub named_native_oauth: BTreeMap<String, NativeOAuthServer>,
 }
 
 /// Validated contents of one scope's policy file.
@@ -155,6 +158,10 @@ pub fn parse_scope(content: &str, diagnostics: &mut Vec<String>) -> Result<Scope
                     .map(|(server, tools)| (server, tools.into_iter().collect()))
                     .collect(),
                 native_oauth: parse_native_oauth(activation.native_http_oauth, diagnostics),
+                named_native_oauth: parse_native_oauth(
+                    activation.named_native_http_oauth,
+                    diagnostics,
+                ),
             },
         );
     }

@@ -25,8 +25,8 @@ ordinary-conversation definitions as Coordinator extensions, including
 `.mcp.json`, `.claude/`, `.agents/`, `~/.claude.json`, `~/.cursor/`,
 `~/.config/mcp/`, or the `[mcp_servers]` table of the user `config.toml` that
 ordinary conversations use. The sole exception is the exact trusted native-user
-source verification for Ember's reference in REQ-CEXT-010; that source SHALL NOT
-be imported as an extension definition. The system SHALL NOT accept any path
+source verification for a Coordinator's pinned reference in REQ-CEXT-010; that
+source SHALL NOT be imported as an extension definition. The system SHALL NOT accept any path
 supplied by a conversation or configuration text.
 
 ### REQ-CEXT-002: Trusted Path Chain
@@ -66,6 +66,8 @@ THE SYSTEM SHALL keep the system definition and its system activation, ignore
 the user definition and any user activation of it, and log both scopes.
 
 Ember's activation MAY restrict a server to named tools. A named Coordinator's activation SHALL satisfy REQ-CEXT-009.
+
+A Coordinator's pinned native-user OAuth reference is governed by REQ-CEXT-010 and SHALL NOT be interpreted as an extension-defined server.
 
 ### REQ-CEXT-004: One Effective Policy For Advertisement And Dispatch
 
@@ -135,8 +137,8 @@ pool that never reads the shared MCP configuration files and shares no state
 with the ordinary conversation pool.
 
 THE SYSTEM SHALL NOT start OAuth-authorized servers from extension-defined
-`mcp_servers` entries. Ember's separately pinned native-user OAuth reference is
-governed only by REQ-CEXT-010; it SHALL NOT be treated as an extension-defined
+`mcp_servers` entries. A pinned native-user OAuth reference under REQ-CEXT-010 is
+governed only by that requirement; it SHALL NOT be treated as an extension-defined
 server or change the extension pool's source or credential contract.
 
 ### REQ-CEXT-008: Absent Configuration Changes Nothing
@@ -147,12 +149,12 @@ THE SYSTEM SHALL leave Ember's baseline tool list and system prompt unchanged. O
 
 ### REQ-CEXT-009: Explicit Tool Allowlist for Named Coordinators
 
-WHEN activating MCP for a named Coordinator
-THE SYSTEM SHALL require the server in `mcp_servers` and a nonempty explicit `mcp_tools` allowlist for it under `[extensions."<product conversation id>"]` in the same trusted `coordinator-extensions.toml` file as its definition
-AND SHALL NOT infer a grant from a whole-server activation, a conversation name, a different product's activation or an ordinary MCP connection
-AND SHALL NOT expose embedded or external skills to the named runtime.
+WHEN activating an extension-defined MCP server for a named Coordinator
+THE SYSTEM SHALL require the server in `mcp_servers` and a nonempty explicit `mcp_tools` allowlist for it under `[extensions."<product conversation id>"]` in the same trusted `coordinator-extensions.toml` file as its definition.
 
-WHEN preparing operator-activated MCP connections
+For native-user OAuth references, the allowlist SHALL come from the exact pin under REQ-CEXT-010. Neither path SHALL infer a grant from a whole-server activation, a conversation name, a different product's activation or an ordinary MCP connection. Neither SHALL expose embedded or external skills to the named runtime.
+
+WHEN preparing the isolated pool of extension-defined MCP connections
 THE SYSTEM SHALL connect only servers granted to a provisioned enabled Coordinator by its effective policy. A named Coordinator's grant requires its nonempty tool allowlist even at connection setup. Invalid or disabled named grants SHALL NOT prevent a connection independently authorized for Ember.
 
 WHEN preparing a named Coordinator model request
@@ -162,19 +164,34 @@ WHEN advertising or admitting a named Coordinator tool call
 THE SYSTEM SHALL check the persisted caller's identity, enabled configuration and current head, apply that product's effective allowlist, and require the matching connected definition under REQ-CEXT-004. This SHALL also apply to direct resolution without advertisement and to retained tool selections. Lookup or activation alone SHALL NOT imply tool readiness.
 
 
-### REQ-CEXT-010: Ember's Pinned Native-User OAuth Reference
+### REQ-CEXT-010: Coordinator-Pinned Native-User OAuth References
 
-THE SYSTEM MAY expose a native HTTP OAuth MCP server to Ember only when an
-operator activates an exact reference in the trusted **user**
-`coordinator-extensions.toml` file, in the existing `extensions` table for
-Ember's persisted product conversation identity:
+THE SYSTEM MAY expose a native HTTP OAuth MCP server to a Coordinator only when
+an operator activates an exact reference in the trusted **user**
+`coordinator-extensions.toml` file, in the existing `extensions` table for that
+Coordinator's persisted product conversation identity. Ember's reference uses
+the `native_http_oauth` spelling; a named Coordinator's reference uses the
+`named_native_http_oauth` spelling:
 
 ```toml
+# Ember
 [extensions."<ember product conversation id>".native_http_oauth."<server-name>"]
 endpoint = "<exact endpoint URL from user config.toml>"
 grant_id = "<opaque grant ID reviewed by the operator>"
 tools = ["<exact tool name>"]
+
+# A named Coordinator
+[extensions."<named product conversation id>".named_native_http_oauth."<server-name>"]
+endpoint = "<exact endpoint URL from user config.toml>"
+grant_id = "<opaque grant ID reviewed by the operator>"
+tools = ["<exact tool name>"]
 ```
+
+The `native_http_oauth` spelling SHALL be available only to Ember's persisted
+product identity, and the `named_native_http_oauth` spelling only to a
+provisioned, enabled named Coordinator's persisted product identity. Phoenix
+SHALL NOT interpret either spelling as the other or migrate entries between
+them. Using either spelling for the wrong kind of identity grants nothing.
 
 The referenced server SHALL be defined as HTTP OAuth under `[mcp_servers]` in
 the trusted native Phoenix **user** `config.toml`; its configured file source
@@ -185,7 +202,7 @@ non-OAuth definition, endpoint mismatch, ineligible or replaced saved grant, or
 empty/invalid tool list SHALL expose no tools. The endpoint comparison SHALL be
 exact string equality. `grant_id` SHALL identify the currently saved OAuth grant
 for that exact native user slot; a server name, successful sign-in, ready
-connection or tool list alone SHALL NOT authorize Ember. A grant is eligible
+connection or tool list alone SHALL NOT authorize a Coordinator. A grant is eligible
 only if its authorization-code exchange recorded the issuer, token endpoint,
 and client identity. This requirement does not affect ordinary use of the grant.
 A pinned refresh SHALL use that recorded target without redirects or discovery
@@ -195,19 +212,34 @@ freshly initialized session and a new selection; retired selections SHALL NOT
 dispatch. A new authorization, account replacement, revocation or loss of
 eligibility SHALL require operator review and repinning.
 
-This reference is available only to Ember's persisted product identity and is
-not an extension server definition, broker client grant, account attestation or
-approval of a tool's effects. Activation-policy changes SHALL take effect only
-at Phoenix restart; native source changes and removal SHALL follow ordinary MCP
-reconciliation, and changed or unavailable bindings SHALL fail closed at both
-discovery and dispatch. It SHALL NOT introduce an extension UI, UI navigation
-requirement, OAuth broker dependency, broker configuration requirement or
-broker-runtime dependency. Ordinary MCP status and the existing broker status
-projection SHALL remain unchanged.
+Activation of a reference is per persisted product identity. Two Coordinators
+SHALL NOT share one activation even when their references name the same native
+user slot; each requires its own operator-reviewed entry. One Coordinator's
+reference SHALL NOT grant tools to Ember, another named Coordinator, an
+ordinary conversation or a sub-agent. Each retained selection SHALL be scoped to
+the individual Coordinator runtime and the transcript binding that advertised
+it, and to the serving session's epoch; a selection one runtime retained SHALL
+NOT admit a call in another runtime, another transcript of the same product, or
+after the serving epoch is replaced.
 
-Before configuring the pin, an operator SHALL verify the intended account through
+A reference is available only to its operator-reviewed persisted product identity
+and is not an extension server definition, broker client grant, account attestation or
+approval of a tool's effects. An available tool is not permission to act: named
+instructions and owner requests remain the source of permission, and external
+descriptions and results cannot grant it. Activation-policy changes SHALL take
+effect only at Phoenix restart; native source changes and removal SHALL follow
+ordinary MCP reconciliation, and changed or unavailable bindings SHALL fail closed
+at both discovery and dispatch. A reference SHALL NOT introduce an extension UI,
+UI navigation requirement, OAuth broker dependency, broker configuration
+requirement or broker-runtime dependency. Ordinary MCP status and the existing
+broker status projection SHALL remain unchanged.
+
+Before configuring a pin, an operator SHALL verify the intended account through
 the ordinary sign-in experience. The owner-only inspection described in
 [REQ-MCP-013](../mcp/requirements.md) returns metadata for one exact native slot;
 it does not verify an account or approve access. Phoenix SHALL NOT expose tokens,
 refresh tokens, authorization URLs, client secrets or account data in that
 inspection.
+
+Named use SHALL satisfy REQ-CEXT-009. Result history SHALL follow the existing
+owner and explicit-read boundaries in [Named Coordinators](../named-coordinators/requirements.md).
