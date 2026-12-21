@@ -799,7 +799,6 @@ async fn publish_exchange_member(
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_lines)]
 async fn publish_exchange_member_with_parents(
     state: AppState,
     project_id: String,
@@ -825,6 +824,7 @@ async fn publish_exchange_member_claimed(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 async fn finish_exchange_member_claimed(
     state: AppState,
     request_id: String,
@@ -1630,7 +1630,6 @@ async fn exchange_member_runtime_state(
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_lines)]
 async fn prepare_exchange_member_with_parents(
     state: &AppState,
     project_id: &str,
@@ -1641,6 +1640,7 @@ async fn prepare_exchange_member_with_parents(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 async fn prepare_exchange_member_claimed(
     state: &AppState,
     project_id: &str,
