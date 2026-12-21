@@ -278,12 +278,10 @@ mod tests {
         let db = Database::open_migrated_for_test(database.to_str().unwrap())
             .await
             .unwrap();
-        sqlx::query(
-            "INSERT INTO named_projects (id,name,created_at_us) VALUES ('p','Project',0)",
-        )
-        .execute(db.pool())
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO named_projects (id,name,created_at_us) VALUES ('p','Project',0)")
+            .execute(db.pool())
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO named_project_roots (project_id,ordinal,kind,location) VALUES ('p',0,'git_checkout',?1),('p',1,'directory',?2)")
           .bind(checkout.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
         let project = db.get_project_blueprint("p").await.unwrap().unwrap();
