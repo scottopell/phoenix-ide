@@ -15,12 +15,13 @@ path = "src/lib.rs"
 # item is invisible across a crate boundary, so dependents that seed
 # conversations in their own tests enable this feature via dev-dependencies.
 # Off in production builds.
-test-support = []
+test-support = ["dep:tempfile"]
 
 [build-dependencies]
 phoenix-core = { workspace = true }
 
 [dependencies]
+tempfile = { version = "3", optional = true }
 phoenix-time = { workspace = true }
 # Shared domain vocabulary (persisted schema types, ConvState, ContentBlock,
 # LlmLanguage, Priority, the task-approval handoff parcel, …).

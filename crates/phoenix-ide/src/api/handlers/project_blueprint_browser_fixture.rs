@@ -1847,17 +1847,17 @@ async fn prepare_exchange_member_claimed(
         .map_err(|e| e.to_string())?
         .ok_or("Project request is not claimable")?
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND git_policy='direct')")
         .bind(request_id).fetch_one(db.pool()).await.map_err(|e| e.to_string())?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let direct = false;
     let destination = if was_prepared {
         db.read_prepared_project_workspace(request_id, &claimed.claim)
             .await
             .map_err(|e| e.to_string())?
     } else if direct {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let parent = external
                 .map(|(_, parent)| parent)
@@ -1874,7 +1874,7 @@ async fn prepare_exchange_member_claimed(
                 .await
                 .map_err(|e| e.to_string())?
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         return Err("unowned qualification requires Linux".into());
     } else {
         let start =
@@ -2092,25 +2092,41 @@ fn project_fixture_router(
         .fallback_service(production)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn unowned_project_member_publishes_exchange_and_reopens() {
     use phoenix_core::domain::product_creation::ProductCreationWorkspace;
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
-    use std::os::unix::fs::DirBuilderExt;
-
+    #[cfg(target_os = "linux")]
     let temp = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "linux")]
     let root = std::fs::canonicalize(temp.path()).unwrap();
-    let checkout = root.join("checkout");
-    let shared = root.join("shared");
-    let parent = root.join("composition");
-    std::fs::create_dir(&checkout).unwrap();
-    std::fs::create_dir(&shared).unwrap();
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&parent)
-        .unwrap();
+    #[cfg(target_os = "linux")]
+    let (checkout, shared, parent) = (
+        root.join("checkout"),
+        root.join("shared"),
+        root.join("composition"),
+    );
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    let fixture = phoenix_db::MacProjectFixture::create().unwrap();
+    #[cfg(target_os = "macos")]
+    let (root, checkout, shared, parent) = (
+        fixture.common().to_owned(),
+        fixture.checkout().to_owned(),
+        fixture.shared().to_owned(),
+        fixture.parent().to_owned(),
+    );
     assert!(phoenix_core::git::test_command(&[])
         .args(["init", "-q"])
         .arg(&checkout)
@@ -2138,11 +2154,17 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .collect::<Vec<_>>()
     };
     let inventory_before = git_inventory();
-    let db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
+    let mut db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
         .await
-        .unwrap()
-        .with_qualification_composition_parent(&parent)
         .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        db = db.with_qualification_composition_parent(&parent).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        fixture.attach(&mut db);
+    }
     let project = uuid::Uuid::new_v4().to_string();
     let request = uuid::Uuid::new_v4().to_string();
     db.insert_project_blueprint(
@@ -2206,7 +2228,14 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .read_prepared_project_workspace(&request, &claimed.claim)
         .await
         .is_err());
+    #[cfg(target_os = "linux")]
     let db = db.with_qualification_composition_parent(&parent).unwrap();
+    #[cfg(target_os = "macos")]
+    let db = {
+        let mut db = db;
+        fixture.attach(&mut db);
+        db
+    };
     assert_eq!(
         db.read_prepared_project_workspace(&request, &claimed.claim)
             .await
@@ -2477,9 +2506,16 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .verify_published_project_workspace_for_qualification(&request)
         .await
         .is_err());
+    #[cfg(target_os = "linux")]
     let reopened = reopened
         .with_qualification_composition_parent(&parent)
         .unwrap();
+    #[cfg(target_os = "macos")]
+    let reopened = {
+        let mut reopened = reopened;
+        fixture.attach(&mut reopened);
+        reopened
+    };
     assert_eq!(
         reopened
             .verify_published_project_workspace_for_qualification(&request)
@@ -2492,7 +2528,29 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .await
         .unwrap()
         .unwrap();
-    assert!(job.published_conversation_id.is_some());
+    let runtime_id = job.published_conversation_id.as_deref().unwrap();
+    let messages = reopened.get_messages(runtime_id).await.unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].message_id, request);
+    assert!(
+        matches!(&messages[0].content, phoenix_core::domain::db_schema::MessageContent::User(user)
+        if user.text == "[[scenario:plain_text]] [[ttft:0]] Project member")
+    );
+    assert!(
+        matches!(&messages[1].content, phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+        if matches!(blocks.as_slice(), [phoenix_core::domain::llm_types::ContentBlock::Text { text }] if text == "I've analyzed the situation and here's what I found."))
+    );
+    let delivered_after: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE product_conversation_id=?1), (SELECT count(*) FROM steering_acceptance_receipts WHERE message_id=?2)")
+        .bind(claimed.job.product_conversation_id.as_str()).bind(&request).fetch_one(reopened.pool()).await.unwrap();
+    assert_eq!(delivered_after, (1, 1));
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&destination).join("0-direct/keep")).unwrap(),
+        b"checkout"
+    );
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&destination).join("1-shared/keep")).unwrap(),
+        b"shared"
+    );
 }
 
 #[cfg(target_os = "linux")]

@@ -172,6 +172,32 @@ impl Custody {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+#[derive(Clone, Debug)]
+pub struct MacProjectFixture(Arc<Custody>);
+
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+impl MacProjectFixture {
+    pub fn create() -> DbResult<Self> {
+        Ok(Self(Custody::create()?))
+    }
+    pub fn checkout(&self) -> &Path {
+        &self.0.paths[0]
+    }
+    pub fn shared(&self) -> &Path {
+        &self.0.paths[1]
+    }
+    pub fn parent(&self) -> &Path {
+        &self.0.paths[2]
+    }
+    pub fn common(&self) -> &Path {
+        &self.0.common
+    }
+    pub fn attach(&self, db: &mut crate::Database) {
+        db.external_composition_parent = Some(self.0.authority());
+    }
+}
+
 #[test]
 fn controlled_apfs_external_parent_revalidates_and_rejects_substitution() {
     use super::{open_authorized_parent_with_relationship, ParentKind};
