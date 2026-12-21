@@ -10,6 +10,18 @@ import time
 
 PORT = int(os.environ.get("PHOENIX_PROVIDER_PORT", "9000"))
 SESSION_ID = "patina-mcp-sess-1"
+STATS_LOCK = threading.Lock()
+STATS = {"stall_sse_started": 0, "stall_mcp_started": 0}
+
+
+def bump_stat(key):
+    with STATS_LOCK:
+        STATS[key] += 1
+
+
+def get_stats():
+    with STATS_LOCK:
+        return dict(STATS)
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -177,6 +189,7 @@ class ProviderHandler(http.server.BaseHTTPRequestHandler):
                 "content_block_delta",
                 {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial-before-stall"}},
             )
+            bump_stat("stall_sse_started")
             # Hold TCP socket open for 15 minutes (virtual time -> ~50ms wall under Patina!)
             time.sleep(900)
             return
@@ -285,6 +298,7 @@ class ProviderHandler(http.server.BaseHTTPRequestHandler):
             tname = params.get("name")
             args = params.get("arguments", {})
             if tname == "stall_tool":
+                bump_stat("stall_mcp_started")
                 time.sleep(900)
                 return
             msg = args.get("msg", "")
@@ -319,6 +333,8 @@ class ProviderHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self._send_json(200, {"ok": True})
+        elif self.path == "/stats":
+            self._send_json(200, get_stats())
         elif self.path.startswith("/mcp"):
             # Streamable HTTP optional GET SSE channel: return 405 Method Not Allowed per MCP spec
             self.send_response(405)

@@ -7,7 +7,7 @@
 
 use crate::db::Database;
 use crate::platform::PlatformCapability;
-use crate::runtime::RuntimeManager;
+use crate::runtime::{RuntimeManager, SseEvent};
 use crate::state_machine::event::{CancelCause, Event};
 use phoenix_core::builtin_models::BuiltinModelId;
 use phoenix_core::domain::db_schema::MessageType;
@@ -45,6 +45,48 @@ fn emit(line: &str) {
 
 fn provider_base() -> String {
     std::env::var("PHOENIX_PROVIDER_URL").unwrap_or_else(|_| "http://provider:9000".to_string())
+}
+
+async fn fetch_provider_stat(base: &str, key: &str) -> u64 {
+    let host_port = base
+        .strip_prefix("http://")
+        .unwrap_or(base)
+        .split('/')
+        .next()
+        .unwrap_or("provider:9000");
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let Ok(mut stream) = tokio::net::TcpStream::connect(host_port).await else {
+        return 0;
+    };
+    let req = format!("GET /stats HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).await.is_err() {
+        return 0;
+    }
+    let mut raw = Vec::new();
+    if stream.read_to_end(&mut raw).await.is_err() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let Some((_, body)) = text.split_once("\r\n\r\n") else {
+        return 0;
+    };
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get(key).and_then(serde_json::Value::as_u64))
+        .unwrap_or(0)
+}
+
+async fn wait_provider_stat_at_least(base: &str, key: &str, min_val: u64, limit: Duration) {
+    phoenix_time::timer::timeout(limit, async {
+        loop {
+            if fetch_provider_stat(base, key).await >= min_val {
+                return;
+            }
+            phoenix_time::timer::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("provider stat {key} never reached {min_val} within {limit:?}"));
 }
 
 fn real_anthropic_service(base: &str) -> Arc<dyn LlmService> {
@@ -356,6 +398,11 @@ async fn http_llm_mid_stream_stall_stop_aborts_promptly() {
     .await
     .unwrap();
 
+    // Subscribe to the conversation SSE stream BEFORE sending the prompt so we
+    // deterministically observe the live `partial-before-stall` delta arriving inside
+    // Phoenix before measuring Stop latency.
+    let mut sse_rx = runtime.subscribe(conv_id).await.expect("subscribe sse");
+
     runtime
         .send_event(
             conv_id,
@@ -372,8 +419,26 @@ async fn http_llm_mid_stream_stall_stop_aborts_promptly() {
         .await
         .expect("send STALL_MID_STREAM");
 
-    // Wait 300ms so HTTP headers + first partial delta arrive and socket stalls
-    phoenix_time::timer::sleep(Duration::from_millis(300)).await;
+    // Wait for BOTH the provider to enter its stall AND Phoenix to emit the partial token delta.
+    phoenix_time::timer::timeout(Duration::from_secs(10), async {
+        let mut streamed = String::new();
+        loop {
+            match sse_rx.recv().await {
+                Ok(SseEvent::Token { text, .. }) => {
+                    streamed.push_str(&text);
+                    if streamed.contains("partial-before-stall") {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => panic!("SSE broadcast closed before partial delta arrived: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("never observed partial-before-stall SSE delta before Stop");
+    wait_provider_stat_at_least(&base, "stall_sse_started", 1, Duration::from_secs(5)).await;
 
     let t_stop = phoenix_time::Instant::now();
     runtime
@@ -577,7 +642,8 @@ async fn http_mcp_stall_stop_and_timeout_liveness() {
     .await
     .expect("never entered ToolExecuting for MCP_STALL");
 
-    phoenix_time::timer::sleep(Duration::from_millis(100)).await;
+    // Confirm the MCP HTTP request actually reached the provider's stall_tool before Stop.
+    wait_provider_stat_at_least(&base, "stall_mcp_started", 1, Duration::from_secs(10)).await;
     let t_stop = phoenix_time::Instant::now();
     runtime
         .send_event(
@@ -594,6 +660,7 @@ async fn http_mcp_stall_stop_and_timeout_liveness() {
     assert!(matches!(st1, ConvState::Idle), "MCP Stop failed: {st1:?}");
 
     // Part 2: Stall MCP tool call with NO Stop -> 15s tool_call_timeout fires cleanly -> LLM replies
+    let stalls_before_part2 = fetch_provider_stat(&base, "stall_mcp_started").await;
     let t_to = phoenix_time::Instant::now();
     runtime
         .send_event(
@@ -613,13 +680,41 @@ async fn http_mcp_stall_stop_and_timeout_liveness() {
     let (st2, reply2) =
         wait_for_reply_after(&runtime, &db, conv_id, "m-mcp-to", Duration::from_secs(45)).await;
     let to_s = t_to.elapsed().as_secs_f64();
+    let stalls_after_part2 = fetch_provider_stat(&base, "stall_mcp_started").await;
     assert!(
         matches!(st2, ConvState::Idle),
         "MCP timeout did not settle to Idle: {st2:?}"
     );
     assert!(
-        reply2.contains("TOOL_DONE:"),
-        "expected LLM follow-up reply after MCP timeout error: {reply2}"
+        stalls_after_part2 > stalls_before_part2,
+        "Part 2 MCP stall never reached the provider (before={stalls_before_part2}, after={stalls_after_part2})"
+    );
+    assert!(
+        to_s >= 14.0,
+        "expected ~15s MCP tool_call_timeout to elapse, got {to_s:.2}s"
+    );
+    let msgs = db.get_messages(conv_id).await.expect("get_messages");
+    let part2_pos = msgs
+        .iter()
+        .position(|m| m.message_id == "m-mcp-to")
+        .expect("m-mcp-to missing");
+    let part2_tool = msgs[part2_pos + 1..]
+        .iter()
+        .find(|m| m.message_type == MessageType::Tool)
+        .expect("Part 2 persisted Tool result missing")
+        .content
+        .to_json()
+        .to_string()
+        .to_lowercase();
+    assert!(
+        part2_tool.contains("timed out") || part2_tool.contains("deadline"),
+        "expected persisted MCP tool result to report timeout expiration, got: {part2_tool}"
+    );
+    assert!(
+        reply2.contains("TOOL_DONE:")
+            && (reply2.to_lowercase().contains("timed out")
+                || reply2.to_lowercase().contains("deadline")),
+        "expected LLM follow-up reply echoing MCP timeout error, got: {reply2}"
     );
 
     runtime.begin_process_shutdown();
