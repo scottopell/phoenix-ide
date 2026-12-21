@@ -108,7 +108,7 @@ fn reject_extended_acl(fd: &std::os::fd::OwnedFd) -> DbResult<()> {
     Ok(())
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 fn require_private_directory(path: &std::path::Path) -> DbResult<()> {
     let fd = open_directory_nofollow(path)?;
     require_private_fd(&fd)
@@ -160,9 +160,12 @@ impl ParentKind {
 #[derive(Clone, Debug)]
 pub(crate) struct ExternalCompositionParent {
     path: std::path::PathBuf,
-    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", any(test, feature = "test-support"))
+    ))]
     identity: String,
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
     fixture: Option<std::sync::Arc<mac_fixture_authority::Custody>>,
 }
 
@@ -180,9 +183,12 @@ impl ExternalCompositionParent {
         }
         Ok(Self {
             path: path.to_owned(),
-            #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+            #[cfg(any(
+                target_os = "linux",
+                all(target_os = "macos", any(test, feature = "test-support"))
+            ))]
             identity,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
             fixture: None,
         })
     }
@@ -239,7 +245,7 @@ impl ExternalCompositionParent {
             &std::path::Path,
         ) -> Result<Option<&'static str>, String>,
     ) -> DbResult<std::os::fd::OwnedFd> {
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
         if let Some(custody) = &self.fixture {
             return custody.open(&self.path, _targets, _relationship);
         }
@@ -249,8 +255,8 @@ impl ExternalCompositionParent {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod mac_fixture_authority;
+#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+pub(crate) mod mac_fixture_authority;
 
 fn open_private_parent(
     parent: &std::path::Path,
@@ -937,7 +943,7 @@ impl Database {
         }
         #[cfg(any(
             all(target_os = "linux", feature = "test-support"),
-            all(test, target_os = "macos")
+            all(target_os = "macos", any(test, feature = "test-support"))
         ))]
         {
             let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND git_policy='direct')")
@@ -1663,6 +1669,6 @@ mod direct_qualification;
 
 #[cfg(any(
     all(target_os = "linux", feature = "test-support"),
-    all(test, target_os = "macos")
+    all(target_os = "macos", any(test, feature = "test-support"))
 ))]
 mod unowned;

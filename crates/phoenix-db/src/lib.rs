@@ -62,6 +62,8 @@ pub use svg_artifacts::SvgArtifact;
 mod lineage;
 mod migrations;
 mod product_creation;
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+pub use product_creation::workspace_preparation::mac_fixture_authority::MacProjectFixture;
 mod provider_replay;
 mod question_resolutions;
 pub use question_resolutions::{QuestionSettlementInput, QuestionSettlementOutcome};

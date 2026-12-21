@@ -1506,7 +1506,7 @@ impl Database {
 
     #[cfg(any(
         all(target_os = "linux", feature = "test-support"),
-        all(test, target_os = "macos")
+        all(target_os = "macos", any(test, feature = "test-support"))
     ))]
     pub async fn accept_unowned_project_for_qualification(
         &self,
