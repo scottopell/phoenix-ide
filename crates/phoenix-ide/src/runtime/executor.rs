@@ -25057,8 +25057,6 @@ mod steer_drain_detector_tests {
             .process_event(Event::RetryBufferedSubAgentResults)
             .await
             .unwrap();
-        let redelivered = runtime.event_rx.try_recv().unwrap();
-        runtime.process_event(redelivered).await.unwrap();
         assert_eq!(storage.sub_agent_acceptance_count(), 2);
         assert!(runtime.sub_agent_result_buffer.is_empty());
         assert!(matches!(runtime.state, ConvState::Error { .. }));
@@ -26098,8 +26096,6 @@ mod steer_drain_detector_tests {
                     .process_event(Event::RetryBufferedSubAgentResults)
                     .await
                     .unwrap();
-                let result = runtime.event_rx.try_recv().unwrap();
-                runtime.process_event(result).await.unwrap();
                 assert!(matches!(runtime.state, ConvState::Idle));
                 assert_eq!(storage.sub_agent_acceptance_count(), 1);
                 assert!(!runtime.fatal_local_authority_fence.is_closed());
@@ -26194,8 +26190,6 @@ mod steer_drain_detector_tests {
             .process_event(Event::RetryBufferedSubAgentResults)
             .await
             .unwrap();
-        let event = runtime.event_rx.try_recv().unwrap();
-        runtime.process_event(event).await.unwrap();
         assert!(matches!(runtime.state, ConvState::Error { .. }));
         assert_eq!(storage.sub_agent_acceptance_count(), 1);
         assert!(runtime.sub_agent_result_buffer.is_empty());
@@ -27494,15 +27488,16 @@ mod steer_drain_detector_tests {
                 } else {
                     storage.set_fail_load_active_direct_turn(true);
                 }
-                let mut event = Event::SubAgentResult {
+                let mut event = Some(Event::SubAgentResult {
                     agent_id: "child".into(),
                     outcome: SubAgentOutcome::Success {
                         result: "exact raw outcome".into(),
                     },
-                };
+                });
                 for _ in 0..3 {
+                    let next = event.take().unwrap_or(Event::RetryBufferedSubAgentResults);
                     runtime
-                        .process_event(event)
+                        .process_event(next)
                         .await
                         .expect("the exact unaccepted result remains retry-owned");
                     assert_eq!(runtime.state, initial);
@@ -27518,19 +27513,14 @@ mod steer_drain_detector_tests {
                     assert!(matches!(runtime.sub_agent_result_buffer.as_slice(),
                         [Event::SubAgentResult { agent_id, outcome: SubAgentOutcome::Success { result } }]
                         if agent_id == "child" && result == "exact raw outcome"));
-                    runtime
-                        .process_event(Event::RetryBufferedSubAgentResults)
-                        .await
-                        .unwrap();
-                    event = runtime
-                        .event_rx
-                        .try_recv()
-                        .expect("the same pending child must remain deliverable");
                 }
                 storage.set_fail_load_active_direct_turn(false);
                 storage.set_fail_steering_load(false);
                 storage.set_fail_prompt_projection_load(true);
-                runtime.process_event(event).await.unwrap();
+                runtime
+                    .process_event(Event::RetryBufferedSubAgentResults)
+                    .await
+                    .unwrap();
                 assert_eq!(storage.sub_agent_acceptance_count(), 1);
                 assert!(runtime.sub_agent_result_buffer.is_empty());
                 assert!(matches!(runtime.state, ConvState::Error { .. }));
@@ -27568,16 +27558,17 @@ mod steer_drain_detector_tests {
             let (watch_tx, watch_rx) = watch::channel(initial.clone());
             runtime = runtime.with_state_watcher(watch_tx);
             let mut broadcasts = runtime.broadcast_tx.subscribe();
-            let mut event = Event::SubAgentResult {
+            let mut event = Some(Event::SubAgentResult {
                 agent_id: "child".into(),
                 outcome: SubAgentOutcome::Failure {
                     error: "exact cancelled outcome".into(),
                     error_kind: crate::db::ErrorKind::Cancelled,
                 },
-            };
+            });
             for _ in 0..3 {
                 storage.fail_sub_agent_acceptance_once();
-                runtime.process_event(event).await.unwrap();
+                let next = event.take().unwrap_or(Event::RetryBufferedSubAgentResults);
+                runtime.process_event(next).await.unwrap();
                 assert_eq!(runtime.state, initial);
                 assert_eq!(runtime.state_updated_at, updated_at);
                 assert_eq!(runtime.deadline, deadline);
@@ -27596,17 +27587,12 @@ mod steer_drain_detector_tests {
                     outcome: SubAgentOutcome::Failure { error, error_kind: crate::db::ErrorKind::Cancelled } }]
                     if agent_id == "child" && error == "exact cancelled outcome")
                 );
-                runtime
-                    .process_event(Event::RetryBufferedSubAgentResults)
-                    .await
-                    .unwrap();
-                event = runtime
-                    .event_rx
-                    .try_recv()
-                    .expect("the same pending child remains deliverable");
             }
             storage.set_fail_prompt_projection_load(true);
-            runtime.process_event(event).await.unwrap();
+            runtime
+                .process_event(Event::RetryBufferedSubAgentResults)
+                .await
+                .unwrap();
             assert_eq!(storage.sub_agent_acceptance_count(), 1);
             assert!(runtime.sub_agent_result_buffer.is_empty());
             if queued {
