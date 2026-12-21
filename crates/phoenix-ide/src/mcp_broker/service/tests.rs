@@ -867,12 +867,35 @@ async fn unix_check_requires_the_full_scope_set() {
             .assert_check_error(&discovery, CALENDAR, "denied")
             .await;
         assert_error(&fixture.discover().await, "denied", "not_sent");
+        assert_error(
+            &fixture
+                .call(&discovery, CALENDAR, &calendar_args(None))
+                .await,
+            "denied",
+            "not_sent",
+        );
         fixture.upstream.assert_no_requests();
     }
 
     token.scopes = scopes.iter().rev().copied().collect::<Vec<_>>().join(" ");
     fixture.refresh_with(grant, &token).await;
     assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+    fixture.upstream.assert_no_requests();
+    socket.close().await;
+
+    let reduced = &scopes[..scopes.len() - 1];
+    token.scopes = reduced.join(" ");
+    fixture.refresh_with(grant, &token).await;
+    let socket = fixture.start_socket_with_policy(
+        grant,
+        SocketPolicy {
+            scopes: reduced,
+            ..SocketPolicy::default()
+        },
+    );
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "source_changed")
+        .await;
     fixture.upstream.assert_no_requests();
     socket.close().await;
 }

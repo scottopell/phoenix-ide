@@ -108,6 +108,10 @@ def exchange(path, request, remaining):
                     break
             else:
                 raise Incomplete("reply_too_large")
+            if request["op"] == "check":
+                conn.settimeout(remaining())
+                if conn.recv(1):
+                    raise Incomplete("malformed_reply")
     except TimeoutError:
         raise Incomplete("deadline_exceeded") from None
     except OSError:

@@ -231,8 +231,8 @@ impl Service {
                 token,
                 server,
                 Operation::Check(Binding {
-                    tool,
                     source_revision,
+                    tool,
                 }),
             ),
             Request::Call {
@@ -274,7 +274,7 @@ impl Service {
             Operation::Discover => None,
             Operation::Call(call) => Some(call),
             Operation::Check(binding) => {
-                self.check_local(&approved, binding, &source_revision)
+                self.check_local(&approved, &binding, &source_revision)
                     .await?;
                 return Ok(Reply::Check {
                     v: 1,
@@ -283,7 +283,19 @@ impl Service {
                 });
             }
         };
-        let grant = self.eligible(&approved).await?;
+        self.read_upstream(&approved, source_revision, selection, dispatch, deadline)
+            .await
+    }
+
+    async fn read_upstream(
+        &self,
+        approved: &AuthorizedGrant<'_>,
+        source_revision: String,
+        selection: Option<Selection>,
+        dispatch: &Mutex<Dispatch>,
+        deadline: Instant,
+    ) -> Result<Reply, Failure> {
+        let grant = self.eligible(approved).await?;
         if let Some(call) = &selection {
             call.binding.require_revision(&source_revision)?;
         }
@@ -293,7 +305,7 @@ impl Service {
         let result = self
             .connected(
                 &mut session,
-                &approved,
+                approved,
                 &grant,
                 source_revision,
                 selection,
@@ -302,7 +314,7 @@ impl Service {
             .await;
         // Cleanup is optional and does not turn a completed read into a timeout.
         let cleanup = async {
-            if self.check_bearer(&approved, &grant).await.is_ok() {
+            if self.check_bearer(approved, &grant).await.is_ok() {
                 session.close().await;
             }
         };
@@ -313,7 +325,7 @@ impl Service {
         .await;
         // Even a valid old page cannot establish coverage after the slot changed.
         if result.is_ok() {
-            self.eligible(&approved)
+            self.eligible(approved)
                 .await
                 .map_err(|error| Failure(error.0, dispatch_state(dispatch)))?;
         }
@@ -399,7 +411,7 @@ impl Service {
     async fn check_local(
         &self,
         approved: &AuthorizedGrant<'_>,
-        binding: Binding,
+        binding: &Binding,
         source_revision: &str,
     ) -> Result<(), Failure> {
         self.validate_saved_metadata(approved).await?;

@@ -142,6 +142,12 @@ class InventoryTest(unittest.TestCase):
                 with self.assertRaisesRegex(inventory.Incomplete, reason):
                     self.run_cache_check(FakeSocket(self.clock, reply, delay=delay))
 
+    def test_cache_check_refuses_a_trailing_reply_in_a_separate_read(self):
+        success = json.dumps(LOCAL_CHECK).encode() + b"\n"
+        refusal = b'{"v":1,"ok":false,"code":"denied","dispatch":"not_sent"}\n'
+        with self.assertRaisesRegex(inventory.Incomplete, "malformed_reply"):
+            self.run_cache_check(FakeSocket(self.clock, success + refusal, chunk_size=len(success)))
+
     def test_complete_cross_page_pins_query_and_revisions(self):
         first = event("a", START)
         second = event("b", START, "2030-01-03T00:00:00Z")
