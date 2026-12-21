@@ -15,7 +15,7 @@ pub(super) struct Custody {
     identities: [String; 4],
 }
 
-fn local_apfs(fd: &OwnedFd) -> DbResult<()> {
+pub(super) fn local_apfs(fd: &OwnedFd) -> DbResult<()> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(DbError::Serialization(
@@ -168,6 +168,7 @@ impl Custody {
             path: self.paths[2].clone(),
             identity: self.identities[3].clone(),
             fixture: Some(Arc::clone(self)),
+            qualification_anchor: None,
         }
     }
 }
@@ -198,9 +199,51 @@ impl MacProjectFixture {
     }
 }
 
+#[cfg(test)]
+fn qualification_existing_roots_reject_invalid_authority() {
+    use std::os::unix::fs::symlink;
+    let temporary = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temporary.path()).unwrap();
+    let anchor = base.join("anchor");
+    std::fs::create_dir(&anchor).unwrap();
+    let checkout = anchor.join("checkout");
+    let shared = anchor.join("shared");
+    let parent = anchor.join("parent");
+    for path in [&checkout, &shared, &parent] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let anchor_fd = open_directory_nofollow(&anchor).unwrap();
+    let anchor_identity = fd_identity(&anchor_fd).unwrap();
+    drop(anchor_fd);
+    let mut authority = ExternalCompositionParent::observe(&parent).unwrap();
+    authority.qualification_anchor = Some((anchor.clone(), anchor_identity));
+    let check = |targets: &[PathBuf]| {
+        authority.open_with_relationship(
+            targets,
+            crate::project_root_observation::physical_relationship,
+        )
+    };
+    let targets = [checkout.clone(), shared.clone(), checkout.clone()];
+    assert!(check(&targets).is_ok());
+    assert!(check(&[checkout.clone(), checkout.clone(), checkout.clone()]).is_err());
+    assert!(check(&[checkout.clone(), shared.clone()]).is_err());
+    assert!(check(&[checkout.clone(), base.clone(), checkout.clone()]).is_err());
+    let nested = checkout.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(check(&[checkout.clone(), nested, checkout.clone()]).is_err());
+    let alias = anchor.join("alias");
+    symlink(&shared, &alias).unwrap();
+    assert!(check(&[checkout.clone(), alias, checkout.clone()]).is_err());
+    let moved = base.join("old-anchor");
+    std::fs::rename(&anchor, &moved).unwrap();
+    std::fs::create_dir(&anchor).unwrap();
+    assert!(check(&targets).is_err());
+}
+
 #[test]
 fn controlled_apfs_external_parent_revalidates_and_rejects_substitution() {
     use super::{open_authorized_parent_with_relationship, ParentKind};
+    qualification_existing_roots_reject_invalid_authority();
     let custody = Custody::create().unwrap();
     let checkout = &custody.paths[0];
     let shared = &custody.paths[1];

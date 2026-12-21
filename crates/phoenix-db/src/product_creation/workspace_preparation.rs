@@ -167,6 +167,8 @@ pub(crate) struct ExternalCompositionParent {
     identity: String,
     #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
     fixture: Option<std::sync::Arc<mac_fixture_authority::Custody>>,
+    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+    qualification_anchor: Option<(std::path::PathBuf, String)>,
 }
 
 impl ExternalCompositionParent {
@@ -190,7 +192,74 @@ impl ExternalCompositionParent {
             identity,
             #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
             fixture: None,
+            #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+            qualification_anchor: None,
         })
+    }
+
+    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+    fn open_assuming_qualification_topology(
+        &self,
+        anchor: &std::path::Path,
+        anchor_identity: &str,
+        targets: &[std::path::PathBuf],
+        relationship: impl Fn(
+            &std::path::Path,
+            &std::path::Path,
+        ) -> Result<Option<&'static str>, String>,
+    ) -> DbResult<std::os::fd::OwnedFd> {
+        let root = open_directory_nofollow(anchor)?;
+        mac_fixture_authority::local_apfs(&root)?;
+        if fd_identity(&root)? != anchor_identity {
+            return Err(DbError::Serialization(
+                "qualification anchor changed".into(),
+            ));
+        }
+        let device = anchor_identity.split(':').next();
+        for path in std::iter::once(&self.path).chain(targets.iter()) {
+            if path == anchor || !path.starts_with(anchor) {
+                return Err(DbError::Serialization(
+                    "qualification path outside anchor".into(),
+                ));
+            }
+            let fd = open_directory_nofollow(path)?;
+            mac_fixture_authority::local_apfs(&fd)?;
+            let identity = fd_identity(&fd)?;
+            if identity.split(':').next() != device
+                || crate::project_root_observation::directory_identity(path)
+                    .map_err(DbError::Serialization)?
+                    != identity
+            {
+                return Err(DbError::Serialization(
+                    "qualification path changed or crossed volume".into(),
+                ));
+            }
+        }
+        if targets.len() != 3 || targets[0] != targets[2] {
+            return Err(DbError::Serialization(
+                "qualification root shape changed".into(),
+            ));
+        }
+        for (left, right) in [
+            (&self.path, &targets[0]),
+            (&self.path, &targets[1]),
+            (&targets[0], &targets[1]),
+        ] {
+            if left.starts_with(right)
+                || right.starts_with(left)
+                || relationship(left, right)
+                    .map_err(DbError::Serialization)?
+                    .is_some()
+            {
+                return Err(DbError::Serialization("qualification roots overlap".into()));
+            }
+        }
+        let fd = open_directory_nofollow(&self.path)?;
+        require_private_fd(&fd)?;
+        if fd_identity(&fd)? != self.identity {
+            return Err(DbError::Serialization("external parent changed".into()));
+        }
+        Ok(fd)
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -239,15 +308,25 @@ impl ExternalCompositionParent {
     #[cfg(not(target_os = "linux"))]
     fn open_with_relationship(
         &self,
-        _targets: &[std::path::PathBuf],
-        _relationship: impl Fn(
+        targets: &[std::path::PathBuf],
+        relationship: impl Fn(
             &std::path::Path,
             &std::path::Path,
         ) -> Result<Option<&'static str>, String>,
     ) -> DbResult<std::os::fd::OwnedFd> {
+        let _ = (&targets, &relationship);
         #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
         if let Some(custody) = &self.fixture {
-            return custody.open(&self.path, _targets, _relationship);
+            return custody.open(&self.path, targets, relationship);
+        }
+        #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+        if let Some((anchor, identity)) = &self.qualification_anchor {
+            return self.open_assuming_qualification_topology(
+                anchor,
+                identity,
+                targets,
+                relationship,
+            );
         }
         Err(DbError::Serialization(
             "external composition physical separation unavailable on this platform".into(),
@@ -719,6 +798,25 @@ impl Database {
         path: &std::path::Path,
     ) -> DbResult<Self> {
         self.external_composition_parent = Some(ExternalCompositionParent::observe(path)?);
+        Ok(self)
+    }
+
+    /// Private hosted qualification only. The caller assumes ordinary local APFS directories
+    /// with no custom mounts or firmlinks beneath the anchor and stable topology.
+    ///
+    /// # Errors
+    /// Returns an error when the anchor or parent cannot be opened or validated.
+    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    pub fn with_mac_qualification_parent_assuming_hosted_topology(
+        mut self,
+        path: &std::path::Path,
+        anchor: &std::path::Path,
+    ) -> DbResult<Self> {
+        let fd = open_directory_nofollow(anchor)?;
+        mac_fixture_authority::local_apfs(&fd)?;
+        let mut authority = ExternalCompositionParent::observe(path)?;
+        authority.qualification_anchor = Some((anchor.to_owned(), fd_identity(&fd)?));
+        self.external_composition_parent = Some(authority);
         Ok(self)
     }
 
