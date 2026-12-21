@@ -1529,18 +1529,24 @@ impl Database {
         capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
         direct: bool,
     ) -> DbResult<ProductCreationAcceptOutcome> {
+        if !direct && intent.workspace != ProductCreationWorkspace::ManagedWorktree {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Project direct checkout composition is not supported".into(),
+            ));
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
-            let owner: Option<String> = sqlx::query_scalar(
-                "SELECT project_id FROM product_creation_projects WHERE request_id = ?1",
+            let owner: Option<(String, String)> = sqlx::query_as(
+                "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1",
             )
             .bind(request_id)
             .fetch_optional(&mut *tx)
             .await?;
             tx.rollback().await?;
             return Ok(
-                if owner.as_deref() == Some(project_id)
-                    && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
+                if owner.as_ref().is_some_and(|(owner, policy)| {
+                    owner == project_id && policy == if direct { "direct" } else { "managed" }
+                }) && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
                     && job.intent.matches_retry(intent)
                 {
                     ProductCreationAcceptOutcome::Replayed(job)
@@ -1550,11 +1556,6 @@ impl Database {
             );
         }
         normalize_product_creation_intent(intent)?;
-        if !direct && intent.workspace != ProductCreationWorkspace::ManagedWorktree {
-            return Err(DbError::ProductCreationIntentInvalid(
-                "Project direct checkout composition is not supported".into(),
-            ));
-        }
         let roots = capture
             .ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?
             .roots();
@@ -1862,7 +1863,6 @@ impl Database {
                  retry_at_unix_micros = NULL, updated_at_unix_micros = ?1
              WHERE request_id = ?5
                AND EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) = ?6
-               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
                AND (

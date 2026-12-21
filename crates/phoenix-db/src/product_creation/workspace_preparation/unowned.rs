@@ -86,12 +86,16 @@ impl Database {
         let row: (String,String,String,String,String,String,String,String) = sqlx::query_as(
           "SELECT u.destination,u.parent_identity,g.resolved_path,g.checkout_identity,g.git_dir_identity,g.common_dir_identity,s.resolved_path,s.directory_identity
            FROM project_unowned_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
-           JOIN product_creation_jobs j ON j.request_id=u.request_id AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.claim_generation=u.generation AND j.claim_worker_id=u.worker_id AND j.claim_token=u.claim_token AND j.claim_lease_until_unix_micros>?2
+           JOIN product_creation_jobs j ON j.request_id=u.request_id AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.claim_generation=u.generation AND j.claim_worker_id=u.worker_id AND j.claim_token=u.claim_token
            JOIN product_creation_project_roots g ON g.request_id=u.request_id AND g.ordinal=0 AND g.kind='git_checkout'
            JOIN product_creation_project_roots s ON s.request_id=u.request_id AND s.ordinal=1 AND s.kind='directory'
            WHERE u.request_id=?1 AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=u.request_id)=2
-           AND NOT EXISTS(SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id)")
-          .bind(request).bind(self.product_creation_fence_now()).fetch_one(&self.pool).await?;
+           AND j.pin_exact_checkout_oid IS NULL AND j.pin_logical_base IS NULL AND j.pin_freshness IS NULL
+           AND NOT EXISTS(SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id)
+           AND NOT EXISTS(SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=u.request_id)
+           AND NOT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=u.request_id)
+           AND NOT EXISTS(SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=u.request_id OR w.destination=u.destination)")
+          .bind(request).fetch_one(&self.pool).await?;
         Ok(Evidence {
             destination: row.0,
             parent: row.1,
@@ -237,6 +241,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn unowned_member_preparation_survives_database_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
@@ -287,9 +292,17 @@ mod tests {
             llm_language: LlmLanguage::Caveman,
             workspace: ProductCreationWorkspace::UseThisCheckout,
         };
+        assert!(db
+            .accept_project_member("ordinary-direct", "p", &intent, Some(&capture))
+            .await
+            .is_err());
         db.accept_unowned_project_for_qualification("direct", "p", &intent, Some(&capture))
             .await
             .unwrap();
+        assert!(db
+            .accept_project_member("direct", "p", &intent, None)
+            .await
+            .is_err());
         let claim = db
             .claim_project_product_creation(
                 "direct",
@@ -361,18 +374,68 @@ mod tests {
             .await
             .unwrap());
         assert!(db.unowned_verify("uncertain", &authority).await.is_err());
-        assert!(!uncertain_destination.exists());
         let uncertain_facts = db.unowned_facts("uncertain").await.unwrap();
+        let (uncertain_directory, uncertain_links) = compose_workspace_links(
+            &uncertain_destination,
+            &uncertain_facts.targets,
+            &[
+                uncertain_facts.checkout.checkout.clone(),
+                uncertain_facts.shared.clone(),
+            ],
+            &uncertain_facts.parent,
+            uncertain_facts.targets[0].to_str().unwrap(),
+            &uncertain_facts.checkout.checkout,
+            ParentKind::External,
+            Some(&authority),
+            ["0-direct", "1-shared"],
+        )
+        .unwrap();
+        sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=1 WHERE request_id='uncertain'")
+            .execute(db.pool()).await.unwrap();
         assert!(!db
             .unowned_settle(
                 "uncertain",
-                &stale,
+                &uncertain,
                 &uncertain_facts,
-                "invalid",
-                &["invalid".into(), "invalid".into()]
+                &uncertain_directory,
+                &uncertain_links
             )
             .await
             .unwrap());
+        assert!(db.unowned_verify("uncertain", &authority).await.is_err());
+        assert!(uncertain_destination.join("0-direct").exists());
+        let replacement_claim = db
+            .claim_project_product_creation(
+                "uncertain",
+                "replacement-worker",
+                "replacement-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .claim;
+        assert!(db
+            .unowned_prepare(
+                "uncertain",
+                &replacement_claim,
+                parent.join("replacement-attempt").to_str().unwrap(),
+                &authority,
+            )
+            .await
+            .is_err());
+        assert!(!parent.join("replacement-attempt").exists());
+        assert!(db
+            .unowned_prepare(
+                "uncertain",
+                &uncertain,
+                parent.join("uncertain-retry").to_str().unwrap(),
+                &authority
+            )
+            .await
+            .is_err());
+        assert!(!parent.join("uncertain-retry").exists());
         let destination = parent.join("workspace");
         db.unowned_prepare("direct", &claim, destination.to_str().unwrap(), &authority)
             .await
@@ -417,6 +480,17 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+        sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=1 WHERE request_id='direct'").execute(db.pool()).await.unwrap();
+        assert!(db
+            .unowned_prepare(
+                "direct",
+                &claim,
+                parent.join("after-expiry").to_str().unwrap(),
+                &authority
+            )
+            .await
+            .is_err());
+        assert!(!parent.join("after-expiry").exists());
         db.pool().close().await;
         drop(db);
         drop(capture);
@@ -428,9 +502,23 @@ mod tests {
             .verify_unowned_project_for_qualification("direct")
             .await
             .is_err());
+        let wrong_parent = root.join("wrong-parent");
+        std::fs::create_dir(&wrong_parent).unwrap();
+        std::fs::set_permissions(&wrong_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reopened = reopened
+            .with_qualification_composition_parent(&wrong_parent)
+            .unwrap();
+        assert!(reopened
+            .verify_unowned_project_for_qualification("direct")
+            .await
+            .is_err());
         let reopened = reopened
             .with_qualification_composition_parent(&parent)
             .unwrap();
+        assert!(reopened
+            .verify_unowned_project_for_qualification("uncertain")
+            .await
+            .is_err());
         let verified = reopened
             .verify_unowned_project_for_qualification("direct")
             .await
@@ -453,5 +541,27 @@ mod tests {
             .verify_unowned_project_for_qualification("direct")
             .await
             .is_err());
+        std::fs::rename(&shared, root.join("replacement-shared")).unwrap();
+        std::fs::rename(root.join("old-shared"), &shared).unwrap();
+        assert!(reopened
+            .verify_unowned_project_for_qualification("direct")
+            .await
+            .is_ok());
+        std::fs::rename(&checkout, root.join("old-checkout")).unwrap();
+        std::fs::create_dir(&checkout).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        assert!(reopened
+            .verify_unowned_project_for_qualification("direct")
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read(root.join("old-checkout/existing")).unwrap(),
+            b"keep"
+        );
     }
 }

@@ -1109,6 +1109,7 @@ impl Database {
               AND EXISTS (SELECT 1 FROM product_creation_project_roots x WHERE x.request_id = j.request_id AND x.ordinal = 0 AND x.kind = 'git_checkout')
               AND EXISTS (SELECT 1 FROM product_creation_project_roots x WHERE x.request_id = j.request_id AND x.ordinal = 1 AND x.kind = 'directory')
               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id)
+              AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id OR u.destination = ?5)
             ON CONFLICT DO NOTHING")
             .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(destination).bind(now).bind(parent_identity).bind(parent_kind.as_str())
             .execute(&mut *tx).await?;
