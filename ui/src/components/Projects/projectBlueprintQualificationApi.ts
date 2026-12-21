@@ -99,14 +99,15 @@ export async function requestProjectMember(projectId: string, requestId: string,
   }
   const member = await response.json() as Partial<ProjectMember> | null;
   if (!member || member.requestId !== requestId || member.workspace !== workspace
-    || typeof member.id !== 'string' || !Array.isArray(member.roots)
+    || typeof member.id !== 'string' || member.id.trim().length === 0
+    || !Array.isArray(member.roots) || member.roots.length === 0
     || !member.roots.every(root => root !== null && typeof root === 'object'
       && (root.kind === 'shared_folder'
         || (root.kind === 'managed_git' && workspace === 'managed_worktree')
         || (root.kind === 'direct_git' && workspace === 'use_this_checkout'))
-      && typeof root.location === 'string')
+      && typeof root.location === 'string' && root.location.trim().length > 0)
     || (member.status !== 'pending' && member.status !== 'published')
-    || (member.status === 'published' && typeof member.slug !== 'string')) {
+    || (member.status === 'published' && (typeof member.slug !== 'string' || member.slug.trim().length === 0))) {
     throw new Error('Invalid Project member receipt.');
   }
   return member as ProjectMember;

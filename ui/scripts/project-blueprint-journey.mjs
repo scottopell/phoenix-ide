@@ -1057,7 +1057,8 @@ try {
         && isDeepStrictEqual(malformedReceipt, { ...lostAcceptance, roots: [null] }),
       'the intercepted replay changes only the accepted receipt roots',
     );
-    await uncertain.filter({ hasText: /uncertain/i }).waitFor();
+    await uncertain.filter({ hasText: /uncertain/i })
+      .filter({ hasText: 'Invalid Project member receipt' }).waitFor();
     assert.ok(await directChoice.isChecked() && await directChoice.isDisabled()
       && await managedChoice.isDisabled(), 'a malformed acceptance keeps the uncertain direct choice locked');
 

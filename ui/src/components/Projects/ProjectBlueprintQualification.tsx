@@ -196,7 +196,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false
     return stored.kind === 'uncertain' ? stored.attempt.workspace : 'managed_worktree';
   });
   const [result, setResult] = useState<{ kind: 'loading' } | { kind: 'loaded'; members: ProjectMember[] } | { kind: 'error'; message: string }>({ kind: 'loading' });
-  const [recoveryInventoryIncomplete, setRecoveryInventoryIncomplete] = useState(false);
+  const [inventoryIncomplete, setInventoryIncomplete] = useState(false);
   const mounted = useRef(false);
   const inFlight = useRef(false);
   const listGeneration = useRef(0);
@@ -232,24 +232,16 @@ function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false
       if (!mounted.current) return;
       sessionStorage.removeItem(memberAttemptKey(projectId));
       const generation = ++listGeneration.current;
-      if (recoveryOnly) {
-        setRecoveryInventoryIncomplete(true);
-        setResult(current => ({ kind: 'loaded', members: [...(current.kind === 'loaded' ? current.members.filter(member => member.id !== accepted.id) : []), accepted] }));
-        void listProjectMembers(projectId).then(({ members }) => {
-          if (mounted.current && generation === listGeneration.current) {
-            setResult({ kind: 'loaded', members: [...members.filter(member => member.id !== accepted.id), accepted] });
-            setRecoveryInventoryIncomplete(false);
-          }
-        }).catch(() => { /* The recovered receipt remains available without the inventory. */ });
-      } else if (result.kind === 'loaded') {
-        setResult({ kind: 'loaded', members: [...result.members.filter(member => member.id !== accepted.id), accepted] });
-      } else {
-        void listProjectMembers(projectId).then(({ members }) => {
-          if (mounted.current && generation === listGeneration.current) setResult({ kind: 'loaded', members });
-        }).catch(error => {
-          if (mounted.current && generation === listGeneration.current) setResult({ kind: 'error', message: error instanceof Error ? error.message : 'Unable to load Project members.' });
-        });
-      }
+      setInventoryIncomplete(true);
+      setResult(current => ({ kind: 'loaded', members: [...(current.kind === 'loaded' ? current.members.filter(member => member.id !== accepted.id) : []), accepted] }));
+      void listProjectMembers(projectId).then(({ members }) => {
+        if (mounted.current && generation === listGeneration.current) {
+          const listed = members.find(member => member.id === accepted.id);
+          const latest = accepted.status === 'published' && listed?.status !== 'published' ? accepted : listed ?? accepted;
+          setResult({ kind: 'loaded', members: [...members.filter(member => member.id !== accepted.id), latest] });
+          setInventoryIncomplete(false);
+        }
+      }).catch(() => { /* The receipt remains available without the inventory. */ });
       setSubmission({ kind: 'idle' });
     } catch (error) {
       if (!mounted.current) return;
@@ -287,7 +279,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false
       {result.kind === 'error' && <p role="alert" className="new-conv-error">{result.message}</p>}
       {(submission.kind === 'uncertain' || submission.kind === 'rejected') && <p role="alert" className="new-conv-error">{submission.message}</p>}
       {submission.kind === 'storage-error' && <p role="alert" className="new-conv-error">Unable to preserve the request identity in this tab. No new request can be started.</p>}
-      {recoveryInventoryIncomplete && <p role="status">Full member inventory is unavailable or loading; the recovered receipt is shown.</p>}
+      {inventoryIncomplete && <p role="status">Full member inventory is unavailable or loading; the accepted receipt is shown.</p>}
       {result.kind === 'loaded' && result.members.length > 0 && (
         <ul aria-label="Accepted Project member requests">
           {result.members.map(member => (
