@@ -281,14 +281,15 @@ fn restart_through_real_launchd_preserves_the_installation() {
         hashes(&target),
         "restart replaced an installed artifact"
     );
-    assert!(
-        !target.restart_dir().join("active").exists(),
-        "the claim is released"
-    );
     assert!(fetch(port).is_some());
 
     wait_for("the helper job to unload", Duration::from_secs(30), || {
         let output = launchctl(&["print", &format!("{domain}/{}", prepared.helper_label)]);
         (!output.status.success()).then_some(())
     });
+    match fs::symlink_metadata(target.restart_dir().join("active")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => panic!("the claim is not released"),
+        Err(error) => panic!("could not inspect the claim: {error}"),
+    }
 }
