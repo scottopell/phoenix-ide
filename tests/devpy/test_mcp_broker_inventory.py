@@ -21,6 +21,7 @@ PATH = "/private-fixture/broker.sock"
 KEY = "1a" * 32
 TOOL = {"name": "list_events", "input_schema": {"type": "object"}, "schema_revision": "schema-1"}
 DISCOVERY = {"v": 1, "ok": True, "source_revision": "source-1", "tools": [TOOL]}
+LOCAL_CHECK = {"v": 1, "ok": True, "status": "locally_eligible"}
 
 
 def event(event_id, start="2030-01-01T09:00:00Z", end="2030-01-01T10:00:00Z"):
@@ -91,6 +92,61 @@ class InventoryTest(unittest.TestCase):
     def assert_incomplete(self, result, page, reason, **details):
         self.assertEqual(result, {"status": "incomplete", "window": WINDOW, "page": page,
                                   "reason": reason, **details})
+
+    def run_cache_check(self, connection):
+        deadline = self.clock() + 4
+
+        def remaining():
+            seconds = deadline - self.clock()
+            if seconds <= 0:
+                raise inventory.Incomplete("deadline_exceeded")
+            return seconds
+
+        with patch.object(inventory.socket, "socket", side_effect=(connection,)) as factory:
+            try:
+                inventory.check_cached_source(PATH, KEY, server="demo-calendar", tool="list_events",
+                                              source_revision="source-1", remaining=remaining)
+            finally:
+                factory.assert_called_once_with(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.assertTrue(connection.closed)
+                self.assertEqual(connection.path, PATH)
+                self.assertEqual(connection.request, {
+                    "v": 1, "token": KEY, "op": "check", "server": "demo-calendar",
+                    "tool": "list_events", "source_revision": "source-1",
+                })
+
+    def test_cache_check_pins_exact_source_and_needs_no_upstream_schema_revision(self):
+        self.run_cache_check(FakeSocket(self.clock, LOCAL_CHECK))
+
+    def test_cache_check_withholds_on_refusal_or_older_broker_without_fallback(self):
+        for code in ("denied", "unauthenticated", "approval_required", "source_changed",
+                     "reauth_required", "invalid_request"):
+            with self.subTest(code=code):
+                reply = {"v": 1, "ok": False, "code": code, "dispatch": "not_sent"}
+                with self.assertRaises(inventory.Incomplete) as failure:
+                    self.run_cache_check(FakeSocket(self.clock, reply))
+                self.assertEqual(failure.exception.reason, code)
+                self.assertEqual(failure.exception.dispatch, "not_sent")
+
+    def test_cache_check_rejects_other_shapes_eof_and_timeout(self):
+        for reply, delay, reason in (
+            (DISCOVERY, 0, "malformed_reply"),
+            (dict(LOCAL_CHECK, status="fresh"), 0, "malformed_reply"),
+            (dict(LOCAL_CHECK, data={}), 0, "malformed_reply"),
+            (dict(LOCAL_CHECK, ok=1), 0, "malformed_reply"),
+            ({"v": 1, "ok": False, "code": "denied", "dispatch": "unknown"}, 0, "malformed_reply"),
+            (b"", 0, "unavailable"),
+            (LOCAL_CHECK, 4, "deadline_exceeded"),
+        ):
+            with self.subTest(reply=reply, delay=delay):
+                with self.assertRaisesRegex(inventory.Incomplete, reason):
+                    self.run_cache_check(FakeSocket(self.clock, reply, delay=delay))
+
+    def test_cache_check_refuses_a_trailing_reply_in_a_separate_read(self):
+        success = json.dumps(LOCAL_CHECK).encode() + b"\n"
+        refusal = b'{"v":1,"ok":false,"code":"denied","dispatch":"not_sent"}\n'
+        with self.assertRaisesRegex(inventory.Incomplete, "malformed_reply"):
+            self.run_cache_check(FakeSocket(self.clock, success + refusal, chunk_size=len(success)))
 
     def test_complete_cross_page_pins_query_and_revisions(self):
         first = event("a", START)

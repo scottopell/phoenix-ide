@@ -23,10 +23,11 @@ without userinfo or fragment), an exact saved OAuth `slot`, and a nonempty exact
 `tools`. Neither a server definition nor an upstream tool annotation SHALL grant access. Grants
 SHALL NOT accept wildcards.
 
-THE SYSTEM SHALL apply one immutable policy to both discovery and dispatch before upstream I/O. It
-SHALL NOT merge or import ordinary MCP definitions, project files, Coordinator extensions, headers,
-commands, credentials, or scopes. Policy, approval, and key changes SHALL require restart. Broker
-capabilities SHALL NOT be added to ordinary conversations, sub-agents, or Coordinators.
+THE SYSTEM SHALL apply one immutable policy to discovery, dispatch and local eligibility checks
+before any upstream I/O. It SHALL NOT merge or import ordinary MCP definitions, project files,
+Coordinator extensions, headers, commands, credentials, or scopes. Policy, approval, and key
+changes SHALL require restart. Broker capabilities SHALL NOT be added to ordinary conversations,
+sub-agents, or Coordinators.
 
 ### REQ-MCPB-002: Unix Socket, Peer and Key
 
@@ -63,28 +64,37 @@ THE SYSTEM SHALL consult the ordinary manager's cached classification for only t
 a metadata-only saved-row projection. It SHALL check the configured native HTTPS resource against
 the row, verify grant presence, expiry and nonempty scopes, and refuse disabled or pending-removal
 slots. It SHALL NOT read credential columns, inspect other slots, connect upstream, expire flows,
-refresh, request scopes or change policy. The request SHALL NOT require any broker key, and the
-broker socket SHALL have no inspection operation. Unqualified MCP status, its route and UI SHALL
-remain as defined in
+refresh, request scopes or change policy. The request SHALL NOT require any broker key. The broker
+socket SHALL NOT disclose the saved grant ID or scopes as broker metadata. Unqualified MCP status,
+its route and UI SHALL remain as defined in
 [REQ-MCP-013](../mcp/requirements.md#req-mcp-013-authorization-status-surfaced-to-the-ui).
 
 THE SYSTEM SHALL return a bounded projection with `Cache-Control: no-store`. An eligible candidate
 SHALL receive this shape:
 
 ```json
-{"status":"review_required","reason":"verify_account_and_read_only_scopes","grant_id":"<opaque-id>","granted_scopes":["<scope>"]}
+{"status":"review_required","reason":"verify_account_scopes_and_tools","grant_id":"<opaque-id>","granted_scopes":["<scope>"]}
 ```
 
 An ineligible candidate SHALL receive `{"status":"not_eligible","reason":"<code>"}` with a bounded
-reason: `unknown_slot`, `stdio`, `static_auth`, `non_https`, `disabled`, `removal_pending`,
-`grant_missing`, `grant_expired`, `resource_mismatch`, `scopes_missing`, or `unavailable`. The
-projection SHALL NOT contain raw provider diagnostics or an authentication URL.
+reason. Use `metadata_unavailable` for a failed local lookup or non-scope row decode,
+`scope_metadata_too_large` when the complete scope text exceeds the bound in REQ-MCPB-004, and
+`scope_metadata_invalid` when the scope text cannot be decoded or its exact tokens cannot be
+verified. Other reasons are `unknown_slot`, `stdio`, `static_auth`, `non_https`, `disabled`,
+`removal_pending`, `grant_missing`, `grant_expired`, `resource_mismatch`, `scopes_missing`, and
+`unavailable` on an unsupported host.
+Only the eligible owner projection SHALL contain the complete scope list. Neither diagnostics nor
+refusals SHALL include raw errors, endpoints, credentials, scope contents, or an authentication URL.
 
-`review_required` is mechanical eligibility, not attestation. The operator SHALL approve only a
-known account and intended resource, exact scopes the provider enforces as read-only, and tools
-whose arguments cannot make them write. If the account, scope semantics, or tool behavior is
-uncertain, the operator SHALL NOT approve. The operator SHALL pin the inspected ID separately for
-each intended client grant; inspection and server enablement SHALL NOT approve anything.
+`review_required` is mechanical eligibility, not attestation or approval. The operator SHALL
+verify the account, intended resource, complete scope set and behavior of each tool across its
+accepted arguments. The grant MAY include write scopes only when the operator explicitly approves
+read tools whose arguments cannot enable a write. If the account, scope semantics, or tool behavior
+is uncertain, the operator SHALL NOT approve. The operator SHALL pin the inspected ID separately
+for each intended client grant; inspection and server enablement SHALL NOT approve anything. THE
+SYSTEM SHALL NOT infer tool effects from names, scope strings or `readOnlyHint`, or enforce a
+provider-specific argument policy. The upstream session uses the full saved authorization; the
+reviewed tool allowlist limits what broker clients can request, not what the bearer can do.
 
 ### REQ-MCPB-004: Bind to the Exact Saved Authorization
 
@@ -94,6 +104,14 @@ lookup, retaining no bearer between local requests. It SHALL require the pinned 
 canonical resource (including path and query), exact nonempty set of approved scopes and an
 unexpired token. It SHALL refuse missing, disabled, pending-removal, replaced, or unprovable grants.
 Slot name, token equality, and retained client registration SHALL NOT establish grant continuity.
+
+Inspection, policy loading and request admission SHALL enforce a maximum of 16 KiB (16,384 bytes)
+of space-joined scope tokens. Count one ASCII space between policy tokens. For a saved row, bound
+the stored text by byte length before projecting it from the database query or allocating or
+splitting it in the broker. Scope tokens SHALL be case-sensitive OAuth `scope-token` literals
+([RFC 6749 §3.3](https://www.rfc-editor.org/rfc/rfc6749#section-3.3)) without `*`. Oversized or
+invalid metadata SHALL NOT authorize use of a bearer. THE SYSTEM SHALL preserve the complete exact
+scope set; it SHALL NOT truncate it, approve a partial page, or match against a subset.
 
 THE SYSTEM SHALL use
 [REQ-MCP-012](../mcp/requirements.md#req-mcp-012-token-storage-refresh-invalidation-and-step-up) for
@@ -110,7 +128,7 @@ source eligibility. A revocation after dispatch cannot recall an upstream read.
 
 ### REQ-MCPB-005: One Bounded Upstream Session per Request
 
-WHEN policy and saved-grant checks pass, THE SYSTEM SHALL independently initialize one
+WHEN a `discover` or `call` passes policy and saved-grant checks, THE SYSTEM SHALL initialize one
 request-scoped session at the configured HTTPS endpoint and use native MCP JSON-RPC initialization,
 session headers, and POST JSON or SSE exchanges for `tools/list` and, if admitted, at most one
 `tools/call`. It SHALL NOT use a live ordinary session, the ordinary MCP supervisor, inherited
@@ -129,7 +147,8 @@ bearer. Cleanup SHALL NOT require sign-in or retries.
 
 THE SYSTEM SHALL accept one UTF-8 JSON object terminated by LF per connection and return at most one
 LF-terminated JSON object, then close. The limits including LF SHALL be 64 KiB per request and 256
-KiB per reply. The v1 request shapes are:
+KiB per reply. V1 accepts `discover` and `call` in these shapes, and `check` as specified in
+REQ-MCPB-008:
 
 ```json
 {"v":1,"token":"<client-key>","op":"discover","server":"<alias>"}
@@ -177,8 +196,8 @@ WHEN returning an error, THE SYSTEM SHALL return
 | `busy`, `unavailable`, `deadline_exceeded` | Capacity, transport/catalog or time failure. Saturation or a hard deadline may instead close the connection. |
 | `tool_rejected`, `invalid_result`, `too_large` | Upstream rejected the call, the result profile was invalid, or a size limit was reached. |
 
-`dispatch` SHALL describe only `tools/call`: `not_sent` if no call was sent (including discovery
-failures), `sent` if a reply confirms a call was sent, and `unknown` if it may have been sent but
+`dispatch` SHALL describe only `tools/call`: `not_sent` if no call was sent (including `discover` and
+`check` failures), `sent` if a reply confirms a call was sent, and `unknown` if it may have been sent but
 there is no confirmed reply. `sent` does not imply success. EOF or timeout without a reply SHALL NOT
 be treated as evidence of non-dispatch or as an empty result. Clients SHOULD use a timeout no
 greater than twelve seconds and honor any shorter application deadline; the broker SHALL NOT replay
@@ -188,6 +207,34 @@ THE SYSTEM SHALL NOT expose credential material, account identifiers, upstream s
 upstream diagnostics as broker metadata. Broker telemetry and transport diagnostics SHALL contain
 only bounded classifications and timing, not keys, credentials, request or result payloads, or
 upstream diagnostic strings.
+
+### REQ-MCPB-008: Check Local Eligibility for a Cached Source
+
+THE SYSTEM SHALL accept this v1 request on the same private socket with the same client-key
+admission as `discover` and `call`:
+
+```json
+{"v":1,"token":"<client-key>","op":"check","server":"<alias>","tool":"<tool>","source_revision":"<source>"}
+```
+
+WHEN the key, alias and exact tool are still authorized by broker policy, the source revision
+matches, and the same saved grant passes REQ-MCPB-004 eligibility in a metadata-only lookup,
+THE SYSTEM SHALL return only:
+
+```json
+{"v":1,"ok":true,"status":"locally_eligible"}
+```
+
+THE SYSTEM SHALL NOT read the bearer, resolve DNS, open an upstream session, fetch a tool catalog,
+perform OAuth, or dispatch a tool on this path. A refusal SHALL use the existing error envelope with
+`dispatch: "not_sent"`. Local eligibility establishes neither upstream health, current tool or
+schema, upstream revocation status, nor data freshness. It is not a lease. A fresh `call` checks the
+upstream schema and requests current data.
+
+A client that requires `check` before serving a cached record SHALL use the same broker socket and
+key and the exact alias, tool and source revision recorded at acquisition. The client SHALL withhold
+that record on any refusal, EOF, timeout or unrecognized reply, including `invalid_request` from a
+broker that does not support `check`. Cache age, coverage and storage are consumer responsibilities.
 
 ## Scope Boundaries
 

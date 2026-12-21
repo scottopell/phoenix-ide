@@ -108,6 +108,10 @@ def exchange(path, request, remaining):
                     break
             else:
                 raise Incomplete("reply_too_large")
+            if request["op"] == "check":
+                conn.settimeout(remaining())
+                if conn.recv(1):
+                    raise Incomplete("malformed_reply")
     except TimeoutError:
         raise Incomplete("deadline_exceeded") from None
     except OSError:
@@ -124,17 +128,28 @@ def exchange(path, request, remaining):
     if (not isinstance(reply, dict) or type(reply.get("v")) is not int
             or reply["v"] != 1 or type(reply.get("ok")) is not bool):
         raise Incomplete("malformed_reply")
+    op = request["op"]
     if not reply["ok"]:
         code, dispatch = reply.get("code"), reply.get("dispatch")
         if (reply.keys() != {"v", "ok", "code", "dispatch"}
                 or not isinstance(code, str) or code not in BROKER_CODES
-                or dispatch not in ("not_sent", "sent", "unknown")):
+                or dispatch not in ("not_sent", "sent", "unknown")
+                or (op == "check" and dispatch != "not_sent")):
             raise Incomplete("malformed_reply")
         raise Incomplete(code, dispatch)
-    fields = {"source_revision", "tools"} if request["op"] == "discover" else {"data"}
-    if reply.keys() != {"v", "ok"} | fields:
+    fields = {"discover": {"source_revision", "tools"}, "call": {"data"}, "check": {"status"}}
+    if (reply.keys() != {"v", "ok"} | fields[op]
+            or (op == "check" and reply["status"] != "locally_eligible")):
         raise Incomplete("malformed_reply")
     return reply
+
+
+def check_cached_source(path, token, *, server, tool, source_revision, remaining):
+    """Require local approval for an already acquired source or raise Incomplete."""
+    if not os.path.isabs(path) or "\0" in path:
+        raise Incomplete("invalid_socket_path")
+    exchange(path, {"v": 1, "token": token, "op": "check", "server": server,
+                    "tool": tool, "source_revision": source_revision}, remaining)
 
 
 def select_tool(reply):

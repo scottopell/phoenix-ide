@@ -6,7 +6,7 @@ use serde::Serialize;
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reason {
-    VerifyAccountAndReadOnlyScopes,
+    VerifyAccountScopesAndTools,
     UnknownSlot,
     Stdio,
     StaticAuth,
@@ -17,6 +17,10 @@ pub(crate) enum Reason {
     GrantExpired,
     ResourceMismatch,
     ScopesMissing,
+    MetadataUnavailable,
+    ScopeMetadataInvalid,
+    ScopeMetadataTooLarge,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     Unavailable,
 }
 
@@ -36,7 +40,7 @@ pub(crate) enum Inspection {
 pub(crate) async fn inspect(db: &Database, manager: &McpClientManager, slot: &str) -> Inspection {
     match review(db, manager, slot).await {
         Ok((grant_id, granted_scopes)) => Inspection::ReviewRequired {
-            reason: Reason::VerifyAccountAndReadOnlyScopes,
+            reason: Reason::VerifyAccountScopesAndTools,
             grant_id,
             granted_scopes,
         },
@@ -64,22 +68,22 @@ async fn review(
         let grant = match db
             .mcp_broker_grant_metadata(slot)
             .await
-            .map_err(|_| Reason::Unavailable)?
+            .map_err(|_| Reason::MetadataUnavailable)?
         {
             McpBrokerGrantState::Available(grant) => grant,
             McpBrokerGrantState::RemovalPending => return Err(Reason::RemovalPending),
             McpBrokerGrantState::Disabled => return Err(Reason::Disabled),
             McpBrokerGrantState::Missing => return Err(Reason::GrantMissing),
+            McpBrokerGrantState::ScopesMissing => return Err(Reason::ScopesMissing),
+            McpBrokerGrantState::ScopeMetadataInvalid => return Err(Reason::ScopeMetadataInvalid),
+            McpBrokerGrantState::ScopeMetadataTooLarge => {
+                return Err(Reason::ScopeMetadataTooLarge)
+            }
         };
         check_metadata(&grant, &endpoint).map_err(|error| match error {
             Eligibility::Expired => Reason::GrantExpired,
             Eligibility::ResourceMismatch => Reason::ResourceMismatch,
-            Eligibility::ScopesMissing => Reason::ScopesMissing,
         })?;
-        // Do not put unbounded provider-controlled metadata in an operator reply.
-        if grant.scopes.len() > 32 || grant.scopes.iter().any(|scope| scope.len() > 128) {
-            return Err(Reason::Unavailable);
-        }
-        Ok((grant.grant_id, grant.scopes))
+        Ok((grant.grant_id, grant.scopes.into_vec()))
     }
 }

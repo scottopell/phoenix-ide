@@ -6,7 +6,7 @@ use super::{
     Eligibility,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use phoenix_db::{McpBrokerAccessGrant, McpBrokerGrantState};
+use phoenix_db::{McpBrokerAccessGrant, McpBrokerGrantFields, McpBrokerGrantState};
 use phoenix_mcp::broker::{Dispatch, ReadError, ReadErrorKind, ReadSession, Tool};
 use phoenix_time::timer::{timeout_at, Instant};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,13 @@ enum Request {
         v: u32,
         token: String,
         server: String,
+    },
+    Check {
+        v: u32,
+        token: String,
+        server: String,
+        tool: String,
+        source_revision: String,
     },
     Call {
         v: u32,
@@ -59,6 +66,11 @@ enum Reply {
         source_revision: String,
         tools: Vec<AdvertisedTool>,
     },
+    Check {
+        v: u8,
+        ok: bool,
+        status: CheckStatus,
+    },
     Result {
         v: u8,
         ok: bool,
@@ -70,6 +82,12 @@ enum Reply {
         code: Code,
         dispatch: DispatchWire,
     },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckStatus {
+    LocallyEligible,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -133,11 +151,31 @@ impl From<ReadError> for Failure {
     }
 }
 
-struct Selection {
+struct Binding {
     source_revision: String,
     tool: String,
+}
+
+struct Selection {
+    binding: Binding,
     schema_revision: String,
     arguments: Map<String, Value>,
+}
+
+enum Operation {
+    Discover,
+    Check(Binding),
+    Call(Selection),
+}
+
+impl Operation {
+    fn binding(&self) -> Option<&Binding> {
+        match self {
+            Self::Discover => None,
+            Self::Check(binding) => Some(binding),
+            Self::Call(selection) => Some(&selection.binding),
+        }
+    }
 }
 
 impl Service {
@@ -180,8 +218,23 @@ impl Service {
     ) -> Result<Reply, Failure> {
         let request =
             serde_json::from_slice(&frame).map_err(|_| Failure::before(Code::InvalidRequest))?;
-        let (v, token, alias, call) = match request {
-            Request::Discover { v, token, server } => (v, token, server, None),
+        let (v, token, alias, operation) = match request {
+            Request::Discover { v, token, server } => (v, token, server, Operation::Discover),
+            Request::Check {
+                v,
+                token,
+                server,
+                tool,
+                source_revision,
+            } => (
+                v,
+                token,
+                server,
+                Operation::Check(Binding {
+                    source_revision,
+                    tool,
+                }),
+            ),
             Request::Call {
                 v,
                 token,
@@ -194,9 +247,11 @@ impl Service {
                 v,
                 token,
                 server,
-                Some(Selection {
-                    source_revision,
-                    tool,
+                Operation::Call(Selection {
+                    binding: Binding {
+                        source_revision,
+                        tool,
+                    },
                     schema_revision,
                     arguments,
                 }),
@@ -207,20 +262,42 @@ impl Service {
         }
         let approved = self
             .policy
-            .authorize(&token, &alias, call.as_ref().map(|c| c.tool.as_str()))
+            .authorize(&token, &alias, operation.binding().map(|b| b.tool.as_str()))
             .map_err(|error| {
                 Failure::before(match error {
                     Denial::Unauthenticated => Code::Unauthenticated,
                     Denial::Denied => Code::Denied,
                 })
             })?;
-        let grant = self.eligible(&approved).await?;
         let source_revision = source_revision(&approved);
-        if call
-            .as_ref()
-            .is_some_and(|call| call.source_revision != source_revision)
-        {
-            return Err(Failure::before(Code::SourceChanged));
+        let selection = match operation {
+            Operation::Discover => None,
+            Operation::Call(call) => Some(call),
+            Operation::Check(binding) => {
+                self.check_local(&approved, &binding, &source_revision)
+                    .await?;
+                return Ok(Reply::Check {
+                    v: 1,
+                    ok: true,
+                    status: CheckStatus::LocallyEligible,
+                });
+            }
+        };
+        self.read_upstream(&approved, source_revision, selection, dispatch, deadline)
+            .await
+    }
+
+    async fn read_upstream(
+        &self,
+        approved: &AuthorizedGrant<'_>,
+        source_revision: String,
+        selection: Option<Selection>,
+        dispatch: &Mutex<Dispatch>,
+        deadline: Instant,
+    ) -> Result<Reply, Failure> {
+        let grant = self.eligible(approved).await?;
+        if let Some(call) = &selection {
+            call.binding.require_revision(&source_revision)?;
         }
         let mut session = self
             .open(approved.endpoint.as_str(), &grant.access_token)
@@ -228,16 +305,16 @@ impl Service {
         let result = self
             .connected(
                 &mut session,
-                &approved,
+                approved,
                 &grant,
                 source_revision,
-                call,
+                selection,
                 dispatch,
             )
             .await;
         // Cleanup is optional and does not turn a completed read into a timeout.
         let cleanup = async {
-            if self.check_bearer(&approved, &grant).await.is_ok() {
+            if self.check_bearer(approved, &grant).await.is_ok() {
                 session.close().await;
             }
         };
@@ -248,7 +325,7 @@ impl Service {
         .await;
         // Even a valid old page cannot establish coverage after the slot changed.
         if result.is_ok() {
-            self.eligible(&approved)
+            self.eligible(approved)
                 .await
                 .map_err(|error| Failure(error.0, dispatch_state(dispatch)))?;
         }
@@ -287,7 +364,7 @@ impl Service {
         };
         let tool = catalog
             .iter()
-            .find(|tool| tool.name == call.tool)
+            .find(|tool| tool.name == call.binding.tool)
             .filter(|tool| schema_revision(tool) == call.schema_revision)
             .ok_or_else(|| Failure::before(Code::StaleCapability))?;
         self.check_bearer(approved, grant).await?;
@@ -321,39 +398,24 @@ impl Service {
         &self,
         approved: &AuthorizedGrant<'_>,
     ) -> Result<McpBrokerAccessGrant, Failure> {
-        let state = self
-            .grants
-            .lookup(approved.slot)
-            .await
-            .map_err(|_| Failure::before(Code::Unavailable))?;
-        let grant = match state {
-            McpBrokerGrantState::Available(grant) => grant,
-            McpBrokerGrantState::Missing => return Err(Failure::before(Code::ReauthRequired)),
-            McpBrokerGrantState::Disabled | McpBrokerGrantState::RemovalPending => {
-                return Err(Failure::before(Code::Denied))
-            }
-        };
-        if grant.metadata.grant_id != *approved.grant_id {
-            return Err(Failure::before(Code::ApprovalRequired));
-        }
-        check_metadata(&grant.metadata, approved.endpoint).map_err(|reason| {
-            Failure::before(match reason {
-                Eligibility::Expired => Code::ReauthRequired,
-                Eligibility::ResourceMismatch | Eligibility::ScopesMissing => Code::Denied,
-            })
-        })?;
-        if !grant
-            .metadata
-            .scopes
-            .iter()
-            .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .eq(approved.scopes.iter().map(String::as_str))
-        {
-            return Err(Failure::before(Code::Denied));
-        }
+        let grant = available(self.grants.lookup_access(approved.slot).await)?;
+        validate_approval(approved, &grant.metadata)?;
         Ok(grant)
+    }
+
+    async fn validate_saved_metadata(&self, approved: &AuthorizedGrant<'_>) -> Result<(), Failure> {
+        let metadata = available(self.grants.lookup_metadata(approved.slot).await)?;
+        validate_approval(approved, &metadata)
+    }
+
+    async fn check_local(
+        &self,
+        approved: &AuthorizedGrant<'_>,
+        binding: &Binding,
+        source_revision: &str,
+    ) -> Result<(), Failure> {
+        self.validate_saved_metadata(approved).await?;
+        binding.require_revision(source_revision)
     }
 
     async fn open(&self, url: &str, bearer: &str) -> Result<ReadSession, ReadError> {
@@ -362,6 +424,47 @@ impl Service {
             return ReadSession::open_with_test_root(url, bearer, root).await;
         }
         ReadSession::open(url, bearer).await
+    }
+}
+
+fn available<T>(state: phoenix_db::DbResult<McpBrokerGrantState<T>>) -> Result<T, Failure> {
+    match state.map_err(|_| Failure::before(Code::Unavailable))? {
+        McpBrokerGrantState::Available(grant) => Ok(grant),
+        McpBrokerGrantState::Missing => Err(Failure::before(Code::ReauthRequired)),
+        McpBrokerGrantState::Disabled
+        | McpBrokerGrantState::RemovalPending
+        | McpBrokerGrantState::ScopesMissing
+        | McpBrokerGrantState::ScopeMetadataInvalid
+        | McpBrokerGrantState::ScopeMetadataTooLarge => Err(Failure::before(Code::Denied)),
+    }
+}
+
+fn validate_approval(
+    approved: &AuthorizedGrant<'_>,
+    grant: &McpBrokerGrantFields,
+) -> Result<(), Failure> {
+    if grant.grant_id != *approved.grant_id {
+        return Err(Failure::before(Code::ApprovalRequired));
+    }
+    check_metadata(grant, approved.endpoint).map_err(|reason| {
+        Failure::before(match reason {
+            Eligibility::Expired => Code::ReauthRequired,
+            Eligibility::ResourceMismatch => Code::Denied,
+        })
+    })?;
+    if &grant.scopes != approved.scopes {
+        return Err(Failure::before(Code::Denied));
+    }
+    Ok(())
+}
+
+impl Binding {
+    fn require_revision(&self, current: &str) -> Result<(), Failure> {
+        if self.source_revision == current {
+            Ok(())
+        } else {
+            Err(Failure::before(Code::SourceChanged))
+        }
     }
 }
 
@@ -378,7 +481,7 @@ fn source_revision(approved: &AuthorizedGrant<'_>) -> String {
         approved.endpoint.as_str(),
         approved.slot,
         approved.grant_id,
-        approved.scopes,
+        approved.scopes.as_set(),
     ))
 }
 

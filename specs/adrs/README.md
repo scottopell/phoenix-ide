@@ -606,4 +606,6 @@ Ember’s opt-in recap uses a separate disposable topic index, exact cited evide
 
 The opt-in local MCP broker pins a saved OAuth grant per client and exposes only approved read tools through a separate Unix socket: [383](383_bind-local-mcp-capabilities-to-saved-grants.md), implementing REQ-MCPB-001–007 and affecting REQ-MCP-012/013.
 
+Local MCP broker operators may approve reviewed read tools on a mixed-scope saved grant, and consumers can check local approval of a cached source without upstream I/O: [387](387_gate-broker-reads-and-cached-sources-by-reviewed-grant.md), replacing only ADR-383’s read-only-scope rule and affecting REQ-MCPB-001 and REQ-MCPB-003–008.
+
 Global Ember earns one reconciliation opportunity after successful genuine work, retains it while ordinary inputs or viable sources cover it, and spends it only with a direct system input commit: [384](384_bound-global-ember-reconciliation-to-one-opportunity.md), implementing REQ-GR-025–028 and affecting REQ-GR-007.

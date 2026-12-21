@@ -2,7 +2,7 @@
 
 use super::local::socket_address;
 use crate::coordinator_extensions::{PathTrust, TrustError};
-use phoenix_db::McpOAuthGrantId;
+use phoenix_db::{McpBrokerScopes, McpOAuthGrantId};
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -53,7 +53,7 @@ pub(crate) struct AuthorizedGrant<'a> {
     pub(crate) alias: &'a str,
     pub(crate) endpoint: &'a Url,
     pub(crate) slot: &'a str,
-    pub(crate) scopes: &'a BTreeSet<String>,
+    pub(crate) scopes: &'a McpBrokerScopes,
     pub(crate) grant_id: &'a McpOAuthGrantId,
     pub(crate) tools: &'a BTreeSet<String>,
 }
@@ -61,7 +61,7 @@ pub(crate) struct AuthorizedGrant<'a> {
 struct Server {
     endpoint: Url,
     slot: String,
-    scopes: BTreeSet<String>,
+    scopes: McpBrokerScopes,
 }
 
 struct Client {
@@ -247,14 +247,7 @@ fn parse_server(alias: &str, server: ServerConfig) -> Result<Server, PolicyError
         return Err(PolicyError::Server);
     }
     let endpoint = parse_endpoint(&server.endpoint).ok_or(PolicyError::Server)?;
-    let scopes = exact_set(server.scopes, |scope| {
-        // OAuth scope-token grammar (RFC 6749 §3.3), excluding wildcards.
-        valid_literal(scope)
-            && scope
-                .bytes()
-                .all(|byte| matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
-    })
-    .ok_or(PolicyError::Server)?;
+    let scopes = McpBrokerScopes::from_approved(server.scopes).map_err(|_| PolicyError::Server)?;
     Ok(Server {
         endpoint,
         slot: server.slot,
@@ -393,7 +386,7 @@ version = 1
         );
         assert_eq!(grant.slot, "exact Calendar Slot");
         assert_eq!(
-            grant.scopes,
+            grant.scopes.as_set(),
             &BTreeSet::from(["calendar.read".into(), "metadata.read".into()])
         );
         assert_eq!(grant.grant_id.to_string(), FIRST_GRANT);
