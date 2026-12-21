@@ -544,9 +544,9 @@ try {
         images: [], files: [],
       },
     });
-    assert.equal(followup.status, 400, 'ordinary runtime dispatch specifically refuses the Project workspace');
+    assert.equal(followup.status, 409, 'ordinary runtime dispatch specifically refuses the Project workspace');
     const denial = followup.body;
-    assert.match(denial.error, /Project workspace is not an executable WorkScope environment/);
+    assert.match(denial.error, /Project workspace requires private admission/);
     const afterDenial = await readRuntimeState(reopened, runtimeId);
     assert.ok(isDeepStrictEqual(afterDenial, beforeDenial),
       'denied follow-up leaves observed messages, turn and effect identities, steering records, and runtime handle unchanged');

@@ -164,12 +164,12 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
         use phoenix_core::domain::llm_types::{ContentBlock, Usage};
         use std::sync::atomic::Ordering;
-        assert!(request
-            .messages
-            .iter()
-            .any(|message| message.content.iter().any(
-                |block| matches!(block, ContentBlock::Text { text } if text == self.1.text())
-            )));
+        assert!(request.messages.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text == self.1.text()))
+        }));
         let round = self.0.fetch_add(1, Ordering::SeqCst);
         let (content, end_turn) = match round {
             0 => (
@@ -1109,17 +1109,27 @@ async fn finish_exchange_member_claimed(
             .await
             .err()
             .unwrap_or_default();
-        if !ordinary_denial.contains("Project workspace is not an executable WorkScope environment")
-            || isolated.runtime.try_get_handle(staged_id).await.is_some()
-            || isolated
-                .runtime
-                .send_event(staged_id, crate::state_machine::Event::SteeringQueueChanged)
-                .await
-                .is_ok()
-        {
+        let ordinary_handle = isolated.runtime.try_get_handle(staged_id).await;
+        let ordinary_dispatch = isolated
+            .runtime
+            .send_event(staged_id, crate::state_machine::Event::SteeringQueueChanged)
+            .await;
+        if !ordinary_denial.contains("Project workspace requires private admission") {
             return Err(fixture_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "ordinary lookup or dispatch reached private qualification runtime",
+                &format!("unexpected ordinary admission result: {ordinary_denial}"),
+            ));
+        }
+        if ordinary_handle.is_some() {
+            return Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ordinary lookup exposed private qualification runtime",
+            ));
+        }
+        if ordinary_dispatch.is_ok() {
+            return Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ordinary dispatch reached private qualification runtime",
             ));
         }
         gate.release.add_permits(1);
@@ -2284,6 +2294,38 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
             gate: Some(gate.clone()),
         }),
     );
+    let retired_request = uuid::Uuid::new_v4().to_string();
+    let mut retired_intent = intent.clone();
+    retired_intent.model = Some("claude-sonnet-4-6".into());
+    db.accept_unowned_project_for_qualification(
+        &retired_request,
+        &project,
+        &retired_intent,
+        Some(&capture),
+    )
+    .await
+    .unwrap();
+    let retired_id = crate::runtime::creation_worker::create_direct_project_member(
+        &resumed.runtime,
+        &project,
+        &retired_request,
+    )
+    .await
+    .unwrap();
+    let queued_before = db.get_steering_queue(&retired_id).await.unwrap();
+    assert_eq!(queued_before.len(), 1);
+    let (_, wake) = crate::runtime::creation_worker::start_direct_project_member(
+        &resumed.runtime,
+        &project,
+        &retired_request,
+    )
+    .await
+    .unwrap();
+    assert!(wake
+        .unwrap_err()
+        .contains("model selection cannot be replaced"));
+    assert_eq!(db.get_steering_queue(&retired_id).await.unwrap().len(), 1);
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(
         crate::runtime::creation_worker::create_direct_project_member(
             &resumed.runtime,
@@ -2387,20 +2429,23 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     .unwrap();
     assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    let (first, second) = phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
-        tokio::join!(
-            crate::runtime::creation_worker::start_direct_project_member(
-                &resumed.runtime,
-                &project,
-                &fresh_request
-            ),
-            crate::runtime::creation_worker::start_direct_project_member(
-                &resumed.runtime,
-                &project,
-                &fresh_request
-            ),
-        )
-    })
+    let (first, second) = Box::pin(phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        async {
+            tokio::join!(
+                crate::runtime::creation_worker::start_direct_project_member(
+                    &resumed.runtime,
+                    &project,
+                    &fresh_request
+                ),
+                crate::runtime::creation_worker::start_direct_project_member(
+                    &resumed.runtime,
+                    &project,
+                    &fresh_request
+                ),
+            )
+        },
+    ))
     .await
     .unwrap();
     let retry_broadcaster = resumed.runtime.conversation_broadcaster(&fresh_id).await;
@@ -3742,7 +3787,10 @@ async fn project_blueprint_real_browser() {
     let _ = shutdown.send(());
     let cleanup =
         finish_edit_fixture(server, &edit_tasks, std::time::Duration::from_secs(60)).await;
-    assert!(cleanup.is_ok(), "qualification cleanup failed: {cleanup:?}; browser completion: {completion:?}; browser status: {status:?}");
+    assert!(
+        cleanup.is_ok(),
+        "qualification cleanup failed: {cleanup:?}; browser completion: {completion:?}; browser status: {status:?}"
+    );
     completion.expect("browser completion timed out").unwrap();
     let status = status.expect("browser did not exit").unwrap();
     assert!(status.success(), "browser failed: {status}");

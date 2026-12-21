@@ -7242,6 +7242,15 @@ impl RuntimeManager {
         // run that identity through catalog replacement after restart: doing so
         // would silently move the admitted request to another selected model.
         let model_id = self.resolve_runtime_model_id(&conv)?;
+        if let Some(stored) = conv
+            .model
+            .as_deref()
+            .filter(|stored| private_project_request.is_some() && *stored != model_id)
+        {
+            return Err(format!(
+                "private Project model selection cannot be replaced: '{stored}' is not available unchanged"
+            ));
+        }
         let stored_plan = self
             .db
             .get_conversation_access_plan(conversation_id)
