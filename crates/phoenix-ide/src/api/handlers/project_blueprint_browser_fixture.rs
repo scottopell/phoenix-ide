@@ -1252,15 +1252,28 @@ async fn run_fixture_edit(
     tasks: EditTasks,
     edit: FixtureEdit,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let edit_guard = tasks.edit_lock.clone().try_lock_owned().map_err(|_| {
+        fixture_error(
+            StatusCode::CONFLICT,
+            "qualification edit already in progress",
+        )
+    })?;
     let uncertain = tasks.uncertain.clone();
+    if uncertain.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "qualification runtime quiescence is uncertain",
+        ));
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let phase_marker = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let worker_stage = phase_marker.clone();
     let task = tokio::spawn(async move {
+        let _edit_guard = edit_guard;
         let result =
             edit_published_member_owned(state, project_id, request_id, worker_stage, edit).await;
-        if result.is_err() {
-            uncertain.store(true, std::sync::atomic::Ordering::SeqCst);
+        if result.is_ok() {
+            uncertain.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         let _ = tx.send(result);
     });
@@ -1268,7 +1281,7 @@ async fn run_fixture_edit(
     let result = rx
         .await
         .map_err(|_| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, "edit task stopped"))?;
-    result.map_err(|(status, _)| {
+    result.map_err(|(status, detail)| {
         let reason = match phase_marker.load(std::sync::atomic::Ordering::SeqCst) {
             0 => "member lookup",
             1 => "initial selection and snapshot",
@@ -1289,7 +1302,10 @@ async fn run_fixture_edit(
             16 => "edit history final agent",
             _ => "unknown stage",
         };
-        fixture_error(status, &format!("qualification failed at {reason}"))
+        fixture_error(
+            status,
+            &format!("qualification failed at {reason}: {}", detail.0),
+        )
     })
 }
 
@@ -1298,6 +1314,7 @@ async fn run_fixture_edit(
 struct EditTasks {
     handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     uncertain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    edit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 #[cfg(unix)]
@@ -1482,15 +1499,57 @@ async fn edit_published_member_owned(
         user_agent: None,
         skill_invocation: None,
     };
-    state
+    let ordinary_append = state
         .db
         .append_steering_entry(
             &runtime_id,
             &entry,
             &format!("qualification-edit:{message_id}"),
         )
+        .await;
+    if !matches!(
+        ordinary_append,
+        Err(phoenix_db::DbError::ProductCreationClaimLost)
+    ) {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ordinary Project steering was not refused",
+        ));
+    }
+    // Synthetic preaccepted input, inserted without replacing concurrent work.
+    let mut tx = state
+        .db
+        .pool()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| internal(&e))?;
+    let inserted = sqlx::query(
+        "INSERT INTO steering_messages (message_id, conversation_id, ordinal, text, origin_kind)
+         SELECT ?1, ?2, 0, ?3, 'user_api'
+         WHERE NOT EXISTS (SELECT 1 FROM steering_messages WHERE conversation_id = ?2)",
+    )
+    .bind(&message_id)
+    .bind(&runtime_id)
+    .bind(&entry.text)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| internal(&e))?;
+    if inserted.rows_affected() != 1 {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "qualification requires an empty steering queue",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO steering_acceptance_receipts (conversation_id, message_id, request_fingerprint)
+         VALUES (?1, ?2, NULL)",
+    )
+    .bind(&runtime_id)
+    .bind(&message_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| internal(&e))?;
+    tx.commit().await.map_err(|e| internal(&e))?;
     let before_refusal =
         exchange_member_runtime_state(State(isolated.clone()), Path(runtime_id.clone()))
             .await?
