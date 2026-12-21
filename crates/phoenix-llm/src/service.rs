@@ -123,6 +123,8 @@ pub struct LlmServiceImpl {
     /// WebSocket continuation is shared by all calls through this service and
     /// isolated by the caller's prompt-cache cohort.
     attempt_deadline: LlmAttemptDeadline,
+    /// Per-chunk read timeout applied to open HTTP SSE streams.
+    stream_read_timeout: std::time::Duration,
     /// Declared access plan; appended to the continuation route key.
     route_key_access: Option<crate::AccessPlanName>,
     /// The declared plan's connectivity checker; consulted when a request
@@ -156,6 +158,7 @@ impl LlmServiceImpl {
             codex_credential: None,
             codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
             attempt_deadline: LlmAttemptDeadline::default(),
+            stream_read_timeout: crate::sse::DEFAULT_SSE_STREAM_READ_TIMEOUT,
             route_key_access: None,
             connectivity_checker: None,
         }
@@ -187,6 +190,7 @@ impl LlmServiceImpl {
             codex_credential: Some(codex_credential),
             codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
             attempt_deadline: LlmAttemptDeadline::default(),
+            stream_read_timeout: crate::sse::DEFAULT_SSE_STREAM_READ_TIMEOUT,
             route_key_access: None,
             connectivity_checker: None,
         }
@@ -619,6 +623,14 @@ impl LlmServiceImpl {
         }
     }
 
+    /// Override the per-chunk read timeout for open HTTP SSE streams.
+    /// Never renews `LlmAttemptDeadline` (REQ-LLM-011).
+    #[must_use]
+    pub fn with_stream_read_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.stream_read_timeout = timeout.max(std::time::Duration::from_millis(1));
+        self
+    }
+
     async fn complete_streaming_inner(
         &self,
         request: &LlmRequest,
@@ -637,11 +649,12 @@ impl LlmServiceImpl {
                     self.effective_request_tags(self.anthropic_base_url.as_deref()),
                     request,
                     chunk_tx,
+                    self.stream_read_timeout,
                 )
                 .await
             }
             ApiFormat::OpenAIResponses => {
-                openai::complete_streaming(
+                openai::complete_streaming_with_read_timeout(
                     &self.spec,
                     &self.request_name,
                     &auth.credential,
@@ -652,6 +665,7 @@ impl LlmServiceImpl {
                     chunk_tx,
                     self.use_codex_backend,
                     Some(&self.codex_ws_sessions),
+                    self.stream_read_timeout,
                 )
                 .await
             }
@@ -665,6 +679,7 @@ impl LlmServiceImpl {
                     self.effective_request_tags(self.openai_chat_completions_base_url.as_deref()),
                     request,
                     chunk_tx,
+                    self.stream_read_timeout,
                 )
                 .await
             }
@@ -1200,6 +1215,7 @@ mod tests {
             codex_credential: None,
             codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
             attempt_deadline: LlmAttemptDeadline::default(),
+            stream_read_timeout: crate::sse::DEFAULT_SSE_STREAM_READ_TIMEOUT,
             route_key_access: None,
             connectivity_checker: None,
         };
@@ -1231,6 +1247,7 @@ mod tests {
                 codex_credential: None,
                 codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
                 attempt_deadline: LlmAttemptDeadline::default(),
+                stream_read_timeout: crate::sse::DEFAULT_SSE_STREAM_READ_TIMEOUT,
                 route_key_access: None,
                 connectivity_checker: None,
             };
@@ -1783,5 +1800,224 @@ mod tests {
                 error.message
             );
         }
+    }
+
+    async fn spawn_scripted_sse_server(
+        chunks: Vec<(std::time::Duration, &'static str)>,
+        hold_open: bool,
+    ) -> (
+        String,
+        Option<tokio::sync::oneshot::Sender<()>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = if hold_open {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let handle = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            if socket.write_all(headers.as_bytes()).await.is_err() {
+                return;
+            }
+            for (delay, payload) in chunks {
+                if !delay.is_zero() {
+                    // test-timing-allow: paces chunks on mock HTTP SSE socket to exercise per-chunk read_timeout vs LlmAttemptDeadline
+                    phoenix_time::timer::sleep(delay).await;
+                }
+                if socket.write_all(payload.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = socket.flush().await;
+            }
+            if let Some(rx) = hold_rx {
+                let _ = rx.await;
+            }
+        });
+        (format!("http://{addr}/stream"), hold_tx, handle)
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_stream_read_timeout_fails_promptly_on_mid_stream_stall() {
+        let first_delta = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-5-5\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+        );
+        let (url, hold_tx, server) =
+            spawn_scripted_sse_server(vec![(std::time::Duration::ZERO, first_delta)], true).await;
+
+        let service = make_service(Some(&url), None, BTreeMap::new())
+            .with_stream_read_timeout(std::time::Duration::from_millis(150));
+        let (request, _) = request_with_capture();
+        let (chunk_tx, _chunk_rx) = mpsc::channel(8);
+        let err = service
+            .complete_streaming(&request, &chunk_tx)
+            .await
+            .expect_err("mid-stream stall must time out");
+        drop(hold_tx);
+        let _ = server.await;
+
+        assert_eq!(err.kind, crate::LlmErrorKind::Network);
+        assert!(
+            err.message.to_lowercase().contains("timeout"),
+            "expected stream read timeout error, got: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_stream_read_timeout_resets_per_chunk_for_steady_stream() {
+        let start = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-5-5\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        );
+        let delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n";
+        let end = concat!(
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        // 5 chunks spaced 80ms apart = 400ms total > 200ms per-chunk read timeout -> must SUCCEED
+        let (url, _hold_tx, server) = spawn_scripted_sse_server(
+            vec![
+                (std::time::Duration::ZERO, start),
+                (std::time::Duration::from_millis(80), delta),
+                (std::time::Duration::from_millis(80), delta),
+                (std::time::Duration::from_millis(80), delta),
+                (std::time::Duration::from_millis(80), delta),
+                (std::time::Duration::from_millis(80), end),
+            ],
+            false,
+        )
+        .await;
+
+        let service = make_service(Some(&url), None, BTreeMap::new())
+            .with_stream_read_timeout(std::time::Duration::from_millis(200));
+        let (request, _) = request_with_capture();
+        let (chunk_tx, _chunk_rx) = mpsc::channel(16);
+        let resp = service
+            .complete_streaming(&request, &chunk_tx)
+            .await
+            .expect("steady chunked stream must reset read timeout per chunk");
+        let _ = server.await;
+        assert!(resp.end_turn);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_read_timeout_never_renews_attempt_deadline() {
+        let start = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m3\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-5-5\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        );
+        let ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+        // Pings arrive every 40ms (< 200ms read timeout), so read timeout never fires,
+        // but LlmAttemptDeadline (180ms) MUST still expire and classify as TimedOut (REQ-LLM-011).
+        let mut chunks = vec![(std::time::Duration::ZERO, start)];
+        for _ in 0..20 {
+            chunks.push((std::time::Duration::from_millis(40), ping));
+        }
+        let (url, hold_tx, server) = spawn_scripted_sse_server(chunks, true).await;
+
+        let service = make_service(Some(&url), None, BTreeMap::new())
+            .with_attempt_deadline(LlmAttemptDeadline::new(std::time::Duration::from_millis(
+                180,
+            )))
+            .with_stream_read_timeout(std::time::Duration::from_millis(200));
+        let (request, _) = request_with_capture();
+        let (chunk_tx, _chunk_rx) = mpsc::channel(16);
+        let err = service
+            .complete_streaming(&request, &chunk_tx)
+            .await
+            .expect_err("absolute attempt deadline must still expire despite keepalive pings");
+        drop(hold_tx);
+        server.abort();
+        assert_eq!(err.kind, crate::LlmErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn openai_responses_sse_stream_read_timeout_fails_promptly_on_mid_stream_stall() {
+        let first_chunk = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n";
+        let (url, hold_tx, server) =
+            spawn_scripted_sse_server(vec![(std::time::Duration::ZERO, first_chunk)], true).await;
+
+        let spec = crate::models::all_models()
+            .into_iter()
+            .find(|m| m.backend == crate::models::ModelBackend::OpenAIResponses)
+            .expect("OpenAIResponses model");
+        let auth = LlmAuth::new(
+            Arc::new(crate::registry::StaticCredential::new("test-key")),
+            crate::AuthStyle::PlainBearer,
+        );
+        let service =
+            LlmServiceImpl::new(spec, auth, None, Some(url), None, vec![], BTreeMap::new())
+                .with_stream_read_timeout(std::time::Duration::from_millis(150));
+        let (request, _) = request_with_capture();
+        let (chunk_tx, _chunk_rx) = mpsc::channel(8);
+        let err = service
+            .complete_streaming(&request, &chunk_tx)
+            .await
+            .expect_err("OpenAI Responses mid-stream stall must time out");
+        drop(hold_tx);
+        let _ = server.await;
+
+        assert_eq!(err.kind, crate::LlmErrorKind::Network);
+        assert!(
+            err.message.to_lowercase().contains("timeout"),
+            "expected stream read timeout error, got: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_chat_completions_sse_stream_read_timeout_fails_promptly_on_mid_stream_stall() {
+        let first_chunk = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n";
+        let (url, hold_tx, server) =
+            spawn_scripted_sse_server(vec![(std::time::Duration::ZERO, first_chunk)], true).await;
+
+        let spec = crate::models::all_models()
+            .into_iter()
+            .find(|m| m.backend == crate::models::ModelBackend::OpenAIChatCompletions)
+            .expect("OpenAIChatCompletions model");
+        let auth = LlmAuth::new(
+            Arc::new(crate::registry::StaticCredential::new("test-key")),
+            crate::AuthStyle::PlainBearer,
+        );
+        let service =
+            LlmServiceImpl::new(spec, auth, None, None, Some(url), vec![], BTreeMap::new())
+                .with_stream_read_timeout(std::time::Duration::from_millis(150));
+        let (request, _) = request_with_capture();
+        let (chunk_tx, _chunk_rx) = mpsc::channel(8);
+        let err = service
+            .complete_streaming(&request, &chunk_tx)
+            .await
+            .expect_err("OpenAI Chat Completions mid-stream stall must time out");
+        drop(hold_tx);
+        let _ = server.await;
+
+        assert_eq!(err.kind, crate::LlmErrorKind::Network);
+        assert!(
+            err.message.to_lowercase().contains("timeout"),
+            "expected stream read timeout error, got: {}",
+            err.message
+        );
     }
 }

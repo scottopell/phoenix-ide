@@ -24,7 +24,60 @@
 //!    `\r\n` pair split across chunks.
 //! 5. **Trailing whitespace tolerance** — the gateway may pad `data:` lines.
 
+use futures::StreamExt;
 use phoenix_core::sse_lines::{LineSplitter, SseLimitExceeded};
+use std::time::Duration;
+
+/// Default per-chunk read timeout on open HTTP SSE streams.
+///
+/// Sits above observed provider queueing windows (30-120s on Gemini 4 Carbon)
+/// and below common 300s intermediary idle cutoffs, turning silent half-open
+/// mid-stream stalls from a 10-minute single-attempt hang into a prompt
+/// retryable network failure. Never renews `LlmAttemptDeadline` (REQ-LLM-011).
+pub const DEFAULT_SSE_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn has_timeout_source(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = err.source();
+    while let Some(curr) = source {
+        if let Some(io_err) = curr.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return true;
+            }
+        }
+        if curr.to_string().to_lowercase().contains("timed out") {
+            return true;
+        }
+        source = curr.source();
+    }
+    false
+}
+
+/// Read the next chunk from an HTTP SSE byte stream, bounding idle waits by
+/// `read_timeout`.
+pub(crate) async fn next_sse_chunk<S, B>(
+    stream: &mut S,
+    read_timeout: Duration,
+) -> Result<Option<B>, super::LlmError>
+where
+    S: futures::Stream<Item = Result<B, reqwest::Error>> + Unpin,
+{
+    match phoenix_time::timer::timeout(read_timeout, stream.next()).await {
+        Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
+        Ok(Some(Err(err))) => {
+            if err.is_timeout() || has_timeout_source(&err) {
+                Err(super::LlmError::network(format!(
+                    "Stream read timeout: no SSE data received for {read_timeout:?}"
+                )))
+            } else {
+                Err(super::LlmError::network(format!("Stream error: {err}")))
+            }
+        }
+        Ok(None) => Ok(None),
+        Err(_) => Err(super::LlmError::network(format!(
+            "Stream read timeout: no SSE data received for {read_timeout:?}"
+        ))),
+    }
+}
 
 /// A fully assembled SSE event ready for dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]

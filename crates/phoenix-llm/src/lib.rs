@@ -97,6 +97,7 @@ pub use registry::{
     RejectionRecovery, RejectionTerminal, ResolvedAuth, RouteId,
 };
 pub use service::{LlmAttemptDeadline, LlmServiceImpl};
+pub use sse::DEFAULT_SSE_STREAM_READ_TIMEOUT;
 // `types` (ContentBlock, Usage, ImageSource, …) live in phoenix-core. Alias
 // the module back as `types` and glob-re-export so both `phoenix_llm::types::X`
 // and `phoenix_llm::X` paths resolve for downstream consumers.

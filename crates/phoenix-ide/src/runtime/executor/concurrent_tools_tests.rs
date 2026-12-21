@@ -758,7 +758,7 @@ async fn cancellation_during_batch_read(work_scope: bool) {
     let tools = Arc::clone(&runtime.tool_executor);
     let (events, receiver) = mpsc::channel(8);
     let mut runtime = runtime;
-    runtime.event_tx = events.clone();
+    runtime.event_tx = crate::runtime::executor::DetachedEventSender::new(events.clone());
     runtime.event_rx = receiver;
     let (state_tx, mut states) = watch::channel(runtime.state.clone());
     let task = tokio::spawn(runtime.with_state_watcher(state_tx).run());

@@ -209,7 +209,7 @@ async fn native_full_submission_stays_owned_and_cancels_in_the_real_loop() {
         let _ = entered.send(());
         original.await
     });
-    let event_tx = runtime.event_tx.clone();
+    let event_tx = runtime.event_tx.clone_for_detached_task();
     let (state_tx, mut states) = watch::channel(runtime.state.clone());
     let task = tokio::spawn(runtime.with_state_watcher(state_tx).run());
     phoenix_time::timer::timeout(Duration::from_secs(60), observed)
@@ -560,7 +560,7 @@ async fn native_run_loop_accepts_cancellation_while_admission_response_is_outsta
     let origin = request.invocation.clone();
     let control = Arc::clone(&request.control);
     let manager_task = issue_native_spawn(&manager, request).await;
-    let event_tx = runtime.event_tx.clone();
+    let event_tx = runtime.event_tx.clone_for_detached_task();
     let (state_tx, mut state_rx) = watch::channel(runtime.state.clone());
     event_tx
         .send(Event::UserCancel {
