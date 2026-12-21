@@ -178,7 +178,13 @@ impl Database {
             }
         }
         let destination = self.unowned_verify_for(request, authority, mode).await?;
-        if let Some(claim) = claim {
+        if mode == 2 {
+            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings b JOIN product_creation_jobs j ON j.request_id=b.request_id JOIN conversations c ON c.work_scope_id=b.work_scope_id AND c.id=j.published_conversation_id AND c.archived=0 WHERE j.request_id=?1 AND j.status='published' AND b.destination=?2)")
+                .bind(request).bind(&destination).fetch_one(&self.pool).await?;
+            if !valid {
+                return Err(DbError::Serialization("published workspace changed".into()));
+            }
+        } else if let Some(claim) = claim {
             if !self
                 .unowned_lifecycle_claim_live(request, claim, mode)
                 .await?
