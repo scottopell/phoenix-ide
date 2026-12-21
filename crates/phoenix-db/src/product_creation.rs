@@ -2524,12 +2524,29 @@ impl Database {
             .await
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn publish_product_creation_inner(
         &self,
         input: &ProductCreationPublishInput,
         project_destination: Option<&str>,
         direct: bool,
+    ) -> DbResult<bool> {
+        self.publish_product_creation_inner_impl(
+            input,
+            project_destination,
+            direct,
+            #[cfg(test)]
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn publish_product_creation_inner_impl(
+        &self,
+        input: &ProductCreationPublishInput,
+        project_destination: Option<&str>,
+        direct: bool,
+        #[cfg(test)] expire_before_commit: bool,
     ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let project: bool = sqlx::query_scalar(
@@ -2724,6 +2741,10 @@ impl Database {
                     "Project workspace binding changed".into(),
                 ));
             }
+        }
+        #[cfg(test)]
+        if expire_before_commit {
+            self.test_set_product_creation_now(unix_micros_to_datetime(lease_until)?);
         }
         if direct && lease_until <= self.product_creation_fence_now() {
             tx.rollback().await?;

@@ -616,12 +616,13 @@ mod tests {
             .unwrap()
             .unwrap();
         let scope = phoenix_core::work_scope::WorkScopeId::new();
-        let mut conversation = crate::product_creation::tests::published_conversation(
-            "stale-unowned-publication",
-            job.product_conversation_id.clone(),
-            scope,
-            destination.to_str().unwrap(),
-        );
+        let mut conversation =
+            crate::product_creation::product_creation_tests::published_conversation(
+                "stale-unowned-publication",
+                job.product_conversation_id.clone(),
+                scope,
+                destination.to_str().unwrap(),
+            );
         conversation.archived = true;
         let input = crate::product_creation::ProductCreationPublishInput {
             request_id: "direct".into(),
@@ -633,6 +634,19 @@ mod tests {
             },
             git_publication: None,
         };
+        assert!(!db
+            .publish_product_creation_inner_impl(
+                &input,
+                Some(destination.to_str().unwrap()),
+                true,
+                true
+            )
+            .await
+            .unwrap());
+        assert_eq!(db.test_product_creation_now(), Some(claim.lease_until));
+        let after_fence: (i64, i64, Option<String>) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE id='stale-unowned-publication'), (SELECT count(*) FROM work_scopes WHERE project_mapping_request_id='direct'), published_conversation_id FROM product_creation_jobs WHERE request_id='direct'").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(after_fence, (0, 0, None));
+        *db.product_creation_test_now.lock().unwrap() = None;
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=1 WHERE request_id='direct'").execute(db.pool()).await.unwrap();
         assert!(!db
             .publish_product_creation_inner(&input, Some(destination.to_str().unwrap()), true)
