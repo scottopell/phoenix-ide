@@ -1206,6 +1206,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_unowned_preparation",
         sql: include_str!("migrations/project_unowned_preparation.sql"),
     },
+    Migration {
+        version: 225,
+        name: "project_unowned_publication",
+        sql: include_str!("migrations/project_unowned_publication.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17795,6 +17800,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (225, "project_unowned_publication"),
         (224, "project_unowned_preparation"),
         (223, "project_workspace_parent_authority"),
         (222, "mcp_oauth_refresh_target"),

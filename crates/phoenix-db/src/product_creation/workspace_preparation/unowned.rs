@@ -85,20 +85,27 @@ impl Database {
 
 impl Database {
     async fn unowned_facts(&self, request: &str) -> DbResult<Evidence> {
+        self.unowned_facts_for(request, 0).await
+    }
+
+    async fn unowned_facts_for(&self, request: &str, mode: i64) -> DbResult<Evidence> {
         let row: (String,String,String,String,String,String,String,String) = sqlx::query_as(
           "SELECT u.destination,u.parent_identity,g.resolved_path,g.checkout_identity,g.git_dir_identity,g.common_dir_identity,s.resolved_path,s.directory_identity
            FROM project_unowned_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
-           JOIN product_creation_jobs j ON j.request_id=u.request_id AND j.status='claimed' AND j.provisioning_stage='validate_intent'
+           JOIN product_creation_jobs j ON j.request_id=u.request_id
+             AND ((?2=0 AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.staging_path IS NULL)
+               OR (?2=1 AND j.status='delivery_pending' AND j.staging_path=u.destination AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.request_id=j.request_id))
+               OR (?2=2 AND j.status='published' AND j.staging_path=u.destination AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b JOIN conversations c ON c.work_scope_id=b.work_scope_id AND c.id=j.published_conversation_id AND c.archived=0 WHERE b.request_id=j.request_id)))
            JOIN product_creation_project_roots g ON g.request_id=u.request_id AND g.ordinal=0 AND g.kind='git_checkout'
            JOIN product_creation_project_roots s ON s.request_id=u.request_id AND s.ordinal=1 AND s.kind='directory'
            WHERE u.request_id=?1 AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=u.request_id)=2
            AND j.pin_exact_checkout_oid IS NULL AND j.pin_logical_base IS NULL AND j.pin_freshness IS NULL
-            AND j.staging_path IS NULL AND j.staging_repo_root IS NULL AND j.staging_exact_oid IS NULL
+            AND j.staging_repo_root IS NULL AND j.staging_exact_oid IS NULL
            AND NOT EXISTS(SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id OR (r.resource_identity=u.destination AND r.status <> 'released'))
            AND NOT EXISTS(SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=u.request_id)
            AND NOT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=u.request_id OR a.resource_identity=u.destination)
            AND NOT EXISTS(SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=u.request_id OR w.destination=u.destination)")
-          .bind(request).fetch_one(&self.pool).await?;
+          .bind(request).bind(mode).fetch_one(&self.pool).await?;
         Ok(Evidence {
             destination: row.0,
             parent: row.1,
@@ -117,7 +124,16 @@ impl Database {
         request: &str,
         authority: &ExternalCompositionParent,
     ) -> DbResult<String> {
-        let facts = self.unowned_facts(request).await?;
+        self.unowned_verify_for(request, authority, 0).await
+    }
+
+    async fn unowned_verify_for(
+        &self,
+        request: &str,
+        authority: &ExternalCompositionParent,
+        mode: i64,
+    ) -> DbResult<String> {
+        let facts = self.unowned_facts_for(request, mode).await?;
         let (directory, first, second): (String,String,String) = sqlx::query_as("SELECT directory_identity,checkout_link_identity,shared_link_identity FROM project_unowned_preparations WHERE request_id=?1 AND directory_identity IS NOT NULL")
           .bind(request).fetch_one(&self.pool).await?;
         crate::project_root_observation::verify_checkout_identity(
@@ -141,6 +157,58 @@ impl Database {
             ["0-direct", "1-shared"],
         )?;
         Ok(facts.destination)
+    }
+
+    pub(super) async fn verify_unowned_for_lifecycle(
+        &self,
+        request: &str,
+        claim: Option<&ProductCreationClaim>,
+        mode: i64,
+    ) -> DbResult<String> {
+        let authority = self.external_composition_parent.as_ref().ok_or_else(|| {
+            DbError::Serialization("external parent authority unavailable".into())
+        })?;
+        if mode != 2 {
+            let claim = claim.ok_or_else(|| DbError::Serialization("missing claim".into()))?;
+            if !self
+                .unowned_lifecycle_claim_live(request, claim, mode)
+                .await?
+            {
+                return Err(DbError::Serialization(
+                    "unowned claim lost; preserve destination and seek operator review".into(),
+                ));
+            }
+        }
+        let destination = self.unowned_verify_for(request, authority, mode).await?;
+        if mode == 2 {
+            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings b JOIN product_creation_jobs j ON j.request_id=b.request_id JOIN conversations c ON c.work_scope_id=b.work_scope_id AND c.id=j.published_conversation_id AND c.archived=0 WHERE j.request_id=?1 AND j.status='published' AND b.destination=?2)")
+                .bind(request).bind(&destination).fetch_one(&self.pool).await?;
+            if !valid {
+                return Err(DbError::Serialization("published workspace changed".into()));
+            }
+        } else if let Some(claim) = claim {
+            if !self
+                .unowned_lifecycle_claim_live(request, claim, mode)
+                .await?
+            {
+                return Err(DbError::Serialization(
+                    "unowned claim lost; preserve destination and seek operator review".into(),
+                ));
+            }
+        }
+        Ok(destination)
+    }
+
+    async fn unowned_lifecycle_claim_live(
+        &self,
+        request: &str,
+        claim: &ProductCreationClaim,
+        mode: i64,
+    ) -> DbResult<bool> {
+        let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs j JOIN project_unowned_preparations u ON u.request_id=j.request_id WHERE j.request_id=?1 AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?5 AND ((?6=0 AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND u.generation=?2 AND u.worker_id=?3 AND u.claim_token=?4) OR (?6=1 AND j.status='delivery_pending' AND j.provisioning_stage='bootstrap_initial_turn')))")
+            .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
+            .bind(self.product_creation_fence_now()).bind(mode).fetch_one(&self.pool).await?;
+        Ok(live)
     }
 
     async fn unowned_prepare(
@@ -542,7 +610,48 @@ mod tests {
             .record_product_creation_staging("direct", &claim, "staging", "repo", "oid")
             .await
             .unwrap());
+        let job = db
+            .get_product_creation_job("direct")
+            .await
+            .unwrap()
+            .unwrap();
+        let scope = phoenix_core::work_scope::WorkScopeId::new();
+        let mut conversation =
+            crate::product_creation::product_creation_tests::published_conversation(
+                "stale-unowned-publication",
+                job.product_conversation_id.clone(),
+                scope,
+                destination.to_str().unwrap(),
+            );
+        conversation.archived = true;
+        let input = crate::product_creation::ProductCreationPublishInput {
+            request_id: "direct".into(),
+            claim: claim.clone(),
+            conversation,
+            authority_kind: phoenix_core::work_scope::AuthorityKind::Direct,
+            environment: phoenix_core::work_scope::EnvironmentContext::UnownedCwd {
+                cwd: destination.to_str().unwrap().into(),
+            },
+            git_publication: None,
+        };
+        assert!(!db
+            .publish_product_creation_inner_impl(
+                &input,
+                Some(destination.to_str().unwrap()),
+                true,
+                true
+            )
+            .await
+            .unwrap());
+        assert_eq!(db.test_product_creation_now(), Some(claim.lease_until));
+        let after_fence: (i64, i64, Option<String>) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE id='stale-unowned-publication'), (SELECT count(*) FROM work_scopes WHERE project_mapping_request_id='direct'), published_conversation_id FROM product_creation_jobs WHERE request_id='direct'").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(after_fence, (0, 0, None));
+        *db.product_creation_test_now.lock().unwrap() = None;
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=1 WHERE request_id='direct'").execute(db.pool()).await.unwrap();
+        assert!(!db
+            .publish_product_creation_inner(&input, Some(destination.to_str().unwrap()), true)
+            .await
+            .unwrap());
         let replacement = db
             .claim_project_product_creation(
                 "direct",
@@ -555,6 +664,31 @@ mod tests {
             .unwrap()
             .unwrap()
             .claim;
+        assert!(!db
+            .publish_product_creation_inner(&input, Some(destination.to_str().unwrap()), true)
+            .await
+            .unwrap());
+        let successor_input = crate::product_creation::ProductCreationPublishInput {
+            claim: replacement.clone(),
+            ..input
+        };
+        assert!(!db
+            .publish_product_creation_inner(
+                &successor_input,
+                Some(destination.to_str().unwrap()),
+                true
+            )
+            .await
+            .unwrap());
+        let partial: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE id='stale-unowned-publication'), (SELECT count(*) FROM work_scopes WHERE project_mapping_request_id='direct'), (SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id='direct')").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(partial, (0, 0, 0));
+        let current = db
+            .get_product_creation_job("direct")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(current.published_conversation_id.is_none());
+        assert!(destination.exists());
         assert!(db.unowned_verify("direct", &authority).await.is_ok());
         assert!(db
             .unowned_prepare(
