@@ -1335,12 +1335,6 @@ async fn disk_fault_live_actor_liveness() {
         release: Arc::clone(&release),
         kind,
     });
-    let llm_rel = Arc::clone(&release);
-    let llm_ent = Arc::clone(&entered);
-    tokio::spawn(async move {
-        llm_ent.notified().await;
-        llm_rel.notify_one();
-    });
 
     let tool_started = Arc::new(Notify::new());
     let tools = Arc::new(StubbornToolExecutor {
@@ -1348,6 +1342,9 @@ async fn disk_fault_live_actor_liveness() {
     });
     let fence = Arc::new(FatalLocalAuthorityFence::new());
     let (event_tx, event_rx) = mpsc::channel(32);
+    let (ack_tx, ack_rx) = mpsc::channel(8);
+    let (_conv_sender, ack_sender, cancel_rx) =
+        crate::runtime::cancellation_inbox::channel(event_tx.clone(), ack_tx);
     let (state_tx, mut state_rx) = watch::channel(ConvState::Idle);
 
     let runtime = ConversationRuntime::new(
@@ -1361,7 +1358,7 @@ async fn disk_fault_live_actor_liveness() {
         ),
         ConvState::Idle,
         DatabaseStorage::new(db.clone()),
-        llm,
+        Arc::clone(&llm),
         tools,
         Arc::new(BrowserSessionManager::default()),
         Arc::new(crate::tools::BashHandleRegistry::new()),
@@ -1372,32 +1369,77 @@ async fn disk_fault_live_actor_liveness() {
         event_tx.clone(),
         SseBroadcaster::new(128, 0),
     )
+    .with_cancellation_input_receiver(cancel_rx)
+    .with_acknowledged_event_receiver(ack_rx)
     .with_fatal_local_authority_fence(Arc::clone(&fence))
     .with_state_watcher(state_tx);
 
     let actor = tokio::spawn(runtime.run());
-    let _ = event_tx
-        .send(Event::UserMessage {
-            text: "turn under disk faults".into(),
-            llm_text: None,
-            images: vec![],
-            files: vec![],
-            message_id: "df-1".into(),
-            user_agent: None,
-            skill_invocation: None,
-        })
-        .await;
 
-    if matches!(kind, LlmScenarioKind::StubbornToolCall) {
-        let _ = phoenix_time::timer::timeout(Duration::from_secs(3), tool_started.notified()).await;
-        let _ = event_tx
-            .send(Event::UserCancel {
-                reason: None,
-                cause: CancelCause::UserRequested,
+    // Submit UserMessage via AcknowledgedEventRequest so we observe causal turn admission
+    // before ever accepting a subsequent Idle as a completed turn.
+    let (admit_tx, admit_rx) = oneshot::channel();
+    let (_retire_guard, retire_rx) = oneshot::channel();
+    ack_sender
+        .send(crate::runtime::AcknowledgedEventRequest {
+            event: Event::UserMessage {
+                text: "turn under disk faults".into(),
+                llm_text: None,
+                images: vec![],
+                files: vec![],
+                message_id: "df-1".into(),
+                user_agent: None,
+                skill_invocation: None,
+            },
+            acknowledgement: admit_tx,
+            retirement: retire_rx,
+        })
+        .await
+        .expect("send acknowledged UserMessage");
+
+    match phoenix_time::timer::timeout(Duration::from_secs(15), admit_rx).await {
+        Ok(Ok(Ok(_))) => {
+            // Turn was admitted into LlmRequesting; wait for the LLM request to enter (or actor
+            // to exit fatally / settle to Error during prompt load under disk faults) before
+            // releasing the gated LLM response.
+            let _ = phoenix_time::timer::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    () = entered.notified() => {}
+                    _ = state_rx.wait_for(|s| matches!(s, ConvState::Error { .. } | ConvState::Failed { .. })) => {}
+                }
             })
             .await;
-    } else {
-        phoenix_time::timer::sleep(Duration::from_millis(50)).await;
+            release.notify_one();
+            if matches!(kind, LlmScenarioKind::StubbornToolCall) {
+                let _ = phoenix_time::timer::timeout(Duration::from_secs(5), async {
+                    tokio::select! {
+                        () = tool_started.notified() => {}
+                        _ = state_rx.wait_for(|s| matches!(s, ConvState::Idle | ConvState::Error { .. } | ConvState::Failed { .. })) => {}
+                    }
+                })
+                .await;
+                let _ = event_tx
+                    .send(Event::UserCancel {
+                        reason: None,
+                        cause: CancelCause::UserRequested,
+                    })
+                    .await;
+            }
+        }
+        Ok(Ok(Err(e))) if is_injected_disk_io_error(&e) => {
+            // Admission itself failed cleanly under injected disk I/O error; verify actor stays
+            // Idle/healthy (not wedged) and shuts down cleanly.
+            emit("DISK_ACTOR_ADMIT_IO_ERR_CLEAN");
+        }
+        Ok(Ok(Err(e))) => {
+            panic!("unexpected non-I/O UserMessage admission rejection: {e}");
+        }
+        Ok(Err(_)) => {
+            // Actor exited during admission; verify it exited with FatalLocalAuthorityLoss below.
+        }
+        Err(_) => {
+            panic!("UserMessage admission hung under disk faults");
+        }
     }
 
     assert_liveness_or_fatal_exit(
