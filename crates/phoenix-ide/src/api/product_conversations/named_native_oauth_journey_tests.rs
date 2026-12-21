@@ -363,7 +363,11 @@ async fn owner_chat(state: &AppState, transcript: &str, text: &str) -> String {
                     if requested && matches!(state, crate::db::ConvState::Idle) {
                         break;
                     }
-                    requested |= matches!(state, crate::db::ConvState::LlmRequesting { .. });
+                    requested |= matches!(
+                        state,
+                        crate::db::ConvState::LlmRequesting { .. }
+                            | crate::db::ConvState::SeededLlmRequesting { .. }
+                    );
                 }
                 _ => {}
             }
@@ -769,7 +773,9 @@ async fn check_named_chat_journey(anchor: &Path) {
     .unwrap();
     db.update_conversation_state(
         &transcript,
-        &crate::db::ConvState::ContextExhausted { summary },
+        &crate::db::ConvState::ContextExhausted {
+            summary: summary.clone(),
+        },
     )
     .await
     .unwrap();
@@ -778,7 +784,7 @@ async fn check_named_chat_journey(anchor: &Path) {
             "automatic-continuation-{transcript}-fixture"
         ))
         .unwrap(),
-        format!("Continuation handoff after the pinned journey ({SENTINEL})."),
+        summary,
     );
     let (crate::db::ContinueOutcome::Created(successor), _) = db
         .continue_conversation_with_intent(&transcript, opening)
@@ -790,7 +796,16 @@ async fn check_named_chat_journey(anchor: &Path) {
     {
         use crate::runtime::SseEvent;
         let mut events = state.runtime.subscribe(&successor.id).await.unwrap();
-        state.runtime.resume_pending_continuations().await.unwrap();
+        let (status, retried) = send(
+            &state,
+            "POST",
+            &format!("/api/conversations/{transcript}/retry-continuation-opening"),
+            Some(OWNER),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{retried}");
+        assert_eq!(retried["status"], "already_exists");
         let outcome = phoenix_time::timer::timeout(Duration::from_secs(30), async {
             let mut requested = false;
             loop {
@@ -800,7 +815,11 @@ async fn check_named_chat_journey(anchor: &Path) {
                         if requested && matches!(state, crate::db::ConvState::Idle) {
                             break;
                         }
-                        requested |= matches!(state, crate::db::ConvState::LlmRequesting { .. });
+                        requested |= matches!(
+                            state,
+                            crate::db::ConvState::LlmRequesting { .. }
+                                | crate::db::ConvState::SeededLlmRequesting { .. }
+                        );
                     }
                     _ => {}
                 }
@@ -849,6 +868,20 @@ async fn check_named_chat_journey(anchor: &Path) {
     assert_eq!(resolved["product_conversation_id"], product.as_str());
     assert_eq!(resolved["writable_transcript_row_id"], successor.id);
     assert_eq!(resolved["history_url"], history);
+    let (status, rejected) = send(
+        &state,
+        "POST",
+        &format!("/api/conversations/{transcript}/chat"),
+        Some(OWNER),
+        Some(&json!({
+            "text": "Do not run on this retired head.",
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "expansion_policy": "literal_text",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(rejected["error_type"], "stale_head");
 
     // ---- owner-only history; generic access stays closed ---------------
     assert_eq!(
