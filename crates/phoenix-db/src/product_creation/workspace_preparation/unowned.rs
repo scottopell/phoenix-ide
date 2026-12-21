@@ -25,10 +25,11 @@ impl Database {
             WHERE j.request_id=?1 AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.claim_generation=?2 AND j.claim_worker_id=?3
               AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?7
               AND j.pin_exact_checkout_oid IS NULL AND j.pin_logical_base IS NULL AND j.pin_freshness IS NULL
+            AND j.staging_path IS NULL AND j.staging_repo_root IS NULL AND j.staging_exact_oid IS NULL
               AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=j.request_id)=2
-              AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=j.request_id)
+              AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=j.request_id OR (r.resource_identity=?5 AND r.status <> 'released'))
               AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=j.request_id)
-              AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=j.request_id)
+              AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=j.request_id OR a.resource_identity=?5)
               AND NOT EXISTS (SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=j.request_id OR w.destination=?5)
             ON CONFLICT DO NOTHING")
             .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(destination).bind(parent)
@@ -59,12 +60,13 @@ impl Database {
             JOIN product_creation_project_roots s ON s.request_id=j.request_id AND s.ordinal=1 AND s.kind='directory'
             WHERE j.request_id=?1 AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?10
             AND j.pin_exact_checkout_oid IS NULL AND j.pin_logical_base IS NULL AND j.pin_freshness IS NULL
+            AND j.staging_path IS NULL AND j.staging_repo_root IS NULL AND j.staging_exact_oid IS NULL
             AND g.resolved_path=?11 AND g.checkout_identity=?12 AND g.git_dir_identity=?13 AND g.common_dir_identity=?14
             AND s.resolved_path=?15 AND s.directory_identity=?16
             AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=j.request_id)=2
-            AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=j.request_id)
+            AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=j.request_id OR (r.resource_identity=?8 AND r.status <> 'released'))
             AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=j.request_id)
-            AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=j.request_id)
+            AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=j.request_id OR a.resource_identity=?8)
             AND NOT EXISTS (SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=j.request_id OR w.destination=?8))")
           .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(directory).bind(&links[0]).bind(&links[1])
           .bind(&facts.destination).bind(&facts.parent).bind(self.product_creation_fence_now())
@@ -86,14 +88,15 @@ impl Database {
         let row: (String,String,String,String,String,String,String,String) = sqlx::query_as(
           "SELECT u.destination,u.parent_identity,g.resolved_path,g.checkout_identity,g.git_dir_identity,g.common_dir_identity,s.resolved_path,s.directory_identity
            FROM project_unowned_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
-           JOIN product_creation_jobs j ON j.request_id=u.request_id AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.claim_generation=u.generation AND j.claim_worker_id=u.worker_id AND j.claim_token=u.claim_token
+           JOIN product_creation_jobs j ON j.request_id=u.request_id AND j.status='claimed' AND j.provisioning_stage='validate_intent'
            JOIN product_creation_project_roots g ON g.request_id=u.request_id AND g.ordinal=0 AND g.kind='git_checkout'
            JOIN product_creation_project_roots s ON s.request_id=u.request_id AND s.ordinal=1 AND s.kind='directory'
            WHERE u.request_id=?1 AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=u.request_id)=2
            AND j.pin_exact_checkout_oid IS NULL AND j.pin_logical_base IS NULL AND j.pin_freshness IS NULL
-           AND NOT EXISTS(SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id)
+            AND j.staging_path IS NULL AND j.staging_repo_root IS NULL AND j.staging_exact_oid IS NULL
+           AND NOT EXISTS(SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id OR (r.resource_identity=u.destination AND r.status <> 'released'))
            AND NOT EXISTS(SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=u.request_id)
-           AND NOT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=u.request_id)
+           AND NOT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=u.request_id OR a.resource_identity=u.destination)
            AND NOT EXISTS(SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=u.request_id OR w.destination=u.destination)")
           .bind(request).fetch_one(&self.pool).await?;
         Ok(Evidence {
@@ -299,10 +302,12 @@ mod tests {
         db.accept_unowned_project_for_qualification("direct", "p", &intent, Some(&capture))
             .await
             .unwrap();
-        assert!(db
-            .accept_project_member("direct", "p", &intent, None)
-            .await
-            .is_err());
+        assert!(matches!(
+            db.accept_project_member("direct", "p", &intent, None)
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
         let claim = db
             .claim_project_product_creation(
                 "direct",
@@ -336,8 +341,44 @@ mod tests {
             generation: uncertain.generation,
             lease_until: uncertain.lease_until,
         };
+        db.accept_unowned_project_for_qualification("other", "p", &intent, Some(&capture))
+            .await
+            .unwrap();
+        let other = db
+            .claim_project_product_creation(
+                "other",
+                "other-worker",
+                "other-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .claim;
+        let occupied_destination = parent.join("occupied");
+        assert!(db
+            .reserve_product_creation_resource(
+                "other-reservation",
+                "other",
+                &other,
+                "repository",
+                occupied_destination.to_str().unwrap(),
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap());
         let uncertain_destination = parent.join("uncertain");
         let authority = ExternalCompositionParent::observe(&parent).unwrap();
+        assert!(!db
+            .unowned_admit(
+                "uncertain",
+                &uncertain,
+                occupied_destination.to_str().unwrap(),
+                &authority.identity
+            )
+            .await
+            .unwrap());
         assert!(!db
             .unowned_admit(
                 "uncertain",
@@ -353,6 +394,17 @@ mod tests {
                 &uncertain,
                 uncertain_destination.to_str().unwrap(),
                 &authority.identity
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .reserve_product_creation_resource(
+                "other-collision",
+                "other",
+                &other,
+                "repository",
+                uncertain_destination.to_str().unwrap(),
+                phoenix_time::utc_now()
             )
             .await
             .unwrap());
@@ -374,6 +426,10 @@ mod tests {
             .await
             .unwrap());
         assert!(db.unowned_verify("uncertain", &authority).await.is_err());
+        assert!(!db
+            .record_product_creation_staging("uncertain", &uncertain, "staging", "repo", "oid")
+            .await
+            .unwrap());
         let uncertain_facts = db.unowned_facts("uncertain").await.unwrap();
         let (uncertain_directory, uncertain_links) = compose_workspace_links(
             &uncertain_destination,
@@ -480,7 +536,34 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+        assert!(!db
+            .record_product_creation_staging("direct", &claim, "staging", "repo", "oid")
+            .await
+            .unwrap());
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=1 WHERE request_id='direct'").execute(db.pool()).await.unwrap();
+        let replacement = db
+            .claim_project_product_creation(
+                "direct",
+                "new-worker",
+                "new-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .claim;
+        assert!(db.unowned_verify("direct", &authority).await.is_ok());
+        assert!(db
+            .unowned_prepare(
+                "direct",
+                &replacement,
+                parent.join("settled-retry").to_str().unwrap(),
+                &authority
+            )
+            .await
+            .is_err());
+        assert!(!parent.join("settled-retry").exists());
         assert!(db
             .unowned_prepare(
                 "direct",

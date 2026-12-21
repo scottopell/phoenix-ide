@@ -1529,11 +1529,6 @@ impl Database {
         capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
         direct: bool,
     ) -> DbResult<ProductCreationAcceptOutcome> {
-        if !direct && intent.workspace != ProductCreationWorkspace::ManagedWorktree {
-            return Err(DbError::ProductCreationIntentInvalid(
-                "Project direct checkout composition is not supported".into(),
-            ));
-        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
             let owner: Option<(String, String)> = sqlx::query_as(
@@ -1544,9 +1539,11 @@ impl Database {
             .await?;
             tx.rollback().await?;
             return Ok(
-                if owner.as_ref().is_some_and(|(owner, policy)| {
-                    owner == project_id && policy == if direct { "direct" } else { "managed" }
-                }) && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
+                if (direct || intent.workspace == ProductCreationWorkspace::ManagedWorktree)
+                    && owner.as_ref().is_some_and(|(owner, policy)| {
+                        owner == project_id && policy == if direct { "direct" } else { "managed" }
+                    })
+                    && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
                     && job.intent.matches_retry(intent)
                 {
                     ProductCreationAcceptOutcome::Replayed(job)
@@ -1556,6 +1553,11 @@ impl Database {
             );
         }
         normalize_product_creation_intent(intent)?;
+        if !direct && intent.workspace != ProductCreationWorkspace::ManagedWorktree {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Project direct checkout composition is not supported".into(),
+            ));
+        }
         let roots = capture
             .ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?
             .roots();
@@ -2031,8 +2033,8 @@ impl Database {
                 "invalid Project root start".into(),
             ));
         }
-        let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions WHERE resource_identity = ?1)")
-            .bind(path).fetch_one(&mut *tx).await?;
+        let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions WHERE resource_identity = ?1) OR EXISTS(SELECT 1 FROM project_unowned_preparations WHERE destination = ?1 OR request_id = ?2)")
+            .bind(path).bind(request_id).fetch_one(&mut *tx).await?;
         if occupied {
             return Err(DbError::Serialization(
                 "Project destination has an unresolved effect".into(),
@@ -2722,7 +2724,8 @@ impl Database {
                  updated_at_unix_micros = ?4
              WHERE request_id = ?5 AND status = 'claimed' AND claim_generation = ?6
                AND claim_worker_id = ?7 AND claim_token = ?8
-               AND claim_lease_until_unix_micros > ?9",
+               AND claim_lease_until_unix_micros > ?9
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)",
         )
         .bind(staging_path)
         .bind(repo_root)
@@ -3156,6 +3159,7 @@ impl Database {
                AND j.claim_worker_id = ?4 AND j.claim_token = ?5
                AND j.claim_lease_until_unix_micros > ?7
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?1 OR a.resource_identity = r.resource_identity)
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = ?1 OR u.destination = r.resource_identity)
                AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations other WHERE other.id <> r.id AND other.resource_identity = r.resource_identity AND other.status <> 'released')
              ON CONFLICT DO NOTHING",
         )
@@ -3260,7 +3264,7 @@ impl Database {
                WHERE EXISTS (
                    SELECT 1 FROM product_creation_jobs j
                    WHERE j.request_id = ?2 AND j.status = 'claimed'
-                     AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id)
+                     AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id OR u.destination = ?5)
                      AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2 OR a.resource_identity = ?5)
                      AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?2 OR r.resource_identity = ?5)
                      AND j.claim_generation = ?3 AND j.claim_worker_id = ?7 AND j.claim_token = ?8
