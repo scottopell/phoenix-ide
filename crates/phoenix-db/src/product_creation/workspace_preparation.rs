@@ -1012,6 +1012,21 @@ impl Database {
             .await
     }
 
+    #[cfg(unix)]
+    pub async fn verify_published_direct_project_workspace(
+        &self,
+        request_id: &str,
+    ) -> DbResult<String> {
+        let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND git_policy='direct')")
+            .bind(request_id).fetch_one(&self.pool).await?;
+        if !direct {
+            return Err(DbError::Serialization(
+                "not a direct Project request".into(),
+            ));
+        }
+        self.verify_project_workspace(request_id, None, 2).await
+    }
+
     #[cfg(feature = "test-support")]
     pub async fn verify_published_project_workspace_for_qualification(
         &self,

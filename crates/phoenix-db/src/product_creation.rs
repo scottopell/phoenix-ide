@@ -2868,6 +2868,65 @@ impl Database {
         }))
     }
 
+    #[cfg(unix)]
+    pub async fn claim_direct_project_delivery(
+        &self,
+        request_id: &str,
+        worker_id: &str,
+        token: &str,
+        lease_duration: chrono::Duration,
+    ) -> DbResult<Option<ClaimedProductCreationJob>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now_micros = self.product_creation_fence_now();
+        let lease_until = now_micros
+            + lease_duration
+                .num_microseconds()
+                .ok_or_else(|| DbError::Serialization("invalid delivery lease".into()))?;
+        let generation: Option<i64> = crate::list_write::query_scalar(
+            "UPDATE product_creation_jobs SET claim_generation = claim_generation + 1,
+                 claim_worker_id = ?1, claim_token = ?2, claim_lease_until_unix_micros = ?3,
+                 updated_at_unix_micros = ?4
+             WHERE request_id = ?5 AND status = 'delivery_pending'
+               AND provisioning_stage = 'bootstrap_initial_turn'
+               AND EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id AND p.git_policy = 'direct')
+               AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b
+                           WHERE b.request_id = product_creation_jobs.request_id)
+               AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= ?4)
+               AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= ?4)
+             RETURNING claim_generation",
+        )
+        .bind(worker_id)
+        .bind(token)
+        .bind(lease_until)
+        .bind(now_micros)
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(generation) = generation else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        tx.commit().await?;
+        let job = self
+            .load_product_creation_job(request_id)
+            .await?
+            .ok_or_else(|| {
+                DbError::Serialization("claimed Project delivery job missing".to_string())
+            })?;
+        if job.claim_generation != generation {
+            return Ok(None);
+        }
+        Ok(Some(ClaimedProductCreationJob {
+            claim: ProductCreationClaim {
+                worker_id: worker_id.to_string(),
+                token: token.to_string(),
+                generation,
+                lease_until: unix_micros_to_datetime(lease_until)?,
+            },
+            job,
+        }))
+    }
+
     #[cfg(all(unix, feature = "test-support"))]
     pub async fn claim_project_delivery_for_qualification(
         &self,

@@ -283,6 +283,24 @@ impl Database {
         }
         Ok(())
     }
+    pub async fn prepare_or_read_direct_project_workspace(
+        &self,
+        claimed: &ClaimedProductCreationJob,
+    ) -> DbResult<String> {
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM project_unowned_preparations WHERE request_id=?1)",
+        )
+        .bind(&claimed.job.request_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if admitted {
+            self.read_prepared_project_workspace(&claimed.job.request_id, &claimed.claim)
+                .await
+        } else {
+            self.prepare_direct_project_workspace(claimed).await
+        }
+    }
+
     pub async fn prepare_direct_project_workspace(
         &self,
         claimed: &ClaimedProductCreationJob,
