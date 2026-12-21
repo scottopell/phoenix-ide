@@ -166,6 +166,7 @@ impl Custody {
     fn authority(self: &Arc<Self>) -> ExternalCompositionParent {
         ExternalCompositionParent {
             path: self.paths[2].clone(),
+            identity: self.identities[3].clone(),
             fixture: Some(Arc::clone(self)),
         }
     }
@@ -362,4 +363,227 @@ fn controlled_apfs_direct_composition_revalidates_under_custody() {
         std::fs::read(shared.join("through-composition")).unwrap(),
         b"shared"
     );
+}
+
+#[tokio::test]
+async fn controlled_apfs_unowned_preparation_survives_database_reopen() {
+    use super::direct_qualification::git;
+    use crate::product_creation::{
+        ProductCreationIntent, ProductCreationOrigin, ProductCreationWorkspace,
+    };
+    use phoenix_core::llm_language::LlmLanguage;
+    let custody = Custody::create().unwrap();
+    let checkout = &custody.paths[0];
+    let shared = &custody.paths[1];
+    let parent = &custody.paths[2];
+    git(checkout, &["init", "-q"]);
+    std::fs::write(checkout.join("existing"), b"keep").unwrap();
+    git(checkout, &["add", "existing"]);
+    git(
+        checkout,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ],
+    );
+    let status = git(
+        checkout,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    );
+    let inventory = git(checkout, &["worktree", "list", "--porcelain"]);
+    let identity = crate::project_root_observation::checkout_identity(checkout).unwrap();
+    std::fs::write(shared.join("existing"), b"shared-before").unwrap();
+    let db_path = custody.common.join("test.db");
+    let mut db = crate::Database::open_migrated_for_test(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    db.external_composition_parent = Some(custody.authority());
+    sqlx::query("INSERT INTO named_projects (id,name,created_at_us) VALUES ('p','Project',0)")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO named_project_roots (project_id,ordinal,kind,location) VALUES ('p',0,'git_checkout',?1),('p',1,'directory',?2)")
+        .bind(checkout.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+    let project = db.get_project_blueprint("p").await.unwrap().unwrap();
+    let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
+    let intent = ProductCreationIntent {
+        access_plan: None,
+        origin: ProductCreationOrigin::UserApi,
+        cwd: checkout.to_string_lossy().into_owned(),
+        objective: "inspect".into(),
+        model: Some("gpt-5".into()),
+        effort: None,
+        images: vec![],
+        llm_language: LlmLanguage::Caveman,
+        workspace: ProductCreationWorkspace::UseThisCheckout,
+    };
+    assert!(db
+        .accept_project_member("ordinary", "p", &intent, Some(&capture))
+        .await
+        .is_err());
+    db.accept_unowned_project_for_qualification("direct", "p", &intent, Some(&capture))
+        .await
+        .unwrap();
+    let claim = db
+        .claim_project_product_creation(
+            "direct",
+            "worker",
+            "token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .claim;
+    let destination = parent.join("workspace");
+    db.prepare_unowned_project_for_qualification("direct", &claim, destination.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(db
+        .get_product_creation_resource_reservations("direct")
+        .await
+        .unwrap()
+        .is_empty());
+    let root_starts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM product_creation_project_root_starts WHERE request_id='direct'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(root_starts, 0);
+    db.pool().close().await;
+    drop(db);
+    let mut reopened = crate::Database::open_migrated_for_test(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(reopened
+        .verify_unowned_project_for_qualification("direct")
+        .await
+        .is_err());
+    reopened.external_composition_parent = Some(custody.authority());
+    let verified_destination = reopened
+        .verify_unowned_project_for_qualification("direct")
+        .await
+        .unwrap();
+    assert_eq!(verified_destination, destination.to_str().unwrap());
+    let verified_destination = std::path::Path::new(&verified_destination);
+    assert_eq!(
+        std::fs::read(verified_destination.join("0-direct/existing")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        std::fs::read(verified_destination.join("1-shared/existing")).unwrap(),
+        b"shared-before"
+    );
+    std::fs::write(
+        verified_destination.join("1-shared/after-reopen"),
+        b"shared-after-reopen",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(shared.join("after-reopen")).unwrap(),
+        b"shared-after-reopen"
+    );
+    assert_eq!(
+        reopened
+            .verify_project_workspace("direct", Some(&claim), 0)
+            .await
+            .unwrap(),
+        destination.to_str().unwrap()
+    );
+    let mut stale = claim.clone();
+    stale.token = "not-the-claim".into();
+    assert!(reopened
+        .verify_project_workspace("direct", Some(&stale), 0)
+        .await
+        .is_err());
+    for (select, update) in [
+        ("SELECT parent_identity FROM project_unowned_preparations WHERE request_id='direct'", "UPDATE project_unowned_preparations SET parent_identity=?1 WHERE request_id='direct'"),
+        ("SELECT directory_identity FROM project_unowned_preparations WHERE request_id='direct'", "UPDATE project_unowned_preparations SET directory_identity=?1 WHERE request_id='direct'"),
+        ("SELECT checkout_link_identity FROM project_unowned_preparations WHERE request_id='direct'", "UPDATE project_unowned_preparations SET checkout_link_identity=?1 WHERE request_id='direct'"),
+        ("SELECT shared_link_identity FROM project_unowned_preparations WHERE request_id='direct'", "UPDATE project_unowned_preparations SET shared_link_identity=?1 WHERE request_id='direct'"),
+        ("SELECT checkout_identity FROM product_creation_project_roots WHERE request_id='direct' AND ordinal=0", "UPDATE product_creation_project_roots SET checkout_identity=?1 WHERE request_id='direct' AND ordinal=0"),
+        ("SELECT directory_identity FROM product_creation_project_roots WHERE request_id='direct' AND ordinal=1", "UPDATE product_creation_project_roots SET directory_identity=?1 WHERE request_id='direct' AND ordinal=1"),
+    ] {
+        let original: String = sqlx::query_scalar(select).fetch_one(reopened.pool()).await.unwrap();
+        assert!(sqlx::query(update).bind("invalid-persisted-identity").execute(reopened.pool()).await.is_err());
+        let after: String = sqlx::query_scalar(select).fetch_one(reopened.pool()).await.unwrap();
+        assert_eq!(after, original);
+        assert!(reopened.verify_unowned_project_for_qualification("direct").await.is_ok());
+    }
+    let saved_workspace = parent.join("workspace-reopen-saved");
+    std::fs::rename(&destination, &saved_workspace).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    assert!(reopened
+        .verify_unowned_project_for_qualification("direct")
+        .await
+        .is_err());
+    std::fs::remove_dir(&destination).unwrap();
+    std::fs::rename(saved_workspace, &destination).unwrap();
+    assert!(reopened
+        .verify_unowned_project_for_qualification("direct")
+        .await
+        .is_ok());
+    let saved_link = destination.join("0-direct-reopen-saved");
+    std::fs::rename(destination.join("0-direct"), &saved_link).unwrap();
+    std::os::unix::fs::symlink(shared, destination.join("0-direct")).unwrap();
+    assert!(reopened
+        .verify_unowned_project_for_qualification("direct")
+        .await
+        .is_err());
+    std::fs::remove_file(destination.join("0-direct")).unwrap();
+    std::fs::rename(saved_link, destination.join("0-direct")).unwrap();
+    assert!(reopened
+        .verify_unowned_project_for_qualification("direct")
+        .await
+        .is_ok());
+    for path in [checkout, shared, parent] {
+        let saved = path.with_extension("reopen-saved");
+        std::fs::rename(path, &saved).unwrap();
+        std::fs::create_dir(path).unwrap();
+        reopened.external_composition_parent = Some(custody.authority());
+        assert!(reopened
+            .verify_unowned_project_for_qualification("direct")
+            .await
+            .is_err());
+        std::fs::remove_dir(path).unwrap();
+        std::fs::rename(saved, path).unwrap();
+        reopened.external_composition_parent = Some(custody.authority());
+        assert_eq!(
+            reopened
+                .verify_unowned_project_for_qualification("direct")
+                .await
+                .unwrap(),
+            destination.to_str().unwrap()
+        );
+    }
+    assert_eq!(
+        git(
+            checkout,
+            &["status", "--porcelain=v1", "--untracked-files=all"]
+        ),
+        status
+    );
+    assert_eq!(
+        git(checkout, &["worktree", "list", "--porcelain"]),
+        inventory
+    );
+    assert_eq!(
+        crate::project_root_observation::checkout_identity(checkout).unwrap(),
+        identity
+    );
+    assert!(!checkout.join(".phoenix").exists());
+    assert!(!shared.join(".phoenix").exists());
+    assert!(reopened
+        .get_product_creation_resource_reservations("direct")
+        .await
+        .unwrap()
+        .is_empty());
 }

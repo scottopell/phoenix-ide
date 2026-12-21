@@ -160,7 +160,7 @@ impl ParentKind {
 #[derive(Clone, Debug)]
 pub(crate) struct ExternalCompositionParent {
     path: std::path::PathBuf,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     identity: String,
     #[cfg(all(test, target_os = "macos"))]
     fixture: Option<std::sync::Arc<mac_fixture_authority::Custody>>,
@@ -180,7 +180,7 @@ impl ExternalCompositionParent {
         }
         Ok(Self {
             path: path.to_owned(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
             identity,
             #[cfg(all(test, target_os = "macos"))]
             fixture: None,
@@ -935,7 +935,10 @@ impl Database {
         if mode != 2 && claim.is_none() {
             return Err(DbError::Serialization("missing claim".into()));
         }
-        #[cfg(all(target_os = "linux", feature = "test-support"))]
+        #[cfg(any(
+            all(target_os = "linux", feature = "test-support"),
+            all(test, target_os = "macos")
+        ))]
         {
             let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND git_policy='direct')")
                 .bind(request_id).fetch_one(&self.pool).await?;
@@ -1658,5 +1661,8 @@ mod tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod direct_qualification;
 
-#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[cfg(any(
+    all(target_os = "linux", feature = "test-support"),
+    all(test, target_os = "macos")
+))]
 mod unowned;
