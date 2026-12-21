@@ -279,7 +279,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO named_projects (id,name,created_at,updated_at) VALUES ('p','Project',0,0)",
+            "INSERT INTO named_projects (id,name,created_at_us) VALUES ('p','Project',0)",
         )
         .execute(db.pool())
         .await
