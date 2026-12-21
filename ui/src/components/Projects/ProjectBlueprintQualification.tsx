@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ConfirmDialog } from '../ConfirmDialog';
 import {
@@ -202,17 +202,38 @@ function preferPublished(a: ProjectMember, b: ProjectMember): ProjectMember {
   return a.status === 'published' && b.status !== 'published' ? a : b;
 }
 
-function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false }: { projectId: string; direct: boolean; hasGit: boolean; recoveryOnly?: boolean }) {
+function mergeMembers(known: ProjectMember[], incoming: ProjectMember[]): ProjectMember[] {
+  const merged = [...known];
+  const seenIds = new Set<string>();
+  const seenRequests = new Set<string>();
+  for (const member of incoming) {
+    if (seenIds.has(member.id) || seenRequests.has(member.requestId)) throw new Error('Inconsistent Project member inventory.');
+    seenIds.add(member.id);
+    seenRequests.add(member.requestId);
+    const index = merged.findIndex(existing => existing.id === member.id || existing.requestId === member.requestId);
+    if (index < 0) merged.push(member);
+    else {
+      const existing = merged[index];
+      if (!existing || !sameMemberCapture(existing, member)) throw new Error('Inconsistent Project member inventory.');
+      merged[index] = preferPublished(existing, member);
+    }
+  }
+  return merged;
+}
+
+function ProjectMemberRequests({ projectId, direct, hasGit, knownMembers, recoveryOnly = false }: { projectId: string; direct: boolean; hasGit: boolean; knownMembers: MutableRefObject<ProjectMember[]>; recoveryOnly?: boolean }) {
   const [submission, setSubmission] = useState<MemberSubmission>(() => loadMemberAttempt(projectId));
   const [workspace, setWorkspace] = useState<ProjectWorkspace>(() => {
     const stored = loadMemberAttempt(projectId);
     return stored.kind === 'uncertain' ? stored.attempt.workspace : 'managed_worktree';
   });
   const [result, setResult] = useState<{ kind: 'loading' } | { kind: 'loaded'; members: ProjectMember[] } | { kind: 'error'; message: string }>({ kind: 'loading' });
-  const [inventoryIncomplete, setInventoryIncomplete] = useState(false);
+  const [inventoryState, setInventoryState] = useState<'complete' | 'loading' | 'incomplete'>('complete');
   const mounted = useRef(false);
   const inFlight = useRef(false);
   const listGeneration = useRef(0);
+  const initialInventory = useRef<Promise<void>>(Promise.resolve());
+  const recovering = useRef(submission.kind === 'uncertain');
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -220,18 +241,30 @@ function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false
   useEffect(() => {
     const controller = new AbortController();
     const generation = ++listGeneration.current;
-    void listProjectMembers(projectId, controller.signal).then(({ members }) => {
-      if (!controller.signal.aborted && generation === listGeneration.current) setResult({ kind: 'loaded', members });
+    let timedOut = false;
+    const timeout = recovering.current ? window.setTimeout(() => { timedOut = true; controller.abort(); }, 5000) : undefined;
+    initialInventory.current = listProjectMembers(projectId, controller.signal).then(({ members }) => {
+      if (!controller.signal.aborted && generation === listGeneration.current) {
+        const merged = mergeMembers(knownMembers.current, members);
+        const complete = knownMembers.current.every(known => members.some(member => sameMemberCapture(known, member)));
+        knownMembers.current = merged;
+        setResult({ kind: 'loaded', members: merged });
+        setInventoryState(complete ? 'complete' : 'incomplete');
+      }
     }).catch(error => {
-      if (!controller.signal.aborted && generation === listGeneration.current) setResult({ kind: 'error', message: error instanceof Error ? error.message : 'Unable to read Project member requests.' });
-    });
-    return () => controller.abort();
+      if ((!controller.signal.aborted || timedOut) && generation === listGeneration.current) {
+        setResult({ kind: 'error', message: timedOut ? 'Project member inventory timed out.' : error instanceof Error ? error.message : 'Unable to read Project member requests.' });
+      }
+    }).finally(() => { if (timeout !== undefined) window.clearTimeout(timeout); });
+    return () => { if (timeout !== undefined) window.clearTimeout(timeout); controller.abort(); };
   }, [projectId]);
 
   async function submit() {
     if ((result.kind !== 'loaded' && submission.kind !== 'uncertain') || inFlight.current || submission.kind === 'submitting' || submission.kind === 'storage-error') return;
     const retry = submission.kind === 'uncertain';
-    const attempt: MemberAttempt = retry ? submission.attempt : { projectId, requestId: crypto.randomUUID(), workspace };
+    const attempt: MemberAttempt = retry ? submission.attempt : {
+      projectId, requestId: crypto.randomUUID(), workspace: direct && hasGit ? workspace : 'managed_worktree',
+    };
     try {
       sessionStorage.setItem(memberAttemptKey(projectId), JSON.stringify(attempt));
     } catch {
@@ -242,34 +275,39 @@ function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false
     setSubmission({ kind: 'submitting', attempt });
     try {
       const accepted = await requestProjectMember(attempt.projectId, attempt.requestId, attempt.workspace);
+      await initialInventory.current;
       if (!mounted.current) return;
+      let retained: ProjectMember[];
+      try {
+        retained = mergeMembers(knownMembers.current, [accepted]);
+      } catch {
+        throw new Error('Inconsistent Project member receipt.');
+      }
       sessionStorage.removeItem(memberAttemptKey(projectId));
       const generation = ++listGeneration.current;
-      setInventoryIncomplete(true);
-      setResult(current => {
-        const members = current.kind === 'loaded' ? current.members : [];
-        const previous = members.find(member => sameMemberCapture(member, accepted));
-        return { kind: 'loaded', members: [...members.filter(member => member.id !== accepted.id), previous ? preferPublished(previous, accepted) : accepted] };
-      });
+      knownMembers.current = retained;
+      setInventoryState('loading');
+      setResult({ kind: 'loaded', members: retained });
       void listProjectMembers(projectId).then(({ members }) => {
         if (mounted.current && generation === listGeneration.current) {
-          const listed = members.find(member => member.id === accepted.id);
-          if (listed && !sameMemberCapture(listed, accepted)) throw new Error('Inconsistent Project member inventory.');
-          setResult(current => {
-            const previous = current.kind === 'loaded' ? current.members.find(member => sameMemberCapture(member, accepted)) : undefined;
-            const retained = previous ? preferPublished(accepted, previous) : accepted;
-            const latest = listed ? preferPublished(retained, listed) : retained;
-            return { kind: 'loaded', members: [...members.filter(member => member.id !== accepted.id), latest] };
-          });
-          setInventoryIncomplete(false);
+          const merged = mergeMembers(knownMembers.current, members);
+          const complete = knownMembers.current.every(known => members.some(member => sameMemberCapture(known, member)));
+          knownMembers.current = merged;
+          setResult({ kind: 'loaded', members: merged });
+          setInventoryState(complete ? 'complete' : 'incomplete');
         }
       }).catch(() => { /* The receipt remains available without the inventory. */ });
+      setWorkspace('managed_worktree');
       setSubmission({ kind: 'idle' });
     } catch (error) {
+      await initialInventory.current;
       if (!mounted.current) return;
-      if (error instanceof ProjectMemberRejection) {
+      if (error instanceof ProjectMemberRejection && knownMembers.current.some(member => member.requestId === attempt.requestId)) {
+        setSubmission({ kind: 'uncertain', attempt, message: 'Inconsistent Project member rejection. The outcome is uncertain; retry the same request.' });
+      } else if (error instanceof ProjectMemberRejection) {
         try {
           sessionStorage.removeItem(memberAttemptKey(projectId));
+          setWorkspace('managed_worktree');
           setSubmission({ kind: 'rejected', message: error.message });
         } catch {
           setSubmission({ kind: 'storage-error' });
@@ -301,7 +339,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false
       {result.kind === 'error' && <p role="alert" className="new-conv-error">{result.message}</p>}
       {(submission.kind === 'uncertain' || submission.kind === 'rejected') && <p role="alert" className="new-conv-error">{submission.message}</p>}
       {submission.kind === 'storage-error' && <p role="alert" className="new-conv-error">Unable to preserve the request identity in this tab. No new request can be started.</p>}
-      {inventoryIncomplete && <p role="status">Full member inventory is unavailable or loading; the accepted receipt is shown.</p>}
+      {inventoryState !== 'complete' && <p role="status">Full member inventory is unavailable or loading; the accepted receipt is shown.{inventoryState === 'incomplete' && ' Refresh complete.'}</p>}
       {result.kind === 'loaded' && result.members.length > 0 && (
         <ul aria-label="Accepted Project member requests">
           {result.members.map(member => (
@@ -329,6 +367,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false
 function SavedProjectBlueprint({ id, direct, onArchived }: { id: string; direct: boolean; onArchived: () => void }) {
   const [archive, setArchive] = useState<{ kind: 'confirm' | 'pending' } | { kind: 'error'; message: string } | null>(null);
   const [editing, setEditing] = useState(false);
+  const knownMembers = useRef<ProjectMember[]>([]);
   const [result, setResult] = useState<{ kind: 'loading' } | { kind: 'saved'; blueprint: ProjectBlueprint } | { kind: 'error'; message: string }>({ kind: 'loading' });
   useEffect(() => {
     const controller = new AbortController();
@@ -344,7 +383,7 @@ function SavedProjectBlueprint({ id, direct, onArchived }: { id: string; direct:
     const stored = loadMemberAttempt(id);
     return <>
       <p role="alert" className="new-conv-error">{result.message}</p>
-      {stored.kind !== 'idle' && <ProjectMemberRequests key={id} projectId={id} direct={direct} hasGit recoveryOnly />}
+      {stored.kind !== 'idle' && <ProjectMemberRequests key={id} projectId={id} direct={direct} hasGit knownMembers={knownMembers} recoveryOnly />}
     </>;
   }
   const { blueprint } = result;
@@ -381,7 +420,7 @@ function SavedProjectBlueprint({ id, direct, onArchived }: { id: string; direct:
             ))}
           </ol>
           <button type="button" className="btn-secondary" onClick={() => setEditing(true)}>Edit Project blueprint</button>
-          <ProjectMemberRequests key={id} projectId={id} direct={direct} hasGit={blueprint.roots.some(root => root.kind === 'git_checkout')} />
+          <ProjectMemberRequests key={id} projectId={id} direct={direct} hasGit={blueprint.roots.some(root => root.kind === 'git_checkout')} knownMembers={knownMembers} />
           <button type="button" className="btn-secondary" onClick={() => setArchive({ kind: 'confirm' })}>Archive Project blueprint</button>
           {archive && <ConfirmDialog
             visible
