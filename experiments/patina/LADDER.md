@@ -77,3 +77,19 @@ Ran two separate Phoenix instances across Patina's multi-machine fault engine (`
 | `--faults net` (`net-chunk-max=64`, `net-reset-permille=35`) | active TCP chunking, resets, delays, connection refusals | 30 seeds | **30/30 ok** |
 | `--faults net,partition,clock,pause` | **15 partitions** (2 isolate, 4 one-way, 9 split; 12 cutting traffic), **1,714 pauses** (913s), **clock skews up to 1,911 ms** | 30 seeds | **30/30 ok** |
 | `--faults kill,clock` (`crash-gap-ms=300..1200`, `max-boots=4`) | **5 live `peer-b` SIGKILLs & restarts**, **clock skews up to 1,893 ms** | 30 seeds | **30/30 ok** |
+
+## Rung 6 (Experimental Perf): SQLite pool starvation & write-lock amplification
+
+Exercised `phoenix-db`'s real 10-connection SQLite pool (`MAX_CONNECTIONS = 10`, WAL, `synchronous=NORMAL`, `busy_timeout=5s`) under concurrent message writers (`add_message_with_seq` + `append_steering_entry`), UI/scanner readers (`get_messages` + `list_conversations` + FTS5 `retrieve`), concurrent `Fts5Retriever::reconcile()`, and a high-priority Stop-write latency probe (`update_conversation_state`). Used **`ephyra::target(...)`** inside `ephyra-patina`'s `check_joint` loop (160 evaluations across 4 workers; updated to target guest-measured `stop_max_ms + write_max_ms` rather than host `wall_ms` to avoid virtual-clock inversion) to actively evolve the worst-case contention workload, then captured zero-noise 4-bucket profiles via `patina inspect profile`.
+
+**Key findings:**
+- **Zero `SQLITE_BUSY` exhaustion across all 160 Ephyra evaluations** — `busy_timeout=5s` + WAL held without failing requests.
+- **Ephyra evolved contention monotonically** from `778 ms` (random warmup) → `842 ms` → **`1,002 ms`** (`12` writers, `10` readers, `2` reconcilers, `16 KiB` messages, `6` writes/worker, `seed=4607`).
+- **348× Stop-write latency amplification & 5.1s write-lock cliff under slow I/O:** Under `fs-delay-permille=200` (3,630 delayed I/O ops, simulated in 950 ms wall = 10.96× virtual speedup), Stop-write max latency jumped from `3.44 ms` to **`1,196.63 ms`** and `add_message_with_seq` hit **`5,111.45 ms`** (right at the 5s `busy_timeout` ceiling), driven by `clock_nanosleep` busy-retry backoffs (`32.7s` cumulative thread wait) and `futex` pool-slot waits (`49.2s` cumulative) as readers, reconcilers, and foreground writes contend on the shared 10-slot pool.
+
+| Run (`patina inspect profile`) | Virtual time (wall) | Stop max | Write max | Syscalls | `fsync` | `futex` | Read / Write | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| Low (`2w/1r/0rec`, `512 B`, `0‰` delay) | `64.4 ms` (`721 ms`) | `3.44 ms` | `5.13 ms` | 23,451 | 5 | 5,405 | 5.1 / 0.9 MiB | 134.2 MiB |
+| Heavy (`14w/10r/3rec`, `8 KiB`, `150‰` delay) | `6.720 s` (`690 ms`) | `136.92 ms` | `4,236.42 ms` | 103,296 | 57 | 18,911 | 31.5 / 12.8 MiB | 134.2 MiB |
+| Ephyra worst (`12w/10r/2rec`, `16 KiB`, `0‰`) | `271.2 ms` (`1,109 ms`) | `14.76 ms` | `168.79 ms` | 111,063 | 34 | 22,587 | 51.4 / 14.9 MiB | 134.2 MiB |
+| Ephyra worst (`12w/10r/2rec`, `16 KiB`, `200‰`) | `10.408 s` (`950 ms`) | **`1,196.63 ms`** | **`5,111.45 ms`** | 111,011 | **85** | 19,411 | 42.8 / 17.1 MiB | 138.3 MiB |
