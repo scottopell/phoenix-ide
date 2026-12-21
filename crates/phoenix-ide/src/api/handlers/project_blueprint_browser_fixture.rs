@@ -85,8 +85,61 @@ const EDIT_TEXT: &str = "Edit the managed Project fixture file.";
 const EDIT_TOOL_ID: &str = "project-qualification-managed-edit";
 
 #[cfg(unix)]
-#[derive(Default)]
-struct ProjectEditLlm(std::sync::atomic::AtomicUsize);
+#[derive(Clone, Copy)]
+enum FixtureEdit {
+    Managed,
+    #[cfg(target_os = "linux")]
+    Shared,
+}
+
+#[cfg(unix)]
+impl FixtureEdit {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Managed => EDIT_TEXT,
+            #[cfg(target_os = "linux")]
+            Self::Shared => "Edit the shared Project fixture sentinel.",
+        }
+    }
+    fn tool_id(self) -> &'static str {
+        match self {
+            Self::Managed => EDIT_TOOL_ID,
+            #[cfg(target_os = "linux")]
+            Self::Shared => "project-qualification-shared-edit",
+        }
+    }
+    fn path(self) -> &'static str {
+        match self {
+            Self::Managed => "0-managed/keep",
+            #[cfg(target_os = "linux")]
+            Self::Shared => "1-shared/qualification-runtime-patch",
+        }
+    }
+    fn before(self) -> &'static str {
+        match self {
+            Self::Managed => "git-content",
+            #[cfg(target_os = "linux")]
+            Self::Shared => "shared-runtime-patch-before",
+        }
+    }
+    fn after(self) -> &'static str {
+        match self {
+            Self::Managed => "git-content-edited",
+            #[cfg(target_os = "linux")]
+            Self::Shared => "shared-runtime-patch-after",
+        }
+    }
+    fn reply(self) -> &'static str {
+        match self {
+            Self::Managed => "Managed fixture edit complete.",
+            #[cfg(target_os = "linux")]
+            Self::Shared => "Shared fixture edit complete.",
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ProjectEditLlm(std::sync::atomic::AtomicUsize, FixtureEdit);
 
 #[cfg(unix)]
 #[async_trait::async_trait]
@@ -97,27 +150,29 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
         use phoenix_core::domain::llm_types::{ContentBlock, Usage};
         use std::sync::atomic::Ordering;
-        assert!(request.messages.iter().any(|message| message
-            .content
+        assert!(request
+            .messages
             .iter()
-            .any(|block| matches!(block, ContentBlock::Text { text } if text == EDIT_TEXT))));
+            .any(|message| message.content.iter().any(
+                |block| matches!(block, ContentBlock::Text { text } if text == self.1.text())
+            )));
         let round = self.0.fetch_add(1, Ordering::SeqCst);
         let (content, end_turn) = match round {
             0 => (
                 vec![ContentBlock::ToolUse {
-                    id: EDIT_TOOL_ID.into(),
+                    id: self.1.tool_id().into(),
                     name: "patch".into(),
-                    input: json!({"path":"0-managed/keep", "patches":[{"operation":"replace", "oldText":"git-content", "newText":"git-content-edited"}]}),
+                    input: json!({"path":self.1.path(), "patches":[{"operation":"replace", "oldText":self.1.before(), "newText":self.1.after()}]}),
                 }],
                 false,
             ),
             1 => {
                 assert!(request.messages.iter().any(|message| message.content.iter().any(
-                    |block| matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == EDIT_TOOL_ID)
+                    |block| matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == self.1.tool_id())
                 )), "provider did not receive the successful patch result");
                 (
                     vec![ContentBlock::Text {
-                        text: "Managed fixture edit complete.".into(),
+                        text: self.1.reply().into(),
                     }],
                     true,
                 )
@@ -1153,12 +1208,33 @@ async fn edit_published_member(
     Path((project_id, request_id)): Path<(String, String)>,
     axum::Extension(tasks): axum::Extension<EditTasks>,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
+    run_fixture_edit(state, project_id, request_id, tasks, FixtureEdit::Managed).await
+}
+
+#[cfg(target_os = "linux")]
+async fn edit_shared_published_member(
+    State(state): State<AppState>,
+    Path((project_id, request_id)): Path<(String, String)>,
+    axum::Extension(tasks): axum::Extension<EditTasks>,
+) -> Result<Json<serde_json::Value>, FixtureError> {
+    run_fixture_edit(state, project_id, request_id, tasks, FixtureEdit::Shared).await
+}
+
+#[cfg(unix)]
+async fn run_fixture_edit(
+    state: AppState,
+    project_id: String,
+    request_id: String,
+    tasks: EditTasks,
+    edit: FixtureEdit,
+) -> Result<Json<serde_json::Value>, FixtureError> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let uncertain = tasks.uncertain.clone();
     let phase_marker = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let worker_stage = phase_marker.clone();
     let task = tokio::spawn(async move {
-        let result = edit_published_member_owned(state, project_id, request_id, worker_stage).await;
+        let result =
+            edit_published_member_owned(state, project_id, request_id, worker_stage, edit).await;
         if result.is_err() {
             uncertain.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1315,6 +1391,7 @@ async fn edit_published_member_owned(
     project_id: String,
     request_id: String,
     phase_marker: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    edit: FixtureEdit,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
     use phoenix_core::domain::db_schema::{InputOrigin, MessageContent, MessageType};
     use phoenix_core::domain::llm_types::ContentBlock;
@@ -1334,7 +1411,8 @@ async fn edit_published_member_owned(
         .published_conversation_id
         .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "member not published"))?;
     phase_marker.store(1, std::sync::atomic::Ordering::SeqCst);
-    let provider = std::sync::Arc::new(ProjectEditLlm::default());
+    let provider =
+        std::sync::Arc::new(ProjectEditLlm(std::sync::atomic::AtomicUsize::new(0), edit));
     let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         state.db.clone(),
         provider.clone(),
@@ -1357,16 +1435,22 @@ async fn edit_published_member_owned(
         .map_err(|e| internal(&e))?
         .cwd;
     let cwd = std::path::Path::new(&cwd);
-    let link = cwd.join("0-managed");
-    let saved = cwd.join("0-managed-qualification-saved");
+    let (link_name, other_name) = match edit {
+        FixtureEdit::Managed => ("0-managed", "1-shared"),
+        #[cfg(target_os = "linux")]
+        FixtureEdit::Shared => ("1-shared", "0-managed"),
+    };
+    let link = cwd.join(link_name);
+    let saved = cwd.join(format!("{link_name}-qualification-saved"));
     let shared_before = std::fs::read(cwd.join("1-shared/keep")).map_err(|e| internal(&e))?;
-    let managed_before = std::fs::read(link.join("keep")).map_err(|e| internal(&e))?;
+    let managed_before = std::fs::read(cwd.join("0-managed/keep")).map_err(|e| internal(&e))?;
+    let target_before = std::fs::read(cwd.join(edit.path())).map_err(|e| internal(&e))?;
     let original_link = std::fs::read_link(&link).map_err(|e| internal(&e))?;
     phase_marker.store(2, std::sync::atomic::Ordering::SeqCst);
     let message_id = uuid::Uuid::new_v4().to_string();
     let entry = crate::state_machine::event::SteerEntry {
         origin: InputOrigin::UserApi,
-        text: EDIT_TEXT.into(),
+        text: edit.text().into(),
         llm_text: None,
         images: Vec::new(),
         files: Vec::new(),
@@ -1406,7 +1490,7 @@ async fn edit_published_member_owned(
         link: link.clone(),
         saved: saved.clone(),
     };
-    if let Err(error) = std::os::unix::fs::symlink("1-shared", &link) {
+    if let Err(error) = std::os::unix::fs::symlink(other_name, &link) {
         std::fs::rename(&saved, &link).map_err(|e| internal(&e))?;
         return Err(internal(&error));
     }
@@ -1470,7 +1554,8 @@ async fn edit_published_member_owned(
         .map_err(|e| internal(&e))?
             != serde_json::to_value(&before).map_err(|e| internal(&e))?
         || std::fs::read(cwd.join("1-shared/keep")).map_err(|e| internal(&e))? != shared_before
-        || std::fs::read(link.join("keep")).map_err(|e| internal(&e))? != managed_before
+        || std::fs::read(cwd.join("0-managed/keep")).map_err(|e| internal(&e))? != managed_before
+        || std::fs::read(cwd.join(edit.path())).map_err(|e| internal(&e))? != target_before
         || std::fs::read_link(&link).map_err(|e| internal(&e))? != original_link
         || state
             .db
@@ -1587,7 +1672,7 @@ async fn edit_published_member_owned(
         ));
     }
     phase_marker.store(13, std::sync::atomic::Ordering::SeqCst);
-    if !matches!(&appended[1].content, MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { id, name, input } if id == EDIT_TOOL_ID && name == "patch" && input["path"] == "0-managed/keep")))
+    if !matches!(&appended[1].content, MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { id, name, input } if id == edit.tool_id() && name == "patch" && input["path"] == edit.path())))
     {
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1601,7 +1686,7 @@ async fn edit_published_member_owned(
             "unexpected result",
         ));
     };
-    if result.tool_use_id != EDIT_TOOL_ID {
+    if result.tool_use_id != edit.tool_id() {
         return Err(fixture_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unexpected result identity",
@@ -1622,7 +1707,7 @@ async fn edit_published_member_owned(
         ));
     }
     Ok(Json(
-        json!({"runtimeId":runtime_id,"messageId":message_id,"toolUseId":EDIT_TOOL_ID,
+        json!({"runtimeId":runtime_id,"messageId":message_id,"toolUseId":edit.tool_id(),
         "toolMessageId":appended[2].message_id,"assistantMessageId":appended[3].message_id}),
     ))
 }
@@ -1951,7 +2036,13 @@ fn project_fixture_router(
     parent: std::path::PathBuf,
 ) -> axum::Router {
     let production = super::create_router(state.clone());
-    let test_routes = axum::Router::new()
+    let test_routes = axum::Router::new();
+    #[cfg(target_os = "linux")]
+    let test_routes = test_routes.route(
+        "/api/test/projects/blueprints/{id}/members/{request_id}/edit-shared",
+        post(edit_shared_published_member),
+    );
+    let test_routes = test_routes
         .route(
             "/api/test/projects/capability",
             get(|| async { Json(json!({"enabled": true, "direct": cfg!(target_os = "linux")})) }),
@@ -2638,6 +2729,14 @@ async fn assert_retained_direct(
             .await
             .unwrap(),
     );
+    assert_eq!(
+        std::fs::read(shared.join("qualification-runtime-patch")).unwrap(),
+        b"shared-runtime-patch-after"
+    );
+    assert_eq!(
+        std::fs::read(destination.join("1-shared/qualification-runtime-patch")).unwrap(),
+        b"shared-runtime-patch-after"
+    );
     std::fs::write(destination.join("0-direct/from-view"), "direct-view").unwrap();
     assert_eq!(
         std::fs::read_to_string(git.join("from-view")).unwrap(),
@@ -2746,6 +2845,12 @@ async fn project_blueprint_real_browser() {
         .unwrap()
         .success());
     std::fs::write(shared.join("keep"), "shared-content").unwrap();
+    #[cfg(target_os = "linux")]
+    std::fs::write(
+        shared.join("qualification-runtime-patch"),
+        "shared-runtime-patch-before",
+    )
+    .unwrap();
     std::fs::write(replacement.join("keep"), "replacement-content").unwrap();
     let source_identity_before = crate::project_root_observation::checkout_identity(&git).unwrap();
     let source_head = phoenix_core::git::test_command(&[])
@@ -3492,6 +3597,36 @@ async fn project_blueprint_real_browser() {
         std::fs::read(replacement.join("keep")).unwrap() == b"replacement-content",
         "replacement representative contents differ"
     );
+    #[cfg(target_os = "linux")]
+    {
+        let edit = &receipt["sharedEdit"];
+        assert_eq!(edit["runtimeId"], live_runtime);
+        assert_eq!(edit["toolUseId"], FixtureEdit::Shared.tool_id());
+        let messages = db.get_messages(live_runtime).await.unwrap();
+        let input = messages
+            .iter()
+            .position(|m| m.message_id == edit["messageId"].as_str().unwrap())
+            .unwrap();
+        let appended = &messages[input..];
+        assert_eq!(appended.len(), 4);
+        assert!(
+            matches!(&appended[1].content, phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+            if blocks.iter().any(|block| matches!(block, phoenix_core::domain::llm_types::ContentBlock::ToolUse { id, name, input }
+                if id == FixtureEdit::Shared.tool_id() && name == "patch" && input["path"] == FixtureEdit::Shared.path())))
+        );
+        assert_eq!(
+            appended[2].message_id,
+            edit["toolMessageId"].as_str().unwrap()
+        );
+        assert!(
+            matches!(&appended[2].content, phoenix_core::domain::db_schema::MessageContent::Tool(result)
+            if result.tool_use_id == FixtureEdit::Shared.tool_id() && !result.is_error && result.content().contains(FixtureEdit::Shared.after()))
+        );
+        assert_eq!(
+            appended[3].message_id,
+            edit["assistantMessageId"].as_str().unwrap()
+        );
+    }
     let edit = &receipt["managedEdit"];
     assert_eq!(edit["runtimeId"], second_runtime);
     assert_eq!(edit["toolUseId"], EDIT_TOOL_ID);
@@ -4521,8 +4656,14 @@ async fn project_blueprint_real_browser() {
         std::ffi::OsString::from("qualification-source-probe"),
     ];
     #[cfg(target_os = "linux")]
-    expected_shared
-        .extend(["direct-from-origin", "direct-from-view"].map(std::ffi::OsString::from));
+    expected_shared.extend(
+        [
+            "direct-from-origin",
+            "direct-from-view",
+            "qualification-runtime-patch",
+        ]
+        .map(std::ffi::OsString::from),
+    );
     expected_shared.sort();
     assert_eq!(
         shared_entries, expected_shared,

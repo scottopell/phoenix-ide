@@ -675,24 +675,13 @@ try {
     assert.fail(`the isolated fixture did not complete B’s file-tool turn (HTTP ${editResponse.status()})${safeError ? `: ${safeError}` : ''}`);
   }
   const managedEdit = await editResponse.json();
-  assert.equal(managedEdit.runtimeId, second.runtimeId);
-  for (const id of [managedEdit.messageId, managedEdit.toolMessageId, managedEdit.assistantMessageId]) {
-    assert.ok(typeof id === 'string' && id.trim());
-  }
-  assert.match(managedEdit.toolUseId, /^[a-zA-Z0-9_-]+$/);
   assert.ok(isDeepStrictEqual(await readRuntimeState(staleMemberView, first.runtimeId), siblingBeforeEdit),
     'B’s file-tool turn leaves A’s observed runtime state unchanged');
   const targetAfterEdit = await readRuntimeState(staleMemberView, second.runtimeId);
-  const initialMessages = targetBeforeEdit.messages;
-  assert.ok(isDeepStrictEqual(targetAfterEdit.messages.slice(0, initialMessages.length), initialMessages),
-    'B’s original objective and reply are an unchanged persisted prefix');
-  const added = targetAfterEdit.messages.slice(initialMessages.length);
-  assert.ok(isDeepStrictEqual(added.map(([, , role]) => role), ['user', 'agent', 'tool', 'agent']),
-    'B appends only the file-tool turn, not another initial exchange');
-  const [input, invocation, toolResult, reply] = added;
-  assert.ok(isDeepStrictEqual([input[0], toolResult[0], reply[0]],
-    [managedEdit.messageId, managedEdit.toolMessageId, managedEdit.assistantMessageId]),
-    'B’s persisted edit message IDs match the receipt');
+  const managedEditProof = assertPersistedEdit(targetBeforeEdit.messages, targetAfterEdit.messages, managedEdit, {
+    runtimeId: second.runtimeId, path: editPath, changed: 'git-content-edited',
+  });
+
   function parseEditMessage(content) {
     try {
       return JSON.parse(content);
@@ -700,21 +689,40 @@ try {
       assert.fail('persisted edit message content must be valid JSON');
     }
   }
-  const blocks = parseEditMessage(invocation[3]);
-  assert.ok(Array.isArray(blocks), 'the persisted tool invocation contains agent content blocks');
-  const uses = blocks.filter(block => block?.type === 'tool_use');
-  assert.equal(uses.length, 1, 'one real tool call was persisted');
-  assert.ok(uses[0].id === managedEdit.toolUseId, 'the persisted invocation matches the receipt tool use ID');
-  assert.ok(uses[0].name === 'patch', 'the persisted invocation uses patch');
-  assert.ok(uses[0].input?.path === editPath, 'the persisted invocation targets the managed file');
-  const result = parseEditMessage(toolResult[3]);
-  assert.ok(result?.tool_use_id === managedEdit.toolUseId, 'the persisted result matches the receipt tool use ID');
-  assert.ok(result.is_error === false, 'the persisted patch result is successful');
-  assert.ok(typeof result.content === 'string' && result.content.includes(editPath) && result.content.includes('git-content-edited'),
-    'the persisted result identifies the managed file and edited content');
-  assert.ok(added.every(([, sequence], index) => sequence > (index ? added[index - 1][1] : initialMessages.at(-1)[1])),
-    'the file-tool messages follow the initial exchange in persisted order');
-  assert.equal(new Set(targetAfterEdit.messages.map(([id]) => id)).size, targetAfterEdit.messages.length);
+
+  function assertPersistedEdit(initialMessages, messages, receipt, { runtimeId, path, changed }) {
+    assert.ok(receipt?.runtimeId === runtimeId, 'the edit receipt identifies the expected runtime');
+    for (const id of [receipt.messageId, receipt.toolMessageId, receipt.assistantMessageId]) {
+      assert.ok(typeof id === 'string' && id.trim(), 'the edit receipt contains every message identity');
+    }
+    assert.ok(typeof receipt.toolUseId === 'string' && /^[a-zA-Z0-9_-]+$/.test(receipt.toolUseId),
+      'the edit receipt contains a valid tool use identity');
+    assert.ok(isDeepStrictEqual(messages.slice(0, initialMessages.length), initialMessages),
+      'The original objective and reply are an unchanged persisted prefix');
+    const added = messages.slice(initialMessages.length);
+    assert.ok(isDeepStrictEqual(added.map(([, , role]) => role), ['user', 'agent', 'tool', 'agent']),
+      'The member appends only the file-tool turn, not another initial exchange');
+    const [input, invocation, toolResult, reply] = added;
+    assert.ok(isDeepStrictEqual([input[0], toolResult[0], reply[0]],
+      [receipt.messageId, receipt.toolMessageId, receipt.assistantMessageId]),
+      'The persisted edit message IDs match the receipt');
+    const blocks = parseEditMessage(invocation[3]);
+    assert.ok(Array.isArray(blocks), 'the persisted tool invocation contains agent content blocks');
+    const uses = blocks.filter(block => block?.type === 'tool_use');
+    assert.equal(uses.length, 1, 'one real tool call was persisted');
+    assert.ok(uses[0].id === receipt.toolUseId, 'the persisted invocation matches the receipt tool use ID');
+    assert.ok(uses[0].name === 'patch', 'the persisted invocation uses patch');
+    assert.ok(uses[0].input?.path === path, 'the persisted invocation targets the fixture file');
+    const result = parseEditMessage(toolResult[3]);
+    assert.ok(result?.tool_use_id === receipt.toolUseId, 'the persisted result matches the receipt tool use ID');
+    assert.ok(result.is_error === false, 'the persisted patch result is successful');
+    assert.ok(typeof result.content === 'string' && result.content.includes(path) && result.content.includes(changed),
+      'the persisted result identifies the fixture file and edited content');
+    assert.ok(added.every(([, sequence], index) => sequence > (index ? added[index - 1][1] : initialMessages.at(-1)[1])),
+      'the file-tool messages follow the initial exchange in persisted order');
+    assert.equal(new Set(messages.map(([id]) => id)).size, messages.length);
+    return { initialMessages, input, invocation, reply };
+  }
 
   function initialExchangeRows(messages) {
     const rows = messages.filter(([, , role]) => role === 'user' || role === 'agent');
@@ -730,16 +738,23 @@ try {
       'the transcript renders exactly the expected message identities in persisted order');
   }
 
-  async function assertVisibleManagedEdit(tab) {
+  function assertVisibleManagedEdit(tab) {
+    return assertVisibleEdit(tab, managedEdit, managedEditProof, {
+      path: editPath, changed: 'git-content-edited',
+      prompt: 'Edit the managed Project fixture file.', replyText: 'Managed fixture edit complete.',
+    });
+  }
+
+  async function assertVisibleEdit(tab, receipt, { initialMessages, input, invocation, reply }, { path, changed, prompt, replyText }) {
     const transcript = tab.getByTestId('product-conversation-transcript');
-    const userRow = transcript.locator(`.message.user[id=${JSON.stringify(`message-${managedEdit.messageId}`)}]`);
-    const finalRow = transcript.locator(`.assistant-message[data-message-id=${JSON.stringify(managedEdit.assistantMessageId)}]`);
-    await userRow.getByText('Edit the managed Project fixture file.', { exact: true }).waitFor();
-    await finalRow.getByText('Managed fixture edit complete.', { exact: true }).waitFor();
+    const userRow = transcript.locator(`.message.user[id=${JSON.stringify(`message-${receipt.messageId}`)}]`);
+    const finalRow = transcript.locator(`.assistant-message[data-message-id=${JSON.stringify(receipt.assistantMessageId)}]`);
+    await userRow.getByText(prompt, { exact: true }).waitFor();
+    await finalRow.getByText(replyText, { exact: true }).waitFor();
     assert.ok(Number(await userRow.getAttribute('data-sequence-id')) === input[1]
       && Number(await finalRow.getAttribute('data-sequence-id')) === reply[1],
       'the rendered edit prompt and final reply retain their persisted sequences');
-    const toolSelector = `[data-tool-id="${managedEdit.toolUseId}"]`;
+    const toolSelector = `[data-tool-id="${receipt.toolUseId}"]`;
     const ownerSelector = `[data-message-id=${JSON.stringify(invocation[0])}][data-sequence-id="${invocation[1]}"]`;
     const full = transcript.locator(`.assistant-message${ownerSelector} .tool-block${toolSelector}`);
     const compact = transcript.locator(`.compact-tool-card${ownerSelector}${toolSelector}`)
@@ -751,12 +766,12 @@ try {
     await assertVisibleMessageOrder(transcript, [...initialExchangeRows(initialMessages), input, invocation, reply]);
     const toolOrder = await userRow.or(full).or(finalRow).evaluateAll(elements => elements
       .map(element => element.classList.contains('tool-block') ? 'patch' : element.id));
-    assert.ok(isDeepStrictEqual(toolOrder, [`message-${managedEdit.messageId}`, 'patch', `message-${managedEdit.assistantMessageId}`]),
+    assert.ok(isDeepStrictEqual(toolOrder, [`message-${receipt.messageId}`, 'patch', `message-${receipt.assistantMessageId}`]),
       'the single expanded patch owned by the persisted invocation appears between the edit prompt and final reply');
     const output = full.locator('.tool-block-output');
     await output.waitFor();
-    assert.ok((await output.innerText()).includes(editPath), 'the visible patch result names the managed file');
-    assert.ok((await output.innerText()).includes('git-content-edited'), 'the visible patch result shows the changed content');
+    assert.ok((await output.innerText()).includes(path), 'the visible patch result names the fixture file');
+    assert.ok((await output.innerText()).includes(changed), 'the visible patch result shows the changed content');
   }
 
   const editedView = await openCanonicalMember(second, secondExchange.canonicalRoute);
@@ -985,6 +1000,7 @@ try {
   await liveReopened.close();
 
   let directReceipt = {};
+  let sharedEdit;
   if (process.platform === 'linux') {
     const composer = await openRetainedProject([livePublished]);
     const managedChoice = workspaceRadio(composer, 'Managed worktree');
@@ -1253,14 +1269,43 @@ try {
 
     const directView = await openRetainedProject(retainedMembers);
     const directLink = await publishedLink(memberRegion(directView), directPublished);
-    const { reopened: directReopened } = await openPublishedInitialExchange(directView, directLink, {
+    const { reopened: directReopened, canonicalRoute: directRoute } = await openPublishedInitialExchange(directView, directLink, {
       ...directPublished, runtimeId: directRuntimeId,
     });
     assert.ok(isDeepStrictEqual((await readRuntimeState(directReopened, directRuntimeId)).messages, directHistoryBeforeReopen),
       'the direct member preserves its exact persisted history after server reopen');
     await directReopened.close();
+    const sharedPatch = {
+      runtimeId: liveRuntimeId,
+      path: '1-shared/qualification-runtime-patch',
+      changed: 'shared-runtime-patch-after',
+      prompt: 'Edit the shared Project fixture sentinel.',
+      replyText: 'Shared fixture edit complete.',
+    };
+    const sharedResponse = await context.request.post(`${liveMemberPath}/${live.requestId}/edit-shared`, {
+      headers: { Authorization: `Bearer ${password}` }, maxRedirects: 0, timeout: 420000,
+    });
+    assert.equal(sharedResponse.status(), 200, 'the isolated shared patch fixture completes');
+    const receipt = await sharedResponse.json().catch(() => null);
+    const editedShared = await openCanonicalMember({ published: livePublished, runtimeId: liveRuntimeId }, managedAfter.canonicalRoute);
+    const { messages: sharedHistory } = await readRuntimeState(editedShared, liveRuntimeId);
+    const sharedProof = assertPersistedEdit(liveHistoryBeforeReopen, sharedHistory, receipt, sharedPatch);
+    assert.ok(isDeepStrictEqual(await readInitialExchange(editedShared, live.requestId, { exactlyTwoMessages: false }), liveInitialExchange),
+      'the shared patch leaves the original managed exchange visible');
+    await assertVisibleEdit(editedShared, receipt, sharedProof, sharedPatch);
+    await editedShared.close();
+    sharedEdit = {
+      runtimeId: receipt.runtimeId, messageId: receipt.messageId, toolUseId: receipt.toolUseId,
+      toolMessageId: receipt.toolMessageId, assistantMessageId: receipt.assistantMessageId,
+    };
+
+    const freshDirect = await openCanonicalMember({ published: directPublished, runtimeId: directRuntimeId }, directRoute);
+    await readInitialExchange(freshDirect, direct.requestId);
+    assert.ok(isDeepStrictEqual((await readRuntimeState(freshDirect, directRuntimeId)).messages, directHistoryBeforeReopen),
+      'the retained direct sibling preserves its exact persisted history across the shared patch');
+    await freshDirect.close();
     assert.ok(isDeepStrictEqual(memberCreationPosts, directCreationPostsAtCut),
-      'direct member server reopen and readback did not resubmit creation');
+      'server reopen, shared patch, and readback did not resubmit creation');
     assert.equal(retainedPosts.length, 7, 'retained member reopen and readback did not resubmit creation');
     directReceipt = { directRequestId: direct.requestId, directMemberId: direct.id, directRuntimeId };
   }
@@ -1272,6 +1317,7 @@ try {
     liveProjectId, liveRequestId: live.requestId, liveMemberId: live.id, liveRuntimeId,
     ...directReceipt,
     managedEdit,
+    ...(sharedEdit ? { sharedEdit } : {}),
     slug: second.published.slug, runtimeId: second.runtimeId,
     messageId: secondExchange.messageId, assistantMessageId: secondExchange.assistantMessageId,
     userSequence: secondExchange.userSequence, assistantSequence: secondExchange.assistantSequence,
