@@ -1635,3 +1635,6 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod direct_qualification;
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+mod unowned;

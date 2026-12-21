@@ -1201,6 +1201,11 @@ const MIGRATIONS: &[Migration] = &[
                CREATE TRIGGER project_workspace_parent_kind_immutable BEFORE UPDATE OF parent_kind ON project_workspace_preparations WHEN NEW.parent_kind IS NOT OLD.parent_kind BEGIN SELECT RAISE(ABORT, 'workspace parent authority is immutable'); END;",
     },
 
+    Migration {
+        version: 224,
+        name: "project_unowned_preparation",
+        sql: include_str!("migrations/project_unowned_preparation.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17790,6 +17795,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (224, "project_unowned_preparation"),
         (223, "project_workspace_parent_authority"),
         (222, "mcp_oauth_refresh_target"),
         (221, "project_workspace_finalization"),

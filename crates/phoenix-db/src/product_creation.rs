@@ -1500,6 +1500,35 @@ impl Database {
         intent: &ProductCreationIntent,
         capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
     ) -> DbResult<ProductCreationAcceptOutcome> {
+        self.accept_project_member_inner(request_id, project_id, intent, capture, false)
+            .await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    pub async fn accept_unowned_project_for_qualification(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        intent: &ProductCreationIntent,
+        capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
+    ) -> DbResult<ProductCreationAcceptOutcome> {
+        if intent.workspace != ProductCreationWorkspace::UseThisCheckout {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "direct checkout required".into(),
+            ));
+        }
+        self.accept_project_member_inner(request_id, project_id, intent, capture, true)
+            .await
+    }
+
+    async fn accept_project_member_inner(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        intent: &ProductCreationIntent,
+        capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
+        direct: bool,
+    ) -> DbResult<ProductCreationAcceptOutcome> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
             let owner: Option<String> = sqlx::query_scalar(
@@ -1521,7 +1550,7 @@ impl Database {
             );
         }
         normalize_product_creation_intent(intent)?;
-        if intent.workspace != ProductCreationWorkspace::ManagedWorktree {
+        if !direct && intent.workspace != ProductCreationWorkspace::ManagedWorktree {
             return Err(DbError::ProductCreationIntentInvalid(
                 "Project direct checkout composition is not supported".into(),
             ));
@@ -1572,8 +1601,8 @@ impl Database {
                 "Project request identity conflict".into(),
             ));
         }
-        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, 'managed')")
-            .bind(request_id).bind(project_id).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, ?3)")
+            .bind(request_id).bind(project_id).bind(if direct { "direct" } else { "managed" }).execute(&mut *tx).await?;
         for (ordinal, (kind, location, resolved, identity, directory_identity)) in
             roots.iter().enumerate()
         {
@@ -1833,6 +1862,7 @@ impl Database {
                  retry_at_unix_micros = NULL, updated_at_unix_micros = ?1
              WHERE request_id = ?5
                AND EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) = ?6
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
                AND (
@@ -2131,7 +2161,8 @@ impl Database {
                AND claim_lease_until_unix_micros > ?5
                AND pin_exact_checkout_oid IS NULL
                AND pin_logical_base IS NULL
-               AND pin_freshness IS NULL",
+               AND pin_freshness IS NULL
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)",
         )
         .bind(request_id)
         .bind(exact_checkout_oid)
@@ -2176,6 +2207,7 @@ impl Database {
                AND claim_generation = ?4 AND claim_worker_id = ?5 AND claim_token = ?6
                AND claim_lease_until_unix_micros > ?2
                AND stage_updated_at_unix_micros <= ?2
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND (provisioning_stage = ?1 OR
                     (provisioning_stage = ?7 AND
                      ?1 NOT IN ('bootstrap_initial_turn', 'finalize_publication')))",
@@ -2231,7 +2263,8 @@ impl Database {
              WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                AND claim_worker_id = ?3 AND claim_token = ?4
                AND claim_lease_until_unix_micros > ?5
-                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+                   AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
         .bind(request_id)
@@ -2253,7 +2286,8 @@ impl Database {
                  WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                    AND claim_worker_id = ?3 AND claim_token = ?6
                    AND claim_lease_until_unix_micros > ?5
-                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+                   AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
             )
             .bind(request_id)
@@ -2276,6 +2310,7 @@ impl Database {
                AND claim_worker_id = ?3 AND claim_token = ?7
                AND claim_lease_until_unix_micros > ?6
                AND attempt_count = ?8 AND attempt_count < ?9
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
@@ -2437,6 +2472,7 @@ impl Database {
              WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                AND claim_worker_id = ?3 AND claim_token = ?6
                AND claim_lease_until_unix_micros > ?5
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
@@ -2508,6 +2544,7 @@ impl Database {
              WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
                AND claim_worker_id = ?3 AND claim_token = ?4
                AND claim_lease_until_unix_micros > ?5
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND provisioning_stage = 'commit_metadata'
                AND stage_updated_at_unix_micros <= ?5",
@@ -3223,6 +3260,7 @@ impl Database {
                WHERE EXISTS (
                    SELECT 1 FROM product_creation_jobs j
                    WHERE j.request_id = ?2 AND j.status = 'claimed'
+                     AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id)
                      AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2 OR a.resource_identity = ?5)
                      AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?2 OR r.resource_identity = ?5)
                      AND j.claim_generation = ?3 AND j.claim_worker_id = ?7 AND j.claim_token = ?8
@@ -3411,6 +3449,7 @@ impl Database {
                  published_product_id = NULL, published_conversation_id = NULL,
                  deletion_requested_at_unix_micros = NULL, updated_at_unix_micros = ?2
              WHERE request_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND (status IN ('accepted', 'claimed', 'retry_scheduled')
                     OR (status = 'delivery_pending' AND EXISTS (
@@ -3459,6 +3498,7 @@ impl Database {
         let job: Option<i64> = sqlx::query_scalar(
             "SELECT claim_generation FROM product_creation_jobs
              WHERE request_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND published_product_id IS NULL AND published_conversation_id IS NULL",
@@ -3479,6 +3519,7 @@ impl Database {
                  last_error = NULL, cancelled_at_unix_micros = NULL,
                  deletion_requested_at_unix_micros = ?2, updated_at_unix_micros = ?2
              WHERE request_id = ?1 AND claim_generation = ?3
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND published_product_id IS NULL AND published_conversation_id IS NULL",
@@ -3557,6 +3598,7 @@ impl Database {
                  cleanup_lease_until_unix_micros = ?3
              WHERE request_id = ?4 AND claim_generation = ?5
                AND (cleanup_lease_until_unix_micros IS NULL OR cleanup_lease_until_unix_micros <= ?6)
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)",
         )
         .bind(worker_id)
@@ -3696,6 +3738,7 @@ impl Database {
              WHERE request_id = ?1 AND status = ?2 AND claim_generation = ?3
                AND cleanup_worker_id = ?4 AND cleanup_token = ?5
                AND cleanup_lease_until_unix_micros > ?6
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
@@ -3884,7 +3927,8 @@ impl Database {
                         END AS deadline
                  FROM product_creation_jobs
                  WHERE status IN ('cancelling', 'deletion_pending')
-                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+                   AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                    AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
              )",
         )

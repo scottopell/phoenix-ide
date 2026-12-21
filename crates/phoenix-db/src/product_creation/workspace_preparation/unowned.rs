@@ -1,0 +1,350 @@
+use super::*;
+
+struct Evidence {
+    destination: String,
+    parent: String,
+    targets: [std::path::PathBuf; 2],
+    checkout: crate::project_root_observation::CheckoutIdentity,
+    shared: String,
+}
+
+impl Database {
+    async fn unowned_admit(
+        &self,
+        request: &str,
+        claim: &ProductCreationClaim,
+        destination: &str,
+        parent: &str,
+    ) -> DbResult<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let changed = sqlx::query("INSERT INTO project_unowned_preparations (request_id,destination,parent_identity,generation,worker_id,claim_token)
+            SELECT j.request_id,?5,?6,?2,?3,?4 FROM product_creation_jobs j
+            JOIN product_creation_projects p ON p.request_id=j.request_id AND p.git_policy='direct'
+            JOIN product_creation_project_roots g ON g.request_id=j.request_id AND g.ordinal=0 AND g.kind='git_checkout'
+            JOIN product_creation_project_roots s ON s.request_id=j.request_id AND s.ordinal=1 AND s.kind='directory'
+            WHERE j.request_id=?1 AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.claim_generation=?2 AND j.claim_worker_id=?3
+              AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?7
+              AND j.pin_exact_checkout_oid IS NULL AND j.pin_logical_base IS NULL AND j.pin_freshness IS NULL
+              AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=j.request_id)=2
+              AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=j.request_id)
+              AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=j.request_id)
+              AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=j.request_id)
+              AND NOT EXISTS (SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=j.request_id OR w.destination=?5)
+            ON CONFLICT DO NOTHING")
+            .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(destination).bind(parent)
+            .bind(self.product_creation_fence_now()).execute(&mut *tx).await?.rows_affected();
+        let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id=?1 AND status='claimed' AND claim_generation=?2 AND claim_worker_id=?3 AND claim_token=?4 AND claim_lease_until_unix_micros>?5)")
+            .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(self.product_creation_fence_now()).fetch_one(&mut *tx).await?;
+        if changed != 1 || !live {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn unowned_settle(
+        &self,
+        request: &str,
+        claim: &ProductCreationClaim,
+        facts: &Evidence,
+        directory: &str,
+        links: &[String; 2],
+    ) -> DbResult<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let changed = sqlx::query("UPDATE project_unowned_preparations SET directory_identity=?5,checkout_link_identity=?6,shared_link_identity=?7
+          WHERE request_id=?1 AND generation=?2 AND worker_id=?3 AND claim_token=?4 AND directory_identity IS NULL AND destination=?8 AND parent_identity=?9
+          AND EXISTS (SELECT 1 FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id=j.request_id AND p.git_policy='direct'
+            JOIN product_creation_project_roots g ON g.request_id=j.request_id AND g.ordinal=0 AND g.kind='git_checkout'
+            JOIN product_creation_project_roots s ON s.request_id=j.request_id AND s.ordinal=1 AND s.kind='directory'
+            WHERE j.request_id=?1 AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?10
+            AND j.pin_exact_checkout_oid IS NULL AND j.pin_logical_base IS NULL AND j.pin_freshness IS NULL
+            AND g.resolved_path=?11 AND g.checkout_identity=?12 AND g.git_dir_identity=?13 AND g.common_dir_identity=?14
+            AND s.resolved_path=?15 AND s.directory_identity=?16
+            AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=j.request_id)=2
+            AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=j.request_id)
+            AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=j.request_id)
+            AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=j.request_id)
+            AND NOT EXISTS (SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=j.request_id OR w.destination=?8))")
+          .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(directory).bind(&links[0]).bind(&links[1])
+          .bind(&facts.destination).bind(&facts.parent).bind(self.product_creation_fence_now())
+          .bind(facts.targets[0].to_string_lossy().as_ref()).bind(&facts.checkout.checkout).bind(&facts.checkout.git_dir).bind(&facts.checkout.common_dir)
+          .bind(facts.targets[1].to_string_lossy().as_ref()).bind(&facts.shared).execute(&mut *tx).await?.rows_affected();
+        let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id=?1 AND status='claimed' AND claim_generation=?2 AND claim_worker_id=?3 AND claim_token=?4 AND claim_lease_until_unix_micros>?5)")
+          .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(self.product_creation_fence_now()).fetch_one(&mut *tx).await?;
+        if changed != 1 || !live {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+}
+
+impl Database {
+    async fn unowned_facts(&self, request: &str) -> DbResult<Evidence> {
+        let row: (String,String,String,String,String,String,String,String) = sqlx::query_as(
+          "SELECT u.destination,u.parent_identity,g.resolved_path,g.checkout_identity,g.git_dir_identity,g.common_dir_identity,s.resolved_path,s.directory_identity
+           FROM project_unowned_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
+           JOIN product_creation_jobs j ON j.request_id=u.request_id AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.claim_generation=u.generation AND j.claim_worker_id=u.worker_id AND j.claim_token=u.claim_token AND j.claim_lease_until_unix_micros>?2
+           JOIN product_creation_project_roots g ON g.request_id=u.request_id AND g.ordinal=0 AND g.kind='git_checkout'
+           JOIN product_creation_project_roots s ON s.request_id=u.request_id AND s.ordinal=1 AND s.kind='directory'
+           WHERE u.request_id=?1 AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id=u.request_id)=2
+           AND NOT EXISTS(SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id)")
+          .bind(request).bind(self.product_creation_fence_now()).fetch_one(&self.pool).await?;
+        Ok(Evidence {
+            destination: row.0,
+            parent: row.1,
+            targets: [row.2.into(), row.6.into()],
+            checkout: crate::project_root_observation::CheckoutIdentity {
+                checkout: row.3,
+                git_dir: row.4,
+                common_dir: row.5,
+            },
+            shared: row.7,
+        })
+    }
+
+    async fn unowned_verify(
+        &self,
+        request: &str,
+        authority: &ExternalCompositionParent,
+    ) -> DbResult<String> {
+        let facts = self.unowned_facts(request).await?;
+        let (directory, first, second): (String,String,String) = sqlx::query_as("SELECT directory_identity,checkout_link_identity,shared_link_identity FROM project_unowned_preparations WHERE request_id=?1 AND directory_identity IS NOT NULL")
+          .bind(request).fetch_one(&self.pool).await?;
+        crate::project_root_observation::verify_checkout_identity(
+            &facts.targets[0],
+            &facts.checkout,
+        )
+        .map_err(DbError::Serialization)?;
+        verify_workspace_paths_named(
+            std::path::Path::new(&facts.destination),
+            &facts.parent,
+            &facts.checkout.checkout,
+            facts.targets[0]
+                .to_str()
+                .ok_or_else(|| DbError::Serialization("non UTF-8 root".into()))?,
+            ParentKind::External,
+            Some(authority),
+            &directory,
+            &facts.targets,
+            &[facts.checkout.checkout.clone(), facts.shared.clone()],
+            &[first, second],
+            ["0-direct", "1-shared"],
+        )?;
+        Ok(facts.destination)
+    }
+
+    async fn unowned_prepare(
+        &self,
+        request: &str,
+        claim: &ProductCreationClaim,
+        destination: &str,
+        authority: &ExternalCompositionParent,
+    ) -> DbResult<()> {
+        if !self
+            .unowned_admit(request, claim, destination, &authority.identity)
+            .await?
+        {
+            return Err(DbError::Serialization(
+                "claim lost or preparation already admitted; preserve destination".into(),
+            ));
+        }
+        let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs j JOIN project_unowned_preparations u ON u.request_id=j.request_id WHERE j.request_id=?1 AND j.status='claimed' AND j.provisioning_stage='validate_intent' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?5 AND u.generation=?2 AND u.worker_id=?3 AND u.claim_token=?4 AND u.directory_identity IS NULL)")
+            .bind(request).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(self.product_creation_fence_now()).fetch_one(&self.pool).await?;
+        if !live {
+            return Err(DbError::Serialization(
+                "claim lost; preserve destination".into(),
+            ));
+        }
+        let facts = self.unowned_facts(request).await?;
+        crate::project_root_observation::verify_checkout_identity(
+            &facts.targets[0],
+            &facts.checkout,
+        )
+        .map_err(DbError::Serialization)?;
+        let (directory, links) = compose_workspace_links(
+            std::path::Path::new(&facts.destination),
+            &facts.targets,
+            &[facts.checkout.checkout.clone(), facts.shared.clone()],
+            &facts.parent,
+            facts.targets[0]
+                .to_str()
+                .ok_or_else(|| DbError::Serialization("non UTF-8 root".into()))?,
+            &facts.checkout.checkout,
+            ParentKind::External,
+            Some(authority),
+            ["0-direct", "1-shared"],
+        )?;
+        crate::project_root_observation::verify_checkout_identity(
+            &facts.targets[0],
+            &facts.checkout,
+        )
+        .map_err(DbError::Serialization)?;
+        verify_workspace_paths_named(
+            std::path::Path::new(&facts.destination),
+            &facts.parent,
+            &facts.checkout.checkout,
+            facts.targets[0]
+                .to_str()
+                .ok_or_else(|| DbError::Serialization("non UTF-8 root".into()))?,
+            ParentKind::External,
+            Some(authority),
+            &directory,
+            &facts.targets,
+            &[facts.checkout.checkout.clone(), facts.shared.clone()],
+            &links,
+            ["0-direct", "1-shared"],
+        )?;
+        if !self
+            .unowned_settle(request, claim, &facts, &directory, &links)
+            .await?
+        {
+            return Err(DbError::Serialization(
+                "claim lost; preserve destination".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub async fn prepare_unowned_project_for_qualification(
+        &self,
+        request: &str,
+        claim: &ProductCreationClaim,
+        destination: &str,
+    ) -> DbResult<()> {
+        let authority = self.external_composition_parent.as_ref().ok_or_else(|| {
+            DbError::Serialization("external parent authority unavailable".into())
+        })?;
+        self.unowned_prepare(request, claim, destination, authority)
+            .await
+    }
+
+    pub async fn verify_unowned_project_for_qualification(
+        &self,
+        request: &str,
+    ) -> DbResult<String> {
+        let authority = self.external_composition_parent.as_ref().ok_or_else(|| {
+            DbError::Serialization("external parent authority unavailable".into())
+        })?;
+        self.unowned_verify(request, authority).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn unowned_member_preparation_survives_database_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let checkout = root.join("checkout");
+        let shared = root.join("shared");
+        let parent = root.join("parent");
+        for p in [&checkout, &shared, &parent] {
+            std::fs::create_dir(p).unwrap();
+        }
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(checkout.join("existing"), b"keep").unwrap();
+        let database = root.join("test.db");
+        let db = Database::open(database.to_str().unwrap()).await.unwrap();
+        sqlx::query("INSERT INTO named_projects (id,name,created_at_us) VALUES ('p','Project',0)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO named_project_roots (project_id,ordinal,kind,location) VALUES ('p',0,'git_checkout',?1),('p',1,'directory',?2)")
+          .bind(checkout.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        let project = db.get_project_blueprint("p").await.unwrap().unwrap();
+        let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
+        let intent = ProductCreationIntent {
+            access_plan: None,
+            origin: ProductCreationOrigin::UserApi,
+            cwd: checkout.to_string_lossy().into_owned(),
+            objective: "inspect".into(),
+            model: Some("gpt-5".into()),
+            effort: None,
+            images: vec![],
+            llm_language: LlmLanguage::Caveman,
+            workspace: ProductCreationWorkspace::UseThisCheckout,
+        };
+        db.accept_unowned_project_for_qualification("direct", "p", &intent, Some(&capture))
+            .await
+            .unwrap();
+        let claim = db
+            .claim_project_product_creation(
+                "direct",
+                "worker",
+                "token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .claim;
+        let authority = ExternalCompositionParent::observe(&parent).unwrap();
+        let destination = parent.join("workspace");
+        db.unowned_prepare("direct", &claim, destination.to_str().unwrap(), &authority)
+            .await
+            .unwrap();
+        assert!(db
+            .unowned_prepare(
+                "direct",
+                &claim,
+                parent.join("second").to_str().unwrap(),
+                &authority
+            )
+            .await
+            .is_err());
+        assert!(!parent.join("second").exists());
+        assert!(db
+            .get_product_creation_resource_reservations("direct")
+            .await
+            .unwrap()
+            .is_empty());
+        db.pool().close().await;
+        drop(db);
+        drop(capture);
+        drop(project);
+        drop(authority);
+        drop(claim);
+        let reopened = Database::open(database.to_str().unwrap()).await.unwrap();
+        assert!(reopened
+            .verify_unowned_project_for_qualification("direct")
+            .await
+            .is_err());
+        let reopened = reopened
+            .with_qualification_composition_parent(&parent)
+            .unwrap();
+        let verified = reopened
+            .verify_unowned_project_for_qualification("direct")
+            .await
+            .unwrap();
+        std::fs::write(
+            std::path::Path::new(&verified).join("0-direct/written"),
+            b"created",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(checkout.join("written")).unwrap(), b"created");
+        std::fs::write(
+            std::path::Path::new(&verified).join("1-shared/visible"),
+            b"shared",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(shared.join("visible")).unwrap(), b"shared");
+        std::fs::rename(&shared, root.join("old-shared")).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        assert!(reopened
+            .verify_unowned_project_for_qualification("direct")
+            .await
+            .is_err());
+    }
+}
