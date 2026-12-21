@@ -1469,7 +1469,7 @@ async fn proposal_chat(state: &crate::api::AppState, transcript: &str, text: &st
     )
     .await;
     assert_eq!(response["queued"], true);
-    wait_for_proposal_turn(state, transcript, events).await;
+    wait_for_named_turn(state, transcript, events).await;
     let qualified = format!("{transcript}:{id}");
     assert!(state.db.get_messages(transcript).await.unwrap().iter().any(|message| {
         (message.message_id == qualified || message.message_id == id)
@@ -1479,7 +1479,7 @@ async fn proposal_chat(state: &crate::api::AppState, transcript: &str, text: &st
     id
 }
 
-async fn wait_for_proposal_turn(
+pub(crate) async fn wait_for_named_turn(
     state: &crate::api::AppState,
     transcript: &str,
     mut events: tokio::sync::broadcast::Receiver<crate::runtime::SseEvent>,
@@ -1683,7 +1683,7 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     )
     .await;
     assert_eq!(retried["status"], "already_exists", "{retried}");
-    wait_for_proposal_turn(&state, &successor.id, events).await;
+    wait_for_named_turn(&state, &successor.id, events).await;
     let resolved_again = proposal_request(&state, "/api/coordinators/helper", None).await;
     assert_eq!(resolved_again["writable_transcript_row_id"], successor.id);
     assert_eq!(resolved_again["history_url"], history);

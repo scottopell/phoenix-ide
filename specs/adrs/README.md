@@ -35,8 +35,11 @@ Ember's exact, operator-pinned reference to a native-user HTTP OAuth MCP
 connection and its metadata-only same-host grant inspection are governed by
 [ADR-385](385_ember-may-reference-a-pinned-native-user-oauth-mcp.md), qualifying
 ADR-377's blanket exclusion of native OAuth from the Coordinator surface, not
-the restriction on extension-defined OAuth servers. The broker contract
-in ADR-383 remains unchanged.
+the restriction on extension-defined OAuth servers. Named Coordinators receive
+the same reference contract under their own `named_native_http_oauth` spelling,
+with per-identity activation and per-runtime selection scoping, in
+[ADR-386](386_named-coordinators-pin-native-user-oauth-mcp-references.md). The
+broker contract in ADR-383 remains unchanged.
 
 ## Numbering and validation
 
@@ -60,6 +63,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
+| [386](386_named-coordinators-pin-native-user-oauth-mcp-references.md) | Named Coordinators pin native-user OAuth MCP references under their own spelling | Accepted; extends ADR-385's reference contract to named identities | REQ-CEXT-010, REQ-CEXT-009, REQ-NCO-003, REQ-MCP-013, REQ-MCP-014 |
 | [385](385_ember-may-reference-a-pinned-native-user-oauth-mcp.md) | Ember may reference a pinned native-user OAuth MCP connection | Accepted; qualifies ADR-377's Coordinator-surface exclusion | REQ-CEXT-007/010, REQ-MCP-013 |
 | [381](381_named-coordinators-use-owner-chat-and-product-bound-tools.md) | Named Coordinators use owner chat and product-bound tools | Accepted | REQ-NCO-001–004, REQ-API-001/004/030/036/037, REQ-AUTH-001/004/005, REQ-BED-020/021, REQ-CEXT-003/006/008/009, REQ-GR-006/012/016–018, REQ-FED-005, REQ-MCP-014 |
 | [379](379_native-launchd-restart-command-in-the-installed-executable.md) | Restart the launchd production service from a native command of the installed executable | Accepted; supersedes the helper location in ADR-050 | REQ-LDD-004, REQ-LDD-014 through REQ-LDD-016, REQ-LDD-036; `RestartTransaction` |

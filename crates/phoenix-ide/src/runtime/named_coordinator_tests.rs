@@ -4,6 +4,23 @@ use crate::named_coordinators::NamedCoordinators;
 use crate::tools::ToolContext;
 use phoenix_core::domain::product_conversation::ProductConversationId;
 
+impl RuntimeManager {
+    pub(crate) fn named_executor_for_test(
+        &self,
+        product: ProductConversationId,
+        transcript: &str,
+        name: &str,
+    ) -> ToolRegistryExecutor {
+        ToolRegistryExecutor::named_coordinator(
+            self.db().clone(),
+            Arc::clone(&self.coordinator_extensions),
+            product,
+            transcript.into(),
+            name.into(),
+        )
+    }
+}
+
 pub(super) async fn provision(db: &Database, name: &str) -> (ProductConversationId, String) {
     let product = db
         .provision_named_coordinator(

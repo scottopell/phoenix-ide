@@ -48,7 +48,7 @@ This is a public-client flow, not client-secret support or evidence of compatibi
 | REQ-MCP-010 | Client Identity Acquisition | Complete | Cached registrations keyed by authorization server are reused; a pre-configured public client (Claude Code's top-level `oauth.clientId`, no secret — PKCE only) seeds the registration once discovery resolves the issuer; RFC 7591 DCR is the fallback. Phoenix hosts no Client ID Metadata Document, so that step resolves to nothing (logged at `debug`) and falls through to DCR. |
 | REQ-MCP-011 | Authorization Code Flow with PKCE | Complete | Native flow in `mcp.rs` (`begin_oauth_flow` / `complete_oauth_authorization`): S256 PKCE (refused when not advertised), unguessable `state` bound to the pending flow, `iss` validation, RFC 8707 `resource` on both requests, and callback at `GET /api/mcp/oauth/callback`. `OAuthConfig` preserves Claude Code-compatible `oauth.scopes`; configured and challenge-required scopes are unioned, Protected Resource Metadata is the fallback when neither is present, and prior grants are always retained during re-authorization. |
 | REQ-MCP-012 | Token Storage, Refresh, Invalidation, and Step-Up | Partial | Stored grants, rotation and owned authorization retained. Remote cleanup no longer requests credentials. Scope plans survive retired transports; transient lifecycle failures resume automatically. |
-| REQ-MCP-013 | Authorization Status Surfaced to the UI | Partial | Connecting/recovering, last error, next retry and owned sign-in URL exposed; diagnostics polling covers background recovery. Settings → MCP connections uses the same owner APIs, identifies loopback callbacks, and distinguishes server enablement from connection status. It presents Phoenix-authored failure guidance rather than raw provider diagnostics; it does not revoke provider credentials or manage Ember permissions. |
+| REQ-MCP-013 | Authorization Status Surfaced to the UI | Partial | Connecting/recovering, last error, next retry and owned sign-in URL exposed; diagnostics polling covers background recovery. Settings → MCP connections uses the same owner APIs, identifies loopback callbacks, and distinguishes server enablement from connection status. It presents Phoenix-authored failure guidance rather than raw provider diagnostics; it does not revoke provider credentials or manage Coordinator permissions. |
 | REQ-MCP-014 | Tool Exposure and Live Resolution | Complete | `tool_definitions` / `create_mcp_tool_by_name`; live resolution via `ToolRegistryExecutor`. Schema-bound calls retain the selected supervisor and recheck its serving catalog before dispatch and recovery retry. Queued-call and respawn regressions verify rejection without replacement I/O. |
 | REQ-MCP-015 | Config Reload Reconciliation | Complete | `reload_from_actor_configs` sends reconfigure/remove commands to per-server supervisors; epoch checks discard stale connect/recovery completions. The `PartialEq` comparison spans the `Stdio | Http` config variants and `timeoutSeconds`. |
 | REQ-MCP-016 | Per-Server Enable/Disable | Complete | `disable_server` / `enable_server`; persisted in `mcp_disabled_servers` (`crates/phoenix-db/src/lib.rs`). |
@@ -70,16 +70,20 @@ exact URI matching at registration and code exchange, the Slack port shape, and
 occupied-port failure.
 Live Snowflake sign-in and token renewal remain unverified.
 
-## Native OAuth grant inspection and Ember references
+## Native OAuth grant inspection and Coordinator references
 
 The owner-only same-host `ember_grant` status selector inspects an exact
-native-user HTTP OAuth slot without involving Ember activation or the broker.
+native-user HTTP OAuth slot without involving a Coordinator activation or the
+broker. It serves both pinning workflows in REQ-CEXT-010 — Ember's reference
+and a named Coordinator's reference — through the same query, response shape
+and `Cache-Control: no-store` handling; nothing about the named workflow changes
+the inspection or its projections.
 `native_mcp_oauth_grant_candidate` reads the saved grant ID and whether it
 has refresh provenance, without returning credentials from SQL. The manager
 also checks source provenance, pending state and the grant of the installed
 OAuth bearer, then repeats the binding checks at catalog and dispatch boundaries.
 A legacy grant's lookup returns `native_oauth_reauthorization_required` without
-the grant ID; ordinary access does not require this provenance. See the [operator procedure](../coordinator-extensions/executive.md#ember-native-http-oauth-reference).
+the grant ID; ordinary access does not require this provenance. See the [operator procedures](../coordinator-extensions/executive.md#ember-native-http-oauth-reference).
 The existing ordinary and broker status projections remain distinct. This is
 not a live provider account or interoperability check.
 

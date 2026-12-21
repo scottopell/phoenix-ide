@@ -10,6 +10,7 @@ Implemented and verified with disposable SQLite databases, a deterministic model
 | REQ-NCO-003/004 | The mock workflow records one proposal. After continuation and restart, the successor retains its instructions and tool policy, accepts its reserved opening, and the same history URL still contains the original proposal. Disabled recovery does not start a named actor. |
 | REQ-API-036/037 | Router and commit-boundary tests cover owner-only reads, literal input, stale and pending-opening refusals, and direct and steering retries at the original address. |
 | REQ-CEXT-009 | The model sees the mock tool only for the granted identity. Attempts by Ember and ordinary work do not call it. Retained native selections and inactive named heads are refused. |
+| REQ-CEXT-010 (named spelling) | A loopback OAuth/MCP and mock model fixture exercises owner chat, a follow-up, continuation, retained-selection denial, and owner result history. See [Coordinator Extensions](../coordinator-extensions/executive.md) and ADR-386. |
 
 **Trust boundary:** Names separate prompts, transcripts, background activity and model tool grants; they are not private storage. Ordinary Work and enrolled peer callers that already have read-only SQL access can read named application rows under the existing SQL restrictions. Disabling a name does not hide its stored history. Typed peer reads still reject named transcript and message references, and a named runtime gets no SQL tool.
 
