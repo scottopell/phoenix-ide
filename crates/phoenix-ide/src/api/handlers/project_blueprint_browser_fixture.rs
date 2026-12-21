@@ -2248,6 +2248,7 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .unwrap();
     if let Some(retry_at) = fresh_job.delivery_retry_at {
         if let Ok(delay) = (retry_at - phoenix_time::utc_now()).to_std() {
+            // test-timing-allow: the durable retry timestamp is the delivery admission boundary.
             phoenix_time::timer::sleep(delay).await;
         }
     }
