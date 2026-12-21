@@ -55,6 +55,19 @@ Errors look like `{"v":1,"ok":false,"code":"approval_required","dispatch":"not_s
 - `reauth_required`: grant absent, expired, rejected or upstream insufficient scope. Check ordinary Phoenix; no sign-in URL is returned. A plain upstream 403 is `upstream_forbidden`.
 - `denied`, `unauthenticated`, `invalid_request`, `unsupported_version`, `busy`, `unavailable`, `tool_rejected`, `invalid_result`, `too_large`, `deadline_exceeded`.
 
+## Check local approval before serving cached data
+
+`check` is an optional v1 operation. Existing `discover` and `call` requests and replies are unchanged. Before serving cached data, send the same alias, exact tool and source revision saved at acquisition, with the usual broker key:
+
+```json
+{"v":1,"token":"<client-key>","op":"check","server":"demo-calendar","tool":"list_events","source_revision":"<source>"}
+{"v":1,"ok":true,"status":"locally_eligible"}
+```
+
+It checks and returns only the local approval verdict: the client can still use that tool with that saved source, pinned grant and exact scope set. It does not read the bearer or contact the upstream. It cannot check upstream revocation, the current tool schema, whether the service is up, or whether cached data is fresh. Apply your own age and coverage rules after a successful check. It is not a lease.
+
+Refusals use the usual error envelope with `dispatch:"not_sent"`. An older broker can return `invalid_request`. A client that requires the check must withhold the cached data on any refusal, timeout, EOF, or unrecognized reply; don't substitute `discover` or treat a failure as permission. A client's normal acquisition still uses `discover` and `call` to check the live tool schema and fetch data.
+
 ## Synthetic inventory coverage
 
 Start one four-second monotonic deadline **before discovery**. Use only time remaining for socket open, I/O and validation on every page. Query fake calendar `demo` by event start in a UTC half-open `[start,end)` window at most 31 days. Use 25 rows per page and at most 10 pages. Omit `arguments.cursor` first; then send each previous `data.next_cursor` with the same query and revisions. Validate order `(start,id)`, bounds, unique event IDs, timestamps and cursor progress. Only a valid page with a literal null `next_cursor` makes the requested window complete (possibly empty).
