@@ -2235,12 +2235,22 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     let fresh_destination = parent.join(fresh.job.product_conversation_id.as_str());
     assert!(fresh_destination.is_dir());
     let staged: (String, bool) =
-        sqlx::query_as("SELECT cwd, archived FROM conversations WHERE product_conversation_id=?1")
-            .bind(fresh.job.product_conversation_id.as_str())
+        sqlx::query_as("SELECT j.staging_path, c.archived FROM product_creation_jobs j JOIN conversations c ON c.product_conversation_id=j.product_conversation_id WHERE j.request_id=?1")
+            .bind(&fresh_request)
             .fetch_one(db.pool())
             .await
             .unwrap();
     assert_eq!(staged, (fresh_destination.to_str().unwrap().into(), true));
+    let fresh_job = db
+        .get_product_creation_job(&fresh_request)
+        .await
+        .unwrap()
+        .unwrap();
+    if let Some(retry_at) = fresh_job.delivery_retry_at {
+        if let Ok(delay) = (retry_at - phoenix_time::utc_now()).to_std() {
+            phoenix_time::timer::sleep(delay).await;
+        }
+    }
     let fresh_delivery = db
         .claim_project_delivery_for_qualification(
             &fresh_request,
