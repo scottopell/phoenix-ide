@@ -254,3 +254,112 @@ fn controlled_apfs_external_parent_revalidates_and_rejects_substitution() {
         .unwrap();
     }
 }
+
+#[test]
+fn controlled_apfs_direct_composition_revalidates_under_custody() {
+    use super::direct_qualification::{git, DirectRoots, DirectWorkspace};
+    let custody = Custody::create().unwrap();
+    let checkout = &custody.paths[0];
+    let shared = &custody.paths[1];
+    let parent = &custody.paths[2];
+    git(checkout, &["init", "-q"]);
+    std::fs::write(checkout.join("existing"), b"keep").unwrap();
+    git(checkout, &["add", "existing"]);
+    git(
+        checkout,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ],
+    );
+    let status = git(
+        checkout,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    );
+    let inventory = git(checkout, &["worktree", "list", "--porcelain"]);
+    let ownership = crate::project_root_observation::checkout_identity(checkout).unwrap();
+    let destination = parent.join("workspace");
+    let authority = custody.authority();
+    let roots = DirectRoots::capture(checkout, shared).unwrap();
+    let workspace =
+        DirectWorkspace::compose(&destination, roots, &authority, &custody.identities[3]).unwrap();
+    workspace.verify(&custody.authority()).unwrap();
+    assert_eq!(
+        std::fs::read(destination.join("0-direct/existing")).unwrap(),
+        b"keep"
+    );
+    std::fs::write(destination.join("1-shared/through-composition"), b"shared").unwrap();
+    assert_eq!(
+        std::fs::read(shared.join("through-composition")).unwrap(),
+        b"shared"
+    );
+    assert_eq!(
+        git(
+            checkout,
+            &["status", "--porcelain=v1", "--untracked-files=all"]
+        ),
+        status
+    );
+    assert_eq!(
+        git(checkout, &["worktree", "list", "--porcelain"]),
+        inventory
+    );
+    assert_eq!(
+        crate::project_root_observation::checkout_identity(checkout).unwrap(),
+        ownership
+    );
+    assert!(!checkout.join(".phoenix").exists());
+    assert!(!shared.join(".phoenix").exists());
+    let overlap = custody.authority().open_with_relationship(
+        &[checkout.clone(), parent.clone(), checkout.clone()],
+        crate::project_root_observation::physical_relationship,
+    );
+    assert!(
+        matches!(overlap, Err(DbError::Serialization(message)) if message.contains("roots or parent changed or overlap"))
+    );
+    let saved_link = destination.join("0-direct-saved");
+    std::fs::rename(destination.join("0-direct"), &saved_link).unwrap();
+    std::os::unix::fs::symlink(shared, destination.join("0-direct")).unwrap();
+    assert!(workspace.verify(&custody.authority()).is_err());
+    std::fs::remove_file(destination.join("0-direct")).unwrap();
+    std::fs::rename(saved_link, destination.join("0-direct")).unwrap();
+    workspace.verify(&custody.authority()).unwrap();
+    let saved_workspace = parent.join("workspace-saved");
+    std::fs::rename(&destination, &saved_workspace).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    assert!(workspace.verify(&custody.authority()).is_err());
+    std::fs::remove_dir(&destination).unwrap();
+    std::fs::rename(saved_workspace, &destination).unwrap();
+    workspace.verify(&custody.authority()).unwrap();
+    let occupied = parent.join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("sentinel"), b"intact").unwrap();
+    assert!(DirectWorkspace::compose(
+        &occupied,
+        DirectRoots::capture(checkout, shared).unwrap(),
+        &custody.authority(),
+        &custody.identities[3]
+    )
+    .is_err());
+    assert_eq!(std::fs::read(occupied.join("sentinel")).unwrap(), b"intact");
+    for path in [checkout, shared, parent] {
+        let saved = path.with_extension("composition-saved");
+        std::fs::rename(path, &saved).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert!(workspace.verify(&custody.authority()).is_err());
+        std::fs::remove_dir(path).unwrap();
+        std::fs::rename(saved, path).unwrap();
+        workspace.verify(&custody.authority()).unwrap();
+    }
+    assert_eq!(std::fs::read(checkout.join("existing")).unwrap(), b"keep");
+    assert_eq!(
+        std::fs::read(shared.join("through-composition")).unwrap(),
+        b"shared"
+    );
+}
