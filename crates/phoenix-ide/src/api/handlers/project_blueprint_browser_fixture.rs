@@ -2772,7 +2772,11 @@ async fn project_blueprint_real_browser() {
     assert_eq!(initial_worktrees, vec![git.clone()]);
     let branch_refs = |checkout: &std::path::Path| {
         let output = phoenix_core::git::test_command(&[])
-            .args(["for-each-ref", "--format=%(refname)", "refs/heads"])
+            .args([
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+            ])
             .current_dir(checkout)
             .output()
             .unwrap();
@@ -3439,7 +3443,10 @@ async fn project_blueprint_real_browser() {
         actual_worktrees == expected_worktrees,
         "no unexpected worktrees"
     );
-    let mut expected_branches = initial_branches;
+    let mut expected_branches = initial_branches
+        .iter()
+        .map(|entry| entry.split_once(' ').unwrap().0.to_owned())
+        .collect::<Vec<_>>();
     for path in &managed_paths {
         let branch = phoenix_core::git::test_command(&[])
             .args(["symbolic-ref", "--quiet", "HEAD"])
@@ -3454,7 +3461,17 @@ async fn project_blueprint_real_browser() {
     }
     expected_branches.sort();
     expected_branches.dedup();
-    let mut actual_branches = branch_refs(&git);
+    let actual_branch_values = branch_refs(&git);
+    for entry in &initial_branches {
+        assert!(
+            actual_branch_values.contains(entry),
+            "existing branch ref changed: {entry}"
+        );
+    }
+    let mut actual_branches = actual_branch_values
+        .iter()
+        .map(|entry| entry.split_once(' ').unwrap().0.to_owned())
+        .collect::<Vec<_>>();
     actual_branches.sort();
     assert_eq!(
         actual_branches, expected_branches,

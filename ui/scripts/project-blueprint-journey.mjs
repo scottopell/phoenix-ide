@@ -964,8 +964,8 @@ try {
   const { published: livePublished, runtimeId: liveRuntimeId } = await publishExchange(live, liveMemberPath);
   assert.ok(![first.runtimeId, second.runtimeId].includes(liveRuntimeId),
     'the retained Project member has its own runtime');
-  async function openRetainedProject(expected, tab) {
-    tab ??= await newPage();
+  async function openRetainedProject(expected) {
+    const tab = await newPage();
     const [read] = await Promise.all([
       tab.waitForResponse(response => matches(response, 'GET', liveMemberPath)),
       tab.goto(liveURL),
@@ -1030,8 +1030,18 @@ try {
     await panelOf(composer).getByRole('button', { name: 'Cancel edit', exact: true }).click();
     await directChoice.waitFor();
     assert.ok(await directChoice.isChecked(), 'returning from Edit retains the uncertain direct choice');
+    const beforeRetry = await openRetainedProject([livePublished, lostAcceptance]);
+    await beforeRetry.close();
     await composer.goto('/new');
-    await openRetainedProject([livePublished, lostAcceptance], composer);
+    const failInventory = route => route.request().method() === 'GET'
+      ? route.fulfill({ status: 503, json: { error: 'Project member inventory unavailable.' } })
+      : route.fallback();
+    await composer.route(memberURL, failInventory);
+    const [initialInventory] = await Promise.all([
+      composer.waitForResponse(response => matches(response, 'GET', liveMemberPath)),
+      composer.goto(liveURL),
+    ]);
+    assert.equal(initialInventory.status(), 503, 'the retry tab cannot load its initial member inventory');
     await directChoice.waitFor();
     assert.ok(await directChoice.isChecked(), 'same-tab Project reentry retains the uncertain direct choice');
 
@@ -1062,7 +1072,23 @@ try {
     assert.ok(await directChoice.isChecked() && await directChoice.isDisabled()
       && await managedChoice.isDisabled(), 'a malformed acceptance keeps the uncertain direct choice locked');
 
-    const direct = await acceptExchange(composer, sharedRoot, liveMemberPath, 'use_this_checkout');
+    const receiptRows = memberRegion(composer).locator('[data-member-id]');
+    assert.equal(await receiptRows.count(), 0, 'the retry tab has no previously loaded member rows');
+    const [refresh, direct] = await Promise.all([
+      composer.waitForResponse(response => matches(response, 'GET', liveMemberPath)),
+      acceptExchange(composer, sharedRoot, liveMemberPath, 'use_this_checkout'),
+    ]);
+    assert.equal(refresh.status(), 503, 'member inventory remains unavailable after the valid replay');
+    await memberRegion(composer).getByRole('status')
+      .filter({ hasText: 'Full member inventory is unavailable or loading' }).waitFor();
+    const receiptRow = memberRegion(composer).locator(`[data-member-id="${direct.id}"]`);
+    await receiptRow.getByRole('status').filter({ hasText: 'Pending — conversation not available yet' }).waitFor();
+    assert.equal(await receiptRows.count(), 1, 'the retry tab shows only the genuine replay receipt');
+    assert.ok(isDeepStrictEqual(
+      await receiptRow.getByRole('list', { name: 'Captured workspace roots' }).getByRole('listitem').allTextContents(),
+      [`Direct Git: ${gitRoot}`, `Shared folder: ${sharedRoot}`],
+    ), 'the visible replay receipt retains both captured roots in order');
+    await composer.unroute(memberURL, failInventory);
     assert.ok(
       isDeepStrictEqual(direct, lostAcceptance) && retainedPosts.length === 3
         && retainedPosts.every(post => isDeepStrictEqual(post, retainedPosts[0])),

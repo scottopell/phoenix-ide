@@ -79,8 +79,28 @@ function membersPath(projectId: string): string {
   return `${base}/blueprints/${encodeURIComponent(projectId)}/members`;
 }
 
+function isProjectMember(value: unknown): value is ProjectMember {
+  if (!value || typeof value !== 'object') return false;
+  const member = value as Partial<ProjectMember>;
+  return typeof member.requestId === 'string' && member.requestId.trim().length > 0
+    && typeof member.id === 'string' && member.id.trim().length > 0
+    && (member.workspace === 'managed_worktree' || member.workspace === 'use_this_checkout')
+    && Array.isArray(member.roots) && member.roots.length > 0
+    && member.roots.every(root => root !== null && typeof root === 'object'
+      && (root.kind === 'shared_folder'
+        || (root.kind === 'managed_git' && member.workspace === 'managed_worktree')
+        || (root.kind === 'direct_git' && member.workspace === 'use_this_checkout'))
+      && typeof root.location === 'string' && root.location.trim().length > 0)
+    && (member.status === 'pending' || (member.status === 'published'
+      && typeof member.slug === 'string' && member.slug.trim().length > 0));
+}
+
 export async function listProjectMembers(projectId: string, signal?: AbortSignal): Promise<{ members: ProjectMember[] }> {
-  return readJson(await fetch(membersPath(projectId), { signal: signal ?? null }));
+  const body = await readJson<{ members?: unknown }>(await fetch(membersPath(projectId), { signal: signal ?? null }));
+  if (!Array.isArray(body?.members) || !body.members.every(isProjectMember)) {
+    throw new Error('Invalid Project member inventory.');
+  }
+  return { members: body.members };
 }
 
 export async function requestProjectMember(projectId: string, requestId: string, workspace: ProjectWorkspace): Promise<ProjectMember> {
@@ -98,16 +118,7 @@ export async function requestProjectMember(projectId: string, requestId: string,
     throw new Error(message);
   }
   const member = await response.json() as Partial<ProjectMember> | null;
-  if (!member || member.requestId !== requestId || member.workspace !== workspace
-    || typeof member.id !== 'string' || member.id.trim().length === 0
-    || !Array.isArray(member.roots) || member.roots.length === 0
-    || !member.roots.every(root => root !== null && typeof root === 'object'
-      && (root.kind === 'shared_folder'
-        || (root.kind === 'managed_git' && workspace === 'managed_worktree')
-        || (root.kind === 'direct_git' && workspace === 'use_this_checkout'))
-      && typeof root.location === 'string' && root.location.trim().length > 0)
-    || (member.status !== 'pending' && member.status !== 'published')
-    || (member.status === 'published' && (typeof member.slug !== 'string' || member.slug.trim().length === 0))) {
+  if (!isProjectMember(member) || member.requestId !== requestId || member.workspace !== workspace) {
     throw new Error('Invalid Project member receipt.');
   }
   return member as ProjectMember;

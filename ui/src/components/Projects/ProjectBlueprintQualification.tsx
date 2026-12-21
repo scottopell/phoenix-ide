@@ -189,6 +189,19 @@ function loadMemberAttempt(projectId: string): MemberSubmission {
   }
 }
 
+function sameMemberCapture(a: ProjectMember, b: ProjectMember): boolean {
+  return a.id === b.id && a.requestId === b.requestId && a.workspace === b.workspace
+    && a.roots.length === b.roots.length
+    && a.roots.every((root, index) => {
+      const other = b.roots[index];
+      return other !== undefined && root.kind === other.kind && root.location === other.location;
+    });
+}
+
+function preferPublished(a: ProjectMember, b: ProjectMember): ProjectMember {
+  return a.status === 'published' && b.status !== 'published' ? a : b;
+}
+
 function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false }: { projectId: string; direct: boolean; hasGit: boolean; recoveryOnly?: boolean }) {
   const [submission, setSubmission] = useState<MemberSubmission>(() => loadMemberAttempt(projectId));
   const [workspace, setWorkspace] = useState<ProjectWorkspace>(() => {
@@ -233,12 +246,21 @@ function ProjectMemberRequests({ projectId, direct, hasGit, recoveryOnly = false
       sessionStorage.removeItem(memberAttemptKey(projectId));
       const generation = ++listGeneration.current;
       setInventoryIncomplete(true);
-      setResult(current => ({ kind: 'loaded', members: [...(current.kind === 'loaded' ? current.members.filter(member => member.id !== accepted.id) : []), accepted] }));
+      setResult(current => {
+        const members = current.kind === 'loaded' ? current.members : [];
+        const previous = members.find(member => sameMemberCapture(member, accepted));
+        return { kind: 'loaded', members: [...members.filter(member => member.id !== accepted.id), previous ? preferPublished(previous, accepted) : accepted] };
+      });
       void listProjectMembers(projectId).then(({ members }) => {
         if (mounted.current && generation === listGeneration.current) {
           const listed = members.find(member => member.id === accepted.id);
-          const latest = accepted.status === 'published' && listed?.status !== 'published' ? accepted : listed ?? accepted;
-          setResult({ kind: 'loaded', members: [...members.filter(member => member.id !== accepted.id), latest] });
+          if (listed && !sameMemberCapture(listed, accepted)) throw new Error('Inconsistent Project member inventory.');
+          setResult(current => {
+            const previous = current.kind === 'loaded' ? current.members.find(member => sameMemberCapture(member, accepted)) : undefined;
+            const retained = previous ? preferPublished(accepted, previous) : accepted;
+            const latest = listed ? preferPublished(retained, listed) : retained;
+            return { kind: 'loaded', members: [...members.filter(member => member.id !== accepted.id), latest] };
+          });
           setInventoryIncomplete(false);
         }
       }).catch(() => { /* The receipt remains available without the inventory. */ });
