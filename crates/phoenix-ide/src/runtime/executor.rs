@@ -5054,11 +5054,23 @@ where
                 self.apply_transition_result(result).await?
             };
         self.commit_foreground_membership();
-        for event in generated_events.into_iter().rev() {
-            self.event_tx
-                .send(event)
-                .await
-                .map_err(|error| error.to_string())?;
+        self.dispatch_internal_events(generated_events).await?;
+        Ok(())
+    }
+
+    /// Dispatch actor-generated or re-drained buffered events directly on the
+    /// actor task without awaiting a send on the bounded `self.event_tx`, which
+    /// can self-deadlock whenever external traffic fills `event_tx`.
+    async fn dispatch_internal_events(&mut self, mut events: Vec<Event>) -> Result<(), String> {
+        while let Some(event) = events.pop() {
+            if let Err(error) = Box::pin(self.process_event(event)).await {
+                for remaining in events {
+                    if matches!(remaining, Event::SubAgentResult { .. }) {
+                        self.sub_agent_result_buffer.push(remaining);
+                    }
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -5352,13 +5364,7 @@ where
 
         if matches!(event, Event::RetryBufferedSubAgentResults) {
             let buffered = self.drain_buffer_for_round();
-            for event in buffered.into_iter().rev() {
-                self.event_tx
-                    .send(event)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-            return Ok(());
+            return self.dispatch_internal_events(buffered).await;
         }
 
         // Check if this is a SubAgentResult that needs buffering
@@ -39232,6 +39238,113 @@ mod close_run_inner_layout_tests {
         assert_ne!(
             run_inner_bytes, 0,
             "future layout diagnostic must report a real type"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_buffered_subagents_does_not_self_deadlock_when_event_channel_is_full() {
+        use crate::runtime::executor::{ConversationRuntime, RuntimeExitDisposition};
+        use crate::runtime::testing::{InMemoryStorage, MockLlmClient, MockToolExecutor};
+        use crate::runtime::SseBroadcaster;
+        use crate::state_machine::event::Event;
+        use phoenix_core::domain::llm_types::{ContentBlock, LlmResponse, Usage, UsageObservation};
+        use phoenix_core::domain::sm_state::{
+            ConvContext, ConvState, PendingSubAgent, SubAgentMode, SubAgentOutcome,
+        };
+        use phoenix_llm::{ModelRegistry, ProviderStreamTelemetry};
+        use phoenix_tools::BrowserSessionManager;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::{mpsc, watch};
+
+        let pending = |id: &str| PendingSubAgent {
+            agent_id: id.into(),
+            child_id: None,
+            task: id.into(),
+            mode: SubAgentMode::Explore,
+        };
+        let initial = ConvState::AwaitingSubAgents {
+            pending: vec![pending("child-1"), pending("child-2")],
+            completed_results: vec![],
+            spawn_tool_id: None,
+        };
+        let llm = Arc::new(MockLlmClient::new("claude-sonnet-5-5"));
+        llm.queue_response(LlmResponse {
+            provider_replay: None,
+            content: vec![ContentBlock::text("synthesized both children")],
+            end_turn: true,
+            usage: Usage::default(),
+            usage_observation: UsageObservation::default(),
+            stream_telemetry: ProviderStreamTelemetry::non_streaming(),
+        });
+
+        let (event_tx, event_rx) = mpsc::channel(32);
+        let (state_tx, mut state_rx) = watch::channel(initial.clone());
+        let mut runtime = ConversationRuntime::new(
+            ConvContext::new(
+                "bp-unit",
+                std::path::PathBuf::from("/tmp"),
+                "claude-sonnet-5-5",
+                200_000,
+                16_384,
+                Some("anthropic".into()),
+            ),
+            initial,
+            Arc::new(InMemoryStorage::new()),
+            llm,
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx.clone(),
+            SseBroadcaster::new(128, 0),
+        )
+        .with_state_watcher(state_tx);
+
+        for id in ["child-1", "child-2"] {
+            runtime.sub_agent_result_buffer.push(Event::SubAgentResult {
+                agent_id: id.into(),
+                outcome: SubAgentOutcome::Success {
+                    result: format!("done {id}"),
+                },
+            });
+        }
+
+        // Fill production event_tx (32/32): slot 0 = RetryBufferedSubAgentResults,
+        // slots 1..32 = 31 benign events. Previously, re-sending 2 buffered results
+        // through self.event_tx.send().await permanently self-deadlocked the actor.
+        event_tx
+            .try_send(Event::RetryBufferedSubAgentResults)
+            .expect("slot 0");
+        for i in 1..32 {
+            event_tx
+                .try_send(Event::CancelSteerMessage {
+                    message_id: format!("fill-{i}"),
+                })
+                .expect("fill 32/32");
+        }
+        assert_eq!(event_tx.capacity(), 0);
+
+        let actor = tokio::spawn(runtime.run());
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
+            state_rx
+                .wait_for(|s| matches!(s, ConvState::Idle))
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("RetryBufferedSubAgentResults must not self-deadlock when event_tx is full");
+
+        event_tx.send(Event::Shutdown).await.unwrap();
+        assert_eq!(
+            phoenix_time::timer::timeout(Duration::from_secs(5), actor)
+                .await
+                .expect("actor exited cleanly on Shutdown")
+                .unwrap(),
+            RuntimeExitDisposition::CoordinatedShutdown
         );
     }
 }

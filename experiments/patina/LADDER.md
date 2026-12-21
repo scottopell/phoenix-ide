@@ -138,3 +138,28 @@ Added a live-actor liveness harness (`busy_liveness.rs`, `busy_hunt.rs`) combini
 | `busy_credential_settlement_liveness` | `main` | **OK** (self-healed to `Error`) |
 | `busy_subagent_credential_recovery_expired_liveness` (10m bound) | `main` | **OK** (self-healed to `Failed`) |
 | `busy_hunt.rs` (`disk_fault_live_actor`, 200 Ephyra evals) | `main` | **200/200 ok** (`119,455` ELF edges, 0 zombie actors) |
+
+## Rung 9: Bounded-channel backpressure deadlocks & 2-machine real HTTP Anthropic SSE + MCP hangs
+
+### Part A — Bounded-channel self-deadlocks (`executor.rs`)
+
+**Real bug found & fixed (reproduced black-box on production `mpsc::channel(32)`):**
+- `ConversationRuntime` is the sole consumer of `self.event_rx` (cap 32), yet both `Event::RetryBufferedSubAgentResults` (`executor.rs:5356`) and `process_observed_outcome` (`executor.rs:5058`) called `self.event_tx.send(event).await` directly on the actor task.
+- When 2+ `SubAgentResult` events buffered during a transient DB retry and external traffic filled `event_tx` to 32/32, popping `RetryBufferedSubAgentResults` freed 1 slot and re-sending the 2nd buffered event **permanently self-deadlocked the actor** (and could cascade to block `RuntimeManager::runtimes.read()` callers trying to send steering events).
+- **Before fix (`main`):** Patina reproduced the self-deadlock on **2/10 seeds** (`seed 5`, `replayed: identical`).
+- **Fix:** Added `ConversationRuntime::dispatch_internal_events` to dispatch actor-generated and drained buffered events directly in-process via `Box::pin(self.process_event(event)).await` (preserving any remaining `SubAgentResult` events back into `sub_agent_result_buffer` on transient error) without ever awaiting a send on `self.event_tx`, plus unit regression test `retry_buffered_subagents_does_not_self_deadlock_when_event_channel_is_full`.
+- **After fix:** **30/30 ok** on `backpressure_retry_buffered_subagents_self_deadlock` and **20/20 ok** on `backpressure_multichannel_storm_real_sqlite` (`event_tx` cap 32 + `acknowledged_event_tx` cap 1 + `cancellation_inbox` cap 1 under `fs-delay=100‰`).
+
+### Part B — Two-machine real HTTP Anthropic SSE & Streamable HTTP MCP (`http_provider_hangs.rs`)
+
+Exercised Phoenix's real `LlmServiceImpl` (`reqwest` + Anthropic `SseParser` + `StreamAccumulator` + `LlmAttemptDeadline`) and real `McpClientManager` (Streamable HTTP JSON-RPC) against `mock_provider_server.py` on `[machine.provider]`.
+
+| Probe | Fault / Stall | Result | Key Measurement / Finding |
+| --- | --- | --- | --- |
+| `http_llm_mid_stream_stall_stop_aborts_promptly` | 15m open-socket stall after partial delta + Stop | **1/1 ok** | Stop aborted stalled `reqwest` SSE socket in **`0.83 ms`** virtual time; 0 truncated text leaked; follow-up turn succeeded |
+| `http_llm_mid_stream_stall_times_out_cleanly` | 15m open-socket stall, no Stop | **1/1 ok** | Settled to `Error` after **`1,806.1 s` (30.1 min)** virtual time (`3 × 10m DEFAULT_LLM_ATTEMPT_DEADLINE` + backoff) in ~15s wall time; follow-up succeeded |
+| `http_mcp_stall_stop_and_timeout_liveness` | 15m stalled HTTP MCP `tools/call` | **1/1 ok** | Stop aborted stalled MCP call in **`21.62 ms`**; 15s `tool_call_timeout` fired cleanly and fed tool error back to LLM |
+| `http_llm_sse_and_mcp_under_net_faults` (`--faults net`) | `net-chunk-max=4`, `net-reset-permille=35` | **25/25 ok** | Zero corrupted multi-byte UTF-8 (`🦀🔥日本語`), zero malformed SSE frames, clean post-settle MCP+SSE turn |
+| `http_llm_sse_and_mcp_under_net_faults` (`--faults net,pause,partition`) | 42 partitions, 1,191 pauses, 101 held frames | **25/25 ok** | Clean degradation/recovery across partitions and pauses; zero hung actors |
+
+**Actionable observation on stalled SSE streams:** Because `anthropic.rs` sets a 10-minute total `.timeout(Duration::from_mins(10))` with **no per-chunk `read_timeout`**, and `LlmError::timed_out` auto-retries up to 3 attempts, a silently hung or partitioned half-open provider socket keeps a conversation waiting for **30.1 minutes** unless the user presses Stop (which works in < 1 ms). Adding a per-chunk stream idle timeout (`read_timeout`) to `phoenix-llm` would turn 30-minute silent stalls into fast recoveries.
