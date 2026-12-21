@@ -19,7 +19,6 @@ use std::time::Duration;
 pub(crate) async fn stage_direct_project_member(
     db: &phoenix_db::Database,
     claimed: &phoenix_db::ClaimedProductCreationJob,
-    prepared: bool,
 ) -> Result<(), String> {
     use phoenix_core::domain::product_creation::ProductCreationWorkspace;
     use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
@@ -28,13 +27,10 @@ pub(crate) async fn stage_direct_project_member(
     if job.intent.workspace != ProductCreationWorkspace::UseThisCheckout {
         return Err("Project workspace is not a direct checkout".into());
     }
-    let destination = if prepared {
-        db.read_prepared_project_workspace(&job.request_id, &claimed.claim)
-            .await
-    } else {
-        db.prepare_direct_project_workspace(claimed).await
-    }
-    .map_err(|error| error.to_string())?;
+    let destination = db
+        .prepare_or_read_direct_project_workspace(claimed)
+        .await
+        .map_err(|error| error.to_string())?;
     let now = phoenix_time::utc_now();
     let conversation = crate::db::Conversation {
         id: uuid::Uuid::new_v4().to_string(),
@@ -710,6 +706,173 @@ pub(crate) async fn select_published_project_qualification(
         conversation_id,
         file_edit: true,
     })
+}
+
+#[cfg(unix)]
+#[allow(dead_code, reason = "private Project dispatch is not enabled")]
+pub(crate) async fn create_direct_project_member(
+    manager: &Arc<RuntimeManager>,
+    project_id: &str,
+    request_id: &str,
+) -> Result<String, String> {
+    let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND project_id=?2 AND git_policy='direct')")
+        .bind(request_id).bind(project_id).fetch_one(manager.db().pool()).await.map_err(|e| e.to_string())?;
+    if !direct {
+        return Err("direct Project request not found".into());
+    }
+    let worker = uuid::Uuid::new_v4().to_string();
+    loop {
+        let job = manager
+            .db()
+            .get_product_creation_job(request_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Project job missing")?;
+        match job.status.as_str() {
+            "published" => {
+                let conversation_id = job
+                    .published_conversation_id
+                    .ok_or("published member missing")?;
+                let workspace = manager
+                    .db()
+                    .verify_published_direct_project_workspace(request_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let member = manager
+                    .db()
+                    .get_conversation(&conversation_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if member.cwd != workspace {
+                    return Err("published Project workspace differs from conversation".into());
+                }
+                return Ok(conversation_id);
+            }
+            "accepted" | "claimed" | "retry_scheduled" => {
+                let token = uuid::Uuid::new_v4().to_string();
+                let claimed = manager
+                    .db()
+                    .claim_project_product_creation(
+                        request_id,
+                        &worker,
+                        &token,
+                        product_creation_now(manager),
+                        chrono::Duration::seconds(30),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or("Project creation is not claimable")?;
+                run_product_creation_until_closed(manager, &claimed, async {
+                    if let Err(error) = stage_direct_project_member(manager.db(), &claimed).await {
+                        let retry = manager.db().schedule_product_creation_retry(
+                            request_id, &claimed.claim, &error, product_creation_now(manager),
+                        ).await.map_err(|e| e.to_string())?;
+                        if retry {
+                            return Err(format!("Project preparation failed and retry was recorded: {error}"));
+                        }
+                        return Err(format!("Project preparation requires claim or workspace recovery; existing workspace was preserved: {error}"));
+                    }
+                    Ok(())
+                }).await?;
+            }
+            "delivery_pending" => {
+                if let Some(retry_at) = job.delivery_retry_at {
+                    if let Ok(delay) = (retry_at - product_creation_now(manager)).to_std() {
+                        phoenix_time::timer::sleep(delay).await;
+                    }
+                }
+                let token = uuid::Uuid::new_v4().to_string();
+                let claimed = manager
+                    .db()
+                    .claim_direct_project_delivery(
+                        request_id,
+                        &worker,
+                        &token,
+                        chrono::Duration::seconds(30),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or("Project delivery is not claimable")?;
+                run_product_creation_until_closed(manager, &claimed, async {
+                    if let Err(error) = deliver_direct_project_objective(manager, &claimed).await {
+                        return Err(
+                            persist_retryable_delivery_failure(manager, &claimed, &error).await?,
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
+            _ => return Err(format!("Project request is not runnable: {}", job.status)),
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn deliver_direct_project_objective(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+) -> Result<(), String> {
+    let job = &claimed.job;
+    let conversation_id = job
+        .published_conversation_id
+        .as_deref()
+        .ok_or("missing staged conversation")?;
+    manager
+        .db()
+        .verify_project_workspace_for_delivery(&job.request_id, &claimed.claim)
+        .await
+        .map_err(|e| e.to_string())?;
+    if complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
+        .await?
+    {
+        return Ok(());
+    }
+    let intent = job.intent.live_intent().map_err(str::to_string)?;
+    let expanded = expand_product_creation_objective(
+        manager,
+        conversation_id,
+        &intent.objective,
+        &intent.origin,
+    )
+    .await?;
+    let entry = crate::state_machine::event::SteerEntry {
+        origin: intent.origin.input_origin(),
+        text: expanded.display_text,
+        llm_text: expanded.llm_text,
+        images: intent
+            .images
+            .iter()
+            .map(|image| crate::db::ImageData {
+                data: image.data.clone(),
+                media_type: image.media_type.clone(),
+            })
+            .collect(),
+        files: Vec::new(),
+        message_id: job.request_id.clone(),
+        user_agent: None,
+        skill_invocation: expanded.skill_invocation,
+    };
+    manager
+        .db()
+        .verify_project_workspace_for_delivery(&job.request_id, &claimed.claim)
+        .await
+        .map_err(|e| e.to_string())?;
+    manager
+        .db()
+        .append_product_creation_steering_entry(
+            claimed,
+            &entry,
+            &format!("product-create:{}", job.request_id),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if !complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
+        .await?
+    {
+        return Err("durable objective acceptance not found".into());
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

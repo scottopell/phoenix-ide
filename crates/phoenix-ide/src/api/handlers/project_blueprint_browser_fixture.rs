@@ -1853,8 +1853,7 @@ async fn prepare_exchange_member_claimed(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let direct = false;
     if direct {
-        crate::runtime::creation_worker::stage_direct_project_member(db, &claimed, was_prepared)
-            .await?;
+        crate::runtime::creation_worker::stage_direct_project_member(db, &claimed).await?;
     } else {
         let destination = if was_prepared {
             db.read_prepared_project_workspace(request_id, &claimed.claim)
@@ -2084,6 +2083,7 @@ fn project_fixture_router(
 async fn unowned_project_member_publishes_exchange_and_reopens() {
     use phoenix_core::domain::product_creation::ProductCreationWorkspace;
     use phoenix_db::{ProductCreationIntent, ProductCreationOrigin};
+    use std::os::unix::fs::MetadataExt as _;
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let (checkout, shared, parent) = (
@@ -2218,62 +2218,120 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     db.accept_unowned_project_for_qualification(&fresh_request, &project, &intent, Some(&capture))
         .await
         .unwrap();
-    let fresh = db
-        .claim_project_product_creation(
-            &fresh_request,
-            "fresh-test",
-            "fresh-token",
-            phoenix_time::utc_now(),
-            chrono::Duration::minutes(5),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    crate::runtime::creation_worker::stage_direct_project_member(&db, &fresh, false)
+    let creator_db = phoenix_db::Database::open(dbpath.to_str().unwrap())
         .await
         .unwrap();
-    let fresh_destination = parent.join(fresh.job.product_conversation_id.as_str());
-    assert!(fresh_destination.is_dir());
-    let staged: (String, bool) =
-        sqlx::query_as("SELECT j.staging_path, c.archived FROM product_creation_jobs j JOIN conversations c ON c.product_conversation_id=j.product_conversation_id WHERE j.request_id=?1")
-            .bind(&fresh_request)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-    assert_eq!(staged, (fresh_destination.to_str().unwrap().into(), true));
+    #[cfg(target_os = "linux")]
+    let creator_db = creator_db
+        .with_qualification_composition_parent(&parent)
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    let creator_db = creator_db
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
+    let creator = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        creator_db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    let fresh_id = crate::runtime::creation_worker::create_direct_project_member(
+        &creator.runtime,
+        &project,
+        &fresh_request,
+    )
+    .await
+    .unwrap();
     let fresh_job = db
         .get_product_creation_job(&fresh_request)
         .await
         .unwrap()
         .unwrap();
-    if let Some(retry_at) = fresh_job.delivery_retry_at {
-        if let Ok(delay) = (retry_at - phoenix_time::utc_now()).to_std() {
-            // test-timing-allow: the durable retry timestamp is the delivery admission boundary.
-            phoenix_time::timer::sleep(delay).await;
-        }
-    }
-    let fresh_delivery = db
-        .claim_project_delivery_for_qualification(
+    let fresh_destination = parent.join(fresh_job.product_conversation_id.as_str());
+    let before = std::fs::metadata(&fresh_destination).unwrap();
+    drop(creator);
+    creator_db.pool().close().await;
+    drop(creator_db);
+    let reopened_before_wake = phoenix_db::Database::open(dbpath.to_str().unwrap())
+        .await
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let reopened_before_wake = reopened_before_wake
+        .with_qualification_composition_parent(&parent)
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    let reopened_before_wake = reopened_before_wake
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
+    let resumed = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        reopened_before_wake.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    assert_eq!(
+        crate::runtime::creation_worker::create_direct_project_member(
+            &resumed.runtime,
+            &project,
             &fresh_request,
-            "fresh-delivery",
-            "fresh-delivery-token",
-            phoenix_time::utc_now(),
-            chrono::Duration::minutes(5),
         )
         .await
-        .unwrap()
-        .unwrap();
-    let Json(fresh_receipt) =
-        finish_exchange_member_claimed(state.clone(), fresh_request.clone(), fresh_delivery)
-            .await
-            .unwrap();
-    assert_eq!(fresh_receipt["status"], "published");
-    let fresh_counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE product_conversation_id=?1), (SELECT count(*) FROM steering_acceptance_receipts WHERE message_id=?2)")
-        .bind(fresh.job.product_conversation_id.as_str())
-        .bind(&fresh_request)
-        .fetch_one(db.pool())
+        .unwrap(),
+        fresh_id
+    );
+    let after = std::fs::metadata(&fresh_destination).unwrap();
+    assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+    let selected = crate::runtime::creation_worker::select_published_project_qualification(
+        &resumed.runtime,
+        &fresh_request,
+    )
+    .await
+    .unwrap();
+    let (outcome, runtime) = resumed
+        .runtime
+        .wake_published_project_qualification(selected)
         .await
         .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::runtime::SteeringWakeOutcome::Applied
+            | crate::runtime::SteeringWakeOutcome::NothingToDrain
+    ));
+    let mut states = runtime.handle.state_rx.clone();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if states.borrow_and_update().phase == crate::state_machine::ConvState::Idle {
+                let messages = reopened_before_wake.get_messages(&fresh_id).await.unwrap();
+                if messages.iter().any(|m| {
+                    m.message_id == fresh_request
+                        && m.message_type == phoenix_core::domain::db_schema::MessageType::User
+                }) && messages
+                    .iter()
+                    .any(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent)
+                {
+                    break;
+                }
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    runtime.retire().await.unwrap();
+    let messages = reopened_before_wake.get_messages(&fresh_id).await.unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.message_id == fresh_request
+                && m.message_type == phoenix_core::domain::db_schema::MessageType::User)
+            .count(),
+        1
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent)
+            .count(),
+        1
+    );
+    let fresh_counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE product_conversation_id=?1), (SELECT count(*) FROM steering_acceptance_receipts WHERE message_id=?2)")
+        .bind(fresh_job.product_conversation_id.as_str()).bind(&fresh_request).fetch_one(reopened_before_wake.pool()).await.unwrap();
     assert_eq!(fresh_counts, (1, 1));
     let expired_request = uuid::Uuid::new_v4().to_string();
     db.accept_unowned_project_for_qualification(
