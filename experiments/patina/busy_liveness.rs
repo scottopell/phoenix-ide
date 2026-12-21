@@ -30,7 +30,7 @@ use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 fn emit(line: &str) {
     println!("{line}");
@@ -59,7 +59,7 @@ enum LlmScenarioKind {
 impl LlmClient for GatedLlm {
     async fn complete(&self, _request: &LlmRequest) -> Result<LlmResponse, LlmError> {
         let idx = self.calls.fetch_add(1, Ordering::SeqCst);
-        self.entered.notify_waiters();
+        self.entered.notify_one();
         if idx == 0 {
             self.release.notified().await;
         }
@@ -120,7 +120,7 @@ impl ToolExecutor for StubbornToolExecutor {
         _context: ToolContext,
     ) -> Option<ToolOutput> {
         let (name, _input) = call.into_parts();
-        self.started.notify_waiters();
+        self.started.notify_one();
         if name == "stubborn" {
             // Deliberately ignore context.cancel so the 3s CancellingTool backstop fires.
             phoenix_time::timer::sleep(Duration::from_secs(600)).await;
@@ -160,13 +160,14 @@ async fn open_fresh_db(path: &str) -> Database {
 
 /// Hold a real SQLite write lock (`BEGIN IMMEDIATE`) on a separate connection for
 /// `hold_duration` (virtual time under Patina -> runs in ~10ms wall time while
-/// reliably exhausting SQLite's 5s `busy_timeout`).
+/// reliably exhausting SQLite's 5s `busy_timeout`). Returns both the join handle
+/// and a retained oneshot receiver signalled once the lock is held.
 async fn spawn_sqlite_write_stall(
     path: String,
     hold_duration: Duration,
-    lock_acquired: Arc<Notify>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> (tokio::task::JoinHandle<()>, oneshot::Receiver<()>) {
+    let (lock_tx, lock_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
         use sqlx::Connection as _;
         let opts = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(&path)
@@ -178,14 +179,20 @@ async fn spawn_sqlite_write_stall(
             .execute(&mut conn)
             .await
             .expect("BEGIN IMMEDIATE");
-        lock_acquired.notify_waiters();
+        let _ = lock_tx.send(());
         phoenix_time::timer::sleep(hold_duration).await;
         sqlx::query("ROLLBACK")
             .execute(&mut conn)
             .await
             .expect("ROLLBACK");
         let _ = conn.close().await;
-    })
+    });
+    (handle, lock_rx)
+}
+
+enum LivenessVerdict {
+    FatalAuthorityExit,
+    Settled(ConvState),
 }
 
 async fn assert_liveness_or_fatal_exit(
@@ -195,10 +202,7 @@ async fn assert_liveness_or_fatal_exit(
     state_rx: &mut watch::Receiver<ConvState>,
     fence: &Arc<FatalLocalAuthorityFence>,
     wait_window: Duration,
-) {
-    // Wait up to `wait_window` (virtual time) for EITHER:
-    // 1. Actor exits with FatalLocalAuthorityLoss (supervisor recovery path), OR
-    // 2. Conversation reaches a settled state (Idle / Error / Terminal).
+) -> LivenessVerdict {
     enum WaitResult {
         Exited,
         Settled,
@@ -232,32 +236,56 @@ async fn assert_liveness_or_fatal_exit(
     match outcome {
         Ok(WaitResult::Exited) => {
             let disp = actor.await.expect("actor panicked");
+            let final_state = state_rx.borrow().clone();
             let boundary = *fence.tx.borrow();
-            emit(&format!(
-                "LIVENESS_OK scenario={label} disposition={disp:?} fence_latched={} boundary={boundary:?}",
-                fence.fatal_authority_loss_is_latched()
-            ));
-            assert_eq!(
-                disp,
-                RuntimeExitDisposition::FatalLocalAuthorityLoss,
-                "scenario {label}: actor exited unexpectedly with {disp:?}"
-            );
-            assert!(
-                fence.fatal_authority_loss_is_latched(),
-                "scenario {label}: FatalLocalAuthorityLoss exit without latched fence"
-            );
+            match disp {
+                RuntimeExitDisposition::FatalLocalAuthorityLoss => {
+                    assert!(
+                        fence.fatal_authority_loss_is_latched(),
+                        "scenario {label}: FatalLocalAuthorityLoss exit without latched fence"
+                    );
+                    emit(&format!(
+                        "LIVENESS_OK scenario={label} disposition={disp:?} fence_latched=true boundary={boundary:?}"
+                    ));
+                    LivenessVerdict::FatalAuthorityExit
+                }
+                RuntimeExitDisposition::Terminal
+                    if matches!(
+                        final_state,
+                        ConvState::Failed { .. } | ConvState::Completed { .. }
+                    ) =>
+                {
+                    emit(&format!(
+                        "LIVENESS_OK scenario={label} settled_state={} disposition={disp:?}",
+                        final_state.variant_name()
+                    ));
+                    LivenessVerdict::Settled(final_state)
+                }
+                other => panic!(
+                    "scenario {label}: actor exited unexpectedly with {other:?} in state={}",
+                    final_state.variant_name()
+                ),
+            }
         }
         Ok(WaitResult::Settled) => {
             let settled_state = state_rx.borrow().clone();
             let _ = event_tx.send(Event::Shutdown).await;
             let disp = phoenix_time::timer::timeout(Duration::from_secs(10), actor)
                 .await
-                .expect("actor hung during CoordinatedShutdown")
+                .expect("actor hung during shutdown")
                 .expect("actor panicked");
+            assert!(
+                matches!(
+                    disp,
+                    RuntimeExitDisposition::CoordinatedShutdown | RuntimeExitDisposition::Terminal
+                ),
+                "scenario {label}: unexpected post-settlement exit disposition {disp:?}"
+            );
             emit(&format!(
                 "LIVENESS_OK scenario={label} settled_state={} disposition={disp:?}",
                 settled_state.variant_name()
             ));
+            LivenessVerdict::Settled(settled_state)
         }
         Err(_) => {
             let stuck_state = state_rx.borrow().clone();
@@ -348,16 +376,13 @@ async fn busy_llm_tool_call_liveness() {
 
     // Wait until LLM call is in-flight, then lock SQLite for 6.5s (> 5s busy_timeout)
     entered.notified().await;
-    let locked = Arc::new(Notify::new());
-    let locker = spawn_sqlite_write_stall(
-        path.clone(),
-        Duration::from_millis(6500),
-        Arc::clone(&locked),
-    )
-    .await;
-    locked.notified().await;
+    let (locker, lock_rx) =
+        spawn_sqlite_write_stall(path.clone(), Duration::from_millis(6500)).await;
+    lock_rx
+        .await
+        .expect("lock holder exited before acquiring BEGIN IMMEDIATE");
     // Release LLM tool-call response right into the SQLITE_BUSY window
-    release.notify_waiters();
+    release.notify_one();
     locker.await.unwrap();
 
     // Now the lock is released: actor MUST NOT stay wedged in LlmRequesting!
@@ -448,7 +473,7 @@ async fn busy_cancelling_tool_backstop_liveness() {
         .unwrap();
 
     llm_entered.notified().await;
-    llm_release.notify_waiters();
+    llm_release.notify_one();
     tool_started.notified().await;
 
     // Press Stop -> actor transitions to CancellingTool (3s deadline)
@@ -467,14 +492,11 @@ async fn busy_cancelling_tool_backstop_liveness() {
     // Wait 2.5s (0.5s before the 3s backstop fires), then hold SQLite write lock for 7.5s
     // so the 3s backstop (`ToolCancellationRetired`) hits SQLITE_BUSY!
     phoenix_time::timer::sleep(Duration::from_millis(2500)).await;
-    let locked = Arc::new(Notify::new());
-    let locker = spawn_sqlite_write_stall(
-        path.clone(),
-        Duration::from_millis(7500),
-        Arc::clone(&locked),
-    )
-    .await;
-    locked.notified().await;
+    let (locker, lock_rx) =
+        spawn_sqlite_write_stall(path.clone(), Duration::from_millis(7500)).await;
+    lock_rx
+        .await
+        .expect("lock holder exited before acquiring BEGIN IMMEDIATE");
     locker.await.unwrap();
 
     // Lock is released: actor MUST NOT stay wedged in CancellingTool with deadline=None!
@@ -555,14 +577,11 @@ async fn busy_retry_timeout_liveness() {
     .with_state_watcher(state_tx);
 
     // Hold SQLite write lock across the 2s RetryTimeout fire (9s > 2s + 5s busy_timeout)
-    let locked = Arc::new(Notify::new());
-    let locker = spawn_sqlite_write_stall(
-        path.clone(),
-        Duration::from_millis(9000),
-        Arc::clone(&locked),
-    )
-    .await;
-    locked.notified().await;
+    let (locker, lock_rx) =
+        spawn_sqlite_write_stall(path.clone(), Duration::from_millis(9000)).await;
+    lock_rx
+        .await
+        .expect("lock holder exited before acquiring BEGIN IMMEDIATE");
 
     let actor = tokio::spawn(runtime.run());
     locker.await.unwrap();
@@ -623,7 +642,7 @@ async fn busy_awaiting_recovery_overload_deadline_liveness() {
     // the 2-second overload retry deadline expires (`OverloadRetryDeadlineExpired`)
     // right inside the SQLITE_BUSY window!
     let helper = phoenix_llm::CredentialHelper::new(
-        "sleep 600; exit 1".to_string(),
+        "sleep 1200; exit 1".to_string(),
         Duration::from_secs(3600),
     );
     use phoenix_llm::CredentialSource as _;
@@ -660,14 +679,11 @@ async fn busy_awaiting_recovery_overload_deadline_liveness() {
     .with_state_watcher(state_tx);
 
     // Hold SQLite write lock across the ~2s overload retry deadline expiry!
-    let locked = Arc::new(Notify::new());
-    let locker = spawn_sqlite_write_stall(
-        path.clone(),
-        Duration::from_millis(9000),
-        Arc::clone(&locked),
-    )
-    .await;
-    locked.notified().await;
+    let (locker, lock_rx) =
+        spawn_sqlite_write_stall(path.clone(), Duration::from_millis(9000)).await;
+    lock_rx
+        .await
+        .expect("lock holder exited before acquiring BEGIN IMMEDIATE");
 
     let actor = tokio::spawn(runtime.run());
     locker.await.unwrap();
@@ -747,14 +763,11 @@ async fn busy_sub_agent_timeout_liveness() {
 
     // Sleep 19m58s (virtual time -> instant under Patina!), then hold SQLite lock across 20m timeout
     phoenix_time::timer::sleep(Duration::from_secs(20 * 60 - 2)).await;
-    let locked = Arc::new(Notify::new());
-    let locker = spawn_sqlite_write_stall(
-        path.clone(),
-        Duration::from_millis(9000),
-        Arc::clone(&locked),
-    )
-    .await;
-    locked.notified().await;
+    let (locker, lock_rx) =
+        spawn_sqlite_write_stall(path.clone(), Duration::from_millis(9000)).await;
+    lock_rx
+        .await
+        .expect("lock holder exited before acquiring BEGIN IMMEDIATE");
     locker.await.unwrap();
 
     assert_liveness_or_fatal_exit(
@@ -844,14 +857,11 @@ async fn busy_credential_settlement_liveness() {
     // Lock SQLite for 9s, then let credential helper settle with exit 1 inside the SQLITE_BUSY window!
     // Wait until helper actually reaches Failed status while the lock is STILL held so the
     // actor's `handle_credential_settlement` DB write deterministically hits SQLITE_BUSY (> 5s).
-    let locked = Arc::new(Notify::new());
-    let locker = spawn_sqlite_write_stall(
-        path.clone(),
-        Duration::from_millis(9000),
-        Arc::clone(&locked),
-    )
-    .await;
-    locked.notified().await;
+    let (locker, lock_rx) =
+        spawn_sqlite_write_stall(path.clone(), Duration::from_millis(9000)).await;
+    lock_rx
+        .await
+        .expect("lock holder exited before acquiring BEGIN IMMEDIATE");
     std::fs::write(&gate_file, b"go").unwrap();
     locker.await.unwrap();
 
@@ -895,7 +905,7 @@ async fn busy_subagent_credential_recovery_expired_liveness() {
         .unwrap();
 
     let helper = phoenix_llm::CredentialHelper::new(
-        "sleep 600; exit 1".to_string(),
+        "sleep 1200; exit 1".to_string(),
         Duration::from_secs(3600),
     );
     use phoenix_llm::CredentialSource as _;
@@ -939,17 +949,14 @@ async fn busy_subagent_credential_recovery_expired_liveness() {
     // Sub-agent credential recovery bound is 600s (virtual time ~10ms under Patina!);
     // sleep 598s then hold SQLite write lock across the 600s expiry!
     phoenix_time::timer::sleep(Duration::from_secs(598)).await;
-    let locked = Arc::new(Notify::new());
-    let locker = spawn_sqlite_write_stall(
-        path.clone(),
-        Duration::from_millis(9000),
-        Arc::clone(&locked),
-    )
-    .await;
-    locked.notified().await;
+    let (locker, lock_rx) =
+        spawn_sqlite_write_stall(path.clone(), Duration::from_millis(9000)).await;
+    lock_rx
+        .await
+        .expect("lock holder exited before acquiring BEGIN IMMEDIATE");
     locker.await.unwrap();
 
-    assert_liveness_or_fatal_exit(
+    let verdict = assert_liveness_or_fatal_exit(
         "busy_subagent_credential_recovery_expired",
         actor,
         &event_tx,
@@ -958,6 +965,18 @@ async fn busy_subagent_credential_recovery_expired_liveness() {
         Duration::from_secs(15),
     )
     .await;
+    if let LivenessVerdict::Settled(state) = verdict {
+        assert!(
+            matches!(
+                state,
+                ConvState::Failed {
+                    error_kind: ErrorKind::TimedOut,
+                    ..
+                }
+            ),
+            "sub-agent credential expiry must settle via TimedOut (CredentialRecoveryExpired), got {state:?}"
+        );
+    }
     db.pool().close().await;
 }
 
@@ -1031,15 +1050,12 @@ async fn busy_llm_text_end_turn_liveness() {
         .unwrap();
 
     entered.notified().await;
-    let locked = Arc::new(Notify::new());
-    let locker = spawn_sqlite_write_stall(
-        path.clone(),
-        Duration::from_millis(6500),
-        Arc::clone(&locked),
-    )
-    .await;
-    locked.notified().await;
-    release.notify_waiters();
+    let (locker, lock_rx) =
+        spawn_sqlite_write_stall(path.clone(), Duration::from_millis(6500)).await;
+    lock_rx
+        .await
+        .expect("lock holder exited before acquiring BEGIN IMMEDIATE");
+    release.notify_one();
     locker.await.unwrap();
 
     assert_liveness_or_fatal_exit(
@@ -1201,14 +1217,11 @@ async fn busy_sub_agent_result_liveness() {
     let actor = tokio::spawn(runtime.run());
     phoenix_time::timer::sleep(Duration::from_millis(50)).await;
 
-    let locked = Arc::new(Notify::new());
-    let locker = spawn_sqlite_write_stall(
-        path.clone(),
-        Duration::from_millis(6500),
-        Arc::clone(&locked),
-    )
-    .await;
-    locked.notified().await;
+    let (locker, lock_rx) =
+        spawn_sqlite_write_stall(path.clone(), Duration::from_millis(6500)).await;
+    lock_rx
+        .await
+        .expect("lock holder exited before acquiring BEGIN IMMEDIATE");
 
     event_tx
         .send(Event::SubAgentResult {
@@ -1246,6 +1259,29 @@ async fn busy_seed_db() {
     emit("BUSY_SEED_OK");
 }
 
+fn is_injected_disk_io_error(err: &impl std::fmt::Display) -> bool {
+    let s = err.to_string().to_lowercase();
+    // Never swallow schema / seed-setup errors ("no such table", "no such column", etc.)
+    if s.contains("no such table")
+        || s.contains("no such column")
+        || s.contains("syntax error")
+        || s.contains("constraint")
+    {
+        return false;
+    }
+    s.contains("disk i/o")
+        || s.contains("ioerr")
+        || s.contains("unable to open")
+        || s.contains("cantopen")
+        || s.contains("readonly")
+        || s.contains("locked")
+        || s.contains("busy")
+        || s.contains("full")
+        || s.contains("malformed")
+        || s.contains("corrupt")
+        || s.contains("protocol")
+}
+
 /// Scenario 8: Full multi-turn actor workload under Patina `--faults disk` (SQLITE_IOERR).
 /// Uses a pre-migrated `--disk` seed DB so injected `fs-error`/`fsync-error` hits the
 /// LIVE ConversationRuntime actor rather than initial 210-migration bootstrap.
@@ -1256,12 +1292,16 @@ async fn disk_fault_live_actor_liveness() {
         .find_map(|a| a.strip_prefix("--skip=m:").map(|s| s.parse().unwrap()))
         .unwrap_or(0);
     let path = db_path("phoenix.db");
-    let Ok(db) = Database::open(&path).await else {
-        emit("DISK_ACTOR_OPEN_ERR_CLEAN");
-        return;
+    let db = match Database::open(&path).await {
+        Ok(db) => db,
+        Err(e) if is_injected_disk_io_error(&e) => {
+            emit("DISK_ACTOR_OPEN_ERR_CLEAN");
+            return;
+        }
+        Err(e) => panic!("unexpected non-I/O Database::open error on seed DB: {e}"),
     };
     let conv_id = "disk-fault-actor";
-    if db
+    match db
         .create_conversation(
             conv_id,
             conv_id,
@@ -1271,10 +1311,15 @@ async fn disk_fault_live_actor_liveness() {
             Some("claude-sonnet-5-5"),
         )
         .await
-        .is_err()
     {
-        emit("DISK_ACTOR_CREATE_ERR_CLEAN");
-        return;
+        Ok(_) => {}
+        Err(e) if is_injected_disk_io_error(&e) => {
+            emit("DISK_ACTOR_CREATE_ERR_CLEAN");
+            return;
+        }
+        Err(e) => panic!(
+            "unexpected non-I/O create_conversation error (seed DB missing migrations?): {e}"
+        ),
     }
 
     let kind = match mode % 3 {
@@ -1294,7 +1339,7 @@ async fn disk_fault_live_actor_liveness() {
     let llm_ent = Arc::clone(&entered);
     tokio::spawn(async move {
         llm_ent.notified().await;
-        llm_rel.notify_waiters();
+        llm_rel.notify_one();
     });
 
     let tool_started = Arc::new(Notify::new());

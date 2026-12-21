@@ -1,17 +1,52 @@
 #![cfg(unix)]
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 use ephyra::{gens, Config};
 use ephyra_patina::{BatchPoolConfig, EphyraPatinaDriver, JointGen, PatinaEnvSpec, WireFormat};
+
+fn verify_seed_db_preflight(patina_bin: &Path, guest_bin: &Path, seed_dir: &Path) {
+    let preflight_dir =
+        std::env::temp_dir().join(format!("patina-busy-preflight-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&preflight_dir);
+    let out = Command::new(patina_bin)
+        .args(["run", "--out"])
+        .arg(&preflight_dir)
+        .args(["--seed", "1", "--disk"])
+        .arg(seed_dir)
+        .args(["--timeout", "30", "--"])
+        .arg(guest_bin)
+        .args([
+            "--exact",
+            "runtime::busy_liveness::disk_fault_live_actor_liveness",
+            "--ignored",
+            "--nocapture",
+            "--skip=m:0",
+        ])
+        .output()
+        .expect("spawn patina preflight");
+    let stdout =
+        std::fs::read_to_string(preflight_dir.join("boot-1").join("stdout")).unwrap_or_default();
+    let stderr =
+        std::fs::read_to_string(preflight_dir.join("boot-1").join("stderr")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&preflight_dir);
+    assert!(
+        out.status.success() && stdout.contains("LIVENESS_OK"),
+        "SEED_DIR preflight failed (unmigrated or invalid seed DB at {}): status={:?}\nstdout={stdout}\nstderr={stderr}",
+        seed_dir.display(),
+        out.status.code()
+    );
+}
 
 #[test]
 fn phoenix_busy_liveness_hunt() {
     let patina_bin = PathBuf::from(std::env::var("PATINA_BIN").expect("PATINA_BIN required"));
     let guest_bin = PathBuf::from(std::env::var("GUEST_BIN").expect("GUEST_BIN required"));
     let seed_dir = PathBuf::from(std::env::var("SEED_DIR").expect("SEED_DIR required"));
+    verify_seed_db_preflight(&patina_bin, &guest_bin, &seed_dir);
     let random_tests: u64 = std::env::var("HUNT_RANDOM")
         .ok()
         .and_then(|v| v.parse().ok())
