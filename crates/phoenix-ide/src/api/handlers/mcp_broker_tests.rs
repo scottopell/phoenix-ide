@@ -1,4 +1,4 @@
-use super::{create_router, hard_delete_cascade_tests::make_test_state};
+use super::{create_router, hard_delete_cascade_tests::make_test_state, AppState};
 use axum::{
     body::{to_bytes, Body},
     extract::{ConnectInfo, Query},
@@ -8,7 +8,7 @@ use axum::{
     Form, Json, Router,
 };
 use phoenix_core::domain::instance_identity::OwnerPassword;
-use phoenix_db::{McpOAuthTokenWrite, NativeOAuthGrantCandidate};
+use phoenix_db::{Database, McpOAuthGrantId, McpOAuthTokenWrite, NativeOAuthGrantCandidate};
 use phoenix_mcp::{HttpAuth, McpClientManager, McpServerConfig};
 use serde_json::{json, Value};
 use std::{
@@ -27,6 +27,7 @@ use tower::ServiceExt;
 
 const OWNER: &str = "fixture-owner-password";
 const ROUTE: &str = "/api/mcp/status?broker_grant=fixture-slot";
+const BROKER_ENDPOINT: &str = "https://127.0.0.1:0/mcp?resource=fixture";
 const EMBER_ROUTE: &str = "/api/mcp/status?ember_grant=fixture-slot";
 const LOOPBACK: &str = "127.0.0.1:32001";
 
@@ -57,48 +58,62 @@ async fn body(response: Response) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
 }
 
-#[tokio::test]
-async fn broker_grant_inspection_is_exact_local_owner_status_not_consumer_authority() {
-    const ENDPOINT: &str = "https://127.0.0.1:0/mcp?resource=fixture";
+async fn broker_inspection_state() -> AppState {
     let mut state = make_test_state().await;
     state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
-    let manager = state.mcp_manager.clone();
-    let db = state.db.clone();
-    // Operator inspection is not readiness. Give the ordinary manager a cached
-    // definition that cannot establish an upstream session on this loopback port.
-    manager
+    // Populate the manager's definition without a reachable upstream.
+    state
+        .mcp_manager
         .reload_with_configs(vec![(
             "fixture-slot".into(),
             McpServerConfig::Http {
-                url: ENDPOINT.into(),
-                headers: std::collections::HashMap::new(),
+                url: BROKER_ENDPOINT.into(),
+                headers: HashMap::new(),
                 auth: HttpAuth::None,
                 tool_call_timeout: Duration::from_secs(1),
             },
         )])
         .await;
-    let grant = db
-        .replace_mcp_oauth_token(&McpOAuthTokenWrite {
-            refresh_target: None,
-            server_name: "fixture-slot".into(),
-            resource_uri: ENDPOINT.into(),
-            scopes: "calendar.read".into(),
-            access_token: "fixture-access-secret-not-inspected".into(),
-            refresh_token: Some("fixture-refresh-secret-not-inspected".into()),
-            expires_at: i64::MAX,
-            loopback_registration_id: None,
-        })
-        .await
-        .unwrap();
+    state
+}
+
+async fn save_broker_grant(db: &Database, scopes: String) -> McpOAuthGrantId {
+    db.replace_mcp_oauth_token(&McpOAuthTokenWrite {
+        refresh_target: None,
+        server_name: "fixture-slot".into(),
+        resource_uri: BROKER_ENDPOINT.into(),
+        scopes,
+        access_token: "fixture-access-secret-not-inspected".into(),
+        refresh_token: Some("fixture-refresh-secret-not-inspected".into()),
+        expires_at: i64::MAX,
+        loopback_registration_id: None,
+    })
+    .await
+    .unwrap()
+}
+
+async fn broker_projection(app: &Router) -> Value {
+    let response = request(app, ROUTE, Some(OWNER), Some(LOOPBACK), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    body(response).await
+}
+
+#[tokio::test]
+async fn broker_grant_inspection_is_exact_local_owner_status_not_consumer_authority() {
+    let state = broker_inspection_state().await;
+    let manager = state.mcp_manager.clone();
+    let db = state.db.clone();
+    let mut scopes = vec!["calendar.events.delete".to_owned()];
+    scopes.extend((0..62).map(|index| format!("calendar.read.{index:02}")));
+    scopes.push(format!("calendar.write.{}", "x".repeat(128)));
+    let grant = save_broker_grant(&db, scopes.join(" ")).await;
     let app = create_router(state);
-    let ok = request(&app, ROUTE, Some(OWNER), Some(LOOPBACK), None).await;
-    assert_eq!(ok.status(), StatusCode::OK);
-    assert_eq!(ok.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
-        body(ok).await,
+        broker_projection(&app).await,
         json!({
-            "status":"review_required", "reason":"verify_account_and_read_only_scopes",
-            "grant_id":grant, "granted_scopes":["calendar.read"]
+            "status":"review_required", "reason":"verify_account_scopes_and_tools",
+            "grant_id":grant, "granted_scopes":scopes
         })
     );
     for (auth, peer, forwarded, expected) in [
@@ -140,13 +155,68 @@ async fn broker_grant_inspection_is_exact_local_owner_status_not_consumer_author
         .status(),
         StatusCode::BAD_REQUEST
     );
+    assert_eq!(
+        request(&app, "/api/mcp/status", None, Some(LOOPBACK), None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     let plain = body(request(&app, "/api/mcp/status", Some(OWNER), None, None).await).await;
     assert!(plain.is_array());
     assert!(!plain.to_string().contains(&grant.to_string()));
     db.disable_mcp_server("fixture-slot").await.unwrap();
     assert_eq!(
-        body(request(&app, ROUTE, Some(OWNER), Some(LOOPBACK), None).await).await,
+        broker_projection(&app).await,
         json!({"status":"not_eligible", "reason":"disabled"})
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn broker_grant_inspection_distinguishes_oversized_invalid_and_missing_scopes() {
+    let state = broker_inspection_state().await;
+    let manager = state.mcp_manager.clone();
+    let db = state.db.clone();
+    let app = create_router(state);
+    let suffix = "x".repeat(44);
+    let oversized = (0..256)
+        .map(|index| format!("fixture-private-scope-{index:03}.{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(oversized.len() > 16 * 1024);
+    for (scopes, reason) in [
+        (oversized, "scope_metadata_too_large"),
+        (
+            "calendar.read fixture\"invalid-scope".into(),
+            "scope_metadata_invalid",
+        ),
+        (String::new(), "scopes_missing"),
+    ] {
+        save_broker_grant(&db, scopes).await;
+        assert_eq!(
+            broker_projection(&app).await,
+            json!({"status":"not_eligible", "reason":reason})
+        );
+    }
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn broker_grant_inspection_reports_metadata_query_failure_without_details() {
+    let state = broker_inspection_state().await;
+    let manager = state.mcp_manager.clone();
+    let db = state.db.clone();
+    save_broker_grant(&db, "calendar.read".into()).await;
+    let app = create_router(state);
+    assert_eq!(broker_projection(&app).await["status"], "review_required");
+
+    sqlx::query("ALTER TABLE mcp_oauth_tokens RENAME TO fixture_unavailable_tokens")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        broker_projection(&app).await,
+        json!({"status":"not_eligible", "reason":"metadata_unavailable"})
     );
     manager.shutdown().await;
 }

@@ -106,7 +106,6 @@ fn start_listener(_db: Database, _stop: CancellationToken) -> Option<Running> {
 #[derive(Clone, Copy)]
 enum Eligibility {
     ResourceMismatch,
-    ScopesMissing,
     Expired,
 }
 
@@ -116,9 +115,6 @@ fn check_metadata(
 ) -> Result<(), Eligibility> {
     if grant.resource_uri != canonical_resource(endpoint.as_str()) {
         return Err(Eligibility::ResourceMismatch);
-    }
-    if grant.scopes.is_empty() {
-        return Err(Eligibility::ScopesMissing);
     }
     if grant.expires_at <= phoenix_time::utc_now().timestamp() {
         return Err(Eligibility::Expired);

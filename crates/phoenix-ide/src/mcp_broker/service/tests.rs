@@ -39,13 +39,14 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 const KEY_BYTES: [u8; 32] = [0x35; 32];
+const ROTATED_KEY_BYTES: [u8; 32] = [0x53; 32];
 const CALENDAR: &str = "list_events";
 const OTHER: &str = "lookup_station";
 const WRITE: &str = "create_event";
 const SLOT: &str = "fixture-saved-grant";
 const SERVER: &str = "demo-calendar";
 const PATH: &str = "/fixture/mcp?resource=demo";
-const SCOPES: &str = "calendar.read";
+const SCOPES: [&str; 2] = ["calendar.read", "calendar.write"];
 const START: &str = "2030-01-01T00:00:00Z";
 const END: &str = "2030-01-02T00:00:00Z";
 const CURSOR: &str = "fixture-calendar-page-2";
@@ -68,6 +69,7 @@ struct LatePage {
 #[derive(Default)]
 struct Transcript {
     requests: Mutex<Vec<RequestSeen>>,
+    connections: AtomicUsize,
     sessions: AtomicUsize,
     late_page: Mutex<Option<LatePage>>,
 }
@@ -105,6 +107,7 @@ impl Upstream {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("https://{}{PATH}", listener.local_addr().unwrap());
         let transcript = Arc::new(Transcript::default());
+        let trace = Arc::clone(&transcript);
         let router = Router::new()
             .fallback(serve_fixture)
             .with_state(Arc::clone(&transcript));
@@ -112,6 +115,7 @@ impl Upstream {
             let mut connections = JoinSet::new();
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
+                trace.connections.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 let service = TowerToHyperService::new(router.clone());
                 connections.spawn(async move {
@@ -132,6 +136,11 @@ impl Upstream {
             transcript,
             task,
         }
+    }
+
+    async fn stop(&mut self) {
+        self.task.abort();
+        assert!((&mut self.task).await.unwrap_err().is_cancelled());
     }
 
     fn take_requests(&self) -> Vec<RequestSeen> {
@@ -409,6 +418,24 @@ struct Fixture {
     db: Database,
 }
 
+struct SocketPolicy<'a> {
+    alias: &'a str,
+    key: [u8; 32],
+    scopes: &'a [&'a str],
+    tools: &'a [&'a str],
+}
+
+impl Default for SocketPolicy<'_> {
+    fn default() -> Self {
+        Self {
+            alias: SERVER,
+            key: KEY_BYTES,
+            scopes: &SCOPES,
+            tools: &[CALENDAR, OTHER],
+        }
+    }
+}
+
 impl Fixture {
     async fn new() -> Self {
         let anchor = tempfile::tempdir_in("/tmp").unwrap();
@@ -423,15 +450,23 @@ impl Fixture {
     }
 
     fn start_socket(&self, grant: McpOAuthGrantId) -> Socket {
-        self.start_socket_with_replies(grant, None)
+        self.start_socket_with_policy(grant, SocketPolicy::default())
+    }
+
+    fn start_socket_with_policy(&self, grant: McpOAuthGrantId, policy: SocketPolicy<'_>) -> Socket {
+        self.start_socket_with_replies(grant, policy, None)
     }
 
     fn start_socket_with_replies(
         &self,
         grant: McpOAuthGrantId,
+        config: SocketPolicy<'_>,
         replies: Option<mpsc::UnboundedSender<Vec<u8>>>,
     ) -> Socket {
-        let verifier = hex(&Sha256::digest(KEY_BYTES));
+        let alias = config.alias;
+        let verifier = hex(&Sha256::digest(config.key));
+        let scopes = json!(config.scopes);
+        let tools = json!(config.tools);
         let socket = self.socket_path.to_str().unwrap();
         let endpoint = &self.upstream.endpoint;
         let policy = Policy::parse(&format!(
@@ -439,15 +474,15 @@ impl Fixture {
 version = 1
 enabled = true
 socket_path = "{socket}"
-[servers.{SERVER}]
+[servers.{alias}]
 endpoint = "{endpoint}"
 slot = "{SLOT}"
-scopes = ["{SCOPES}"]
+scopes = {scopes}
 [clients.fixture]
 token_sha256 = "{verifier}"
-[clients.fixture.grants.{SERVER}]
+[clients.fixture.grants.{alias}]
 grant_id = "{grant}"
-tools = ["{CALENDAR}", "{OTHER}"]
+tools = {tools}
 "#
         ))
         .unwrap()
@@ -482,7 +517,7 @@ tools = ["{CALENDAR}", "{OTHER}"]
             refresh_target: None,
             server_name: SLOT.into(),
             resource_uri: self.upstream.endpoint.clone(),
-            scopes: SCOPES.into(),
+            scopes: SCOPES.join(" "),
             access_token: bearer.into(),
             refresh_token: Some(format!("synthetic-refresh-{bearer}")),
             expires_at: phoenix_time::utc_now().timestamp() + 3_600,
@@ -498,17 +533,20 @@ tools = ["{CALENDAR}", "{OTHER}"]
     }
 
     async fn refresh(&self, grant: McpOAuthGrantId, bearer: &str) {
-        assert!(self
-            .db
-            .refresh_mcp_oauth_token(grant, &self.token(bearer))
-            .await
-            .unwrap());
+        self.refresh_with(grant, &self.token(bearer)).await;
+    }
+
+    async fn refresh_with(&self, grant: McpOAuthGrantId, token: &McpOAuthTokenWrite) {
+        assert!(self.db.refresh_mcp_oauth_token(grant, token).await.unwrap());
     }
 
     async fn request(&self, mut request: Value) -> Value {
-        request["v"] = json!(1);
-        request["token"] = json!(hex(&KEY_BYTES));
-        request["server"] = json!(SERVER);
+        let fields = request.as_object_mut().unwrap();
+        fields.entry("v").or_insert(json!(1));
+        fields
+            .entry("token")
+            .or_insert_with(|| json!(hex(&KEY_BYTES)));
+        fields.entry("server").or_insert(json!(SERVER));
         timeout(Duration::from_secs(12), async {
             let mut stream = UnixStream::connect(&self.socket_path).await.unwrap();
             stream
@@ -525,6 +563,15 @@ tools = ["{CALENDAR}", "{OTHER}"]
         .expect("broker response deadline")
     }
 
+    async fn check(&self, discovery: &Value, tool: &str) -> Value {
+        self.request(check_request(discovery, tool)).await
+    }
+
+    async fn assert_check_error(&self, discovery: &Value, tool: &str, code: &str) {
+        assert_error(&self.check(discovery, tool).await, code, "not_sent");
+        self.upstream.assert_no_requests();
+    }
+
     async fn discover(&self) -> Value {
         self.request(json!({"op":"discover"})).await
     }
@@ -532,8 +579,11 @@ tools = ["{CALENDAR}", "{OTHER}"]
     async fn discover_with(&self, bearer: &str) -> Value {
         let discovery = self.discover().await;
         self.upstream.assert_session(bearer, None);
-        assert_eq!(discovery["ok"], true);
-        assert!(discovery["source_revision"].is_string());
+        let source = discovery["source_revision"].as_str().unwrap();
+        assert_eq!(
+            discovery,
+            json!({"v":1, "ok":true, "source_revision":source, "tools":discovery["tools"]}),
+        );
         discovery
     }
 
@@ -581,6 +631,17 @@ impl Drop for Socket {
     }
 }
 
+fn check_request(discovery: &Value, tool: &str) -> Value {
+    json!({"op":"check", "tool":tool, "source_revision":discovery["source_revision"]})
+}
+
+fn assert_eligible(reply: &Value) {
+    assert_eq!(
+        reply,
+        &json!({"v":1, "ok":true, "status":"locally_eligible"})
+    );
+}
+
 fn assert_error(reply: &Value, code: &str, dispatch: &str) {
     assert_eq!(
         reply,
@@ -596,15 +657,22 @@ fn assert_data(reply: &Value, data: &Value) {
 async fn unix_calendar_pages_survive_same_grant_refresh_without_exposing_writes() {
     let fixture = Fixture::new().await;
     let grant = fixture.replace("initial").await;
-    let socket = fixture.start_socket(grant);
+    let socket = fixture.start_socket_with_policy(
+        grant,
+        SocketPolicy {
+            tools: &[CALENDAR],
+            ..SocketPolicy::default()
+        },
+    );
     let discovery = fixture.discover_with("initial").await;
     let tools = discovery["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
-    for name in [CALENDAR, OTHER] {
-        let entry = tools.iter().find(|t| t["name"] == name).unwrap();
-        assert_eq!(entry["input_schema"], tool(name)["inputSchema"]);
-        assert!(entry["schema_revision"].is_string());
-    }
+    let schema = tools[0]["schema_revision"].as_str().unwrap();
+    assert_eq!(
+        tools.as_slice(),
+        [
+            json!({"name":CALENDAR, "input_schema":tool(CALENDAR)["inputSchema"], "schema_revision":schema})
+        ],
+    );
 
     assert_error(
         &fixture
@@ -614,6 +682,19 @@ async fn unix_calendar_pages_survive_same_grant_refresh_without_exposing_writes(
         "not_sent",
     );
     fixture.upstream.assert_no_requests();
+
+    assert_error(
+        &fixture
+            .request(json!({
+                "op":"call", "tool":CALENDAR, "arguments":calendar_args(None),
+                "source_revision":discovery["source_revision"],
+                "schema_revision":format!("{schema}-stale"),
+            }))
+            .await,
+        "stale_capability",
+        "not_sent",
+    );
+    fixture.upstream.assert_session("initial", None);
 
     let first = fixture
         .call_with("initial", &discovery, CALENDAR, &calendar_args(None))
@@ -631,6 +712,213 @@ async fn unix_calendar_pages_survive_same_grant_refresh_without_exposing_writes(
 }
 
 #[tokio::test]
+async fn unix_check_needs_neither_a_decodable_bearer_nor_an_available_upstream() {
+    let mut fixture = Fixture::new().await;
+    let grant = fixture.replace("initial").await;
+    let socket = fixture.start_socket(grant);
+    let discovery = fixture.discover_with("initial").await;
+    let connections = fixture
+        .upstream
+        .transcript
+        .connections
+        .load(Ordering::SeqCst);
+
+    assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+    fixture.upstream.assert_no_requests();
+    fixture
+        .assert_check_error(&discovery, WRITE, "denied")
+        .await;
+
+    let mut extra_field = check_request(&discovery, CALENDAR);
+    extra_field["schema_revision"] = json!("not-part-of-check");
+    assert_error(
+        &fixture.request(extra_field).await,
+        "invalid_request",
+        "not_sent",
+    );
+
+    // Keep valid grant metadata beside an access token SQLite cannot decode as UTF-8.
+    sqlx::query(
+        "UPDATE mcp_oauth_tokens SET access_token = CAST(X'FF' AS TEXT) WHERE server_name = ?1",
+    )
+    .bind(SLOT)
+    .execute(fixture.db.pool())
+    .await
+    .unwrap();
+    assert!(fixture.db.mcp_broker_grant(SLOT).await.is_err());
+    assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+    fixture.upstream.assert_no_requests();
+    assert_eq!(
+        fixture
+            .upstream
+            .transcript
+            .connections
+            .load(Ordering::SeqCst),
+        connections,
+    );
+
+    fixture.refresh(grant, "rotated").await;
+    fixture.upstream.stop().await;
+    assert_error(&fixture.discover().await, "unavailable", "not_sent");
+    assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+    fixture
+        .assert_check_error(&discovery, WRITE, "denied")
+        .await;
+    socket.close().await;
+}
+
+#[tokio::test]
+async fn unix_check_rechecks_client_key_tool_and_alias_after_restart() {
+    let fixture = Fixture::new().await;
+    let grant = fixture.replace("initial").await;
+    let socket = fixture.start_socket(grant);
+    let discovery = fixture.discover_with("initial").await;
+    assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+    fixture.upstream.assert_no_requests();
+    socket.close().await;
+
+    let socket = fixture.start_socket_with_policy(
+        grant,
+        SocketPolicy {
+            key: ROTATED_KEY_BYTES,
+            ..SocketPolicy::default()
+        },
+    );
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "unauthenticated")
+        .await;
+    let mut rotated = check_request(&discovery, CALENDAR);
+    rotated["token"] = json!(hex(&ROTATED_KEY_BYTES));
+    assert_eligible(&fixture.request(rotated).await);
+    fixture.upstream.assert_no_requests();
+    socket.close().await;
+
+    let socket = fixture.start_socket_with_policy(
+        grant,
+        SocketPolicy {
+            tools: &[OTHER],
+            ..SocketPolicy::default()
+        },
+    );
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "denied")
+        .await;
+    assert_eligible(&fixture.check(&discovery, OTHER).await);
+    fixture.upstream.assert_no_requests();
+    socket.close().await;
+
+    let alias = "renamed-calendar";
+    let socket = fixture.start_socket_with_policy(
+        grant,
+        SocketPolicy {
+            alias,
+            ..SocketPolicy::default()
+        },
+    );
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "denied")
+        .await;
+    let mut rebound = check_request(&discovery, CALENDAR);
+    rebound["server"] = json!(alias);
+    assert_error(
+        &fixture.request(rebound).await,
+        "source_changed",
+        "not_sent",
+    );
+    fixture.upstream.assert_no_requests();
+    socket.close().await;
+}
+
+#[tokio::test]
+async fn unix_check_requires_the_full_scope_set() {
+    let fixture = Fixture::new().await;
+    let extra_scopes = (0..40)
+        .map(|n| format!("fixture.scope.{n}"))
+        .collect::<Vec<_>>();
+    let scopes = SCOPES
+        .into_iter()
+        .chain(extra_scopes.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let approved_scopes = scopes.join(" ");
+    let mut token = fixture.token("initial");
+    token.scopes.clone_from(&approved_scopes);
+    let grant = fixture.db.replace_mcp_oauth_token(&token).await.unwrap();
+    let socket = fixture.start_socket_with_policy(
+        grant,
+        SocketPolicy {
+            scopes: &scopes,
+            ..SocketPolicy::default()
+        },
+    );
+    let discovery = fixture.discover_with("initial").await;
+    assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+    fixture.upstream.assert_no_requests();
+
+    for changed_scopes in [
+        format!("{approved_scopes} calendar.delete"),
+        scopes[..scopes.len() - 1].join(" "),
+        String::new(),
+        approved_scopes.replacen(' ', "\t", 1),
+        format!("{approved_scopes:width$}", width = 16 * 1024 + 1),
+    ] {
+        token.scopes = changed_scopes;
+        fixture.refresh_with(grant, &token).await;
+        fixture
+            .assert_check_error(&discovery, CALENDAR, "denied")
+            .await;
+        assert_error(&fixture.discover().await, "denied", "not_sent");
+        fixture.upstream.assert_no_requests();
+    }
+
+    token.scopes = scopes.iter().rev().copied().collect::<Vec<_>>().join(" ");
+    fixture.refresh_with(grant, &token).await;
+    assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+    fixture.upstream.assert_no_requests();
+    socket.close().await;
+}
+
+#[tokio::test]
+async fn unix_check_rechecks_saved_grant_state() {
+    let fixture = Fixture::new().await;
+    let grant = fixture.replace("initial").await;
+    let socket = fixture.start_socket(grant);
+    let discovery = fixture.discover_with("initial").await;
+
+    let mut expired = fixture.token("rotated");
+    expired.expires_at = phoenix_time::utc_now().timestamp() - 60;
+    fixture.refresh_with(grant, &expired).await;
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "reauth_required")
+        .await;
+    fixture.refresh(grant, "rotated").await;
+    assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+    fixture.upstream.assert_no_requests();
+
+    fixture.db.disable_mcp_server(SLOT).await.unwrap();
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "denied")
+        .await;
+    fixture.db.enable_mcp_server(SLOT).await.unwrap();
+    assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+    fixture.upstream.assert_no_requests();
+
+    fixture.db.record_mcp_oauth_removal(SLOT).await.unwrap();
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "denied")
+        .await;
+    fixture.db.complete_mcp_oauth_removal(SLOT).await.unwrap();
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "reauth_required")
+        .await;
+
+    fixture.db.pool().close().await;
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "unavailable")
+        .await;
+    socket.close().await;
+}
+
+#[tokio::test]
 async fn unix_pagination_fences_same_slot_replacement_even_after_reapproval() {
     let fixture = Fixture::new().await;
     let grant = fixture.replace("initial").await;
@@ -644,6 +932,9 @@ async fn unix_pagination_fences_same_slot_replacement_even_after_reapproval() {
 
     let replacement = fixture.replace("replacement").await;
     assert_ne!(replacement, grant);
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "approval_required")
+        .await;
     assert_error(&fixture.discover().await, "approval_required", "not_sent");
     assert_error(
         &fixture.call(&discovery, CALENDAR, &next_args).await,
@@ -654,6 +945,9 @@ async fn unix_pagination_fences_same_slot_replacement_even_after_reapproval() {
     socket.close().await;
 
     let reapproved = fixture.start_socket(replacement);
+    fixture
+        .assert_check_error(&discovery, CALENDAR, "source_changed")
+        .await;
     assert_error(
         &fixture.call(&discovery, CALENDAR, &next_args).await,
         "source_changed",
@@ -666,6 +960,8 @@ async fn unix_pagination_fences_same_slot_replacement_even_after_reapproval() {
         discovery["source_revision"]
     );
     assert_eq!(new_discovery["tools"], discovery["tools"]);
+    assert_eligible(&fixture.check(&new_discovery, CALENDAR).await);
+    fixture.upstream.assert_no_requests();
     // The replacement would have returned a plausible terminal page if sent the old cursor.
     assert_data(
         &fixture
@@ -784,7 +1080,7 @@ async fn unix_python_calendar_completes_or_stops_before_late_final_page() {
     socket.close().await;
 
     let (replies, mut replies_rx) = mpsc::unbounded_channel();
-    let socket = fixture.start_socket_with_replies(grant, Some(replies));
+    let socket = fixture.start_socket_with_replies(grant, SocketPolicy::default(), Some(replies));
     let (requested, requested_rx) = oneshot::channel();
     let (release, release_rx) = oneshot::channel();
     *fixture.upstream.transcript.late_page.lock().unwrap() = Some(LatePage {

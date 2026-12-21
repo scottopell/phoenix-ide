@@ -60,7 +60,10 @@ mod svg_artifacts;
 mod tool_round_materialization_tests;
 pub use svg_artifacts::SvgArtifact;
 mod lineage;
+mod mcp_broker_scopes;
+use mcp_broker_scopes::SCOPE_BYTE_LIMIT;
 mod migrations;
+pub use mcp_broker_scopes::{McpBrokerScopeError, McpBrokerScopes, MCP_BROKER_SCOPE_MAX_BYTES};
 mod product_creation;
 #[cfg(all(target_os = "macos", feature = "test-support"))]
 pub use product_creation::workspace_preparation::mac_fixture_authority::MacProjectFixture;
@@ -1094,7 +1097,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthTokenRow {
 pub struct McpBrokerGrantFields {
     pub grant_id: McpOAuthGrantId,
     pub resource_uri: String,
-    pub scopes: Vec<String>,
+    pub scopes: McpBrokerScopes,
     pub expires_at: i64,
 }
 
@@ -1108,6 +1111,9 @@ pub enum McpBrokerGrantState<T> {
     RemovalPending,
     Disabled,
     Missing,
+    ScopesMissing,
+    ScopeMetadataInvalid,
+    ScopeMetadataTooLarge,
 }
 
 pub type McpBrokerGrant = McpBrokerGrantState<McpBrokerAccessGrant>;
@@ -1126,12 +1132,34 @@ fn decode_mcp_broker_grant<T>(
     let Some(grant_id) = row.try_get::<Option<&[u8]>, _>("grant_id")? else {
         return Ok(McpBrokerGrantState::Missing);
     };
-    let scopes: String = row.try_get("scopes")?;
+    let grant_id = decode_mcp_oauth_grant_id(grant_id)?;
+    let resource_uri = row.try_get("resource_uri")?;
+    let expires_at = row.try_get("expires_at")?;
+    if row.try_get::<bool, _>("scopes_too_large")? {
+        return Ok(McpBrokerGrantState::ScopeMetadataTooLarge);
+    }
+    let scopes = match row.try_get::<Option<&str>, _>("scopes") {
+        Ok(Some(raw)) => match McpBrokerScopes::from_saved(raw) {
+            Ok(scopes) => scopes,
+            Err(McpBrokerScopeError::Missing) => return Ok(McpBrokerGrantState::ScopesMissing),
+            Err(McpBrokerScopeError::Invalid | McpBrokerScopeError::Duplicate) => {
+                return Ok(McpBrokerGrantState::ScopeMetadataInvalid);
+            }
+            Err(McpBrokerScopeError::TooLarge) => {
+                return Ok(McpBrokerGrantState::ScopeMetadataTooLarge);
+            }
+        },
+        Ok(None) => return Ok(McpBrokerGrantState::ScopesMissing),
+        Err(sqlx::Error::ColumnDecode { .. }) => {
+            return Ok(McpBrokerGrantState::ScopeMetadataInvalid);
+        }
+        Err(error) => return Err(error),
+    };
     available(McpBrokerGrantFields {
-        grant_id: decode_mcp_oauth_grant_id(grant_id)?,
-        resource_uri: row.try_get("resource_uri")?,
-        scopes: scopes.split_whitespace().map(str::to_owned).collect(),
-        expires_at: row.try_get("expires_at")?,
+        grant_id,
+        resource_uri,
+        scopes,
+        expires_at,
     })
     .map(McpBrokerGrantState::Available)
 }
@@ -1143,7 +1171,9 @@ macro_rules! mcp_broker_grant_projection {
                 SELECT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1) AS removal_pending,
                        EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1) AS disabled
              )
-             SELECT removal_pending, disabled, grant_id, resource_uri, scopes, expires_at",
+             SELECT removal_pending, disabled, grant_id, resource_uri, expires_at,
+                    COALESCE(length(CAST(scopes AS BLOB)) > ?2, 0) AS scopes_too_large,
+                    CASE WHEN length(CAST(scopes AS BLOB)) <= ?2 THEN scopes END AS scopes",
             $extra_columns,
             " FROM state
               LEFT JOIN mcp_oauth_tokens ON server_name = ?1 AND NOT removal_pending AND NOT disabled",
@@ -4507,10 +4537,13 @@ impl Database {
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
     pub async fn mcp_broker_grant(&self, name: &str) -> DbResult<McpBrokerGrant> {
-        let row = sqlx::query(mcp_broker_grant_projection!(", access_token"))
-            .bind(name)
-            .fetch_one(&self.pool)
-            .await?;
+        let row = sqlx::query(mcp_broker_grant_projection!(
+            ", CASE WHEN length(CAST(scopes AS BLOB)) <= ?2 THEN access_token END AS access_token"
+        ))
+        .bind(name)
+        .bind(SCOPE_BYTE_LIMIT)
+        .fetch_one(&self.pool)
+        .await?;
         Ok(decode_mcp_broker_grant(&row, |metadata| {
             Ok(McpBrokerAccessGrant {
                 metadata,
@@ -4527,6 +4560,7 @@ impl Database {
     pub async fn mcp_broker_grant_metadata(&self, name: &str) -> DbResult<McpBrokerGrantMetadata> {
         let row = sqlx::query(mcp_broker_grant_projection!(""))
             .bind(name)
+            .bind(SCOPE_BYTE_LIMIT)
             .fetch_one(&self.pool)
             .await?;
         Ok(decode_mcp_broker_grant(&row, Ok)?)
@@ -20300,7 +20334,11 @@ mod tests {
         let metadata = McpBrokerGrantFields {
             grant_id,
             resource_uri: token.resource_uri,
-            scopes: vec!["calendar.read".into(), "events.read".into()],
+            scopes: McpBrokerScopes::from_approved(vec![
+                "events.read".into(),
+                "calendar.read".into(),
+            ])
+            .unwrap(),
             expires_at: token.expires_at,
         };
         assert!(matches!(
@@ -20358,6 +20396,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_broker_projections_preserve_all_scopes_at_the_byte_limit() {
+        let db = Database::open_in_memory().await.unwrap();
+        let mut scopes: Vec<_> = (0..40).rev().map(|n| format!("read.{n:02}")).collect();
+        let remaining = MCP_BROKER_SCOPE_MAX_BYTES - scopes.join(" ").len() - 1;
+        scopes.push("w".repeat(remaining));
+        let mut token = McpOAuthTokenWrite {
+            refresh_target: None,
+            server_name: "calendar".into(),
+            resource_uri: "https://mcp.example/mcp".into(),
+            scopes: scopes.join(" "),
+            access_token: "synthetic-access".into(),
+            refresh_token: None,
+            expires_at: 1_900_000_000,
+            loopback_registration_id: None,
+        };
+        assert_eq!(token.scopes.len(), MCP_BROKER_SCOPE_MAX_BYTES);
+        let expected = McpBrokerScopes::from_approved(scopes).unwrap();
+        db.replace_mcp_oauth_token(&token).await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+            McpBrokerGrantState::Available(saved) if saved.scopes == expected
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::Available(saved)
+                if saved.metadata.scopes == expected && saved.access_token == token.access_token
+        ));
+
+        // Canonical size is unchanged; the raw saved field still exceeds the cap.
+        token.scopes.push(' ');
+        db.replace_mcp_oauth_token(&token).await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+            McpBrokerGrantState::ScopeMetadataTooLarge
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::ScopeMetadataTooLarge
+        ));
+    }
+
+    #[tokio::test]
+    async fn mcp_broker_projections_distinguish_missing_invalid_and_failed_scope_reads() {
+        let db = Database::open_in_memory().await.unwrap();
+        let token = McpOAuthTokenWrite {
+            refresh_target: None,
+            server_name: "calendar".into(),
+            resource_uri: "https://mcp.example/mcp".into(),
+            scopes: "write  read read".into(),
+            access_token: "synthetic-access".into(),
+            refresh_token: None,
+            expires_at: 1_900_000_000,
+            loopback_registration_id: None,
+        };
+        db.replace_mcp_oauth_token(&token).await.unwrap();
+        let McpBrokerGrantState::Available(saved) =
+            db.mcp_broker_grant_metadata("calendar").await.unwrap()
+        else {
+            panic!("duplicate saved tokens should normalize to the same set");
+        };
+        assert_eq!(saved.scopes.into_vec(), ["read", "write"]);
+
+        for raw in ["", "  "] {
+            sqlx::query("UPDATE mcp_oauth_tokens SET scopes = ?")
+                .bind(raw)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            assert!(matches!(
+                db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+                McpBrokerGrantState::ScopesMissing
+            ));
+            assert!(matches!(
+                db.mcp_broker_grant("calendar").await.unwrap(),
+                McpBrokerGrantState::ScopesMissing
+            ));
+        }
+
+        for invalid_sql in [
+            "UPDATE mcp_oauth_tokens SET scopes = 'read*'",
+            "UPDATE mcp_oauth_tokens SET scopes = 'read' || char(9) || 'write'",
+            "UPDATE mcp_oauth_tokens SET scopes = 'read' || char(0) || 'write'",
+            "UPDATE mcp_oauth_tokens SET scopes = CAST(X'FF' AS TEXT)",
+            "UPDATE mcp_oauth_tokens SET scopes = CAST('read' AS BLOB)",
+        ] {
+            sqlx::query(invalid_sql).execute(db.pool()).await.unwrap();
+            assert!(matches!(
+                db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+                McpBrokerGrantState::ScopeMetadataInvalid
+            ));
+            assert!(matches!(
+                db.mcp_broker_grant("calendar").await.unwrap(),
+                McpBrokerGrantState::ScopeMetadataInvalid
+            ));
+        }
+
+        sqlx::query("UPDATE mcp_oauth_tokens SET scopes = 'read', expires_at = X'FF'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await,
+            Err(DbError::Sqlx(sqlx::Error::ColumnDecode { .. }))
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await,
+            Err(DbError::Sqlx(sqlx::Error::ColumnDecode { .. }))
+        ));
+    }
+
+    #[tokio::test]
     async fn mcp_broker_projections_do_not_read_unneeded_credential_columns() {
         let db = Database::open_in_memory().await.unwrap();
         let token = McpOAuthTokenWrite {
@@ -20402,6 +20551,27 @@ mod tests {
             McpBrokerGrantState::Available(_)
         ));
         assert!(db.mcp_broker_grant("calendar").await.is_err());
+        // TEXT length stops at NUL; the BLOB byte length must see the entire field.
+        sqlx::query("UPDATE stored_tokens SET scopes = ?")
+            .bind(format!("read\0{}", "x".repeat(MCP_BROKER_SCOPE_MAX_BYTES)))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let row = sqlx::query(mcp_broker_grant_projection!(""))
+            .bind("calendar")
+            .bind(SCOPE_BYTE_LIMIT)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert!(row.try_get::<Option<&str>, _>("scopes").unwrap().is_none());
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+            McpBrokerGrantState::ScopeMetadataTooLarge
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::ScopeMetadataTooLarge
+        ));
         db.disable_mcp_server("calendar").await.unwrap();
         assert!(matches!(
             db.mcp_broker_grant("calendar").await.unwrap(),
