@@ -290,6 +290,7 @@ async fn process_claimed_product_creation(
             .map_err(|error| error.to_string())?
             .into_iter()
             .find(|reservation| reservation.id == reservation_id);
+        let replaying_reservation = existing_reservation.is_some();
         let legacy_path =
             deterministic_worktree_path(&repo_root, job.product_conversation_id.as_str());
         let (planned_path, legacy) = if let Some(reservation) = existing_reservation {
@@ -413,9 +414,9 @@ async fn process_claimed_product_creation(
                         persisted_ownership_token.as_deref(),
                     )?
                 } else {
-                    if legacy || had_durable_ownership {
+                    if legacy || had_durable_ownership || replaying_reservation {
                         return Err(
-                            "missing previously owned worktree reservation requires manual recovery".into(),
+                            "missing replayed worktree reservation requires manual recovery".into(),
                         );
                     }
                     std::fs::create_dir_all(
@@ -3537,6 +3538,62 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    async fn external_workspace_accepts_non_utf8_main_with_separate_git_dir() {
+        use std::os::unix::ffi::OsStringExt;
+        let home = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let main = roots
+            .path()
+            .join(std::ffi::OsString::from_vec(b"main-\xff".to_vec()));
+        std::fs::create_dir(&main).unwrap();
+        let git_dir = roots.path().join("git-dir");
+        for args in [
+            vec![
+                "init",
+                "--initial-branch=main",
+                "--separate-git-dir",
+                git_dir.to_str().unwrap(),
+            ],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec![
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            crate::git_ops::run_git(&main, &args).unwrap();
+        }
+        let linked = roots.path().join("linked");
+        crate::git_ops::run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .unwrap();
+        assert!(external_managed_worktree_path(home.path(), &linked, "id").is_ok());
+        let db = Database::open_in_memory().await.unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "non-utf8-main", &linked).await;
+        let _delivery_result = process_claimed_product_creation(&manager, &claimed).await;
+        assert!(db
+            .get_product_creation_job("non-utf8-main")
+            .await
+            .unwrap()
+            .unwrap()
+            .published_conversation_id
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn lost_git_repository_cannot_publish_direct_over_active_reservation() {
         let (_directory, repo) = initialized_product_repository();
         let db = Database::open_in_memory().await.unwrap();
@@ -3779,6 +3836,78 @@ mod product_creation_delivery_replay_tests {
         assert_eq!(
             std::fs::read(foreign.join("valuable")).unwrap(),
             b"untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_unowned_reservation_does_not_adopt_replaced_source() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let mut claimed =
+            accept_and_claim_product_at(&db, "replaced-before-ownership", &repo).await;
+        let (oid, base) = strict_product_creation_pin(&repo).unwrap();
+        db.pin_product_creation_once(
+            "replaced-before-ownership",
+            &claimed.claim,
+            &oid,
+            &base,
+            "fresh",
+        )
+        .await
+        .unwrap();
+        claimed.job = db
+            .get_product_creation_job("replaced-before-ownership")
+            .await
+            .unwrap()
+            .unwrap();
+        let path = external_managed_worktree_path(
+            manager.runtime_home(),
+            &repo,
+            claimed.job.product_conversation_id.as_str(),
+        )
+        .unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "replaced-before-ownership:worktree",
+                "replaced-before-ownership",
+                &claimed.claim,
+                repo.to_str().unwrap(),
+                path.to_str().unwrap(),
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap());
+        let old = repo.with_extension("old");
+        std::fs::rename(&repo, &old).unwrap();
+        crate::git_ops::run_git(
+            old.parent().unwrap(),
+            &[
+                "clone",
+                "--no-local",
+                old.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let error = process_claimed_product_creation(&manager, &claimed)
+            .await
+            .unwrap_err();
+        assert!(error.contains("requires manual recovery"), "{error}");
+        assert!(!path.exists());
+        let job = db
+            .get_product_creation_job("replaced-before-ownership")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(job.published_conversation_id.is_none());
+        assert_ne!(
+            db.get_product_creation_resource_reservations("replaced-before-ownership")
+                .await
+                .unwrap()[0]
+                .status,
+            "released"
         );
     }
 
@@ -6590,14 +6719,15 @@ fn external_managed_worktree_path(
         }
     }
     let workspace = path.parent().ok_or("external workspace has no parent")?;
+    use std::os::unix::ffi::OsStrExt;
     let registered =
-        crate::git_ops::run_git(&repository, &["worktree", "list", "--porcelain", "-z"])?;
+        crate::git_ops::run_git_bytes(&repository, &["worktree", "list", "--porcelain", "-z"])?;
     let main_checkout = registered
-        .split('\0')
+        .split(|byte| *byte == 0)
         .next()
-        .and_then(|record| record.strip_prefix("worktree "))
+        .and_then(|record| record.strip_prefix(b"worktree "))
         .ok_or("could not identify the repository's main checkout")?;
-    let main_checkout = PathBuf::from(main_checkout)
+    let main_checkout = PathBuf::from(std::ffi::OsStr::from_bytes(main_checkout))
         .canonicalize()
         .map_err(|error| format!("cannot resolve repository main checkout: {error}"))?;
     for root in [&repository, &main_checkout] {

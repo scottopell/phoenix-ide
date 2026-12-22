@@ -153,8 +153,25 @@ pub(crate) fn run_git_bounded_with_env(
     })
 }
 
+pub(crate) fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut command = git_command();
+    command.args(args).current_dir(cwd);
+    run_git_command_bounded_bytes_with(
+        command,
+        args,
+        std::time::Duration::from_secs(30),
+        |child, started, timeout| {
+            wait_for_child_with(
+                || child.try_wait(),
+                || started.elapsed() >= timeout,
+                || phoenix_time::sleep_blocking(std::time::Duration::from_millis(20)),
+            )
+        },
+    )
+}
+
 fn run_git_command_bounded_with(
-    mut command: std::process::Command,
+    command: std::process::Command,
     args: &[&str],
     timeout: std::time::Duration,
     wait_for_child: impl FnOnce(
@@ -163,6 +180,20 @@ fn run_git_command_bounded_with(
         std::time::Duration,
     ) -> std::io::Result<ChildWait<std::process::ExitStatus>>,
 ) -> Result<String, String> {
+    let stdout = run_git_command_bounded_bytes_with(command, args, timeout, wait_for_child)?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+fn run_git_command_bounded_bytes_with(
+    mut command: std::process::Command,
+    args: &[&str],
+    timeout: std::time::Duration,
+    wait_for_child: impl FnOnce(
+        &mut std::process::Child,
+        phoenix_time::Instant,
+        std::time::Duration,
+    ) -> std::io::Result<ChildWait<std::process::ExitStatus>>,
+) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::process::Stdio;
     use std::sync::mpsc;
@@ -228,7 +259,7 @@ fn run_git_command_bounded_with(
     let _ = stderr_reader.join();
 
     if status.success() {
-        Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string())
+        Ok(stdout_bytes)
     } else {
         Err(format!(
             "git {} failed: {}",
