@@ -154,20 +154,23 @@ pub(crate) fn run_git_bounded_with_env(
 }
 
 pub(crate) fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    run_git_bytes_bounded(cwd, args, std::time::Duration::from_secs(30))
+}
+
+pub(crate) fn run_git_bytes_bounded(
+    cwd: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
     let mut command = git_command();
-    command.args(args).current_dir(cwd);
-    run_git_command_bounded_bytes_with(
-        command,
-        args,
-        std::time::Duration::from_secs(30),
-        |child, started, timeout| {
-            wait_for_child_with(
-                || child.try_wait(),
-                || started.elapsed() >= timeout,
-                || phoenix_time::sleep_blocking(std::time::Duration::from_millis(20)),
-            )
-        },
-    )
+    command.args(args).current_dir(cwd).env("LC_ALL", "C");
+    run_git_command_bounded_bytes_with(command, args, timeout, |child, started, timeout| {
+        wait_for_child_with(
+            || child.try_wait(),
+            || started.elapsed() >= timeout,
+            || phoenix_time::sleep_blocking(std::time::Duration::from_millis(20)),
+        )
+    })
 }
 
 fn run_git_command_bounded_with(

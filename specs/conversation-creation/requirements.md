@@ -95,6 +95,7 @@ THE SYSTEM SHALL place it at `Developer/Phoenix/{product-conversation-id}/checko
 AND SHALL NOT modify the source checkout's files, index, refs, tracked ignore files, or local Git exclude to accommodate the workspace
 AND SHALL preserve the exact persisted destination and repository association of an existing reservation rather than move or replace it
 AND SHALL reject placement within any selected checkout or its main checkout using actual filesystem identities, including case aliases
+AND SHALL reject placement beneath an existing Git checkout and reject a destination that cannot be represented losslessly in the persisted path format before reserving it
 AND SHALL accept replay only for the exact legacy destination or the exact external destination under the configured home, retaining other reservations for investigation
 AND SHALL verify a replayed worktree's exact root and Git common directory against the current source before accepting its ownership marker
 AND SHALL retain a missing replayed reservation for investigation, including one without a recorded ownership token, rather than materialize it from an unverified replacement source

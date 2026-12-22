@@ -324,6 +324,9 @@ async fn process_claimed_product_creation(
                 false,
             )
         };
+        if planned_path.to_str().is_none() {
+            return Err("worktree path is not valid UTF-8".to_string());
+        }
         let reserved = manager
             .db()
             .reserve_product_creation_resource(
@@ -1375,8 +1378,11 @@ async fn cleanup_unpublished_product_staging_path_with_hook(
                 StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
             ));
         }
-        let Ok(actual_root) = crate::git_ops::run_git(&path, &["rev-parse", "--show-toplevel"])
-        else {
+        let Ok(actual_root) = git_path_output(
+            &path,
+            &["rev-parse", "--show-toplevel"],
+            Duration::from_secs(30),
+        ) else {
             return Ok(StagingCleanupOutcome::OwnershipConflict(
                 StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
             ));
@@ -1386,7 +1392,7 @@ async fn cleanup_unpublished_product_staging_path_with_hook(
                 StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
             ));
         };
-        if Path::new(actual_root.trim()) != expected_root {
+        if actual_root != expected_root {
             return Ok(StagingCleanupOutcome::OwnershipConflict(
                 StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
             ));
@@ -1680,26 +1686,41 @@ fn run_git_with_timeout(
 }
 
 pub(crate) fn discover_product_repository(cwd: &Path) -> Result<Option<String>, String> {
-    match crate::git_ops::run_git_with_env(
+    match git_path_output(
         cwd,
         &["rev-parse", "--show-toplevel"],
-        &[("LC_ALL", "C")],
+        Duration::from_secs(30),
     ) {
-        Ok(root) => Path::new(root.trim())
-            .canonicalize()
-            .map(|path| Some(path.to_string_lossy().to_string()))
-            .map_err(|error| format!("could not canonicalize repository checkout root: {error}")),
+        Ok(root) => {
+            let path = root.canonicalize().map_err(|error| {
+                format!("could not canonicalize repository checkout root: {error}")
+            })?;
+            Ok(Some(
+                path.to_str()
+                    .ok_or("repository checkout root is not valid UTF-8")?
+                    .to_string(),
+            ))
+        }
         Err(error) if error.contains("not a git repository") => Ok(None),
         Err(error) => Err(format!("could not determine repository context: {error}")),
     }
 }
 
-fn git_common_dir_for_repository_root(repo_root: &Path) -> Result<String, String> {
-    crate::git_ops::run_git(
+fn git_path_output(repo_root: &Path, args: &[&str], timeout: Duration) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut output = crate::git_ops::run_git_bytes_bounded(repo_root, args, timeout)?;
+    if output.pop() != Some(b'\n') || output.is_empty() || output.contains(&0) {
+        return Err("invalid Git path output".to_string());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(output)))
+}
+
+fn git_common_dir_for_repository_root(repo_root: &Path) -> Result<PathBuf, String> {
+    git_path_output(
         repo_root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        Duration::from_secs(30),
     )
-    .map(|value| value.trim().to_string())
 }
 
 fn validate_detached_worktree(worktree_path: &Path, expected_oid: &str) -> Result<(), String> {
@@ -1734,11 +1755,12 @@ fn verify_existing_product_creation_staging(
 }
 
 fn product_creation_owner_marker_path(worktree_path: &Path) -> Result<PathBuf, String> {
-    let git_dir = crate::git_ops::run_git(
+    let git_dir = git_path_output(
         worktree_path,
         &["rev-parse", "--path-format=absolute", "--git-dir"],
+        Duration::from_secs(30),
     )?;
-    Ok(PathBuf::from(git_dir.trim()).join(PRODUCT_CREATION_OWNER_MARKER))
+    Ok(git_dir.join(PRODUCT_CREATION_OWNER_MARKER))
 }
 
 fn write_product_creation_owner_marker(
@@ -2839,13 +2861,13 @@ impl RepositoryMutationLock {
         repo_root: &Path,
         timeout: Duration,
     ) -> Result<(std::fs::File, PathBuf), (String, ErrorKind)> {
-        let common_dir = run_git_with_timeout(
+        let common_dir = git_path_output(
             repo_root,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             timeout,
         )
         .map_err(|error| (error, ErrorKind::ServerError))?;
-        Self::open_common_directory_file(Path::new(common_dir.trim()))
+        Self::open_common_directory_file(&common_dir)
     }
 
     fn open_common_directory_file(
@@ -3537,6 +3559,32 @@ mod product_creation_delivery_replay_tests {
         );
     }
 
+    #[test]
+    fn external_workspace_rejects_non_utf8_home_before_creating_directories() {
+        use std::os::unix::ffi::OsStringExt;
+        let (_directory, repo) = initialized_product_repository();
+        let root = tempfile::tempdir().unwrap();
+        let home = root
+            .path()
+            .join(std::ffi::OsString::from_vec(b"home-\xff".to_vec()));
+        std::fs::create_dir(&home).unwrap();
+        let error = external_managed_worktree_path(&home, &repo, "id").unwrap_err();
+        assert!(error.contains("UTF-8"), "{error}");
+        assert!(!home.join("Developer").exists());
+    }
+
+    #[test]
+    fn external_workspace_rejects_unrelated_parent_checkout() {
+        let (_directory, repo) = initialized_product_repository();
+        let home = tempfile::tempdir().unwrap();
+        let developer = home.path().join("Developer");
+        std::fs::create_dir(&developer).unwrap();
+        crate::git_ops::run_git(&developer, &["init"]).unwrap();
+        let error = external_managed_worktree_path(home.path(), &repo, "id").unwrap_err();
+        assert!(error.contains("inside an existing Git checkout"), "{error}");
+        assert!(!developer.join("Phoenix").exists());
+    }
+
     #[tokio::test]
     async fn external_workspace_accepts_non_utf8_main_with_separate_git_dir() {
         use std::os::unix::ffi::OsStringExt;
@@ -3546,13 +3594,12 @@ mod product_creation_delivery_replay_tests {
             .path()
             .join(std::ffi::OsString::from_vec(b"main-\xff".to_vec()));
         std::fs::create_dir(&main).unwrap();
-        let git_dir = roots.path().join("git-dir");
         for args in [
             vec![
                 "init",
                 "--initial-branch=main",
                 "--separate-git-dir",
-                git_dir.to_str().unwrap(),
+                "git-dir",
             ],
             vec!["config", "user.name", "Test"],
             vec!["config", "user.email", "test@example.invalid"],
@@ -5751,6 +5798,32 @@ mod product_creation_path_classification_tests {
     }
 
     #[test]
+    fn repository_discovery_preserves_trailing_whitespace() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repository ");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(root.path().join("repository")).unwrap();
+        crate::git_ops::run_git(&repo, &["init"]).unwrap();
+        let discovered = discover_product_repository(&repo).unwrap().unwrap();
+        assert_eq!(Path::new(&discovered), repo.canonicalize().unwrap());
+        assert!(validate_existing_worktree(&repo).is_ok());
+    }
+
+    #[test]
+    fn repository_discovery_rejects_non_utf8_checkout() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = tempfile::tempdir().unwrap();
+        let repo = root
+            .path()
+            .join(std::ffi::OsString::from_vec(b"repository-\xff".to_vec()));
+        std::fs::create_dir(&repo).unwrap();
+        crate::git_ops::run_git(&repo, &["init"]).unwrap();
+        assert!(discover_product_repository(&repo)
+            .unwrap_err()
+            .contains("UTF-8"));
+    }
+
+    #[test]
     fn newly_created_subdirectory_in_repository_is_git_backed() {
         let repo = tempfile::tempdir().unwrap();
         crate::git_ops::run_git(repo.path(), &["init"]).unwrap();
@@ -6613,17 +6686,13 @@ fn validate_worktree_belongs_to_repository(
     worktree: &Path,
 ) -> Result<(), (String, ErrorKind)> {
     let common_dir = |cwd: &Path| {
-        crate::git_ops::run_git(
-            cwd,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )
-        .and_then(|value| {
-            Path::new(value.trim())
-                .canonicalize()
-                .map(|path| path.to_string_lossy().to_string())
-                .map_err(|error| format!("could not canonicalize Git common directory: {error}"))
-        })
-        .map_err(|error| (error, ErrorKind::ServerError))
+        git_common_dir_for_repository_root(cwd)
+            .and_then(|value| {
+                value.canonicalize().map_err(|error| {
+                    format!("could not canonicalize Git common directory: {error}")
+                })
+            })
+            .map_err(|error| (error, ErrorKind::ServerError))
     };
     let expected = common_dir(Path::new(repo_root))?;
     let actual = common_dir(worktree)?;
@@ -6640,7 +6709,12 @@ fn validate_worktree_belongs_to_repository(
 }
 
 fn validate_existing_worktree(path: &Path) -> Result<(), (String, ErrorKind)> {
-    let detected = phoenix_core::git::detect_git_repo_root(path).ok_or_else(|| {
+    let detected = git_path_output(
+        path,
+        &["rev-parse", "--show-toplevel"],
+        Duration::from_secs(30),
+    )
+    .map_err(|_| {
         (
             format!(
                 "Existing worktree path is not a git worktree: {}",
@@ -6658,13 +6732,12 @@ fn validate_existing_worktree(path: &Path) -> Result<(), (String, ErrorKind)> {
             ErrorKind::ServerError,
         )
     })?;
-    let expected = expected.to_string_lossy().to_string();
     if detected != expected {
         return Err((
             format!(
                 "Existing worktree path {} resolves to unexpected git root {}",
                 path.display(),
-                detected
+                detected.display()
             ),
             ErrorKind::InvalidRequest,
         ));
@@ -6677,6 +6750,7 @@ fn external_managed_worktree_path(
     repository: &Path,
     conversation_id: &str,
 ) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
     let mut components = Path::new(conversation_id).components();
     if !matches!(components.next(), Some(std::path::Component::Normal(_)))
         || components.next().is_some()
@@ -6719,7 +6793,6 @@ fn external_managed_worktree_path(
         }
     }
     let workspace = path.parent().ok_or("external workspace has no parent")?;
-    use std::os::unix::ffi::OsStrExt;
     let registered =
         crate::git_ops::run_git_bytes(&repository, &["worktree", "list", "--porcelain", "-z"])?;
     let main_checkout = registered
@@ -6735,6 +6808,23 @@ fn external_managed_worktree_path(
             return Err("external workspace overlaps an input repository checkout".to_string());
         }
     }
+    for ancestor in workspace.ancestors() {
+        match std::fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => {
+                return Err("external workspace is inside an existing Git checkout".to_string())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect workspace ancestor {}: {error}",
+                    ancestor.display()
+                ))
+            }
+        }
+    }
+    if path.to_str().is_none() {
+        return Err("worktree path is not valid UTF-8".to_string());
+    }
     Ok(path)
 }
 
@@ -6742,8 +6832,7 @@ fn deterministic_worktree_path(repo_root: &str, conv_id: &str) -> std::path::Pat
     let root = Path::new(repo_root);
     let anchor = git_common_dir_for_repository_root(root)
         .ok()
-        .and_then(|common_dir| {
-            let common = PathBuf::from(common_dir);
+        .and_then(|common| {
             if common.file_name().is_some_and(|name| name == ".git") {
                 common.parent().map(Path::to_path_buf)
             } else {

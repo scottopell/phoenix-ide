@@ -87,4 +87,8 @@ jobs:
                 or test(macos_disposable_detached_worktree_retires_with_real_writer_scans)
                 or test(runtime::creation_worker::product_creation_delivery_replay_tests)
                 or test(runtime::creation_worker::product_creation_staging_ownership_tests)
+                or test(runtime::creation_worker::product_creation_path_classification_tests)
+                or test(system_prompt::tests::explore_prompt_grounds_external_checkout)
+                or test(api::deployment::tests::managed_worktrees_aggregate_does_not_claim_legacy_path_for_external_placement)
+                or test(api::deployment::tests::pr_context_aggregate_does_not_claim_legacy_path_for_external_placement)
                 or test(runtime::creation_worker::shared_checkout_tests)))'
