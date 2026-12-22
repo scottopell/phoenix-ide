@@ -58,7 +58,13 @@ pub(crate) fn normalize_product_creation_cwd_intent(
     cwd: impl AsRef<str>,
     home: &Path,
 ) -> Result<String, ConversationCwdError> {
-    let raw = cwd.as_ref().trim();
+    let supplied = cwd.as_ref();
+    let path = Path::new(supplied);
+    let raw = if path.is_absolute() || path.exists() {
+        supplied
+    } else {
+        supplied.trim()
+    };
     if raw.is_empty() {
         return Err(ConversationCwdError::Empty);
     }
@@ -361,6 +367,19 @@ mod tests {
         let err =
             validate_conversation_cwd(link.to_str().unwrap()).expect_err("root link rejected");
         assert!(err.to_string().contains("filesystem root"), "got: {err}");
+    }
+
+    #[test]
+    fn product_creation_preserves_existing_directory_with_trailing_space() {
+        let home = tempfile::tempdir().unwrap();
+        let selected = home.path().join("repo ");
+        let sibling = home.path().join("repo");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let actual =
+            normalize_product_creation_cwd_intent(selected.to_str().unwrap(), home.path()).unwrap();
+        assert_eq!(Path::new(&actual), selected.canonicalize().unwrap());
+        assert_ne!(Path::new(&actual), sibling.canonicalize().unwrap());
     }
 
     #[test]

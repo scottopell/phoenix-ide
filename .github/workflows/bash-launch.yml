@@ -88,6 +88,8 @@ jobs:
                 or test(runtime::creation_worker::product_creation_delivery_replay_tests)
                 or test(runtime::creation_worker::product_creation_staging_ownership_tests)
                 or test(runtime::creation_worker::product_creation_path_classification_tests)
+                or test(conversation_cwd::tests::product_creation_preserves_existing_directory_with_trailing_space)
+                or test(conversation_actions::tests::user_api_acceptance_preserves_checkout_with_trailing_space)
                 or test(system_prompt::tests::explore_prompt_grounds_external_checkout)
                 or test(api::deployment::tests::managed_worktrees_aggregate_does_not_claim_legacy_path_for_external_placement)
                 or test(api::deployment::tests::pr_context_aggregate_does_not_claim_legacy_path_for_external_placement)

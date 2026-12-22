@@ -1625,6 +1625,43 @@ default = ["alpha", "beta"]
     }
 
     #[tokio::test]
+    async fn user_api_acceptance_preserves_checkout_with_trailing_space() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("repo ");
+        let sibling = root.path().join("repo");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let local_instance_id = db.instance_id().await.unwrap();
+        let manager = runtime(
+            db.clone(),
+            ModelRegistry::new(&LlmConfig {
+                openai_api_key: Some("test-never-dispatched".into()),
+                ..LlmConfig::default()
+            }),
+        );
+        let mut req = request(selected.to_str().unwrap());
+        req.model = Some("gpt-6.1-terra".into());
+        let outcome = db
+            .accept_product_creation_resolved(&req.request_id, None, |resolution| {
+                resolve_test_intent(
+                    local_instance_id,
+                    &manager,
+                    &req,
+                    &CreateSource::UserApi,
+                    resolution,
+                )
+            })
+            .await
+            .unwrap();
+        let ProductCreationAcceptOutcome::Accepted(job) = outcome else {
+            panic!("expected acceptance");
+        };
+        assert_eq!(Path::new(&job.intent.cwd), selected.canonicalize().unwrap());
+        assert_ne!(Path::new(&job.intent.cwd), sibling.canonicalize().unwrap());
+    }
+
+    #[tokio::test]
     async fn http_retry_normalizes_original_cwd_without_revalidating_frozen_model() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().await.unwrap();

@@ -33,6 +33,7 @@ AND reject the working directory if the system cannot prove it is an existing di
 WHEN ordinary ProductConversation creation names a missing directory beneath the server home directory or `/tmp`
 THE SYSTEM SHALL accept only an absolute path with no parent traversal whose nearest existing ancestor resolves beneath an allowed root
 AND SHALL persist the normalized directory intent without creating it during request validation or durable acceptance
+AND SHALL preserve significant whitespace in an absolute directory path or an existing supplied directory rather than selecting a different path by trimming it
 AND the claimed creation worker SHALL revalidate the allowed canonical ancestor and idempotently create and canonicalize each missing path segment after durable acceptance before repository detection or publication
 AND a terminal creation outcome SHALL preserve those selected working-directory segments because their existence does not prove exclusive Phoenix ownership
 AND automated cleanup SHALL remain limited to staging resources whose Phoenix ownership is proven exactly
