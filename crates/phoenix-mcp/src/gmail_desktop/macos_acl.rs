@@ -30,6 +30,7 @@ impl Drop for FileSec {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Kind {
     File,
     Ancestor,

@@ -1345,7 +1345,7 @@ async fn send_token_grant(
 
 async fn refresh_token_response(
     response: reqwest::Response,
-    policy: TokenExpiryPolicy,
+    policy: TokenResponsePolicy,
 ) -> Result<TokenResponse, OAuthRequestError> {
     let status = response.status();
     if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
@@ -1376,14 +1376,15 @@ async fn refresh_token_response(
     decode_token_grant(&body, policy).map_err(|detail| OAuthRequestError::Permanent(detail.into()))
 }
 
-enum TokenExpiryPolicy {
+#[derive(Clone, Copy)]
+enum TokenResponsePolicy {
     Ordinary,
-    ExplicitPositive,
+    GmailDesktop,
 }
 
 fn decode_token_grant(
     body: &[u8],
-    policy: TokenExpiryPolicy,
+    policy: TokenResponsePolicy,
 ) -> Result<TokenResponse, &'static str> {
     let doc: Value =
         serde_json::from_slice(body).map_err(|_| "token endpoint returned invalid JSON")?;
@@ -1404,20 +1405,27 @@ fn decode_token_grant(
     }
     let expiry = doc.get("expires_in").and_then(Value::as_i64);
     let lifetime = match policy {
-        TokenExpiryPolicy::Ordinary => expiry.unwrap_or(NO_EXPIRY_LIFETIME_SECS),
-        TokenExpiryPolicy::ExplicitPositive => expiry
+        TokenResponsePolicy::Ordinary => expiry.unwrap_or(NO_EXPIRY_LIFETIME_SECS),
+        TokenResponsePolicy::GmailDesktop => expiry
             .filter(|&lifetime| lifetime > 0)
             .ok_or("token response requires a positive integer expires_in")?,
     };
     let expires_at = now_unix()
         .checked_add(lifetime)
         .ok_or("token response expiry is out of range")?;
+    let refresh_token = match (policy, doc.get("refresh_token")) {
+        (_, None) => None,
+        (TokenResponsePolicy::Ordinary, Some(value)) => value.as_str(),
+        (TokenResponsePolicy::GmailDesktop, Some(value)) => Some(
+            value
+                .as_str()
+                .filter(|token| !token.trim().is_empty())
+                .ok_or("token response supplied an invalid refresh_token")?,
+        ),
+    };
     Ok(TokenResponse {
         access_token: access_token.to_string(),
-        refresh_token: doc
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        refresh_token: refresh_token.map(str::to_string),
         expires_at,
         exact_scope_encoding: doc.get("scope").is_none_or(|value| {
             value
@@ -1459,12 +1467,12 @@ pub(super) async fn exchange_code(
     )
     .await
     .map_err(|_| OAuthCallbackError::Transport)?;
-    callback_token_response(response, TokenExpiryPolicy::Ordinary).await
+    callback_token_response(response, TokenResponsePolicy::Ordinary).await
 }
 
 async fn callback_token_response(
     response: reqwest::Response,
-    policy: TokenExpiryPolicy,
+    policy: TokenResponsePolicy,
 ) -> Result<TokenResponse, OAuthCallbackError> {
     let status = response.status();
     if !status.is_success() {
@@ -1688,7 +1696,7 @@ async fn gmail_desktop_code_request(
         .send()
         .await
         .map_err(|_| OAuthCallbackError::Transport)?;
-    callback_token_response(response, TokenExpiryPolicy::ExplicitPositive).await
+    callback_token_response(response, TokenResponsePolicy::GmailDesktop).await
 }
 
 async fn gmail_desktop_refresh_request(
@@ -1710,7 +1718,7 @@ async fn gmail_desktop_refresh_request(
         .send()
         .await
         .map_err(OAuthRequestError::request)?;
-    refresh_token_response(response, TokenExpiryPolicy::ExplicitPositive).await
+    refresh_token_response(response, TokenResponsePolicy::GmailDesktop).await
 }
 
 /// Exchange a refresh token for a new access token (REQ-MCP-012), with the
@@ -1737,7 +1745,7 @@ pub async fn refresh_grant(
     )
     .await
     .map_err(OAuthRequestError::request)?;
-    refresh_token_response(response, TokenExpiryPolicy::Ordinary).await
+    refresh_token_response(response, TokenResponsePolicy::Ordinary).await
 }
 
 #[cfg(test)]
@@ -1747,9 +1755,11 @@ mod tests {
     #[test]
     fn ordinary_token_grants_keep_the_missing_expiry_fallback() {
         let before = now_unix();
-        let response =
-            decode_token_grant(br#"{"access_token":"access"}"#, TokenExpiryPolicy::Ordinary)
-                .expect("ordinary grants allow an omitted expires_in");
+        let response = decode_token_grant(
+            br#"{"access_token":"access"}"#,
+            TokenResponsePolicy::Ordinary,
+        )
+        .expect("ordinary grants allow an omitted expires_in");
         assert!(
             (before + NO_EXPIRY_LIFETIME_SECS..=now_unix() + NO_EXPIRY_LIFETIME_SECS)
                 .contains(&response.expires_at)

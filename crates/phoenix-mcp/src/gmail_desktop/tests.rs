@@ -379,7 +379,7 @@ fn configured_grant_restore_rejects_mode_mismatch_and_file_invalidation() {
 }
 
 #[tokio::test]
-async fn desktop_exchange_and_refresh_reject_invalid_expiry_values() {
+async fn desktop_exchange_and_refresh_reject_invalid_token_fields() {
     let invalid_expiries = [
         None,
         Some(json!(null)),
@@ -391,13 +391,23 @@ async fn desktop_exchange_and_refresh_reject_invalid_expiry_values() {
         Some(json!(i64::MAX)),
     ];
 
-    for expires_in in invalid_expiries {
+    let invalid_refresh_tokens = [json!(null), json!(123), json!(""), json!(" \t")];
+    let cases = invalid_expiries
+        .into_iter()
+        .map(|value| ("expires_in", value))
+        .chain(
+            invalid_refresh_tokens
+                .into_iter()
+                .map(|value| ("refresh_token", Some(value))),
+        );
+
+    for (field, value) in cases {
         for exchange in [true, false] {
             let mut body = token_reply();
-            if let Some(value) = &expires_in {
-                body["expires_in"] = value.clone();
+            if let Some(value) = &value {
+                body[field] = value.clone();
             } else {
-                body.as_object_mut().unwrap().remove("expires_in");
+                body.as_object_mut().unwrap().remove(field);
             }
             let (endpoint, request) = fake_endpoint(body, || {}).await;
             let rejected = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
@@ -427,7 +437,7 @@ async fn desktop_exchange_and_refresh_reject_invalid_expiry_values() {
                     }
                 })
                 .await;
-            assert!(rejected, "did not reject expires_in {expires_in:?}");
+            assert!(rejected, "did not reject {field} {value:?}");
             await_request(request).await;
         }
     }

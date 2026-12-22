@@ -938,8 +938,9 @@ A new, refreshed, or restored Desktop grant SHALL contain the configured require
 scopes and no scopes outside that set. If an initial response omits `scope`, the
 requested set applies; if a refresh response omits it, the previous granted set
 applies. Desktop code exchange and refresh responses SHALL specify a positive
-integer `expires_in` that yields a representable expiration time. An initial
-grant without `refresh_token` permits access only until expiry, after which
+integer `expires_in` that yields a representable expiration time. If a Desktop
+response contains `refresh_token`, it SHALL be a nonblank string. An initial
+grant that omits `refresh_token` permits access only until expiry, after which
 recovery requires explicit sign-in. A refresh that omits `refresh_token` retains
 the previous refresh token.
 
