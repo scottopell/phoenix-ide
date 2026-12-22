@@ -49,7 +49,9 @@ struct Provider {
     issuer: String,
     endpoint: String,
     scope: String,
-    sessions: Mutex<HashMap<String, (String, bool)>>,
+    sessions: Mutex<HashMap<(String, String), bool>>,
+    deletions: AtomicUsize,
+    reuse_old_session: AtomicBool,
     authorization_query: Mutex<String>,
     consents: AtomicUsize,
     incompatible_issuer_reads: AtomicUsize,
@@ -82,6 +84,8 @@ async fn synthetic_provider(
         consents: AtomicUsize::new(0),
         incompatible_issuer_reads: AtomicUsize::new(0),
         sessions: Mutex::default(),
+        deletions: AtomicUsize::new(0),
+        reuse_old_session: AtomicBool::new(false),
         exchanges: AtomicUsize::new(0),
         posts: AtomicUsize::new(0),
         calls: Mutex::default(),
@@ -166,7 +170,7 @@ async fn authorize(
                 .query_pairs_mut()
                 .append_pair("error", "access_denied");
         }
-        code @ ("token_rejected" | "broaden" | "bad_handshake" | "replace") => {
+        code @ ("token_rejected" | "broaden" | "bad_handshake" | "shared_session" | "replace") => {
             callback.query_pairs_mut().append_pair("code", code);
         }
         _ => panic!("unexpected fixture consent decision"),
@@ -189,7 +193,7 @@ async fn token(State(provider): State<Arc<Provider>>, Form(form): Form<Params>) 
             .into_response();
     }
     let access = match form["code"].as_str() {
-        "broaden" | "replace" => NEW_ACCESS,
+        "broaden" | "shared_session" | "replace" => NEW_ACCESS,
         "bad_handshake" => REJECTED_ACCESS,
         _ => panic!("unexpected fixture authorization code"),
     };
@@ -250,8 +254,13 @@ async fn mcp(
         |result: Value| Json(json!({"jsonrpc": "2.0", "id": message["id"], "result": result}));
     let mut sessions = provider.sessions.lock().unwrap();
     if message["method"] == "initialize" {
-        let id = format!("fixture-session-{}", sessions.len() + 1);
-        sessions.insert(id.clone(), (bearer.to_string(), false));
+        let id = if bearer == NEW_ACCESS && provider.reuse_old_session.swap(false, Ordering::SeqCst)
+        {
+            "fixture-session-1".into()
+        } else {
+            format!("fixture-session-{}", sessions.len() + 1)
+        };
+        sessions.insert((id.clone(), bearer.to_owned()), false);
         return (
             [("mcp-session-id", id)],
             reply(json!({
@@ -261,8 +270,9 @@ async fn mcp(
             .into_response();
     }
     let session = headers["mcp-session-id"].to_str().unwrap();
-    let (owner, initialized) = sessions.get_mut(session).expect("known synthetic session");
-    assert_eq!(owner, bearer);
+    let initialized = sessions
+        .get_mut(&(session.to_owned(), bearer.to_owned()))
+        .expect("synthetic session must have been initialized with this bearer");
     if message["method"] == "notifications/initialized" {
         assert!(!*initialized);
         *initialized = true;
@@ -284,6 +294,7 @@ async fn mcp(
 }
 
 async fn retire(State(provider): State<Arc<Provider>>, headers: HeaderMap) -> StatusCode {
+    provider.deletions.fetch_add(1, Ordering::Relaxed);
     if provider.hold_retirement && headers[header::AUTHORIZATION] == format!("Bearer {OLD_ACCESS}")
     {
         provider.retirement_arrived.notify_one();
@@ -342,13 +353,13 @@ async fn json_body(response: Response) -> Value {
 }
 
 #[derive(Debug)]
-enum ReadyState {
+enum ReadyState<'a> {
     Eligible,
-    ConsentPending,
+    ConsentPending(&'a str),
     Reauthorized,
 }
 
-async fn expect_ready(app: &Router, cookie: &str, expected: ReadyState) {
+async fn expect_ready(app: &Router, cookie: &str, expected: ReadyState<'_>) {
     let status = json_body(settings(app, cookie, "GET", "/api/mcp/status").await).await;
     let row = status
         .as_array()
@@ -363,13 +374,11 @@ async fn expect_ready(app: &Router, cookie: &str, expected: ReadyState) {
         matches!(expected, ReadyState::Eligible),
         "{expected:?}"
     );
-    assert_eq!(
-        row["ready_reauthorization_pending"]
-            .as_bool()
-            .unwrap_or(false),
-        matches!(expected, ReadyState::ConsentPending),
-        "{expected:?}"
-    );
+    let attempt_id = match expected {
+        ReadyState::ConsentPending(attempt_id) => Some(attempt_id),
+        ReadyState::Eligible | ReadyState::Reauthorized => None,
+    };
+    assert_eq!(row["ready_reauthorization_attempt_id"].as_str(), attempt_id);
     assert!(row["pending_oauth_url"].is_null());
     assert_eq!(row["tool_count"], 2);
 }
@@ -701,12 +710,18 @@ async fn journey(home: &Path, interrupt: bool) {
         ("token_rejected", 2, StatusCode::BAD_REQUEST),
         ("broaden", 3, StatusCode::BAD_REQUEST),
         ("bad_handshake", 4, StatusCode::BAD_REQUEST),
-        ("replace", 5, StatusCode::OK),
+        ("shared_session", 5, StatusCode::BAD_REQUEST),
+        ("replace", 6, StatusCode::OK),
     ] {
         let response = settings(&app, &cookie, "POST", START).await;
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let reply = json_body(response).await;
         let mut url = reqwest::Url::parse(reply["authorization_url"].as_str().unwrap()).unwrap();
+        let attempt_id = reply["attempt_id"].as_str().unwrap();
+        assert!(uuid::Uuid::parse_str(attempt_id).is_ok());
+        assert!(!url
+            .query_pairs()
+            .any(|(key, value)| key == "state" && value == attempt_id));
         assert_eq!(
             url.as_str().split('?').next().unwrap(),
             format!("{base}/authorize")
@@ -729,7 +744,7 @@ async fn journey(home: &Path, interrupt: bool) {
                 .collect::<Vec<_>>(),
             ["one", "two"],
         );
-        expect_ready(&app, &cookie, ReadyState::ConsentPending).await;
+        expect_ready(&app, &cookie, ReadyState::ConsentPending(attempt_id)).await;
         assert_eq!(
             ordinary_call(&provider, &manager, OLD_ACCESS).await,
             old_session
@@ -771,14 +786,21 @@ async fn journey(home: &Path, interrupt: bool) {
             assert!(std::str::from_utf8(&body)
                 .unwrap()
                 .contains("does not match the authorization server"));
-            expect_ready(&app, &cookie, ReadyState::ConsentPending).await;
+            expect_ready(&app, &cookie, ReadyState::ConsentPending(attempt_id)).await;
             assert_eq!(
                 provider.exchanges.load(Ordering::Relaxed),
                 exchanges - usize::from(decision != "deny")
             );
         }
+        let deletions = provider.deletions.load(Ordering::Relaxed);
+        if decision == "shared_session" {
+            provider.reuse_old_session.store(true, Ordering::SeqCst);
+        }
         let response = run_callback(&app, callback).await;
         assert_eq!(response.status(), status);
+        if decision == "shared_session" {
+            assert_eq!(provider.deletions.load(Ordering::Relaxed), deletions);
+        }
         if decision == "token_rejected" {
             let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
             let body = std::str::from_utf8(&bytes).unwrap();

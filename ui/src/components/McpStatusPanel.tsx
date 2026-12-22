@@ -76,11 +76,11 @@ const REAUTHORIZATION_WINDOW_MS = 25 * 60 * 1000;
 
 type Reauthorization =
   | { kind: 'idle' | 'starting' }
-  | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; receivedAt: number };
+  | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number };
 
 function McpReauthorization({ name, status, showError }: {
   name: string;
-  status: { canStart: boolean; pending: boolean; requestedAt: number } | undefined;
+  status: { canStart: boolean; attemptId: string | undefined; requestedAt: number } | undefined;
   showError: McpStatusPanelProps['showError'];
 }) {
   const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
@@ -92,7 +92,7 @@ function McpReauthorization({ name, status, showError }: {
   }, [state]);
 
   // A read begun before the POST returned can still report the old eligibility.
-  if (state.kind === 'link' && status && !status.pending && status.requestedAt > state.receivedAt) {
+  if (state.kind === 'link' && status && status.attemptId !== state.attemptId && status.requestedAt > state.receivedAt) {
     setState({ kind: 'idle' });
   }
 
@@ -113,8 +113,8 @@ function McpReauthorization({ name, status, showError }: {
         return;
       }
       const link = oauthLink(result.authorization_url);
-      if (!link) throw new Error('Invalid MCP sign-in link');
-      setState({ kind: 'link', link, receivedAt: performance.now() });
+      if (!link || typeof result.attempt_id !== 'string' || !result.attempt_id) throw new Error('Invalid MCP sign-in link');
+      setState({ kind: 'link', link, attemptId: result.attempt_id, receivedAt: performance.now() });
     } catch {
       setState({ kind: 'idle' });
       showError(`Could not start sign-in for ${name}. Refresh status and try again.`, 5000);
@@ -371,7 +371,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
               {management && !readOnly && server.enabled && server.state === 'ready' && (
                 <McpReauthorization name={server.name} showError={showError}
                   status={!reloading && status.kind === 'current'
-                    ? { canStart: server.can_reauthorize === true, pending: server.ready_reauthorization_pending === true, requestedAt: status.requestedAt }
+                    ? { canStart: server.can_reauthorize === true, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
                     : undefined} />
               )}
               {expandedServers.has(server.name) && (

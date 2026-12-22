@@ -9,6 +9,13 @@ use crate::oauth::OAuthCallbackError;
 use std::{sync::Arc, time::Duration};
 
 const CONSENT_WINDOW: Duration = Duration::from_mins(25);
+/// A consent link and a non-secret receipt for matching the owner's status row.
+#[derive(serde::Serialize)]
+pub struct ReadyReauthorizationStart {
+    pub authorization_url: String,
+    pub attempt_id: uuid::Uuid,
+}
+
 /// Bounded reasons a ready sign-in could not be started; never provider text.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +47,7 @@ fn check_consent_scope(
 #[derive(Clone)]
 pub(super) struct ReadyReauthorization {
     binding: McpConnectionBinding,
+    attempt_id: uuid::Uuid,
     predecessor: McpOAuthGrantId,
     scopes: Vec<String>,
     loopback_registration_id: Option<i64>,
@@ -97,6 +105,7 @@ impl McpClientManager {
         }
         Some(ReadyReauthorization {
             binding,
+            attempt_id: uuid::Uuid::new_v4(),
             predecessor,
             scopes,
             loopback_registration_id: saved.token.loopback_registration_id,
@@ -116,7 +125,7 @@ impl McpClientManager {
     pub async fn begin_ready_reauthorization(
         self: &Arc<Self>,
         name: &str,
-    ) -> Result<String, ReadyReauthorizationStartError> {
+    ) -> Result<ReadyReauthorizationStart, ReadyReauthorizationStartError> {
         use ReadyReauthorizationStartError::{ConnectionUnavailable, StartFailed};
         let target = self
             .ready_reauthorization_target(name)
@@ -155,6 +164,7 @@ impl McpClientManager {
         let mut snapshots = current.binding.handle.subscribe();
         let epoch = current.binding.epoch;
         let deadline = current.expires_at;
+        let attempt_id = current.attempt_id;
         let invalidated = current.invalidated.clone();
         flow.ready_reauthorization = Some(current);
         publish_oauth_flow(&self.oauth, name, flow)
@@ -184,7 +194,10 @@ impl McpClientManager {
                     .await;
             }
         });
-        Ok(url)
+        Ok(ReadyReauthorizationStart {
+            authorization_url: url,
+            attempt_id,
+        })
     }
 
     // A callback owns the attempt independently of the browser request lifetime.
@@ -428,6 +441,10 @@ impl McpClientManager {
                 Self::discard_ready_candidate(candidate).await;
                 Err(OAuthCallbackError::Superseded)
             }
+            Ok(ReadyReplacement::SessionConflict(candidate)) => {
+                Self::discard_ready_candidate(candidate).await;
+                Err(OAuthCallbackError::ReadyHandshake)
+            }
             Ok(ReadyReplacement::SaveFailed(candidate)) => {
                 Self::discard_ready_candidate(candidate).await;
                 Err(OAuthCallbackError::Persistence)
@@ -488,11 +505,16 @@ impl McpClientManager {
 }
 
 impl ReadyReauthorization {
-    pub(super) fn is_pending_on(&self, handle: &super::SupervisorHandle, epoch: u64) -> bool {
-        self.binding.handle.same_actor(handle)
+    pub(super) fn pending_id_on(
+        &self,
+        handle: &super::SupervisorHandle,
+        epoch: u64,
+    ) -> Option<uuid::Uuid> {
+        (self.binding.handle.same_actor(handle)
             && self.binding.epoch == epoch
             && !self.invalidated.is_cancelled()
-            && self.expires_at > phoenix_time::timer::Instant::now()
+            && self.expires_at > phoenix_time::timer::Instant::now())
+        .then_some(self.attempt_id)
     }
 
     pub(super) fn invalidate(&self) {

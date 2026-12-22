@@ -9291,7 +9291,7 @@ async fn reauthorize_mcp_server(
 ) -> Response {
     let response = if phoenix_skills::external::is_valid_extension_name(&name) {
         match state.mcp_manager.begin_ready_reauthorization(&name).await {
-            Ok(url) => Json(serde_json::json!({ "authorization_url": url })).into_response(),
+            Ok(started) => Json(started).into_response(),
             Err(error) => (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({ "error": error })),

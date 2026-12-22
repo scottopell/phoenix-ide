@@ -802,6 +802,10 @@ impl McpTransport for HttpTransport {
         !self.retired.is_cancelled()
     }
 
+    fn remote_session_id(&self) -> Option<String> {
+        self.session_id.lock().unwrap().clone()
+    }
+
     fn on_published(&self) {
         if let Some(pinned) = &self.pinned_handshake {
             pinned.published.store(true, Ordering::Release);

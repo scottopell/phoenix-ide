@@ -229,7 +229,8 @@ describe('MCP connection management', () => {
 
 describe('ready MCP reauthorization', () => {
   const eligible: McpServerStatus = { ...healthy, auth: 'oauth', can_reauthorize: true };
-  const pending = { ...eligible, can_reauthorize: false, ready_reauthorization_pending: true };
+  const attemptId = "fixture-attempt";
+  const pending = { ...eligible, can_reauthorize: false, ready_reauthorization_attempt_id: attemptId };
   const url = 'https://provider.example/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback';
   const start = { name: 'Sign in again to healthy' };
   const continueToProvider = { name: /Continue to provider for healthy/ };
@@ -237,7 +238,7 @@ describe('ready MCP reauthorization', () => {
 
   beforeEach(() => {
     getMcpStatus.mockResolvedValue([eligible]);
-    fetchStub.mockReset().mockImplementation(async () => Response.json({ authorization_url: url }));
+    fetchStub.mockReset().mockImplementation(async () => Response.json({ authorization_url: url, attempt_id: attemptId }));
     vi.stubGlobal('fetch', fetchStub);
   });
 
@@ -286,7 +287,7 @@ describe('ready MCP reauthorization', () => {
     getMcpStatus.mockResolvedValue([pending]);
     fireEvent.click(refresh);
     await screen.findByText('Connected · 1 tool');
-    await act(async () => finishStart(Response.json({ authorization_url: url })));
+    await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
     const link = screen.getByRole('link', continueToProvider);
     expect(link).toHaveAttribute('href', url);
     expect(link).toHaveAttribute('target', '_blank');
@@ -309,7 +310,7 @@ describe('ready MCP reauthorization', () => {
     expect(fetchStub).toHaveBeenCalledOnce();
   });
 
-  it('retires the consent link after a successful replacement even if the row stays ready', async () => {
+  it.each([['success', { ...healthy, auth: 'oauth' as const }], ['another tab starts', { ...pending, ready_reauthorization_attempt_id: 'another-attempt' }]])('retires its consent link when %s even if the row stays ready', async (_case, latest) => {
     vi.stubGlobal('confirm', vi.fn(() => true));
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', start));
@@ -318,7 +319,7 @@ describe('ready MCP reauthorization', () => {
     getMcpStatus.mockResolvedValue([pending]);
     fireEvent.click(refresh);
     await screen.findByRole('link', continueToProvider);
-    getMcpStatus.mockResolvedValue([{ ...pending, ready_reauthorization_pending: false }]);
+    getMcpStatus.mockResolvedValue([latest]);
     fireEvent.click(refresh);
     await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(3));
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
@@ -335,7 +336,7 @@ describe('ready MCP reauthorization', () => {
     fireEvent.click(await screen.findByRole('button', start));
     getMcpStatus.mockReturnValueOnce(new Promise(resolve => { finishRead = resolve; }));
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
-    await act(async () => finishStart(Response.json({ authorization_url: url })));
+    await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
     await act(async () => finishRead([eligible]));
     expect(screen.getByRole('link', continueToProvider)).toHaveAttribute('href', url);
     expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
@@ -354,7 +355,7 @@ describe('ready MCP reauthorization', () => {
     getMcpStatus.mockResolvedValue([eligible]);
     fireEvent.click(refresh);
     await screen.findByRole('button', start);
-    await act(async () => finishStart(Response.json({ authorization_url: url })));
+    await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
   });
 
@@ -391,7 +392,7 @@ describe('ready MCP reauthorization', () => {
     ['non-string URL', { href: url }],
   ])('withholds a malformed provider link (%s)', async (_description, authorizationUrl) => {
     vi.stubGlobal('confirm', vi.fn(() => true));
-    fetchStub.mockImplementationOnce(async () => Response.json({ authorization_url: authorizationUrl }));
+    fetchStub.mockImplementationOnce(async () => Response.json({ authorization_url: authorizationUrl, attempt_id: attemptId }));
     const showError = vi.fn();
     render(<McpStatusPanel management showToast={vi.fn()} showError={showError} />);
     fireEvent.click(await screen.findByRole('button', start));

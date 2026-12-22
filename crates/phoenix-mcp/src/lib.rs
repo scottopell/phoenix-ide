@@ -15,7 +15,7 @@ pub mod http;
 pub mod oauth;
 mod reauthorize;
 pub mod stdio;
-pub use reauthorize::ReadyReauthorizationStartError;
+pub use reauthorize::{ReadyReauthorizationStart, ReadyReauthorizationStartError};
 mod supervisor;
 
 pub use http::HttpTransport;
@@ -360,6 +360,11 @@ pub trait McpTransport: Send + Sync {
         false
     }
 
+    /// Remote session identifier, if the transport owns one. Never render or log it.
+    fn remote_session_id(&self) -> Option<String> {
+        None
+    }
+
     /// Start any stream that requires a published, initialized session.
     fn on_published(&self) {}
 
@@ -497,8 +502,8 @@ pub struct McpServerStatus {
     pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_reauthorize: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub ready_reauthorization_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_reauthorization_attempt_id: Option<uuid::Uuid>,
     /// Set while the server is waiting for the user to complete an OAuth flow.
     pub pending_oauth_url: Option<String>,
     /// Latest failed attempt or actionable failure; cleared on readiness.
@@ -4771,15 +4776,17 @@ impl McpClientManager {
                 }
                 SupervisorState::Removed => continue,
             };
-            let ready_reauthorization_pending = state == McpConnState::Ready
-                && self
-                    .oauth
+            let ready_reauthorization_attempt_id = if state == McpConnState::Ready {
+                self.oauth
                     .pending
                     .lock()
                     .unwrap()
                     .get(&name)
                     .and_then(|flow| flow.ready_reauthorization.as_ref())
-                    .is_some_and(|attempt| attempt.is_pending_on(&handle, snapshot.epoch));
+                    .and_then(|attempt| attempt.pending_id_on(&handle, snapshot.epoch))
+            } else {
+                None
+            };
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 state,
@@ -4793,9 +4800,9 @@ impl McpClientManager {
                 tools: tools.iter().map(|tool| tool.name.clone()).collect(),
                 enabled: !disabled.contains(&name),
                 can_reauthorize: state == McpConnState::Ready
-                    && !ready_reauthorization_pending
+                    && ready_reauthorization_attempt_id.is_none()
                     && self.ready_reauthorization_target(&name).await.is_some(),
-                ready_reauthorization_pending,
+                ready_reauthorization_attempt_id,
                 pending_oauth_url: pending_url,
                 last_error,
                 next_retry_at: snapshot.next_retry_at,
@@ -4814,7 +4821,7 @@ impl McpClientManager {
                 tools: vec![],
                 enabled: !disabled.contains(name),
                 can_reauthorize: false,
-                ready_reauthorization_pending: false,
+                ready_reauthorization_attempt_id: None,
                 pending_oauth_url: None,
                 last_error: Some(error.clone()),
                 next_retry_at: None,

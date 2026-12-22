@@ -829,14 +829,15 @@ target (issuer, token endpoint, client ID), THE SYSTEM SHALL allow the owner to
 replace that login if there is no other pending authorization and the saved
 scope set is valid, nonempty, and includes every configured scope. Ordinary
 owner status SHALL expose `can_reauthorize: true` when this action is available,
-and `ready_reauthorization_pending: true` while the current ready slot is in
-that flow. False fields SHALL be omitted. Status SHALL NOT expose the attempt's
-URL or the legacy grant ID. `native_oauth_grant_unavailable` SHALL NOT be treated as eligibility.
+and `ready_reauthorization_attempt_id` only while the current ready slot has a
+pending attempt. This non-secret ID SHALL differ from the OAuth state and
+SHALL NOT authorize any action. Status SHALL NOT expose the consent URL or
+the legacy grant ID. `native_oauth_grant_unavailable` SHALL NOT be treated as eligibility.
 
 Only the owner's explicit `POST /api/mcp/servers/{name}/reauthorize` for the
 exact slot SHALL start this flow, under the existing owner authentication and
 browser-origin protections. A successful start SHALL return only the
-`authorization_url` in its no-store response and use the existing OAuth
+`authorization_url` and `attempt_id` in its no-store response, and use the existing OAuth
 callback and loopback protections. The attempt SHALL reuse the existing compatible client
 registration, including the exact saved loopback registration when present. It
 SHALL refuse to proceed rather than create or overwrite a registration for the
@@ -866,10 +867,15 @@ An omitted response scope SHALL mean exactly the explicitly requested set.
 Phoenix SHALL accept a returned scope set only if valid, nonempty, no broader
 than the saved grant and sufficient for configured requirements. THE SYSTEM
 SHALL privately complete a bounded authenticated MCP initialize and initial
-tool listing with the usable exchange result. The candidate SHALL NOT advertise
+tool listing with the usable exchange result. If the candidate reports the same remote session ID as the
+serving connection, Phoenix SHALL refuse it before saving, without deleting
+that remote session. The candidate SHALL NOT advertise
 tools, run calls or start a second authorization if validation fails.
 The callback SHALL use the fixed diagnostics in REQ-MCP-011, distinguishing a
 failed private handshake from a saved replacement whose connection is not ready.
+
+Settings SHALL stop offering the consent link when fresh status no longer
+reports its exact attempt ID, including when another attempt has replaced it.
 
 THE SYSTEM SHALL bind the temporary attempt to the exact trusted source and
 configuration, predecessor grant and serving supervisor incarnation and epoch.

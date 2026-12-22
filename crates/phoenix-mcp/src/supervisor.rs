@@ -114,6 +114,7 @@ pub(crate) enum DispatchEpoch {
 
 pub(crate) enum ReadyReplacement {
     Refused(McpServer),
+    SessionConflict(McpServer),
     SaveFailed(McpServer),
     Published(u64),
     CommittedButUnavailable(McpServer, u64),
@@ -1140,6 +1141,15 @@ impl Actor {
                     || !matches!(self.snapshot.recovery_target, RecoveryTarget::Configured)
                 {
                     let _ = reply.send(ReadyReplacement::Refused(server));
+                    return;
+                }
+                // Both transports target the same configured endpoint. Do not
+                // retire a remote session that the candidate also identifies as its own.
+                if matches!(&self.state, SupervisorState::Ready(old)
+                    if old.transport.remote_session_id().is_some_and(|id|
+                        server.transport.remote_session_id().as_ref() == Some(&id)))
+                {
+                    let _ = reply.send(ReadyReplacement::SessionConflict(server));
                     return;
                 }
                 match commit.await {

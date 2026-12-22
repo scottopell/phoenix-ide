@@ -892,7 +892,8 @@ rule StartReadyReauthorization {
         -- bounded discovery and before recording it. Reuse the native consent,
         -- PKCE, nonce, issuer and loopback handling. Return the URL in the
         -- requesting owner's no-store response. Owner status shows only
-        -- whether the ready attempt is pending, never its link.
+        -- the non-secret ID of the pending ready attempt, never its link.
+        -- Settings discards a link when fresh status shows a different attempt.
         -- Request the explicit saved scope set without provider defaults or
         -- challenge scopes. Refuse to publish a consent link if a query key on
         -- the endpoint already decodes to scope (ASCII case-insensitive).
@@ -912,7 +913,8 @@ rule ClaimReadyReauthorizationCallback {
     @guidance
         -- Claim one callback before the code exchange. Validate the result and
         -- perform finite authenticated initialize and initial tools/list on a
-        -- private candidate. Do not advertise or call it, start its serving
+        -- private candidate. Refuse a candidate sharing the live session's ID
+        -- without deleting that remote session. Do not advertise or call it, start its serving
         -- event stream, or request a second authorization on handshake failure.
         -- Do not hold the slot mutation fence over consent or the handshake.
 }
