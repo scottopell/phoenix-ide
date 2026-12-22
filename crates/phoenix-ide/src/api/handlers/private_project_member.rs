@@ -102,11 +102,54 @@ async fn submit(
     _owner: OwnerAuthenticated,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    #[cfg(test)] tasks: Option<
+        axum::Extension<super::project_blueprint_browser_fixture::EditTasks>,
+    >,
     Json(input): Json<MemberInput>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
-    tokio::spawn(async move { submit_owned(state, id, input).await })
+    #[cfg(test)]
+    if let Some(axum::Extension(tasks)) = tasks {
+        use std::sync::atomic::Ordering;
+        let guard = tasks.edit_lock.clone().try_lock_owned().map_err(|_| {
+            fixture_error(
+                StatusCode::CONFLICT,
+                "qualification operation already in progress",
+            )
+        })?;
+        if tasks.uncertain.swap(true, Ordering::SeqCst) {
+            return Err(fixture_error(
+                StatusCode::CONFLICT,
+                "qualification runtime quiescence is uncertain",
+            ));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let uncertain = tasks.uncertain.clone();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let result = submit_owned(state, id, input, Some(started.clone())).await;
+            if result.is_ok() || !started.load(Ordering::SeqCst) {
+                uncertain.store(false, Ordering::SeqCst);
+            }
+            let _ = tx.send(result);
+        });
+        tasks.handles.lock().unwrap().push(task);
+        return rx.await.map_err(|_| {
+            fixture_error(StatusCode::INTERNAL_SERVER_ERROR, "member task stopped")
+        })?;
+    }
+    tokio::spawn(async move {
+        submit_owned(
+            state,
+            id,
+            input,
+            #[cfg(test)]
+            None,
+        )
         .await
-        .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
+    })
+    .await
+    .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?
 }
 
 #[cfg(unix)]
@@ -114,6 +157,7 @@ async fn submit_owned(
     state: AppState,
     id: String,
     input: MemberInput,
+    #[cfg(test)] runtime_started: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
     use phoenix_db::ProductCreationAcceptOutcome;
     let objective = input
@@ -181,6 +225,10 @@ async fn submit_owned(
             return Err(fixture_error(StatusCode::CONFLICT, "request conflict"))
         }
         ProductCreationAcceptOutcome::Accepted(_) | ProductCreationAcceptOutcome::Replayed(_) => {}
+    }
+    #[cfg(test)]
+    if let Some(started) = runtime_started {
+        started.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let (_, wake) = crate::runtime::creation_worker::start_direct_project_member(
         &state.runtime,

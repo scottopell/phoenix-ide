@@ -1708,9 +1708,11 @@ impl Database {
                 if tx.rollback().await.is_err() {
                     return DurableFactUnclassified;
                 }
-                DurableFactEstablished(
-                    other.map(|outcome| outcome.expect("accepted branch handled")),
-                )
+                DurableFactEstablished(other.and_then(|outcome| {
+                    outcome.ok_or_else(|| {
+                        DbError::Serialization("accepted Project branch missing".into())
+                    })
+                }))
             }
         }
     }

@@ -1307,6 +1307,15 @@ try {
     const privateRuntimeId = privateSnapshot.writable_transcript_row_id;
     assert.ok(privateRuntimeId && ![liveRuntimeId, directRuntimeId].includes(privateRuntimeId));
     const privateExchange = await readInitialExchange(privateView, privatePublished.requestId, { objective: privateObjective });
+    await privateView.waitForFunction(async ({ runtimeId, requestId, assistantMessageId }) => {
+      const response = await fetch(`/api/test/projects/blueprints/runtime-state/${encodeURIComponent(runtimeId)}`);
+      if (!response.ok) return false;
+      const state = await response.json();
+      return state.privateManagerIdle && state.steeringQueue.length === 0
+        && state.messages.length === 2
+        && state.messages.some(row => row[0] === requestId && row[2] === 'user')
+        && state.messages.some(row => row[0] === assistantMessageId && row[2] === 'agent');
+    }, { runtimeId: privateRuntimeId, requestId: privatePublished.requestId, assistantMessageId: privateExchange.assistantMessageId }, { timeout: 180000 });
     const privateBeforeReopen = await readRuntimeState(privateView, privateRuntimeId);
     assert.equal(privateBeforeReopen.privateManagerHandle, true, 'the server manager owns the private runtime');
     async function replayPrivateMember(tab) {
@@ -1398,6 +1407,8 @@ try {
       'server reopen, shared patch, and readback did not resubmit creation');
     assert.equal(retainedPosts.length, 7, 'private submissions do not use the fixture creation route');
     assert.equal(privatePosts.length, 4, 'only the UI retry and two explicit private replays resubmitted creation');
+    assert.deepEqual(privatePosts, Array(4).fill({ requestId: privatePublished.requestId, workspace: 'use_this_checkout', objective: privateObjective }),
+      'every private submission retains the exact same identity and intent across reopen');
     directReceipt = { directRequestId: direct.requestId, directMemberId: direct.id, directRuntimeId };
   }
   assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');

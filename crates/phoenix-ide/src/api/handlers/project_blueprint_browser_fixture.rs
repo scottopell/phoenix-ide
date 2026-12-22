@@ -1471,10 +1471,10 @@ async fn run_fixture_edit(
 
 #[cfg(unix)]
 #[derive(Clone, Default)]
-struct EditTasks {
-    handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    uncertain: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    edit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+pub(super) struct EditTasks {
+    pub(super) handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    pub(super) uncertain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) edit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 #[cfg(unix)]
@@ -2125,13 +2125,20 @@ async fn exchange_member_runtime_state(
         .await
         .is_some();
     #[cfg(unix)]
-    let private_manager_handle = state
+    let private_handle = state
         .runtime
         .private_project_test_handle(&conversation_id)
-        .await
-        .is_some();
+        .await;
+    #[cfg(unix)]
+    let private_manager_idle = private_handle.as_ref().is_some_and(|handle| {
+        handle.state_rx.borrow().phase == crate::state_machine::ConvState::Idle
+    });
+    #[cfg(unix)]
+    let private_manager_handle = private_handle.is_some();
     #[cfg(not(unix))]
     let private_manager_handle = false;
+    #[cfg(not(unix))]
+    let private_manager_idle = false;
     Ok(Json(json!({
         "messages": messages,
         "durableTurns": turns,
@@ -2141,6 +2148,7 @@ async fn exchange_member_runtime_state(
         "steeringExecutions": steering_executions,
         "activeRuntimeHandle": active_runtime_handle,
         "privateManagerHandle": private_manager_handle,
+        "privateManagerIdle": private_manager_idle,
     })))
 }
 
@@ -3842,8 +3850,30 @@ async fn project_blueprint_real_browser() {
     let (production_router, inventory) = super::create_router_with_inventory(ungated_state);
     for path in inventory.owner_layer.iter().chain(&inventory.peer_layer) {
         assert!(!path.starts_with("/api/test/projects"));
+        assert!(!path.starts_with("/api/private/projects"));
         assert!(!(path.starts_with("/api/") && path.contains("{*")));
     }
+    let private_path = format!("/api/private/projects/{}/members", uuid::Uuid::new_v4());
+    let absent_private = production_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(&private_path)
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        crate::api::federation::gate::TEST_OWNER_PASSWORD
+                    ),
+                )
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(absent_private.status(), StatusCode::NOT_FOUND);
     let absent = production_router
         .oneshot(
             axum::http::Request::builder()
@@ -3879,6 +3909,30 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let private_request_id = uuid::Uuid::new_v4().to_string();
+    let private_url = format!("{base}{private_path}");
+    let private_body = json!({"requestId": private_request_id, "workspace": "use_this_checkout", "objective": "test"});
+    let anonymous = reqwest::Client::new()
+        .post(&private_url)
+        .json(&private_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let rejected_origin = reqwest::Client::new()
+        .post(&private_url)
+        .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+        .header("origin", "https://untrusted.example")
+        .json(&private_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected_origin.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(db
+        .get_product_creation_job(&private_request_id)
+        .await
+        .unwrap()
+        .is_none());
     let missing = reqwest::Client::new()
         .put(format!(
             "{base}/api/test/projects/blueprints/{}",
