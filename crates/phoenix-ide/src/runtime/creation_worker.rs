@@ -231,7 +231,6 @@ async fn process_claimed_product_creation(
         staging_repo,
         staging_oid,
     ) = if let Some(repo_root) = repo_root.filter(|_| !shared_checkout) {
-        let repo_root = repo_root.trim().to_string();
         checkpoint_product_creation_stage(
             manager,
             claimed,
@@ -3583,6 +3582,70 @@ mod product_creation_delivery_replay_tests {
         let error = external_managed_worktree_path(home.path(), &repo, "id").unwrap_err();
         assert!(error.contains("inside an existing Git checkout"), "{error}");
         assert!(!developer.join("Phoenix").exists());
+    }
+
+    #[tokio::test]
+    async fn creation_uses_exact_repository_with_trailing_space() {
+        let (_directory, source) = initialized_product_repository();
+        let roots = tempfile::tempdir().unwrap();
+        let selected = roots.path().join("repo ");
+        let sibling = roots.path().join("repo");
+        for path in [&selected, &sibling] {
+            crate::git_ops::run_git(
+                roots.path(),
+                &[
+                    "clone",
+                    "--no-local",
+                    source.to_str().unwrap(),
+                    path.to_str().unwrap(),
+                ],
+            )
+            .unwrap();
+            crate::git_ops::run_git(path, &["checkout", "-B", "main", "origin/main"]).unwrap();
+            crate::git_ops::run_git(path, &["remote", "remove", "origin"]).unwrap();
+        }
+        crate::git_ops::run_git(
+            &selected,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "selected",
+            ],
+        )
+        .unwrap();
+        let (expected_oid, _) = strict_product_creation_pin(&selected).unwrap();
+        let (sibling_oid, _) = strict_product_creation_pin(&sibling).unwrap();
+        assert_ne!(expected_oid, sibling_oid);
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "trailing-space", &selected).await;
+        let _delivery_result = process_claimed_product_creation(&manager, &claimed).await;
+        let job = db
+            .get_product_creation_job("trailing-space")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(job.published_conversation_id.is_some());
+        assert_eq!(
+            job.pin_exact_checkout_oid.as_deref(),
+            Some(expected_oid.as_str())
+        );
+        let path = external_managed_worktree_path(
+            home.path(),
+            &selected,
+            claimed.job.product_conversation_id.as_str(),
+        )
+        .unwrap();
+        validate_worktree_belongs_to_repository(&selected, &path).unwrap();
+        assert!(validate_worktree_belongs_to_repository(&sibling, &path).is_err());
     }
 
     #[tokio::test]
