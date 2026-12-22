@@ -3509,7 +3509,9 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
     )
     .await
     .unwrap();
+    let tasks = EditTasks::default();
     let reversed_app = super::private_project_member::router()
+        .layer(axum::Extension(tasks.clone()))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::api::auth::auth_middleware,
@@ -3526,7 +3528,7 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
     };
     for _ in 0..2 {
         let response = reversed_app.clone().oneshot(reversed_post()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
@@ -3542,7 +3544,7 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
             .is_none());
     }
     drop(reversed_app);
-    let tasks = EditTasks::default();
+    tasks.join().await.unwrap();
     let gate = SubmitGate {
         entered: std::sync::Arc::new(tokio::sync::Notify::new()),
         release: std::sync::Arc::new(tokio::sync::Notify::new()),

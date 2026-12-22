@@ -184,6 +184,19 @@ fn validate_member_input(input: &MemberInput) -> Result<(), FixtureError> {
 }
 
 #[cfg(unix)]
+fn validate_direct_root_order(project: &phoenix_db::ProjectBlueprint) -> Result<(), FixtureError> {
+    use phoenix_db::ProjectRootKind;
+    if !matches!(project.roots.as_slice(), [first, second] if first.kind == ProjectRootKind::GitCheckout && second.kind == ProjectRootKind::Directory)
+    {
+        return Err(fixture_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "private direct roots must be checkout then directory",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn submit_owned(
     state: AppState,
     id: String,
@@ -215,6 +228,7 @@ async fn submit_owned(
                 },
             );
         };
+        validate_direct_root_order(&project)?;
         Some(
             tokio::task::spawn_blocking(move || {
                 crate::project_root_observation::validate_project_capture(&project)
