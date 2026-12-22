@@ -1426,6 +1426,65 @@ async fn qualification_cleanup_reports_server_and_task_failures() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn qualification_edit_rejects_contention_and_latches_failure() {
+    let db = phoenix_db::Database::open_in_memory().await.unwrap();
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db,
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    let tasks = EditTasks::default();
+    let guard = tasks.edit_lock.lock().await;
+    let result = run_fixture_edit(
+        state.clone(),
+        "missing-project".into(),
+        "missing-request".into(),
+        tasks.clone(),
+        FixtureEdit::Managed,
+    )
+    .await;
+    let (status, detail) = result.expect_err("concurrent edit must be refused");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(detail.0["error"], "qualification edit already in progress");
+    assert!(!tasks.uncertain.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(tasks.handles.lock().unwrap().is_empty());
+    drop(guard);
+
+    let result = run_fixture_edit(
+        state.clone(),
+        "missing-project".into(),
+        "missing-request".into(),
+        tasks.clone(),
+        FixtureEdit::Managed,
+    )
+    .await;
+    let (status, detail) = result.expect_err("missing member must fail");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(detail.0["error"]
+        .as_str()
+        .unwrap()
+        .contains("qualification failed at member lookup"));
+    assert!(tasks.uncertain.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(tasks.handles.lock().unwrap().len(), 1);
+    assert!(tasks.join().await.is_err());
+    let result = run_fixture_edit(
+        state,
+        "missing-project".into(),
+        "missing-request".into(),
+        tasks.clone(),
+        FixtureEdit::Managed,
+    )
+    .await;
+    let (status, detail) = result.expect_err("uncertain fixture must refuse another edit");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        detail.0["error"],
+        "qualification runtime quiescence is uncertain"
+    );
+    assert!(tasks.handles.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 async fn edit_published_member_owned(
     state: AppState,
