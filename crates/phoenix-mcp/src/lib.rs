@@ -497,6 +497,8 @@ pub struct McpServerStatus {
     pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_reauthorize: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ready_reauthorization_pending: bool,
     /// Set while the server is waiting for the user to complete an OAuth flow.
     pub pending_oauth_url: Option<String>,
     /// Latest failed attempt or actionable failure; cleared on readiness.
@@ -1952,6 +1954,7 @@ async fn resolve_authorization_server(
     client: &reqwest::Client,
     prm: &oauth::ProtectedResourceMetadata,
     lookup: RegistrationLookup<'_>,
+    accept_registration: impl Fn(&Registration) -> bool,
 ) -> Result<(oauth::AuthServerMetadata, Option<Registration>), oauth::OAuthRequestError> {
     let store = oauth_rt.store();
     let mut fallback: Option<oauth::AuthServerMetadata> = None;
@@ -1988,8 +1991,8 @@ async fn resolve_authorization_server(
             }
             RegistrationLookup::Bound(_) => continue,
         };
-        if registration.is_some() {
-            return Ok((metadata, registration));
+        if let Some(registration) = registration.filter(&accept_registration) {
+            return Ok((metadata, Some(registration)));
         }
         if fallback.as_ref().is_none_or(|prior| {
             matches!(lookup, RegistrationLookup::Loopback(_))
@@ -2092,14 +2095,15 @@ async fn discover_refresh_target(
         .await
         .map_err(RefreshFailure::metadata)?;
     let lookup = bound.map_or(RegistrationLookup::Shared, RegistrationLookup::Bound);
-    let (metadata, registration) = resolve_authorization_server(oauth_rt, client, &prm, lookup)
-        .await
-        .map_err(|error| match error {
-            oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
-            error @ (oauth::OAuthRequestError::Transport(_)
-            | oauth::OAuthRequestError::Permanent(_)
-            | oauth::OAuthRequestError::Retryable { .. }) => RefreshFailure::metadata(error),
-        })?;
+    let (metadata, registration) =
+        resolve_authorization_server(oauth_rt, client, &prm, lookup, |_| true)
+            .await
+            .map_err(|error| match error {
+                oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
+                error @ (oauth::OAuthRequestError::Transport(_)
+                | oauth::OAuthRequestError::Permanent(_)
+                | oauth::OAuthRequestError::Retryable { .. }) => RefreshFailure::metadata(error),
+            })?;
     let registration = registration.ok_or_else(|| {
         // Without a client identity the grant can never succeed; treat as
         // a rejection so the dead token is discarded and a fresh flow
@@ -2542,32 +2546,24 @@ struct RetainedOAuthRequest {
     loopback_registration_id: Option<i64>,
 }
 
-fn retained_oauth_registration(
-    cached: Option<Registration>,
+fn matches_retained_oauth_registration(
+    cached: &Registration,
     retained: &RetainedOAuthRequest,
     configured: Option<&OAuthConfig>,
     redirect_uri: &str,
-) -> Result<Registration, oauth::OAuthRequestError> {
-    cached
-        .filter(|cached| {
-            let credentials = cached.credentials();
-            cached.loopback_id() == retained.loopback_registration_id
-                && credentials
-                    .redirect_uri
-                    .as_deref()
-                    .is_none_or(|uri| uri == redirect_uri)
-                && configured.is_none_or(|config| {
-                    config
-                        .client_id
-                        .as_ref()
-                        .is_none_or(|id| id == &credentials.client_id)
-                        && (!config.require_sign_in || public_client(credentials))
-                })
-        })
-        .ok_or_else(|| {
-            oauth::OAuthRequestError::Permanent(
-                "No existing OAuth client registration matches this connection".into(),
-            )
+) -> bool {
+    let credentials = cached.credentials();
+    cached.loopback_id() == retained.loopback_registration_id
+        && credentials
+            .redirect_uri
+            .as_deref()
+            .is_none_or(|uri| uri == redirect_uri)
+        && configured.is_none_or(|config| {
+            config
+                .client_id
+                .as_ref()
+                .is_none_or(|id| id == &credentials.client_id)
+                && (!config.require_sign_in || public_client(credentials))
         })
 }
 
@@ -2647,15 +2643,24 @@ async fn prepare_oauth_flow(
         }
     };
     let (metadata, cached_registration) =
-        resolve_authorization_server(oauth_rt, &client, &prm, lookup).await?;
+        resolve_authorization_server(oauth_rt, &client, &prm, lookup, |cached| {
+            retained.as_ref().is_none_or(|retained| {
+                matches_retained_oauth_registration(
+                    cached,
+                    retained,
+                    configured_oauth,
+                    &redirect_uri,
+                )
+            })
+        })
+        .await?;
 
-    let registration = if let Some(retained) = &retained {
-        retained_oauth_registration(
-            cached_registration,
-            retained,
-            configured_oauth,
-            &redirect_uri,
-        )?
+    let registration = if retained.is_some() {
+        cached_registration.ok_or_else(|| {
+            oauth::OAuthRequestError::Permanent(
+                "No existing OAuth client registration matches this connection".into(),
+            )
+        })?
     } else {
         acquire_client_registration(
             oauth_rt,
@@ -4766,6 +4771,15 @@ impl McpClientManager {
                 }
                 SupervisorState::Removed => continue,
             };
+            let ready_reauthorization_pending = state == McpConnState::Ready
+                && self
+                    .oauth
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .and_then(|flow| flow.ready_reauthorization.as_ref())
+                    .is_some_and(|attempt| attempt.is_pending_on(&handle, snapshot.epoch));
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 state,
@@ -4779,7 +4793,9 @@ impl McpClientManager {
                 tools: tools.iter().map(|tool| tool.name.clone()).collect(),
                 enabled: !disabled.contains(&name),
                 can_reauthorize: state == McpConnState::Ready
+                    && !ready_reauthorization_pending
                     && self.ready_reauthorization_target(&name).await.is_some(),
+                ready_reauthorization_pending,
                 pending_oauth_url: pending_url,
                 last_error,
                 next_retry_at: snapshot.next_retry_at,
@@ -4798,6 +4814,7 @@ impl McpClientManager {
                 tools: vec![],
                 enabled: !disabled.contains(name),
                 can_reauthorize: false,
+                ready_reauthorization_pending: false,
                 pending_oauth_url: None,
                 last_error: Some(error.clone()),
                 next_retry_at: None,

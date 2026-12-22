@@ -891,7 +891,8 @@ rule StartReadyReauthorization {
         -- Only an explicit owner POST may request this intent; recheck after
         -- bounded discovery and before recording it. Reuse the native consent,
         -- PKCE, nonce, issuer and loopback handling. Return the URL in the
-        -- requesting owner's no-store response, not the status snapshot.
+        -- requesting owner's no-store response. Owner status shows only
+        -- whether the ready attempt is pending, never its link.
         -- Request the explicit saved scope set without provider defaults or
         -- challenge scopes. Refuse to publish a consent link if a query key on
         -- the endpoint already decodes to scope (ASCII case-insensitive).
@@ -933,7 +934,7 @@ rule DiscardReadyReauthorization {
 }
 
 rule CommitReadyReplacement {
-    when: ReadyReplacementAtCommit(attempt, code, old_retired)
+    when: ReadyReplacementAtCommit(attempt, code, old_retired, candidate_usable)
 
     let srv = attempt.server
     requires: attempt.callback_claimed
@@ -955,7 +956,7 @@ rule CommitReadyReplacement {
     ensures: not exists attempt
     ensures: ReadyServingEpochAdvanced(srv)
     ensures:
-        if old_retired:
+        if old_retired and candidate_usable:
             srv.tools = ready_candidate_tools(attempt)
             srv.session_id = ready_candidate_session_id(attempt)
         else:
@@ -974,8 +975,9 @@ rule CommitReadyReplacement {
         -- it cannot advance the epoch or clean up the serving transport.
         -- Only after commit, retire the old transport; old_retired is the
         -- resulting local retirement outcome, not a precondition for saving.
-        -- If it succeeds, publish the prepared catalog and transport in the new
-        -- epoch. Otherwise recover with the saved replacement, not the old
+        -- If retirement succeeds and the candidate is still usable, publish the
+        -- prepared catalog and transport in the new epoch. Otherwise recover
+        -- with the saved replacement, not the old
         -- grant. This rule summarizes one operation, not an atomic transaction
         -- spanning SQLite and transport retirement. Do not replay old calls.
 }

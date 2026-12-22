@@ -80,7 +80,7 @@ type Reauthorization =
 
 function McpReauthorization({ name, status, showError }: {
   name: string;
-  status: { canStart: boolean; requestedAt: number } | undefined;
+  status: { canStart: boolean; pending: boolean; requestedAt: number } | undefined;
   showError: McpStatusPanelProps['showError'];
 }) {
   const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
@@ -92,7 +92,7 @@ function McpReauthorization({ name, status, showError }: {
   }, [state]);
 
   // A read begun before the POST returned can still report the old eligibility.
-  if (state.kind === 'link' && status?.canStart && status.requestedAt > state.receivedAt) {
+  if (state.kind === 'link' && status && !status.pending && status.requestedAt > state.receivedAt) {
     setState({ kind: 'idle' });
   }
 
@@ -371,7 +371,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
               {management && !readOnly && server.enabled && server.state === 'ready' && (
                 <McpReauthorization name={server.name} showError={showError}
                   status={!reloading && status.kind === 'current'
-                    ? { canStart: server.can_reauthorize === true, requestedAt: status.requestedAt }
+                    ? { canStart: server.can_reauthorize === true, pending: server.ready_reauthorization_pending === true, requestedAt: status.requestedAt }
                     : undefined} />
               )}
               {expandedServers.has(server.name) && (

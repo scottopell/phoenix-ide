@@ -52,6 +52,7 @@ struct Provider {
     sessions: Mutex<HashMap<String, (String, bool)>>,
     authorization_query: Mutex<String>,
     consents: AtomicUsize,
+    incompatible_issuer_reads: AtomicUsize,
     exchanges: AtomicUsize,
     posts: AtomicUsize,
     calls: Mutex<Vec<(String, String)>>,
@@ -79,6 +80,7 @@ async fn synthetic_provider(
         scope: format!("fixture.scope,{},read", "x".repeat(128)),
         authorization_query: Mutex::new(PROVIDER_QUERY.into()),
         consents: AtomicUsize::new(0),
+        incompatible_issuer_reads: AtomicUsize::new(0),
         sessions: Mutex::default(),
         exchanges: AtomicUsize::new(0),
         posts: AtomicUsize::new(0),
@@ -94,7 +96,7 @@ async fn synthetic_provider(
     });
     let resource_metadata = json!({
         "resource": provider.endpoint,
-        "authorization_servers": [provider.issuer],
+        "authorization_servers": [format!("{base}/incompatible-issuer"), provider.issuer],
         "scopes_supported": [DEFAULT_SCOPE],
     });
     let app = Router::new()
@@ -105,6 +107,10 @@ async fn synthetic_provider(
         .route(
             "/.well-known/oauth-protected-resource/mcp",
             get(move || std::future::ready(Json(resource_metadata.clone()))),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/incompatible-issuer",
+            get(incompatible_authorization_metadata),
         )
         .route("/authorize", get(authorize))
         .route("/token", post(token))
@@ -123,6 +129,19 @@ async fn authorization_metadata(State(provider): State<Arc<Provider>>) -> Json<V
         "token_endpoint": format!("{base}/token"),
         "code_challenge_methods_supported": ["S256"],
         "authorization_response_iss_parameter_supported": true,
+    }))
+}
+
+async fn incompatible_authorization_metadata(State(provider): State<Arc<Provider>>) -> Json<Value> {
+    provider
+        .incompatible_issuer_reads
+        .fetch_add(1, Ordering::Relaxed);
+    let base = provider.issuer.strip_suffix("/issuer").unwrap();
+    Json(json!({
+        "issuer": format!("{base}/incompatible-issuer"),
+        "authorization_endpoint": format!("{base}/unused-authorize"),
+        "token_endpoint": format!("{base}/unused-token"),
+        "code_challenge_methods_supported": ["S256"],
     }))
 }
 
@@ -322,7 +341,14 @@ async fn json_body(response: Response) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
 }
 
-async fn expect_ready(app: &Router, cookie: &str, can_reauthorize: bool) {
+#[derive(Debug)]
+enum ReadyState {
+    Eligible,
+    ConsentPending,
+    Reauthorized,
+}
+
+async fn expect_ready(app: &Router, cookie: &str, expected: ReadyState) {
     let status = json_body(settings(app, cookie, "GET", "/api/mcp/status").await).await;
     let row = status
         .as_array()
@@ -334,7 +360,15 @@ async fn expect_ready(app: &Router, cookie: &str, can_reauthorize: bool) {
     assert_eq!(row["state"], "ready");
     assert_eq!(
         row["can_reauthorize"].as_bool().unwrap_or(false),
-        can_reauthorize
+        matches!(expected, ReadyState::Eligible),
+        "{expected:?}"
+    );
+    assert_eq!(
+        row["ready_reauthorization_pending"]
+            .as_bool()
+            .unwrap_or(false),
+        matches!(expected, ReadyState::ConsentPending),
+        "{expected:?}"
     );
     assert!(row["pending_oauth_url"].is_null());
     assert_eq!(row["tool_count"], 2);
@@ -500,6 +534,16 @@ async fn journey(home: &Path, interrupt: bool) {
     })
     .await
     .unwrap();
+    let incompatible_registration = phoenix_db::McpOAuthRegistrationRow {
+        auth_server: format!("{base}/incompatible-issuer"),
+        client_id: CLIENT.into(),
+        client_secret: None,
+        token_endpoint_auth_method: "none".into(),
+        redirect_uri: Some(format!("{base}/incompatible-callback")),
+    };
+    db.upsert_mcp_oauth_registration(&incompatible_registration)
+        .await
+        .unwrap();
     let legacy = db
         .replace_mcp_oauth_token(&McpOAuthTokenWrite {
             server_name: SLOT.into(),
@@ -518,7 +562,7 @@ async fn journey(home: &Path, interrupt: bool) {
     let cookie = owner_session(&app).await;
     json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
     manager.wait_for_servers_settled().await;
-    expect_ready(&app, &cookie, true).await;
+    expect_ready(&app, &cookie, ReadyState::Eligible).await;
     assert_eq!(
         json_body(settings(&app, &cookie, "GET", INSPECT).await).await,
         json!({"status": "not_eligible", "reason": "native_oauth_reauthorization_required"})
@@ -538,7 +582,7 @@ async fn journey(home: &Path, interrupt: bool) {
         .body(Body::empty())
         .unwrap();
     assert_eq!(send(&app, cross_site).await.status(), StatusCode::FORBIDDEN);
-    expect_ready(&app, &cookie, true).await;
+    expect_ready(&app, &cookie, ReadyState::Eligible).await;
 
     let browser = reqwest::Client::builder()
         .no_proxy()
@@ -606,7 +650,7 @@ async fn journey(home: &Path, interrupt: bool) {
         assert_eq!(provider.consents.load(Ordering::Relaxed), 0);
         assert_eq!(provider.exchanges.load(Ordering::Relaxed), 0);
         assert_eq!(provider.posts.load(Ordering::Relaxed), posts);
-        expect_ready(&app, &cookie, true).await;
+        expect_ready(&app, &cookie, ReadyState::Eligible).await;
         assert!(saved_grant(&db).await == old_row);
         assert_eq!(
             ordinary_call(&provider, &manager, OLD_ACCESS).await,
@@ -685,7 +729,7 @@ async fn journey(home: &Path, interrupt: bool) {
                 .collect::<Vec<_>>(),
             ["one", "two"],
         );
-        expect_ready(&app, &cookie, false).await;
+        expect_ready(&app, &cookie, ReadyState::ConsentPending).await;
         assert_eq!(
             ordinary_call(&provider, &manager, OLD_ACCESS).await,
             old_session
@@ -727,7 +771,7 @@ async fn journey(home: &Path, interrupt: bool) {
             assert!(std::str::from_utf8(&body)
                 .unwrap()
                 .contains("does not match the authorization server"));
-            expect_ready(&app, &cookie, false).await;
+            expect_ready(&app, &cookie, ReadyState::ConsentPending).await;
             assert_eq!(
                 provider.exchanges.load(Ordering::Relaxed),
                 exchanges - usize::from(decision != "deny")
@@ -760,7 +804,7 @@ async fn journey(home: &Path, interrupt: bool) {
                 assert!(saved_grant(&db).await == old_row);
                 provider.old_revoked.store(false, Ordering::SeqCst);
             }
-            expect_ready(&app, &cookie, true).await;
+            expect_ready(&app, &cookie, ReadyState::Eligible).await;
             assert!(saved_grant(&db).await == old_row);
             assert_eq!(
                 ordinary_call(&provider, &manager, OLD_ACCESS).await,
@@ -769,7 +813,7 @@ async fn journey(home: &Path, interrupt: bool) {
         }
     }
 
-    expect_ready(&app, &cookie, false).await;
+    expect_ready(&app, &cookie, ReadyState::Reauthorized).await;
     let replacement = saved_grant(&db).await;
     assert_ne!(replacement.grant_id, legacy);
     assert_eq!(replacement.token.scopes, provider.scope);
@@ -789,6 +833,12 @@ async fn journey(home: &Path, interrupt: bool) {
         json_body(settings(&app, &cookie, "GET", INSPECT).await).await,
         json!({"status": "review_required", "grant_id": replacement.grant_id})
     );
+    assert!(provider.incompatible_issuer_reads.load(Ordering::Relaxed) > 0);
+    assert!(db
+        .get_mcp_oauth_registration(&incompatible_registration.auth_server)
+        .await
+        .unwrap()
+        .is_some_and(|registration| registration == incompatible_registration));
     assert_broker_grant(&db, replacement.grant_id, &provider.scope).await;
     exercise_named_pins(home, &db, &manager, &provider, legacy, replacement.grant_id).await;
     assert_eq!(

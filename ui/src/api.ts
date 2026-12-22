@@ -1170,6 +1170,7 @@ export interface McpServerStatus {
   pending_oauth_url?: string;
   /** The owner can explicitly replace the ready server's legacy OAuth login. */
   can_reauthorize?: boolean;
+  ready_reauthorization_pending?: boolean;
   /** Failure cause when state = failed; cleared on a successful reconnect. */
   last_error?: string;
   next_retry_at?: number | null;

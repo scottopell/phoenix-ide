@@ -1171,6 +1171,24 @@ impl Actor {
                     ));
                     return;
                 }
+                if !server.is_alive()
+                    || !server
+                        .oauth_bearer
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|bearer| !bearer.rejected && bearer.is_unexpired())
+                {
+                    self.state = SupervisorState::Failed;
+                    self.publish_snapshot(
+                        Some("The replacement OAuth connection is no longer usable".into()),
+                        None,
+                    );
+                    let _ = reply.send(ReadyReplacement::CommittedButUnavailable(
+                        server, self.epoch,
+                    ));
+                    return;
+                }
                 let server = Arc::new(server);
                 self.state = SupervisorState::Ready(Arc::clone(&server));
                 self.publish_snapshot(None, None);
@@ -2582,7 +2600,11 @@ mod epoch_tests {
         assert_eq!(stopped.load(Ordering::SeqCst), 0);
 
         let (mut candidate, mut calls, releases) = server(config.clone());
-        let new_bearer = OAuthBearer::for_test("new");
+        let new_bearer = OAuthBearer::expiring(
+            "new".into(),
+            crate::McpOAuthGrantId::generate(),
+            crate::oauth::now_unix() + 60,
+        );
         let new_grant = new_bearer.grant_id;
         candidate.oauth_bearer = Arc::new(std::sync::RwLock::new(Some(new_bearer)));
         let (saving, waiting) = oneshot::channel();
@@ -2652,6 +2674,74 @@ mod epoch_tests {
         calls.recv().await.unwrap();
         releases.add_permits(1);
         assert!(new_call.await.unwrap().is_ok());
+        actor.remove().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ready_replacement_expired_during_retirement_is_committed_but_not_published() {
+        let (mut old, attempts) = retry_shutdown_server(0);
+        let config = http_config();
+        old.config = config.clone();
+        let old_grant = crate::McpOAuthGrantId::generate();
+        *old.oauth_bearer.write().unwrap() = Some(OAuthBearer::expiring(
+            "old".into(),
+            old_grant,
+            crate::oauth::now_unix() + 60,
+        ));
+        let (started, mut retiring) = mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        old.transport = Arc::new(RetryShutdownTransport {
+            attempts,
+            fail_quiesce: false,
+            failures_remaining: AtomicUsize::new(0),
+            shutdown_gate: Some((started, Arc::clone(&release))),
+        });
+        let actor = SupervisorHandle::connecting(config.clone());
+        let epoch = actor
+            .reconfigure_from_source(config.clone(), Some(true))
+            .await
+            .unwrap();
+        assert!(actor.publish(epoch, old).await);
+        let (candidate, _, _) = server(config);
+        let bearer = Arc::clone(&candidate.oauth_bearer);
+        let replacement = crate::McpOAuthGrantId::generate();
+        *bearer.write().unwrap() = Some(OAuthBearer::expiring(
+            "new".into(),
+            replacement,
+            crate::oauth::now_unix() + 60,
+        ));
+        let install = tokio::spawn({
+            let actor = actor.clone();
+            async move {
+                actor
+                    .replace_ready(epoch, old_grant, candidate, Box::pin(async { Ok(true) }))
+                    .await
+                    .unwrap()
+            }
+        });
+        assert_eq!(retiring.recv().await, Some(()));
+        bearer.write().unwrap().as_mut().unwrap().expires_at = Some(0);
+        release.add_permits(1);
+        let ReadyReplacement::CommittedButUnavailable(candidate, new_epoch) =
+            install.await.unwrap()
+        else {
+            panic!("expired replacement must not be published");
+        };
+        assert_eq!(
+            candidate
+                .oauth_bearer
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .grant_id,
+            replacement
+        );
+        assert_eq!(
+            actor.snapshot().owner_reauthorization_epoch,
+            Some(new_epoch)
+        );
+        assert!(matches!(actor.snapshot().state, SupervisorState::Failed));
         actor.remove().await.unwrap();
     }
 

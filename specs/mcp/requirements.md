@@ -828,9 +828,10 @@ and has a matching saved grant without its original authorization-code exchange
 target (issuer, token endpoint, client ID), THE SYSTEM SHALL allow the owner to
 replace that login if there is no other pending authorization and the saved
 scope set is valid, nonempty, and includes every configured scope. Ordinary
-owner status SHALL expose only `can_reauthorize: true` for this action and omit
-the field otherwise. Status SHALL NOT expose the attempt's URL or the legacy
-grant ID. `native_oauth_grant_unavailable` SHALL NOT be treated as eligibility.
+owner status SHALL expose `can_reauthorize: true` when this action is available,
+and `ready_reauthorization_pending: true` while the current ready slot is in
+that flow. False fields SHALL be omitted. Status SHALL NOT expose the attempt's
+URL or the legacy grant ID. `native_oauth_grant_unavailable` SHALL NOT be treated as eligibility.
 
 Only the owner's explicit `POST /api/mcp/servers/{name}/reauthorize` for the
 exact slot SHALL start this flow, under the existing owner authentication and
@@ -839,8 +840,10 @@ browser-origin protections. A successful start SHALL return only the
 callback and loopback protections. The attempt SHALL reuse the existing compatible client
 registration, including the exact saved loopback registration when present. It
 SHALL refuse to proceed rather than create or overwrite a registration for the
-working login. The conditional write SHALL reject a superseded client identity. Status, reload, ordinary calls and grant
-inspection SHALL NOT start this replacement flow. Settings SHALL present
+working login. When a provider advertises multiple issuers, the ready flow
+SHALL skip cached registrations that do not match the configured client and
+redirect. The conditional write SHALL reject a superseded client registration.
+Status, reload, ordinary calls and grant inspection SHALL NOT start this flow. Settings SHALL present
 **Sign in again** on the eligible row and warn before consent: use the intended
 account; Phoenix cannot verify that it is the same account. The provider may
 independently revoke, rotate or supersede the old authorization or session
@@ -886,7 +889,8 @@ validation, preparation or persistence failure. It SHALL discard only the
 unpublished candidate, without blocking ordinary calls during consent or
 preparation. After commit, THE SYSTEM SHALL retire the old local transport
 before publishing the prepared replacement, under the same supervisor
-operation. Any old remote session retirement follows REQ-MCP-005. If the
+operation. Any old remote session retirement follows REQ-MCP-005. A candidate
+that expires or stops serving during retirement SHALL NOT be published. If the
 connection cannot be switched after the save, THE SYSTEM SHALL distinguish it
 from a failed save and use the new grant in normal recovery or explicit retry,
 without rolling back. Replacement SHALL NOT replay an old tool operation or

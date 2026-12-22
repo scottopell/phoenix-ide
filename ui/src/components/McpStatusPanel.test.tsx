@@ -229,7 +229,7 @@ describe('MCP connection management', () => {
 
 describe('ready MCP reauthorization', () => {
   const eligible: McpServerStatus = { ...healthy, auth: 'oauth', can_reauthorize: true };
-  const pending = { ...eligible, can_reauthorize: false };
+  const pending = { ...eligible, can_reauthorize: false, ready_reauthorization_pending: true };
   const url = 'https://provider.example/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback';
   const start = { name: 'Sign in again to healthy' };
   const continueToProvider = { name: /Continue to provider for healthy/ };
@@ -307,6 +307,23 @@ describe('ready MCP reauthorization', () => {
     expect(await screen.findByRole('button', start)).toBeEnabled();
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
     expect(fetchStub).toHaveBeenCalledOnce();
+  });
+
+  it('retires the consent link after a successful replacement even if the row stays ready', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    await screen.findByRole('link', continueToProvider);
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    getMcpStatus.mockResolvedValue([pending]);
+    fireEvent.click(refresh);
+    await screen.findByRole('link', continueToProvider);
+    getMcpStatus.mockResolvedValue([{ ...pending, ready_reauthorization_pending: false }]);
+    fireEvent.click(refresh);
+    await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
+    expect(screen.getByText('Connected · 1 tool')).toBeVisible();
   });
 
   it('does not treat a read begun before the POST finished as proof of completion', async () => {

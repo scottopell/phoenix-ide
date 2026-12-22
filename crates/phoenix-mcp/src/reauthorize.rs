@@ -488,6 +488,13 @@ impl McpClientManager {
 }
 
 impl ReadyReauthorization {
+    pub(super) fn is_pending_on(&self, handle: &super::SupervisorHandle, epoch: u64) -> bool {
+        self.binding.handle.same_actor(handle)
+            && self.binding.epoch == epoch
+            && !self.invalidated.is_cancelled()
+            && self.expires_at > phoenix_time::timer::Instant::now()
+    }
+
     pub(super) fn invalidate(&self) {
         self.invalidated.cancel();
     }
