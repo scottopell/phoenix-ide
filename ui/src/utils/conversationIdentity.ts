@@ -179,8 +179,9 @@ export function getProjectDisplayLabel(project: Pick<Project, 'canonical_path'>)
   return getPathDisplayLabel(project.canonical_path);
 }
 
-export function getConversationProjectLabel(conversation: Pick<Conversation, 'project_name' | 'worktree_path' | 'cwd'>): string | null {
+export function getConversationProjectLabel(conversation: Pick<Conversation, 'project_name' | 'worktree_path' | 'cwd' | 'conv_mode_label'>): string | null {
   if (!isLowValueIdentifier(conversation.project_name)) return conversation.project_name!.trim();
+  if (normalizeModeKey(conversation.conv_mode_label) === 'product') return null;
   return getPathDisplayLabel(conversationRootPath(conversation));
 }
 
@@ -193,7 +194,7 @@ export function summarizeConversationPath(path: string | null | undefined): stri
 }
 
 export function getConversationDisplayTitle(
-  conversation: Pick<Conversation, 'slug' | 'task_title' | 'branch_name' | 'project_name' | 'worktree_path' | 'cwd'>,
+  conversation: Pick<Conversation, 'slug' | 'task_title' | 'branch_name' | 'project_name' | 'worktree_path' | 'cwd' | 'conv_mode_label'>,
   fallback = 'Untitled conversation',
 ): string {
   const slug = conversation.slug?.trim();
@@ -208,7 +209,7 @@ export function getConversationDisplayTitle(
 }
 
 export function getConversationIdentityDisplay(
-  conversation: Pick<Conversation, 'slug' | 'task_title' | 'branch_name' | 'project_name' | 'worktree_path' | 'cwd'>,
+  conversation: Pick<Conversation, 'slug' | 'task_title' | 'branch_name' | 'project_name' | 'worktree_path' | 'cwd' | 'conv_mode_label'>,
   fallback = 'Untitled conversation',
 ): ConversationIdentityDisplay {
   return {
