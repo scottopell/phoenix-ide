@@ -94,8 +94,11 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   const confirmationDetails = useId();
   const confirmation = useRef<HTMLDivElement>(null);
   const signInButton = useRef<HTMLButtonElement>(null);
+  const stepMessage = useRef<HTMLDivElement>(null);
+  const focusStep = useRef(false);
   const returnFocus = useRef(false);
   const asking = state.kind === 'confirming';
+  const [observedPending, setObservedPending] = useState(false);
   const current = status.kind === 'current' ? status : undefined;
   const canStart = current?.canStart === true && current.attemptId === undefined;
 
@@ -107,6 +110,12 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     }
   }, [asking]);
 
+  useEffect(() => {
+    if (!focusStep.current) return;
+    focusStep.current = false;
+    if (document.activeElement === document.body) stepMessage.current?.focus();
+  });
+
   const receipt = state.kind === 'link' ? state.attemptId : undefined;
 
   useEffect(() => {
@@ -115,6 +124,13 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     return () => clearTimeout(timer);
   }, [receipt]);
 
+  if (current) {
+    const pending = current.attemptId !== undefined;
+    if (observedPending !== pending) {
+      setObservedPending(pending);
+      if (!pending && state.kind === 'idle') setState({ kind: 'ended' });
+    }
+  }
   if (asking && current && !canStart) setState({ kind: 'idle' });
 
   // Only reads started after the POST response can confirm or rule out its attempt.
@@ -123,14 +139,15 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     setState({ kind: 'ended' });
   }
 
-  async function start() {
+  async function start(event: React.MouseEvent<HTMLButtonElement>) {
     if (!canStart || !asking) return;
 
+    focusStep.current = document.activeElement === event.currentTarget;
     setState({ kind: 'starting' });
     try {
       const result = await api.reauthorizeMcpServer(name);
       if ('error' in result) {
-        setState({ kind: 'failed', message: 'Sign-in couldn’t start. Phoenix didn’t replace your login.' });
+        setState({ kind: 'failed', message: 'The provider’s sign-in link already specifies access scopes. Phoenix didn’t replace your login.' });
         showError(`Couldn’t start sign-in for ${name}: the provider’s link already specifies access scopes.`, 8000);
         return;
       }
@@ -153,8 +170,9 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
           This only prepares a link. You’ll sign in on the provider’s site.
         </div>
         <p className="mcp-reauthorize-details" id={`${confirmationDetails}-risks`}>
-          Use the intended account; Phoenix can’t verify it’s the same one. After you open the link, the provider may revoke
-          the current login even if you cancel. A successful sign-in means reapproving access tied to the old login.
+          Use the intended account; Phoenix can’t verify it’s the same one. The provider may revoke your current login even
+          if you cancel, and Phoenix can’t restore it. If you finish signing in, existing approvals for the old login stop
+          working. Review and approve access again.
         </p>
         <div className="mcp-reauthorize-actions">
           {status.kind === 'stale' ? (
@@ -206,7 +224,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   if (!message && !action) return null;
   return (
     <div className={`mcp-reauthorize${message ? ' mcp-reauthorize-notice' : ''}`}>
-      {message && <div role="status" className="mcp-reauthorize-message">{message}</div>}
+      {message && <div role="status" className="mcp-reauthorize-message" ref={stepMessage} tabIndex={-1}>{message}</div>}
       {action === 'continue' && state.kind === 'link' && (
         <>
           <a href={state.link.href} target="_blank" rel="noopener noreferrer" className={state.opened ? 'btn-secondary' : 'btn-primary'}
@@ -217,7 +235,8 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
           {state.link.loopback && <OAuthLoopbackWarning />}
         </>
       )}
-      {(action === 'check' || (confirmed && state.opened)) && <button type="button" className="btn-secondary" onClick={() => {
+      {(action === 'check' || (confirmed && state.opened)) && <button type="button" className="btn-secondary" onClick={event => {
+        if (document.activeElement === event.currentTarget) stepMessage.current?.focus();
         if (state.kind === 'failed' && canStart) setState({ kind: 'idle' });
         refreshStatus();
       }}>Check sign-in status</button>}

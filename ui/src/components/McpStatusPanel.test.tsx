@@ -265,7 +265,7 @@ describe('ready MCP reauthorization', () => {
     const confirmation = screen.getByRole('group', { name: 'Prepare sign-in for healthy' });
     expect(confirmation).toHaveFocus();
     expect(confirmation).toHaveAccessibleDescription(
-      /only prepares a link.*provider’s site.*intended account.*provider may revoke.*even if you cancel.*reapproving access/,
+      /only prepares a link.*provider’s site.*intended account.*provider may revoke.*even if you cancel.*can’t restore.*approvals.*stop working.*approve access again/,
     );
     expect(screen.getByRole('button', prepare)).toBeEnabled();
     expect(fetchStub).not.toHaveBeenCalled();
@@ -330,6 +330,19 @@ describe('ready MCP reauthorization', () => {
     expect(fetchStub).toHaveBeenCalledTimes(1);
   });
 
+  it('reports when an attempt without a local link is no longer pending', async () => {
+    getMcpStatus.mockResolvedValue([pending]);
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    const check = await screen.findByRole('button', { name: 'Check sign-in status' });
+    check.focus();
+    getMcpStatus.mockResolvedValue([{ ...healthy, auth: 'oauth' }]);
+    fireEvent.click(check);
+    const result = await screen.findByText('Sign-in is no longer pending. Check the provider tab for the result.');
+    expect(result).toHaveFocus();
+    expect(screen.getByText('Connected · 1 tool')).toBeVisible();
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
   it('keeps the next status step visible when confirming the link fails', async () => {
     fetchStub.mockImplementationOnce(async () => {
       getMcpStatus.mockRejectedValueOnce(new Error('status unavailable'));
@@ -349,8 +362,11 @@ describe('ready MCP reauthorization', () => {
     let finishStart!: (response: Response) => void;
     fetchStub.mockReturnValueOnce(new Promise(resolve => { finishStart = resolve; }));
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
-    await startSignIn();
-    expect(screen.getByText('Preparing the sign-in link…')).toBeVisible();
+    fireEvent.click(await screen.findByRole('button', start));
+    const prepareButton = screen.getByRole('button', prepare);
+    prepareButton.focus();
+    fireEvent.click(prepareButton);
+    expect(screen.getByText('Preparing the sign-in link…')).toHaveFocus();
     expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
     expect(fetchStub).toHaveBeenCalledExactlyOnceWith('/api/mcp/servers/healthy/reauthorize', { method: 'POST', cache: 'no-store' });
 
