@@ -127,7 +127,8 @@ ID or the consent URL for this ready sign-in. If the provider's authorization
 endpoint already specifies `scope`, Phoenix refuses to open consent and leaves
 the connection alone.
 
-Confirm, then select **Continue to** the provider shown on the server’s row.
+Select **Prepare sign-in link**. This does not open the provider or sign you in.
+Then select **Continue to** the provider shown on the server’s row.
 Use the intended account: Phoenix cannot tell whether it is the same one. For
 a loopback callback, use a browser on the computer running Phoenix. Connection
 health and sign-in progress are separate: the old connection can keep working

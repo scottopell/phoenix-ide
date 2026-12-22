@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useId } from 'react';
 import { api } from '../api';
 import type { McpServerStatus } from '../api';
 import { GroundingSection, GroundingState } from './GroundingPanel';
@@ -76,7 +76,7 @@ interface McpStatusPanelProps {
 const REAUTHORIZATION_WINDOW_MS = 25 * 60 * 1000;
 
 type Reauthorization =
-  | { kind: 'idle' | 'starting' | 'ended' }
+  | { kind: 'idle' | 'confirming' | 'starting' | 'ended' }
   | { kind: 'failed'; message: string }
   | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number; opened: boolean };
 
@@ -91,6 +91,22 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   showError: McpStatusPanelProps['showError'];
 }) {
   const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
+  const confirmationDetails = useId();
+  const confirmation = useRef<HTMLDivElement>(null);
+  const signInButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+  const asking = state.kind === 'confirming';
+  const current = status.kind === 'current' ? status : undefined;
+  const canStart = current?.canStart === true && current.attemptId === undefined;
+
+  useEffect(() => {
+    if (asking) confirmation.current?.focus();
+    else if (returnFocus.current) {
+      returnFocus.current = false;
+      signInButton.current?.focus();
+    }
+  }, [asking]);
+
   const receipt = state.kind === 'link' ? state.attemptId : undefined;
 
   useEffect(() => {
@@ -99,6 +115,8 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     return () => clearTimeout(timer);
   }, [receipt]);
 
+  if (asking && current && !canStart) setState({ kind: 'idle' });
+
   // Only reads started after the POST response can confirm or rule out its attempt.
   if (state.kind === 'link' && status.kind === 'current' && status.attemptId !== state.attemptId
       && status.requestedAt >= state.receivedAt) {
@@ -106,12 +124,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   }
 
   async function start() {
-    if (status.kind !== 'current' || !status.canStart || status.attemptId !== undefined
-        || state.kind === 'starting' || state.kind === 'link') return;
-    if (!window.confirm([
-      `Sign in again to ${name}? Use the intended account. Phoenix cannot verify it’s the same one.`,
-      'The provider can revoke your current login even if you cancel. If you finish, Phoenix reconnects with the account you choose. Review and reapprove access for assistants or other apps using the old login.',
-    ].join('\n\n'))) return;
+    if (!canStart || !asking) return;
 
     setState({ kind: 'starting' });
     try {
@@ -132,14 +145,38 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     }
   }
 
-  const current = status.kind === 'current' ? status : undefined;
-  const canStart = current?.canStart === true && current.attemptId === undefined;
+  if (asking) {
+    return (
+      <div className="mcp-reauthorize mcp-reauthorize-notice" role="group" ref={confirmation} tabIndex={-1}
+        aria-label={`Prepare sign-in for ${name}`} aria-describedby={`${confirmationDetails}-step ${confirmationDetails}-risks`}>
+        <div className="mcp-reauthorize-message" id={`${confirmationDetails}-step`}>
+          This only prepares a link. You’ll sign in on the provider’s site.
+        </div>
+        <p className="mcp-reauthorize-details" id={`${confirmationDetails}-risks`}>
+          Use the intended account; Phoenix can’t verify it’s the same one. After you open the link, the provider may revoke
+          the current login even if you cancel. A successful sign-in means reapproving access tied to the old login.
+        </p>
+        <div className="mcp-reauthorize-actions">
+          {status.kind === 'stale' ? (
+            <button type="button" className="btn-secondary" onClick={refreshStatus}>Check sign-in status</button>
+          ) : (
+            <button type="button" className="btn-primary" disabled={!canStart} onClick={start}>Prepare sign-in link</button>
+          )}
+          <button type="button" className="btn-secondary" onClick={() => {
+            returnFocus.current = true;
+            setState({ kind: 'idle' });
+          }}>Cancel</button>
+        </div>
+      </div>
+    );
+  }
+
   const confirming = state.kind === 'link' && current !== undefined && current.requestedAt < state.receivedAt;
   const confirmed = state.kind === 'link' && current !== undefined && !confirming && current.attemptId === state.attemptId;
   let message: string | undefined;
   let action: 'start' | 'check' | 'continue' | undefined;
   if (state.kind === 'starting') {
-    message = 'Starting sign-in…';
+    message = 'Preparing the sign-in link…';
   } else if (confirmed) {
     message = state.opened ? `Finish in the ${state.link.provider} tab, then return here.` : 'Finish signing in with the intended account.';
     action = 'continue';
@@ -184,7 +221,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
         if (state.kind === 'failed' && canStart) setState({ kind: 'idle' });
         refreshStatus();
       }}>Check sign-in status</button>}
-      {action === 'start' && <button type="button" className="btn-secondary" onClick={start}
+      {action === 'start' && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => setState({ kind: 'confirming' })}
         aria-label={`Sign in again to ${name}`}>Sign in again</button>}
     </div>
   );
