@@ -25,7 +25,9 @@ export function McpConnectionsPage() {
           </div>
         </section>
       </main>
-      <Toast messages={toasts} onDismiss={dismissToast} />
+      <div aria-live="polite" aria-relevant="additions">
+        <Toast messages={toasts} onDismiss={dismissToast} />
+      </div>
     </div>
   );
 }

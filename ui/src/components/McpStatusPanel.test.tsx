@@ -468,6 +468,7 @@ describe('ready MCP reauthorization', () => {
     expect(await screen.findByText(/Phoenix didn’t replace your login/)).toBeVisible();
     const error = await screen.findByText(/healthy.*provider’s link already specifies access scopes/);
     expect(error.closest('.toast--error')).toBeVisible();
+    expect(error.closest('[aria-live="polite"]')).not.toBeNull();
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
   });
 
