@@ -168,6 +168,7 @@ interface StateBarProps {
    *  assigns `undefined` from a ternary, which the strict mode rejects
    *  without this annotation. */
   onOpenFiles?: (() => void) | undefined;
+  workspaceAction?: ReactNode;
   /** Mobile/tablet-only terminal launcher rendered in expanded details. */
   terminalLauncher?: {
     status: TerminalPanelStatus;
@@ -327,6 +328,7 @@ export function StateBar({
   firstByteRequestId,
   turnRetryContext,
   onOpenFiles,
+  workspaceAction,
   terminalLauncher,
   prStatusHandle,
   conversationExtension,
@@ -1438,6 +1440,7 @@ export function StateBar({
                     Copy cwd
                   </button>
                 )}
+                {workspaceAction}
               </section>
 
               <section
@@ -1685,6 +1688,7 @@ export function StateBar({
                   {renderModelControl()}
                 </section>
               )}
+              {detailsExpanded && workspaceAction}
               {conversationExtension && (
                 <div className="statebar-conversation-extension-summary">{conversationExtension.summary}</div>
               )}

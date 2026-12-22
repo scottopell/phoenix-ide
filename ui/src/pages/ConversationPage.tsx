@@ -62,6 +62,7 @@ import { useFocusScope } from '../hooks/useFocusScope';
 import { Toast } from '../components/Toast';
 import { useAppMachine } from '../hooks/useAppMachine';
 import { ConnectedStateBar } from '../components/StateBar';
+import { WorkspaceRevealAction } from '../components/WorkspaceRevealAction';
 import type { StateBarConversationExtension } from '../components/StateBar';
 import {
   OPEN_MESSAGE_VIEWER_EVENT,
@@ -2683,6 +2684,12 @@ function ConversationPageContent({
         firstByteRequestId={atom.firstByteRequestId}
         turnRetryContext={atom.turnRetryContext}
         onOpenFiles={isDesktop || !fileRootPath ? undefined : handleOpenFiles}
+        workspaceAction={canMutateCurrentConversation && !isArchived && !isCoordinatorHome
+          && !conversation.parent_conversation_id && conversation.runtime_role !== 'sub_agent'
+          && convStateForChildren.type !== 'provisioning' && convStateForChildren.type !== 'client_decode_error'
+          && convStateForChildren.type !== 'creation_failed' && convStateForChildren.type !== 'creation_cancelled'
+          ? <WorkspaceRevealAction key={conversation.id} workspace={conversation} onError={showError} />
+          : undefined}
         terminalLauncher={!isDesktop && showTerminal ? {
           status: {
             ...terminalStatus,
