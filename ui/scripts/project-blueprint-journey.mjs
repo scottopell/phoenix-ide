@@ -1317,6 +1317,8 @@ try {
     }, { runtimeId: privateRuntimeId, requestId: privatePublished.requestId }, { timeout: 180000 });
     const privateExchange = await readInitialExchange(privateView, privatePublished.requestId, { objective: privateObjective });
     const privateBeforeReopen = await readRuntimeState(privateView, privateRuntimeId);
+    assert.ok(privateBeforeReopen.messages.some(row => row[0] === privateExchange.assistantMessageId && row[2] === 'agent'),
+      'the rendered assistant reply is the persisted agent message');
     assert.equal(privateBeforeReopen.privateManagerHandle, true, 'the server manager owns the private runtime');
     async function replayPrivateMember(tab) {
       return tab.evaluate(async ({ path, requestId, objective }) => {

@@ -3492,6 +3492,56 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
         db.clone(),
         provider.clone(),
     );
+    let reversed_project = uuid::Uuid::new_v4().to_string();
+    let reversed_request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(
+        &reversed_project,
+        "reversed",
+        &[
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared.to_str().unwrap().into(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: checkout.to_str().unwrap().into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let reversed_app = super::private_project_member::router()
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::auth::auth_middleware,
+        ))
+        .with_state(state.clone());
+    let reversed_body = json!({"requestId": reversed_request, "workspace": "use_this_checkout", "objective": "test"}).to_string();
+    let reversed_post = || {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/private/projects/{reversed_project}/members"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(reversed_body.clone()))
+            .unwrap()
+    };
+    for _ in 0..2 {
+        assert_ne!(
+            reversed_app
+                .clone()
+                .oneshot(reversed_post())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert!(db
+            .get_product_creation_job(&reversed_request)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    drop(reversed_app);
     let tasks = EditTasks::default();
     let gate = SubmitGate {
         entered: std::sync::Arc::new(tokio::sync::Notify::new()),

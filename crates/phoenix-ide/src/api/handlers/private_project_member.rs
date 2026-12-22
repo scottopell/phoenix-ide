@@ -170,6 +170,12 @@ async fn submit_owned(
     let objective = input
         .objective
         .ok_or_else(|| fixture_error(StatusCode::BAD_REQUEST, "objective required"))?;
+    if uuid::Uuid::parse_str(&input.request_id).is_err() || objective.trim().is_empty() {
+        return Err(fixture_error(
+            StatusCode::BAD_REQUEST,
+            "valid request ID and objective required",
+        ));
+    }
     if input.workspace
         != phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout
     {

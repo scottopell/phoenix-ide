@@ -1670,7 +1670,7 @@ impl Database {
                 .bind(project_id).fetch_one(&mut *tx).await?;
             let saved: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal")
                 .bind(project_id).fetch_all(&mut *tx).await?;
-            if roots.len() != 2 || roots.iter().filter(|root| root.0 == "git_checkout").count() != 1 || roots.iter().filter(|root| root.0 == "directory").count() != 1 || !active || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
+            if roots.len() != 2 || roots[0].0 != "git_checkout" || roots[1].0 != "directory" || !active || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
                 return Err(DbError::Serialization("Project missing, archived, or changed during validation".into()));
             }
             let product_id = ProductConversationId::new();
