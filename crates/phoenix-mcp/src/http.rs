@@ -6644,7 +6644,7 @@ pub(crate) mod tests {
             .unwrap();
         let first = query_params(&pending_auth_url(&manager).await.unwrap());
         manager
-            .fail_oauth_authorization(&first["state"], Some(&server.base()))
+            .fail_oauth_authorization(&first["state"], Some(&issuer.base()))
             .await
             .unwrap();
         manager
