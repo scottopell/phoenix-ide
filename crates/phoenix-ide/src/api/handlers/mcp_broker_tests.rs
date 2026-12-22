@@ -1557,6 +1557,7 @@ async fn check_native_oauth_projection(home: &Path) {
                     ("state", state.as_str()),
                     ("error", "access_denied"),
                     ("error_description", DENIAL_DETAIL),
+                    ("iss", &format!("{base}/{ISSUER_MARKER}")),
                 ],
             )
             .unwrap();

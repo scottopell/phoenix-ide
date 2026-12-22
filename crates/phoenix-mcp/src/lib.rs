@@ -20,11 +20,11 @@ pub use http::HttpTransport;
 pub use stdio::StdioTransport;
 
 use async_trait::async_trait;
-pub use oauth::McpOAuthGrantId;
 use oauth::{
     LoopbackRegistration, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
     OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
 };
+pub use oauth::{McpOAuthGrantId, OAuthCallbackError, StandardTokenError, TokenHttpClass};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1688,21 +1688,32 @@ struct FlowSnapshot {
     pkce_verifier: String,
     redirect_uri: String,
     token_endpoint: String,
-    issuer: String,
-    iss_required: bool,
     registration: Registration,
     resource: String,
     scopes: Vec<String>,
 }
 
+enum OAuthCancellation<'a> {
+    ProviderDenied { issuer: Option<&'a str> },
+    ListenerExpired,
+}
+
 impl PendingAuthFlow {
+    fn validate_callback_issuer(&self, issuer: Option<&str>) -> Result<(), OAuthCallbackError> {
+        match issuer {
+            Some(issuer) if issuer.trim_end_matches('/') != self.issuer.trim_end_matches('/') => {
+                Err(OAuthCallbackError::IssuerMismatch)
+            }
+            None if self.iss_required => Err(OAuthCallbackError::MissingIssuer),
+            _ => Ok(()),
+        }
+    }
+
     fn snapshot(&self) -> FlowSnapshot {
         FlowSnapshot {
             pkce_verifier: self.pkce_verifier.clone(),
             redirect_uri: self.redirect_uri.clone(),
             token_endpoint: self.token_endpoint.clone(),
-            issuer: self.issuer.clone(),
-            iss_required: self.iss_required,
             registration: self.registration.clone(),
             resource: self.resource.clone(),
             scopes: self.scopes.clone(),
@@ -2450,7 +2461,7 @@ async fn bounce_loopback_callback(
     );
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.flush().await;
-    tracing::debug!(target_base, "OAuth loopback callback bounced to Phoenix");
+    tracing::debug!("OAuth loopback callback bounced to Phoenix");
     reqwest::Url::parse(&format!("http://localhost/{query}")).is_ok_and(|url| {
         let mut states = url.query_pairs().filter(|(key, _)| key == "state");
         states.next().is_some_and(|(_, value)| value == state_nonce) && states.next().is_none()
@@ -3070,8 +3081,7 @@ impl McpClientManager {
     /// REQ-MCP-012). Returns the server name on success.
     ///
     /// # Errors
-    /// Returns a display string when the callback matches no pending flow,
-    /// fails the `iss` check, or the code exchange is rejected. The flow
+    /// Returns a redacted diagnostic for the stage that failed. The flow
     /// stays pending on exchange failure so the operator can retry from the
     /// same authorization URL.
     ///
@@ -3083,7 +3093,7 @@ impl McpClientManager {
         state_nonce: &str,
         code: &str,
         iss: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<String, OAuthCallbackError> {
         self.expire_finished_oauth_listeners().await;
         // The state nonce binds the callback to exactly one pending flow
         // (callback_state_matches): a code injected by another tab, server,
@@ -3095,33 +3105,13 @@ impl McpClientManager {
                 .iter()
                 .find(|(_, flow)| flow.state_nonce == state_nonce)
             else {
-                return Err(
-                    "no pending MCP authorization matches this callback (state mismatch or \
-                     cancelled flow)"
-                        .to_string(),
-                );
+                return Err(OAuthCallbackError::StateMismatch);
             };
+            flow.validate_callback_issuer(iss)?;
             (name.clone(), flow.snapshot())
         };
 
-        // The iss check defends against authorization-server mix-up
-        // (redirect_issuer_valid): a state-valid callback delivered from a
-        // different authorization server is rejected before the code reaches
-        // the token endpoint (REQ-MCP-011).
-        match iss {
-            Some(iss) if iss.trim_end_matches('/') != flow.issuer.trim_end_matches('/') => {
-                return Err("callback 'iss' does not match the authorization server".into());
-            }
-            None if flow.iss_required => {
-                return Err(
-                    "callback omitted the 'iss' parameter required by the authorization server"
-                        .into(),
-                );
-            }
-            _ => {}
-        }
-
-        let client = oauth::oauth_http_client()?;
+        let client = oauth::oauth_http_client().map_err(|_| OAuthCallbackError::Transport)?;
         let response = oauth::exchange_code(
             &client,
             &flow.token_endpoint,
@@ -3131,8 +3121,7 @@ impl McpClientManager {
             &flow.pkce_verifier,
             &flow.resource,
         )
-        .await
-        .map_err(|e| format!("MCP server '{name}': authorization code exchange failed: {e}"))?;
+        .await?;
 
         // Resolve the flow BEFORE persisting -- and only if it is still the
         // one this callback authorized. A reload may have cancelled/replaced
@@ -3157,15 +3146,13 @@ impl McpClientManager {
             current.then(|| pending.remove(&name)).flatten()
         };
         let Some(resolved) = resolved else {
-            return Err(format!(
-                "MCP server '{name}': the authorization flow was superseded during the exchange"
-            ));
+            return Err(OAuthCallbackError::Superseded);
         };
         self.pending_oauth_urls.write().await.remove(&name);
 
         let record = OAuthTokenWrite {
             refresh_target: Some(McpOAuthRefreshTarget {
-                issuer: flow.issuer.clone(),
+                issuer: resolved.issuer,
                 token_endpoint: flow.token_endpoint.clone(),
                 client_id: flow.registration.credentials().client_id.clone(),
             }),
@@ -3186,13 +3173,13 @@ impl McpClientManager {
                 .is_some_and(|url| matches_required_grant(config, url, &record))
                 || record.expires_at <= oauth::now_unix()
         }) {
-            Err("authorization did not grant the configured access")
+            Err(OAuthCallbackError::GrantValidation)
         } else {
             self.oauth
                 .store()
                 .replace_token(&record)
                 .await
-                .map_err(|_| "failed to persist OAuth token")
+                .map_err(|_| OAuthCallbackError::Persistence)
         };
         let grant_id = match stored {
             Ok(grant_id) => grant_id,
@@ -3202,7 +3189,7 @@ impl McpClientManager {
                     handle
                         .deny_oauth(
                             epoch,
-                            error.into(),
+                            error.to_string(),
                             OAuthRetryPlan {
                                 scopes: resolved.scopes,
                                 www_authenticate: resolved.www_authenticate,
@@ -3210,7 +3197,7 @@ impl McpClientManager {
                         )
                         .await;
                 }
-                return Err(format!("MCP server '{name}': {error}"));
+                return Err(error);
             }
         };
         self.oauth
@@ -3228,7 +3215,8 @@ impl McpClientManager {
                 reconnect_owner,
                 OAuthBearer::expiring(record.access_token, grant_id, record.expires_at),
             )
-            .await?;
+            .await
+            .map_err(|_| OAuthCallbackError::Reconnect)?;
         let (handle, epoch) = if let Some((handle, epoch)) = owner {
             (handle, epoch)
         } else {
@@ -3239,7 +3227,10 @@ impl McpClientManager {
                     .or_insert_with(|| SupervisorHandle::connecting(config.clone()))
                     .clone()
             };
-            let epoch = handle.reconfigure(config.clone()).await?;
+            let epoch = handle
+                .reconfigure(config.clone())
+                .await
+                .map_err(|_| OAuthCallbackError::Reconnect)?;
             (handle, epoch)
         };
         self.track_background_task(self.begin_actor_connect_at_epoch(
@@ -3286,35 +3277,57 @@ impl McpClientManager {
         Ok(Some((handle, new_epoch)))
     }
 
-    /// Handle an error redirect from the authorization server (the operator
-    /// denied, or the server rejected the request): cancel the flow it
-    /// belongs to (`OAuthFlowFailed`). Returns the server name when a flow
-    /// matched.
+    /// Handle an error redirect from the authorization server by cancelling
+    /// the matching flow (`OAuthFlowFailed`).
     ///
-    /// # Panics
-    /// Panics if the internal lock is poisoned (a prior panic is already fatal).
-    pub async fn fail_oauth_authorization(&self, state_nonce: &str, error: &str) -> Option<String> {
-        let reason = match error {
-            "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in." => {
-                error
-            }
-            _ => "The authorization server denied sign-in. Reload MCP to try again.",
-        };
+    /// # Errors
+    /// Returns a fixed diagnostic if the pending state or callback issuer is invalid.
+    pub async fn fail_oauth_authorization(
+        &self,
+        state_nonce: &str,
+        issuer: Option<&str>,
+    ) -> Result<(), OAuthCallbackError> {
+        self.expire_finished_oauth_listeners().await;
+        self.cancel_oauth_authorization(state_nonce, OAuthCancellation::ProviderDenied { issuer })
+            .await
+    }
+
+    async fn cancel_oauth_authorization(
+        &self,
+        state_nonce: &str,
+        cancellation: OAuthCancellation<'_>,
+    ) -> Result<(), OAuthCallbackError> {
         let name = {
             let pending = self.oauth.pending.lock().unwrap();
             pending
                 .iter()
                 .find(|(_, flow)| flow.state_nonce == state_nonce)
                 .map(|(name, _)| name.clone())
-        }?;
+        }
+        .ok_or(OAuthCallbackError::StateMismatch)?;
         let gate = self.oauth.mutation_gate(&name);
         let _mutations = gate.lock().await;
-        let flow = {
+        let (flow, reason) = {
             let mut pending = self.oauth.pending.lock().unwrap();
-            if pending.get(&name)?.state_nonce != state_nonce {
-                return None;
-            }
-            pending.remove(&name)?
+            let flow = pending
+                .get(&name)
+                .filter(|flow| flow.state_nonce == state_nonce)
+                .ok_or(OAuthCallbackError::StateMismatch)?;
+            let reason = match cancellation {
+                OAuthCancellation::ProviderDenied { issuer } => {
+                    flow.validate_callback_issuer(issuer)?;
+                    "The authorization server denied sign-in. Reload MCP to try again."
+                }
+                OAuthCancellation::ListenerExpired => {
+                    "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in."
+                }
+            };
+            (
+                pending
+                    .remove(&name)
+                    .ok_or(OAuthCallbackError::StateMismatch)?,
+                reason,
+            )
         };
         if let Some(handle) = self.oauth.loopback_listeners.lock().unwrap().remove(&name) {
             handle.abort();
@@ -3333,7 +3346,7 @@ impl McpClientManager {
                 .deny_oauth(epoch, format!("authorization failed: {reason}"), plan)
                 .await;
         }
-        Some(name)
+        Ok(())
     }
 
     /// Refresh the token of an authorized server whose call just 401'd
@@ -4487,7 +4500,9 @@ impl McpClientManager {
                 .collect()
         };
         for nonce in expired {
-            self.fail_oauth_authorization(&nonce, "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in.").await;
+            let _ = self
+                .cancel_oauth_authorization(&nonce, OAuthCancellation::ListenerExpired)
+                .await;
         }
     }
 
@@ -8644,15 +8659,21 @@ args = ["\u0000"]
                 scopes: vec!["mcp.read".into()],
             },
         );
-        let listener = tokio::spawn(async {});
-        tokio::task::yield_now().await;
-        assert!(listener.is_finished());
+        let mut listener = tokio::spawn(async {});
+        (&mut listener).await.unwrap();
         manager
             .oauth
             .loopback_listeners
             .lock()
             .unwrap()
             .insert("fixture".into(), listener);
+        assert_eq!(
+            manager
+                .fail_oauth_authorization("fixture-nonce", None)
+                .await,
+            Err(OAuthCallbackError::StateMismatch)
+        );
+        assert!(manager.pending_oauth_urls.read().await.is_empty());
         let status = manager.status().await;
         let fixture = status.iter().find(|s| s.name == "fixture").unwrap();
         assert!(fixture.pending_oauth_url.is_none());

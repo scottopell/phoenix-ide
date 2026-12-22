@@ -85,6 +85,14 @@ async fn token(
                 URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
             assert!(traffic.challenge.as_deref() == Some(challenge.as_str()));
             if traffic.code_requests == 1 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid_request", "error_description": "client_secret is missing.",
+                        "error_uri": "https://fixture-private.test", "extra": "fixture-private"})),
+                )
+                    .into_response();
+            }
+            if traffic.code_requests == 2 {
                 ("initial-access", "initial-refresh")
             } else {
                 ("renewed-access", "renewed-refresh")
@@ -221,6 +229,14 @@ async fn mcp_first_sign_in_real_browser() {
 
 #[allow(clippy::too_many_lines)]
 async fn qualify() {
+    let trace_file = tempfile::NamedTempFile::new().unwrap();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(trace_file.reopen().unwrap())
+            .finish(),
+    );
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -353,9 +369,32 @@ async fn qualify() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(db.get_mcp_oauth_token(SLOT).await.unwrap().is_some());
+    let trace = std::fs::read_to_string(trace_file.path()).unwrap();
+    assert!(trace.lines().any(|line| {
+        line.contains("MCP OAuth callback rejected") && line.contains("state mismatch")
+    }));
+    assert!(trace.lines().any(|line| {
+        line.contains("MCP OAuth callback rejected")
+            && line.contains("token endpoint reported a missing client secret")
+    }));
+    for private in [
+        "fixture-private",
+        "fixture-code",
+        "wrong-state",
+        "client_secret is missing.",
+        "code_challenge=",
+        "code_verifier=",
+        "initial-access",
+        "initial-refresh",
+    ] {
+        assert!(!trace.contains(private), "synthetic OAuth value in trace");
+    }
     {
         let t = traffic.lock().unwrap();
-        assert_eq!(t.code_requests, 2, "only valid callbacks exchanged codes");
+        assert_eq!(
+            t.code_requests, 3,
+            "only state-valid callbacks exchanged codes"
+        );
         assert_eq!(t.refresh_requests, 2, "rotation and definitive rejection");
         assert_eq!(t.calls, 5, "no failed tool call was replayed");
         assert!(

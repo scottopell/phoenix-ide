@@ -6219,14 +6219,15 @@ pub(crate) mod tests {
         }
     }
 
-    struct FailingRefreshStore {
+    struct FailingTokenStore {
         inner: Arc<dyn crate::OAuthStore>,
+        fail_replace: bool,
         failures_remaining: std::sync::atomic::AtomicUsize,
         fail_lookup: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
-    impl crate::OAuthStore for FailingRefreshStore {
+    impl crate::OAuthStore for FailingTokenStore {
         async fn record_removal(&self, name: &str) -> Result<(), String> {
             self.inner.record_removal(name).await
         }
@@ -6289,6 +6290,9 @@ pub(crate) mod tests {
             self.inner.native_grant_candidate(name, resource).await
         }
         async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
+            if self.fail_replace {
+                return Err("fixture-private-storage-error".into());
+            }
             self.inner.replace_token(token).await
         }
         async fn refresh_token(
@@ -6323,7 +6327,8 @@ pub(crate) mod tests {
     async fn oauth_refresh_persistence_retry_does_not_repeat_rotating_grant() {
         let server = TestServer::start(handshake_responses("sess-1")).await;
         let manager = ready_refreshable_manager(&server).await;
-        manager.set_oauth_store(Arc::new(FailingRefreshStore {
+        manager.set_oauth_store(Arc::new(FailingTokenStore {
+            fail_replace: false,
             inner: manager.oauth.store(),
             failures_remaining: std::sync::atomic::AtomicUsize::new(2),
             fail_lookup: std::sync::atomic::AtomicBool::new(false),
@@ -6429,7 +6434,8 @@ pub(crate) mod tests {
             oauth.store().replace_token(&original).await.unwrap();
             let original = oauth.store().token("remote").await.unwrap().unwrap();
             let inner = oauth.store();
-            *oauth.store.write().unwrap() = Arc::new(FailingRefreshStore {
+            *oauth.store.write().unwrap() = Arc::new(FailingTokenStore {
+                fail_replace: false,
                 inner,
                 failures_remaining: std::sync::atomic::AtomicUsize::new(1),
                 fail_lookup: std::sync::atomic::AtomicBool::new(false),
@@ -6495,7 +6501,8 @@ pub(crate) mod tests {
                     token,
                 },
             );
-        manager.set_oauth_store(Arc::new(FailingRefreshStore {
+        manager.set_oauth_store(Arc::new(FailingTokenStore {
+            fail_replace: false,
             inner: manager.oauth.store(),
             failures_remaining: std::sync::atomic::AtomicUsize::new(0),
             fail_lookup: std::sync::atomic::AtomicBool::new(true),
@@ -6637,7 +6644,7 @@ pub(crate) mod tests {
             .unwrap();
         let first = query_params(&pending_auth_url(&manager).await.unwrap());
         manager
-            .fail_oauth_authorization(&first["state"], "access_denied")
+            .fail_oauth_authorization(&first["state"], Some(&issuer.base()))
             .await
             .unwrap();
         manager
@@ -6735,7 +6742,7 @@ pub(crate) mod tests {
             .split_whitespace()
             .any(|scope| scope == "mcp.read"));
         manager
-            .fail_oauth_authorization(&params["state"], "access_denied")
+            .fail_oauth_authorization(&params["state"], Some(&server.base()))
             .await
             .unwrap();
         manager
@@ -6812,7 +6819,8 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             if persistence_failure {
-                manager.set_oauth_store(Arc::new(FailingRefreshStore {
+                manager.set_oauth_store(Arc::new(FailingTokenStore {
+                    fail_replace: false,
                     inner: manager.oauth.store(),
                     failures_remaining: std::sync::atomic::AtomicUsize::new(2),
                     fail_lookup: std::sync::atomic::AtomicBool::new(false),
@@ -7194,7 +7202,7 @@ pub(crate) mod tests {
         let old_url = pending_auth_url(&manager).await.unwrap();
         let old = query_params(&old_url);
         manager
-            .fail_oauth_authorization(&old["state"], "access_denied")
+            .fail_oauth_authorization(&old["state"], Some(&server.base()))
             .await
             .unwrap();
         assert!(matches!(
@@ -7228,10 +7236,22 @@ pub(crate) mod tests {
             .split_whitespace()
             .any(|scope| scope == "write"));
         assert_ne!(new["state"], old["state"]);
-        assert!(manager
-            .complete_oauth_authorization(&old["state"], "old", Some(&server.base()))
-            .await
-            .is_err());
+        assert_eq!(
+            manager
+                .complete_oauth_authorization(&old["state"], "old", Some(&server.base()))
+                .await,
+            Err(crate::OAuthCallbackError::StateMismatch)
+        );
+        assert_eq!(
+            manager
+                .fail_oauth_authorization(&old["state"], Some(&server.base()))
+                .await,
+            Err(crate::OAuthCallbackError::StateMismatch)
+        );
+        assert_eq!(
+            pending_auth_url(&manager).await.as_deref(),
+            Some(new_url.as_str())
+        );
         server.route("/token", token_response("at-2", Some("rt-2"), None));
         server.push_responses(handshake_responses("sess-2"));
         manager
@@ -7557,29 +7577,200 @@ pub(crate) mod tests {
             .complete_oauth_authorization("wrong-state", "code-1", Some(&server.base()))
             .await
             .expect_err("state mismatch must be rejected");
-        assert!(err.contains("state mismatch"), "got: {err}");
+        assert_eq!(err, crate::OAuthCallbackError::StateMismatch);
 
         // ...as is a state-valid callback from the wrong issuer...
         let err = manager
             .complete_oauth_authorization(&state, "code-1", Some("https://evil.example"))
             .await
             .expect_err("iss mismatch must be rejected");
-        assert!(
-            err.contains("does not match the authorization server"),
-            "got: {err}"
-        );
+        assert_eq!(err, crate::OAuthCallbackError::IssuerMismatch);
 
         // ...and one omitting iss when the server advertises it.
         let err = manager
             .complete_oauth_authorization(&state, "code-1", None)
             .await
             .expect_err("missing iss must be rejected");
-        assert!(err.contains("omitted the 'iss'"), "got: {err}");
+        assert_eq!(err, crate::OAuthCallbackError::MissingIssuer);
+
+        for (issuer, expected) in [
+            (
+                Some("https://other-issuer.example"),
+                crate::OAuthCallbackError::IssuerMismatch,
+            ),
+            (None, crate::OAuthCallbackError::MissingIssuer),
+        ] {
+            assert_eq!(
+                manager.fail_oauth_authorization(&state, issuer).await,
+                Err(expected)
+            );
+            assert_eq!(
+                pending_auth_url(&manager).await.as_deref(),
+                Some(auth_url.as_str())
+            );
+        }
 
         // No code ever reached the token endpoint, and the flow is intact for
         // a correct callback.
         assert!(server.recorded_for_path("/token").is_empty());
-        assert!(pending_auth_url(&manager).await.is_some());
+        manager
+            .fail_oauth_authorization(&state, Some(&server.base()))
+            .await
+            .expect("matching issuer may resolve a provider denial");
+        assert!(pending_auth_url(&manager).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn callback_token_exchange_classifies_only_bounded_allowlisted_errors() {
+        use crate::OAuthCallbackError::{TokenEndpoint, Transport};
+        use oauth::StandardTokenError::{
+            InvalidClient, InvalidGrant, InvalidRequest, ReportedMissingClientSecret,
+        };
+        use oauth::TokenHttpClass::{ClientError, Redirect, ServerError};
+
+        let server = TestServer::start(vec![]).await;
+        let client = oauth::oauth_http_client().unwrap();
+        let registration = none_registration(&server.base());
+        let endpoint = format!("{}/token", server.base());
+        let oversized = format!(
+            r#"{{"error":"invalid_grant","extra":"{}"}}"#,
+            "x".repeat(4096)
+        );
+        for (status, body, expected) in [
+            (
+                401,
+                r#"{"error":"invalid_client","error_description":"fixture-private","error_uri":"https://fixture-private.test"}"#,
+                TokenEndpoint(ClientError, Some(InvalidClient)),
+            ),
+            (
+                400,
+                r#"{"error":"invalid_request","error_description":"client_secret is missing.","extra":"fixture-private"}"#,
+                TokenEndpoint(ClientError, Some(ReportedMissingClientSecret)),
+            ),
+            (
+                400,
+                r#"{"error":"invalid_request","error_description":"client_secret is missing. fixture-private"}"#,
+                TokenEndpoint(ClientError, Some(InvalidRequest)),
+            ),
+            (
+                400,
+                r#"{"error":"invalid_grant","error_description":"client_secret is missing."}"#,
+                TokenEndpoint(ClientError, Some(InvalidGrant)),
+            ),
+            (
+                400,
+                r#"{"error":"fixture-private","error_description":"client_secret is missing."}"#,
+                TokenEndpoint(ClientError, None),
+            ),
+            (
+                400,
+                r#"{"error":"reported_missing_client_secret"}"#,
+                TokenEndpoint(ClientError, None),
+            ),
+            (
+                400,
+                "not JSON fixture-private",
+                TokenEndpoint(ClientError, None),
+            ),
+            (400, &oversized, TokenEndpoint(ClientError, None)),
+            (
+                302,
+                r#"{"error":"invalid_grant"}"#,
+                TokenEndpoint(Redirect, None),
+            ),
+            (503, "fixture-private", TokenEndpoint(ServerError, None)),
+        ] {
+            let mut response = status_response(status, &[]);
+            response.body = body.to_string();
+            server.route("/token", response);
+            let err = oauth::exchange_code(
+                &client,
+                &endpoint,
+                &registration,
+                CALLBACK,
+                "fixture-private-code",
+                "fixture-private-verifier",
+                &server.url,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, expected);
+            let diagnostic = err.to_string();
+            assert!(!diagnostic.contains("fixture-private"));
+            assert!(!diagnostic.contains("client_secret is missing."));
+            assert!(!diagnostic.contains(&server.url));
+        }
+        let err = oauth::exchange_code(
+            &client,
+            "fixture://private",
+            &registration,
+            CALLBACK,
+            "fixture-private-code",
+            "fixture-private-verifier",
+            &server.url,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, Transport);
+    }
+
+    #[tokio::test]
+    async fn callback_distinguishes_grant_validation_and_persistence() {
+        use crate::OAuthCallbackError::{GrantValidation, Persistence};
+
+        for (scope, expected) in [("wrong-scope", GrantValidation), ("mcp.read", Persistence)] {
+            let server = TestServer::start(vec![]).await;
+            install_oauth_discovery(&server, false);
+            let manager = Arc::new(McpClientManager::new());
+            manager.set_oauth_redirect_base(REDIRECT_BASE.to_string());
+            manager.set_oauth_store(Arc::new(FailingTokenStore {
+                fail_replace: true,
+                inner: manager.oauth.store(),
+                failures_remaining: std::sync::atomic::AtomicUsize::new(0),
+                fail_lookup: std::sync::atomic::AtomicBool::new(false),
+            }));
+            let config = http_config(
+                &server.url,
+                HttpAuth::OAuth(crate::OAuthConfig {
+                    client_id: Some("fixture-app".into()),
+                    scopes: vec!["mcp.read".into()],
+                    require_sign_in: true,
+                    callback: None,
+                }),
+            );
+            let auth_url = crate::begin_oauth_flow(
+                &manager.oauth,
+                &manager.pending_oauth_urls,
+                "remote",
+                &config,
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+            let state = query_params(&auth_url);
+            server.route(
+                "/token",
+                token_response("fixture-private-token", None, Some(scope)),
+            );
+            let err = manager
+                .complete_oauth_authorization(
+                    &state["state"],
+                    "fixture-private-code",
+                    Some(&server.base()),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected);
+            assert!(!err.to_string().contains("fixture-private"));
+            assert!(manager
+                .oauth
+                .store()
+                .token("remote")
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[tokio::test]
@@ -8084,7 +8275,7 @@ pub(crate) mod tests {
             .complete_oauth_authorization(&state, "code-1", Some(&server.base()))
             .await
             .expect_err("a non-Bearer token must fail the flow");
-        assert!(err.contains("unsupported token_type"), "got: {err}");
+        assert_eq!(err, crate::OAuthCallbackError::InvalidTokenResponse);
 
         // Nothing was persisted, and the flow stays retryable.
         assert!(manager
@@ -8424,7 +8615,7 @@ pub(crate) mod tests {
             .complete_oauth_authorization(&old_state, "stale-code", Some(&server.base()))
             .await
             .expect_err("stale callback must be rejected");
-        assert!(err.contains("state mismatch"), "got: {err}");
+        assert_eq!(err, crate::OAuthCallbackError::StateMismatch);
     }
 
     #[tokio::test]

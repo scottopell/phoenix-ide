@@ -1096,13 +1096,138 @@ impl OAuthRequestError {
     }
 }
 
-async fn token_grant(
+/// Callback failures may be rendered to the browser and logged. They carry no
+/// provider text, request data, or underlying errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthCallbackError {
+    StateMismatch,
+    MissingIssuer,
+    IssuerMismatch,
+    Transport,
+    TokenEndpoint(TokenHttpClass, Option<StandardTokenError>),
+    InvalidTokenResponse,
+    GrantValidation,
+    Persistence,
+    Superseded,
+    Reconnect,
+}
+
+impl std::fmt::Display for OAuthCallbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail = match self {
+            Self::StateMismatch => "No pending MCP sign-in matches this callback (state mismatch).",
+            Self::MissingIssuer => {
+                "The callback omitted the 'iss' required by the authorization server."
+            }
+            Self::IssuerMismatch => "The callback 'iss' does not match the authorization server.",
+            Self::Transport => "Phoenix could not complete the OAuth token request over HTTP.",
+            Self::TokenEndpoint(class, code) => {
+                write!(
+                    f,
+                    "The authorization server rejected the token exchange (HTTP {})",
+                    class.label()
+                )?;
+                if let Some(code) = code {
+                    write!(f, ": {}", code.label())?;
+                }
+                return f.write_str(".");
+            }
+            Self::InvalidTokenResponse => "The token endpoint returned an unusable OAuth grant.",
+            Self::GrantValidation => "Authorization did not grant the configured access.",
+            Self::Persistence => "Phoenix could not save the OAuth grant.",
+            Self::Superseded => "This MCP sign-in was superseded before it could complete.",
+            Self::Reconnect => {
+                "The OAuth grant was saved, but Phoenix could not restart the MCP connection."
+            }
+        };
+        f.write_str(detail)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenHttpClass {
+    Redirect,
+    ClientError,
+    ServerError,
+    Unexpected,
+}
+
+impl TokenHttpClass {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Redirect => "3xx",
+            Self::ClientError => "4xx",
+            Self::ServerError => "5xx",
+            Self::Unexpected => "unexpected status class",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandardTokenError {
+    InvalidRequest,
+    InvalidClient,
+    InvalidGrant,
+    UnauthorizedClient,
+    UnsupportedGrantType,
+    InvalidScope,
+    InvalidTarget,
+    #[serde(skip)]
+    ReportedMissingClientSecret,
+}
+
+impl StandardTokenError {
+    fn label(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidGrant => "invalid_grant",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::UnsupportedGrantType => "unsupported_grant_type",
+            Self::InvalidScope => "invalid_scope",
+            Self::InvalidTarget => "invalid_target",
+            Self::ReportedMissingClientSecret => {
+                "invalid_request; token endpoint reported a missing client secret"
+            }
+        }
+    }
+}
+
+async fn read_standard_token_error(mut response: reqwest::Response) -> Option<StandardTokenError> {
+    #[derive(serde::Deserialize)]
+    struct ErrorBody {
+        error: StandardTokenError,
+        error_description: Option<serde_json::Value>,
+    }
+
+    const MAX_ERROR_BYTES: usize = 4096;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_ERROR_BYTES - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let doc = serde_json::from_slice::<ErrorBody>(&body).ok()?;
+    Some(
+        if doc.error == StandardTokenError::InvalidRequest
+            && doc.error_description.as_ref().and_then(Value::as_str)
+                == Some("client_secret is missing.")
+        {
+            StandardTokenError::ReportedMissingClientSecret
+        } else {
+            doc.error
+        },
+    )
+}
+
+async fn send_token_grant(
     client: &reqwest::Client,
     token_endpoint: &str,
     registration: &OAuthRegistrationRecord,
-    params: Vec<(&str, &str)>,
-) -> Result<TokenResponse, OAuthRequestError> {
-    let mut form: Vec<(&str, &str)> = params;
+    mut form: Vec<(&str, &str)>,
+) -> Result<reqwest::Response, reqwest::Error> {
     let mut request = client.post(token_endpoint);
     match &registration.client_secret {
         // Exactly one client-authentication method per request (RFC 6749
@@ -1123,11 +1248,12 @@ async fn token_grant(
             form.push(("client_id", &registration.client_id));
         }
     }
-    let response = request
-        .form(&form)
-        .send()
-        .await
-        .map_err(OAuthRequestError::request)?;
+    request.form(&form).send().await
+}
+
+async fn refresh_token_response(
+    response: reqwest::Response,
+) -> Result<TokenResponse, OAuthRequestError> {
     let status = response.status();
     if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
         let minimum = response
@@ -1154,31 +1280,34 @@ async fn token_grant(
     let body = response.bytes().await.map_err(|_| {
         OAuthRequestError::Transport("token response body could not be read".into())
     })?;
-    let doc: Value = serde_json::from_slice(&body)
-        .map_err(|_| OAuthRequestError::Permanent("token endpoint returned invalid JSON".into()))?;
+    decode_token_grant(&body).map_err(|detail| OAuthRequestError::Permanent(detail.into()))
+}
+
+fn decode_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str> {
+    let doc: Value =
+        serde_json::from_slice(body).map_err(|_| "token endpoint returned invalid JSON")?;
     let access_token = doc
         .get("access_token")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            OAuthRequestError::Permanent("token response missing access_token".to_string())
-        })?;
+        .ok_or("token response missing access_token")?;
     // The token rides as `Authorization: Bearer …`; a non-Bearer grant (e.g.
     // DPoP) would be silently misused and surface as opaque 401/refresh
     // loops, so it fails the flow here instead. An omitted token_type is
     // noncompliant (RFC 6749 §5.1) but always means Bearer in practice.
     match doc.get("token_type").and_then(Value::as_str) {
         Some(token_type) if !token_type.eq_ignore_ascii_case("bearer") => {
-            return Err(OAuthRequestError::Permanent(
-                "unsupported token_type; only Bearer tokens can be attached".into(),
-            ));
+            return Err("unsupported token_type; only Bearer tokens can be attached");
         }
         Some(_) => {}
         None => tracing::debug!("token response omitted token_type; assuming Bearer"),
     }
-    let expires_at = doc
+    let lifetime = doc
         .get("expires_in")
         .and_then(Value::as_i64)
-        .map_or(now_unix() + NO_EXPIRY_LIFETIME_SECS, |s| now_unix() + s);
+        .unwrap_or(NO_EXPIRY_LIFETIME_SECS);
+    let expires_at = now_unix()
+        .checked_add(lifetime)
+        .ok_or("token response expiry is out of range")?;
     Ok(TokenResponse {
         access_token: access_token.to_string(),
         refresh_token: doc
@@ -1197,8 +1326,8 @@ async fn token_grant(
 /// indicator) for tokens (REQ-MCP-011).
 ///
 /// # Errors
-/// Returns a [`OAuthRequestError`] when the grant fails.
-pub async fn exchange_code(
+/// Returns a redacted callback diagnostic when the grant fails.
+pub(super) async fn exchange_code(
     client: &reqwest::Client,
     token_endpoint: &str,
     registration: &OAuthRegistrationRecord,
@@ -1206,8 +1335,8 @@ pub async fn exchange_code(
     code: &str,
     pkce_verifier: &str,
     resource: &str,
-) -> Result<TokenResponse, OAuthRequestError> {
-    token_grant(
+) -> Result<TokenResponse, OAuthCallbackError> {
+    let response = send_token_grant(
         client,
         token_endpoint,
         registration,
@@ -1220,6 +1349,31 @@ pub async fn exchange_code(
         ],
     )
     .await
+    .map_err(|_| OAuthCallbackError::Transport)?;
+    let status = response.status();
+    if !status.is_success() {
+        let (class, code) = if status.is_redirection() {
+            (TokenHttpClass::Redirect, None)
+        } else if status.is_client_error() {
+            (
+                TokenHttpClass::ClientError,
+                read_standard_token_error(response).await,
+            )
+        } else if status.is_server_error() {
+            (
+                TokenHttpClass::ServerError,
+                read_standard_token_error(response).await,
+            )
+        } else {
+            (TokenHttpClass::Unexpected, None)
+        };
+        return Err(OAuthCallbackError::TokenEndpoint(class, code));
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|_| OAuthCallbackError::Transport)?;
+    decode_token_grant(&body).map_err(|_| OAuthCallbackError::InvalidTokenResponse)
 }
 
 /// Exchange a refresh token for a new access token (REQ-MCP-012), with the
@@ -1234,7 +1388,7 @@ pub async fn refresh_grant(
     refresh_token: &str,
     resource: &str,
 ) -> Result<TokenResponse, OAuthRequestError> {
-    token_grant(
+    let response = send_token_grant(
         client,
         token_endpoint,
         registration,
@@ -1245,6 +1399,8 @@ pub async fn refresh_grant(
         ],
     )
     .await
+    .map_err(OAuthRequestError::request)?;
+    refresh_token_response(response).await
 }
 
 #[cfg(test)]
