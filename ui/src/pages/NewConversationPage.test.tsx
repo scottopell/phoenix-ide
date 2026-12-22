@@ -229,6 +229,19 @@ describe('NewConversationPage', () => {
     })));
   });
 
+  it('sends a cwd with trailing whitespace unchanged', async () => {
+    const cwd = '/home/user/projects ';
+    renderPage();
+    await settleInitialPageWork();
+    fireEvent.change(screen.getAllByRole('textbox', { name: 'Directory' })[0]!, { target: { value: cwd } });
+    fireEvent.change(screen.getAllByPlaceholderText('What would you like to work on?')[0]!, { target: { value: 'Use the exact path' } });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Send' })[0]).toBeEnabled());
+    fireEvent.click(screen.getAllByRole('button', { name: 'Send' })[0]!);
+    await waitFor(() => expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({
+      cwd, objective: 'Use the exact path',
+    })));
+  });
+
   it('offers the workspace choice for a Git checkout and sends it only when "Use this checkout" is chosen', async () => {
     apiMock.validateCwd.mockResolvedValue({ valid: true, is_git: true });
     renderPage();

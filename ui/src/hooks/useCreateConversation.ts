@@ -434,7 +434,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
     setCreating(true);
 
     try {
-      const trimmedCwd = cwd.trim();
       if (files.length > 0) {
         setError('File attachments are not available for this conversation flow yet.');
         setCreating(false);
@@ -447,7 +446,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       }
       const accessPlanOverride = createAccessPlanOverride(findModel(models, selectedModel), selectedAccessPlan);
       const immutableIntent = immutableCreationIntent({
-        cwd: trimmedCwd,
+        cwd,
         objective: trimmed,
         model: selectedModel,
         effort: selectedEffort,
@@ -464,7 +463,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       replayIntentRef.current = immutableIntent;
       const createRequest: CreateProductConversationRequest = {
         request_id: activeRequestId,
-        cwd: trimmedCwd,
+        cwd,
         objective: trimmed,
         model: selectedModel,
         effort: selectedEffort,
