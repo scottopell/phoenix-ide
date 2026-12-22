@@ -1184,7 +1184,7 @@ fn create_pr_context_artifact_secure(
         open(&worktree, directory_flags, Mode::empty()).map_err(|error| {
             pr_context_path_error(
                 relative_path,
-                format!("cannot open worktree directory: {error}"),
+                &format!("cannot open worktree directory: {error}"),
             )
         })?,
     );
@@ -1195,7 +1195,7 @@ fn create_pr_context_artifact_secure(
             Err(error) => {
                 return Err(pr_context_path_error(
                     relative_path,
-                    format!("cannot create context directory: {error}"),
+                    &format!("cannot create context directory: {error}"),
                 ));
             }
         }
@@ -1203,7 +1203,7 @@ fn create_pr_context_artifact_secure(
             openat(&directory, *component, directory_flags, Mode::empty()).map_err(|error| {
                 pr_context_path_error(
                     relative_path,
-                    format!("context directory is not a real directory: {error}"),
+                    &format!("context directory is not a real directory: {error}"),
                 )
             })?,
         );
@@ -1218,7 +1218,7 @@ fn create_pr_context_artifact_secure(
     .map_err(|error| {
         pr_context_path_error(
             relative_path,
-            format!("cannot create private temporary artifact: {error}"),
+            &format!("cannot create private temporary artifact: {error}"),
         )
     })?;
     let mut file = File::from(descriptor);
@@ -1228,7 +1228,7 @@ fn create_pr_context_artifact_secure(
         let cleanup = unlinkat(&directory, temp_name.as_str(), UnlinkatFlags::NoRemoveDir);
         return Err(pr_context_path_error(
             relative_path,
-            format!("cannot write temporary artifact: {error}; temporary cleanup: {cleanup:?}"),
+            &format!("cannot write temporary artifact: {error}; temporary cleanup: {cleanup:?}"),
         ));
     }
 
@@ -1247,7 +1247,7 @@ fn create_pr_context_artifact_secure(
         };
         return Err(pr_context_path_error(
             relative_path,
-            format!("cannot safely publish artifact: {explanation}"),
+            &format!("cannot safely publish artifact: {explanation}"),
         ));
     }
 
@@ -1269,11 +1269,11 @@ fn create_pr_context_artifact_secure(
 ) -> Result<(), PrMonitorError> {
     Err(pr_context_path_error(
         relative_path,
-        "safe descriptor-relative no-follow creation is unavailable on this platform".into(),
+        "safe descriptor-relative no-follow creation is unavailable on this platform",
     ))
 }
 
-fn pr_context_path_error(relative_path: &str, reason: String) -> PrMonitorError {
+fn pr_context_path_error(relative_path: &str, reason: &str) -> PrMonitorError {
     PrMonitorError::Internal(format!(
         "Refusing PR context artifact destination `{relative_path}`: {reason}"
     ))
@@ -1299,7 +1299,7 @@ fn pr_context_components<'a>(
     {
         return Err(pr_context_path_error(
             relative_path,
-            "the path is not an exact PR-context filename".into(),
+            "the path is not an exact PR-context filename",
         ));
     }
     let parts = [
@@ -1308,10 +1308,7 @@ fn pr_context_components<'a>(
         components[2].as_os_str(),
     ];
     if worktree.as_os_str().is_empty() {
-        return Err(pr_context_path_error(
-            relative_path,
-            "empty worktree path".into(),
-        ));
+        return Err(pr_context_path_error(relative_path, "empty worktree path"));
     }
     Ok(parts)
 }
@@ -3561,8 +3558,7 @@ mod tests {
         let temp = fixture_repo_without_pr_context_ignore();
         let relative = ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json";
         assert!(ensure_pr_context_destination_safe(temp.path(), relative)
-            .err()
-            .expect("expected an error")
+            .expect_err("expected an error")
             .to_string()
             .contains("not already ignored"));
 
@@ -3571,8 +3567,7 @@ mod tests {
         std::fs::write(temp.path().join(relative), "existing").unwrap();
         run_git(temp.path(), &["add", "-f", relative]).unwrap();
         assert!(ensure_pr_context_destination_safe(temp.path(), relative)
-            .err()
-            .expect("expected an error")
+            .expect_err("expected an error")
             .to_string()
             .contains("tracked by Git"));
     }
@@ -3663,15 +3658,15 @@ mod tests {
             repo: Ok(repo()),
             ..FakeGh::default()
         };
-        let error = capture_pr_auto_fix_context_for_pr_item(
+        let Err(error) = capture_pr_auto_fix_context_for_pr_item(
             temp.path(),
             &gh_pr_target(&repo(), 7),
             pr(7, "OPEN", false, "2026-01-01"),
             &gh,
             phoenix_core::llm_language::LlmLanguage::PhoenixNative,
-        )
-        .err()
-        .expect("expected an error");
+        ) else {
+            panic!("expected an error")
+        };
         assert!(error.to_string().contains("not already ignored"));
         assert!(!temp.path().join(".phoenix").exists());
         assert_eq!(
@@ -3693,15 +3688,15 @@ mod tests {
             ..FakeGh::default()
         };
 
-        let error = capture_pr_auto_fix_context_for_pr_item(
+        let Err(error) = capture_pr_auto_fix_context_for_pr_item(
             temp.path(),
             &gh_pr_target(&repo(), 7),
             pr(7, "OPEN", false, "2026-01-01"),
             &gh,
             phoenix_core::llm_language::LlmLanguage::PhoenixNative,
-        )
-        .err()
-        .expect("expected an error");
+        ) else {
+            panic!("expected an error")
+        };
 
         assert!(error.to_string().contains("symbolic link"));
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), before);
@@ -3717,8 +3712,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "original").unwrap();
         let error = create_pr_context_artifact_secure(temp.path(), relative, b"replacement")
-            .err()
-            .expect("expected an error");
+            .expect_err("expected an error");
         assert!(error
             .to_string()
             .contains("already exists; it was left unchanged"));
@@ -3741,8 +3735,7 @@ mod tests {
             ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json",
             b"complete artifact",
         )
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
         assert!(error.to_string().contains("unavailable on this platform"));
         assert!(!temp.path().join(".phoenix").exists());
     }
@@ -3757,8 +3750,7 @@ mod tests {
                 temp.path(),
                 ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json",
             )
-            .err()
-            .expect("expected an error");
+            .expect_err("expected an error");
             assert!(err.to_string().contains("symbolic link"));
         }
         assert!(ensure_pr_context_destination_safe(temp.path(), "../escape.json").is_err());
@@ -3776,8 +3768,7 @@ mod tests {
             .unwrap();
             assert!(
                 ensure_pr_context_destination_safe(final_link.path(), relative)
-                    .err()
-                    .expect("expected an error")
+                    .expect_err("expected an error")
                     .to_string()
                     .contains("symbolic link")
             );
@@ -3806,8 +3797,7 @@ mod tests {
             &gh,
             phoenix_core::llm_language::LlmLanguage::PhoenixNative,
         )
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
         match err {
             PrMonitorError::BadRequestWithObservations {
                 message,
@@ -3838,8 +3828,7 @@ mod tests {
             &gh,
             phoenix_core::llm_language::LlmLanguage::PhoenixNative,
         )
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
         assert!(matches!(err, PrMonitorError::BadRequest(_)));
         assert!(!temp.path().join(".phoenix/pr-context").exists());
     }
