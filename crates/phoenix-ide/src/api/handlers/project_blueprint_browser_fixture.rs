@@ -452,7 +452,6 @@ async fn list_members(
 }
 
 #[cfg(target_os = "linux")]
-
 async fn accept_member_http(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1519,14 +1518,13 @@ async fn finish_edit_fixture(
             Err("fixture server shutdown timed out".to_string())
         }
     };
-    let tasks_result = match phoenix_time::timer::timeout(limit, tasks.join()).await {
-        Ok(result) => result.map_err(str::to_string),
-        Err(_) => {
-            tasks
-                .drain_failed
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            Err("fixture edit task drain timed out".to_string())
-        }
+    let tasks_result = if let Ok(result) = phoenix_time::timer::timeout(limit, tasks.join()).await {
+        result.map_err(str::to_string)
+    } else {
+        tasks
+            .drain_failed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Err("fixture edit task drain timed out".to_string())
     };
     match (server_result, tasks_result) {
         (Ok(()), Ok(())) => Ok(()),
@@ -2068,6 +2066,7 @@ async fn edit_published_member_owned(
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn exchange_member_runtime_state(
     State(state): State<AppState>,
     Path(conversation_id): Path<String>,
