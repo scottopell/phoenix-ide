@@ -1216,6 +1216,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "gmail_desktop_grant_binding",
         sql: include_str!("migrations/gmail_desktop_grant_binding.sql"),
     },
+    Migration {
+        version: 227,
+        name: "hosted_tool_discovery",
+        sql: include_str!("migrations/hosted_tool_discovery.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17805,6 +17810,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (227, "hosted_tool_discovery"),
         (226, "gmail_desktop_grant_binding"),
         (225, "project_unowned_publication"),
         (224, "project_unowned_preparation"),

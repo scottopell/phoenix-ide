@@ -5,7 +5,8 @@ use phoenix_core::domain::llm_types::{
     ContentBlock, LlmMessage, LlmRequest, MessageRole, ToolDefinition,
 };
 use phoenix_core::domain::tool_discovery::{
-    native_client_search_call, ToolDiscoveryMode, ToolDiscoveryProtocol, TOOL_SEARCH_NAME,
+    hosted_search_call_id, native_client_search_call, ToolDiscoveryMode, ToolDiscoveryProtocol,
+    TOOL_SEARCH_NAME,
 };
 
 use super::{
@@ -20,6 +21,12 @@ mod tests;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ClientExecution {
     Client,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ServerExecution {
+    Server,
 }
 
 #[derive(Debug, Serialize)]
@@ -191,9 +198,55 @@ pub(super) fn translate_result(
     Some(items)
 }
 
+pub(super) fn hosted_discovery_items(
+    request: &LlmRequest,
+    message: &LlmMessage,
+) -> Option<(Vec<ResponsesApiInputItem>, Vec<String>)> {
+    if request.tool_availability.discovery_mode() != ToolDiscoveryMode::OpenAiHosted
+        || message.role != MessageRole::Assistant
+    {
+        return None;
+    }
+    let owner = message.source_message_id.as_deref()?;
+    let result = request
+        .tool_availability
+        .discovery_results()
+        .iter()
+        .find(|result| {
+            result.protocol == ToolDiscoveryProtocol::OpenAiHosted
+                && result.owner_message_id == owner
+        })?;
+    if result.tools.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = result.tools.iter().map(|tool| tool.name.clone()).collect();
+    let items = vec![
+        ResponsesApiInputItem::HostedToolSearchCall {
+            call_id: None,
+            execution: ServerExecution::Server,
+            arguments: serde_json::json!({ "paths": &names }),
+        },
+        ResponsesApiInputItem::HostedToolSearchOutput {
+            call_id: None,
+            execution: ServerExecution::Server,
+            status: CompletedStatus::Completed,
+            tools: result
+                .tools
+                .iter()
+                .map(|tool| function(tool, true))
+                .collect(),
+        },
+    ];
+    Some((items, names))
+}
+
 pub(super) fn validate_results(request: &LlmRequest) -> Result<(), LlmError> {
-    if request.tool_availability.discovery_mode() != ToolDiscoveryMode::OpenAiClient {
-        return Ok(());
+    match request.tool_availability.discovery_mode() {
+        ToolDiscoveryMode::OpenAiHosted => return validate_hosted_results(request),
+        ToolDiscoveryMode::OpenAiClient => {}
+        ToolDiscoveryMode::Eager | ToolDiscoveryMode::Anthropic | ToolDiscoveryMode::Local => {
+            return Ok(())
+        }
     }
     for result in request
         .tool_availability
@@ -245,6 +298,34 @@ pub(super) fn validate_results(request: &LlmRequest) -> Result<(), LlmError> {
         }
     }
     validate_private_calls(request)
+}
+
+fn validate_hosted_results(request: &LlmRequest) -> Result<(), LlmError> {
+    for result in request
+        .tool_availability
+        .discovery_results()
+        .iter()
+        .filter(|result| result.protocol == ToolDiscoveryProtocol::OpenAiHosted)
+    {
+        let owners: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|message| {
+                message.source_message_id.as_deref() == Some(result.owner_message_id.as_str())
+            })
+            .collect();
+        if result.owner_message_id != result.result_message_id
+            || result.tool_call_id != hosted_search_call_id(&result.owner_message_id)
+            || result.tools.is_empty()
+            || owners.len() != 1
+            || owners[0].role != MessageRole::Assistant
+        {
+            return Err(LlmError::invalid_request(
+                "Hosted tool discovery result has no authentic assistant owner",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_private_calls(request: &LlmRequest) -> Result<(), LlmError> {

@@ -1157,7 +1157,9 @@ fn adopt_qa_replay(
                 .output_replay
                 .push(response.with_owner_message_id(owner_id).into());
         }
-        Some(ProviderReplayUpdate::Clear) => {
+        Some(
+            ProviderReplayUpdate::Clear | ProviderReplayUpdate::ClearWithHostedDiscovery { .. },
+        ) => {
             request.provider_replay = None;
             request.output_replay.clear();
         }

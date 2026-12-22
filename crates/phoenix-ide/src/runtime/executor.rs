@@ -9407,10 +9407,19 @@ where
                 }
 
                 let seq = self.broadcast_tx.next_seq();
-                let msg = if matches!(
-                    self.pending_provider_replay_update,
-                    Some(phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear)
-                ) {
+                let hosted_clear_tools = match &self.pending_provider_replay_update {
+                    Some(phoenix_core::domain::provider_replay::ProviderReplayUpdate::Clear) => {
+                        Some(Vec::new())
+                    }
+                    Some(
+                        phoenix_core::domain::provider_replay::ProviderReplayUpdate::ClearWithHostedDiscovery {
+                            tool_names,
+                            ..
+                        },
+                    ) => Some(tool_names.clone()),
+                    _ => None,
+                };
+                let msg = if let Some(hosted_tools) = hosted_clear_tools {
                     let message = self
                         .storage
                         .add_message_and_clear_provider_replay_with_origin(
@@ -9423,6 +9432,7 @@ where
                             &origin,
                             &self.state,
                             self.state_updated_at,
+                            &hosted_tools,
                         )
                         .await?;
                     self.pending_provider_replay_update = None;
@@ -15013,14 +15023,19 @@ fn estimate_fixed_request_tokens(
             Some(estimate_text_tokens(&serde_json::to_string(tool).expect("tool schema serializes")))
         }
     }).sum::<usize>();
-    let discovered_tokens = if mode == ToolDiscoveryMode::OpenAiClient {
+    let discovered_tokens = if matches!(
+        mode,
+        ToolDiscoveryMode::OpenAiClient | ToolDiscoveryMode::OpenAiHosted
+    ) {
+        let expected_protocol = if mode == ToolDiscoveryMode::OpenAiClient {
+            phoenix_core::domain::tool_discovery::ToolDiscoveryProtocol::OpenAiClient
+        } else {
+            phoenix_core::domain::tool_discovery::ToolDiscoveryProtocol::OpenAiHosted
+        };
         availability
             .discovery_results()
             .iter()
-            .filter(|result| {
-                result.protocol
-                    == phoenix_core::domain::tool_discovery::ToolDiscoveryProtocol::OpenAiClient
-            })
+            .filter(|result| result.protocol == expected_protocol)
             .flat_map(|result| &result.tools)
             .map(|tool| {
                 estimate_text_tokens(&serde_json::to_string(tool).expect("tool schema serializes"))
