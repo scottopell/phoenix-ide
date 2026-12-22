@@ -154,7 +154,7 @@ WHEN an HTTP server returns an `Mcp-Session-Id` header on the `initialize`
 response
 THE SYSTEM SHALL include that session id on the `Mcp-Session-Id` header of every
 subsequent request to that server
-AND stop local transport activity before replacement or shutdown.
+AND stop local serving transport activity before publication of its replacement or shutdown.
 
 WHEN retiring a known remote HTTP session, THE SYSTEM SHALL attempt DELETE at
 most once with a timeout no greater than five seconds, using already available
@@ -164,6 +164,10 @@ be logged as unconfirmed remote cleanup, without blocking reconnection,
 reconfiguration, local credential removal or process shutdown. An expired or
 unavailable credential MAY skip that attempt. THE SYSTEM SHALL NOT refresh a
 grant, request authorization or retain a retry job solely for remote deletion.
+
+An unpublished validation candidate under REQ-MCP-022 SHALL stop local activity
+and discard its remote session identity without DELETE; it cannot establish that
+remote cleanup would leave the serving session unaffected.
 
 THE SYSTEM SHALL retire the local session identity after that attempt or skip.
 Remote state MAY remain until server-managed cleanup; its lifetime and successful
@@ -416,7 +420,8 @@ on the initial authorization. Challenge-required scopes SHALL be unioned with
 configured scopes. WHERE neither configured nor challenge-required scopes are
 present, THE SYSTEM SHALL request the protected resource metadata's advertised
 scope set as the fallback. Any prior grants carried into re-authorization SHALL
-always be unioned with that resulting set.
+be unioned with that resulting set. Owner-requested replacement of a ready
+legacy login uses the narrower scope policy in REQ-MCP-022 instead.
 
 THE SYSTEM SHALL perform this flow natively, without delegating to an external
 process such as `mcp-remote`.
@@ -478,9 +483,11 @@ Recovery SHALL prepare subsequent calls without replaying a failed invocation
 for this slot. This opt-in does not grant any additional tool access to Ember.
 
 Each saved authorization grant SHALL carry a distinct, opaque, non-secret
-`grant_id`. A successful authorization-code exchange SHALL replace the saved
-slot with a new ID even when the resource and scopes are unchanged. A successful
-refresh SHALL keep the grant's ID, including when either token rotates. Writes
+`grant_id`. Saving a new authorization-code grant SHALL replace the saved slot
+with a new ID even when the resource and scopes are unchanged. For ready legacy
+login replacement, a successful exchange alone does not authorize a save
+(REQ-MCP-022). A successful refresh SHALL keep the grant's ID, including when
+either token rotates. Writes
 of refreshed credentials SHALL be conditional on that predecessor grant still
 occupying the slot; late refresh results SHALL NOT restore a deleted row or
 overwrite a replacement. A retained refresh response SHALL carry its predecessor
@@ -582,8 +589,9 @@ response SHALL NOT include the legacy grant ID. The inspection SHALL NOT return
 the authorization URL, tokens, client secrets, account data, endpoint or scopes.
 This is metadata-only inspection, not account attestation or
 approval; it SHALL NOT require a configured or running MCP broker. Requests
-without this query SHALL retain the ordinary MCP status projection, and the
-existing broker inspection projection SHALL remain unchanged. Captured request
+without this query SHALL return ordinary MCP status, including the optional
+`can_reauthorize` field defined in REQ-MCP-022. The broker inspection projection
+SHALL remain separate. Captured request
 URLs SHALL redact the `ember_grant` value.
 
 **Rationale:** A server blocked on authorization must be distinguishable from
@@ -809,3 +817,96 @@ transcripts and the LLM provider. An inherited server environment hands every
 server secret to each configured server. A server that needs a credential gets
 it by name in its own configuration.
 
+
+---
+
+### REQ-MCP-022: Owner Sign-In Again for a Ready Legacy OAuth Slot
+
+WHEN an enabled, ready, trusted native-user HTTP OAuth slot meets the same
+source, resource, and installed-bearer checks as the owner grant inspection
+and has a matching saved grant without its original authorization-code exchange
+target (issuer, token endpoint, client ID), THE SYSTEM SHALL allow the owner to
+replace that login if there is no other pending authorization and the saved
+scope set is valid, nonempty, and includes every configured scope. Ordinary
+owner status SHALL expose `can_reauthorize: true` when this action is available,
+and `ready_reauthorization_attempt_id` only while the current ready slot has a
+pending attempt. This non-secret ID SHALL differ from the OAuth state and
+SHALL NOT authorize any action. Status SHALL NOT expose the consent URL or
+the legacy grant ID. `native_oauth_grant_unavailable` SHALL NOT be treated as eligibility.
+
+Only the owner's explicit `POST /api/mcp/servers/{name}/reauthorize` for the
+exact slot SHALL start this flow, under the existing owner authentication and
+browser-origin protections. A successful start SHALL return only the
+`authorization_url` and `attempt_id` in its no-store response, and use the existing OAuth
+callback and loopback protections. The attempt SHALL reuse the existing compatible client
+registration, including the exact saved loopback registration when present. It
+SHALL refuse to proceed rather than create or overwrite a registration for the
+working login. When a provider advertises multiple issuers, the ready flow
+SHALL skip cached registrations that do not match the configured client and
+redirect. The conditional write SHALL reject a superseded client registration.
+Status, reload, ordinary calls and grant inspection SHALL NOT start this flow. Settings SHALL present
+**Sign in again** on the eligible row and warn before consent: use the intended
+account; Phoenix cannot verify that it is the same account. The provider may
+independently revoke, rotate or supersede the old authorization or session
+before Phoenix saves a replacement, even if consent is canceled. Phoenix cannot
+restore provider-revoked credentials. The owner must review and explicitly
+repin any Ember, named Coordinator or broker permission tied to the old grant.
+
+THE SYSTEM SHALL send an explicit nonempty scope request no broader than the
+saved grant and sufficient for configured requirements. It SHALL treat OAuth
+scope tokens as space-delimited, case-sensitive strings, preserving each token
+without comma splitting or broker-specific limits. It SHALL NOT add provider
+defaults, challenge scopes, model input or step-up scopes. Before publishing a
+ready sign-in, Phoenix SHALL reject an authorization endpoint with a query key
+that decodes to `scope` under ASCII case-insensitive comparison. The refusal
+SHALL return `provider_scope_conflict` without a consent URL or raw provider
+data; Settings SHALL explain the conflict and that it did not replace the
+current login. Other query parameters SHALL be preserved. This check does not
+change ordinary sign-in.
+An omitted response scope SHALL mean exactly the explicitly requested set.
+Phoenix SHALL accept a returned scope set only if valid, nonempty, no broader
+than the saved grant and sufficient for configured requirements. THE SYSTEM
+SHALL privately complete a bounded authenticated MCP initialize and initial
+tool listing with the usable exchange result. If the candidate reports the same remote session ID as the
+serving connection, Phoenix SHALL refuse it before saving, without deleting
+that remote session. The candidate SHALL NOT advertise
+tools, run calls or start a second authorization if validation fails.
+The callback SHALL use the fixed diagnostics in REQ-MCP-011, distinguishing a
+failed private handshake from a saved replacement whose connection is not ready.
+
+Before offering the consent link, Settings SHALL confirm its exact attempt ID
+with status requested after the start response. It SHALL stop offering the link
+if later status no longer reports that ID. A ready loopback attempt SHALL use
+the existing listener acceptance and completion grace in REQ-MCP-020.
+
+If protected-resource metadata cannot be discovered directly, the ready start
+MAY request only an `initialize` challenge from the exact configured endpoint,
+without credentials, session ID, redirects, or follow-up MCP operations. The
+challenge SHALL supply only the metadata location, not scopes.
+
+THE SYSTEM SHALL bind the temporary attempt to the exact trusted source and
+configuration, predecessor grant and serving supervisor incarnation and epoch.
+Disablement, removal, source or configuration changes, serving-epoch changes and
+superseding authorization SHALL invalidate it. Stale or duplicate callbacks
+SHALL NOT replace or revive a grant or connection. Before committing, the
+serving supervisor SHALL recheck the attempt, Ready epoch and installed grant,
+under the slot mutation fence, and serialize the conditional save, retirement
+and installation against recovery. **The replacement commits at the successful
+conditional saved-grant write**, which SHALL atomically match the eligible
+legacy predecessor and save the new grant ID and original exchange target.
+A refresh of the old grant SHALL NOT overwrite the replacement.
+
+Before that commit, THE SYSTEM SHALL leave the saved grant and serving
+connection in place on denial, expiry, abandonment, or an exchange,
+validation, preparation or persistence failure. It SHALL discard only the
+unpublished candidate, without blocking ordinary calls during consent or
+preparation. After commit, THE SYSTEM SHALL retire the old local transport
+before publishing the prepared replacement, under the same supervisor
+operation. Any old remote session retirement follows REQ-MCP-005. A candidate
+that expires or stops serving during retirement SHALL NOT be published. If the
+connection cannot be switched after the save, THE SYSTEM SHALL distinguish it
+from a failed save and use the new grant in normal recovery or explicit retry,
+without rolling back. Replacement SHALL NOT replay an old tool operation or
+claim to recall work already dispatched upstream. New ordinary calls may use
+the new login after publication; pins and retained selections for the old grant
+SHALL NOT authorize use of the replacement.

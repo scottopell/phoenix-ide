@@ -226,3 +226,195 @@ describe('MCP connection management', () => {
     expect(screen.queryByRole('link', { name: /Sign in/ })).not.toBeInTheDocument();
   });
 });
+
+describe('ready MCP reauthorization', () => {
+  const eligible: McpServerStatus = { ...healthy, auth: 'oauth', can_reauthorize: true };
+  const attemptId = "fixture-attempt";
+  const pending = { ...eligible, can_reauthorize: false, ready_reauthorization_attempt_id: attemptId };
+  const url = 'https://provider.example/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback';
+  const start = { name: 'Sign in again to healthy' };
+  const continueToProvider = { name: /Continue to provider for healthy/ };
+  const fetchStub = vi.fn<typeof fetch>();
+
+  beforeEach(() => {
+    getMcpStatus.mockResolvedValue([eligible]);
+    fetchStub.mockReset().mockImplementation(async () => {
+      getMcpStatus.mockResolvedValue([pending]);
+      return Response.json({ authorization_url: url, attempt_id: attemptId });
+    });
+    vi.stubGlobal('fetch', fetchStub);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('explains the account, revocation and pin risks before POST; cancellation sends nothing', async () => {
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal('confirm', confirm);
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/cannot verify.*same account[\s\S]*provider can revoke[\s\S]*Ember, Coordinator, and broker pins/));
+    expect(fetchStub).not.toHaveBeenCalled();
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { mode: 'read-only settings', management: true, readOnly: true, server: eligible },
+    { mode: 'failed slot', management: true, server: { ...eligible, state: 'failed' as const } },
+    { mode: 'disabled slot', management: true, server: { ...eligible, enabled: false } },
+    { mode: 'ineligible ready slot', management: true, server: pending },
+    { mode: 'conversation sidebar', management: false, server: eligible },
+  ])('does not offer an action for $mode', async ({ server, management, readOnly }) => {
+    getMcpStatus.mockResolvedValue([server]);
+    render(<McpStatusPanel management={management} readOnly={readOnly ?? false} showToast={vi.fn()} showError={vi.fn()} />);
+    if (!management) fireEvent.click(screen.getByRole('button', { name: /^MCP/ }));
+    await screen.findByRole('button', { name: /healthy/ });
+    expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it('offers one safe provider link while ready, without a second start action', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    let finishStart!: (response: Response) => void;
+    fetchStub.mockReturnValueOnce(new Promise(resolve => { finishStart = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    expect(screen.getByRole('button', { name: 'Starting sign-in for healthy' })).toBeDisabled();
+    expect(fetchStub).toHaveBeenCalledExactlyOnceWith('/api/mcp/servers/healthy/reauthorize', { method: 'POST', cache: 'no-store' });
+
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    getMcpStatus.mockResolvedValue([pending]);
+    fireEvent.click(refresh);
+    await screen.findByText('Connected · 1 tool');
+    await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
+    const link = await screen.findByRole('link', continueToProvider);
+    expect(link).toHaveAttribute('href', url);
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(screen.getByText(/browser on the computer running Phoenix/)).toBeVisible();
+    expect(screen.getByText('Connected · 1 tool')).toBeVisible();
+    expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
+
+    getMcpStatus.mockRejectedValueOnce(new Error('status unavailable'));
+    fireEvent.click(refresh);
+    await screen.findByText(/Could not refresh MCP status/);
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    fireEvent.click(refresh);
+    expect(await screen.findByRole('link', continueToProvider)).toHaveAttribute('href', url);
+
+    getMcpStatus.mockResolvedValue([eligible]);
+    fireEvent.click(refresh);
+    expect(await screen.findByRole('button', start)).toBeEnabled();
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    expect(fetchStub).toHaveBeenCalledOnce();
+  });
+
+  it.each([['success', { ...healthy, auth: 'oauth' as const }], ['another tab starts', { ...pending, ready_reauthorization_attempt_id: 'another-attempt' }]])('retires its consent link when %s even if the row stays ready', async (_case, latest) => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    await screen.findByRole('link', continueToProvider);
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    getMcpStatus.mockResolvedValue([pending]);
+    fireEvent.click(refresh);
+    await screen.findByRole('link', continueToProvider);
+    getMcpStatus.mockResolvedValue([latest]);
+    fireEvent.click(refresh);
+    await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(4));
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
+    expect(screen.getByText('Connected · 1 tool')).toBeVisible();
+  });
+
+  it('does not offer consent until a status request after the POST confirms its receipt', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    let finishStart!: (response: Response) => void;
+    let finishStatus!: (servers: McpServerStatus[]) => void;
+    fetchStub.mockReturnValueOnce(new Promise(resolve => { finishStart = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    getMcpStatus.mockResolvedValueOnce([pending]);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await screen.findByText('Connected · 1 tool');
+    getMcpStatus.mockReturnValueOnce(new Promise(resolve => { finishStatus = resolve; }));
+    await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    await act(async () => finishStatus([pending]));
+    expect(screen.getByRole('link', continueToProvider)).toHaveAttribute('href', url);
+  });
+
+  it('does not offer a delayed link once status identifies another attempt', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    let finishStart!: (response: Response) => void;
+    fetchStub.mockReturnValueOnce(new Promise(resolve => { finishStart = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    getMcpStatus.mockResolvedValue([{ ...pending, ready_reauthorization_attempt_id: 'another-attempt' }]);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(2));
+    await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+  });
+
+  it('discards a late response if the row stopped serving and came back', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    let finishStart!: (response: Response) => void;
+    fetchStub.mockReturnValueOnce(new Promise(resolve => { finishStart = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    getMcpStatus.mockResolvedValue([{ ...eligible, state: 'failed' }]);
+    fireEvent.click(refresh);
+    await screen.findByText(/Could not connect/);
+    getMcpStatus.mockResolvedValue([eligible]);
+    fireEvent.click(refresh);
+    await screen.findByRole('button', start);
+    await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+  });
+
+  it('expires the link locally when a ready ineligible row provides no completion signal', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole('button', start));
+    await act(async () => {});
+    getMcpStatus.mockResolvedValue([pending]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(25 * 60 * 1000 - 1); });
+    expect(screen.getByRole('link', continueToProvider)).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
+  });
+
+  it('explains a provider scope conflict without opening a consent link', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    fetchStub.mockResolvedValueOnce(Response.json({ error: 'provider_scope_conflict' }, { status: 409 }));
+    const showError = vi.fn();
+    render(<McpStatusPanel management showToast={vi.fn()} showError={showError} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    await waitFor(() => expect(showError).toHaveBeenCalledWith(
+      "Cannot sign in again to healthy: the provider's sign-in URL already specifies access scopes. Phoenix kept your current login.", 8000,
+    ));
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['non-web URL', 'javascript:alert(1)'],
+    ['URL with user info', 'https://user:password@provider.example/authorize'],
+    ['non-string URL', { href: url }],
+  ])('withholds a malformed provider link (%s)', async (_description, authorizationUrl) => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    fetchStub.mockImplementationOnce(async () => Response.json({ authorization_url: authorizationUrl, attempt_id: attemptId }));
+    const showError = vi.fn();
+    render(<McpStatusPanel management showToast={vi.fn()} showError={showError} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    await waitFor(() => expect(showError).toHaveBeenCalledWith('Could not start sign-in for healthy. Refresh status and try again.', 5000));
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+  });
+});

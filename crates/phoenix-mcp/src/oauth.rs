@@ -121,6 +121,16 @@ pub trait OAuthStore: Send + Sync {
         self.native_grant_candidate(server_name, resource).await
     }
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
+    async fn replace_legacy_token(
+        &self,
+        _predecessor: McpOAuthGrantId,
+        _expected_scopes: &[String],
+        _registration: &OAuthRegistrationRecord,
+        _replacement: McpOAuthGrantId,
+        _token: &OAuthTokenWrite,
+    ) -> Result<bool, String> {
+        Err("Ready OAuth replacement is unsupported by this store".into())
+    }
     async fn refresh_token(
         &self,
         predecessor: McpOAuthGrantId,
@@ -247,6 +257,54 @@ impl OAuthStore for MemoryOAuthStore {
         Ok(grant_id)
     }
 
+    async fn replace_legacy_token(
+        &self,
+        predecessor: McpOAuthGrantId,
+        expected_scopes: &[String],
+        registration: &OAuthRegistrationRecord,
+        replacement: McpOAuthGrantId,
+        token: &OAuthTokenWrite,
+    ) -> Result<bool, String> {
+        let shared = self.registrations.lock().unwrap();
+        let loopback = self.loopback.lock().unwrap();
+        let registration_current = match token.loopback_registration_id {
+            None => shared.get(&registration.auth_server) == Some(registration),
+            Some(id) => loopback
+                .values()
+                .any(|row| row.id == id && row.credentials == *registration),
+        };
+        let removals = self.removals.lock().unwrap();
+        let mut tokens = self.tokens.lock().unwrap();
+        let Some(old) = tokens.get_mut(&token.server_name) else {
+            return Ok(false);
+        };
+        if !registration_current
+            || removals.contains(&token.server_name)
+            || predecessor == replacement
+            || old.grant_id != predecessor
+            || old.token.resource != token.resource
+            || old.token.loopback_registration_id != token.loopback_registration_id
+            || token.expires_at <= now_unix()
+            || token.scopes.is_empty()
+            || !token
+                .scopes
+                .iter()
+                .all(|scope| expected_scopes.contains(scope))
+            || old.token.refresh_target.is_some()
+            || token.refresh_target.is_none()
+            || old.token.scopes != expected_scopes
+            || expected_scopes.is_empty()
+            || (old.is_expired() && old.token.refresh_token.is_none())
+        {
+            return Ok(false);
+        }
+        *old = OAuthTokenRecord {
+            grant_id: replacement,
+            token: token.clone(),
+        };
+        Ok(true)
+    }
+
     async fn refresh_token(
         &self,
         predecessor: McpOAuthGrantId,
@@ -301,8 +359,9 @@ impl OAuthStore for MemoryOAuthStore {
     }
 
     async fn complete_removal(&self, server_name: &str) -> Result<(), String> {
+        let mut removals = self.removals.lock().unwrap();
         self.tokens.lock().unwrap().remove(server_name);
-        self.removals.lock().unwrap().remove(server_name);
+        removals.remove(server_name);
         Ok(())
     }
 }
@@ -1004,6 +1063,13 @@ pub fn build_authorization_url(
 // Token endpoint (code exchange + refresh)
 // ---------------------------------------------------------------------------
 
+pub(crate) fn is_exact_scope_token(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope
+            .bytes()
+            .all(|b| matches!(b, b'!' | b'#'..=b'[' | b']'..=b'~'))
+}
+
 /// A successful token-endpoint response, with `expires_in` already resolved
 /// to an absolute expiry.
 #[derive(Debug, Clone)]
@@ -1014,6 +1080,7 @@ pub struct TokenResponse {
     /// The granted scope set when the server returned one (RFC 6749 §5.1
     /// `scope`), otherwise `None` — the grant defaults to the requested set.
     pub scopes: Option<Vec<String>>,
+    pub(crate) exact_scope_encoding: bool,
 }
 
 /// Failure from OAuth discovery or a token-endpoint grant. The variant matters to the refresh
@@ -1110,6 +1177,9 @@ pub enum OAuthCallbackError {
     Persistence,
     Superseded,
     Reconnect,
+    ReadyHandshake,
+    ReadyReconnect,
+    ReadyOutcomeUnknown,
 }
 
 impl std::fmt::Display for OAuthCallbackError {
@@ -1139,6 +1209,9 @@ impl std::fmt::Display for OAuthCallbackError {
             Self::Reconnect => {
                 "The OAuth grant was saved, but Phoenix could not restart the MCP connection."
             }
+            Self::ReadyHandshake => "Phoenix could not connect privately with the replacement OAuth grant.",
+            Self::ReadyReconnect => "The new MCP login was saved, but the connection is not ready. Phoenix will reconnect using the new login.",
+            Self::ReadyOutcomeUnknown => "Phoenix could not confirm the outcome of the replacement. Check MCP Connections before trying again.",
         };
         f.write_str(detail)
     }
@@ -1315,6 +1388,11 @@ fn decode_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str> {
             .and_then(Value::as_str)
             .map(str::to_string),
         expires_at,
+        exact_scope_encoding: doc.get("scope").is_none_or(|value| {
+            value
+                .as_str()
+                .is_some_and(|scope| scope.split(' ').all(is_exact_scope_token))
+        }),
         scopes: doc
             .get("scope")
             .and_then(Value::as_str)

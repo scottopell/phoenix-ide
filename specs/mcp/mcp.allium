@@ -129,6 +129,22 @@ entity OAuthTokenRemoval {
     server_name: String
 }
 
+value OAuthExchangeTarget {
+    issuer: String
+    token_endpoint: String
+    client_id: String
+}
+
+-- A temporary owner intent in the existing OAuth flow owner (REQ-MCP-022).
+-- It is independent of the live connection's OAuthPhase and pending_auth_url.
+entity ReadyReauthorization {
+    server: McpServer
+    owner_key: String
+    predecessor: String
+    requested_scopes: List<String>
+    callback_claimed: Boolean
+}
+
 -- Persisted OAuth tokens (plaintext in SQLite, consistent with existing
 -- operator-state storage). Looked up by server_name but audience-bound to
 -- `resource` (the canonical resource URI): a stored, unexpired token is reused
@@ -138,6 +154,7 @@ entity OAuthToken {
     server_name: String
     grant_id: String
     resource: String
+    exchange_target: OAuthExchangeTarget?
     -- The scope set granted with this token. Persisted so a step-up after a
     -- restart can request the union of prior and challenged scopes (REQ-MCP-012).
     scopes: List<String>
@@ -172,6 +189,7 @@ surface McpControl {
         srv.transport
         srv.tools when srv.state = ready
         srv.pending_auth_url when srv.state = unauthorized
+        can_reauthorize(srv) when can_reauthorize(srv)
         srv.last_error when srv.state = failed
         for recovery in HttpRecoveries where server = srv and status in {active, waiting}:
             recovery.last_failure?.description
@@ -184,6 +202,8 @@ surface McpControl {
             when not srv.enabled
         OperatorCompletedAuthorization(srv, code)
             when srv.state = unauthorized and srv.oauth_phase = awaiting_user
+        OwnerStartsReadyReauthorization(srv)
+            when can_reauthorize(srv)
 }
 
 ------------------------------------------------------------
@@ -703,6 +723,7 @@ rule OAuthAuthorized {
             server_name: srv.name,
             grant_id: fresh_grant_id(srv, code),
             resource: server_resource(srv),
+            exchange_target: exchange_target_for(srv, code),
             scopes: granted_scopes(srv, code),
             access_token: exchanged_access_token(srv, code),
             refresh_token: exchanged_refresh_token(srv, code),
@@ -845,6 +866,122 @@ rule InsufficientScopeStepUp {
         -- step-up is held by the executor and replayed once the server returns
         -- to ready (see deferred ReAuthCallRetry), so the user/LLM does not
         -- re-invoke it.
+}
+
+------------------------------------------------------------
+-- Rules: owner replacement of a ready legacy OAuth login (REQ-MCP-022)
+------------------------------------------------------------
+
+rule StartReadyReauthorization {
+    when: OwnerStartsReadyReauthorization(srv)
+
+    requires: can_reauthorize(srv)
+    requires: ready_consent_prepared(srv)
+
+    ensures: ReadyReauthorization.created(
+        server: srv,
+        owner_key: ready_owner_key(srv),
+        predecessor: OAuthToken{server_name: srv.name}.grant_id,
+        requested_scopes: OAuthToken{server_name: srv.name}.scopes,
+        callback_claimed: false
+    )
+    ensures: ReturnReadyAuthorizationUrl(srv)
+
+    @guidance
+        -- Only an explicit owner POST may request this intent; recheck after
+        -- bounded discovery and before recording it. Reuse the native consent,
+        -- PKCE, nonce, issuer and loopback handling. Return the URL in the
+        -- requesting owner's no-store response. Owner status shows only
+        -- the non-secret ID of the pending ready attempt, never its link.
+        -- Settings discards a link when fresh status shows a different attempt.
+        -- Request the explicit saved scope set without provider defaults or
+        -- challenge scopes. Refuse to publish a consent link if a query key on
+        -- the endpoint already decodes to scope (ASCII case-insensitive).
+        -- Preserve other parameters. The live connection stays ready and callable.
+}
+
+rule ClaimReadyReauthorizationCallback {
+    when: ReadyReauthorizationCallback(attempt, code)
+
+    requires: not attempt.callback_claimed
+    requires: current_ready_reauthorization(attempt)
+    requires: ready_callback_valid(attempt, code)
+
+    ensures: attempt.callback_claimed = true
+    ensures: PreparePrivateReadyReplacement(attempt, code)
+
+    @guidance
+        -- Claim one callback before the code exchange. Validate the result and
+        -- perform finite authenticated initialize and initial tools/list on a
+        -- private candidate. Refuse a candidate sharing the live session's ID
+        -- without deleting that remote session. Do not advertise or call it, start its serving
+        -- event stream, or request a second authorization on handshake failure.
+        -- Do not hold the slot mutation fence over consent or the handshake.
+}
+
+rule DiscardReadyReauthorization {
+    when: ReadyReauthorizationEnded(attempt)
+
+    ensures: not exists attempt
+    ensures: DiscardUnpublishedReadyCandidate(attempt)
+
+    @guidance
+        -- Ends on denial, expiry, invalidation, or any pre-commit failure.
+        -- Disablement, removal, a change of source, configuration or serving
+        -- epoch, and superseding authorization invalidate the attempt. A late
+        -- result cannot publish even if teardown or cleanup is still pending.
+        -- Abandoned consent expires; do not delete the saved grant, fail the
+        -- serving connection, or retire it just because this intent ends.
+        -- An independent provider rejection still follows ordinary recovery.
+}
+
+rule CommitReadyReplacement {
+    when: ReadyReplacementAtCommit(attempt, code, old_retired, candidate_usable)
+
+    let srv = attempt.server
+    requires: attempt.callback_claimed
+    requires: current_ready_reauthorization(attempt)
+    requires: ready_replacement_prepared(attempt, code)
+
+    ensures:
+        OAuthToken.deleted(server_name: srv.name)
+        OAuthToken.created(
+            server_name: srv.name,
+            grant_id: fresh_grant_id(srv, code),
+            resource: server_resource(srv),
+            exchange_target: exchange_target_for(srv, code),
+            scopes: ready_replacement_scopes(attempt, code),
+            access_token: exchanged_access_token(srv, code),
+            refresh_token: exchanged_refresh_token(srv, code),
+            expires_at: token_expiry(srv, code)
+        )
+    ensures: not exists attempt
+    ensures: ReadyServingEpochAdvanced(srv)
+    ensures:
+        if old_retired and candidate_usable:
+            srv.tools = ready_candidate_tools(attempt)
+            srv.session_id = ready_candidate_session_id(attempt)
+        else:
+            srv.state = failed
+            srv.session_id = null
+            srv.last_error = committed_replacement_error(srv)
+            DiscardUnpublishedReadyCandidate(attempt)
+
+    @guidance
+        -- One supervisor operation serializes the last Ready/epoch/installed
+        -- grant check, conditional store write, old retirement and installation
+        -- against recovery. Hold the slot mutation fence through this operation.
+        -- The conditional saved-grant write is the commit boundary: match the
+        -- eligible predecessor atomically with writing the fresh grant. A stale
+        -- predecessor or save failure takes DiscardReadyReauthorization instead;
+        -- it cannot advance the epoch or clean up the serving transport.
+        -- Only after commit, retire the old transport; old_retired is the
+        -- resulting local retirement outcome, not a precondition for saving.
+        -- If retirement succeeds and the candidate is still usable, publish the
+        -- prepared catalog and transport in the new epoch. Otherwise recover
+        -- with the saved replacement, not the old
+        -- grant. This rule summarizes one operation, not an atomic transaction
+        -- spanning SQLite and transport retirement. Do not replay old calls.
 }
 
 ------------------------------------------------------------
@@ -1133,6 +1270,11 @@ invariant DistinctGrantIds {
             a.grant_id = b.grant_id implies a = b
 }
 
+invariant OneReadyReauthorizationPerSlot {
+    for srv in McpServers:
+        (ReadyReauthorizations where server = srv).count <= 1
+}
+
 ------------------------------------------------------------
 -- Helpers
 ------------------------------------------------------------
@@ -1181,6 +1323,38 @@ invariant DistinctGrantIds {
 --   (repoint), the configured OAuth scope set changed, OR the new config no
 --   longer selects OAuth (auth mode left OAuth).
 --
+-- can_reauthorize(srv): Bool
+--   Enabled and Ready in a trusted native-user HTTP OAuth slot; no other
+--   pending authorization. The live installed bearer and saved grant pass the
+--   same source, resource and matching-grant checks as owner grant inspection.
+--   The saved grant has no exchange target and a valid nonempty scope set
+--   covering configured requirements. This is an advisory, read-only projection.
+-- ready_owner_key(srv): String
+--   The current exact source, configuration, supervisor incarnation and epoch.
+-- ready_consent_prepared(srv): Bool
+--   Consent and its callback are set up for that exact eligible owner and grant.
+-- current_ready_reauthorization(attempt): Bool
+--   The attempt still owns the pending flow, its owner key is unchanged, and
+--   its enabled Ready slot still serves the same eligible saved legacy grant
+--   and scope set. Invalidation cannot be undone by an old completion.
+-- ready_callback_valid(attempt, code): Bool
+--   The existing callback protections accept this intent's nonce and issuer.
+-- ready_replacement_prepared(attempt, code): Bool
+--   This code yielded a usable grant and completed a finite private initialize
+--   and initial tools/list; the bearer remains usable at commit. The returned
+--   scope set is valid, nonempty, no wider than the explicit request and covers
+--   configured scopes. Omitted scope means the explicit request. Scope tokens
+--   use OAuth syntax, not broker limits; a comma remains part of the token.
+-- ready_replacement_scopes(attempt, code): List<String>
+-- ready_candidate_tools(attempt): List<String>
+-- ready_candidate_session_id(attempt): String?
+--   The validated scope set and private candidate catalog and session.
+-- exchange_target_for(srv, code): OAuthExchangeTarget
+--   The issuer, exact token endpoint and client used for this code exchange;
+--   a refresh must not reconstruct a missing exchange target.
+-- committed_replacement_error(srv): String
+--   Phoenix-authored notice that the new login was saved but is not serving.
+--
 -- callback_state_matches(srv, code): Bool
 --   True iff the OAuth redirect that carried `code` presented the `state`
 --   nonce issued for srv's still-current pending flow. A flow cancelled by
@@ -1227,7 +1401,7 @@ invariant DistinctGrantIds {
 --   whitespace-delimited oauth.scopes string. Empty when omitted.
 --
 -- requested_scopes(srv): List<String>
---   The union of configured_scopes(srv) and scopes required by the current
+--   For first sign-in and recovery, the union of configured_scopes(srv) and scopes required by the current
 --   Bearer challenge. When that union is empty, the protected resource
 --   metadata's advertised scopes are used as the fallback. Prior grants carried
 --   into re-authorization are always unioned with the result.

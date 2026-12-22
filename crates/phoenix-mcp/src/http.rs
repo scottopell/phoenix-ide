@@ -103,6 +103,7 @@ pub struct HttpTransport {
     exact_endpoint_client: reqwest::Client,
     require_sign_in: bool,
     pinned_handshake: Option<PinnedHandshake>,
+    defer_stream: bool,
     url: String,
     /// Generic per-request headers plus any static auth credential, resolved
     /// once from config and attached to every request (REQ-MCP-008).
@@ -165,6 +166,7 @@ impl HttpTransport {
             exact_endpoint_client,
             require_sign_in: matches!(auth, HttpAuth::OAuth(oauth) if oauth.require_sign_in),
             pinned_handshake: None,
+            defer_stream: false,
             url: url.to_string(),
             base_headers,
             session_id: std::sync::Mutex::new(None),
@@ -181,6 +183,11 @@ impl HttpTransport {
             active_requests: tokio::sync::RwLock::new(()),
             next_id: AtomicU64::new(1),
         })
+    }
+
+    pub(crate) fn defer_stream(mut self) -> Self {
+        self.defer_stream = true;
+        self
     }
 
     pub(crate) fn with_pinned_handshake(mut self, guard: NativeDispatchGuard) -> Self {
@@ -686,7 +693,7 @@ impl HttpTransport {
             if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
                 *self.protocol_version.lock().unwrap() = Some(version.to_string());
             }
-            if self.pinned_handshake.is_none() {
+            if self.pinned_handshake.is_none() && !self.defer_stream {
                 self.start_server_stream();
             }
         }
@@ -795,9 +802,15 @@ impl McpTransport for HttpTransport {
         !self.retired.is_cancelled()
     }
 
+    fn remote_session_id(&self) -> Option<String> {
+        self.session_id.lock().unwrap().clone()
+    }
+
     fn on_published(&self) {
         if let Some(pinned) = &self.pinned_handshake {
             pinned.published.store(true, Ordering::Release);
+        }
+        if self.defer_stream || self.pinned_handshake.is_some() {
             self.start_server_stream();
         }
     }

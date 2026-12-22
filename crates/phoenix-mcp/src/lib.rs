@@ -13,7 +13,9 @@
 pub mod broker;
 pub mod http;
 pub mod oauth;
+mod reauthorize;
 pub mod stdio;
+pub use reauthorize::{ReadyReauthorizationStart, ReadyReauthorizationStartError};
 mod supervisor;
 
 pub use http::HttpTransport;
@@ -32,8 +34,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use supervisor::{
-    CallOutcome, CallRecovery, OAuthRetryPlan, RecoveryClaim, RecoveryPermit, SupervisorHandle,
-    SupervisorState,
+    CallOutcome, CallRecovery, DispatchEpoch, OAuthRetryPlan, RecoveryClaim, RecoveryPermit,
+    SupervisorHandle, SupervisorState,
 };
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -358,6 +360,11 @@ pub trait McpTransport: Send + Sync {
         false
     }
 
+    /// Remote session identifier, if the transport owns one. Never render or log it.
+    fn remote_session_id(&self) -> Option<String> {
+        None
+    }
+
     /// Start any stream that requires a published, initialized session.
     fn on_published(&self) {}
 
@@ -406,6 +413,7 @@ async fn connect_transport(
                 HttpTransport::connect(name, url, headers, auth, Arc::clone(oauth_bearer), sink)?;
             Ok(Box::new(match routing {
                 HttpRouting::Ordinary => transport,
+                HttpRouting::Prepare => transport.defer_stream(),
                 HttpRouting::Pinned(guard) => transport.with_pinned_handshake(guard),
             }))
         }
@@ -414,6 +422,7 @@ async fn connect_transport(
 
 enum HttpRouting {
     Ordinary,
+    Prepare,
     Pinned(NativeDispatchGuard),
 }
 
@@ -491,6 +500,10 @@ pub struct McpServerStatus {
     pub tool_count: usize,
     pub tools: Vec<String>,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_reauthorize: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_reauthorization_attempt_id: Option<uuid::Uuid>,
     /// Set while the server is waiting for the user to complete an OAuth flow.
     pub pending_oauth_url: Option<String>,
     /// Latest failed attempt or actionable failure; cleared on readiness.
@@ -1663,6 +1676,7 @@ fn oauth_resource_url(config: &McpServerConfig) -> Option<&str> {
 type OAuthFlowOwner = (SupervisorHandle, u64);
 
 struct PendingAuthFlow {
+    ready_reauthorization: Option<reauthorize::ReadyReauthorization>,
     www_authenticate: Option<String>,
     owner: Option<OAuthFlowOwner>,
     config: McpServerConfig,
@@ -1685,6 +1699,7 @@ struct PendingAuthFlow {
 /// succeeds, so a failed exchange leaves the URL retryable).
 #[derive(Clone)]
 struct FlowSnapshot {
+    issuer: String,
     pkce_verifier: String,
     redirect_uri: String,
     token_endpoint: String,
@@ -1696,6 +1711,23 @@ struct FlowSnapshot {
 enum OAuthCancellation<'a> {
     ProviderDenied { issuer: Option<&'a str> },
     ListenerExpired,
+    ReadyAttemptEnded,
+}
+
+impl FlowSnapshot {
+    async fn exchange(&self, code: &str) -> Result<oauth::TokenResponse, OAuthCallbackError> {
+        let client = oauth::oauth_http_client().map_err(|_| OAuthCallbackError::Transport)?;
+        oauth::exchange_code(
+            &client,
+            &self.token_endpoint,
+            self.registration.credentials(),
+            &self.redirect_uri,
+            code,
+            &self.pkce_verifier,
+            &self.resource,
+        )
+        .await
+    }
 }
 
 impl PendingAuthFlow {
@@ -1711,6 +1743,7 @@ impl PendingAuthFlow {
 
     fn snapshot(&self) -> FlowSnapshot {
         FlowSnapshot {
+            issuer: self.issuer.clone(),
             pkce_verifier: self.pkce_verifier.clone(),
             redirect_uri: self.redirect_uri.clone(),
             token_endpoint: self.token_endpoint.clone(),
@@ -1733,7 +1766,7 @@ struct PendingTokenRefresh {
 /// listener is bound.
 struct OAuthRuntime {
     store: std::sync::RwLock<Arc<dyn OAuthStore>>,
-    mutations: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    slot_fences: std::sync::Mutex<HashMap<String, OAuthSlotFences>>,
     redirect_base: std::sync::Mutex<Option<String>>,
     /// A diagnostic surfaced on `unauthorized` status entries when the resolved
     /// redirect base is unreachable from another machine (a loopback redirect
@@ -1754,11 +1787,17 @@ struct OAuthRuntime {
     loopback_listeners: std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
 
+#[derive(Default)]
+struct OAuthSlotFences {
+    mutations: Arc<tokio::sync::Mutex<()>>,
+    ready_availability: Arc<tokio::sync::Mutex<()>>,
+}
+
 impl Default for OAuthRuntime {
     fn default() -> Self {
         Self {
             store: std::sync::RwLock::new(Arc::new(oauth::MemoryOAuthStore::default())),
-            mutations: std::sync::Mutex::new(HashMap::new()),
+            slot_fences: std::sync::Mutex::new(HashMap::new()),
             redirect_base: std::sync::Mutex::new(None),
             redirect_warning: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1772,12 +1811,27 @@ impl Default for OAuthRuntime {
 
 impl OAuthRuntime {
     fn mutation_gate(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.mutations
-            .lock()
-            .unwrap()
-            .entry(name.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        Arc::clone(
+            &self
+                .slot_fences
+                .lock()
+                .unwrap()
+                .entry(name.to_string())
+                .or_default()
+                .mutations,
+        )
+    }
+
+    fn ready_availability_gate(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            &self
+                .slot_fences
+                .lock()
+                .unwrap()
+                .entry(name.to_string())
+                .or_default()
+                .ready_availability,
+        )
     }
 
     fn store(&self) -> Arc<dyn OAuthStore> {
@@ -1907,6 +1961,7 @@ async fn resolve_authorization_server(
     client: &reqwest::Client,
     prm: &oauth::ProtectedResourceMetadata,
     lookup: RegistrationLookup<'_>,
+    accept_registration: impl Fn(&Registration) -> bool,
 ) -> Result<(oauth::AuthServerMetadata, Option<Registration>), oauth::OAuthRequestError> {
     let store = oauth_rt.store();
     let mut fallback: Option<oauth::AuthServerMetadata> = None;
@@ -1943,8 +1998,8 @@ async fn resolve_authorization_server(
             }
             RegistrationLookup::Bound(_) => continue,
         };
-        if registration.is_some() {
-            return Ok((metadata, registration));
+        if let Some(registration) = registration.filter(&accept_registration) {
+            return Ok((metadata, Some(registration)));
         }
         if fallback.as_ref().is_none_or(|prior| {
             matches!(lookup, RegistrationLookup::Loopback(_))
@@ -2047,14 +2102,15 @@ async fn discover_refresh_target(
         .await
         .map_err(RefreshFailure::metadata)?;
     let lookup = bound.map_or(RegistrationLookup::Shared, RegistrationLookup::Bound);
-    let (metadata, registration) = resolve_authorization_server(oauth_rt, client, &prm, lookup)
-        .await
-        .map_err(|error| match error {
-            oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
-            error @ (oauth::OAuthRequestError::Transport(_)
-            | oauth::OAuthRequestError::Permanent(_)
-            | oauth::OAuthRequestError::Retryable { .. }) => RefreshFailure::metadata(error),
-        })?;
+    let (metadata, registration) =
+        resolve_authorization_server(oauth_rt, client, &prm, lookup, |_| true)
+            .await
+            .map_err(|error| match error {
+                oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
+                error @ (oauth::OAuthRequestError::Transport(_)
+                | oauth::OAuthRequestError::Permanent(_)
+                | oauth::OAuthRequestError::Retryable { .. }) => RefreshFailure::metadata(error),
+            })?;
     let registration = registration.ok_or_else(|| {
         // Without a client identity the grant can never succeed; treat as
         // a rejection so the dead token is discarded and a fresh flow
@@ -2477,6 +2533,95 @@ async fn begin_oauth_flow(
     www_authenticate: Option<&str>,
     extra_scopes: Vec<String>,
 ) -> Result<String, oauth::OAuthRequestError> {
+    let (flow, auth_url) =
+        prepare_oauth_flow(oauth_rt, name, entry, www_authenticate, extra_scopes, None).await?;
+    publish_oauth_flow(oauth_rt, name, flow).await?;
+    pending_oauth_urls
+        .write()
+        .await
+        .insert(name.to_string(), auth_url.clone());
+    #[cfg(test)]
+    oauth_rt
+        .pending_publications
+        .send_modify(|version| *version += 1);
+    tracing::info!(server = %name, "MCP server requires OAuth authorization; waiting for the operator");
+    Ok(auth_url)
+}
+
+struct RetainedOAuthRequest {
+    scopes: Vec<String>,
+    loopback_registration_id: Option<i64>,
+}
+
+fn matches_retained_oauth_registration(
+    cached: &Registration,
+    retained: &RetainedOAuthRequest,
+    configured: Option<&OAuthConfig>,
+    redirect_uri: &str,
+) -> bool {
+    let credentials = cached.credentials();
+    cached.loopback_id() == retained.loopback_registration_id
+        && credentials
+            .redirect_uri
+            .as_deref()
+            .is_none_or(|uri| uri == redirect_uri)
+        && configured.is_none_or(|config| {
+            config
+                .client_id
+                .as_ref()
+                .is_none_or(|id| id == &credentials.client_id)
+                && (!config.require_sign_in || public_client(credentials))
+        })
+}
+
+fn ordinary_oauth_scopes(
+    configured: Option<&OAuthConfig>,
+    challenge: &HashMap<String, String>,
+    advertised: Vec<String>,
+    prior: &[String],
+) -> Vec<String> {
+    let mut scopes = configured.map_or_else(Vec::new, |oauth| oauth.scopes.clone());
+    extend_unique(
+        &mut scopes,
+        challenge
+            .get("scope")
+            .into_iter()
+            .flat_map(|scope| scope.split_whitespace()),
+    );
+    if scopes.is_empty() {
+        scopes = advertised;
+    }
+    extend_unique(&mut scopes, prior.iter().map(String::as_str));
+    scopes
+}
+
+async fn ready_resource_metadata_challenge(url: &str) -> Option<HashMap<String, String>> {
+    let response = oauth::pinned_oauth_http_client().ok()?.post(url)
+        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params(http::STREAMABLE_HTTP_VERSION, serde_json::json!({}))}))
+        .send().await.ok()?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    let challenge = response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)?
+        .to_str()
+        .ok()?;
+    // Only use the metadata link, never challenge scopes or a bearer.
+    let metadata = oauth::parse_bearer_challenge(challenge).remove("resource_metadata")?;
+    Some(HashMap::from([("resource_metadata".into(), metadata)]))
+}
+
+#[allow(clippy::too_many_lines)] // Authorization discovery and the matching flow record share one scope.
+async fn prepare_oauth_flow(
+    oauth_rt: &OAuthRuntime,
+    name: &str,
+    entry: &McpServerConfig,
+    www_authenticate: Option<&str>,
+    extra_scopes: Vec<String>,
+    retained: Option<RetainedOAuthRequest>,
+) -> Result<(PendingAuthFlow, String), oauth::OAuthRequestError> {
     let Some(url) = oauth_resource_url(entry) else {
         return Err(oauth::OAuthRequestError::Permanent(
             "server is not OAuth-eligible".into(),
@@ -2497,44 +2642,83 @@ async fn begin_oauth_flow(
         .map(oauth::parse_bearer_challenge)
         .unwrap_or_default();
 
-    let prm = oauth::fetch_protected_resource_metadata(&client, url, &challenge).await?;
-    let lookup = match configured_oauth {
-        Some(config) if config.client_id.is_none() && config.callback.is_some() => {
-            RegistrationLookup::Loopback(&redirect_uri)
+    let prm = match oauth::fetch_protected_resource_metadata(&client, url, &challenge).await {
+        Err(error) if retained.is_some() => {
+            let Some(discovered) = ready_resource_metadata_challenge(url).await else {
+                return Err(error);
+            };
+            oauth::fetch_protected_resource_metadata(&client, url, &discovered).await?
         }
-        _ => RegistrationLookup::Shared,
+        result => result?,
+    };
+    let bound = if let Some(id) = retained
+        .as_ref()
+        .and_then(|request| request.loopback_registration_id)
+    {
+        Some(
+            oauth_rt
+                .store()
+                .loopback_registration_by_id(id)
+                .await
+                .map_err(oauth::OAuthRequestError::Permanent)?,
+        )
+    } else {
+        None
+    };
+    let lookup = if let Some(bound) = &bound {
+        RegistrationLookup::Bound(bound)
+    } else {
+        match configured_oauth {
+            Some(config) if config.client_id.is_none() && config.callback.is_some() => {
+                RegistrationLookup::Loopback(&redirect_uri)
+            }
+            _ => RegistrationLookup::Shared,
+        }
     };
     let (metadata, cached_registration) =
-        resolve_authorization_server(oauth_rt, &client, &prm, lookup).await?;
+        resolve_authorization_server(oauth_rt, &client, &prm, lookup, |cached| {
+            retained.as_ref().is_none_or(|retained| {
+                matches_retained_oauth_registration(
+                    cached,
+                    retained,
+                    configured_oauth,
+                    &redirect_uri,
+                )
+            })
+        })
+        .await?;
 
-    let registration = acquire_client_registration(
-        oauth_rt,
-        &client,
-        name,
-        &metadata,
-        cached_registration,
-        configured_oauth,
-        &redirect_uri,
-    )
-    .await
-    .map_err(oauth::OAuthRequestError::Permanent)?;
+    let registration = if retained.is_some() {
+        cached_registration.ok_or_else(|| {
+            oauth::OAuthRequestError::Permanent(
+                "No existing OAuth client registration matches this connection".into(),
+            )
+        })?
+    } else {
+        acquire_client_registration(
+            oauth_rt,
+            &client,
+            name,
+            &metadata,
+            cached_registration,
+            configured_oauth,
+            &redirect_uri,
+        )
+        .await
+        .map_err(oauth::OAuthRequestError::Permanent)?
+    };
 
-    // Configured and challenge-required scopes form the explicit request. The
-    // resource's advertised set is the fallback only when neither is present;
-    // prior grants are always unioned for step-up (REQ-MCP-011..012).
-    let mut scopes = configured_oauth
-        .map(|oauth| oauth.scopes.clone())
-        .unwrap_or_default();
-    let challenge_scopes = challenge
-        .get("scope")
-        .map(|scope| scope.split_whitespace())
-        .into_iter()
-        .flatten();
-    extend_unique(&mut scopes, challenge_scopes);
-    if scopes.is_empty() {
-        scopes = prm.scopes_supported.clone();
-    }
-    extend_unique(&mut scopes, extra_scopes.iter().map(String::as_str));
+    let scopes = retained.map_or_else(
+        || {
+            ordinary_oauth_scopes(
+                configured_oauth,
+                &challenge,
+                prm.scopes_supported,
+                &extra_scopes,
+            )
+        },
+        |request| request.scopes,
+    );
 
     let pkce = oauth::generate_pkce();
     let state_nonce = oauth::generate_state_nonce();
@@ -2553,6 +2737,7 @@ async fn begin_oauth_flow(
     let flow = PendingAuthFlow {
         www_authenticate: www_authenticate.map(str::to_owned),
         owner: None,
+        ready_reauthorization: None,
         config: entry.clone(),
         state_nonce,
         pkce_verifier: pkce.verifier,
@@ -2564,6 +2749,15 @@ async fn begin_oauth_flow(
         resource,
         scopes,
     };
+    Ok((flow, auth_url))
+}
+
+async fn publish_oauth_flow(
+    oauth_rt: &OAuthRuntime,
+    name: &str,
+    flow: PendingAuthFlow,
+) -> Result<(), oauth::OAuthRequestError> {
+    let loopback_callback = oauth_config(&flow.config).and_then(|oauth| oauth.callback.as_ref());
     // Bind the loopback listener BEFORE anything is published, so a bind
     // failure (port in use) fails the flow with a clear error instead of
     // surfacing a sign-in URL whose callback can never be received. The
@@ -2603,26 +2797,12 @@ async fn begin_oauth_flow(
             .insert(name.to_string(), handle);
     }
 
-    // Inserting rotates the nonce: a displaced older flow (and its claim)
-    // drops, so its callback no longer matches any pending flow.
     oauth_rt
         .pending
         .lock()
         .unwrap()
         .insert(name.to_string(), flow);
-    pending_oauth_urls
-        .write()
-        .await
-        .insert(name.to_string(), auth_url.clone());
-    #[cfg(test)]
-    oauth_rt
-        .pending_publications
-        .send_modify(|version| *version += 1);
-    tracing::info!(
-        server = %name,
-        "MCP server requires OAuth authorization; waiting for the operator"
-    );
-    Ok(auth_url)
+    Ok(())
 }
 
 /// An OAuth re-authorization condition on an authorized server, classified
@@ -2826,7 +3006,12 @@ impl NativeSlotAccess {
             return Ok(None);
         }
         if self.pending_urls.read().await.contains_key(name)
-            || oauth.pending.lock().unwrap().contains_key(name)
+            || oauth
+                .pending
+                .lock()
+                .unwrap()
+                .get(name)
+                .is_some_and(|flow| flow.ready_reauthorization.is_none())
         {
             return Ok(None);
         }
@@ -3095,33 +3280,28 @@ impl McpClientManager {
         iss: Option<&str>,
     ) -> Result<String, OAuthCallbackError> {
         self.expire_finished_oauth_listeners().await;
+        if let Some(result) = self
+            .complete_ready_reauthorization(state_nonce, code, iss)
+            .await
+        {
+            return result;
+        }
         // The state nonce binds the callback to exactly one pending flow
         // (callback_state_matches): a code injected by another tab, server,
         // or a cancelled flow matches nothing and is rejected before any
         // exchange (REQ-MCP-011).
         let (name, flow) = {
             let pending = self.oauth.pending.lock().unwrap();
-            let Some((name, flow)) = pending
-                .iter()
-                .find(|(_, flow)| flow.state_nonce == state_nonce)
-            else {
+            let Some((name, flow)) = pending.iter().find(|(_, flow)| {
+                flow.state_nonce == state_nonce && flow.ready_reauthorization.is_none()
+            }) else {
                 return Err(OAuthCallbackError::StateMismatch);
             };
             flow.validate_callback_issuer(iss)?;
             (name.clone(), flow.snapshot())
         };
 
-        let client = oauth::oauth_http_client().map_err(|_| OAuthCallbackError::Transport)?;
-        let response = oauth::exchange_code(
-            &client,
-            &flow.token_endpoint,
-            flow.registration.credentials(),
-            &flow.redirect_uri,
-            code,
-            &flow.pkce_verifier,
-            &flow.resource,
-        )
-        .await?;
+        let response = flow.exchange(code).await?;
 
         // Resolve the flow BEFORE persisting -- and only if it is still the
         // one this callback authorized. A reload may have cancelled/replaced
@@ -3318,6 +3498,12 @@ impl McpClientManager {
                     flow.validate_callback_issuer(issuer)?;
                     "The authorization server denied sign-in. Reload MCP to try again."
                 }
+                OAuthCancellation::ReadyAttemptEnded if flow.ready_reauthorization.is_some() => {
+                    "Ready MCP sign-in did not complete."
+                }
+                OAuthCancellation::ReadyAttemptEnded => return Err(OAuthCallbackError::StateMismatch),
+                OAuthCancellation::ListenerExpired if flow.ready_reauthorization.as_ref()
+                    .is_some_and(reauthorize::ReadyReauthorization::is_claimed) => return Ok(()),
                 OAuthCancellation::ListenerExpired => {
                     "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in."
                 }
@@ -3788,14 +3974,58 @@ impl McpClientManager {
         self.disabled_servers.read().await.contains(name)
     }
 
-    /// Add a server to the disabled set.
-    pub async fn disable_server(&self, name: &str) {
-        self.disabled_servers.write().await.insert(name.to_string());
+    /// Change local tool availability and invalidate a pending ready sign-in on disable.
+    ///
+    /// # Errors
+    /// Returns the persistence error without changing the in-memory state.
+    ///
+    /// # Panics
+    /// Panics if the pending OAuth flow lock is poisoned.
+    pub async fn set_server_enabled<E>(
+        &self,
+        name: &str,
+        enabled: bool,
+        persist: impl std::future::Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
+        let gate = self.oauth.ready_availability_gate(name);
+        let _availability = gate.lock().await;
+        persist.await?;
+        if enabled {
+            self.disabled_servers.write().await.remove(name);
+        } else {
+            self.disabled_servers.write().await.insert(name.to_owned());
+            if let Some(attempt) = self
+                .oauth
+                .pending
+                .lock()
+                .unwrap()
+                .get(name)
+                .and_then(|flow| flow.ready_reauthorization.as_ref())
+            {
+                attempt.invalidate();
+            }
+        }
+        Ok(())
     }
 
-    /// Remove a server from the disabled set.
+    pub async fn disable_server(&self, name: &str) {
+        let Ok(()) = self
+            .set_server_enabled(
+                name,
+                false,
+                std::future::ready(Ok::<_, std::convert::Infallible>(())),
+            )
+            .await;
+    }
+
     pub async fn enable_server(&self, name: &str) {
-        self.disabled_servers.write().await.remove(name);
+        let Ok(()) = self
+            .set_server_enabled(
+                name,
+                true,
+                std::future::ready(Ok::<_, std::convert::Infallible>(())),
+            )
+            .await;
     }
 
     fn begin_actor_connect_at_epoch(
@@ -4576,6 +4806,9 @@ impl McpClientManager {
                 }
                 SupervisorState::Removed => continue,
             };
+            let ready_reauthorization_attempt_id = (state == McpConnState::Ready)
+                .then(|| self.ready_reauthorization_attempt_id(&name, &handle, snapshot.epoch))
+                .flatten();
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 state,
@@ -4588,6 +4821,10 @@ impl McpClientManager {
                 tool_count: tools.len(),
                 tools: tools.iter().map(|tool| tool.name.clone()).collect(),
                 enabled: !disabled.contains(&name),
+                can_reauthorize: state == McpConnState::Ready
+                    && ready_reauthorization_attempt_id.is_none()
+                    && self.ready_reauthorization_target(&name).await.is_some(),
+                ready_reauthorization_attempt_id,
                 pending_oauth_url: pending_url,
                 last_error,
                 next_retry_at: snapshot.next_retry_at,
@@ -4605,6 +4842,8 @@ impl McpClientManager {
                 tool_count: 0,
                 tools: vec![],
                 enabled: !disabled.contains(name),
+                can_reauthorize: false,
+                ready_reauthorization_attempt_id: None,
                 pending_oauth_url: None,
                 last_error: Some(error.clone()),
                 next_retry_at: None,
@@ -5052,7 +5291,7 @@ impl McpClientManager {
         let outcome = match handle
             .call_bound_retaining_completion(
                 config,
-                Some(binding.epoch),
+                DispatchEpoch::Exact(binding.epoch),
                 tool_name.to_string(),
                 arguments,
                 cancel,
@@ -5270,7 +5509,9 @@ impl McpClientManager {
             .ok_or_else(|| {
                 McpToolCallError::Failed(format!("MCP server '{server_name}' is not connected"))
             })?;
-        let invocation_config = handle.snapshot().config;
+        let snapshot = handle.snapshot();
+        let invocation_config = snapshot.config;
+        let owner_grant_epoch = snapshot.owner_reauthorization_epoch;
         let budget = invocation_config.tool_call_timeout();
         let call_cancel = cancel.child_token();
         let worker_cancel = call_cancel.clone();
@@ -5283,6 +5524,7 @@ impl McpClientManager {
                     &name,
                     handle,
                     invocation_config,
+                    owner_grant_epoch,
                     &tool,
                     arguments,
                     worker_cancel,
@@ -5307,6 +5549,7 @@ impl McpClientManager {
         server_name: &str,
         handle: SupervisorHandle,
         invocation_config: McpServerConfig,
+        owner_grant_epoch: Option<u64>,
         tool_name: &str,
         arguments: Value,
         cancel: CancellationToken,
@@ -5316,6 +5559,7 @@ impl McpClientManager {
             .call_actor_when_ready(
                 &handle,
                 &invocation_config,
+                owner_grant_epoch,
                 tool_name,
                 arguments.clone(),
                 cancel.clone(),
@@ -5397,7 +5641,9 @@ impl McpClientManager {
                 recovery_result?;
             }
         }
-        let retry_handle = if expected_schema.is_some() {
+        let retry_handle = if expected_schema.is_some()
+            || oauth_config(&invocation_config).is_some()
+        {
             handle
         } else {
             self.servers
@@ -5413,6 +5659,7 @@ impl McpClientManager {
             .call_actor_when_ready(
                 &retry_handle,
                 &invocation_config,
+                owner_grant_epoch,
                 tool_name,
                 arguments,
                 cancel,
@@ -5446,10 +5693,12 @@ impl McpClientManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_actor_when_ready(
         &self,
         handle: &SupervisorHandle,
         invocation_config: &McpServerConfig,
+        owner_grant_epoch: Option<u64>,
         tool_name: &str,
         arguments: Value,
         cancel: CancellationToken,
@@ -5460,8 +5709,9 @@ impl McpClientManager {
             match snapshot.state {
                 SupervisorState::Ready(_) => {
                     match handle
-                        .call_for_config(
+                        .call_bound(
                             invocation_config.clone(),
+                            DispatchEpoch::OwnerGrant(owner_grant_epoch),
                             tool_name.to_string(),
                             arguments.clone(),
                             cancel.clone(),
@@ -5616,6 +5866,13 @@ impl McpClientManager {
             RecoveryClaim::Follow(_) | RecoveryClaim::Stale
                 if matches!(kind, OAuthRecoveryKind::StepUp { .. }) =>
             {
+                let snapshot = handle.snapshot();
+                if snapshot
+                    .owner_reauthorization_epoch
+                    .is_some_and(|epoch| epoch > observed_epoch)
+                {
+                    return Err(McpToolCallError::Failed("MCP login was replaced".into()));
+                }
                 let OAuthRecoveryKind::StepUp {
                     ref www_authenticate,
                 } = kind
@@ -5630,7 +5887,7 @@ impl McpClientManager {
                     .collect();
                 handle
                     .retain_oauth_plan(
-                        handle.snapshot().epoch,
+                        snapshot.epoch,
                         invocation_config,
                         OAuthRetryPlan {
                             scopes: challenged.clone(),
@@ -5644,7 +5901,11 @@ impl McpClientManager {
                 self.wait_for_ready(handle, &CancellationToken::new())
                     .await?;
                 let current = handle.snapshot();
-                if current.config != *invocation_config {
+                if current.config != *invocation_config
+                    || current
+                        .owner_reauthorization_epoch
+                        .is_some_and(|epoch| epoch > observed_epoch)
+                {
                     return Err(McpToolCallError::Failed(
                         "MCP tool invocation was superseded by a configuration change".to_owned(),
                     ));
@@ -6202,6 +6463,10 @@ impl McpClientManager {
         }
     }
 
+    /// Stop MCP supervisors and discard pending ready sign-ins.
+    ///
+    /// # Panics
+    /// Panics if the internal pending OAuth flow lock is poisoned.
     pub async fn shutdown(&self) {
         let _serial = self.reload_serial.lock().await;
         let handles: Vec<(String, SupervisorHandle)> = self
@@ -6214,6 +6479,16 @@ impl McpClientManager {
         for (name, handle) in handles {
             let gate = self.oauth.mutation_gate(&name);
             let _mutations = gate.lock().await;
+            let ready = self
+                .oauth
+                .pending
+                .lock()
+                .unwrap()
+                .get(&name)
+                .is_some_and(|flow| flow.ready_reauthorization.is_some());
+            if ready {
+                self.cancel_pending_oauth_flow(&name).await;
+            }
             match handle.shutdown().await {
                 Ok(()) => {
                     self.remove_current_handle(&name, &handle).await;
@@ -8639,6 +8914,7 @@ args = ["\u0000"]
         manager.oauth.pending.lock().unwrap().insert(
             "fixture".into(),
             PendingAuthFlow {
+                ready_reauthorization: None,
                 www_authenticate: None,
                 owner: Some((owner, permit.epoch)),
                 config,

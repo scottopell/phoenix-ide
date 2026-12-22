@@ -313,3 +313,16 @@
 .mcp-management-panel .mcp-server-header {
   flex-wrap: wrap;
 }
+
+.mcp-reauthorize {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 4px 0 8px 12px;
+}
+
+.mcp-reauthorize .mcp-oauth-link {
+  margin-left: 0;
+  white-space: normal;
+}

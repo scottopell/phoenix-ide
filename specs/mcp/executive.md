@@ -46,7 +46,7 @@ This is a public-client flow, not client-secret support or evidence of compatibi
 | REQ-MCP-008 | Static Token / Header Authentication | Complete | `HttpAuth::Static` (bearer or designated auth headers) attached to every request; generic `headers` ride every request without classifying the server. The 401-versus-OAuth routing distinction becomes observable when the OAuth flow exists (M3). |
 | REQ-MCP-009 | OAuth 2.1 Authorization Discovery | Complete | `mcp/oauth.rs`: 401 challenge parsing → PRM (`resource_metadata` or the path-aware/root well-knowns, RFC 9728) → AS metadata via both RFC 8414 and OIDC discovery forms. A resource-advertised authorization server's self-declared issuer is accepted even when it differs from the fetch URL (`IssuerTrust::ResourceAdvertised`); a directly-named issuer is held to exact equality. |
 | REQ-MCP-010 | Client Identity Acquisition | Complete | Cached registrations keyed by authorization server are reused; a pre-configured public client (Claude Code's top-level `oauth.clientId`, no secret — PKCE only) seeds the registration once discovery resolves the issuer; RFC 7591 DCR is the fallback. Phoenix hosts no Client ID Metadata Document, so that step resolves to nothing (logged at `debug`) and falls through to DCR. |
-| REQ-MCP-011 | Authorization Code Flow with PKCE | Complete | Native flow in `phoenix-mcp` (`begin_oauth_flow` / `complete_oauth_authorization`): S256 PKCE (refused when not advertised), unguessable `state` bound to the pending flow, `iss` validation, RFC 8707 `resource` on both requests, and callback at `GET /api/mcp/oauth/callback`. `OAuthConfig` preserves Claude Code-compatible `oauth.scopes`; configured and challenge-required scopes are unioned, Protected Resource Metadata is the fallback when neither is present, and prior grants are always retained during re-authorization. Fixed callback diagnostics distinguish stage and allowlisted token errors without echoing provider fields. |
+| REQ-MCP-011 | Authorization Code Flow with PKCE | Complete | Native flow in `phoenix-mcp` (`begin_oauth_flow` / `complete_oauth_authorization`): S256 PKCE (refused when not advertised), unguessable `state` bound to the pending flow, `iss` validation, RFC 8707 `resource` on both requests, and callback at `GET /api/mcp/oauth/callback`. `OAuthConfig` preserves Claude Code-compatible `oauth.scopes`; configured and challenge-required scopes are unioned, Protected Resource Metadata is the fallback when neither is present, and ordinary recovery retains prior scopes. Ready legacy replacement uses the saved scope ceiling in REQ-MCP-022. Fixed callback diagnostics distinguish stage and allowlisted token errors without echoing provider fields. |
 | REQ-MCP-012 | Token Storage, Refresh, Invalidation, and Step-Up | Partial | Stored grants, rotation and owned authorization retained. Remote cleanup no longer requests credentials. Scope plans survive retired transports; transient lifecycle failures resume automatically. |
 | REQ-MCP-013 | Authorization Status Surfaced to the UI | Partial | Connecting/recovering, last error, next retry and owned sign-in URL exposed; diagnostics polling covers background recovery. Settings → MCP connections uses the same owner APIs, identifies loopback callbacks, and distinguishes server enablement from connection status. It presents Phoenix-authored failure guidance rather than raw provider diagnostics; it does not revoke provider credentials or manage Coordinator permissions. |
 | REQ-MCP-014 | Tool Exposure and Live Resolution | Complete | `tool_definitions` / `create_mcp_tool_by_name`; live resolution via `ToolRegistryExecutor`. Schema-bound calls retain the selected supervisor and recheck its serving catalog before dispatch and recovery retry. Queued-call and respawn regressions verify rejection without replacement I/O. |
@@ -57,6 +57,7 @@ This is a public-client flow, not client-secret support or evidence of compatibi
 | REQ-MCP-019 | Legacy HTTP+SSE Not Natively Supported | Complete | By decision; `legacy_sse_native = false`. Such servers use the `mcp-remote` stdio bridge. |
 | REQ-MCP-020 | OAuth Redirect Origin Resolution | Complete | The redirect base is the canonical external origin: `PHOENIX_EXTERNAL_URL` override, else derived from the TLS host config (`ConfigSource::external_host`, first non-loopback host in order) + scheme + bind port (`resolve_external_origin`). Derived from trusted config, not request headers. A cached DCR client registered with a different `redirect_uri` is re-registered (`acquire_client_registration`; registrations carry the redirect_uri, phoenix-db migration 23). An all-interfaces bind that still resolves to loopback warns at startup and on every `unauthorized` status entry (`auth_redirect_warning`). A pre-configured client pinning a loopback `callbackPort` (its app allowlist Phoenix can't edit) uses an `http://localhost:<port>/callback` redirect and a loopback listener (`bind_loopback_listeners`/`run_loopback_redirect`, `OAuthRuntime::loopback_listeners`) — bound synchronously before the URL is surfaced (bind failure fails the flow), on both IP families, accepting until the flow resolves or 25 minutes expire — that 302-bounces the callback to the real route. An accepted callback with exactly one matching nonce retains thirty seconds for redirect completion without accepting new connections (`oauth_callback_near_deadline_retains_only_a_bounded_nonce_matched_grace`). |
 | REQ-MCP-021 | Explicit Environment for Stdio Servers | Implemented; local focused tests | `StdioTransport::spawn` builds its command with `env_clear`, the shared `phoenix_core::child_env::child_env` passthrough set, then the server's configured `env`. A spawn test asserts no test-process variable outside that set reaches the child and that configured entries do. Not yet deployed. ADR-310. |
+| REQ-MCP-022 | Owner Sign-In Again for a Ready Legacy OAuth Slot | Verified locally with a synthetic provider | Optional `can_reauthorize` in owner status, explicit owner POST and a private handshake before the supervisor's conditional grant save and install. ADR-388. |
 
 Explicit loopback callbacks support `oauth.callbackUrl` for preconfigured and
 dynamically registered public clients, including a root path. Dynamic
@@ -86,6 +87,51 @@ A legacy grant's lookup returns `native_oauth_reauthorization_required` without
 the grant ID; ordinary access does not require this provenance. See the [operator procedures](../coordinator-extensions/executive.md#ember-native-http-oauth-reference).
 The existing ordinary and broker status projections remain distinct. This is
 not a live provider account or interoperability check.
+
+### Replace a working legacy login from Settings
+
+In **Settings → MCP Connections**, find the connected server and select
+**Sign in again**. It appears only for an enabled native-user HTTP OAuth
+connection serving a matching legacy grant with enough saved scope to sign in
+again. Sign-in reuses a compatible saved client registration; it will not create
+or overwrite one. `native_oauth_reauthorization_required` means the grant lacks
+the original exchange details; `native_oauth_grant_unavailable` does not mean
+you should sign in again. The ordinary status response does not expose a grant
+ID or the consent URL for this ready sign-in. If the provider's authorization
+endpoint already specifies `scope`, Phoenix refuses to open consent and leaves
+the connection alone.
+
+Confirm that you intend to replace the login, then select **Continue to
+provider**. Use the intended account: Phoenix cannot tell whether it is the
+same one. For a loopback callback, open the link from a browser on the computer
+running Phoenix. The row stays connected while you decide. Closing the consent
+tab leaves the attempt to expire. Phoenix does not remove the old login if you
+cancel or if the replacement fails before saving, but the provider can revoke,
+rotate, or supersede the old authorization or session during sign-in. Phoenix
+cannot restore provider-revoked access.
+
+Phoenix tests the new login privately, then saves it with a **new grant ID**.
+Once the connection is ready, ordinary chats use the new login. If the callback
+reports **Authorization saved; connection not ready**, use **Reload
+configuration** to reconnect with the saved login; it is not a failed save.
+Old pins and retained selections do not carry over, and no earlier call is
+replayed. To restore access, inspect and review the new grant before explicitly
+repinning [Ember](../coordinator-extensions/executive.md#ember-native-http-oauth-reference),
+a [named Coordinator](../coordinator-extensions/executive.md#named-coordinator-native-http-oauth-reference),
+or a [broker client](../mcp-broker/requirements.md#req-mcpb-003-inspect-one-saved-grant-as-local-owner).
+
+Local qualification uses the owner HTTP routes with a loopback OAuth/MCP
+provider and separate Settings component tests. It covers an unchanged
+comma-bearing scope token over 128 bytes with no configured scopes, denial and
+provider revocation, a surplus scope response, failed candidate initialization,
+duplicate and superseded callbacks, and explicit repinning after a successful
+cutover. A separate start check in the same fixture covers literal and encoded
+pre-existing `scope` keys and preservation of unrelated provider query
+parameters. A subprocess exits after the saved write while the old tool call
+and session retirement are interrupted; restart restores the replacement
+without replaying the tool. Separate supervisor and SQLite tests cover the queued
+recovery race and failed conditional saves. The existing native and broker pin
+regressions also passed. No live provider was tested.
 
 ## Automatic HTTP recovery implementation
 

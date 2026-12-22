@@ -41,6 +41,11 @@ with per-identity activation and per-runtime selection scoping, in
 [ADR-386](386_named-coordinators-pin-native-user-oauth-mcp-references.md). The
 broker contract in ADR-383 remains unchanged.
 
+[ADR-388](388_replace-a-ready-legacy-mcp-login-after-private-validation.md)
+lets the owner sign in again to a ready legacy MCP slot without retiring the
+serving transport before the replacement grant is committed. It does not change
+the Coordinator or broker pinning contracts.
+
 ## Numbering and validation
 
 ADRs use unique three-digit numeric IDs in `NNN_<slug>.md` filenames. The
@@ -63,6 +68,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
+| [388](388_replace-a-ready-legacy-mcp-login-after-private-validation.md) | Replace a ready legacy MCP login after private validation | Accepted | REQ-MCP-005, REQ-MCP-007, REQ-MCP-011–014, REQ-MCP-022 |
 | [386](386_named-coordinators-pin-native-user-oauth-mcp-references.md) | Named Coordinators pin native-user OAuth MCP references under their own spelling | Accepted; extends ADR-385's reference contract to named identities | REQ-CEXT-010, REQ-CEXT-009, REQ-NCO-003, REQ-MCP-013, REQ-MCP-014 |
 | [385](385_ember-may-reference-a-pinned-native-user-oauth-mcp.md) | Ember may reference a pinned native-user OAuth MCP connection | Accepted; qualifies ADR-377's Coordinator-surface exclusion | REQ-CEXT-007/010, REQ-MCP-013 |
 | [381](381_named-coordinators-use-owner-chat-and-product-bound-tools.md) | Named Coordinators use owner chat and product-bound tools | Accepted | REQ-NCO-001–004, REQ-API-001/004/030/036/037, REQ-AUTH-001/004/005, REQ-BED-020/021, REQ-CEXT-003/006/008/009, REQ-GR-006/012/016–018, REQ-FED-005, REQ-MCP-014 |

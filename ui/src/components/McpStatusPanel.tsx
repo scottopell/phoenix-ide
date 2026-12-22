@@ -9,7 +9,8 @@ const noServers: McpServerStatus[] = [];
 
 type StatusSnapshot =
   | { kind: 'loading' | 'unavailable' }
-  | { kind: 'current' | 'refreshing' | 'stale'; servers: McpServerStatus[] };
+  | { kind: 'current'; servers: McpServerStatus[]; requestedAt: number }
+  | { kind: 'refreshing' | 'stale'; servers: McpServerStatus[] };
 
 function revalidateStatus(previous: StatusSnapshot): StatusSnapshot {
   return 'servers' in previous ? { kind: 'refreshing', servers: previous.servers } : { kind: 'loading' };
@@ -28,16 +29,25 @@ function webUrl(value: string) {
   }
 }
 
-function oauthLink(server: McpServerStatus) {
-  if (!server.pending_oauth_url) return undefined;
-  const url = webUrl(server.pending_oauth_url);
+function oauthLink(value: unknown) {
+  if (typeof value !== 'string') return undefined;
+  const url = webUrl(value);
   if (!url) return undefined;
   const callback = webUrl(url.searchParams.get('redirect_uri') ?? '');
   const host = callback?.hostname;
   return {
-    href: server.pending_oauth_url,
+    href: url.href,
     loopback: host === 'localhost' || host === 'localhost.' || host === '[::1]' || /^127(?:\.\d+){3}$/.test(host ?? ''),
   };
+}
+
+function OAuthLoopbackWarning() {
+  return (
+    <div className="mcp-oauth-warning">
+      Sign in from a browser on the computer running Phoenix. This callback uses loopback;
+      on a phone or another computer, localhost points to that device instead.
+    </div>
+  );
 }
 
 function connectionDetail(server: McpServerStatus, management: boolean): string {
@@ -62,6 +72,81 @@ interface McpStatusPanelProps {
   management?: boolean;
 }
 
+const REAUTHORIZATION_WINDOW_MS = 25 * 60 * 1000;
+
+type Reauthorization =
+  | { kind: 'idle' | 'starting' }
+  | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number };
+
+function McpReauthorization({ name, status, showError, refreshStatus }: {
+  name: string;
+  status: { canStart: boolean; attemptId: string | undefined; requestedAt: number } | undefined;
+  showError: McpStatusPanelProps['showError'];
+  refreshStatus: () => Promise<void>;
+}) {
+  const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
+
+  useEffect(() => {
+    if (state.kind !== 'link') return;
+    const timer = setTimeout(() => setState({ kind: 'idle' }), REAUTHORIZATION_WINDOW_MS);
+    return () => clearTimeout(timer);
+  }, [state]);
+
+  // An older read can report no attempt, but a different receipt is not ours.
+  if (state.kind === 'link' && status && status.attemptId !== state.attemptId
+      && (status.attemptId !== undefined || status.requestedAt >= state.receivedAt)) {
+    setState({ kind: 'idle' });
+  }
+
+  async function start() {
+    if (!status?.canStart || state.kind !== 'idle') return;
+    if (!window.confirm([
+      `Use the intended provider account for ${name}. Phoenix cannot verify that it is the same account.`,
+      'Phoenix keeps the current login until a replacement is ready, but the provider can revoke it even if you cancel. Phoenix cannot restore a revoked login.',
+      'After a successful sign-in, the server reconnects and chats use the new login. Existing Ember, Coordinator, and broker pins to the old login stop working. Review them and pin the new login explicitly.',
+    ].join('\n\n'))) return;
+
+    setState({ kind: 'starting' });
+    try {
+      const result = await api.reauthorizeMcpServer(name);
+      if ('error' in result) {
+        setState({ kind: 'idle' });
+        showError(`Cannot sign in again to ${name}: the provider's sign-in URL already specifies access scopes. Phoenix kept your current login.`, 8000);
+        return;
+      }
+      const link = oauthLink(result.authorization_url);
+      if (!link || typeof result.attempt_id !== 'string' || !result.attempt_id) throw new Error('Invalid MCP sign-in link');
+      setState({ kind: 'link', link, attemptId: result.attempt_id, receivedAt: performance.now() });
+      void refreshStatus();
+    } catch {
+      setState({ kind: 'idle' });
+      showError(`Could not start sign-in for ${name}. Refresh status and try again.`, 5000);
+    }
+  }
+
+  if (!status || (state.kind === 'idle' && !status.canStart)) return null;
+  const confirmed = state.kind === 'link' && status.attemptId === state.attemptId
+    && status.requestedAt >= state.receivedAt;
+  return (
+    <div className="mcp-reauthorize">
+      {confirmed ? (
+        <>
+          <a href={state.link.href} target="_blank" rel="noopener noreferrer" className="mcp-oauth-link"
+            aria-label={`Continue to provider for ${name} (opens in a new tab)`}>
+            Continue to provider &rarr;
+          </a>
+          {state.link.loopback && <OAuthLoopbackWarning />}
+        </>
+      ) : (
+        <button type="button" className="btn-secondary" disabled={state.kind !== 'idle'} onClick={start}
+          aria-label={state.kind !== 'idle' ? `Starting sign-in for ${name}` : `Sign in again to ${name}`}>
+          {state.kind !== 'idle' ? 'Starting sign-in…' : 'Sign in again'}
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function McpStatusPanel({ showToast, showError, readOnly = false, management = false }: McpStatusPanelProps) {
   const [status, setStatus] = useState<StatusSnapshot>({ kind: 'loading' });
   const [expanded, setExpanded] = useState(false);
@@ -74,9 +159,10 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
 
   const fetchStatus = useCallback((supersede = false) => {
     if (!supersede && statusRequest.current) return statusRequest.current;
+    const requestedAt = performance.now();
     const request = api.getMcpStatus().then(
       servers => {
-        if (statusRequest.current === request) setStatus({ kind: 'current', servers });
+        if (statusRequest.current === request) setStatus({ kind: 'current', servers, requestedAt });
       },
       () => {
         if (statusRequest.current === request) {
@@ -108,6 +194,8 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
     const interval = setInterval(() => { void fetchStatus(); }, 3000);
     return () => clearInterval(interval);
   }, [fetchStatus, shouldPoll, reloading]);
+
+  const confirmReauthorization = useCallback(() => fetchStatus(true), [fetchStatus]);
 
   const handleRefresh = () => {
     setStatus(revalidateStatus);
@@ -198,7 +286,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
       {!reloading && status.kind === 'unavailable' && <GroundingState tone="error">Could not load MCP status. Try refreshing.</GroundingState>}
       {!reloading && status.kind === 'stale' && <GroundingState tone="attention">Could not refresh MCP status. Showing the last known connection status.</GroundingState>}
       {!reloading && status.kind === 'current' && pendingOAuth.map(server => {
-        const link = oauthLink(server);
+        const link = oauthLink(server.pending_oauth_url);
         return (
           <div key={server.name} className="mcp-oauth-banner">
             <div className="mcp-banner-head">
@@ -214,12 +302,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
               ) : null}
             </div>
             {!readOnly && !link && <div className="mcp-oauth-warning">No sign-in link is available. Refresh status to check again.</div>}
-            {link?.loopback && (
-              <div className="mcp-oauth-warning">
-                Sign in from a browser on the computer running Phoenix. This callback uses loopback;
-                on a phone or another computer, localhost points to that device instead.
-              </div>
-            )}
+            {link?.loopback && <OAuthLoopbackWarning />}
             {server.auth_redirect_warning && <div className="mcp-oauth-warning">{server.auth_redirect_warning}</div>}
           </div>
         );
@@ -292,6 +375,12 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                   </span>
                 </span>
               </button>
+              {management && !readOnly && server.enabled && server.state === 'ready' && (
+                <McpReauthorization name={server.name} showError={showError} refreshStatus={confirmReauthorization}
+                  status={!reloading && status.kind === 'current'
+                    ? { canStart: server.can_reauthorize === true, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
+                    : undefined} />
+              )}
               {expandedServers.has(server.name) && (
                 server.state === 'failed' || server.state === 'connecting' || server.state === 'recovering' ? (
                   <div className="mcp-server-error">{connectionDetail(server, management)}
