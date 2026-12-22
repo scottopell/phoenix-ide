@@ -11,6 +11,7 @@ use tower::ServiceExt;
 
 #[derive(Default)]
 struct ProjectQualificationLlm {
+    allow_any_objective: bool,
     gate: Option<std::sync::Arc<QualificationGate>>,
 }
 
@@ -49,7 +50,7 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
         use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage, UsageObservation};
         assert!(request.messages.iter().any(|message| message.role == MessageRole::User
-            && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()))),
+            && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty() && (self.allow_any_objective || text.contains("Project member"))))),
             "qualification provider did not receive the initial objective");
         if let Some(gate) = &self.gate {
             if gate
@@ -93,8 +94,10 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
     }
 }
 
-#[derive(Debug)]
-struct PrivateBrowserLlm;
+#[derive(Debug, Default)]
+struct PrivateBrowserLlm {
+    objectives: std::sync::Mutex<Vec<String>>,
+}
 
 #[async_trait::async_trait]
 impl phoenix_llm::LlmService for PrivateBrowserLlm {
@@ -106,7 +109,29 @@ impl phoenix_llm::LlmService for PrivateBrowserLlm {
             request.tool_availability.declarations().is_empty(),
             "private Project runtime exposed tools"
         );
-        phoenix_llm::LlmService::complete(&ProjectQualificationLlm::default(), request).await
+        use phoenix_core::domain::llm_types::{ContentBlock, MessageRole};
+        {
+            let mut objectives = self.objectives.lock().unwrap();
+            objectives.extend(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == MessageRole::User)
+                    .flat_map(|message| message.content.iter())
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    }),
+            );
+        }
+        phoenix_llm::LlmService::complete(
+            &ProjectQualificationLlm {
+                allow_any_objective: true,
+                gate: None,
+            },
+            request,
+        )
+        .await
     }
 
     fn model_id(&self) -> &'static str {
@@ -508,7 +533,7 @@ async fn accept_member_http(
     Json(input): Json<MemberInput>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
     if input.objective.is_none() {
-        return accept_member_owned(state, id, input, None).await;
+        return Box::pin(accept_member_owned(state, id, input, None)).await;
     }
     let guard = tasks.edit_lock.clone().try_lock_owned().map_err(|_| {
         fixture_error(
@@ -527,7 +552,13 @@ async fn accept_member_http(
     let task = tokio::spawn(async move {
         let _guard = guard;
         let runtime_started = std::sync::atomic::AtomicBool::new(false);
-        let result = accept_member_owned(state, id, input, Some(&runtime_started)).await;
+        let result = Box::pin(accept_member_owned(
+            state,
+            id,
+            input,
+            Some(&runtime_started),
+        ))
+        .await;
         if result.is_ok() || !runtime_started.load(std::sync::atomic::Ordering::SeqCst) {
             uncertain.store(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -544,7 +575,7 @@ async fn accept_member_http(
     Path(id): Path<String>,
     Json(input): Json<MemberInput>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
-    accept_member_owned(state, id, input, None).await
+    Box::pin(accept_member_owned(state, id, input, None)).await
 }
 
 #[allow(dead_code)]
@@ -553,7 +584,7 @@ async fn accept_member(
     Path(id): Path<String>,
     Json(input): Json<MemberInput>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
-    accept_member_owned(state, id, input, None).await
+    Box::pin(accept_member_owned(state, id, input, None)).await
 }
 
 async fn accept_member_owned(
@@ -652,7 +683,13 @@ async fn accept_member_owned(
         ProductCreationAcceptOutcome::Accepted(_) | ProductCreationAcceptOutcome::Replayed(_) => {
             #[cfg(target_os = "linux")]
             if input.objective.is_some() {
-                finish_private_member(&state, &id, &input.request_id, _runtime_started).await?;
+                Box::pin(finish_private_member(
+                    &state,
+                    &id,
+                    &input.request_id,
+                    _runtime_started,
+                ))
+                .await?;
             }
             Ok((
                 StatusCode::ACCEPTED,
@@ -677,22 +714,35 @@ async fn finish_private_member(
     if let Some(started) = runtime_started {
         started.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    let (conversation_id, wake) =
-        match crate::runtime::creation_worker::start_direct_project_member(
+    let (conversation_id, wake) = match Box::pin(
+        crate::runtime::creation_worker::start_direct_project_member(
             &state.runtime,
             project_id,
             request_id,
-        )
-        .await
-        {
-            Ok(started) => started,
-            Err(error) => {
-                if let Some(started) = runtime_started {
-                    started.store(false, std::sync::atomic::Ordering::SeqCst);
+        ),
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            if let Some(started) = runtime_started {
+                if let Ok(Some(job)) = state.db.get_product_creation_job(request_id).await {
+                    let active = match job.published_conversation_id.as_deref() {
+                        Some(id) => state
+                            .runtime
+                            .private_project_test_handle(id)
+                            .await
+                            .is_some(),
+                        None => false,
+                    };
+                    if !active {
+                        started.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
-                return Err(internal(error));
             }
-        };
+            return Err(internal(error));
+        }
+    };
     let wake = wake.map_err(internal)?;
     if !matches!(
         wake,
@@ -1190,6 +1240,7 @@ async fn finish_exchange_member_claimed(
     let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         state.db.clone(),
         std::sync::Arc::new(ProjectQualificationLlm {
+            allow_any_objective: false,
             gate: Some(gate.clone()),
         }),
     );
@@ -2661,6 +2712,7 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     let resumed = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_before_wake.clone(),
         std::sync::Arc::new(ProjectQualificationLlm {
+            allow_any_objective: false,
             gate: Some(gate.clone()),
         }),
     );
@@ -3211,7 +3263,10 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     );
     let stale_runtime = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         state.db.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm { gate: None }),
+        std::sync::Arc::new(ProjectQualificationLlm {
+            allow_any_objective: false,
+            gate: None,
+        }),
     );
     assert!(
         crate::runtime::creation_worker::stage_project_qualification_objective(
@@ -3847,7 +3902,7 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
-        std::sync::Arc::new(PrivateBrowserLlm),
+        std::sync::Arc::new(PrivateBrowserLlm::default()),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
     let mut ungated_state = state.clone();
@@ -4021,9 +4076,10 @@ async fn project_blueprint_real_browser() {
     assert_eq!(reopened_roots, expected_roots);
     drop(expected_job);
     drop(expected_roots);
+    let private_provider = std::sync::Arc::new(PrivateBrowserLlm::default());
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
-        std::sync::Arc::new(PrivateBrowserLlm),
+        private_provider.clone(),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
     let edit_tasks = EditTasks::default();
@@ -4081,6 +4137,11 @@ async fn project_blueprint_real_browser() {
             .verify_published_project_workspace_for_qualification(direct_request)
             .await
             .unwrap();
+        assert_eq!(
+            *private_provider.objectives.lock().unwrap(),
+            vec!["Project member: explain this saved workspace.".to_owned()],
+            "provider must receive the submitted objective exactly once"
+        );
         let private_request = marker["privateRequestId"].as_str().unwrap();
         let private_id = marker["privateRuntimeId"].as_str().unwrap();
         let private_job = db
@@ -4188,7 +4249,7 @@ async fn project_blueprint_real_browser() {
         );
         let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
             db.clone(),
-            std::sync::Arc::new(PrivateBrowserLlm),
+            std::sync::Arc::new(PrivateBrowserLlm::default()),
         );
         crate::api::federation::gate::enable_test_federation(&mut state);
         let edit_tasks = EditTasks::default();
@@ -4751,6 +4812,7 @@ async fn project_blueprint_real_browser() {
     let cancel_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
         std::sync::Arc::new(ProjectQualificationLlm {
+            allow_any_objective: false,
             gate: Some(cancel_gate.clone()),
         }),
     );

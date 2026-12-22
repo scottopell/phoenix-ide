@@ -338,7 +338,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit, knownMembers, recove
           <p>Using this checkout shares changes with other writers; Phoenix does not own the checkout.</p>
         </fieldset>
       )}
-      {direct && hasGit && workspace === 'use_this_checkout' && !recoveryOnly && <label>First objective (private qualification)
+      {direct && workspace === 'use_this_checkout' && ((!recoveryOnly && hasGit) || submission.kind === 'uncertain' || submission.kind === 'submitting') && <label>First objective (private qualification)
         <textarea value={objective} onChange={event => setObjective(event.target.value)} disabled={submission.kind === 'submitting' || submission.kind === 'uncertain' || submission.kind === 'storage-error'} />
       </label>}
       {(!recoveryOnly || submission.kind === 'uncertain' || submission.kind === 'submitting') && <button type="button" className="btn-secondary" disabled={(result.kind !== 'loaded' && submission.kind !== 'uncertain') || submission.kind === 'submitting' || submission.kind === 'storage-error'} onClick={() => void submit()}>
