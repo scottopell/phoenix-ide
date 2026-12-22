@@ -34,6 +34,31 @@ scopes = "example.read"
 
 This is a public-client flow, not client-secret support or evidence of compatibility with a particular provider. Without the opt-in, discovery and authentication retain their existing behavior.
 
+### Google Gmail Desktop client
+
+Native Phoenix TOML can opt in with `[mcp_servers.<slot>.oauth]`, `gmailDesktop = true`, `requireSignIn = true`, an explicit Desktop `clientId`, a nonempty `scopes` set, and either a loopback `callbackUrl` or `callbackPort`. This selects only `https://gmailmcp.googleapis.com/mcp/v1`, the Google Accounts issuer and authorization endpoint, and `https://oauth2.googleapis.com/token`. Phoenix does not follow redirects, substitute endpoints, or fall back to DCR for this mode. Phoenix requests only the configured scopes and rejects widened grants at exchange, refresh, and restore. PKCE and explicit first sign-in remain required. This does not establish live interoperability.
+
+Local configuration shape (placeholders only; this does not authorize a real account):
+
+```toml
+[mcp_servers.gmail]
+type = "http"
+url = "https://gmailmcp.googleapis.com/mcp/v1"
+
+[mcp_servers.gmail.oauth]
+requireSignIn = true
+clientId = "placeholder-client-id.apps.googleusercontent.com"
+gmailDesktop = true
+callbackUrl = "http://127.0.0.1:8765/oauth-return"
+scopes = "https://www.googleapis.com/auth/gmail.messages.readonly https://www.googleapis.com/auth/gmail.labels.readonly"
+```
+
+Only that opt-in reads `gmail-desktop-client.json` beside `$XDG_CONFIG_HOME/phoenix-ide/config.toml` (if `XDG_CONFIG_HOME` is absolute) or `~/.config/phoenix-ide/config.toml` (if unset or empty). The JSON shape is `{"installed":{"client_id":"placeholder-client-id.apps.googleusercontent.com","client_secret":"placeholder-secret"}}`; the ID must exactly match `oauth.clientId`. The config and sidecar must be effective-user-owned, singly linked regular files with mode `0600` or `0400`. The ancestry must not be symlinked or writable by group/other. On macOS both files must be ACL-free, but checked directories may have assessable, non-inheriting ACLs limited to non-mutating rights (including `deny delete` and `allow search`). Do not change or remove system ACLs to make a path eligible. A relative, nonempty `XDG_CONFIG_HOME` is rejected, not treated as unset. Do not put a real secret in TOML, the environment, documentation, or fixtures. Without `gmailDesktop = true`, Phoenix does not open the sidecar. A missing or invalid sidecar does not fall back to another client.
+
+If Google does not return a refresh token, the grant is usable only until the access token expires. Use **Sign in** on the Gmail slot when prompted to recover; the initial consent is not a promise of unattended refresh.
+
+A grant from this path is only eligible while its stored nonsecret binding matches the native slot's current config and the sidecar revision observed for the attempt. The contract makes no claim about detecting changes while Phoenix is stopped. Such grants are not eligible for broker or Ember use; the option itself does not qualify or activate tools. Existing public-client and DCR behavior remains unchanged when opted out.
+
 | Requirement | Title | Status | Notes |
 |---|---|---|---|
 | REQ-MCP-001 | Transport-Tagged Config Discovery | Complete | `read_all_configs` merges native `config.toml` MCP entries before the four JSON sources; `classify_config_entry` tags each as `Stdio` (a `command`) or `Http` (`type: "http"` + `url`, with generic `headers` and an optional `auth` credential), validates an optional positive `timeoutSeconds`, and defaults `tools/call` to five minutes. Reload restarts a server when this config value changes. |
@@ -58,6 +83,7 @@ This is a public-client flow, not client-secret support or evidence of compatibi
 | REQ-MCP-020 | OAuth Redirect Origin Resolution | Complete | The redirect base is the canonical external origin: `PHOENIX_EXTERNAL_URL` override, else derived from the TLS host config (`ConfigSource::external_host`, first non-loopback host in order) + scheme + bind port (`resolve_external_origin`). Derived from trusted config, not request headers. A cached DCR client registered with a different `redirect_uri` is re-registered (`acquire_client_registration`; registrations carry the redirect_uri, phoenix-db migration 23). An all-interfaces bind that still resolves to loopback warns at startup and on every `unauthorized` status entry (`auth_redirect_warning`). A pre-configured client pinning a loopback `callbackPort` (its app allowlist Phoenix can't edit) uses an `http://localhost:<port>/callback` redirect and a loopback listener (`bind_loopback_listeners`/`run_loopback_redirect`, `OAuthRuntime::loopback_listeners`) — bound synchronously before the URL is surfaced (bind failure fails the flow), on both IP families, accepting until the flow resolves or 25 minutes expire — that 302-bounces the callback to the real route. An accepted callback with exactly one matching nonce retains thirty seconds for redirect completion without accepting new connections (`oauth_callback_near_deadline_retains_only_a_bounded_nonce_matched_grace`). |
 | REQ-MCP-021 | Explicit Environment for Stdio Servers | Implemented; local focused tests | `StdioTransport::spawn` builds its command with `env_clear`, the shared `phoenix_core::child_env::child_env` passthrough set, then the server's configured `env`. A spawn test asserts no test-process variable outside that set reaches the child and that configured entries do. Not yet deployed. ADR-310. |
 | REQ-MCP-022 | Owner Sign-In Again for a Ready Legacy OAuth Slot | Verified locally with a synthetic provider | Optional `can_reauthorize` in owner status, explicit owner POST and a private handshake before the supervisor's conditional grant save and install. ADR-388. |
+| REQ-MCP-023 | Opt-In Google Gmail Desktop OAuth Client | Implemented; synthetic macOS coverage; hosted qualification and live interoperability unverified | Native TOML opt-in, exact endpoints, protected fixed sibling sidecar, current-config/file-revision binding, broker/Ember exclusion. ADR-389. |
 
 Explicit loopback callbacks support `oauth.callbackUrl` for preconfigured and
 dynamically registered public clients, including a root path. Dynamic

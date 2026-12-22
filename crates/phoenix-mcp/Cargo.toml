@@ -45,6 +45,7 @@ chrono = { workspace = true, features = ["serde"] }
 # PKCE verifier/challenge and state-parameter encoding.
 base64 = { workspace = true }
 sha2 = { workspace = true }
+libc = { workspace = true }
 
 # Random session/state identifiers.
 uuid = { workspace = true, features = ["v4"] }
