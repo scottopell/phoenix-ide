@@ -343,6 +343,21 @@ describe('ready MCP reauthorization', () => {
     expect(fetchStub).not.toHaveBeenCalled();
   });
 
+  it('reports expiry after the start response was lost without starting again', async () => {
+    fetchStub.mockImplementationOnce(async () => {
+      getMcpStatus.mockResolvedValue([pending]);
+      throw new Error('lost response');
+    });
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await startSignIn();
+    await screen.findByText(/This tab doesn’t have the sign-in link/);
+    getMcpStatus.mockResolvedValue([eligible]);
+    fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
+    expect(await screen.findByText('Sign-in ended without replacing the current login.')).toBeVisible();
+    expect(screen.getByRole('button', start)).toBeEnabled();
+    expect(fetchStub).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the next status step visible when confirming the link fails', async () => {
     fetchStub.mockImplementationOnce(async () => {
       getMcpStatus.mockRejectedValueOnce(new Error('status unavailable'));
@@ -504,6 +519,12 @@ describe('ready MCP reauthorization', () => {
     expect(error.closest('.toast--error')).toBeVisible();
     expect(error.closest('[aria-live="polite"]')).not.toBeNull();
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    const check = screen.getByRole('button', { name: 'Check sign-in status' });
+    check.focus();
+    fireEvent.click(check);
+    expect(await screen.findByText('Sign-in ended without replacing the current login.')).toHaveFocus();
+    expect(screen.getByRole('button', start)).toBeEnabled();
+    expect(fetchStub).toHaveBeenCalledTimes(1);
   });
 
   it.each([

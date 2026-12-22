@@ -128,7 +128,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     const pending = current.attemptId !== undefined;
     if (observedPending !== pending) {
       setObservedPending(pending);
-      if (!pending && state.kind === 'idle') setState({ kind: 'ended' });
+      if (!pending && (state.kind === 'idle' || state.kind === 'failed')) setState({ kind: 'ended' });
     }
   }
   if (asking && current && !canStart) setState({ kind: 'idle' });
@@ -214,9 +214,14 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   } else if (state.kind === 'failed') {
     message = state.message;
     action = 'check';
-  } else if (state.kind === 'ended' && current) {
-    message = canStart ? 'Sign-in ended without replacing the current login.' : 'Sign-in is no longer pending. Check the provider tab for the result.';
-    action = canStart ? 'start' : undefined;
+  } else if (state.kind === 'ended') {
+    if (!current) {
+      message = status.kind === 'checking' ? 'Checking sign-in status…' : 'Couldn’t check this sign-in. Check status again.';
+      action = status.kind === 'stale' ? 'check' : undefined;
+    } else {
+      message = canStart ? 'Sign-in ended without replacing the current login.' : 'Sign-in is no longer pending. Check the provider tab for the result.';
+      action = canStart ? 'start' : undefined;
+    }
   } else if (canStart) {
     action = 'start';
   }
@@ -237,7 +242,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       )}
       {(action === 'check' || (confirmed && state.opened)) && <button type="button" className="btn-secondary" onClick={event => {
         if (document.activeElement === event.currentTarget) stepMessage.current?.focus();
-        if (state.kind === 'failed' && canStart) setState({ kind: 'idle' });
+        if (state.kind === 'failed' && canStart) setState({ kind: 'ended' });
         refreshStatus();
       }}>Check sign-in status</button>}
       {action === 'start' && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => setState({ kind: 'confirming' })}
