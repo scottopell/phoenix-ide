@@ -266,7 +266,9 @@ rule ServerDiscovered {
         -- Desktop consent requests only its nonempty configured scope set.
         -- Exchange, refresh and restore require exactly that set. Omitted scope
         -- inherits the requested set on exchange and the prior set on refresh.
-        -- A grant without a refresh token needs explicit sign-in after expiry.
+        -- Exchange and refresh require a positive, representable lifetime.
+        -- An initial grant without a refresh token needs explicit sign-in after
+        -- expiry; omission during refresh retains the prior refresh token.
         -- A stored nonsecret grant binding includes current slot config and
         -- sidecar revision. Gmail Desktop grants are excluded from broker and
         -- Ember eligibility and do not qualify or activate tools.

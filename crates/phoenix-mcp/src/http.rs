@@ -116,7 +116,9 @@ impl BearerPolicy {
             {
                 Ok(Self::GmailDesktop(binding))
             }
-            _ => Err("Gmail Desktop OAuth is unavailable for this endpoint".into()),
+            GmailDesktopMode::Bound(_) | GmailDesktopMode::Unavailable => {
+                Err("Gmail Desktop OAuth is unavailable for this endpoint".into())
+            }
         }
     }
 

@@ -937,24 +937,28 @@ set. It SHALL NOT add scopes from discovery, challenges, or previous grants.
 A new, refreshed, or restored Desktop grant SHALL contain the configured required
 scopes and no scopes outside that set. If an initial response omits `scope`, the
 requested set applies; if a refresh response omits it, the previous granted set
-applies. A successful response without `refresh_token` grants access only until
-its access token expires; afterward, recovery requires explicit sign-in.
+applies. Desktop code exchange and refresh responses SHALL specify a positive
+integer `expires_in` that yields a representable expiration time. An initial
+grant without `refresh_token` permits access only until expiry, after which
+recovery requires explicit sign-in. A refresh that omits `refresh_token` retains
+the previous refresh token.
 
 When and only when this opt-in is present, THE SYSTEM SHALL read the fixed sibling
 file `gmail-desktop-client.json` beside the resolved protected user `config.toml`.
 The config location SHALL use the runtime's native user-config resolver: use
 an absolute `XDG_CONFIG_HOME`, use the user's home configuration root if it is
 unset or empty, and reject a nonempty relative value. The file SHALL be a JSON object
-with an `installed` object containing `client_id` and `client_secret`; the
-installed `client_id` SHALL exactly equal the configured `oauth.clientId`. No
-inline secret, environment-variable secret, or operator-selected sidecar path
-is part of this contract. Without the opt-in, Phoenix SHALL NOT read the sidecar.
+with exactly one `installed` object and exactly one `client_id` and
+`client_secret` in that object. The installed `client_id` SHALL exactly equal
+the configured `oauth.clientId`. The system SHALL NOT accept inline secrets,
+environment-variable secrets, or operator-selected sidecar paths for this opt-in.
+Without the opt-in, Phoenix SHALL NOT read the sidecar.
 
 The config and sidecar SHALL be singly linked regular files owned by the
 effective user with mode `0600` or `0400`, with no symbolic-link path component
-or unsafe ancestry. On macOS both files SHALL have no extended ACL. Each checked
-ancestor SHALL be root- or effective-user-owned, not writable by group or other,
-and its ACL must be assessable. An ancestor ACL may allow or deny directory
+or unsafe ancestry. Each ancestor directory SHALL be root- or effective-user-owned
+and not writable by group or other. On macOS both files SHALL have no extended ACL
+and every ancestor's ACL SHALL be assessable. An ancestor ACL may allow or deny directory
 list, search, attribute/security reads, and synchronization, and may deny delete.
 No other rights or inheritance/propagation flags are accepted. A missing,
 malformed, mismatched, or unsafe sidecar

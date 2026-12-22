@@ -3704,9 +3704,17 @@ impl McpClientManager {
                 OAuthCancellation::ReadyAttemptEnded if flow.ready_reauthorization.is_some() => {
                     "Ready MCP sign-in did not complete."
                 }
-                OAuthCancellation::ReadyAttemptEnded => return Err(OAuthCallbackError::StateMismatch),
-                OAuthCancellation::ListenerExpired if flow.ready_reauthorization.as_ref()
-                    .is_some_and(reauthorize::ReadyReauthorization::is_claimed) => return Ok(()),
+                OAuthCancellation::ReadyAttemptEnded => {
+                    return Err(OAuthCallbackError::StateMismatch);
+                }
+                OAuthCancellation::ListenerExpired
+                    if flow
+                        .ready_reauthorization
+                        .as_ref()
+                        .is_some_and(reauthorize::ReadyReauthorization::is_claimed) =>
+                {
+                    return Ok(());
+                }
                 OAuthCancellation::ListenerExpired => {
                     "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in."
                 }
@@ -7879,8 +7887,9 @@ fn gmail_desktop_binding(
     config: &McpServerConfig,
     revision: [u8; 32],
 ) -> Option<GmailDesktopBinding> {
-    let (id, callback, scopes) = configured_gmail_desktop(config)?;
     use sha2::{Digest, Sha256};
+
+    let (id, callback, scopes) = configured_gmail_desktop(config)?;
     let mut hash = Sha256::new();
     hash.update(b"phoenix-gmail-desktop-grant-v1");
     hash.update(revision);

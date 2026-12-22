@@ -1222,9 +1222,15 @@ impl std::fmt::Display for OAuthCallbackError {
             Self::Reconnect => {
                 "The OAuth grant was saved, but Phoenix could not restart the MCP connection."
             }
-            Self::ReadyHandshake => "Phoenix could not connect privately with the replacement OAuth grant.",
-            Self::ReadyReconnect => "The new MCP login was saved, but the connection is not ready. Phoenix will reconnect using the new login.",
-            Self::ReadyOutcomeUnknown => "Phoenix could not confirm the outcome of the replacement. Check MCP Connections before trying again.",
+            Self::ReadyHandshake => {
+                "Phoenix could not connect privately with the replacement OAuth grant."
+            }
+            Self::ReadyReconnect => {
+                "The new MCP login was saved, but the connection is not ready. Phoenix will reconnect using the new login."
+            }
+            Self::ReadyOutcomeUnknown => {
+                "Phoenix could not confirm the outcome of the replacement. Check MCP Connections before trying again."
+            }
         };
         f.write_str(detail)
     }
@@ -1339,6 +1345,7 @@ async fn send_token_grant(
 
 async fn refresh_token_response(
     response: reqwest::Response,
+    policy: TokenExpiryPolicy,
 ) -> Result<TokenResponse, OAuthRequestError> {
     let status = response.status();
     if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
@@ -1366,10 +1373,18 @@ async fn refresh_token_response(
     let body = response.bytes().await.map_err(|_| {
         OAuthRequestError::Transport("token response body could not be read".into())
     })?;
-    decode_token_grant(&body).map_err(|detail| OAuthRequestError::Permanent(detail.into()))
+    decode_token_grant(&body, policy).map_err(|detail| OAuthRequestError::Permanent(detail.into()))
 }
 
-fn decode_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str> {
+enum TokenExpiryPolicy {
+    Ordinary,
+    ExplicitPositive,
+}
+
+fn decode_token_grant(
+    body: &[u8],
+    policy: TokenExpiryPolicy,
+) -> Result<TokenResponse, &'static str> {
     let doc: Value =
         serde_json::from_slice(body).map_err(|_| "token endpoint returned invalid JSON")?;
     let access_token = doc
@@ -1387,10 +1402,13 @@ fn decode_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str> {
         Some(_) => {}
         None => tracing::debug!("token response omitted token_type; assuming Bearer"),
     }
-    let lifetime = doc
-        .get("expires_in")
-        .and_then(Value::as_i64)
-        .unwrap_or(NO_EXPIRY_LIFETIME_SECS);
+    let expiry = doc.get("expires_in").and_then(Value::as_i64);
+    let lifetime = match policy {
+        TokenExpiryPolicy::Ordinary => expiry.unwrap_or(NO_EXPIRY_LIFETIME_SECS),
+        TokenExpiryPolicy::ExplicitPositive => expiry
+            .filter(|&lifetime| lifetime > 0)
+            .ok_or("token response requires a positive integer expires_in")?,
+    };
     let expires_at = now_unix()
         .checked_add(lifetime)
         .ok_or("token response expiry is out of range")?;
@@ -1441,11 +1459,12 @@ pub(super) async fn exchange_code(
     )
     .await
     .map_err(|_| OAuthCallbackError::Transport)?;
-    callback_token_response(response).await
+    callback_token_response(response, TokenExpiryPolicy::Ordinary).await
 }
 
 async fn callback_token_response(
     response: reqwest::Response,
+    policy: TokenExpiryPolicy,
 ) -> Result<TokenResponse, OAuthCallbackError> {
     let status = response.status();
     if !status.is_success() {
@@ -1470,7 +1489,7 @@ async fn callback_token_response(
         .bytes()
         .await
         .map_err(|_| OAuthCallbackError::Transport)?;
-    decode_token_grant(&body).map_err(|_| OAuthCallbackError::InvalidTokenResponse)
+    decode_token_grant(&body, policy).map_err(|_| OAuthCallbackError::InvalidTokenResponse)
 }
 
 /// Exchange a Gmail Desktop authorization code with the fixed first-party
@@ -1669,7 +1688,7 @@ async fn gmail_desktop_code_request(
         .send()
         .await
         .map_err(|_| OAuthCallbackError::Transport)?;
-    callback_token_response(response).await
+    callback_token_response(response, TokenExpiryPolicy::ExplicitPositive).await
 }
 
 async fn gmail_desktop_refresh_request(
@@ -1691,7 +1710,7 @@ async fn gmail_desktop_refresh_request(
         .send()
         .await
         .map_err(OAuthRequestError::request)?;
-    refresh_token_response(response).await
+    refresh_token_response(response, TokenExpiryPolicy::ExplicitPositive).await
 }
 
 /// Exchange a refresh token for a new access token (REQ-MCP-012), with the
@@ -1718,12 +1737,24 @@ pub async fn refresh_grant(
     )
     .await
     .map_err(OAuthRequestError::request)?;
-    refresh_token_response(response).await
+    refresh_token_response(response, TokenExpiryPolicy::Ordinary).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_token_grants_keep_the_missing_expiry_fallback() {
+        let before = now_unix();
+        let response =
+            decode_token_grant(br#"{"access_token":"access"}"#, TokenExpiryPolicy::Ordinary)
+                .expect("ordinary grants allow an omitted expires_in");
+        assert!(
+            (before + NO_EXPIRY_LIFETIME_SECS..=now_unix() + NO_EXPIRY_LIFETIME_SECS)
+                .contains(&response.expires_at)
+        );
+    }
 
     #[test]
     fn gmail_desktop_discovery_accepts_only_the_pinned_google_identifiers() {

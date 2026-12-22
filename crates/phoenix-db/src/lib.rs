@@ -20260,35 +20260,15 @@ mod tests {
         db.upsert_mcp_oauth_registration(&registration)
             .await
             .unwrap();
-        let desktop = McpOAuthTokenWrite {
-            gmail_desktop_binding: Some(GmailDesktopBinding::from_bytes([0x5a; 32])),
-            ..new.clone()
-        };
-        assert!(!db
-            .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &desktop, 1)
-            .await
-            .unwrap());
-        assert_eq!(
-            db.get_mcp_oauth_token("ready")
-                .await
-                .unwrap()
-                .unwrap()
-                .grant_id,
-            predecessor
-        );
-        let mut enlarged = new.clone();
-        enlarged.scopes.push_str(" another");
-        assert!(!db
-            .replace_legacy_mcp_oauth_token(
-                predecessor,
-                &ceiling,
-                &registration,
-                next,
-                &enlarged,
-                1
-            )
-            .await
-            .unwrap());
+        assert_rejects_invalid_ready_oauth_replacements(
+            &db,
+            predecessor,
+            &ceiling,
+            &registration,
+            next,
+            &new,
+        )
+        .await;
         db.disable_mcp_server("ready").await.unwrap();
         assert!(!db
             .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &new, 1)
@@ -20331,6 +20311,38 @@ mod tests {
         let saved = db.get_mcp_oauth_token("ready").await.unwrap().unwrap();
         assert_eq!(saved.grant_id, next);
         assert!(saved.token == new);
+    }
+
+    async fn assert_rejects_invalid_ready_oauth_replacements(
+        db: &Database,
+        predecessor: McpOAuthGrantId,
+        ceiling: &[String],
+        registration: &McpOAuthRegistrationRow,
+        next: McpOAuthGrantId,
+        new: &McpOAuthTokenWrite,
+    ) {
+        let mut enlarged = new.clone();
+        enlarged.scopes.push_str(" another");
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(predecessor, ceiling, registration, next, &enlarged, 1)
+            .await
+            .unwrap());
+        let desktop = McpOAuthTokenWrite {
+            gmail_desktop_binding: Some(GmailDesktopBinding::from_bytes([0x5a; 32])),
+            ..new.clone()
+        };
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(predecessor, ceiling, registration, next, &desktop, 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_mcp_oauth_token(&desktop.server_name)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            predecessor
+        );
     }
 
     #[tokio::test]

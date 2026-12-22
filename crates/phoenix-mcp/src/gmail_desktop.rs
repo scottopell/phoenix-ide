@@ -1,6 +1,8 @@
 //! Fixed-source loader for the locally installed Gmail Desktop MCP OAuth client.
 
-use serde_json::Value;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
@@ -59,6 +61,39 @@ impl Credential {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstalledClientFile {
+    #[serde(deserialize_with = "deserialize_object")]
+    installed: InstalledClient,
+}
+
+#[derive(Deserialize)]
+struct InstalledClient {
+    client_id: String,
+    client_secret: Option<String>,
+}
+
+fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+}
+
 pub(super) fn read(
     config_path: &Path,
     admit: impl FnOnce(&str) -> Result<Option<String>, String>,
@@ -67,24 +102,15 @@ pub(super) fn read(
         return Ok(None);
     };
     let bytes = read_private_file(&file, &metadata, MAX_CLIENT)?;
-    let json: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "Gmail Desktop client JSON is invalid")?;
-    let root = json
-        .as_object()
-        .ok_or("Gmail Desktop client JSON must be an object")?;
-    if root.len() != 1 || root.contains_key("web") || !root.contains_key("installed") {
-        return Err("Gmail Desktop client JSON must contain exactly one installed client".into());
-    }
-    let installed = root["installed"]
-        .as_object()
-        .ok_or("installed client must be an object")?;
-    let client_id = installed
-        .get("client_id")
-        .and_then(Value::as_str)
-        .ok_or("installed client is missing client_id")?;
-    let client_secret = installed
-        .get("client_secret")
-        .and_then(Value::as_str)
+    let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+    let client: InstalledClientFile = deserialize_object(&mut deserializer)
+        .and_then(|client| deserializer.end().map(|()| client))
+        .map_err(|_| "Gmail Desktop client JSON is invalid")?;
+    let client_id = client.installed.client_id.as_str();
+    let client_secret = client
+        .installed
+        .client_secret
+        .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or("installed client is missing client_secret")?;
     if client_id != explicit_id {
@@ -218,21 +244,22 @@ fn open_parent(path: &Path) -> Result<(OwnedFd, Vec<u8>), String> {
     if leaf.contains(&0) {
         return Err("invalid config file name".into());
     }
+    #[cfg(target_os = "macos")]
+    let directory_open = libc::O_SEARCH;
+    #[cfg(not(target_os = "macos"))]
+    let directory_open = libc::O_RDONLY | libc::O_DIRECTORY;
     let root = std::ffi::CString::new("/").unwrap();
     let fd = unsafe {
         libc::open(
             root.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            directory_open | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         )
     };
     if fd < 0 {
         return Err("cannot open filesystem root".into());
     }
     let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
-    #[cfg(target_os = "macos")]
-    let directory_open = libc::O_SEARCH;
-    #[cfg(not(target_os = "macos"))]
-    let directory_open = libc::O_RDONLY | libc::O_DIRECTORY;
+    validate_directory(dir.as_raw_fd())?;
     for component in path
         .parent()
         .ok_or("Gmail Desktop config path has no parent")?
@@ -241,7 +268,9 @@ fn open_parent(path: &Path) -> Result<(OwnedFd, Vec<u8>), String> {
         let segment = match component {
             Component::RootDir | Component::CurDir => continue,
             Component::Normal(s) => s.as_bytes(),
-            _ => return Err("invalid config path component".into()),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err("invalid config path component".into());
+            }
         };
         let c = std::ffi::CString::new(segment).map_err(|_| "invalid config path component")?;
         let next = unsafe {
@@ -258,20 +287,25 @@ fn open_parent(path: &Path) -> Result<(OwnedFd, Vec<u8>), String> {
             ));
         }
         let candidate = unsafe { OwnedFd::from_raw_fd(next) };
-        #[cfg(target_os = "macos")]
-        let st = macos_acl::protected_stat(candidate.as_raw_fd(), macos_acl::Kind::Ancestor)?;
-        #[cfg(not(target_os = "macos"))]
-        let st = plain_stat(candidate.as_raw_fd())?;
-        let uid = unsafe { libc::geteuid() };
-        if st.st_mode & libc::S_IFMT != libc::S_IFDIR
-            || (st.st_uid != uid && st.st_uid != 0)
-            || st.st_mode & 0o022 != 0
-        {
-            return Err("Gmail Desktop config has an unsafe ancestor directory".into());
-        }
+        validate_directory(candidate.as_raw_fd())?;
         dir = candidate;
     }
     Ok((dir, leaf))
+}
+
+fn validate_directory(fd: libc::c_int) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let st = macos_acl::protected_stat(fd, macos_acl::Kind::Ancestor)?;
+    #[cfg(not(target_os = "macos"))]
+    let st = plain_stat(fd)?;
+    let uid = unsafe { libc::geteuid() };
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || (st.st_uid != uid && st.st_uid != 0)
+        || st.st_mode & 0o022 != 0
+    {
+        return Err("Gmail Desktop config has an unsafe ancestor directory".into());
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -287,24 +321,8 @@ fn plain_stat(fd: libc::c_int) -> Result<libc::stat, String> {
 pub(crate) mod tests;
 
 #[cfg(test)]
-fn protected_test_dir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-
-    // Darwin's per-user temp directory can have protected ancestry even when Home has an ACL.
-    // Linux commonly puts temp files under world-writable /tmp; use the checkout there.
-    #[cfg(target_os = "macos")]
-    let root = std::env::temp_dir();
-    #[cfg(not(target_os = "macos"))]
-    let root = std::env::current_dir().unwrap();
-
-    tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(root.canonicalize().unwrap())
-        .expect("create synthetic credentials under a protected temp root")
-}
-
-#[cfg(test)]
 mod file_tests {
+    use super::tests::protected_test_dir;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -375,6 +393,46 @@ mod file_tests {
             assert!(read(&p, |_| Ok(Some("abc".into()))).is_err());
         }
     }
+    #[test]
+    fn sidecar_requires_unambiguous_installed_object() {
+        let d = fixture();
+        let config = d.path().join("config.toml");
+        for json in [
+            r#"[{"client_id":"abc","client_secret":"s"}]"#,
+            r#"{"installed":["abc","s"]}"#,
+            r#"{"installed":{"client_id":"abc","client_secret":"s"}} {}"#,
+            r#"{"installed":{"client_id":"abc","client_secret":"s"},"installed":{"client_id":"abc","client_secret":"other"}}"#,
+            r#"{"installed":{"client_id":"abc","client_id":"abc","client_secret":"s"}}"#,
+            r#"{"installed":{"client_id":"abc","client_secret":"s","client_secret":"other"}}"#,
+            r#"{"installed":{"client_id":"abc","client_secret":"s"},"other":{}}"#,
+        ] {
+            let sidecar = d.path().join("gmail-desktop-client.json");
+            std::fs::write(&sidecar, json).unwrap();
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(read(&config, |_| Ok(Some("abc".into()))).is_err());
+        }
+    }
+
+    #[test]
+    fn sidecar_accepts_unused_installed_metadata() {
+        let d = fixture();
+        let config = d.path().join("config.toml");
+        let sidecar = d.path().join("gmail-desktop-client.json");
+        std::fs::write(
+            &sidecar,
+            r#"{"installed":{"client_id":"abc","client_secret":"secret","auth_uri":"ignored","metadata":{"key":"value"}}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read(&config, |_| Ok(Some("abc".into())))
+                .unwrap()
+                .unwrap()
+                .secret(),
+            "secret"
+        );
+    }
+
     #[test]
     fn rejects_non_private_file() {
         let d = fixture();
