@@ -100,6 +100,7 @@ function renderStateBar({
   turnRetryContext,
   onOpenFiles,
   terminalLauncher,
+  workspaceAction,
   availableModels,
   onUpgradeModel,
   conversationExtension,
@@ -120,6 +121,7 @@ function renderStateBar({
   firstByteRequestId?: string | null;
   turnRetryContext?: ComponentProps<typeof StateBar>['turnRetryContext'];
   onOpenFiles?: ComponentProps<typeof StateBar>['onOpenFiles'];
+  workspaceAction?: ComponentProps<typeof StateBar>['workspaceAction'];
   terminalLauncher?: ComponentProps<typeof StateBar>['terminalLauncher'];
   availableModels?: ComponentProps<typeof StateBar>['availableModels'];
   onUpgradeModel?: ComponentProps<typeof StateBar>['onUpgradeModel'];
@@ -141,6 +143,9 @@ function renderStateBar({
   }
   if (onOpenFiles !== undefined) {
     props.onOpenFiles = onOpenFiles;
+  }
+  if (workspaceAction !== undefined) {
+    props.workspaceAction = workspaceAction;
   }
   if (terminalLauncher !== undefined) {
     props.terminalLauncher = terminalLauncher;
@@ -184,6 +189,20 @@ function renderStateBar({
     </MemoryRouter>,
   );
 }
+
+it.each([false, true])('mounts the workspace action in expanded details (compact: %s)', compact => {
+  setMobileViewport(compact);
+  renderStateBar({ workspaceAction: <button type="button">Show in Finder</button> });
+  const name = 'Show in Finder';
+  expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+  const toggle = (expanded: boolean) => compact
+    ? screen.getAllByRole('button', { name: expanded ? /collapse status bar/i : /expand status bar/i })[0]!
+    : screen.getByRole('button', { name: 'Details' });
+  fireEvent.click(toggle(false));
+  expect(screen.getByRole('button', { name })).toBeVisible();
+  fireEvent.click(toggle(true));
+  expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+});
 
 describe('StateBar conversation extension', () => {
   it('shows a display name without mutating the persisted conversation slug', () => {
