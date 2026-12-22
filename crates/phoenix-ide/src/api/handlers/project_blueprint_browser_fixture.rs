@@ -4191,6 +4191,30 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(absent_private.status(), StatusCode::NOT_FOUND);
+    let anonymous_private = production_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(&private_path)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anonymous_private.status(), StatusCode::UNAUTHORIZED);
+    let unauthenticated_peer = production_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/federation/peer/query-database")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated_peer.status(), StatusCode::UNAUTHORIZED);
     let absent = production_router
         .oneshot(
             axum::http::Request::builder()
