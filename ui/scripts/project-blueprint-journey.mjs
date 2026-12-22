@@ -437,9 +437,8 @@ try {
   assert.notEqual(exchangeRequestId, first.published.requestId);
   await assertPendingMember(staleMemberView, 1);
 
-  async function readInitialExchange(tab, deliveredRequestId, { exactlyTwoMessages = true } = {}) {
+  async function readInitialExchange(tab, deliveredRequestId, { exactlyTwoMessages = true, objective = '[[scenario:plain_text]] [[ttft:0]] Project member' } = {}) {
     const transcript = tab.getByTestId('product-conversation-transcript');
-    const objective = '[[scenario:plain_text]] [[ttft:0]] Project member';
     const sent = transcript.locator('.message.user[data-sequence-id]').filter({
       has: tab.getByText(objective, { exact: true }),
     });
@@ -1247,15 +1246,88 @@ try {
     assert.ok(![liveRuntimeId, first.runtimeId, second.runtimeId].includes(directRuntimeId),
       'the direct member has its own runtime');
     const { messages: directHistoryBeforeReopen } = await readRuntimeState(afterRetry, directRuntimeId);
+
+    const privateObjective = 'Project member: explain this saved workspace.';
+    const privateView = await openRetainedProject([livePublished, directPublished]);
+    const privateRegion = memberRegion(privateView);
+    await privateRegion.getByRole('radio', { name: 'Use this checkout', exact: true }).check();
+    await privateRegion.getByLabel('First objective (private qualification)').fill(privateObjective);
+    let privateLostAcceptance;
+    let privateInterceptionError;
+    const losePrivateResponse = async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      try {
+        const response = await route.fetch({ maxRedirects: 0, timeout: 180000 });
+        if (response.status() === 202) privateLostAcceptance = await response.json();
+      } catch (error) {
+        privateInterceptionError = error;
+      } finally {
+        await route.abort('failed');
+      }
+    };
+    await privateView.route(memberURL, losePrivateResponse);
+    await privateRegion.getByRole('button', { name: 'Request Project member', exact: true }).click();
+    await privateRegion.getByRole('alert').filter({ hasText: /uncertain/i }).waitFor({ timeout: 210000 });
+    await privateView.unroute(memberURL, losePrivateResponse);
+    assert.equal(privateInterceptionError, undefined, 'the private acceptance interception succeeded');
+    assert.equal(privateLostAcceptance?.status, 'published', 'the manager completed before its response was lost');
+    await privateView.goto('/new');
+    await privateView.goto(liveURL);
+    const restoredObjective = privateRegion.getByLabel('First objective (private qualification)');
+    await restoredObjective.waitFor();
+    assert.equal(await restoredObjective.inputValue(), privateObjective, 'same-tab reentry restores the uncertain objective');
+    assert.ok(await restoredObjective.isDisabled(), 'the uncertain objective cannot be changed');
+    const [privateResponse] = await Promise.all([
+      privateView.waitForResponse(response => matches(response, 'POST', liveMemberPath), { timeout: 180000 }),
+      privateRegion.getByRole('button', { name: 'Request Project member', exact: true }).click(),
+    ]);
+    assert.equal(privateResponse.status(), 202, 'the saved Project objective is retried through the private manager');
+    const privatePublished = await privateResponse.json();
+    assert.deepEqual(privatePublished, privateLostAcceptance, 'the UI retry retains the accepted identity');
+    assert.deepEqual(retainedPosts.slice(-2), [privateResponse.request().postDataJSON(), privateResponse.request().postDataJSON()],
+      'lost response and UI retry use the same request, workspace, and objective');
+    assert.equal(privatePublished.status, 'published');
+    assert.deepEqual(privateResponse.request().postDataJSON(), {
+      requestId: privatePublished.requestId, workspace: 'use_this_checkout', objective: privateObjective,
+    });
+    const privateLink = await publishedLink(privateRegion, privatePublished);
+    const [privateSnapshotResponse] = await Promise.all([
+      privateView.waitForResponse(response => matches(response, 'POST', snapshotPath)),
+      privateLink.click(),
+    ]);
+    assert.equal(privateSnapshotResponse.status(), 200);
+    const privateSnapshot = await privateSnapshotResponse.json();
+    assert.equal(privateSnapshot.product_conversation_id, privatePublished.id);
+    const privateRuntimeId = privateSnapshot.writable_transcript_row_id;
+    assert.ok(privateRuntimeId && ![liveRuntimeId, directRuntimeId].includes(privateRuntimeId));
+    const privateExchange = await readInitialExchange(privateView, privatePublished.requestId, { objective: privateObjective });
+    const privateBeforeReopen = await readRuntimeState(privateView, privateRuntimeId);
+    assert.equal(privateBeforeReopen.privateManagerHandle, true, 'the server manager owns the private runtime');
+    async function replayPrivateMember(tab) {
+      return tab.evaluate(async ({ path, requestId, objective }) => {
+        const response = await fetch(path, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestId, workspace: 'use_this_checkout', objective }),
+        });
+        return { status: response.status, body: await response.json() };
+      }, { path: liveMemberPath, requestId: privatePublished.requestId, objective: privateObjective });
+    }
+    const replayBeforeReopen = await replayPrivateMember(privateView);
+    assert.equal(replayBeforeReopen.status, 202);
+    assert.deepEqual(replayBeforeReopen.body, privatePublished, 'same-request replay retains the published identity');
+    assert.deepEqual((await readRuntimeState(privateView, privateRuntimeId)).messages, privateBeforeReopen.messages,
+      'same-request replay does not duplicate the exchange');
+    const privateRoute = new URL(privateView.url()).pathname;
     const directCreationPostsAtCut = [...memberCreationPosts];
     await Promise.all(context.pages().map(tab => tab.close()));
     await pauseForServerReopen({
       phase: 'direct-published', requestId: direct.requestId, memberId: direct.id, runtimeId: directRuntimeId,
+      privateRequestId: privatePublished.requestId, privateMemberId: privatePublished.id, privateRuntimeId,
     });
     if (!await ownerAuthenticated()) await loginOwner();
     assert.ok(await ownerAuthenticated(), 'authenticated owner session is required after direct publication reopen');
 
-    const retainedMembers = [livePublished, directPublished];
+    const retainedMembers = [livePublished, directPublished, privatePublished];
     const managedView = await openRetainedProject(retainedMembers);
     const managedLink = await publishedLink(memberRegion(managedView), livePublished);
     const managedAfter = await openPublishedInitialExchange(managedView, managedLink, {
@@ -1275,6 +1347,18 @@ try {
     assert.ok(isDeepStrictEqual((await readRuntimeState(directReopened, directRuntimeId)).messages, directHistoryBeforeReopen),
       'the direct member preserves its exact persisted history after server reopen');
     await directReopened.close();
+    const privateReopened = await openCanonicalMember({ published: privatePublished, runtimeId: privateRuntimeId }, privateRoute);
+    assert.deepEqual(await readInitialExchange(privateReopened, privatePublished.requestId, { objective: privateObjective }), privateExchange,
+      'the manager exchange is identical after server reopen');
+    const privateAfterReopen = await readRuntimeState(privateReopened, privateRuntimeId);
+    assert.deepEqual(privateAfterReopen.messages, privateBeforeReopen.messages, 'the manager exchange history is persisted');
+    assert.equal(privateAfterReopen.privateManagerHandle, false, 'reopen does not silently start a new private runtime');
+    const replayAfterReopen = await replayPrivateMember(privateReopened);
+    assert.equal(replayAfterReopen.status, 202);
+    assert.deepEqual(replayAfterReopen.body, privatePublished, 'settled replay after reopen retains the same member');
+    assert.deepEqual((await readRuntimeState(privateReopened, privateRuntimeId)).messages, privateBeforeReopen.messages,
+      'settled replay after reopen does not duplicate the exchange');
+    await privateReopened.close();
     const sharedPatch = {
       runtimeId: liveRuntimeId,
       path: '1-shared/qualification-runtime-patch',
@@ -1306,7 +1390,7 @@ try {
     await freshDirect.close();
     assert.ok(isDeepStrictEqual(memberCreationPosts, directCreationPostsAtCut),
       'server reopen, shared patch, and readback did not resubmit creation');
-    assert.equal(retainedPosts.length, 7, 'retained member reopen and readback did not resubmit creation');
+    assert.equal(retainedPosts.length, 11, 'only the UI retry and two explicit private replays resubmitted creation');
     directReceipt = { directRequestId: direct.requestId, directMemberId: direct.id, directRuntimeId };
   }
   assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');
