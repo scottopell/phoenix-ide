@@ -56,13 +56,14 @@ pub struct LoopbackRegistration {
 }
 
 pub use phoenix_core::mcp_oauth_grant::{
-    McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
+    GmailDesktopBinding, McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
 };
 
 /// OAuth credentials for one MCP server, audience-bound to `resource`.
 /// `expires_at` is Unix seconds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthTokenWrite {
+    pub gmail_desktop_binding: Option<GmailDesktopBinding>,
     pub server_name: String,
     pub refresh_target: Option<McpOAuthRefreshTarget>,
     pub loopback_registration_id: Option<i64>,
@@ -233,7 +234,8 @@ impl OAuthStore for MemoryOAuthStore {
         let Some(record) = tokens.get(server_name) else {
             return Ok(None);
         };
-        if record.token.resource != resource
+        if record.token.gmail_desktop_binding.is_some()
+            || record.token.resource != resource
             || (record.is_expired() && record.token.refresh_token.is_none())
         {
             return Ok(None);
@@ -292,6 +294,8 @@ impl OAuthStore for MemoryOAuthStore {
                 .all(|scope| expected_scopes.contains(scope))
             || old.token.refresh_target.is_some()
             || token.refresh_target.is_none()
+            || old.token.gmail_desktop_binding.is_some()
+            || token.gmail_desktop_binding.is_some()
             || old.token.scopes != expected_scopes
             || expected_scopes.is_empty()
             || (old.is_expired() && old.token.refresh_token.is_none())
@@ -317,6 +321,9 @@ impl OAuthStore for MemoryOAuthStore {
         if current.grant_id != predecessor
             || current.token.resource != token.resource
             || current.token.loopback_registration_id != token.loopback_registration_id
+            || current.token.gmail_desktop_binding != token.gmail_desktop_binding
+            || (token.gmail_desktop_binding.is_some()
+                && current.token.refresh_target != token.refresh_target)
         {
             return Ok(false);
         }
@@ -1428,6 +1435,12 @@ pub(super) async fn exchange_code(
     )
     .await
     .map_err(|_| OAuthCallbackError::Transport)?;
+    callback_token_response(response).await
+}
+
+async fn callback_token_response(
+    response: reqwest::Response,
+) -> Result<TokenResponse, OAuthCallbackError> {
     let status = response.status();
     if !status.is_success() {
         let (class, code) = if status.is_redirection() {
@@ -1452,6 +1465,192 @@ pub(super) async fn exchange_code(
         .await
         .map_err(|_| OAuthCallbackError::Transport)?;
     decode_token_grant(&body).map_err(|_| OAuthCallbackError::InvalidTokenResponse)
+}
+
+/// Exchange a Gmail Desktop authorization code with the fixed first-party
+/// token endpoint. This grant always uses `client_secret_post`; its client
+/// secret is never sent in an Authorization header.
+pub(super) async fn exchange_gmail_desktop_code(
+    client_id: &str,
+    secret: &str,
+    redirect_uri: &str,
+    code: &str,
+    verifier: &str,
+) -> Result<TokenResponse, OAuthCallbackError> {
+    gmail_desktop_code_request(
+        gmail_desktop_token_client().map_err(|_| OAuthCallbackError::Transport)?,
+        &gmail_desktop_token_endpoint(),
+        client_id,
+        secret,
+        redirect_uri,
+        code,
+        verifier,
+    )
+    .await
+}
+
+/// Refresh a Gmail Desktop grant at its fixed first-party token endpoint.
+pub(super) async fn refresh_gmail_desktop_grant(
+    client_id: &str,
+    secret: &str,
+    refresh_token: &str,
+) -> Result<TokenResponse, OAuthRequestError> {
+    gmail_desktop_refresh_request(
+        gmail_desktop_token_client()?,
+        &gmail_desktop_token_endpoint(),
+        client_id,
+        secret,
+        refresh_token,
+    )
+    .await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT: String;
+}
+
+#[cfg(not(test))]
+fn gmail_desktop_token_endpoint() -> String {
+    super::gmail_desktop::TOKEN_ENDPOINT.to_owned()
+}
+
+#[cfg(test)]
+fn gmail_desktop_token_endpoint() -> String {
+    GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .try_with(Clone::clone)
+        .expect("Gmail Desktop token tests must provide a synthetic endpoint")
+}
+
+pub(super) async fn fetch_gmail_desktop_resource_metadata(
+    client: &reqwest::Client,
+    challenge: &HashMap<String, String>,
+) -> Result<ProtectedResourceMetadata, OAuthRequestError> {
+    let candidates = prm_well_known_candidates(super::gmail_desktop::RESOURCE);
+    let candidate = match challenge.get("resource_metadata") {
+        Some(url) if candidates.contains(url) => url,
+        None => candidates.first().ok_or_else(desktop_metadata_mismatch)?,
+        Some(_) => return Err(desktop_metadata_mismatch()),
+    };
+    let doc = fetch_json(client, candidate).await?;
+    parse_gmail_desktop_resource_metadata(&doc)
+}
+
+fn parse_gmail_desktop_resource_metadata(
+    doc: &Value,
+) -> Result<ProtectedResourceMetadata, OAuthRequestError> {
+    let authorization_servers = string_list(doc.get("authorization_servers"));
+    if doc.get("resource").and_then(Value::as_str) != Some(super::gmail_desktop::RESOURCE)
+        || !authorization_servers.iter().any(|server| {
+            server == super::gmail_desktop::ISSUER
+                || server == super::gmail_desktop::ADVERTISED_AUTHORIZATION_SERVER
+        })
+    {
+        return Err(desktop_metadata_mismatch());
+    }
+    Ok(ProtectedResourceMetadata {
+        authorization_servers,
+        scopes_supported: string_list(doc.get("scopes_supported")),
+    })
+}
+
+pub(super) async fn fetch_gmail_desktop_auth_metadata(
+    client: &reqwest::Client,
+) -> Result<AuthServerMetadata, OAuthRequestError> {
+    let doc = fetch_json(
+        client,
+        "https://accounts.google.com/.well-known/openid-configuration",
+    )
+    .await?;
+    parse_gmail_desktop_auth_metadata(&doc)
+}
+
+fn parse_gmail_desktop_auth_metadata(doc: &Value) -> Result<AuthServerMetadata, OAuthRequestError> {
+    use super::gmail_desktop as desktop;
+    if doc.get("issuer").and_then(Value::as_str) != Some(desktop::ISSUER)
+        || doc.get("authorization_endpoint").and_then(Value::as_str)
+            != Some(desktop::AUTHORIZATION_ENDPOINT)
+        || doc.get("token_endpoint").and_then(Value::as_str) != Some(desktop::TOKEN_ENDPOINT)
+        || !string_list(doc.get("code_challenge_methods_supported"))
+            .iter()
+            .any(|m| m == "S256")
+    {
+        return Err(desktop_metadata_mismatch());
+    }
+    Ok(AuthServerMetadata {
+        issuer: desktop::ISSUER.into(),
+        authorization_endpoint: desktop::AUTHORIZATION_ENDPOINT.into(),
+        token_endpoint: desktop::TOKEN_ENDPOINT.into(),
+        registration_endpoint: None,
+        iss_parameter_supported: doc
+            .get("authorization_response_iss_parameter_supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn desktop_metadata_mismatch() -> OAuthRequestError {
+    OAuthRequestError::Permanent(
+        "Gmail Desktop authorization metadata does not match Google endpoints and PKCE".into(),
+    )
+}
+
+pub(super) fn gmail_desktop_token_client() -> Result<reqwest::Client, OAuthRequestError> {
+    reqwest::Client::builder()
+        .timeout(OAUTH_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| OAuthRequestError::Permanent("could not initialize OAuth HTTP client".into()))
+}
+
+async fn gmail_desktop_code_request(
+    client: reqwest::Client,
+    endpoint: &str,
+    client_id: &str,
+    secret: &str,
+    redirect_uri: &str,
+    code: &str,
+    verifier: &str,
+) -> Result<TokenResponse, OAuthCallbackError> {
+    let response = client
+        .post(endpoint)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("client_secret", secret),
+            ("redirect_uri", redirect_uri),
+            ("code", code),
+            ("code_verifier", verifier),
+            ("resource", super::gmail_desktop::RESOURCE),
+        ])
+        .send()
+        .await
+        .map_err(|_| OAuthCallbackError::Transport)?;
+    callback_token_response(response).await
+}
+
+async fn gmail_desktop_refresh_request(
+    client: reqwest::Client,
+    endpoint: &str,
+    client_id: &str,
+    secret: &str,
+    refresh_token: &str,
+) -> Result<TokenResponse, OAuthRequestError> {
+    let response = client
+        .post(endpoint)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("client_secret", secret),
+            ("refresh_token", refresh_token),
+            ("resource", super::gmail_desktop::RESOURCE),
+        ])
+        .send()
+        .await
+        .map_err(OAuthRequestError::request)?;
+    refresh_token_response(response).await
 }
 
 /// Exchange a refresh token for a new access token (REQ-MCP-012), with the
@@ -1484,6 +1683,328 @@ pub async fn refresh_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gmail_desktop_discovery_accepts_only_the_pinned_google_identifiers() {
+        use super::super::gmail_desktop as desktop;
+        for server in [desktop::ADVERTISED_AUTHORIZATION_SERVER, desktop::ISSUER] {
+            let doc = serde_json::json!({
+                "resource": desktop::RESOURCE,
+                "authorization_servers": [server],
+            });
+            assert!(parse_gmail_desktop_resource_metadata(&doc).is_ok());
+        }
+        for (resource, server) in [
+            (desktop::RESOURCE, "https://accounts.google.com/other"),
+            (desktop::RESOURCE, "https://accounts.google.com.example/"),
+            (
+                "https://gmailmcp.googleapis.com/mcp/v1self",
+                desktop::ADVERTISED_AUTHORIZATION_SERVER,
+            ),
+        ] {
+            let doc = serde_json::json!({"resource": resource, "authorization_servers": [server]});
+            assert!(parse_gmail_desktop_resource_metadata(&doc).is_err());
+        }
+    }
+
+    #[test]
+    fn gmail_desktop_authorize_url_requires_exact_metadata_and_s256() {
+        use super::super::gmail_desktop as desktop;
+        let doc = serde_json::json!({
+            "issuer": desktop::ISSUER,
+            "authorization_endpoint": desktop::AUTHORIZATION_ENDPOINT,
+            "token_endpoint": desktop::TOKEN_ENDPOINT,
+            "registration_endpoint": "https://example.invalid/register",
+            "code_challenge_methods_supported": ["S256"],
+        });
+        for (field, bad) in [
+            ("issuer", serde_json::json!("https://accounts.google.com/")),
+            (
+                "authorization_endpoint",
+                serde_json::json!("https://example.invalid/auth"),
+            ),
+            (
+                "token_endpoint",
+                serde_json::json!("https://example.invalid/token"),
+            ),
+            (
+                "code_challenge_methods_supported",
+                serde_json::json!(["plain"]),
+            ),
+        ] {
+            let mut changed = doc.clone();
+            changed[field] = bad;
+            assert!(
+                parse_gmail_desktop_auth_metadata(&changed).is_err(),
+                "accepted {field}"
+            );
+        }
+        let metadata = parse_gmail_desktop_auth_metadata(&doc).unwrap();
+        assert!(metadata.registration_endpoint.is_none());
+        let callback = "http://127.0.0.1:43123/chosen-callback";
+        let url = build_authorization_url(
+            &metadata,
+            &OAuthRegistrationRecord {
+                client_id: "fixture-client".into(),
+                auth_server: desktop::ISSUER.into(),
+                client_secret: None,
+                token_endpoint_auth_method: "client_secret_post".into(),
+                redirect_uri: None,
+            },
+            callback,
+            "state",
+            "challenge",
+            desktop::RESOURCE,
+            &["fixture.scope".into()],
+        )
+        .unwrap();
+        let url = reqwest::Url::parse(&url).unwrap();
+        assert_eq!(
+            url.as_str().split_once('?').unwrap().0,
+            desktop::AUTHORIZATION_ENDPOINT
+        );
+        assert_eq!(
+            url.query_pairs().into_owned().collect::<HashMap<_, _>>(),
+            [
+                ("client_id", "fixture-client"),
+                ("redirect_uri", callback),
+                ("response_type", "code"),
+                ("state", "state"),
+                ("code_challenge", "challenge"),
+                ("code_challenge_method", "S256"),
+                ("resource", desktop::RESOURCE),
+                ("scope", "fixture.scope"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+        );
+    }
+
+    async fn fake_token_endpoint(
+        status: &str,
+        location: Option<String>,
+        response_body: &str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake token endpoint");
+        let address = listener.local_addr().expect("local address");
+        let body = response_body.to_owned();
+        let status = status.to_owned();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let n = stream.read(&mut buffer).await.expect("read request");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..n]);
+                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let location = location.map_or_else(String::new, |url| format!("Location: {url}\r\n"));
+            let response = format!(
+                "HTTP/1.1 {status}\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (format!("http://{address}/token"), handle)
+    }
+
+    #[tokio::test]
+    async fn gmail_desktop_code_and_refresh_use_post_forms() {
+        let (endpoint, request) = fake_token_endpoint(
+            "200 OK",
+            None,
+            r#"{"access_token":"access","refresh_token":"refresh","expires_in":3600,"token_type":"Bearer"}"#,
+        )
+        .await;
+        let response = gmail_desktop_code_request(
+            gmail_desktop_token_client().expect("client"),
+            &endpoint,
+            "client-id",
+            "client-secret",
+            "http://127.0.0.1/callback",
+            "auth-code",
+            "pkce-verifier",
+        )
+        .await
+        .expect("code exchange succeeds");
+        assert_eq!(response.access_token, "access");
+        let request = request.await.expect("server task");
+        assert!(request.starts_with("POST /token HTTP/1.1\r\n"));
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("content-type: application/x-www-form-urlencoded"));
+        for field in [
+            "grant_type=authorization_code",
+            "client_id=client-id",
+            "client_secret=client-secret",
+            "redirect_uri=http%3A%2F%2F127.0.0.1%2Fcallback",
+            "code=auth-code",
+            "code_verifier=pkce-verifier",
+        ] {
+            assert!(request.contains(field), "missing form field {field}");
+        }
+        let mut expected_resource = reqwest::Url::parse("http://local/").expect("test URL");
+        expected_resource
+            .query_pairs_mut()
+            .append_pair("resource", super::super::gmail_desktop::RESOURCE);
+        assert!(request.contains(expected_resource.query().expect("resource query")));
+        assert!(!request
+            .to_ascii_lowercase()
+            .contains("authorization: basic"));
+
+        let (endpoint, request) = fake_token_endpoint(
+            "200 OK",
+            None,
+            r#"{"access_token":"new-access","expires_in":3600,"token_type":"Bearer"}"#,
+        )
+        .await;
+        let response = gmail_desktop_refresh_request(
+            gmail_desktop_token_client().expect("client"),
+            &endpoint,
+            "client-id",
+            "client-secret",
+            "old-refresh",
+        )
+        .await
+        .expect("refresh succeeds");
+        assert_eq!(response.access_token, "new-access");
+        let request = request.await.expect("server task");
+        assert!(request.starts_with("POST /token HTTP/1.1\r\n"));
+        for field in [
+            "grant_type=refresh_token",
+            "client_id=client-id",
+            "client_secret=client-secret",
+            "refresh_token=old-refresh",
+        ] {
+            assert!(request.contains(field), "missing form field {field}");
+        }
+        let mut expected_resource = reqwest::Url::parse("http://local/").expect("test URL");
+        expected_resource
+            .query_pairs_mut()
+            .append_pair("resource", super::super::gmail_desktop::RESOURCE);
+        assert!(request.contains(expected_resource.query().expect("resource query")));
+        assert!(!request.contains("redirect_uri="));
+        assert!(!request.contains("code_verifier="));
+    }
+
+    #[tokio::test]
+    async fn gmail_desktop_token_posts_do_not_follow_method_preserving_redirects() {
+        for exchange in [true, false] {
+            // Serve a response even if the redirect guard regresses, so the
+            // negative assertion doesn't depend on a network timeout.
+            let (target, attempted) = fake_token_endpoint("200 OK", None, "{}").await;
+            let (endpoint, initial) =
+                fake_token_endpoint("307 Temporary Redirect", Some(target), "{}").await;
+            let client = gmail_desktop_token_client().unwrap();
+            if exchange {
+                assert_eq!(
+                    gmail_desktop_code_request(
+                        client,
+                        &endpoint,
+                        "client-id",
+                        "secret",
+                        "http://127.0.0.1/cb",
+                        "code",
+                        "verifier"
+                    )
+                    .await
+                    .err(),
+                    Some(OAuthCallbackError::TokenEndpoint(
+                        TokenHttpClass::Redirect,
+                        None
+                    )),
+                );
+            } else {
+                assert!(matches!(
+                    gmail_desktop_refresh_request(
+                        client,
+                        &endpoint,
+                        "client-id",
+                        "secret",
+                        "refresh"
+                    )
+                    .await,
+                    Err(OAuthRequestError::Permanent(_))
+                ));
+            }
+            assert!(initial.await.unwrap().contains("client_secret=secret"));
+            assert!(!attempted.is_finished());
+            attempted.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn gmail_desktop_token_failures_do_not_echo_provider_fields() {
+        const BODY: &str = r#"{"error":"invalid_grant","error_description":"provider-marker secret-marker code-marker refresh-marker"}"#;
+        let (endpoint, attempt) = fake_token_endpoint("400 Bad Request", None, BODY).await;
+        let failure = gmail_desktop_code_request(
+            gmail_desktop_token_client().unwrap(),
+            &endpoint,
+            "id",
+            "secret-marker",
+            "http://127.0.0.1/cb",
+            "code-marker",
+            "verifier",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(
+            failure,
+            OAuthCallbackError::TokenEndpoint(TokenHttpClass::ClientError, Some(_))
+        ));
+        assert!(attempt.await.unwrap().contains("code=code-marker"));
+        let (endpoint, attempt) = fake_token_endpoint("503 Service Unavailable", None, BODY).await;
+        let refresh = gmail_desktop_refresh_request(
+            gmail_desktop_token_client().unwrap(),
+            &endpoint,
+            "id",
+            "secret-marker",
+            "refresh-marker",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(refresh, OAuthRequestError::Retryable { .. }));
+        assert!(attempt
+            .await
+            .unwrap()
+            .contains("refresh_token=refresh-marker"));
+        for marker in [
+            "provider-marker",
+            "secret-marker",
+            "code-marker",
+            "refresh-marker",
+        ] {
+            assert!(!failure.to_string().contains(marker));
+            assert!(!refresh.to_string().contains(marker));
+        }
+    }
 
     #[test]
     fn bearer_challenge_parses_quoted_and_unquoted_params() {

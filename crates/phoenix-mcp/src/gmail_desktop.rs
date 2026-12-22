@@ -1,0 +1,433 @@
+//! Fixed-source loader for the locally installed Gmail Desktop MCP OAuth client.
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Component, Path};
+
+pub(super) const RESOURCE: &str = "https://gmailmcp.googleapis.com/mcp/v1";
+pub(super) const ISSUER: &str = "https://accounts.google.com";
+pub(super) const ADVERTISED_AUTHORIZATION_SERVER: &str = "https://accounts.google.com/";
+pub(super) const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+pub(super) const AUTHORIZATION_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+
+const CONFIG_NAME: &[u8] = b"config.toml";
+const CLIENT_NAME: &[u8] = b"gmail-desktop-client.json";
+const MAX_CONFIG: usize = 1024 * 1024;
+const MAX_CLIENT: usize = 64 * 1024;
+
+/// A client secret with no formatting or serialization implementation.
+pub(super) struct Credential {
+    secret: String,
+    revision: [u8; 32],
+}
+
+impl Credential {
+    pub(super) fn secret(&self) -> &str {
+        &self.secret
+    }
+    pub(super) fn revision(&self) -> [u8; 32] {
+        self.revision
+    }
+}
+
+pub(super) fn read(
+    config_path: &Path,
+    admit: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<Option<Credential>, String> {
+    let Some((file, metadata, explicit_id)) = admitted_sidecar(config_path, admit)? else {
+        return Ok(None);
+    };
+    let bytes = read_private_file(&file, &metadata, MAX_CLIENT)?;
+    let json: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "Gmail Desktop client JSON is invalid")?;
+    let root = json
+        .as_object()
+        .ok_or("Gmail Desktop client JSON must be an object")?;
+    if root.len() != 1 || root.contains_key("web") || !root.contains_key("installed") {
+        return Err("Gmail Desktop client JSON must contain exactly one installed client".into());
+    }
+    let installed = root["installed"]
+        .as_object()
+        .ok_or("installed client must be an object")?;
+    let client_id = installed
+        .get("client_id")
+        .and_then(Value::as_str)
+        .ok_or("installed client is missing client_id")?;
+    let client_secret = installed
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("installed client is missing client_secret")?;
+    if client_id != explicit_id {
+        return Err("Gmail Desktop client ID does not match config".into());
+    }
+    Ok(Some(Credential {
+        secret: client_secret.to_owned(),
+        revision: revision(&metadata),
+    }))
+}
+
+pub(super) fn current_revision(
+    config_path: &Path,
+    admit: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<Option<[u8; 32]>, String> {
+    Ok(admitted_sidecar(config_path, admit)?.map(|(_, metadata, _)| revision(&metadata)))
+}
+
+fn admitted_sidecar(
+    config_path: &Path,
+    admit: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<Option<(File, libc::stat, String)>, String> {
+    let (directory, config_leaf) = open_parent(config_path)?;
+    if config_leaf != CONFIG_NAME {
+        return Err("Gmail Desktop config must be named config.toml".into());
+    }
+    let (config, stat) = open_private_file(directory.as_raw_fd(), CONFIG_NAME)?;
+    let bytes = read_private_file(&config, &stat, MAX_CONFIG)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Gmail Desktop config is not UTF-8")?;
+    let Some(explicit_id) = admit(text)? else {
+        return Ok(None);
+    };
+    if explicit_id.is_empty() {
+        return Err("Gmail Desktop client ID is empty".into());
+    }
+    let (file, stat) = open_private_file(directory.as_raw_fd(), CLIENT_NAME)?;
+    Ok(Some((file, stat, explicit_id)))
+}
+
+fn open_private_file(dirfd: libc::c_int, name: &[u8]) -> Result<(File, libc::stat), String> {
+    let name = std::ffi::CString::new(name).map_err(|_| "invalid fixed file name")?;
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "cannot open Gmail Desktop credential file: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err("cannot verify Gmail Desktop credential file".into());
+    }
+    let stat = unsafe { stat.assume_init() };
+    let uid = unsafe { libc::geteuid() };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+        || stat.st_uid != uid
+        || stat.st_nlink != 1
+        || !matches!(stat.st_mode & 0o7777, 0o600 | 0o400)
+    {
+        return Err(
+            "Gmail Desktop credential file must be an owned, private, singly-linked regular file"
+                .into(),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    check_no_extended_acl(file.as_raw_fd())?;
+    Ok((file, stat))
+}
+
+fn read_private_file(file: &File, stat: &libc::stat, limit: usize) -> Result<Vec<u8>, String> {
+    let size = usize::try_from(stat.st_size).map_err(|_| "invalid credential file size")?;
+    if size > limit {
+        return Err("Gmail Desktop credential file exceeds size limit".into());
+    }
+    let mut bytes = Vec::with_capacity(size);
+    file.take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read Gmail Desktop credential file")?;
+    if bytes.len() > limit || bytes.len() != size {
+        return Err("Gmail Desktop credential file changed or exceeds size limit".into());
+    }
+    let mut after = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(file.as_raw_fd(), after.as_mut_ptr()) } != 0 {
+        return Err("cannot re-verify Gmail Desktop credential file".into());
+    }
+    let after = unsafe { after.assume_init() };
+    if !same_identity(stat, &after) {
+        return Err("Gmail Desktop credential file changed while reading".into());
+    }
+    Ok(bytes)
+}
+
+fn same_identity(a: &libc::stat, b: &libc::stat) -> bool {
+    a.st_dev == b.st_dev
+        && a.st_ino == b.st_ino
+        && a.st_size == b.st_size
+        && a.st_mtime == b.st_mtime
+        && a.st_mtime_nsec == b.st_mtime_nsec
+        && a.st_ctime == b.st_ctime
+        && a.st_ctime_nsec == b.st_ctime_nsec
+        && a.st_nlink == b.st_nlink
+}
+
+fn revision(s: &libc::stat) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"phoenix-gmail-desktop-client-revision-v1\0");
+    h.update(s.st_dev.to_be_bytes());
+    h.update(s.st_ino.to_be_bytes());
+    h.update(s.st_size.to_be_bytes());
+    h.update(s.st_mtime.to_be_bytes());
+    h.update(s.st_mtime_nsec.to_be_bytes());
+    h.update(s.st_ctime.to_be_bytes());
+    h.update(s.st_ctime_nsec.to_be_bytes());
+    h.finalize().into()
+}
+
+fn open_parent(path: &Path) -> Result<(OwnedFd, Vec<u8>), String> {
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() {
+        return Err("Gmail Desktop config path must be absolute".into());
+    }
+    let leaf = path
+        .file_name()
+        .ok_or("Gmail Desktop config path has no file name")?
+        .as_bytes()
+        .to_vec();
+    if leaf.contains(&0) {
+        return Err("invalid config file name".into());
+    }
+    let root = std::ffi::CString::new("/").unwrap();
+    let fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err("cannot open filesystem root".into());
+    }
+    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    for component in path
+        .parent()
+        .ok_or("Gmail Desktop config path has no parent")?
+        .components()
+    {
+        let segment = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(s) => s.as_bytes(),
+            _ => return Err("invalid config path component".into()),
+        };
+        let c = std::ffi::CString::new(segment).map_err(|_| "invalid config path component")?;
+        let next = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if next < 0 {
+            return Err(format!(
+                "cannot securely open config directory: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let candidate = unsafe { OwnedFd::from_raw_fd(next) };
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(candidate.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return Err("cannot verify config directory".into());
+        }
+        let st = unsafe { st.assume_init() };
+        let uid = unsafe { libc::geteuid() };
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || (st.st_uid != uid && st.st_uid != 0)
+            || st.st_mode & 0o022 != 0
+        {
+            return Err("Gmail Desktop config has an unsafe ancestor directory".into());
+        }
+        #[cfg(target_os = "macos")]
+        check_no_extended_acl(candidate.as_raw_fd())?;
+        dir = candidate;
+    }
+    Ok((dir, leaf))
+}
+
+#[cfg(target_os = "macos")]
+fn check_no_extended_acl(fd: libc::c_int) -> Result<(), String> {
+    unsafe extern "C" {
+        fn filesec_init() -> *mut libc::c_void;
+        fn filesec_free(fsec: *mut libc::c_void);
+        fn filesec_query_property(
+            fsec: *mut libc::c_void,
+            property: libc::c_int,
+            valid: *mut libc::c_int,
+        ) -> libc::c_int;
+        #[cfg_attr(target_arch = "x86_64", link_name = "fstatx_np$INODE64")]
+        fn fstatx_np(
+            fd: libc::c_int,
+            stat: *mut libc::stat,
+            fsec: *mut libc::c_void,
+        ) -> libc::c_int;
+    }
+    const FILESEC_ACL: libc::c_int = 5;
+    let fsec = unsafe { filesec_init() };
+    if fsec.is_null() {
+        return Err("cannot allocate Gmail Desktop ACL inspection".into());
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let mut valid = 0;
+    let inspected = unsafe {
+        let inspected = fstatx_np(fd, stat.as_mut_ptr(), fsec) == 0
+            && filesec_query_property(fsec, FILESEC_ACL, &mut valid) == 0;
+        filesec_free(fsec);
+        inspected
+    };
+    if !inspected {
+        return Err("cannot verify Gmail Desktop credential ACL".into());
+    }
+    if valid != 0 {
+        return Err("Gmail Desktop protected path has an extended ACL".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+#[cfg(test)]
+fn protected_test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Darwin's per-user temp directory can have protected ancestry even when Home has an ACL.
+    // Linux commonly puts temp files under world-writable /tmp; use the checkout there.
+    #[cfg(target_os = "macos")]
+    let root = std::env::temp_dir();
+    #[cfg(not(target_os = "macos"))]
+    let root = std::env::current_dir().unwrap();
+
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(root.canonicalize().unwrap())
+        .expect("create synthetic credentials under a protected temp root")
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fixture() -> tempfile::TempDir {
+        let dir = protected_test_dir();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[mcp.gmail]\nclient_id='abc'\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("gmail-desktop-client.json"), r#"{"installed":{"client_id":"abc","client_secret":"secret","auth_uri":"https://wrong.invalid","token_uri":"https://wrong.invalid"}}"#).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("config.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            dir.path().join("gmail-desktop-client.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        dir
+    }
+    #[test]
+    fn callback_controls_admission_and_sidecar_is_only_opened_after_admit() {
+        let d = fixture();
+        let p = d.path().join("config.toml");
+        std::fs::remove_file(d.path().join("gmail-desktop-client.json")).unwrap();
+        assert!(read(&p, |_| Ok(None)).unwrap().is_none());
+        assert!(read(&p, |_| Ok(Some("abc".into()))).is_err());
+    }
+    #[test]
+    fn loads_installed_secret_and_ignores_endpoint_metadata() {
+        let d = fixture();
+        let credential = read(&d.path().join("config.toml"), |_| Ok(Some("abc".into())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(credential.secret(), "secret");
+        let path = d.path().join("config.toml");
+        assert_eq!(
+            current_revision(&path, |_| Ok(Some("abc".into()))).unwrap(),
+            Some(credential.revision())
+        );
+        let sidecar = d.path().join("gmail-desktop-client.json");
+        let replacement = d.path().join("replacement.json");
+        std::fs::copy(&sidecar, &replacement).unwrap();
+        std::fs::rename(replacement, sidecar).unwrap();
+        assert_ne!(
+            current_revision(&path, |_| Ok(Some("abc".into()))).unwrap(),
+            Some(credential.revision())
+        );
+    }
+    #[test]
+    fn rejects_web_ambiguity_and_mismatched_id() {
+        let d = fixture();
+        let p = d.path().join("config.toml");
+        for json in [
+            r#"{"web":{"client_id":"abc","client_secret":"secret"}}"#,
+            r#"{"installed":{"client_id":"abc","client_secret":"s"},"web":{}}"#,
+            r#"{"installed":{"client_id":"wrong","client_secret":"s"}}"#,
+        ] {
+            std::fs::write(d.path().join("gmail-desktop-client.json"), json).unwrap();
+            std::fs::set_permissions(
+                d.path().join("gmail-desktop-client.json"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            assert!(read(&p, |_| Ok(Some("abc".into()))).is_err());
+        }
+    }
+    #[test]
+    fn rejects_non_private_file() {
+        let d = fixture();
+        let p = d.path().join("config.toml");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read(&p, |_| Ok(None)).is_err());
+    }
+
+    #[test]
+    fn refuses_symlink_writable_ancestor_and_special_permissions() {
+        let d = fixture();
+        let config = d.path().join("config.toml");
+        let sidecar = d.path().join("gmail-desktop-client.json");
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(read(&config, |_| Ok(Some("abc".into()))).is_ok());
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o4600)).unwrap();
+        assert!(read(&config, |_| Ok(Some("abc".into()))).is_err());
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(read(&config, |_| Ok(Some("abc".into()))).is_err());
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let hard_link = d.path().join("linked.json");
+        std::fs::hard_link(&sidecar, &hard_link).unwrap();
+        assert!(read(&config, |_| Ok(Some("abc".into()))).is_err());
+        std::fs::remove_file(hard_link).unwrap();
+        let saved = d.path().join("original.json");
+        std::fs::rename(&sidecar, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &sidecar).unwrap();
+        assert!(read(&config, |_| Ok(Some("abc".into()))).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refuses_darwin_acl_on_sidecar_or_ancestor() {
+        for (leaf, right) in [("gmail-desktop-client.json", "read"), ("", "add_file")] {
+            let d = fixture();
+            let config = d.path().join("config.toml");
+            assert!(read(&config, |_| Ok(Some("abc".into()))).is_ok());
+            assert!(std::process::Command::new("chmod")
+                .args(["+a", &format!("everyone allow {right}")])
+                .arg(d.path().join(leaf))
+                .status()
+                .unwrap()
+                .success());
+            assert!(read(&config, |_| Ok(Some("abc".into())))
+                .err()
+                .is_some_and(|error| error.contains("extended ACL")));
+        }
+    }
+}

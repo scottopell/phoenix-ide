@@ -249,6 +249,19 @@ rule ServerDiscovered {
         -- discovery resolves the issuer (OAuthClientPreconfigured).
         -- start_background_discovery / connect_one then spawns or connects
         -- (REQ-MCP-001, REQ-MCP-011).
+        -- REQ-MCP-022: gmailDesktop is recognized only on native config.toml
+        -- [mcp_servers.<slot>.oauth] when requireSignIn and explicit clientId
+        -- are present. Only that opt-in reads the fixed sibling
+        -- gmail-desktop-client.json; its installed.client_id must exactly match
+        -- clientId, and the protected regular file, ownership, 0600/0400 mode,
+        -- ancestry and macOS ACL checks must pass before its secret can enter
+        -- the OAuth code exchange or refresh. Never inspect it for another source
+        -- or an unopted slot. The fixed resource, issuer and token endpoint are
+        -- exact and redirect-free; ordinary public-client/DCR discovery is
+        -- unchanged. The explicit configured loopback redirect is not replaced.
+        -- A stored nonsecret grant binding includes current slot config and
+        -- sidecar revision. Gmail Desktop grants are excluded from broker and
+        -- Ember eligibility and do not qualify or activate tools.
 }
 
 -- Discovery of an HTTP server that has no config credential but DOES have a
@@ -1548,6 +1561,15 @@ invariant NativeOAuthInvocationKeepsItsGrantAndServingConnection {
     -- It retires the serving epoch. A later selection requires a fresh
     -- initialized session; neither the failed operation nor the old selection
     -- can send on that session. Same-grant refresh preserves the pin.
+}
+
+------------------------------------------------------------
+invariant GmailDesktopGrantStaysBoundToOptedInNativeConfig {
+    -- REQ-MCP-022. Eligibility is per native slot and exact opt-in. A stored
+    -- nonsecret binding must match the current config and sidecar file revision
+    -- observed for the attempt. This states no detection guarantee while the
+    -- Phoenix process is stopped. Such grants are not broker- or Ember-eligible.
+    -- The option alone does not qualify or activate any live tool.
 }
 
 ------------------------------------------------------------

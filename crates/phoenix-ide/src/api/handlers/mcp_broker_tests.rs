@@ -87,6 +87,7 @@ async fn save_broker_grant(db: &Database, scopes: String) -> McpOAuthGrantId {
         refresh_token: Some("fixture-refresh-secret-not-inspected".into()),
         expires_at: i64::MAX,
         loopback_registration_id: None,
+        gmail_desktop_binding: None,
     })
     .await
     .unwrap()
@@ -931,6 +932,7 @@ async fn check_native_oauth_projection(home: &Path) {
             server_name: NATIVE_SLOT.into(),
             refresh_target: None,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
             resource_uri: endpoint.clone(),
             scopes: "example.read".into(),
             access_token: ACCESS.into(),

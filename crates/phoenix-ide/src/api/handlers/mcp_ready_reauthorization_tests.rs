@@ -594,6 +594,7 @@ async fn journey(home: &Path, interrupt: bool) {
             server_name: SLOT.into(),
             refresh_target: None,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
             resource_uri: provider.endpoint.clone(),
             scopes: provider.scope.clone(),
             access_token: OLD_ACCESS.into(),

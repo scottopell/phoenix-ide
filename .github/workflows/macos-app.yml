@@ -142,6 +142,8 @@ jobs:
         run: cargo clippy -p phoenix-launchd --all-targets --locked -- -D warnings
       - name: Build the shipped executable on macOS
         run: cargo build -p phoenix_ide --locked
+      - name: Test Gmail Desktop MCP and native file protection on macOS
+        run: cargo test -p phoenix-mcp --locked gmail_desktop
       - name: Report the launchd session
         run: |
           id

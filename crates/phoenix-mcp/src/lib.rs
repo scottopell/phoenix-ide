@@ -11,6 +11,7 @@
 //! them as Phoenix tools lives in the `phoenix-tools` crate. Spec: `specs/mcp/`.
 
 pub mod broker;
+mod gmail_desktop;
 pub mod http;
 pub mod oauth;
 mod reauthorize;
@@ -23,7 +24,7 @@ pub use stdio::StdioTransport;
 
 use async_trait::async_trait;
 use oauth::{
-    LoopbackRegistration, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
+    GmailDesktopBinding, LoopbackRegistration, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
     OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
 };
 pub use oauth::{McpOAuthGrantId, OAuthCallbackError, StandardTokenError, TokenHttpClass};
@@ -49,6 +50,7 @@ pub struct OAuthBearer {
     grant_id: McpOAuthGrantId,
     expires_at: Option<i64>,
     rejected: bool,
+    desktop: Option<Arc<GmailDesktopDispatch>>,
 }
 
 impl OAuthBearer {
@@ -58,6 +60,7 @@ impl OAuthBearer {
             grant_id,
             expires_at: None,
             rejected: false,
+            desktop: None,
         }
     }
 
@@ -71,6 +74,12 @@ impl OAuthBearer {
             expires_at: Some(expires_at),
             ..Self::new(access_token, grant_id)
         }
+    }
+
+    fn can_dispatch(&self) -> bool {
+        self.desktop
+            .as_deref()
+            .is_none_or(GmailDesktopDispatch::is_current)
     }
 
     #[cfg(test)]
@@ -1607,7 +1616,21 @@ fn pending_sign_in_error(snapshot: &supervisor::Snapshot) -> Option<String> {
 }
 
 fn matches_required_grant(config: &OAuthConfig, url: &str, record: &OAuthTokenWrite) -> bool {
-    record.resource == oauth::canonical_resource(url)
+    let mode_matches = match config.gmail_desktop {
+        GmailDesktopMode::Off => record.gmail_desktop_binding.is_none(),
+        GmailDesktopMode::Unavailable => false,
+        GmailDesktopMode::Bound(expected) => {
+            url == gmail_desktop::RESOURCE
+                && record.gmail_desktop_binding == Some(expected)
+                && record.loopback_registration_id.is_none()
+                && record.refresh_target.as_ref().is_some_and(|target| {
+                    target.issuer == gmail_desktop::ISSUER
+                        && target.token_endpoint == gmail_desktop::TOKEN_ENDPOINT
+                })
+        }
+    };
+    mode_matches
+        && record.resource == oauth::canonical_resource(url)
         && record
             .refresh_target
             .as_ref()
@@ -1700,6 +1723,7 @@ struct PendingAuthFlow {
 #[derive(Clone)]
 struct FlowSnapshot {
     issuer: String,
+    config: McpServerConfig,
     pkce_verifier: String,
     redirect_uri: String,
     token_endpoint: String,
@@ -1715,12 +1739,20 @@ enum OAuthCancellation<'a> {
 }
 
 impl FlowSnapshot {
-    async fn exchange(&self, code: &str) -> Result<oauth::TokenResponse, OAuthCallbackError> {
+    async fn exchange_ordinary(
+        &self,
+        code: &str,
+    ) -> Result<oauth::TokenResponse, OAuthCallbackError> {
+        let registration = match &self.registration {
+            Registration::Shared(registration) => registration,
+            Registration::Loopback(registration) => &registration.credentials,
+            Registration::GmailDesktop(_) => return Err(OAuthCallbackError::GrantValidation),
+        };
         let client = oauth::oauth_http_client().map_err(|_| OAuthCallbackError::Transport)?;
         oauth::exchange_code(
             &client,
             &self.token_endpoint,
-            self.registration.credentials(),
+            registration,
             &self.redirect_uri,
             code,
             &self.pkce_verifier,
@@ -1733,7 +1765,13 @@ impl FlowSnapshot {
 impl PendingAuthFlow {
     fn validate_callback_issuer(&self, issuer: Option<&str>) -> Result<(), OAuthCallbackError> {
         match issuer {
-            Some(issuer) if issuer.trim_end_matches('/') != self.issuer.trim_end_matches('/') => {
+            Some(issuer)
+                if if self.registration.is_gmail_desktop() {
+                    issuer != gmail_desktop::ISSUER
+                } else {
+                    issuer.trim_end_matches('/') != self.issuer.trim_end_matches('/')
+                } =>
+            {
                 Err(OAuthCallbackError::IssuerMismatch)
             }
             None if self.iss_required => Err(OAuthCallbackError::MissingIssuer),
@@ -1744,6 +1782,7 @@ impl PendingAuthFlow {
     fn snapshot(&self) -> FlowSnapshot {
         FlowSnapshot {
             issuer: self.issuer.clone(),
+            config: self.config.clone(),
             pkce_verifier: self.pkce_verifier.clone(),
             redirect_uri: self.redirect_uri.clone(),
             token_endpoint: self.token_endpoint.clone(),
@@ -1767,6 +1806,7 @@ struct PendingTokenRefresh {
 struct OAuthRuntime {
     store: std::sync::RwLock<Arc<dyn OAuthStore>>,
     slot_fences: std::sync::Mutex<HashMap<String, OAuthSlotFences>>,
+    gmail_desktop_config_path: std::sync::OnceLock<PathBuf>,
     redirect_base: std::sync::Mutex<Option<String>>,
     /// A diagnostic surfaced on `unauthorized` status entries when the resolved
     /// redirect base is unreachable from another machine (a loopback redirect
@@ -1798,6 +1838,7 @@ impl Default for OAuthRuntime {
         Self {
             store: std::sync::RwLock::new(Arc::new(oauth::MemoryOAuthStore::default())),
             slot_fences: std::sync::Mutex::new(HashMap::new()),
+            gmail_desktop_config_path: std::sync::OnceLock::new(),
             redirect_base: std::sync::Mutex::new(None),
             redirect_warning: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1853,7 +1894,19 @@ impl OAuthRuntime {
     async fn persist_refreshed_token(
         &self,
         refresh: PendingTokenRefresh,
+        desktop: Option<Arc<GmailDesktopDispatch>>,
     ) -> Result<OAuthBearer, RefreshFailure> {
+        if refresh.token.gmail_desktop_binding != desktop.as_ref().map(|guard| guard.binding)
+            || desktop.as_ref().is_some_and(|guard| !guard.is_current())
+        {
+            self.unpersisted_refresh_tokens
+                .lock()
+                .unwrap()
+                .remove(&refresh.token.server_name);
+            return Err(RefreshFailure::Rejected(
+                "Gmail Desktop client binding changed".into(),
+            ));
+        }
         let saved = self
             .store()
             .refresh_token(refresh.predecessor, &refresh.token)
@@ -1870,11 +1923,14 @@ impl OAuthRuntime {
             ));
         }
         tracing::info!(server = %refresh.token.server_name, "Refreshed MCP OAuth access token");
-        Ok(OAuthBearer::expiring(
-            refresh.token.access_token,
-            refresh.predecessor,
-            refresh.token.expires_at,
-        ))
+        Ok(OAuthBearer {
+            desktop,
+            ..OAuthBearer::expiring(
+                refresh.token.access_token,
+                refresh.predecessor,
+                refresh.token.expires_at,
+            )
+        })
     }
 
     /// The redirect-unreachable diagnostic, when one applies (REQ-MCP-020).
@@ -1926,19 +1982,24 @@ impl RefreshFailure {
 enum Registration {
     Shared(OAuthRegistrationRecord),
     Loopback(LoopbackRegistration),
+    GmailDesktop(OAuthRegistrationRecord),
 }
 
 impl Registration {
     fn credentials(&self) -> &OAuthRegistrationRecord {
         match self {
-            Self::Shared(record) => record,
+            Self::Shared(record) | Self::GmailDesktop(record) => record,
             Self::Loopback(record) => &record.credentials,
         }
     }
 
+    fn is_gmail_desktop(&self) -> bool {
+        matches!(self, Self::GmailDesktop(_))
+    }
+
     fn loopback_id(&self) -> Option<i64> {
         match self {
-            Self::Shared(_) => None,
+            Self::Shared(_) | Self::GmailDesktop(_) => None,
             Self::Loopback(record) => Some(record.id),
         }
     }
@@ -2031,16 +2092,32 @@ async fn oauth_refresh(
     url: &str,
     www_authenticate: Option<&str>,
     token: &OAuthTokenRecord,
-    required: Option<&OAuthConfig>,
+    config: Option<&McpServerConfig>,
 ) -> Result<OAuthBearer, RefreshFailure> {
+    let required = config.and_then(required_sign_in);
     let eligible = |record: &OAuthTokenWrite| {
-        required.is_none_or(|config| matches_required_grant(config, url, record))
+        record.server_name == name
+            && required.map_or_else(
+                || record.gmail_desktop_binding.is_none(),
+                |config| matches_required_grant(config, url, record),
+            )
     };
     if !eligible(&token.token) {
         return Err(RefreshFailure::Rejected(
             "stored grant no longer matches configured OAuth".into(),
         ));
     }
+    let desktop = if token.token.gmail_desktop_binding.is_some() {
+        Some(
+            config
+                .and_then(|config| oauth_rt.gmail_desktop_dispatch(name, config))
+                .ok_or_else(|| {
+                    RefreshFailure::Rejected("Gmail Desktop client binding changed".into())
+                })?,
+        )
+    } else {
+        None
+    };
     let unpersisted = {
         let mut pending = oauth_rt.unpersisted_refresh_tokens.lock().unwrap();
         match pending.get(name) {
@@ -2053,6 +2130,11 @@ async fn oauth_refresh(
     };
     let refresh = if let Some(refresh) = unpersisted {
         refresh
+    } else if let Some(guard) = &desktop {
+        let credential = guard.credential().ok_or_else(|| {
+            RefreshFailure::Rejected("Gmail Desktop client binding changed".into())
+        })?;
+        exchange_desktop_refresh(token, &credential).await?
     } else {
         exchange_refresh(
             oauth_rt,
@@ -2073,7 +2155,48 @@ async fn oauth_refresh(
         ));
     }
     oauth_rt.retain_refresh(name, &refresh);
-    oauth_rt.persist_refreshed_token(refresh).await
+    oauth_rt.persist_refreshed_token(refresh, desktop).await
+}
+
+async fn exchange_desktop_refresh(
+    record: &OAuthTokenRecord,
+    credential: &gmail_desktop::Credential,
+) -> Result<PendingTokenRefresh, RefreshFailure> {
+    let token = &record.token;
+    let (Some(target), Some(refresh_token)) = (&token.refresh_target, &token.refresh_token) else {
+        return Err(RefreshFailure::Rejected(
+            "Gmail Desktop grant is not refreshable".into(),
+        ));
+    };
+    let response =
+        oauth::refresh_gmail_desktop_grant(&target.client_id, credential.secret(), refresh_token)
+            .await
+            .map_err(token_refresh_failure)?;
+    Ok(PendingTokenRefresh {
+        predecessor: record.grant_id,
+        token: OAuthTokenWrite {
+            access_token: response.access_token,
+            refresh_token: response
+                .refresh_token
+                .or_else(|| Some(refresh_token.clone())),
+            scopes: response.scopes.unwrap_or_else(|| token.scopes.clone()),
+            expires_at: response.expires_at,
+            ..token.clone()
+        },
+    })
+}
+
+fn token_refresh_failure(error: oauth::OAuthRequestError) -> RefreshFailure {
+    match error {
+        oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
+        oauth::OAuthRequestError::Permanent(detail) => RefreshFailure::Permanent(detail),
+        oauth::OAuthRequestError::Transport(detail) => {
+            RefreshFailure::Transient(detail, Duration::ZERO)
+        }
+        oauth::OAuthRequestError::Retryable { detail, minimum } => {
+            RefreshFailure::Transient(detail, minimum)
+        }
+    }
 }
 
 enum RefreshRoute<'a> {
@@ -2136,6 +2259,11 @@ async fn exchange_refresh(
 ) -> Result<PendingTokenRefresh, RefreshFailure> {
     let predecessor = token.grant_id;
     let token = &token.token;
+    if token.gmail_desktop_binding.is_some() {
+        return Err(RefreshFailure::Rejected(
+            "Gmail Desktop grant cannot use ordinary OAuth refresh".into(),
+        ));
+    }
     let Some(refresh_token) = token.refresh_token.clone() else {
         return Err(RefreshFailure::Rejected(
             "stored token has no refresh token".to_string(),
@@ -2217,20 +2345,12 @@ async fn exchange_refresh(
         &token.resource,
     )
     .await
-    .map_err(|e| match e {
-        oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
-        oauth::OAuthRequestError::Permanent(detail) => RefreshFailure::Permanent(detail),
-        oauth::OAuthRequestError::Transport(detail) => {
-            RefreshFailure::Transient(detail, Duration::ZERO)
-        }
-        oauth::OAuthRequestError::Retryable { detail, minimum } => {
-            RefreshFailure::Transient(detail, minimum)
-        }
-    })?;
+    .map_err(token_refresh_failure)?;
 
     Ok(PendingTokenRefresh {
         predecessor,
         token: OAuthTokenWrite {
+            gmail_desktop_binding: None,
             server_name: token.server_name.clone(),
             refresh_target: token
                 .refresh_target
@@ -2268,6 +2388,9 @@ async fn acquire_client_registration(
     let cached = match cached {
         Some(Registration::Shared(record)) => Some(record),
         Some(loopback @ Registration::Loopback(_)) => return Ok(loopback),
+        Some(Registration::GmailDesktop(_)) => {
+            return Err("Gmail Desktop is not a shared registration".into());
+        }
         None => None,
     };
     let client_id = config.and_then(|oauth| oauth.client_id.as_deref());
@@ -2637,86 +2760,113 @@ async fn prepare_oauth_flow(
             )
         })?,
     };
-    let client = oauth::oauth_http_client().map_err(oauth::OAuthRequestError::Permanent)?;
+    let desktop = gmail_desktop_mode(entry) != GmailDesktopMode::Off;
+    let client = if desktop {
+        oauth::gmail_desktop_token_client()?
+    } else {
+        oauth::oauth_http_client().map_err(oauth::OAuthRequestError::Permanent)?
+    };
     let challenge = www_authenticate
         .map(oauth::parse_bearer_challenge)
         .unwrap_or_default();
 
-    let prm = match oauth::fetch_protected_resource_metadata(&client, url, &challenge).await {
-        Err(error) if retained.is_some() => {
-            let Some(discovered) = ready_resource_metadata_challenge(url).await else {
-                return Err(error);
-            };
-            oauth::fetch_protected_resource_metadata(&client, url, &discovered).await?
+    let (metadata, registration, fallback_scopes) = if desktop {
+        if retained.is_some() {
+            return Err(oauth::OAuthRequestError::Permanent(
+                "Gmail Desktop is not eligible for legacy OAuth replacement".into(),
+            ));
         }
-        result => result?,
-    };
-    let bound = if let Some(id) = retained
-        .as_ref()
-        .and_then(|request| request.loopback_registration_id)
-    {
-        Some(
-            oauth_rt
-                .store()
-                .loopback_registration_by_id(id)
-                .await
-                .map_err(oauth::OAuthRequestError::Permanent)?,
-        )
+        let unavailable = || {
+            oauth::OAuthRequestError::Permanent("Gmail Desktop client is unavailable; check the protected user configuration and reload".into())
+        };
+        let (id, _, _) = configured_gmail_desktop(entry).ok_or_else(unavailable)?;
+        if !oauth_rt
+            .gmail_desktop_dispatch(name, entry)
+            .is_some_and(|guard| guard.is_current())
+        {
+            return Err(unavailable());
+        }
+        let prm = oauth::fetch_gmail_desktop_resource_metadata(&client, &challenge).await?;
+        let metadata = oauth::fetch_gmail_desktop_auth_metadata(&client).await?;
+        let registration = Registration::GmailDesktop(OAuthRegistrationRecord {
+            auth_server: gmail_desktop::ISSUER.into(),
+            client_id: id.into(),
+            client_secret: None,
+            token_endpoint_auth_method: "client_secret_post".into(),
+            redirect_uri: None,
+        });
+        (metadata, registration, prm.scopes_supported)
     } else {
-        None
-    };
-    let lookup = if let Some(bound) = &bound {
-        RegistrationLookup::Bound(bound)
-    } else {
-        match configured_oauth {
-            Some(config) if config.client_id.is_none() && config.callback.is_some() => {
-                RegistrationLookup::Loopback(&redirect_uri)
+        let prm = match oauth::fetch_protected_resource_metadata(&client, url, &challenge).await {
+            Err(error) if retained.is_some() => {
+                let Some(discovered) = ready_resource_metadata_challenge(url).await else {
+                    return Err(error);
+                };
+                oauth::fetch_protected_resource_metadata(&client, url, &discovered).await?
             }
-            _ => RegistrationLookup::Shared,
-        }
-    };
-    let (metadata, cached_registration) =
-        resolve_authorization_server(oauth_rt, &client, &prm, lookup, |cached| {
-            retained.as_ref().is_none_or(|retained| {
-                matches_retained_oauth_registration(
-                    cached,
-                    retained,
-                    configured_oauth,
-                    &redirect_uri,
-                )
-            })
-        })
-        .await?;
-
-    let registration = if retained.is_some() {
-        cached_registration.ok_or_else(|| {
-            oauth::OAuthRequestError::Permanent(
-                "No existing OAuth client registration matches this connection".into(),
+            result => result?,
+        };
+        let bound = if let Some(id) = retained
+            .as_ref()
+            .and_then(|request| request.loopback_registration_id)
+        {
+            Some(
+                oauth_rt
+                    .store()
+                    .loopback_registration_by_id(id)
+                    .await
+                    .map_err(oauth::OAuthRequestError::Permanent)?,
             )
-        })?
-    } else {
-        acquire_client_registration(
-            oauth_rt,
-            &client,
-            name,
-            &metadata,
-            cached_registration,
-            configured_oauth,
-            &redirect_uri,
-        )
-        .await
-        .map_err(oauth::OAuthRequestError::Permanent)?
+        } else {
+            None
+        };
+        let lookup = if let Some(bound) = &bound {
+            RegistrationLookup::Bound(bound)
+        } else {
+            match configured_oauth {
+                Some(config) if config.client_id.is_none() && config.callback.is_some() => {
+                    RegistrationLookup::Loopback(&redirect_uri)
+                }
+                _ => RegistrationLookup::Shared,
+            }
+        };
+        let (metadata, cached_registration) =
+            resolve_authorization_server(oauth_rt, &client, &prm, lookup, |cached| {
+                retained.as_ref().is_none_or(|retained| {
+                    matches_retained_oauth_registration(
+                        cached,
+                        retained,
+                        configured_oauth,
+                        &redirect_uri,
+                    )
+                })
+            })
+            .await?;
+
+        let registration = if retained.is_some() {
+            cached_registration.ok_or_else(|| {
+                oauth::OAuthRequestError::Permanent(
+                    "No existing OAuth client registration matches this connection".into(),
+                )
+            })?
+        } else {
+            acquire_client_registration(
+                oauth_rt,
+                &client,
+                name,
+                &metadata,
+                cached_registration,
+                configured_oauth,
+                &redirect_uri,
+            )
+            .await
+            .map_err(oauth::OAuthRequestError::Permanent)?
+        };
+        (metadata, registration, prm.scopes_supported)
     };
 
     let scopes = retained.map_or_else(
-        || {
-            ordinary_oauth_scopes(
-                configured_oauth,
-                &challenge,
-                prm.scopes_supported,
-                &extra_scopes,
-            )
-        },
+        || ordinary_oauth_scopes(configured_oauth, &challenge, fallback_scopes, &extra_scopes),
         |request| request.scopes,
     );
 
@@ -2985,6 +3135,9 @@ impl NativeSlotAccess {
         else {
             return Ok(None);
         };
+        if gmail_desktop_mode(config) != GmailDesktopMode::Off {
+            return Ok(None);
+        }
         let Some(oauth) = self.oauth.upgrade() else {
             return Ok(None);
         };
@@ -3115,6 +3268,12 @@ impl McpClientManager {
         *self.native_oauth_config_reader.write().unwrap() = Some(reader);
     }
 
+    /// Install the user config path resolved at application startup. This does not
+    /// read it or confer trust; Desktop admission reopens and verifies the files.
+    pub fn set_gmail_desktop_config_path(&self, path: PathBuf) {
+        let _ = self.oauth.gmail_desktop_config_path.set(path);
+    }
+
     #[cfg(test)]
     fn spawn_background(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
         self.background_tasks
@@ -3212,11 +3371,13 @@ impl McpClientManager {
     ) -> Result<(), String> {
         let client_id_changed =
             preconfigured_client_id(old_config) != preconfigured_client_id(new_config);
+        let desktop_changed = gmail_desktop_mode(old_config) != gmail_desktop_mode(new_config);
         let configured_scopes_changed =
             configured_oauth_scopes(old_config) != configured_oauth_scopes(new_config);
         {
             let mut unpersisted = self.oauth.unpersisted_refresh_tokens.lock().unwrap();
             if client_id_changed
+                || desktop_changed
                 || configured_scopes_changed
                 || unpersisted.get(name).is_some_and(|refresh| {
                     oauth_resource_url(new_config)
@@ -3244,7 +3405,7 @@ impl McpClientManager {
         // one. A dynamically discovered issuer that changed server-side is
         // caught at use instead: the resource 401s, the refresh fails, and the
         // failure path discards the token and re-prompts.
-        if !resource_matches || client_id_changed || configured_scopes_changed {
+        if !resource_matches || client_id_changed || configured_scopes_changed || desktop_changed {
             tracing::info!(
                 server = %name,
                 "Reload repointed, de-OAuthed, re-keyed, or changed configured scopes; discarding its stored token"
@@ -3301,7 +3462,28 @@ impl McpClientManager {
             (name.clone(), flow.snapshot())
         };
 
-        let response = flow.exchange(code).await?;
+        let desktop = if flow.registration.is_gmail_desktop() {
+            Some(
+                self.oauth
+                    .gmail_desktop_dispatch(&name, &flow.config)
+                    .ok_or(OAuthCallbackError::Superseded)?,
+            )
+        } else {
+            None
+        };
+        let response = if let Some(guard) = &desktop {
+            let credential = guard.credential().ok_or(OAuthCallbackError::Superseded)?;
+            oauth::exchange_gmail_desktop_code(
+                &flow.registration.credentials().client_id,
+                credential.secret(),
+                &flow.redirect_uri,
+                code,
+                &flow.pkce_verifier,
+            )
+            .await?
+        } else {
+            flow.exchange_ordinary(code).await?
+        };
 
         // Resolve the flow BEFORE persisting -- and only if it is still the
         // one this callback authorized. A reload may have cancelled/replaced
@@ -3311,6 +3493,9 @@ impl McpClientManager {
         // flow's exchange result is simply discarded.
         let gate = self.oauth.mutation_gate(&name);
         let _serial = gate.lock().await;
+        if desktop.as_ref().is_some_and(|guard| !guard.is_current()) {
+            return Err(OAuthCallbackError::Superseded);
+        }
         let owner = self.servers.read().await.get(&name).cloned();
         let resolved = {
             let mut pending = self.oauth.pending.lock().unwrap();
@@ -3331,6 +3516,7 @@ impl McpClientManager {
         self.pending_oauth_urls.write().await.remove(&name);
 
         let record = OAuthTokenWrite {
+            gmail_desktop_binding: desktop.as_ref().map(|guard| guard.binding),
             refresh_target: Some(McpOAuthRefreshTarget {
                 issuer: resolved.issuer,
                 token_endpoint: flow.token_endpoint.clone(),
@@ -3393,7 +3579,10 @@ impl McpClientManager {
                 &name,
                 &old_config,
                 reconnect_owner,
-                OAuthBearer::expiring(record.access_token, grant_id, record.expires_at),
+                OAuthBearer {
+                    desktop,
+                    ..OAuthBearer::expiring(record.access_token, grant_id, record.expires_at)
+                },
             )
             .await
             .map_err(|_| OAuthCallbackError::Reconnect)?;
@@ -3637,7 +3826,7 @@ impl McpClientManager {
             &url,
             plan.www_authenticate.as_deref(),
             &token,
-            required_sign_in(config),
+            Some(config),
         )
         .await
         {
@@ -4227,6 +4416,7 @@ impl McpClientManager {
             Err(_) => return Err(retry(Duration::ZERO, step)),
             Ok(Some(stored))
                 if stored.grant_id == grant
+                    && stored.token.gmail_desktop_binding.is_none()
                     && stored.token.resource == oauth::canonical_resource(url) =>
             {
                 stored
@@ -4285,7 +4475,7 @@ impl McpClientManager {
                         let refreshable = refresh.token.refresh_token.is_some();
                         self.oauth.retain_refresh(name, &refresh);
                         self.oauth
-                            .persist_refreshed_token(refresh)
+                            .persist_refreshed_token(refresh, None)
                             .await
                             .map(|bearer| (bearer, expires_at, refreshable))
                     }
@@ -4297,7 +4487,7 @@ impl McpClientManager {
                         return Err(retry(Duration::ZERO, PinnedRecoveryStep::VerifyRefreshed));
                     }
                     (Err(NativeEligibilityStoreUnavailable), Err(RefreshFailure::Rejected(_))) => {
-                        return Err(retry(Duration::ZERO, PinnedRecoveryStep::RetireRejected))
+                        return Err(retry(Duration::ZERO, PinnedRecoveryStep::RetireRejected));
                     }
                     (Err(NativeEligibilityStoreUnavailable), Err(RefreshFailure::Permanent(_))) => {
                         return Err(unavailable().into());
@@ -6140,10 +6330,40 @@ impl McpClientManager {
     /// # Panics
     /// Panics if the native OAuth config-reader lock is poisoned.
     pub async fn reload(&self) -> Result<McpReloadResult, String> {
+        let _serial = self.reload_serial.lock().await;
         let reader = self.native_oauth_config_reader.read().unwrap().clone();
-        let trusted = reader.and_then(|read| read());
+        let mut trusted = reader.and_then(|read| read());
+        if let Some(native) = trusted.as_mut() {
+            self.bind_native_gmail_desktop(native);
+        }
         let (configs, native_slots) = Self::read_all_configs(trusted)?;
         Ok(self.reload_from_actor_configs(configs, native_slots).await)
+    }
+
+    fn bind_native_gmail_desktop(&self, native: &mut HashMap<String, McpServerConfig>) {
+        let Some(path) = self.oauth.gmail_desktop_config_path.get() else {
+            return;
+        };
+        for (name, config) in native {
+            if gmail_desktop_mode(config) != GmailDesktopMode::Unavailable {
+                continue;
+            }
+            match read_gmail_desktop(path, name, config) {
+                Ok(Some((binding, _))) => {
+                    if let McpServerConfig::Http {
+                        auth: HttpAuth::OAuth(oauth),
+                        ..
+                    } = config
+                    {
+                        oauth.gmail_desktop = GmailDesktopMode::Bound(binding);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(server = %name, %error, "Gmail Desktop client unavailable");
+                }
+            }
+        }
     }
 
     /// Reconcile the running set against exactly `configs`, without reading
@@ -6152,8 +6372,20 @@ impl McpClientManager {
     /// config files.
     pub async fn reload_with_configs(
         &self,
-        configs: Vec<(String, McpServerConfig)>,
+        mut configs: Vec<(String, McpServerConfig)>,
     ) -> McpReloadResult {
+        let _serial = self.reload_serial.lock().await;
+        for (_, config) in &mut configs {
+            if let McpServerConfig::Http {
+                auth: HttpAuth::OAuth(oauth),
+                ..
+            } = config
+            {
+                if matches!(oauth.gmail_desktop, GmailDesktopMode::Bound(_)) {
+                    oauth.gmail_desktop = GmailDesktopMode::Unavailable;
+                }
+            }
+        }
         self.reload_from_actor_configs(configs, HashSet::new())
             .await
     }
@@ -6186,7 +6418,6 @@ impl McpClientManager {
         configs: Vec<(String, McpServerConfig)>,
         native_slots: HashSet<String>,
     ) -> McpReloadResult {
-        let _serial = self.reload_serial.lock().await;
         let desired: HashMap<String, McpServerConfig> = configs.into_iter().collect();
         let removed_names: Vec<String> = self
             .servers
@@ -6449,6 +6680,7 @@ impl McpClientManager {
         &self,
         configs: Vec<(String, McpServerConfig)>,
     ) -> McpReloadResult {
+        let _serial = self.reload_serial.lock().await;
         self.reload_from_actor_configs(configs, HashSet::new())
             .await
     }
@@ -6571,9 +6803,9 @@ impl McpClientManager {
                 Err(e) => tracing::warn!(server = %name, "OAuth token lookup failed: {e}"),
             }
         }
-        if let (Some(required), Some(url)) = (required_sign_in(entry), oauth_resource_url(entry)) {
+        if required_sign_in(entry).is_some() {
             let Some(restored) =
-                Self::required_bearer(&oauth_rt, name, url, required, action, prior_plan).await?
+                Self::required_bearer(&oauth_rt, name, entry, action, prior_plan).await?
             else {
                 return Err(Self::connection_sign_in(
                     &oauth_rt,
@@ -6593,7 +6825,9 @@ impl McpClientManager {
             match oauth_rt.store().token(name).await {
                 Ok(Some(token)) => {
                     let resource = oauth::canonical_resource(url);
-                    if token.token.resource != resource {
+                    if token.token.gmail_desktop_binding.is_some()
+                        || token.token.resource != resource
+                    {
                         // The config was repointed; the token's audience is
                         // the old endpoint and must not be sent to the new
                         // one (REQ-MCP-012).
@@ -6709,7 +6943,7 @@ impl McpClientManager {
                     url,
                     www_authenticate.as_deref(),
                     &token,
-                    required_sign_in(entry),
+                    Some(entry),
                 )
                 .await
                 {
@@ -6856,11 +7090,14 @@ impl McpClientManager {
     async fn required_bearer(
         oauth_rt: &OAuthRuntime,
         name: &str,
-        url: &str,
-        required: &OAuthConfig,
+        config: &McpServerConfig,
         action: OAuthHandshakeAction,
         plan: Option<&OAuthRetryPlan>,
     ) -> Result<Option<OAuthBearer>, ConnectFailure> {
+        let (Some(required), Some(url)) = (required_sign_in(config), oauth_resource_url(config))
+        else {
+            return Ok(None);
+        };
         let retry = |message: String, minimum| ConnectFailure {
             message,
             teardown_retry: None,
@@ -6879,13 +7116,21 @@ impl McpClientManager {
         else {
             return Ok(None);
         };
-        if matches_required_grant(required, url, &token.token) {
+        let desktop = oauth_rt.gmail_desktop_dispatch(name, config);
+        if token.token.server_name == name
+            && matches_required_grant(required, url, &token.token)
+            && token.token.gmail_desktop_binding == desktop.as_ref().map(|guard| guard.binding)
+            && desktop.as_ref().is_none_or(|guard| guard.is_current())
+        {
             if !token.is_expired() {
-                return Ok(Some(OAuthBearer::expiring(
-                    token.token.access_token,
-                    token.grant_id,
-                    token.token.expires_at,
-                )));
+                return Ok(Some(OAuthBearer {
+                    desktop,
+                    ..OAuthBearer::expiring(
+                        token.token.access_token,
+                        token.grant_id,
+                        token.token.expires_at,
+                    )
+                }));
             }
             if token.token.refresh_token.is_some() {
                 match oauth_refresh(
@@ -6894,13 +7139,13 @@ impl McpClientManager {
                     url,
                     plan.and_then(|p| p.www_authenticate.as_deref()),
                     &token,
-                    Some(required),
+                    Some(config),
                 )
                 .await
                 {
                     Ok(bearer) => return Ok(Some(bearer)),
                     Err(RefreshFailure::Transient(error, minimum)) => {
-                        return Err(retry(error, minimum))
+                        return Err(retry(error, minimum));
                     }
                     Err(RefreshFailure::Permanent(error)) => return Err(error.into()),
                     Err(RefreshFailure::Rejected(_)) => {}
@@ -7081,7 +7326,7 @@ impl McpClientManager {
     }
 
     fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
-        let mut config = Self::classify_config_entry(name, entry)?;
+        let mut config = Self::classify_config_entry_inner(name, entry, true)?;
         if let Some(value) = entry
             .get("oauth")
             .and_then(|oauth| oauth.get("requireSignIn"))
@@ -7099,6 +7344,48 @@ impl McpClientManager {
                     .as_deref()
                     .filter(|id| !id.trim().is_empty())?;
                 oauth.require_sign_in = true;
+            }
+        }
+        if let Some(value) = entry
+            .get("oauth")
+            .and_then(|oauth| oauth.get("gmailDesktop"))
+        {
+            if value.as_bool()? {
+                let McpServerConfig::Http {
+                    auth: HttpAuth::OAuth(oauth),
+                    url,
+                    headers,
+                    ..
+                } = &mut config
+                else {
+                    return None;
+                };
+                if url != gmail_desktop::RESOURCE
+                    || !oauth.require_sign_in
+                    || oauth.callback.is_none()
+                    || entry.get("auth").is_some()
+                    || entry.get("command").is_some()
+                    || !headers.is_empty()
+                    || entry
+                        .get("oauth")
+                        .and_then(Value::as_object)?
+                        .keys()
+                        .any(|key| {
+                            !matches!(
+                                key.as_str(),
+                                "clientId"
+                                    | "callback"
+                                    | "callbackUrl"
+                                    | "callbackPort"
+                                    | "scopes"
+                                    | "requireSignIn"
+                                    | "gmailDesktop"
+                            )
+                        })
+                {
+                    return None;
+                }
+                oauth.gmail_desktop = GmailDesktopMode::Unavailable;
             }
         }
         let valid_string_map = |key| {
@@ -7140,6 +7427,22 @@ impl McpClientManager {
     /// field selects stdio. Returns `None` (the entry is skipped) when
     /// neither is usable, with the reason at `debug` level.
     fn classify_config_entry(name: &str, cfg: &Value) -> Option<McpServerConfig> {
+        Self::classify_config_entry_inner(name, cfg, false)
+    }
+
+    fn classify_config_entry_inner(
+        name: &str,
+        cfg: &Value,
+        native: bool,
+    ) -> Option<McpServerConfig> {
+        if !native
+            && cfg
+                .get("oauth")
+                .and_then(|oauth| oauth.get("gmailDesktop"))
+                .is_some_and(|value| value != &Value::Bool(false))
+        {
+            return None;
+        }
         let tool_call_timeout = match cfg.get("timeoutSeconds") {
             None => DEFAULT_TOOL_CALL_TIMEOUT,
             Some(value) => {
@@ -7493,6 +7796,150 @@ pub struct OAuthConfig {
     pub callback: Option<LoopbackCallback>,
     pub scopes: Vec<String>,
     require_sign_in: bool,
+    gmail_desktop: GmailDesktopMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum GmailDesktopMode {
+    #[default]
+    Off,
+    Unavailable,
+    Bound(GmailDesktopBinding),
+}
+
+fn gmail_desktop_mode(config: &McpServerConfig) -> GmailDesktopMode {
+    oauth_config(config).map_or(GmailDesktopMode::Off, |config| config.gmail_desktop)
+}
+
+fn configured_gmail_desktop(
+    config: &McpServerConfig,
+) -> Option<(&str, &LoopbackCallback, &[String])> {
+    let oauth = required_sign_in(config)?;
+    if oauth.gmail_desktop == GmailDesktopMode::Off
+        || oauth_resource_url(config)? != gmail_desktop::RESOURCE
+    {
+        return None;
+    }
+    let id = oauth.client_id.as_deref()?;
+    let callback = oauth.callback.as_ref()?;
+    Some((id, callback, &oauth.scopes))
+}
+
+fn admit_gmail_desktop(
+    path: &Path,
+    name: &str,
+    config: &McpServerConfig,
+    contents: &str,
+) -> Result<Option<String>, String> {
+    let Some((id, callback, scopes)) = configured_gmail_desktop(config) else {
+        return Ok(None);
+    };
+    let verified = McpClientManager::parse_native_mcp_config(contents, path)?;
+    let Some(verified_config) = verified.get(name) else {
+        return Ok(None);
+    };
+    let Some((verified_id, verified_callback, verified_scopes)) =
+        configured_gmail_desktop(verified_config)
+    else {
+        return Ok(None);
+    };
+    Ok((id == verified_id
+        && callback == verified_callback
+        && scopes == verified_scopes
+        && config.tool_call_timeout() == verified_config.tool_call_timeout())
+    .then(|| id.to_owned()))
+}
+
+fn gmail_desktop_binding(
+    name: &str,
+    config: &McpServerConfig,
+    revision: [u8; 32],
+) -> Option<GmailDesktopBinding> {
+    let (id, callback, scopes) = configured_gmail_desktop(config)?;
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"phoenix-gmail-desktop-grant-v1");
+    hash.update(revision);
+    hash.update(config.tool_call_timeout().as_nanos().to_be_bytes());
+    for field in [
+        name,
+        id,
+        &callback.0,
+        gmail_desktop::RESOURCE,
+        gmail_desktop::ISSUER,
+        gmail_desktop::TOKEN_ENDPOINT,
+    ]
+    .into_iter()
+    .chain(scopes.iter().map(String::as_str))
+    {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    Some(GmailDesktopBinding::from_bytes(hash.finalize().into()))
+}
+
+fn read_gmail_desktop(
+    path: &Path,
+    name: &str,
+    config: &McpServerConfig,
+) -> Result<Option<(GmailDesktopBinding, gmail_desktop::Credential)>, String> {
+    if configured_gmail_desktop(config).is_none() {
+        return Ok(None);
+    }
+    let credential = gmail_desktop::read(path, |contents| {
+        admit_gmail_desktop(path, name, config, contents)
+    })?;
+    Ok(credential.and_then(|credential| {
+        Some((
+            gmail_desktop_binding(name, config, credential.revision())?,
+            credential,
+        ))
+    }))
+}
+
+#[derive(PartialEq, Eq)]
+struct GmailDesktopDispatch {
+    path: PathBuf,
+    name: String,
+    config: McpServerConfig,
+    binding: GmailDesktopBinding,
+}
+
+impl GmailDesktopDispatch {
+    fn is_current(&self) -> bool {
+        let revision = gmail_desktop::current_revision(&self.path, |contents| {
+            admit_gmail_desktop(&self.path, &self.name, &self.config, contents)
+        });
+        revision
+            .ok()
+            .flatten()
+            .and_then(|revision| gmail_desktop_binding(&self.name, &self.config, revision))
+            == Some(self.binding)
+    }
+
+    fn credential(&self) -> Option<gmail_desktop::Credential> {
+        let (actual, credential) =
+            read_gmail_desktop(&self.path, &self.name, &self.config).ok()??;
+        (self.binding == actual).then_some(credential)
+    }
+}
+
+impl OAuthRuntime {
+    fn gmail_desktop_dispatch(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+    ) -> Option<Arc<GmailDesktopDispatch>> {
+        let GmailDesktopMode::Bound(binding) = gmail_desktop_mode(config) else {
+            return None;
+        };
+        Some(Arc::new(GmailDesktopDispatch {
+            path: self.gmail_desktop_config_path.get()?.clone(),
+            name: name.to_owned(),
+            config: config.clone(),
+            binding,
+        }))
+    }
 }
 
 /// An HTTP callback served by the loopback listener (REQ-MCP-020).
@@ -7590,11 +8037,13 @@ mod tests {
         let url = "https://mcp.example.test/api";
         let config = OAuthConfig {
             require_sign_in: true,
+            gmail_desktop: GmailDesktopMode::Off,
             client_id: Some("public-app".into()),
             scopes: vec!["fixture.read".into(), "fixture.write".into()],
             callback: None,
         };
         let token = OAuthTokenWrite {
+            gmail_desktop_binding: None,
             server_name: "fixture".into(),
             resource: url.into(),
             scopes: vec![
@@ -10349,6 +10798,7 @@ for line in sys.stdin:
                 .await
                 .unwrap();
             let original = oauth::OAuthTokenWrite {
+                gmail_desktop_binding: None,
                 server_name: name.into(),
                 refresh_target: Some(refresh_target),
                 loopback_registration_id: None,
