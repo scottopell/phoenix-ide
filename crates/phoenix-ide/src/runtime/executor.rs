@@ -5450,16 +5450,13 @@ where
             };
             let authoritative_event =
                 matches!(current_event, Event::AuthoritativeUserMessage { .. });
-            let completed_tool_for_loop_guard = match (&self.state, &current_event) {
-                (
-                    ConvState::ToolExecuting { current_tool, .. },
-                    Event::ToolComplete {
-                        tool_use_id,
-                        result,
-                    },
-                ) if current_tool.id == *tool_use_id => {
-                    Some((current_tool.clone(), result.clone()))
-                }
+            let completed_tool_for_loop_guard = match &current_event {
+                Event::ToolComplete {
+                    tool_use_id,
+                    result,
+                } => self
+                    .executing_tool_by_id(tool_use_id)
+                    .map(|tool| (tool, result.clone())),
                 _ => None,
             };
             let tool_round_complete = matches!(current_event, Event::ToolRoundComplete { .. });
@@ -8413,24 +8410,32 @@ where
         })
     }
 
+    fn executing_tool_by_id(&self, tool_use_id: &str) -> Option<ToolCall> {
+        let ConvState::ToolExecuting {
+            current_tool,
+            remaining_tools,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        std::iter::once(current_tool)
+            .chain(remaining_tools.iter())
+            .find(|tool| tool.id == tool_use_id)
+            .cloned()
+    }
+
     fn completed_tool_for_outcome(
         &self,
         outcome: &EffectOutcome,
     ) -> Option<(ToolCall, ToolResult)> {
-        match (&self.state, outcome) {
-            (
-                ConvState::ToolExecuting { current_tool, .. },
-                EffectOutcome::Tool(ToolExecOutcome::Completed(result)),
-            ) if result.tool_use_id == current_tool.id => {
-                Some((current_tool.clone(), result.clone()))
-            }
-            (
-                ConvState::ToolExecuting { current_tool, .. },
-                EffectOutcome::Tool(ToolExecOutcome::Failed { tool_use_id, error }),
-            ) if tool_use_id == &current_tool.id => Some((
-                current_tool.clone(),
-                ToolResult::error(tool_use_id.clone(), error.clone()),
-            )),
+        match outcome {
+            EffectOutcome::Tool(ToolExecOutcome::Completed(result)) => self
+                .executing_tool_by_id(&result.tool_use_id)
+                .map(|tool| (tool, result.clone())),
+            EffectOutcome::Tool(ToolExecOutcome::Failed { tool_use_id, error }) => self
+                .executing_tool_by_id(tool_use_id)
+                .map(|tool| (tool, ToolResult::error(tool_use_id.clone(), error.clone()))),
             _ => None,
         }
     }
@@ -25787,6 +25792,79 @@ mod steer_drain_detector_tests {
         );
         if let Some(task) = runtime.llm_task_handle.take() {
             task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn out_of_order_batch_sibling_completion_resets_identical_tool_streak() {
+        let make_batch = |round: usize| {
+            let a = ToolCall::new(
+                format!("a-{round}"),
+                ToolInput::from_name_and_value("read_file", serde_json::json!({"path": "a.rs"})),
+            );
+            let b = ToolCall::new(
+                format!("b-{round}"),
+                ToolInput::from_name_and_value("read_file", serde_json::json!({"path": "b.rs"})),
+            );
+            let assistant = AssistantMessage::new(
+                format!("assistant-{round}"),
+                vec![
+                    ContentBlock::tool_use(
+                        a.id.clone(),
+                        "read_file",
+                        serde_json::json!({"path": "a.rs"}),
+                    ),
+                    ContentBlock::tool_use(
+                        b.id.clone(),
+                        "read_file",
+                        serde_json::json!({"path": "b.rs"}),
+                    ),
+                ],
+                None,
+                None,
+            );
+            let state = ConvState::ToolExecuting {
+                current_tool: a.clone(),
+                remaining_tools: vec![b.clone()],
+                completed_results: Vec::new(),
+                pending_sub_agents: Vec::new(),
+                assistant_message: assistant,
+            };
+            (state, a, b)
+        };
+
+        let (state1, _, _) = make_batch(1);
+        let (mut runtime, _storage) =
+            build_runtime_with_state_and_queue("out-of-order-batch", state1, vec![]);
+
+        // Repeat 3 batches where sibling B (in remaining_tools) finishes before A (current_tool).
+        for round in 1..=3 {
+            let (state, tool_a, tool_b) = make_batch(round);
+            runtime.state = state;
+            assert_eq!(
+                runtime
+                    .identical_tool_loop_guard
+                    .check_before_execute(&tool_a, true),
+                identical_tool_loop::PreExecuteAction::Allow
+            );
+            let resolved_b = runtime
+                .executing_tool_by_id(&tool_b.id)
+                .expect("remaining_tools sibling must resolve");
+            let b_res = ToolResult::success(tool_b.id, "b-out".into());
+            runtime.update_loop_guard_after_transition(
+                Some((resolved_b, b_res)),
+                false,
+                &runtime.state.clone(),
+            );
+            let resolved_a = runtime
+                .executing_tool_by_id(&tool_a.id)
+                .expect("current_tool must resolve");
+            let a_res = ToolResult::success(tool_a.id, "a-out".into());
+            runtime.update_loop_guard_after_transition(
+                Some((resolved_a, a_res)),
+                false,
+                &runtime.state.clone(),
+            );
         }
     }
 

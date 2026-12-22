@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use phoenix_core::domain::db_schema::{ToolOutcome, ToolResult};
+use phoenix_core::domain::db_schema::{ToolContentImage, ToolOutcome, ToolResult};
 use phoenix_core::domain::sm_state::ToolCall;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -42,15 +42,23 @@ struct ToolOutputDigest {
 
 impl ToolOutputDigest {
     fn from_result(result: &ToolResult) -> Option<Self> {
-        let (tag, output): (&[u8], &str) = match &result.outcome {
-            ToolOutcome::Success { output, .. } => (b"success:", output.as_str()),
-            ToolOutcome::TrustedInstructions { output } => (b"trusted:", output.as_str()),
-            ToolOutcome::Error { output, .. } => (b"error:", output.as_str()),
+        let (tag, output, images): (&[u8], &str, &[ToolContentImage]) = match &result.outcome {
+            ToolOutcome::Success { output, images, .. } => (b"success:", output.as_str(), images),
+            ToolOutcome::TrustedInstructions { output } => (b"trusted:", output.as_str(), &[]),
+            ToolOutcome::Error { output, images, .. } => (b"error:", output.as_str(), images),
             ToolOutcome::Cancelled { .. } => return None,
         };
         let mut hasher = Sha256::new();
         hasher.update(tag);
+        hasher.update((output.len() as u64).to_le_bytes());
         hasher.update(output.as_bytes());
+        hasher.update((images.len() as u64).to_le_bytes());
+        for image in images {
+            hasher.update((image.media_type.len() as u64).to_le_bytes());
+            hasher.update(image.media_type.as_bytes());
+            hasher.update((image.data.len() as u64).to_le_bytes());
+            hasher.update(image.data.as_bytes());
+        }
         Some(Self {
             sha256: hasher.finalize().into(),
         })
@@ -321,6 +329,44 @@ mod tests {
                 );
                 guard.observe_completion(&c, &ToolResult::success(id, "same".into()));
             }
+        }
+    }
+
+    #[test]
+    fn changing_image_payload_resets_streak() {
+        let mut guard = IdenticalToolLoopGuard::default();
+
+        for (idx, image_bytes) in ["img-frame-1", "img-frame-2", "img-frame-3", "img-frame-4"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("shot-{idx}");
+            let c = call(
+                &id,
+                "browser_take_screenshot",
+                json!({"path": "/tmp/page.png"}),
+            );
+            assert_eq!(
+                guard.check_before_execute(&c, true),
+                PreExecuteAction::Allow
+            );
+            let result = ToolResult {
+                tool_use_id: id,
+                outcome: ToolOutcome::Success {
+                    output: "Screenshot taken (saved as /tmp/page.png)".into(),
+                    display_data: None,
+                    images: vec![ToolContentImage {
+                        media_type: "image/png".into(),
+                        data: image_bytes.into(),
+                    }],
+                    clearable_preview: None,
+                },
+                duration_ms: None,
+            };
+            assert_eq!(
+                guard.observe_completion(&c, &result),
+                CompletionObservation::Progressed
+            );
         }
     }
 

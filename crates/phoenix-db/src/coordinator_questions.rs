@@ -620,7 +620,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_unchanged_list_tracks_mutations_and_skips_errors() {
+    async fn last_unchanged_list_skips_errored_repeats_and_failed_posts() {
         let db = Database::open_in_memory().await.unwrap();
         let ember = coordinator(&db).await;
 
@@ -676,13 +676,30 @@ mod tests {
                 .unwrap(),
             Some(vec!["q-1".to_string()])
         );
+    }
 
-        // A successful post_user_question resets the snapshot.
+    #[tokio::test]
+    async fn last_unchanged_list_resets_after_mutation_or_reply() {
+        let db = Database::open_in_memory().await.unwrap();
+        let ember = coordinator(&db).await;
+
+        let list_one = serde_json::json!({"open_questions": [{"request_id": "q-1"}]}).to_string();
+        record_tool_round(
+            &db,
+            &ember,
+            1,
+            "call-list-1",
+            "list_user_questions",
+            &list_one,
+            false,
+        )
+        .await;
+
         let post_ok = serde_json::json!({"request_id": "q-2", "status": "posted"}).to_string();
         record_tool_round(
             &db,
             &ember,
-            7,
+            3,
             "call-post-ok",
             "post_user_question",
             &post_ok,
@@ -696,15 +713,14 @@ mod tests {
             None
         );
 
-        // Another list_user_questions followed by a coordinator_question_reply resets again.
         let list_two =
             serde_json::json!({"open_questions": [{"request_id": "q-1"}, {"request_id": "q-2"}]})
                 .to_string();
         record_tool_round(
             &db,
             &ember,
-            9,
-            "call-list-3",
+            5,
+            "call-list-2",
             "list_user_questions",
             &list_two,
             false,
@@ -720,7 +736,7 @@ mod tests {
         db.add_message_with_seq_and_origin(
             "reply-q1",
             &ember,
-            11,
+            7,
             &MessageContent::user("Answer"),
             None,
             None,
