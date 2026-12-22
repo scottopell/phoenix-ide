@@ -94,13 +94,12 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
 
   // Fetch suggestions (debounced 150ms)
   useEffect(() => {
-    const trimmed = value.trim();
-    if (!trimmed || !trimmed.startsWith('/')) {
+    if (!value.trim() || !value.startsWith('/')) {
       setSuggestions([]);
       return;
     }
 
-    const { parentPath, partial } = parsePath(trimmed);
+    const { parentPath, partial } = parsePath(value);
 
     // If parent is cached, filter client-side immediately
     if (parentPath === cachedParentRef.current) {
@@ -147,8 +146,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
   // Validate path (debounced 300ms)
   useEffect(() => {
     const seq = ++validationSeqRef.current;
-    const trimmed = value.trim();
-    if (!trimmed || !trimmed.startsWith('/')) {
+    if (!value.trim() || !value.startsWith('/')) {
       setPathValidation({ status: 'invalid', message: 'Enter a directory path starting with /.' });
       onStatusChangeRef.current?.('invalid');
       onGitStatusChangeRef.current?.(null);
@@ -169,7 +167,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
         onGitStatusChangeRef.current?.(isGit);
       };
       try {
-        const validation = await api.validateCwd(trimmed);
+        const validation = await api.validateCwd(value);
         if (validation.valid) {
           applyIfLatest({ status: 'exists' }, validation.is_git);
         } else if (validation.error) {
@@ -193,8 +191,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
   }, [onDismiss]);
 
   const handleGoUp = useCallback(() => {
-    const trimmed = value.trim();
-    const { parentPath } = parsePath(trimmed);
+    const { parentPath } = parsePath(value);
     // Navigate to parent of the current listing directory
     const lastSlash = parentPath.lastIndexOf('/');
     const grandParent = lastSlash === 0 ? '/' : parentPath.substring(0, lastSlash);
@@ -204,8 +201,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
   }, [value, onChange]);
 
   const handleSelect = useCallback((entry: DirectoryEntry) => {
-    const trimmed = value.trim();
-    const { parentPath } = parsePath(trimmed);
+    const { parentPath } = parsePath(value);
     const newPath = parentPath === '/' ? `/${entry.name}/` : `${parentPath}/${entry.name}/`;
     onChange(newPath);
     setSelectedIndex(-1);
@@ -288,7 +284,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
   const pathStatus = pathValidation.status;
   const statusClass = STATUS_CLASS_MAP[pathStatus];
   const { icon: statusIcon, title: statusTitle } = STATUS_ICON_MAP[pathStatus];
-  const dropdownVisible = showDropdown && value.trim().startsWith('/');
+  const dropdownVisible = showDropdown && value.startsWith('/');
 
   return (
     <div className="directory-picker">
@@ -334,7 +330,7 @@ export function DirectoryPicker({ inputId, value, onChange, onStatusChange, onGi
             ) : (
               <>
                 {(() => {
-                  const { parentPath } = parsePath(value.trim());
+                  const { parentPath } = parsePath(value);
                   const canGoUp = parentPath !== '/';
                   const parentName = canGoUp
                     ? parentPath.substring(0, parentPath.lastIndexOf('/')) || '/'

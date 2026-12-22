@@ -337,7 +337,7 @@ fn resolve_intent(
     {
         return Err(invalid("Product creation images exceed the request limit"));
     }
-    if internal && (!Path::new(&req.cwd).is_absolute() || req.cwd.trim() != req.cwd) {
+    if internal && !Path::new(&req.cwd).is_absolute() {
         return Err(invalid(
             "cwd must be an exact normalized absolute path; use options first",
         ));
@@ -1093,6 +1093,19 @@ default = ["alpha", "beta"]
         .unwrap();
         assert_eq!(api_intent.cwd, req.cwd);
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn internal_creation_preserves_trailing_space_cwd_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let selected = home.path().join("project ");
+        let sibling = home.path().join("project");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+
+        let cwd = validate_new_creation_cwd(selected.to_str().unwrap(), home.path(), true).unwrap();
+        assert_eq!(Path::new(&cwd), selected.canonicalize().unwrap());
+        assert_ne!(Path::new(&cwd), sibling.canonicalize().unwrap());
     }
 
     #[tokio::test]

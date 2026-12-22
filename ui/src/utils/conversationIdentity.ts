@@ -24,7 +24,7 @@ export interface ConversationPathIdentity {
 }
 
 function conversationRootPath(conversation: Pick<Conversation, 'worktree_path' | 'cwd'>): string | null {
-  return conversation.worktree_path?.trim() || conversation.cwd?.trim() || null;
+  return conversation.worktree_path || conversation.cwd || null;
 }
 
 export interface ConversationIdentity {

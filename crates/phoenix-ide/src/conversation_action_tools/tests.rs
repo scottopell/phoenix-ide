@@ -2767,3 +2767,42 @@ async fn native_federated_rename_read_requires_immutable_intent_replay() {
         );
     }
 }
+
+#[test]
+fn native_creation_directory_preserves_trailing_space_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let selected = home.path().join("project ");
+    let sibling = home.path().join("project");
+    std::fs::create_dir(&selected).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
+
+    let actual = validated_creation_directory(selected.to_str().unwrap(), home.path()).unwrap();
+    assert_eq!(
+        std::path::Path::new(&actual),
+        selected.canonicalize().unwrap()
+    );
+    assert_ne!(
+        std::path::Path::new(&actual),
+        sibling.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn native_creation_directory_redundant_slash_stays_home_relative() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let relative = outside.path().strip_prefix("/").unwrap();
+    let inside = home.path().join(relative);
+    let cwd = format!("~/{}", outside.path().display());
+
+    assert!(validated_creation_directory(&cwd, home.path()).is_err());
+    std::fs::create_dir_all(&inside).unwrap();
+    assert_eq!(
+        std::path::Path::new(&validated_creation_directory(&cwd, home.path()).unwrap()),
+        inside.canonicalize().unwrap()
+    );
+    assert_ne!(
+        inside.canonicalize().unwrap(),
+        outside.path().canonicalize().unwrap()
+    );
+}

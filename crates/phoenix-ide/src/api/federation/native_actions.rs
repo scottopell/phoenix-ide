@@ -1498,28 +1498,51 @@ async fn native_create_reconciles_only_uncertain_dispatch_failures_without_retry
 }
 
 #[test]
-fn normalized_native_cwd_trims_before_expansion_and_resolution() {
+fn normalized_native_cwd_preserves_identity_before_expansion_and_resolution() {
     let home = tempfile::tempdir().unwrap();
     let project = home.path().join("project");
+    let spaced = home.path().join("project ");
     std::fs::create_dir(&project).unwrap();
-    let expected = project
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    std::fs::create_dir(&spaced).unwrap();
+    let expected = project.canonicalize().unwrap();
+    let expected_spaced = spaced.canonicalize().unwrap();
     assert_eq!(
-        normalized_native_cwd("~/project", home.path()).unwrap(),
+        std::path::Path::new(&normalized_native_cwd("~/project", home.path()).unwrap()),
         expected
     );
     assert_eq!(
-        normalized_native_cwd("  ~/project  ", home.path()).unwrap(),
-        expected
+        std::path::Path::new(&normalized_native_cwd("~/project ", home.path()).unwrap()),
+        expected_spaced
     );
+    assert_ne!(expected, expected_spaced);
     assert_eq!(
-        normalized_native_cwd(&format!("  {}  ", project.to_string_lossy()), home.path()).unwrap(),
-        expected
+        std::path::Path::new(
+            &normalized_native_cwd(spaced.to_str().unwrap(), home.path()).unwrap()
+        ),
+        expected_spaced
     );
+    assert!(normalized_native_cwd("  ~/project  ", home.path()).is_err());
     assert!(normalized_native_cwd("  \t\n ", home.path()).is_err());
+}
+
+#[test]
+fn normalized_native_cwd_redundant_slash_stays_home_relative() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let relative = outside.path().strip_prefix("/").unwrap();
+    let inside = home.path().join(relative);
+    let cwd = format!("~/{}", outside.path().display());
+
+    assert!(normalized_native_cwd(&cwd, home.path()).is_err());
+    std::fs::create_dir_all(&inside).unwrap();
+    assert_eq!(
+        std::path::Path::new(&normalized_native_cwd(&cwd, home.path()).unwrap()),
+        inside.canonicalize().unwrap()
+    );
+    assert_ne!(
+        inside.canonicalize().unwrap(),
+        outside.path().canonicalize().unwrap()
+    );
 }
 
 #[test]

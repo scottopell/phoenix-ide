@@ -3644,8 +3644,8 @@ mod product_creation_delivery_replay_tests {
             claimed.job.product_conversation_id.as_str(),
         )
         .unwrap();
-        validate_worktree_belongs_to_repository(&selected, &path).unwrap();
-        assert!(validate_worktree_belongs_to_repository(&sibling, &path).is_err());
+        validate_worktree_belongs_to_repository(selected.to_str().unwrap(), &path).unwrap();
+        assert!(validate_worktree_belongs_to_repository(sibling.to_str().unwrap(), &path).is_err());
     }
 
     #[tokio::test]

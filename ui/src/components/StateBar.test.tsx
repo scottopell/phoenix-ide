@@ -2162,6 +2162,17 @@ describe('StateBar mobile layout', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith('/repo/.phoenix/worktrees/worktree-1');
   });
 
+  it.each([
+    { cwd: '/repo/project ', worktree_path: null, expected: '/repo/project ' },
+    { cwd: '/repo/original', worktree_path: '/repo/worktree ', expected: '/repo/worktree ' },
+  ])('copies the exact mobile working directory', ({ cwd, worktree_path, expected }) => {
+    renderStateBar({ conversation: makeConversation({ cwd, worktree_path }) });
+
+    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
+    fireEvent.click(screen.getByRole('button', { name: /copy full working directory/i }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expected);
+  });
+
   it('renders work task, branch, PR, context, cwd copy, model, and file action without base branch', () => {
     const onOpenFiles = vi.fn();
     renderStateBar({
