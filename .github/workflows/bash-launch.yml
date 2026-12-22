@@ -70,6 +70,7 @@ jobs:
                 or test(bash::ring::tests) or test(bash::registry::tests) or test(bash::reaper::tests)
                 or test(bash::handle::native_retirement::tests)))
               or (package(phoenix_ide) and (test(api::handlers::project_blueprint_browser_fixture::unowned_project_member_publishes_exchange_and_reopens)
+                or test(api::handlers::project_blueprint_browser_fixture::private_direct_handler_mac_exchange_and_reopen)
                 or test(browser_retirement)
                 or test(coordinator_bash_executes_owned_home_with_zero_ordinary_conversations)
                 or test(real_bash_wait_zero_and_normal_bounds_preserve_child_without_replay)

@@ -3413,6 +3413,205 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn private_direct_handler_mac_exchange_and_reopen() {
+    use std::os::unix::fs::DirBuilderExt;
+    use tower::ServiceExt;
+
+    let mut temp = QualificationTemp {
+        dir: Some(tempfile::tempdir().unwrap()),
+        safe_to_remove: false,
+    };
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let checkout = root.join("checkout");
+    let shared = root.join("shared");
+    let parent = root.join("composition");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["init", "-q"])
+        .arg(&checkout)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(checkout.join("keep"), b"checkout").unwrap();
+    std::fs::write(shared.join("keep"), b"shared").unwrap();
+    let dbpath = root.join("private.db");
+    let db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
+    let project = uuid::Uuid::new_v4().to_string();
+    let request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(
+        &project,
+        "private",
+        &[
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: checkout.to_str().unwrap().into(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared.to_str().unwrap().into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let provider = std::sync::Arc::new(PrivateBrowserLlm::default());
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    let tasks = EditTasks::default();
+    let app = super::private_project_member::router()
+        .layer(axum::Extension(tasks.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::auth::auth_middleware,
+        ))
+        .with_state(state.clone());
+    let path = format!("/api/private/projects/{project}/members");
+    let objective = "Project member: explain this saved workspace.";
+    let body =
+        json!({"requestId": request, "workspace": "use_this_checkout", "objective": objective})
+            .to_string();
+    let send = || {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(send()).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    let job = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime_id = job.published_conversation_id.unwrap();
+    let handle = state
+        .runtime
+        .private_project_test_handle(&runtime_id)
+        .await
+        .unwrap();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(180), async {
+        loop {
+            let messages = db.get_messages(&runtime_id).await.unwrap();
+            if handle.state_rx.borrow().phase == crate::state_machine::ConvState::Idle
+                && messages.len() == 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("private exchange did not settle");
+    let messages = db.get_messages(&runtime_id).await.unwrap();
+    assert_eq!(messages[0].message_id, request);
+    assert!(
+        matches!(&messages[0].content, phoenix_core::domain::db_schema::MessageContent::User(user) if user.text == objective)
+    );
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        *provider.objectives.lock().unwrap(),
+        vec![objective.to_string()]
+    );
+    let destination = db
+        .verify_published_project_workspace_for_qualification(&request)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&destination).join("0-direct/keep")).unwrap(),
+        b"checkout"
+    );
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&destination).join("1-shared/keep")).unwrap(),
+        b"shared"
+    );
+    state
+        .runtime
+        .evict_runtime(
+            &runtime_id,
+            crate::runtime::EvictionReason::SteeringReconciliation,
+        )
+        .await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        .await
+        .unwrap();
+    drop(handle);
+    tasks.join().await.unwrap();
+    drop(app);
+    let weak = std::sync::Arc::downgrade(&state.runtime);
+    drop(state);
+    db.pool().close().await;
+    drop(db);
+    assert!(weak.upgrade().is_none());
+    let db = phoenix_db::Database::open(dbpath.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
+    assert_eq!(
+        db.verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap(),
+        destination
+    );
+    assert_eq!(db.get_messages(&runtime_id).await.unwrap().len(), 2);
+    let reopened = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    let app = super::private_project_member::router()
+        .layer(axum::middleware::from_fn_with_state(
+            reopened.clone(),
+            crate::api::auth::auth_middleware,
+        ))
+        .with_state(reopened.clone());
+    assert_eq!(
+        app.oneshot(send()).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(db.get_messages(&runtime_id).await.unwrap().len(), 2);
+    if let Some(handle) = reopened
+        .runtime
+        .private_project_test_handle(&runtime_id)
+        .await
+    {
+        reopened
+            .runtime
+            .evict_runtime(
+                &runtime_id,
+                crate::runtime::EvictionReason::SteeringReconciliation,
+            )
+            .await;
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+            .await
+            .unwrap();
+    }
+    let weak = std::sync::Arc::downgrade(&reopened.runtime);
+    drop(reopened);
+    db.pool().close().await;
+    drop(db);
+    assert!(weak.upgrade().is_none());
+    temp.safe_to_remove = true;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]

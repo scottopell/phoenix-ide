@@ -1,4 +1,6 @@
-use super::*;
+#[cfg(unix)]
+use super::{post, Path, Router, State};
+use super::{AppState, Json, StatusCode};
 #[cfg(unix)]
 use crate::api::auth::OwnerAuthenticated;
 use serde_json::json;
@@ -127,7 +129,7 @@ async fn submit(
         let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = tokio::spawn(async move {
             let _guard = guard;
-            let result = submit_owned(state, id, input, Some(started.clone())).await;
+            let result = Box::pin(submit_owned(state, id, input, Some(started.clone()))).await;
             if result.is_ok() || !started.load(Ordering::SeqCst) {
                 uncertain.store(false, Ordering::SeqCst);
             }
@@ -139,13 +141,13 @@ async fn submit(
         })?;
     }
     tokio::spawn(async move {
-        submit_owned(
+        Box::pin(submit_owned(
             state,
             id,
             input,
             #[cfg(test)]
             None,
-        )
+        ))
         .await
     })
     .await
