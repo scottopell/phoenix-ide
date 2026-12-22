@@ -615,3 +615,5 @@ The opt-in local MCP broker pins a saved OAuth grant per client and exposes only
 Local MCP broker operators may approve reviewed read tools on a mixed-scope saved grant, and consumers can check local approval of a cached source without upstream I/O: [387](387_gate-broker-reads-and-cached-sources-by-reviewed-grant.md), replacing only ADR-383’s read-only-scope rule and affecting REQ-MCPB-001 and REQ-MCPB-003–008.
 
 Global Ember earns one reconciliation opportunity after successful genuine work, retains it while ordinary inputs or viable sources cover it, and spends it only with a direct system input commit: [384](384_bound-global-ember-reconciliation-to-one-opportunity.md), implementing REQ-GR-025–028 and affecting REQ-GR-007.
+
+Standalone managed workspaces use external, identity-bound locations without changing Close recovery: [389](389_external-standalone-workspace-placement.md), affecting REQ-PROJ-005 and REQ-CCR-005.

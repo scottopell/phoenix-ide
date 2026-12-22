@@ -89,6 +89,7 @@ enum StagingOwnershipConflict {
     OwnerMarkerMissing,
     OwnerMarkerMismatch,
     OwnerMarkerUnreadable,
+    MissingReservedResource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +115,9 @@ fn staging_ownership_conflict_diagnostic(conflict: StagingOwnershipConflict) -> 
         }
         StagingOwnershipConflict::OwnerMarkerUnreadable => {
             "product creation staging cleanup ownership conflict: owner marker is unreadable"
+        }
+        StagingOwnershipConflict::MissingReservedResource => {
+            "product creation staging cleanup is ambiguous: reserved path is missing; inspect repository registration and ownership evidence"
         }
     }
 }
@@ -278,9 +282,47 @@ async fn process_claimed_product_creation(
             Stage::MaterializeWorktree,
         )
         .await?;
-        let planned_path =
-            deterministic_worktree_path(&repo_root, job.product_conversation_id.as_str());
         let reservation_id = format!("{}:worktree", job.request_id);
+        let existing_reservation = manager
+            .db()
+            .get_product_creation_resource_reservations(&job.request_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|reservation| reservation.id == reservation_id);
+        let legacy_path =
+            deterministic_worktree_path(&repo_root, job.product_conversation_id.as_str());
+        let (planned_path, legacy) = if let Some(reservation) = existing_reservation {
+            if reservation.repository_identity != repo_root {
+                return Err("persisted worktree reservation names a different repository".into());
+            }
+            let path = PathBuf::from(reservation.resource_identity);
+            if path == legacy_path {
+                (path, true)
+            } else {
+                let expected = external_managed_worktree_path(
+                    manager.runtime_home(),
+                    Path::new(&repo_root),
+                    job.product_conversation_id.as_str(),
+                )?;
+                if path != expected {
+                    return Err(
+                        "persisted worktree path does not match the current or legacy allocation"
+                            .into(),
+                    );
+                }
+                (path, false)
+            }
+        } else {
+            (
+                external_managed_worktree_path(
+                    manager.runtime_home(),
+                    Path::new(&repo_root),
+                    job.product_conversation_id.as_str(),
+                )?,
+                false,
+            )
+        };
         let reserved = manager
             .db()
             .reserve_product_creation_resource(
@@ -324,6 +366,8 @@ async fn process_claimed_product_creation(
         })
         .await
         .map_err(|error| format!("repository lock acquisition join failed: {error}"))??;
+        let had_durable_ownership =
+            reservation.ownership_token.is_some() || reservation.status == "present";
         let persisted_ownership_token = reservation.ownership_token.clone();
         let ownership_token = persisted_ownership_token
             .clone()
@@ -348,11 +392,16 @@ async fn process_claimed_product_creation(
         let (worktree, ownership_token) = tokio::task::spawn_blocking({
             let repo_root = repo_root.clone();
             let oid = oid.clone();
+            let path = planned_path.clone();
+            let home = manager.runtime_home().to_path_buf();
             let key = job.product_conversation_id.to_string();
             move || {
                 let _lock = materialization_lock;
-                ensure_phoenix_staging_ignored(Path::new(&repo_root))?;
-                let path = deterministic_worktree_path(&repo_root, &key);
+                if !legacy
+                    && external_managed_worktree_path(&home, Path::new(&repo_root), &key)? != path
+                {
+                    return Err("external workspace path changed before materialization".into());
+                }
                 let already_present = path.try_exists().map_err(|error| {
                     format!("could not inspect staging path {}: {error}", path.display())
                 })?;
@@ -363,6 +412,11 @@ async fn process_claimed_product_creation(
                         persisted_ownership_token.as_deref(),
                     )?
                 } else {
+                    if legacy || had_durable_ownership {
+                        return Err(
+                            "missing previously owned worktree reservation requires manual recovery".into(),
+                        );
+                    }
                     std::fs::create_dir_all(
                         path.parent()
                             .ok_or_else(|| "worktree path lacked parent".to_string())?,
@@ -1151,13 +1205,29 @@ async fn cleanup_and_retry_unpublished_product_creation(
         .get_product_creation_resource_reservations(request_id)
         .await
         .map_err(|error| error.to_string())?;
-    let ownership_token = cleanup_job.staging_path.as_deref().and_then(|path| {
-        reservations
-            .iter()
-            .find(|reservation| reservation.resource_identity == path)
-            .and_then(|reservation| reservation.ownership_token.as_deref())
-    });
-    let cleaned = cleanup_unpublished_product_staging(manager, cleanup_job, ownership_token).await;
+    if reservations
+        .iter()
+        .any(|reservation| reservation.status != "released")
+    {
+        let diagnostic = format!("creation failed ({provisioning_error}) with a retained worktree reservation; inspect the recorded repository, path, registration and ownership evidence before recovery");
+        if !manager
+            .db()
+            .mark_product_creation_cleanup_ambiguous(
+                request_id,
+                claim,
+                &diagnostic,
+                phoenix_time::utc_now(),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err(
+                "could not fence ambiguous worktree reservation after creation failure".into(),
+            );
+        }
+        return Ok(());
+    }
+    let cleaned = cleanup_unpublished_product_staging(manager, cleanup_job, None).await;
     if !cleaned {
         return Ok(());
     }
@@ -1232,6 +1302,21 @@ async fn cleanup_unpublished_product_staging_path(
     staging_repo_root: Option<&str>,
     ownership_token: Option<&str>,
 ) -> Result<Result<StagingCleanupOutcome, String>, tokio::task::JoinError> {
+    cleanup_unpublished_product_staging_path_with_hook(
+        staging_path,
+        staging_repo_root,
+        ownership_token,
+        || {},
+    )
+    .await
+}
+
+async fn cleanup_unpublished_product_staging_path_with_hook(
+    staging_path: Option<&str>,
+    staging_repo_root: Option<&str>,
+    ownership_token: Option<&str>,
+    before_lock: impl FnOnce() + Send + 'static,
+) -> Result<Result<StagingCleanupOutcome, String>, tokio::task::JoinError> {
     let (Some(path), Some(repo_root)) = (
         staging_path.map(ToOwned::to_owned),
         staging_repo_root.map(ToOwned::to_owned),
@@ -1241,8 +1326,24 @@ async fn cleanup_unpublished_product_staging_path(
     let ownership_token = ownership_token.map(ToOwned::to_owned);
     tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(path);
+        before_lock();
+        let _lock = match RepositoryMutationLock::acquire(Path::new(&repo_root)) {
+            Ok(lock) => lock,
+            Err((_, _))
+                if missing_repository_and_resource(Path::new(&repo_root), Path::new(&path)) =>
+            {
+                return Ok(StagingCleanupOutcome::OwnershipConflict(
+                    StagingOwnershipConflict::MissingReservedResource,
+                ));
+            }
+            Err((message, _)) => return Err(message),
+        };
         match path.try_exists() {
-            Ok(false) => return Ok(StagingCleanupOutcome::AlreadyAbsent),
+            Ok(false) => {
+                return Ok(StagingCleanupOutcome::OwnershipConflict(
+                    StagingOwnershipConflict::MissingReservedResource,
+                ))
+            }
             Ok(true) => {}
             Err(error) => {
                 return Err(format!(
@@ -1251,15 +1352,6 @@ async fn cleanup_unpublished_product_staging_path(
                 ));
             }
         }
-        let _lock = match RepositoryMutationLock::acquire(Path::new(&repo_root)) {
-            Ok(lock) => lock,
-            Err((_, _))
-                if missing_repository_and_resource(Path::new(&repo_root), Path::new(&path)) =>
-            {
-                return Ok(StagingCleanupOutcome::AlreadyAbsent);
-            }
-            Err((message, _)) => return Err(message),
-        };
         let Some(expected_owner) = ownership_token else {
             return Ok(StagingCleanupOutcome::OwnershipConflict(
                 StagingOwnershipConflict::MissingDurableToken,
@@ -1655,37 +1747,6 @@ fn read_product_creation_owner_marker(worktree_path: &Path) -> Result<Option<Str
             "could not read product creation owner marker: {error}"
         )),
     }
-}
-
-fn ensure_phoenix_staging_ignored(repo_root: &Path) -> Result<(), String> {
-    let common_dir = crate::git_ops::run_git(repo_root, &["rev-parse", "--git-common-dir"])?;
-    let common_dir = PathBuf::from(common_dir.trim());
-    let common_dir = if common_dir.is_absolute() {
-        common_dir
-    } else {
-        repo_root.join(common_dir)
-    };
-    let exclude_path = common_dir.join("info").join("exclude");
-    std::fs::create_dir_all(
-        exclude_path
-            .parent()
-            .ok_or_else(|| "git exclude path had no parent".to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
-    if !existing.lines().any(|line| line.trim() == "/.phoenix/") {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&exclude_path)
-            .map_err(|error| error.to_string())?;
-        if !existing.is_empty() && !existing.ends_with('\n') {
-            writeln!(file).map_err(|error| error.to_string())?;
-        }
-        writeln!(file, "/.phoenix/").map_err(|error| error.to_string())?;
-    }
-    Ok(())
 }
 
 #[allow(dead_code, reason = "Project scheduler is not yet enabled")]
@@ -3031,15 +3092,19 @@ mod product_creation_delivery_replay_tests {
             spawned_from_conversation_id: None,
         }
     }
-    fn test_runtime_manager(db: Database) -> Arc<RuntimeManager> {
-        Arc::new(RuntimeManager::new(
+    fn test_runtime_manager(db: Database, home: &Path) -> Arc<RuntimeManager> {
+        let environment = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(home);
+        let retriever = Arc::new(db.fts_retriever());
+        Arc::new(RuntimeManager::new_with_message_retriever_and_runtime_env(
             db,
             Arc::new(ModelRegistry::new_empty()),
+            retriever,
             PlatformCapability::None {
                 details: "test".to_string(),
             },
             Arc::new(McpClientManager::new()),
             None,
+            &environment,
         ))
     }
 
@@ -3093,7 +3158,8 @@ mod product_creation_delivery_replay_tests {
     async fn retry_checkpoints_skip_completed_phases_without_regressing_durable_stage() {
         use phoenix_db::ProductCreationProvisioningStage as Stage;
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         db.accept_product_creation(
             "later-stage",
             &ProductCreationIntent {
@@ -3219,7 +3285,8 @@ mod product_creation_delivery_replay_tests {
     async fn skipped_retry_checkpoint_rejects_replaced_and_cancelled_claims() {
         use phoenix_db::ProductCreationProvisioningStage as Stage;
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let mut old = accept_and_claim_product_at(&db, "skipped-fence", Path::new("/tmp")).await;
         advance_product_metadata_for_test(&db, &old).await;
         old.job = db
@@ -3341,11 +3408,329 @@ mod product_creation_delivery_replay_tests {
         .unwrap()
     }
 
+    #[test]
+    fn external_workspace_path_is_separate_and_rejects_symlinks_and_overlap() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&repo).unwrap();
+        let expected = home
+            .canonicalize()
+            .unwrap()
+            .join("Developer/Phoenix/id/checkout");
+        assert_eq!(
+            external_managed_worktree_path(&home, &repo, "id").unwrap(),
+            expected
+        );
+        assert!(external_managed_worktree_path(&home, &repo, "../escape").is_err());
+        assert!(external_managed_worktree_path(&home, &home, "id").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&repo, home.join("Developer")).unwrap();
+            assert!(external_managed_worktree_path(&home, &repo, "id").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_creation_retains_missing_reserved_worktree() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "ambiguous-reservation", &repo).await;
+        let path = external_managed_worktree_path(
+            manager.runtime_home(),
+            &repo,
+            claimed.job.product_conversation_id.as_str(),
+        )
+        .unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "ambiguous-reservation:worktree",
+                "ambiguous-reservation",
+                &claimed.claim,
+                repo.to_str().unwrap(),
+                path.to_str().unwrap(),
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap());
+        cleanup_and_retry_unpublished_product_creation(
+            &manager,
+            "ambiguous-reservation",
+            &claimed.claim,
+            &claimed.job,
+            "test failure",
+        )
+        .await
+        .unwrap();
+        let job = db
+            .get_product_creation_job("ambiguous-reservation")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "cleanup_ambiguous");
+        assert!(job.last_error.unwrap().contains("test failure"));
+        let reservations = db
+            .get_product_creation_resource_reservations("ambiguous-reservation")
+            .await
+            .unwrap();
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(reservations[0].resource_identity, path.to_str().unwrap());
+        assert_ne!(reservations[0].status, "released");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn unexpected_reservation_is_not_adopted_or_released() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "unexpected-reservation", &repo).await;
+        let foreign = home.path().join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join("valuable"), b"untouched").unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "unexpected-reservation:worktree",
+                "unexpected-reservation",
+                &claimed.claim,
+                repo.to_str().unwrap(),
+                foreign.to_str().unwrap(),
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap());
+        let error = process_claimed_product_creation(&manager, &claimed)
+            .await
+            .unwrap_err();
+        assert!(error.contains("does not match"), "{error}");
+        cleanup_and_retry_unpublished_product_creation(
+            &manager,
+            "unexpected-reservation",
+            &claimed.claim,
+            &claimed.job,
+            &error,
+        )
+        .await
+        .unwrap();
+        let reservations = db
+            .get_product_creation_resource_reservations("unexpected-reservation")
+            .await
+            .unwrap();
+        assert_eq!(reservations[0].resource_identity, foreign.to_str().unwrap());
+        assert_ne!(reservations[0].status, "released");
+        assert_eq!(
+            std::fs::read(foreign.join("valuable")).unwrap(),
+            b"untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_owned_replay_paths_are_retained_without_recreation() {
+        for legacy in [false, true] {
+            let (_directory, repo) = initialized_product_repository();
+            let db = Database::open_in_memory().await.unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let manager = test_runtime_manager(db.clone(), home.path());
+            let claimed = accept_and_claim_product_at(&db, "missing-replay", &repo).await;
+            let id = claimed.job.product_conversation_id.as_str();
+            let path = if legacy {
+                deterministic_worktree_path(repo.to_str().unwrap(), id)
+            } else {
+                external_managed_worktree_path(manager.runtime_home(), &repo, id).unwrap()
+            };
+            assert!(db
+                .reserve_product_creation_resource(
+                    "missing-replay:worktree",
+                    "missing-replay",
+                    &claimed.claim,
+                    repo.to_str().unwrap(),
+                    path.to_str().unwrap(),
+                    phoenix_time::utc_now()
+                )
+                .await
+                .unwrap());
+            assert!(db
+                .record_product_creation_resource_ownership(
+                    "missing-replay",
+                    &claimed.claim,
+                    path.to_str().unwrap(),
+                    "owner",
+                    phoenix_time::utc_now()
+                )
+                .await
+                .unwrap());
+            let error = process_claimed_product_creation(&manager, &claimed)
+                .await
+                .unwrap_err();
+            assert!(error.contains("requires manual recovery"), "{error}");
+            cleanup_and_retry_unpublished_product_creation(
+                &manager,
+                "missing-replay",
+                &claimed.claim,
+                &claimed.job,
+                &error,
+            )
+            .await
+            .unwrap();
+            let reservation = db
+                .get_product_creation_resource_reservations("missing-replay")
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_ne!(reservation.status, "released");
+            assert_eq!(reservation.ownership_token.as_deref(), Some("owner"));
+            assert!(!path.exists());
+            assert_eq!(
+                db.get_product_creation_job("missing-replay")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "cleanup_ambiguous"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_external_reservation_reopens_existing_owned_worktree() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "external-replay", &repo).await;
+        let path = external_managed_worktree_path(
+            manager.runtime_home(),
+            &repo,
+            claimed.job.product_conversation_id.as_str(),
+        )
+        .unwrap();
+        let (oid, _) = strict_product_creation_pin(&repo).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::git_ops::run_git(
+            &repo,
+            &["worktree", "add", "--detach", path.to_str().unwrap(), &oid],
+        )
+        .unwrap();
+        write_product_creation_owner_marker(&path, "replay-owner").unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "external-replay:worktree",
+                "external-replay",
+                &claimed.claim,
+                repo.to_str().unwrap(),
+                path.to_str().unwrap(),
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .record_product_creation_resource_ownership(
+                "external-replay",
+                &claimed.claim,
+                path.to_str().unwrap(),
+                "replay-owner",
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap());
+        let _delivery_result = process_claimed_product_creation(&manager, &claimed).await;
+        let job = db
+            .get_product_creation_job("external-replay")
+            .await
+            .unwrap()
+            .unwrap();
+        let conversation = db
+            .get_conversation(
+                job.published_conversation_id
+                    .as_ref()
+                    .expect("replayed worktree was not published"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(Path::new(&conversation.cwd), path);
+        assert_eq!(
+            read_product_creation_owner_marker(&path)
+                .unwrap()
+                .as_deref(),
+            Some("replay-owner")
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_legacy_reservation_reopens_existing_owned_worktree() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "legacy-reopen", &repo).await;
+        let path = deterministic_worktree_path(
+            repo.to_str().unwrap(),
+            claimed.job.product_conversation_id.as_str(),
+        );
+        let (oid, _) = strict_product_creation_pin(&repo).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::git_ops::run_git(
+            &repo,
+            &["worktree", "add", "--detach", path.to_str().unwrap(), &oid],
+        )
+        .unwrap();
+        write_product_creation_owner_marker(&path, "legacy-owner").unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "legacy-reopen:worktree",
+                "legacy-reopen",
+                &claimed.claim,
+                repo.to_str().unwrap(),
+                path.to_str().unwrap(),
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .record_product_creation_resource_ownership(
+                "legacy-reopen",
+                &claimed.claim,
+                path.to_str().unwrap(),
+                "legacy-owner",
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap());
+        let _delivery_result = process_claimed_product_creation(&manager, &claimed).await;
+        let job = db
+            .get_product_creation_job("legacy-reopen")
+            .await
+            .unwrap()
+            .unwrap();
+        let conversation = db
+            .get_conversation(
+                job.published_conversation_id
+                    .as_ref()
+                    .expect("legacy worktree was not published"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(Path::new(&conversation.cwd), path);
+        assert_eq!(
+            read_product_creation_owner_marker(&path)
+                .unwrap()
+                .as_deref(),
+            Some("legacy-owner")
+        );
+        assert!(!home.path().join("Developer/Phoenix").exists());
+    }
+
     #[tokio::test]
     async fn product_worker_materializes_persisted_pin_detached_without_changing_refs() {
         let (_directory, repo) = initialized_product_repository();
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let mut claimed = accept_and_claim_product_at(&db, "git-pin", repo.as_path()).await;
         let (oid, base) = strict_product_creation_pin(repo.as_path()).unwrap();
         assert_eq!(base, "main");
@@ -3383,10 +3768,12 @@ mod product_creation_delivery_replay_tests {
         let original_head =
             crate::git_ops::run_git(repo.as_path(), &["rev-parse", "HEAD"]).unwrap();
         assert_ne!(original_head.trim(), persisted_oid);
-        let worktree = deterministic_worktree_path(
-            repo.as_path().to_str().unwrap(),
+        let worktree = external_managed_worktree_path(
+            manager.runtime_home(),
+            repo.as_path(),
             claimed.job.product_conversation_id.as_str(),
-        );
+        )
+        .unwrap();
         let result = Box::pin(process_product_creation_until_closed(&manager, claimed)).await;
         let job = db
             .get_product_creation_job("git-pin")
@@ -3423,12 +3810,15 @@ mod product_creation_delivery_replay_tests {
         let before_refs = product_repository_refs(repo.as_path());
         let lock = RepositoryMutationLock::acquire(repo.as_path()).unwrap();
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let claimed = accept_and_claim_product_at(&db, "cancel-lock", repo.as_path()).await;
-        let worktree = deterministic_worktree_path(
-            repo.as_path().to_str().unwrap(),
+        let worktree = external_managed_worktree_path(
+            manager.runtime_home(),
+            repo.as_path(),
             claimed.job.product_conversation_id.as_str(),
-        );
+        )
+        .unwrap();
         let worker = tokio::spawn({
             let manager = Arc::clone(&manager);
             let claimed = claimed.clone();
@@ -3510,7 +3900,8 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     async fn direct_product_creation_advances_noop_phases_in_sequence() {
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().canonicalize().unwrap();
         sqlx::raw_sql(
@@ -3584,7 +3975,8 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     async fn scheduler_discovers_accepted_job_without_request_wake() {
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         manager.start_creation_worker().await.unwrap();
         let (idle_tx, idle_rx) = tokio::sync::oneshot::channel();
         *manager.creation_worker_idle_signal.lock().unwrap() = Some(idle_tx);
@@ -3668,7 +4060,8 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap()
             .unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         manager.start_creation_worker().await.unwrap();
         let observed = phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
@@ -3954,7 +4347,8 @@ mod product_creation_delivery_replay_tests {
     #[allow(clippy::too_many_lines)]
     async fn slow_delivery_enqueue_fence(lease: EnqueueLease) {
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let directory = tempfile::tempdir().unwrap();
         let delivery =
             seed_live_delivery(&db, directory.path(), "slow-delivery", "slow-root").await;
@@ -4064,7 +4458,8 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     async fn delivery_heartbeat_at_exact_expiry_drops_work_without_reviving_claim() {
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let directory = tempfile::tempdir().unwrap();
         let delivery =
             seed_live_delivery(&db, directory.path(), "expired-heartbeat", "expired-root").await;
@@ -4103,7 +4498,8 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     async fn delivery_heartbeat_observes_committed_cancellation_and_drops_work() {
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let directory = tempfile::tempdir().unwrap();
         let delivery = seed_live_delivery(
             &db,
@@ -4169,7 +4565,8 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     async fn delivery_heartbeat_stops_replaced_claim_instead_of_awaiting_unfenced_work() {
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let directory = tempfile::tempdir().unwrap();
         let delivery =
             seed_live_delivery(&db, directory.path(), "replace-delivery", "replace-root").await;
@@ -4243,7 +4640,8 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     async fn fatal_authority_closure_drops_pending_delivery_without_late_enqueue() {
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let directory = tempfile::tempdir().unwrap();
         let delivery =
             seed_live_delivery(&db, directory.path(), "fatal-delivery", "fatal-root").await;
@@ -4587,7 +4985,8 @@ mod product_creation_delivery_replay_tests {
         .await
         .unwrap();
         let source_instance_id = db.instance_id().await.unwrap();
-        let manager = test_runtime_manager(db);
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db, home.path());
         let origin = crate::db::ProductCreationOrigin::InternalConversation {
             source_instance_id,
             product_conversation_id: "coordinator-product".parse().unwrap(),
@@ -4659,7 +5058,8 @@ mod product_creation_delivery_replay_tests {
             &origin,
             crate::db::ProductCreationOrigin::HistoricalInternal(_)
         ));
-        let manager = test_runtime_manager(db);
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db, home.path());
 
         let expanded = expand_product_creation_objective(
             &manager,
@@ -4821,7 +5221,8 @@ mod product_creation_delivery_replay_tests {
             },
             job: pending,
         };
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
 
         let error = Box::pin(deliver_product_creation_objective(
             &manager,
@@ -4847,7 +5248,8 @@ mod product_creation_delivery_replay_tests {
         let db = Database::open_in_memory().await.unwrap();
         let request_id = "req-retry-identities";
         let conversation_id = "conv-retry-identities";
-        let manager = test_runtime_manager(db.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
         let (_intent, accepted_product_id, publish_claim_lease_until) =
             seed_retry_identity_delivery(
                 &db,
@@ -4978,53 +5380,6 @@ mod product_creation_path_classification_tests {
 }
 
 #[cfg(test)]
-mod product_creation_ignore_tests {
-    use super::*;
-
-    #[test]
-    fn staging_ignore_uses_common_exclude_without_rewriting_gitignore() {
-        let repo = tempfile::tempdir().unwrap();
-        crate::git_ops::run_git(repo.path(), &["init"]).unwrap();
-        let gitignore = repo.path().join(".gitignore");
-        let original = b"target/\n\xff\xfe\n";
-        std::fs::write(&gitignore, original).unwrap();
-
-        ensure_phoenix_staging_ignored(repo.path()).unwrap();
-        ensure_phoenix_staging_ignored(repo.path()).unwrap();
-
-        assert_eq!(std::fs::read(gitignore).unwrap(), original);
-        let common_dir =
-            crate::git_ops::run_git(repo.path(), &["rev-parse", "--git-common-dir"]).unwrap();
-        let exclude = repo.path().join(common_dir.trim()).join("info/exclude");
-        let contents = std::fs::read_to_string(exclude).unwrap();
-        assert_eq!(
-            contents
-                .lines()
-                .filter(|line| *line == "/.phoenix/")
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn staging_ignore_separates_from_unterminated_common_exclude() {
-        let repo = tempfile::tempdir().unwrap();
-        crate::git_ops::run_git(repo.path(), &["init"]).unwrap();
-        let common_dir =
-            crate::git_ops::run_git(repo.path(), &["rev-parse", "--git-common-dir"]).unwrap();
-        let exclude = repo.path().join(common_dir.trim()).join("info/exclude");
-        std::fs::write(&exclude, "existing-rule").unwrap();
-
-        ensure_phoenix_staging_ignored(repo.path()).unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(exclude).unwrap(),
-            "existing-rule\n/.phoenix/\n"
-        );
-    }
-}
-
-#[cfg(test)]
 mod product_creation_staging_ownership_tests {
     use super::*;
 
@@ -5092,8 +5447,40 @@ mod product_creation_staging_ownership_tests {
     }
 
     #[tokio::test]
-    async fn absent_staging_resource_is_already_reconciled() {
-        let root = tempfile::tempdir().unwrap();
+    async fn cleanup_waits_for_inflight_materialization_before_inspection() {
+        let repo = initialized_repo();
+        let path = repo.path().join(".phoenix/worktrees/inflight");
+        let lock = RepositoryMutationLock::acquire(repo.path()).unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let path = path.clone();
+            let repo = repo.path().to_path_buf();
+            async move {
+                cleanup_unpublished_product_staging_path_with_hook(
+                    path.to_str(),
+                    repo.to_str(),
+                    Some("owner-token"),
+                    move || {
+                        let _ = entered_tx.send(());
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            }
+        });
+        entered_rx.await.unwrap();
+        assert!(!task.is_finished());
+        add_detached_worktree(repo.path(), &path);
+        write_product_creation_owner_marker(&path, "owner-token").unwrap();
+        drop(lock);
+        assert_eq!(task.await.unwrap(), StagingCleanupOutcome::Cleaned);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn absent_staging_resource_is_ambiguous() {
+        let root = initialized_repo();
         let path = root.path().join("absent");
 
         let outcome = cleanup_unpublished_product_staging_path(
@@ -5105,7 +5492,12 @@ mod product_creation_staging_ownership_tests {
         .unwrap()
         .unwrap();
 
-        assert_eq!(outcome, StagingCleanupOutcome::AlreadyAbsent);
+        assert_eq!(
+            outcome,
+            StagingCleanupOutcome::OwnershipConflict(
+                StagingOwnershipConflict::MissingReservedResource
+            )
+        );
     }
 
     #[tokio::test]
@@ -5892,6 +6284,55 @@ fn validate_existing_worktree(path: &Path) -> Result<(), (String, ErrorKind)> {
         ));
     }
     Ok(())
+}
+
+fn external_managed_worktree_path(
+    home: &Path,
+    repository: &Path,
+    conversation_id: &str,
+) -> Result<PathBuf, String> {
+    let mut components = Path::new(conversation_id).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err("invalid workspace identity".to_string());
+    }
+    let mut path = home
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve runtime home: {error}"))?;
+    let repository = repository
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve input repository: {error}"))?;
+    for component in ["Developer", "Phoenix", conversation_id, "checkout"] {
+        path.push(component);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "workspace path contains a symlink: {}",
+                    path.display()
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!(
+                    "workspace path is not a directory: {}",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect workspace path {}: {error}",
+                    path.display()
+                ))
+            }
+        }
+    }
+    let workspace = path.parent().ok_or("external workspace has no parent")?;
+    if workspace.starts_with(&repository) || repository.starts_with(workspace) {
+        return Err("external workspace overlaps the input repository".to_string());
+    }
+    Ok(path)
 }
 
 fn deterministic_worktree_path(repo_root: &str, conv_id: &str) -> std::path::PathBuf {

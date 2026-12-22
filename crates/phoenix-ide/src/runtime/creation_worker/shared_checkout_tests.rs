@@ -15,15 +15,19 @@ use phoenix_core::llm_language::LlmLanguage;
 use phoenix_llm::ModelRegistry;
 use std::collections::BTreeMap;
 
-fn manager(db: Database) -> Arc<RuntimeManager> {
-    Arc::new(RuntimeManager::new(
+fn manager(db: Database, home: &Path) -> Arc<RuntimeManager> {
+    let environment = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(home);
+    let retriever = Arc::new(db.fts_retriever());
+    Arc::new(RuntimeManager::new_with_message_retriever_and_runtime_env(
         db,
         Arc::new(ModelRegistry::new_empty()),
+        retriever,
         PlatformCapability::None {
             details: "test".to_string(),
         },
         Arc::new(McpClientManager::new()),
         None,
+        &environment,
     ))
 }
 
@@ -191,7 +195,8 @@ async fn shared_checkout_publishes_in_the_exact_directory_and_survives_close() {
     let fixture = dirty_checkout();
     let before = snapshot(&fixture.repo);
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
 
     accept(
         &db,
@@ -247,7 +252,8 @@ async fn retrying_a_shared_request_replays_without_a_second_effect() {
     let fixture = dirty_checkout();
     let before = snapshot(&fixture.repo);
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
     let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
     accept(&db, "shared-retry", &shared).await;
     drain_pending_jobs(&manager).await.unwrap();
@@ -291,7 +297,8 @@ async fn cancelling_a_shared_request_leaves_the_checkout_alone() {
     let fixture = dirty_checkout();
     let before = snapshot(&fixture.repo);
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
 
     // Cancelled before any worker touched it.
     accept(
@@ -351,7 +358,8 @@ async fn failed_shared_creation_on_a_plain_directory_creates_nothing() {
     let plain = directory.path().canonicalize().unwrap();
     std::fs::write(plain.join("keep.txt"), "mine\n").unwrap();
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
     accept(
         &db,
         "shared-plain",
@@ -389,7 +397,8 @@ async fn shared_checkout_keeps_ordinary_path_validation_and_never_creates_direct
     let fixture = dirty_checkout();
     let before = snapshot(&fixture.repo);
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
     let link = fixture.repo.with_extension("link");
     std::os::unix::fs::symlink(&fixture.repo, &link).unwrap();
     let missing = fixture.repo.join("not-created-yet");
@@ -439,7 +448,8 @@ async fn shared_checkout_keeps_ordinary_path_validation_and_never_creates_direct
 async fn shared_and_managed_conversations_coexist_and_close_independently() {
     let fixture = dirty_checkout();
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
     let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
     accept(&db, "shared-a", &shared).await;
     accept(&db, "shared-b", &shared).await;
@@ -469,7 +479,16 @@ async fn shared_and_managed_conversations_coexist_and_close_independently() {
     let (managed_job, managed_conversation) = &published[2];
     assert_eq!(managed_conversation.conv_mode.label(), "Product");
     let managed_worktree = PathBuf::from(&managed_conversation.cwd);
-    assert!(managed_worktree.starts_with(fixture.repo.join(".phoenix/worktrees")));
+    assert_eq!(
+        managed_worktree,
+        manager
+            .runtime_home()
+            .canonicalize()
+            .unwrap()
+            .join("Developer/Phoenix")
+            .join(managed_job.product_conversation_id.as_str())
+            .join("checkout")
+    );
     assert!(managed_worktree.is_dir());
     assert_eq!(published[0].1.cwd, published[1].1.cwd);
     assert_eq!(published[0].1.cwd, fixture.cwd.to_string_lossy());
@@ -549,10 +568,58 @@ fn git_status_of(snapshot: &CheckoutSnapshot) -> String {
 }
 
 #[tokio::test]
-async fn default_workspace_still_allocates_a_managed_worktree() {
+async fn managed_siblings_have_distinct_external_checkouts() {
     let fixture = dirty_checkout();
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
+    let managed = intent(&fixture.repo, ProductCreationWorkspace::ManagedWorktree);
+    accept(&db, "sibling-one", &managed).await;
+    accept(&db, "sibling-two", &managed).await;
+    drain_pending_jobs(&manager).await.unwrap();
+    let first = job(&db, "sibling-one").await;
+    let second = job(&db, "sibling-two").await;
+    let first_conversation = db
+        .get_conversation(first.published_conversation_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    let second_conversation = db
+        .get_conversation(second.published_conversation_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    let root = home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Developer/Phoenix");
+    let first_path = root
+        .join(first.product_conversation_id.as_str())
+        .join("checkout");
+    let second_path = root
+        .join(second.product_conversation_id.as_str())
+        .join("checkout");
+    assert_ne!(first_path, second_path);
+    assert_eq!(Path::new(&first_conversation.cwd), first_path);
+    assert_eq!(Path::new(&second_conversation.cwd), second_path);
+    std::fs::write(first_path.join("sibling-only"), b"one").unwrap();
+    assert!(!second_path.join("sibling-only").exists());
+    assert!(!fixture.repo.join("sibling-only").exists());
+}
+
+#[tokio::test]
+async fn default_workspace_still_allocates_a_managed_worktree() {
+    let fixture = dirty_checkout();
+    std::fs::write(
+        fixture.repo.join(".git/info/exclude"),
+        b"existing-rule\n\xff\xfe",
+    )
+    .unwrap();
+    let before = snapshot(&fixture.repo);
+    let index_before = std::fs::read(fixture.repo.join(".git/index")).unwrap();
+    let exclude_before = std::fs::read(fixture.repo.join(".git/info/exclude")).unwrap();
+    let db = Database::open_in_memory().await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
     accept(
         &db,
         "managed-default",
@@ -569,8 +636,39 @@ async fn default_workspace_still_allocates_a_managed_worktree() {
         .get_conversation(published.published_conversation_id.as_ref().unwrap())
         .await
         .unwrap();
+    let after = snapshot(&fixture.repo);
+    assert_eq!(before.files, after.files);
+    let without_worktree_registration = |snapshot: &CheckoutSnapshot| {
+        snapshot
+            .git_state
+            .iter()
+            .filter(|entry| !entry.starts_with("[\"worktree\", \"list\", \"--porcelain\"]\n"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        without_worktree_registration(&before),
+        without_worktree_registration(&after)
+    );
+    assert_eq!(
+        index_before,
+        std::fs::read(fixture.repo.join(".git/index")).unwrap()
+    );
+    assert_eq!(
+        exclude_before,
+        std::fs::read(fixture.repo.join(".git/info/exclude")).unwrap()
+    );
     assert_eq!(conversation.conv_mode.label(), "Product");
-    assert!(Path::new(&conversation.cwd).starts_with(fixture.repo.join(".phoenix/worktrees")));
+    assert_eq!(
+        PathBuf::from(&conversation.cwd),
+        manager
+            .runtime_home()
+            .canonicalize()
+            .unwrap()
+            .join("Developer/Phoenix")
+            .join(published.product_conversation_id.as_str())
+            .join("checkout")
+    );
     assert_eq!(
         environment_kind(&db, &conversation.id).await,
         "allocated_worktree"

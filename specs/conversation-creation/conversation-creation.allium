@@ -74,7 +74,7 @@ entity CreationJob {
     delivery_attempt: Integer
     delivery_retry_at: Timestamp? when status = delivery_pending
     next_attempt_at: Timestamp when status = retry_scheduled
-    error_message: String when status in { failed, delivery_failed }
+    error_message: String when status in { failed, delivery_failed, cleanup_ambiguous }
 
     transitions status {
         accepted -> claimed
@@ -84,6 +84,7 @@ entity CreationJob {
         claimed -> retry_scheduled
         claimed -> delivery_pending
         claimed -> failed
+        claimed -> cleanup_ambiguous
         claimed -> cancelling
         claimed -> deletion_pending
         retry_scheduled -> claimed
@@ -128,6 +129,11 @@ entity CreationJob {
     invariant DeliveryAttemptBudgetBounded {
         delivery_attempt >= 1 and delivery_attempt <= config.max_attempts
     }
+}
+
+entity WorktreeReservation {
+    job: CreationJob
+    active: Boolean
 }
 
 entity StagedAggregate {
@@ -289,6 +295,29 @@ rule LocalMainStartingPinSelectedWithoutOrigin {
         branch_name: "main",
         source: local_main_without_origin
     )
+}
+
+-- REQ-CCR-003, REQ-CCR-004
+rule ProvisioningFailureRetainsReservedWorktree {
+    when: ProvisioningStageFailed(job, worker, token, generation, transient, error_message)
+
+    requires: job.status = claimed
+    requires: job.claim_owner = worker
+    requires: job.claim_token = token
+    requires: job.generation = generation
+    requires: job.lease_until != null
+    requires: job.lease_until > now()
+    requires: WorktreeReservation.exists(job: job, active: true)
+
+    ensures: job.status = cleanup_ambiguous
+    ensures: job.claim_owner = null
+    ensures: job.claim_token = null
+    ensures: job.lease_until = null
+    ensures: job.error_message != null
+    ensures: CleanupLeftForManualResolution(job.request_id)
+    @guidance
+        -- The diagnostic retains the provisioning error and identifies the recorded repository,
+        -- path, registration and ownership evidence for investigation.
 }
 
 rule StartingPinResolutionFailureIsRetryableAndNeverFallsBack {
@@ -519,6 +548,7 @@ rule StaleClaimResultRejected {
 rule TransientFailureSchedulesRetry {
     when: ProvisioningStageFailed(job, worker, token, generation, transient, error_message)
 
+    requires: not WorktreeReservation.exists(job: job, active: true)
     requires: job.status = claimed
     requires: job.claim_owner = worker
     requires: job.claim_token = token
@@ -538,6 +568,7 @@ rule TransientFailureSchedulesRetry {
 rule RetryBudgetExhaustedFailsCreation {
     when: ProvisioningStageFailed(job, worker, token, generation, transient, error_message)
 
+    requires: not WorktreeReservation.exists(job: job, active: true)
     requires: job.status = claimed
     requires: job.claim_owner = worker
     requires: job.claim_token = token
@@ -554,6 +585,7 @@ rule RetryBudgetExhaustedFailsCreation {
 rule PermanentFailureFailsCreation {
     when: ProvisioningStageFailed(job, worker, token, generation, permanent, error_message)
 
+    requires: not WorktreeReservation.exists(job: job, active: true)
     requires: job.status = claimed
     requires: job.claim_owner = worker
     requires: job.claim_token = token
@@ -696,7 +728,7 @@ surface CreationControls {
     exposes:
         job.status
         job.creation_intent when job.status in { accepted, claimed, retry_scheduled, delivery_pending, delivery_failed, cancelling, cancelled, failed, cleanup_ambiguous }
-        job.error_message when job.status in { failed, delivery_failed }
+        job.error_message when job.status in { failed, delivery_failed, cleanup_ambiguous }
 
     provides:
         StructurallyValidCreationRequested(request_id, conversation_id, creation_intent, accepted_handle)

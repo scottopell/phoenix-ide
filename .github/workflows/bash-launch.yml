@@ -84,4 +84,7 @@ jobs:
                 or test(macos_process_inventory_failures_are_absent_evidence)
                 or test(expired_macos_process_inventory_stops_before_listing)
                 or test(macos_process_inventory_retries_full_buffer_and_accepts_complete_list)
-                or test(macos_disposable_detached_worktree_retires_with_real_writer_scans)))'
+                or test(macos_disposable_detached_worktree_retires_with_real_writer_scans)
+                or test(runtime::creation_worker::product_creation_delivery_replay_tests)
+                or test(runtime::creation_worker::product_creation_staging_ownership_tests)
+                or test(runtime::creation_worker::shared_checkout_tests)))'

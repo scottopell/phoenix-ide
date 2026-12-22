@@ -90,10 +90,13 @@ AND provide full tool access (bash, patch, all tools)
 
 ### REQ-PROJ-005: Worktree Paths Are Unique by Construction
 
-WHEN a worktree is created for a Git-backed ProductConversation
-THE SYSTEM SHALL place it at `.phoenix/worktrees/{product-conversation-id}/` relative to the
-repository root
-AND ensure `.phoenix/` is excluded through the repository's local Git common-directory `info/exclude` file without rewriting the user's tracked `.gitignore`
+WHEN a new standalone managed worktree is created for a Git-backed ProductConversation
+THE SYSTEM SHALL place it at `Developer/Phoenix/{product-conversation-id}/checkout` beneath the server user's home directory, outside the input repository
+AND SHALL NOT modify the source checkout's files, index, refs, tracked ignore files, or local Git exclude to accommodate the workspace
+AND SHALL preserve the exact persisted destination and repository association of an existing reservation rather than move or replace it
+AND SHALL accept replay only for the exact legacy destination or the exact external destination under the configured home, retaining other reservations for investigation
+AND SHALL retain an active reservation and report an actionable ambiguity on creation failure without assuming a missing path proves safe release
+AND SHALL serialize cancellation cleanup with repository mutation and retain a missing reserved path as ambiguous
 
 WHEN two conversations create worktrees for the same GitRepository simultaneously
 THE SYSTEM SHALL create separate directories for each
@@ -273,13 +276,16 @@ AND SHALL preserve ambiguity when external ownership or cleanup safety cannot be
 
 ### REQ-CCR-004: Bounded Retry
 
-WHEN provisioning fails for a transient reason
+WHEN provisioning fails for a transient reason without an active resource reservation
 THE SYSTEM SHALL durably schedule no more than four total attempts using delays of 2 seconds, 10 seconds, and 30 seconds between subsequent attempts
 
-WHEN the retry budget is exhausted
+WHEN provisioning fails with an active resource reservation
+THE SYSTEM SHALL retain the reservation, classify the job as cleanup-ambiguous, and provide the original error and an actionable diagnostic without releasing the resource based on path absence
+
+WHEN the retry budget is exhausted without an active resource reservation
 THE SYSTEM SHALL preserve a failed conversation record with the original creation intent and final error
 
-WHEN provisioning fails for a permanent reason
+WHEN provisioning fails for a permanent reason without an active resource reservation
 THE SYSTEM SHALL preserve the failed conversation without an automatic retry
 
 ### REQ-CCR-005: Repository Mutation Serialization
@@ -287,8 +293,8 @@ THE SYSTEM SHALL preserve the failed conversation without an automatic retry
 WHEN creation mutates Git refs or worktrees
 THE SYSTEM SHALL serialize mutation by canonical repository identity across live Phoenix processes
 AND cleanup SHALL remove only resources whose durable ownership still belongs to the cleanup operation
-AND deterministic staging paths beneath the repository's `.phoenix/worktrees` namespace SHALL be a Phoenix-private resource namespace whose Phoenix writers serialize through the repository mutation lock
-AND cleanup ownership checks SHALL protect against stale Phoenix operations and observed identity mismatch within that namespace, while hostile same-user filesystem mutation outside Phoenix writers is not part of the automatic-cleanup threat model
+AND deterministic staging paths SHALL be Phoenix-private resources whose Phoenix writers serialize through the repository mutation lock
+AND cleanup ownership checks SHALL protect against stale Phoenix operations and observed identity mismatch, while hostile same-user filesystem mutation outside Phoenix writers is not part of the automatic-cleanup threat model
 AND SHALL enter an explicit non-destructive ambiguous cleanup outcome when ownership, equivalence, or safety cannot be proven exactly
 
 ADR-043 records the private staging namespace and automatic-cleanup threat boundary for this requirement.
