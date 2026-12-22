@@ -3526,15 +3526,16 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
             .unwrap()
     };
     for _ in 0..2 {
-        assert_ne!(
-            reversed_app
-                .clone()
-                .oneshot(reversed_post())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::ACCEPTED
-        );
+        let response = reversed_app.clone().oneshot(reversed_post()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("private direct roots must be checkout then directory"));
         assert!(db
             .get_product_creation_job(&reversed_request)
             .await

@@ -160,17 +160,13 @@ async fn submit(
 }
 
 #[cfg(unix)]
-async fn submit_owned(
-    state: AppState,
-    id: String,
-    input: MemberInput,
-    #[cfg(test)] runtime_started: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
-    use phoenix_db::ProductCreationAcceptOutcome;
-    let objective = input
-        .objective
-        .ok_or_else(|| fixture_error(StatusCode::BAD_REQUEST, "objective required"))?;
-    if uuid::Uuid::parse_str(&input.request_id).is_err() || objective.trim().is_empty() {
+fn validate_member_input(input: &MemberInput) -> Result<(), FixtureError> {
+    if uuid::Uuid::parse_str(&input.request_id).is_err()
+        || input
+            .objective
+            .as_ref()
+            .is_none_or(|objective| objective.trim().is_empty())
+    {
         return Err(fixture_error(
             StatusCode::BAD_REQUEST,
             "valid request ID and objective required",
@@ -184,6 +180,21 @@ async fn submit_owned(
             "direct checkout required",
         ));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn submit_owned(
+    state: AppState,
+    id: String,
+    input: MemberInput,
+    #[cfg(test)] runtime_started: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
+    use phoenix_db::ProductCreationAcceptOutcome;
+    validate_member_input(&input)?;
+    let objective = input
+        .objective
+        .ok_or_else(|| fixture_error(StatusCode::BAD_REQUEST, "objective required"))?;
     let existing = state
         .db
         .get_product_creation_job(&input.request_id)
