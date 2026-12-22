@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { api, type McpReloadResult, type McpServerStatus } from '../api';
+import { McpConnectionsPage } from '../pages/McpConnectionsPage';
 import { McpStatusPanel } from './McpStatusPanel';
 
 vi.mock('../api', async (importOriginal) => {
@@ -461,11 +463,11 @@ describe('ready MCP reauthorization', () => {
   it('explains a provider scope conflict without opening a consent link', async () => {
     vi.stubGlobal('confirm', vi.fn(() => true));
     fetchStub.mockResolvedValueOnce(Response.json({ error: 'provider_scope_conflict' }, { status: 409 }));
-    const showError = vi.fn();
-    render(<McpStatusPanel management showToast={vi.fn()} showError={showError} />);
+    render(<MemoryRouter><McpConnectionsPage /></MemoryRouter>);
     fireEvent.click(await screen.findByRole('button', start));
     expect(await screen.findByText(/Phoenix didn’t replace your login/)).toBeVisible();
-    expect(showError).toHaveBeenCalledWith(expect.stringMatching(/healthy.*provider’s link already specifies access scopes/), 8000);
+    const error = await screen.findByText(/healthy.*provider’s link already specifies access scopes/);
+    expect(error.closest('.toast--error')).toBeVisible();
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
   });
 

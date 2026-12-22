@@ -1,11 +1,12 @@
-import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import { McpStatusPanel } from '../components/McpStatusPanel';
+import { Toast } from '../components/Toast';
+import { useToast } from '../hooks/useToast';
 import './McpConnectionsPage.css';
 
 export function McpConnectionsPage() {
-  const [notice, setNotice] = useState<{ message: string; error: boolean } | null>(null);
+  const { toasts, dismissToast, showSuccess, showError } = useToast();
 
   return (
     <div id="app" className="list-page mcp-connections-page">
@@ -20,13 +21,11 @@ export function McpConnectionsPage() {
             <p>Signing in connects Phoenix to the provider. It doesn’t give an assistant or another app access.</p>
             <p>The server’s row shows your next step and whether it is still connected.</p>
             <p><strong>Reload configuration</strong> reads the host configuration again and retries failed connections.</p>
-            <McpStatusPanel management
-              showToast={message => setNotice({ message, error: false })}
-              showError={message => setNotice({ message, error: true })} />
-            {notice && <p role={notice.error ? 'alert' : 'status'}>{notice.message}</p>}
+            <McpStatusPanel management showToast={showSuccess} showError={showError} />
           </div>
         </section>
       </main>
+      <Toast messages={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
