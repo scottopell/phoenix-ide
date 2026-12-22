@@ -3564,10 +3564,7 @@ mod product_creation_delivery_replay_tests {
         )
         .unwrap();
         let error = external_managed_worktree_path(home.path(), &linked, "id").unwrap_err();
-        assert!(
-            error.contains("overlaps an input repository checkout"),
-            "{error}"
-        );
+        assert!(error.contains("inside an existing Git checkout"), "{error}");
     }
 
     #[test]
