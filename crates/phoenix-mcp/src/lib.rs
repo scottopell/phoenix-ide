@@ -1699,6 +1699,7 @@ struct PendingAuthFlow {
 /// succeeds, so a failed exchange leaves the URL retryable).
 #[derive(Clone)]
 struct FlowSnapshot {
+    issuer: String,
     pkce_verifier: String,
     redirect_uri: String,
     token_endpoint: String,
@@ -1742,6 +1743,7 @@ impl PendingAuthFlow {
 
     fn snapshot(&self) -> FlowSnapshot {
         FlowSnapshot {
+            issuer: self.issuer.clone(),
             pkce_verifier: self.pkce_verifier.clone(),
             redirect_uri: self.redirect_uri.clone(),
             token_endpoint: self.token_endpoint.clone(),
