@@ -3585,8 +3585,8 @@ mod tests {
             crate::tools::AskUserQuestionTool.input_schema()
         );
         assert!(
-            question.defer_loading,
-            "Coordinator questions must preserve REQ-AUQ-008 deferred loading"
+            !question.defer_loading,
+            "Coordinator post_user_question should load eagerly alongside list/withdraw"
         );
     }
 
