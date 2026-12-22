@@ -1079,7 +1079,7 @@ pub(crate) fn is_exact_scope_token(scope: &str) -> bool {
 
 /// A successful token-endpoint response, with `expires_in` already resolved
 /// to an absolute expiry.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenResponse {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -1088,6 +1088,12 @@ pub struct TokenResponse {
     /// `scope`), otherwise `None` — the grant defaults to the requested set.
     pub scopes: Option<Vec<String>>,
     pub(crate) exact_scope_encoding: bool,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse").finish_non_exhaustive()
+    }
 }
 
 /// Failure from OAuth discovery or a token-endpoint grant. The variant matters to the refresh
@@ -1861,6 +1867,9 @@ mod tests {
         .await
         .expect("code exchange succeeds");
         assert_eq!(response.access_token, "access");
+        assert_eq!(response.refresh_token.as_deref(), Some("refresh"));
+        let debug = format!("{response:?}");
+        assert!(!debug.contains("access") && !debug.contains("refresh"));
         let request = request.await.expect("server task");
         assert!(request.starts_with("POST /token HTTP/1.1\r\n"));
         assert!(request
