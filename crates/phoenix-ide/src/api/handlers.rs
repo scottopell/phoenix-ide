@@ -22552,5 +22552,8 @@ mod retired_disk_cleanup_tests {
 
 #[cfg(all(test, unix))]
 mod mcp_first_sign_in_browser;
+#[allow(dead_code, reason = "private router is not registered by default")]
+mod private_project_member;
+
 #[cfg(test)]
 mod project_blueprint_browser_fixture;

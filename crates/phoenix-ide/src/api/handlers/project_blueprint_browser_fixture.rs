@@ -398,50 +398,13 @@ async fn archive(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct MemberInput {
-    request_id: String,
-    #[serde(default)]
-    workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace,
-    objective: Option<String>,
-}
+use super::private_project_member::{
+    archived_request_not_accepted, member_not_accepted, MemberInput,
+};
 
 type FixtureError = (StatusCode, Json<serde_json::Value>);
 fn fixture_error(status: StatusCode, message: &(impl ToString + ?Sized)) -> FixtureError {
     (status, Json(json!({"error": message.to_string()})))
-}
-
-fn member_not_accepted(status: StatusCode, message: &(impl ToString + ?Sized)) -> FixtureError {
-    (
-        status,
-        Json(json!({"error": message.to_string(), "notAccepted": true})),
-    )
-}
-
-async fn archived_request_not_accepted(
-    db: &phoenix_db::Database,
-    project_id: &str,
-    request_id: &str,
-) -> Result<bool, FixtureError> {
-    let mut tx = db
-        .pool()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let (archived, accepted): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM named_projects WHERE id = ?1 AND archived = 1), \
-         EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id = ?2)",
-    )
-    .bind(project_id)
-    .bind(request_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    tx.rollback()
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    Ok(archived && !accepted)
 }
 
 #[cfg(unix)]
@@ -464,46 +427,7 @@ async fn finish_qualification_check(
     }
 }
 
-async fn member_receipt(
-    state: &AppState,
-    request_id: &str,
-) -> Result<serde_json::Value, FixtureError> {
-    let product_id: String = sqlx::query_scalar(
-        "SELECT product_conversation_id FROM product_creation_jobs WHERE request_id = ?1",
-    )
-    .bind(request_id)
-    .fetch_optional(state.db.pool())
-    .await
-    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-    .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
-    let roots: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal")
-        .bind(request_id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let job = state
-        .db
-        .get_product_creation_job(request_id)
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
-    let workspace = job.intent.workspace;
-    let roots: Vec<_> = roots.into_iter().map(|(kind, location)| json!({"kind": if kind == "git_checkout" { if workspace == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout { "direct_git" } else { "managed_git" } } else { "shared_folder" }, "location": location})).collect();
-    let published_slug: Option<String> = sqlx::query_scalar(
-        "SELECT c.slug FROM product_creation_jobs j JOIN conversations c ON c.id = j.published_conversation_id JOIN valid_project_workspace_bindings b ON b.request_id = j.request_id WHERE j.request_id = ?1 AND j.status = 'published'",
-    )
-    .bind(request_id)
-    .fetch_optional(state.db.pool())
-    .await
-    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-    .flatten();
-    if let Some(slug) = published_slug {
-        Ok(
-            json!({"id": product_id, "requestId": request_id, "status": "published", "slug": slug, "workspace": workspace, "roots": roots}),
-        )
-    } else {
-        Ok(
-            json!({"id": product_id, "requestId": request_id, "status": "pending", "workspace": workspace, "roots": roots}),
-        )
-    }
-}
+use super::private_project_member::member_receipt;
 
 async fn list_members(
     State(state): State<AppState>,
@@ -528,6 +452,7 @@ async fn list_members(
 }
 
 #[cfg(target_os = "linux")]
+
 async fn accept_member_http(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2441,6 +2366,8 @@ fn project_fixture_router(
 ) -> axum::Router {
     let production = super::create_router(state.clone());
     let test_routes = axum::Router::new();
+    #[cfg(unix)]
+    let test_routes = test_routes.merge(super::private_project_member::router());
     #[cfg(target_os = "linux")]
     let test_routes = test_routes.route(
         "/api/test/projects/blueprints/{id}/members/{request_id}/edit-shared",

@@ -1627,6 +1627,94 @@ impl Database {
         Ok(ProductCreationAcceptOutcome::Accepted(job))
     }
 
+    #[cfg(unix)]
+    pub async fn accept_private_direct_project_classified<F>(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
+        resolve: F,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
+    where
+        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+    {
+        use crate::workflow::LocalAuthorityResult::{
+            DurableFactEstablished, DurableFactUnclassified,
+        };
+        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => return DurableFactEstablished(Err(error.into())),
+        };
+        let decision: DbResult<Option<ProductCreationAcceptOutcome>> = async {
+            if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
+                let owner: Option<(String, String)> = sqlx::query_as(
+                    "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1",
+                ).bind(request_id).fetch_optional(&mut *tx).await?;
+                let intent = resolve(ProductCreationResolution::Existing(&job))?;
+                return Ok(Some(if owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == "direct")
+                    && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
+                    && job.intent.matches_retry(&intent)
+                { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
+            }
+            let language: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'default_llm_language'")
+                .fetch_optional(&mut *tx).await?;
+            let intent = resolve(ProductCreationResolution::New {
+                default_llm_language: language.as_deref().map(LlmLanguage::parse_or_default).unwrap_or_default(),
+            })?;
+            normalize_product_creation_intent(&intent)?;
+            if intent.workspace != ProductCreationWorkspace::UseThisCheckout || !matches!(intent.origin, ProductCreationOrigin::UserApi) {
+                return Err(DbError::ProductCreationIntentInvalid("private direct checkout required".into()));
+            }
+            let roots = capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?.roots();
+            let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM named_projects WHERE id = ?1 AND archived = 0)")
+                .bind(project_id).fetch_one(&mut *tx).await?;
+            let saved: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal")
+                .bind(project_id).fetch_all(&mut *tx).await?;
+            if roots.len() != 2 || roots.iter().filter(|root| root.0 == "git_checkout").count() != 1 || roots.iter().filter(|root| root.0 == "directory").count() != 1 || !active || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
+                return Err(DbError::Serialization("Project missing, archived, or changed during validation".into()));
+            }
+            let product_id = ProductConversationId::new();
+            if Self::insert_product_creation_job_on(&mut tx, request_id, &product_id, &intent, unix_micros_now()).await? != 1 {
+                return Err(DbError::Serialization("Project request identity conflict".into()));
+            }
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, 'direct')")
+                .bind(request_id).bind(project_id).execute(&mut *tx).await?;
+            for (ordinal, (kind, location, resolved, identity, directory_identity)) in roots.iter().enumerate() {
+                let ordinal = i64::try_from(ordinal).map_err(|_| DbError::Serialization("too many roots".into()))?;
+                sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+                    .bind(request_id).bind(ordinal).bind(kind).bind(location).bind(resolved)
+                    .bind(identity.as_ref().map(|i| &i.checkout)).bind(identity.as_ref().map(|i| &i.git_dir))
+                    .bind(identity.as_ref().map(|i| &i.common_dir)).bind(directory_identity).execute(&mut *tx).await?;
+            }
+            Ok(None)
+        }.await;
+        match decision {
+            Ok(None) => {
+                if tx.commit().await.is_err() {
+                    return DurableFactUnclassified;
+                }
+                DurableFactEstablished(
+                    self.get_product_creation_job(request_id)
+                        .await
+                        .and_then(|job| {
+                            job.ok_or_else(|| {
+                                DbError::Serialization("accepted Project job missing".into())
+                            })
+                        })
+                        .map(ProductCreationAcceptOutcome::Accepted),
+                )
+            }
+            other => {
+                if tx.rollback().await.is_err() {
+                    return DurableFactUnclassified;
+                }
+                DurableFactEstablished(
+                    other.map(|outcome| outcome.expect("accepted branch handled")),
+                )
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn accept_product_creation_authorized<F>(
         &self,
