@@ -180,6 +180,27 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())
     }
 
+    async fn replace_legacy_token(
+        &self,
+        predecessor: McpOAuthGrantId,
+        expected_scopes: &[String],
+        registration: &OAuthRegistrationRecord,
+        replacement: McpOAuthGrantId,
+        record: &OAuthTokenWrite,
+    ) -> Result<bool, String> {
+        self.db
+            .replace_legacy_mcp_oauth_token(
+                predecessor,
+                expected_scopes,
+                &registration_row(registration),
+                replacement,
+                &token_write(record),
+                phoenix_time::utc_now().timestamp(),
+            )
+            .await
+            .map_err(|_| "could not save replacement OAuth grant".to_owned())
+    }
+
     async fn refresh_token(
         &self,
         predecessor: McpOAuthGrantId,

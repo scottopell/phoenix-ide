@@ -1168,6 +1168,8 @@ export interface McpServerStatus {
   enabled: boolean;
   /** Set while awaiting the user to complete an OAuth flow (state = unauthorized). */
   pending_oauth_url?: string;
+  /** The owner can explicitly replace the ready server's legacy OAuth login. */
+  can_reauthorize?: boolean;
   /** Failure cause when state = failed; cleared on a successful reconnect. */
   last_error?: string;
   next_retry_at?: number | null;
@@ -2917,6 +2919,20 @@ export const api = {
       const body = await resp.json().catch(() => null);
       throw new Error(body?.error || 'Failed to reload MCP servers');
     }
+    return resp.json();
+  },
+
+  async reauthorizeMcpServer(name: string): Promise<{ authorization_url: string } | { error: 'provider_scope_conflict' }> {
+    const resp = await fetch(`/api/mcp/servers/${encodeURIComponent(name)}/reauthorize`, {
+      method: 'POST', cache: 'no-store',
+    });
+    if (resp.status === 409) {
+      const body: unknown = await resp.json().catch(() => null);
+      if (body && typeof body === 'object' && 'error' in body && body.error === 'provider_scope_conflict') {
+        return { error: body.error };
+      }
+    }
+    if (!resp.ok) throw new Error('Failed to start MCP sign-in');
     return resp.json();
   },
 

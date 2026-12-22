@@ -9,6 +9,8 @@ pub(crate) use recorded_router::RecordedRouter;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod mcp_broker_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod mcp_ready_reauthorization_tests;
 #[cfg(test)]
 mod unavailable_database_tests;
 
@@ -547,6 +549,10 @@ pub(crate) fn create_router_with_inventory(
         .route("/api/mcp/reload", post(reload_mcp))
         .route("/api/mcp/servers/{name}/disable", post(disable_mcp_server))
         .route("/api/mcp/servers/{name}/enable", post(enable_mcp_server))
+        .route(
+            "/api/mcp/servers/{name}/reauthorize",
+            post(reauthorize_mcp_server),
+        )
         .route("/api/mcp/oauth/callback", get(mcp_oauth_callback))
         .route(
             "/api/conversations/{id}/reminders",
@@ -9278,21 +9284,64 @@ async fn reload_mcp(State(state): State<AppState>) -> impl IntoResponse {
     Json(result).into_response()
 }
 
+async fn reauthorize_mcp_server(
+    State(state): State<AppState>,
+    _owner: super::auth::OwnerAuthenticated,
+    Path(name): Path<String>,
+) -> Response {
+    let response = if phoenix_skills::external::is_valid_extension_name(&name) {
+        match state.mcp_manager.begin_ready_reauthorization(&name).await {
+            Ok(url) => Json(serde_json::json!({ "authorization_url": url })).into_response(),
+            Err(error) => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response(),
+        }
+    } else {
+        StatusCode::BAD_REQUEST.into_response()
+    };
+    mcp_inspection_response(response)
+}
+
+async fn persist_mcp_server_enabled(
+    state: &AppState,
+    name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let db = state.db.clone();
+    let manager = Arc::clone(&state.mcp_manager);
+    let name = name.to_owned();
+    tokio::spawn(async move {
+        manager
+            .set_server_enabled(&name, enabled, async {
+                if enabled {
+                    db.enable_mcp_server(&name).await
+                } else {
+                    db.disable_mcp_server(&name).await
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Disable an MCP server: its tools are excluded from conversations.
 /// The server stays connected for instant re-enable.
 async fn disable_mcp_server(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(e) = state.db.disable_mcp_server(&name).await {
+    if let Err(e) = persist_mcp_server_enabled(&state, &name, false).await {
         tracing::warn!(server = %name, error = %e, "Failed to persist MCP server disable");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
+            Json(serde_json::json!({"error": e})),
         )
             .into_response();
     }
-    state.mcp_manager.disable_server(&name).await;
     tracing::info!(server = %name, "MCP server disabled");
     Json(serde_json::json!({"ok": true})).into_response()
 }
@@ -9353,6 +9402,13 @@ async fn mcp_oauth_callback(State(state): State<AppState>, uri: axum::http::Uri)
                     )
                     .into_response();
                 }
+                Err(error @ phoenix_mcp::oauth::OAuthCallbackError::ReadyReconnect) => {
+                    return mcp_oauth_callback_page(
+                        "Authorization saved; connection not ready",
+                        &error.to_string(),
+                    )
+                    .into_response();
+                }
                 Err(error) => error,
             }
         }
@@ -9402,15 +9458,14 @@ async fn enable_mcp_server(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(e) = state.db.enable_mcp_server(&name).await {
+    if let Err(e) = persist_mcp_server_enabled(&state, &name, true).await {
         tracing::warn!(server = %name, error = %e, "Failed to persist MCP server enable");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
+            Json(serde_json::json!({"error": e})),
         )
             .into_response();
     }
-    state.mcp_manager.enable_server(&name).await;
     tracing::info!(server = %name, "MCP server enabled");
     Json(serde_json::json!({"ok": true})).into_response()
 }

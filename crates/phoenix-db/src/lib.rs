@@ -4431,6 +4431,76 @@ impl Database {
         Ok(grant_id)
     }
 
+    /// Replace the exact enabled legacy grant captured for owner sign-in, without
+    /// recreating a missing row or overwriting a changed grant or scope ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn replace_legacy_mcp_oauth_token(
+        &self,
+        predecessor: McpOAuthGrantId,
+        expected_scopes: &[String],
+        registration: &McpOAuthRegistrationRow,
+        replacement: McpOAuthGrantId,
+        token: &McpOAuthTokenWrite,
+        now: i64,
+    ) -> DbResult<bool> {
+        let Some(target) = token.refresh_target.as_ref() else {
+            return Ok(false);
+        };
+        if target.issuer != registration.auth_server
+            || target.client_id != registration.client_id
+            || predecessor == replacement
+            || expected_scopes.is_empty()
+            || token.expires_at <= now
+            || token.scopes.split(' ').any(|scope| {
+                scope.is_empty() || !expected_scopes.iter().any(|allowed| allowed == scope)
+            })
+        {
+            return Ok(false);
+        }
+        let changed = sqlx::query(
+            "UPDATE mcp_oauth_tokens
+             SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
+                 loopback_registration_id = ?7, grant_id = ?8,
+                 refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11
+             WHERE server_name = ?1 AND resource_uri = ?2
+                 AND grant_id = ?12 AND scopes = ?13 AND refresh_client_id IS NULL
+                 AND loopback_registration_id IS ?7
+                 AND ((?7 IS NULL AND EXISTS (
+                    SELECT 1 FROM mcp_oauth_registrations WHERE auth_server = ?9 AND client_id = ?11
+                        AND redirect_uri IS ?15 AND client_secret IS ?16 AND token_endpoint_auth_method = ?17
+                 )) OR (?7 IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM mcp_oauth_loopback_registrations WHERE id = ?7 AND auth_server = ?9 AND client_id = ?11
+                        AND redirect_uri IS ?15 AND client_secret IS ?16 AND token_endpoint_auth_method = ?17
+                 )))
+                 AND (expires_at > ?14 OR refresh_token IS NOT NULL)
+                 AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)",
+        )
+        .bind(&token.server_name)
+        .bind(&token.resource_uri)
+        .bind(&token.scopes)
+        .bind(&token.access_token)
+        .bind(&token.refresh_token)
+        .bind(token.expires_at)
+        .bind(token.loopback_registration_id)
+        .bind(replacement.as_bytes().as_slice())
+        .bind(&target.issuer)
+        .bind(&target.token_endpoint)
+        .bind(&target.client_id)
+        .bind(predecessor.as_bytes().as_slice())
+        .bind(expected_scopes.join(" "))
+        .bind(now)
+        .bind(&registration.redirect_uri)
+        .bind(&registration.client_secret)
+        .bind(&registration.token_endpoint_auth_method)
+        .execute(&self.pool)
+        .await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
     /// Persist a refresh only if its predecessor still occupies the slot.
     /// Returns `false` if the grant was removed or replaced.
     ///
@@ -20119,6 +20189,108 @@ mod tests {
             .await
             .unwrap();
         assert!(db.is_auth_session_valid("stale", "fp").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn ready_oauth_replacement_compares_the_exact_legacy_grant_and_scope() {
+        let db = Database::open_in_memory().await.unwrap();
+        let scope = format!("read,{},write", "a".repeat(130));
+        let ceiling = [scope.clone()];
+        let old = McpOAuthTokenWrite {
+            server_name: "ready".into(),
+            resource_uri: "https://fixture.example/mcp".into(),
+            scopes: scope,
+            access_token: "fixture-old".into(),
+            refresh_token: None,
+            expires_at: 60,
+            refresh_target: None,
+            loopback_registration_id: None,
+        };
+        let predecessor = db.replace_mcp_oauth_token(&old).await.unwrap();
+        let next = McpOAuthGrantId::generate();
+        let new = McpOAuthTokenWrite {
+            access_token: "fixture-new".into(),
+            refresh_target: Some(McpOAuthRefreshTarget {
+                issuer: "https://fixture.example".into(),
+                token_endpoint: "https://fixture.example/token".into(),
+                client_id: "fixture".into(),
+            }),
+            ..old.clone()
+        };
+        let registration = McpOAuthRegistrationRow {
+            auth_server: "https://fixture.example".into(),
+            client_id: "fixture".into(),
+            client_secret: Some("original fixture credential".into()),
+            token_endpoint_auth_method: "client_secret_post".into(),
+            redirect_uri: None,
+        };
+        let changed = McpOAuthRegistrationRow {
+            client_secret: Some("other fixture credential".into()),
+            ..registration.clone()
+        };
+        db.upsert_mcp_oauth_registration(&changed).await.unwrap();
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &new, 1)
+            .await
+            .unwrap());
+        db.upsert_mcp_oauth_registration(&registration)
+            .await
+            .unwrap();
+        let mut enlarged = new.clone();
+        enlarged.scopes.push_str(" another");
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(
+                predecessor,
+                &ceiling,
+                &registration,
+                next,
+                &enlarged,
+                1
+            )
+            .await
+            .unwrap());
+        db.disable_mcp_server("ready").await.unwrap();
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &new, 1)
+            .await
+            .unwrap());
+        db.enable_mcp_server("ready").await.unwrap();
+        db.record_mcp_oauth_removal("ready").await.unwrap();
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &new, 1)
+            .await
+            .unwrap());
+        db.cancel_mcp_oauth_removal("ready").await.unwrap();
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(
+                predecessor,
+                &["read".into()],
+                &registration,
+                next,
+                &new,
+                1
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &new, 1)
+            .await
+            .unwrap());
+        assert!(!db.refresh_mcp_oauth_token(predecessor, &old).await.unwrap());
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(
+                predecessor,
+                &ceiling,
+                &registration,
+                McpOAuthGrantId::generate(),
+                &new,
+                1
+            )
+            .await
+            .unwrap());
+        let saved = db.get_mcp_oauth_token("ready").await.unwrap().unwrap();
+        assert_eq!(saved.grant_id, next);
+        assert!(saved.token == new);
     }
 
     #[tokio::test]

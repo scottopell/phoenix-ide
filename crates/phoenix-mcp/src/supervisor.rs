@@ -37,6 +37,7 @@ pub(crate) struct OAuthRetryPlan {
 pub(crate) struct Snapshot {
     pub(crate) recovery_target: RecoveryTarget,
     pub(crate) epoch: u64,
+    pub(crate) owner_reauthorization_epoch: Option<u64>,
     pub(crate) native_user_source: bool,
     pub(crate) state: SupervisorState,
     pub(crate) config: McpServerConfig,
@@ -104,6 +105,22 @@ pub(crate) struct SupervisorHandle {
     pub(crate) incarnation: uuid::Uuid,
 }
 
+pub(crate) enum DispatchEpoch {
+    #[cfg(test)]
+    Any,
+    Exact(u64),
+    OwnerGrant(Option<u64>),
+}
+
+pub(crate) enum ReadyReplacement {
+    Refused(McpServer),
+    SaveFailed(McpServer),
+    Published(u64),
+    CommittedButUnavailable(McpServer, u64),
+}
+
+pub(crate) type CommitReady = futures::future::BoxFuture<'static, Result<bool, String>>;
+
 impl SupervisorHandle {
     pub(crate) fn same_actor(&self, other: &Self) -> bool {
         self.mailbox.same_channel(&other.mailbox)
@@ -123,6 +140,7 @@ impl SupervisorHandle {
         let initial = Snapshot {
             recovery_target: RecoveryTarget::Configured,
             epoch: 0,
+            owner_reauthorization_epoch: None,
             native_user_source: false,
             state: state.clone(),
             config,
@@ -259,6 +277,7 @@ impl SupervisorHandle {
             .map_err(|error| error.message().to_string())
     }
 
+    #[cfg(test)]
     pub(crate) async fn call_for_config(
         &self,
         config: McpServerConfig,
@@ -267,14 +286,21 @@ impl SupervisorHandle {
         cancel: CancellationToken,
         expected_schema: Option<Value>,
     ) -> Result<CallOutcome, McpOneShotError> {
-        self.call_bound(config, None, tool, arguments, cancel, expected_schema)
-            .await
+        self.call_bound(
+            config,
+            DispatchEpoch::Any,
+            tool,
+            arguments,
+            cancel,
+            expected_schema,
+        )
+        .await
     }
 
     pub(crate) async fn call_bound(
         &self,
         config: McpServerConfig,
-        expected_epoch: Option<u64>,
+        expected_epoch: DispatchEpoch,
         tool: String,
         arguments: Value,
         cancel: CancellationToken,
@@ -299,7 +325,7 @@ impl SupervisorHandle {
     pub(crate) async fn call_bound_retaining_completion(
         &self,
         config: McpServerConfig,
-        expected_epoch: Option<u64>,
+        expected_epoch: DispatchEpoch,
         tool: String,
         arguments: Value,
         cancel: CancellationToken,
@@ -448,6 +474,33 @@ impl SupervisorHandle {
             return false;
         }
         receive.await.unwrap_or(false)
+    }
+
+    pub(crate) async fn replace_ready(
+        &self,
+        epoch: u64,
+        predecessor: crate::McpOAuthGrantId,
+        server: McpServer,
+        commit: CommitReady,
+    ) -> Result<ReadyReplacement, String> {
+        let (reply, receive) = oneshot::channel();
+        if let Err(error) = self
+            .mailbox
+            .send(Command::ReplaceReady {
+                epoch,
+                predecessor,
+                server,
+                commit,
+                reply,
+            })
+            .await
+        {
+            let Command::ReplaceReady { server, .. } = error.0 else {
+                unreachable!()
+            };
+            return Ok(ReadyReplacement::Refused(server));
+        }
+        receive.await.map_err(|_| stopped())
     }
 
     /// Publish a freshly connected server for `epoch`.  Returns false
@@ -772,6 +825,13 @@ enum Command {
     Status {
         reply: oneshot::Sender<Snapshot>,
     },
+    ReplaceReady {
+        epoch: u64,
+        predecessor: crate::McpOAuthGrantId,
+        server: McpServer,
+        commit: CommitReady,
+        reply: oneshot::Sender<ReadyReplacement>,
+    },
     Reconfigure {
         config: McpServerConfig,
         source: Option<bool>,
@@ -779,7 +839,7 @@ enum Command {
     },
     Call {
         config: McpServerConfig,
-        expected_epoch: Option<u64>,
+        expected_epoch: DispatchEpoch,
         expected_schema: Option<Value>,
         tool: String,
         arguments: Value,
@@ -1063,6 +1123,60 @@ impl Actor {
             Command::Status { reply } => {
                 let _ = reply.send(self.snapshot.clone());
             }
+            Command::ReplaceReady {
+                epoch,
+                predecessor,
+                server,
+                commit,
+                reply,
+            } => {
+                let ready = matches!(&self.state, SupervisorState::Ready(old)
+                    if old.installed_grant() == Some(predecessor) && old.is_alive());
+                if !ready
+                    || epoch != self.epoch
+                    || !self.snapshot.native_user_source
+                    || self.snapshot.config != server.config
+                    || !self.teardown_retry.is_empty()
+                    || !matches!(self.snapshot.recovery_target, RecoveryTarget::Configured)
+                {
+                    let _ = reply.send(ReadyReplacement::Refused(server));
+                    return;
+                }
+                match commit.await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = reply.send(ReadyReplacement::Refused(server));
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("MCP ready authorization replacement could not be saved");
+                        let _ = reply.send(ReadyReplacement::SaveFailed(server));
+                        return;
+                    }
+                }
+                for cancellation in self.active_calls.values() {
+                    cancellation.cancel();
+                }
+                self.active_calls.clear();
+                self.epoch = self.epoch.wrapping_add(1);
+                self.snapshot.owner_reauthorization_epoch = Some(self.epoch);
+                self.recovery_from = None;
+                self.oauth_plan = None;
+                self.retry_attempt = 0;
+                self.snapshot.next_retry_at = None;
+                if let Err(error) = self.stop_server().await {
+                    self.publish_snapshot(Some(error), None);
+                    let _ = reply.send(ReadyReplacement::CommittedButUnavailable(
+                        server, self.epoch,
+                    ));
+                    return;
+                }
+                let server = Arc::new(server);
+                self.state = SupervisorState::Ready(Arc::clone(&server));
+                self.publish_snapshot(None, None);
+                server.transport.on_published();
+                let _ = reply.send(ReadyReplacement::Published(self.epoch));
+            }
             Command::Reconfigure {
                 config,
                 source,
@@ -1111,7 +1225,14 @@ impl Actor {
                     )));
                     return;
                 }
-                if expected_epoch.is_some_and(|epoch| epoch != self.epoch) {
+                if match expected_epoch {
+                    #[cfg(test)]
+                    DispatchEpoch::Any => false,
+                    DispatchEpoch::Exact(epoch) => epoch != self.epoch,
+                    DispatchEpoch::OwnerGrant(epoch) => {
+                        epoch != self.snapshot.owner_reauthorization_epoch
+                    }
+                } {
                     let _ = reply.send(Err(McpOneShotError::NotDispatched(
                         "Verified MCP connection was replaced".into(),
                     )));
@@ -2013,7 +2134,7 @@ mod epoch_tests {
         let failure = handle
             .call_bound_retaining_completion(
                 handle.snapshot().config,
-                Some(handle.snapshot().epoch),
+                DispatchEpoch::Exact(handle.snapshot().epoch),
                 "report".into(),
                 serde_json::json!({}),
                 CancellationToken::new(),
@@ -2062,7 +2183,7 @@ mod epoch_tests {
             .mailbox
             .send(Command::Call {
                 config: handle.snapshot().config,
-                expected_epoch: None,
+                expected_epoch: DispatchEpoch::Any,
                 expected_schema: Some(original),
                 tool: "report".into(),
                 arguments: serde_json::json!({}),
@@ -2427,6 +2548,111 @@ mod epoch_tests {
         assert!(bearer.read().unwrap().is_none());
         assert!(handle.snapshot().is_ready());
         handle.remove().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ready_replacement_owns_the_commit_against_queued_recovery_and_replay() {
+        let (mut old, stopped) = retry_shutdown_server(0);
+        old.config = http_config();
+        let old_bearer = OAuthBearer::for_test("old");
+        let old_grant = old_bearer.grant_id;
+        *old.oauth_bearer.write().unwrap() = Some(old_bearer);
+        let config = old.config.clone();
+        let actor = SupervisorHandle::connecting(config.clone());
+        let epoch = actor
+            .reconfigure_from_source(config.clone(), Some(true))
+            .await
+            .unwrap();
+        assert!(actor.publish(epoch, old).await);
+
+        let (rejected, _, _) = server(config.clone());
+        assert!(matches!(
+            actor
+                .replace_ready(
+                    epoch,
+                    old_grant,
+                    rejected,
+                    Box::pin(async { Err("injected save failure".into()) })
+                )
+                .await
+                .unwrap(),
+            ReadyReplacement::SaveFailed(_)
+        ));
+        assert!(actor.snapshot().is_ready());
+        assert_eq!(stopped.load(Ordering::SeqCst), 0);
+
+        let (mut candidate, mut calls, releases) = server(config.clone());
+        let new_bearer = OAuthBearer::for_test("new");
+        let new_grant = new_bearer.grant_id;
+        candidate.oauth_bearer = Arc::new(std::sync::RwLock::new(Some(new_bearer)));
+        let (saving, waiting) = oneshot::channel();
+        let (allow_save, save_allowed) = oneshot::channel();
+        let install = tokio::spawn({
+            let actor = actor.clone();
+            async move {
+                actor
+                    .replace_ready(
+                        epoch,
+                        old_grant,
+                        candidate,
+                        Box::pin(async move {
+                            saving.send(()).unwrap();
+                            save_allowed.await.unwrap();
+                            Ok(true)
+                        }),
+                    )
+                    .await
+                    .unwrap()
+            }
+        });
+        waiting.await.unwrap();
+        assert_eq!(stopped.load(Ordering::SeqCst), 0);
+        let mut recovery = Box::pin(actor.claim_oauth_recovery(epoch));
+        assert!(futures::poll!(recovery.as_mut()).is_pending());
+        allow_save.send(()).unwrap();
+        let ReadyReplacement::Published(next_epoch) = install.await.unwrap() else {
+            panic!("expected publication")
+        };
+        assert_ne!(epoch, next_epoch);
+        assert!(matches!(recovery.await, RecoveryClaim::Stale));
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        let SupervisorState::Ready(new) = actor.snapshot().state else {
+            panic!("expected ready")
+        };
+        assert_eq!(new.installed_grant(), Some(new_grant));
+        assert!(matches!(
+            actor
+                .call_bound(
+                    config.clone(),
+                    DispatchEpoch::OwnerGrant(None),
+                    "old call".into(),
+                    serde_json::json!({}),
+                    CancellationToken::new(),
+                    None
+                )
+                .await,
+            Err(McpOneShotError::NotDispatched(_))
+        ));
+        assert!(calls.try_recv().is_err());
+        let new_call = tokio::spawn({
+            let actor = actor.clone();
+            async move {
+                actor
+                    .call_bound(
+                        config,
+                        DispatchEpoch::OwnerGrant(Some(next_epoch)),
+                        "new call".into(),
+                        serde_json::json!({}),
+                        CancellationToken::new(),
+                        None,
+                    )
+                    .await
+            }
+        });
+        calls.recv().await.unwrap();
+        releases.add_permits(1);
+        assert!(new_call.await.unwrap().is_ok());
+        actor.remove().await.unwrap();
     }
 
     #[tokio::test]
