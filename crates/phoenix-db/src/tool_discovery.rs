@@ -5,9 +5,9 @@ use phoenix_core::domain::{
     llm_types::{ContentBlock, ToolDefinition},
     tool_availability::{ToolAvailability, ToolPolicyMessage},
     tool_discovery::{
-        native_client_search_call, search_tools, tool_search_definition, tool_search_result_text,
-        ToolDiscoveryMode, ToolDiscoveryProtocol, ToolDiscoveryResult, ToolSearchQuery,
-        TOOL_SEARCH_NAME,
+        hosted_search_call_id, native_client_search_call, search_tools, tool_search_definition,
+        tool_search_result_text, ToolDiscoveryMode, ToolDiscoveryProtocol, ToolDiscoveryResult,
+        ToolSearchQuery, TOOL_SEARCH_NAME,
     },
 };
 use sqlx::{Row, Sqlite, Transaction};
@@ -93,6 +93,7 @@ fn protocol_name(protocol: ToolDiscoveryProtocol) -> &'static str {
     match protocol {
         ToolDiscoveryProtocol::Function => "function",
         ToolDiscoveryProtocol::OpenAiClient => "openai_client",
+        ToolDiscoveryProtocol::OpenAiHosted => "openai_hosted",
     }
 }
 
@@ -146,6 +147,7 @@ pub(crate) async fn record_round_tx(
     let MessageContent::Agent(blocks) = &assistant.content else {
         return Ok(());
     };
+    record_hosted_from_active_replay_tx(tx, assistant).await?;
     for result in results {
         let MessageContent::Tool(content) = &result.content else {
             continue;
@@ -204,6 +206,182 @@ pub(crate) async fn record_round_tx(
     Ok(())
 }
 
+async fn record_hosted_from_active_replay_tx(
+    tx: &mut DiscoveryTransaction<'_>,
+    assistant: &Message,
+) -> DbResult<()> {
+    let row = sqlx::query(
+        "SELECT response_id, public_content, api_format
+         FROM active_responses_replay_sets
+         WHERE conversation_id = ?1 AND owner_message_id = ?2",
+    )
+    .bind(&assistant.conversation_id)
+    .bind(&assistant.message_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    if row.try_get::<String, _>("api_format")? != "responses" {
+        return Ok(());
+    }
+    let public: Vec<ContentBlock> =
+        serde_json::from_str(&row.try_get::<String, _>("public_content")?)
+            .map_err(|error| DbError::Serialization(error.to_string()))?;
+    let MessageContent::Agent(blocks) = &assistant.content else {
+        return Ok(());
+    };
+    if &public != blocks {
+        return Ok(());
+    }
+    let payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT payload
+         FROM active_responses_replay_items
+         WHERE conversation_id = ?1 AND response_id = ?2
+         ORDER BY ordinal",
+    )
+    .bind(&assistant.conversation_id)
+    .bind(row.try_get::<String, _>("response_id")?)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut items = Vec::with_capacity(payloads.len());
+    for payload in payloads {
+        items.push(
+            serde_json::from_str::<serde_json::Value>(&payload)
+                .map_err(|error| DbError::Serialization(error.to_string()))?,
+        );
+    }
+    let hosted_tools =
+        phoenix_core::domain::tool_discovery::hosted_search_loaded_tool_names(&items);
+    record_hosted_replay_tx(
+        tx,
+        &assistant.conversation_id,
+        &assistant.message_id,
+        &hosted_tools,
+    )
+    .await
+}
+
+pub(crate) async fn record_hosted_replay_tx(
+    tx: &mut DiscoveryTransaction<'_>,
+    conversation_id: &str,
+    owner_message_id: &str,
+    tool_names: &[String],
+) -> DbResult<()> {
+    if owner_message_id.is_empty() || tool_names.is_empty() {
+        return Ok(());
+    }
+    let owner_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE message_id = ?1 AND conversation_id = ?2 AND message_type = 'agent')",
+    )
+    .bind(owner_message_id)
+    .bind(conversation_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !owner_exists {
+        return Ok(());
+    }
+    let already_recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hosted_tool_discovery_results WHERE conversation_id = ?1 AND owner_message_id = ?2)",
+    )
+    .bind(conversation_id)
+    .bind(owner_message_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if already_recorded {
+        return Ok(());
+    }
+    let definitions: BTreeMap<String, ToolDefinition> = sqlx::query(
+        "SELECT name, description, input_schema, defer_loading FROM conversation_tool_definitions WHERE conversation_id = ?1",
+    )
+    .bind(conversation_id)
+    .fetch_all(&mut **tx)
+    .await?
+    .iter()
+    .map(crate::tool_availability::definition)
+    .collect::<DbResult<Vec<_>>>()?
+    .into_iter()
+    .map(|tool| (tool.name.clone(), tool))
+    .collect();
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::new();
+    for name in tool_names {
+        if name == TOOL_SEARCH_NAME || !seen.insert(name.as_str()) {
+            continue;
+        }
+        if let Some(definition) = definitions.get(name.as_str()) {
+            resolved.push(definition.clone());
+        }
+    }
+    if resolved.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO hosted_tool_discovery_results(conversation_id, owner_message_id) VALUES (?1, ?2)",
+    )
+    .bind(conversation_id)
+    .bind(owner_message_id)
+    .execute(&mut **tx)
+    .await?;
+    for (ordinal, tool) in resolved.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO hosted_tool_discovery_result_tools(owner_message_id, ordinal, name, description, input_schema, defer_loading) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(owner_message_id)
+        .bind(i64::try_from(ordinal).map_err(|error| DbError::Serialization(error.to_string()))?)
+        .bind(&tool.name)
+        .bind(&tool.description)
+        .bind(
+            serde_json::to_string(&tool.input_schema)
+                .map_err(|error| DbError::Serialization(error.to_string()))?,
+        )
+        .bind(tool.defer_loading)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn load_hosted_result_tx(
+    tx: &mut DiscoveryTransaction<'_>,
+    owner_message_id: &str,
+) -> DbResult<Option<ToolDiscoveryResult>> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hosted_tool_discovery_results WHERE owner_message_id = ?1)",
+    )
+    .bind(owner_message_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !exists {
+        return Ok(None);
+    }
+    let children = sqlx::query(
+        "SELECT ordinal, name, description, input_schema, defer_loading FROM hosted_tool_discovery_result_tools WHERE owner_message_id = ?1 ORDER BY ordinal",
+    )
+    .bind(owner_message_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut tools = Vec::with_capacity(children.len());
+    for (ordinal, child) in children.iter().enumerate() {
+        if child.try_get::<i64, _>("ordinal")?
+            != i64::try_from(ordinal).map_err(|error| DbError::Serialization(error.to_string()))?
+        {
+            return Err(invalid("hosted tool discovery ordinals are not contiguous"));
+        }
+        tools.push(crate::tool_availability::definition(child)?);
+    }
+    if tools.is_empty() {
+        return Err(invalid("hosted tool discovery result has no tools"));
+    }
+    Ok(Some(ToolDiscoveryResult {
+        owner_message_id: owner_message_id.into(),
+        tool_call_id: hosted_search_call_id(owner_message_id),
+        result_message_id: owner_message_id.into(),
+        protocol: ToolDiscoveryProtocol::OpenAiHosted,
+        tools,
+    }))
+}
+
 async fn visible_results_tx(
     tx: &mut DiscoveryTransaction<'_>,
     conversation_id: &str,
@@ -220,6 +398,18 @@ async fn visible_results_tx(
                 load_result_tx(tx, &result_id)
                     .await?
                     .ok_or_else(|| invalid("tool discovery result disappeared"))?,
+            );
+        }
+    }
+    let hosted_rows = sqlx::query("SELECT h.owner_message_id FROM hosted_tool_discovery_results h JOIN messages m ON m.message_id=h.owner_message_id WHERE h.conversation_id=? ORDER BY m.sequence_id,h.owner_message_id")
+        .bind(conversation_id).fetch_all(&mut **tx).await?;
+    for row in hosted_rows {
+        let owner: String = row.try_get("owner_message_id")?;
+        if visible.contains_key(owner.as_str()) {
+            results.push(
+                load_hosted_result_tx(tx, &owner)
+                    .await?
+                    .ok_or_else(|| invalid("hosted tool discovery result disappeared"))?,
             );
         }
     }

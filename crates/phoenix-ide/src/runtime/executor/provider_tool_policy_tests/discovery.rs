@@ -246,3 +246,135 @@ fn discovery_schema_accounting_tracks_wire_placement_and_hidden_catalog_savings(
     assert!(estimate_fixed_request_tokens("system", &hosted) * 10 < baseline);
     assert!(estimate_fixed_request_tokens("system", &client) > baseline / 2);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hosted_discovery_survives_idle_clear_and_reopen() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let path = directory.path().join("hosted_discovery.db");
+    let db = Database::open_migrated_for_test(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let client = Arc::new(DiscoveryClient {
+        inner: MockLlmClient::new("gpt-6.2-sol"),
+        mode: ToolDiscoveryMode::OpenAiHosted,
+    });
+    db.create_conversation(
+        CONVERSATION,
+        CONVERSATION,
+        directory.path().to_str().unwrap(),
+        true,
+        None,
+        Some(client.model_id()),
+    )
+    .await
+    .unwrap();
+    db.add_message(
+        "hosted-user-1",
+        CONVERSATION,
+        &MessageContent::user("Read the Slack thread"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Turn 1 Step 1: hosted server search loads MCP_TOOL and calls it.
+    let public_call = vec![ContentBlock::tool_use(
+        "mcp-call-1",
+        MCP_TOOL,
+        serde_json::json!({"thread": "fixture"}),
+    )];
+    let mut first_response =
+        LlmResponse::non_streaming(public_call.clone(), false, phoenix_llm::Usage::default());
+    first_response.provider_replay = Some(ProviderReplayUpdate::Responses(
+        phoenix_core::domain::responses_replay::ResponsesResponseSet {
+            response_id: "resp-hosted-turn1".into(),
+            model: "gpt-6.2-sol".into(),
+            owner_message_id: String::new(),
+            public_content: public_call,
+            output_items: vec![
+                serde_json::json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
+                serde_json::json!({
+                    "type":"tool_search_call",
+                    "execution":"server",
+                    "call_id":null,
+                    "arguments":{"paths":[MCP_TOOL]}
+                }),
+                serde_json::json!({
+                    "type":"tool_search_output",
+                    "execution":"server",
+                    "call_id":null,
+                    "status":"completed",
+                    "tools":[{"type":"function","name":MCP_TOOL}]
+                }),
+                serde_json::json!({
+                    "type":"function_call",
+                    "call_id":"mcp-call-1",
+                    "name":MCP_TOOL,
+                    "namespace":MCP_TOOL,
+                    "arguments":"{\"thread\":\"fixture\"}"
+                }),
+            ],
+        },
+    ));
+    client.inner.queue_response(first_response);
+    // Turn 1 Step 2: terminal text reply triggers ProviderReplayUpdate::Clear -> Idle.
+    let mut final_response = LlmResponse::non_streaming(
+        vec![ContentBlock::text("Read the thread.")],
+        true,
+        phoenix_llm::Usage::default(),
+    );
+    final_response.provider_replay = Some(ProviderReplayUpdate::Clear);
+    client.inner.queue_response(final_response);
+
+    let tools = Arc::new(SearchCatalog(DeferredMcpCatalog::new(true)));
+    let mut first = runtime(db.clone(), directory.path(), client.clone(), tools.clone());
+    dispatch(&mut first).await;
+    accept_next_tool(&mut first).await;
+    // Process terminal text response so Idle clears active_responses_replay_sets.
+    let (_, outcome) = first.llm_outcome_rx.try_recv().unwrap();
+    Box::pin(first.process_outcome(EffectOutcome::Llm(outcome)))
+        .await
+        .unwrap();
+    assert!(db
+        .load_output_replay_state(CONVERSATION)
+        .await
+        .unwrap()
+        .is_empty());
+
+    drop(first);
+    drop(tools);
+    db.pool().close().await;
+    drop(db);
+
+    // Reopen DB on Turn 2: output_replay is empty, but hosted discovery persists!
+    let reopened = Database::open(path.to_str().unwrap()).await.unwrap();
+    reopened
+        .add_message(
+            "hosted-user-2",
+            CONVERSATION,
+            &MessageContent::user("Read it again"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut resumed = runtime(
+        reopened.clone(),
+        directory.path(),
+        client.clone(),
+        Arc::new(SearchCatalog(DeferredMcpCatalog::new(true))),
+    );
+    dispatch(&mut resumed).await;
+    let turn2_request = client.inner.recorded_requests().pop().unwrap();
+    assert!(turn2_request.output_replay.is_empty());
+    let [hosted_record] = turn2_request.tool_availability.discovery_results() else {
+        panic!("expected one durable OpenAiHosted discovery record after Idle and reopen")
+    };
+    assert_eq!(hosted_record.protocol, ToolDiscoveryProtocol::OpenAiHosted);
+    assert_eq!(hosted_record.tools.len(), 1);
+    assert_eq!(hosted_record.tools[0].name, MCP_TOOL);
+    drop(resumed);
+    reopened.pool().close().await;
+}

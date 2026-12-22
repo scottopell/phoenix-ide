@@ -392,7 +392,9 @@ async fn ember_watch_list_recovery() {
             Some(ProviderReplayUpdate::Anthropic(set)) => anthropic.push(set),
             Some(ProviderReplayUpdate::Responses(set)) => responses.push(set.into()),
             Some(ProviderReplayUpdate::ChatCompletions(set)) => responses.push(set.into()),
-            Some(ProviderReplayUpdate::Clear) => {
+            Some(
+                ProviderReplayUpdate::Clear | ProviderReplayUpdate::ClearWithHostedDiscovery { .. },
+            ) => {
                 anthropic.clear();
                 responses.clear();
             }

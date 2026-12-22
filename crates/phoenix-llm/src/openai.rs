@@ -1932,6 +1932,7 @@ fn translate_to_responses_request_for_model(
     }
 
     // Process each message as a unit to allow grouping text + images
+    let mut hosted_loaded_tools = std::collections::HashSet::<String>::new();
     for msg in &request.messages {
         if let Some(replay) = request
             .output_replay
@@ -1943,6 +1944,13 @@ fn translate_to_responses_request_for_model(
                     && set.model == api_name
             })
         {
+            if request.tool_availability.discovery_mode() == ToolDiscoveryMode::OpenAiHosted {
+                hosted_loaded_tools.extend(
+                    phoenix_core::domain::tool_discovery::hosted_search_loaded_tool_names(
+                        &replay.output_items,
+                    ),
+                );
+            }
             input_items.extend(
                 replay
                     .output_items
@@ -1951,6 +1959,12 @@ fn translate_to_responses_request_for_model(
                     .map(ResponsesApiInputItem::Replay),
             );
             continue;
+        }
+        if let Some((hosted_items, loaded_names)) =
+            tool_search::hosted_discovery_items(request, msg)
+        {
+            hosted_loaded_tools.extend(loaded_names);
+            input_items.extend(hosted_items);
         }
         let role = match msg.role {
             MessageRole::User => "user",
@@ -2059,9 +2073,14 @@ fn translate_to_responses_request_for_model(
                     input_items.push(native);
                     continue;
                 }
+                let namespace = (request.tool_availability.discovery_mode()
+                    == ToolDiscoveryMode::OpenAiHosted
+                    && hosted_loaded_tools.contains(name))
+                .then(|| name.clone());
                 input_items.push(ResponsesApiInputItem::FunctionCall {
                     call_id: id.clone(),
                     name: name.clone(),
+                    namespace,
                     arguments: serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string()),
                 });
             }
@@ -2299,9 +2318,12 @@ pub(crate) fn tool_advisory_text(
                 .discovery_results()
                 .iter()
                 .filter(|result| {
-                    availability.discovery_mode() == ToolDiscoveryMode::OpenAiClient
+                    (availability.discovery_mode() == ToolDiscoveryMode::OpenAiClient
                         && result.protocol
-                            == phoenix_core::domain::tool_discovery::ToolDiscoveryProtocol::OpenAiClient
+                            == phoenix_core::domain::tool_discovery::ToolDiscoveryProtocol::OpenAiClient)
+                        || (availability.discovery_mode() == ToolDiscoveryMode::OpenAiHosted
+                            && result.protocol
+                                == phoenix_core::domain::tool_discovery::ToolDiscoveryProtocol::OpenAiHosted)
                 })
                 .flat_map(|result| &result.tools),
         )
@@ -2581,6 +2603,8 @@ fn place_explicit_cache_breakpoints(items: &mut [ResponsesApiInputItem]) {
             ResponsesApiInputItem::AssistantMessage { .. }
             | ResponsesApiInputItem::ToolSearchCall { .. }
             | ResponsesApiInputItem::ToolSearchOutput { .. }
+            | ResponsesApiInputItem::HostedToolSearchCall { .. }
+            | ResponsesApiInputItem::HostedToolSearchOutput { .. }
             | ResponsesApiInputItem::AdditionalTools { .. }
             | ResponsesApiInputItem::FunctionCall { .. }
             | ResponsesApiInputItem::FunctionCallOutput { .. }
@@ -2817,20 +2841,47 @@ fn normalize_responses_api_response_with_evidence(
             cache_read_tokens: cached,
         }
     });
-    response.provider_replay = if has_tool_calls {
+    response.provider_replay = responses_replay_update(
+        has_tool_calls,
+        end_turn,
+        resp.id,
+        resp.model,
+        &response.content,
+        output_items,
+    );
+    Ok(response)
+}
+
+fn responses_replay_update(
+    has_tool_calls: bool,
+    end_turn: bool,
+    response_id: String,
+    model: String,
+    public_content: &[ContentBlock],
+    output_items: Vec<serde_json::Value>,
+) -> Option<ProviderReplayUpdate> {
+    if has_tool_calls {
         Some(ProviderReplayUpdate::Responses(ResponsesResponseSet {
-            response_id: resp.id,
-            model: resp.model,
+            response_id,
+            model,
             owner_message_id: String::new(),
-            public_content: response.content.clone(),
+            public_content: public_content.to_vec(),
             output_items,
         }))
     } else if end_turn {
-        Some(ProviderReplayUpdate::Clear)
+        let hosted_tools =
+            phoenix_core::domain::tool_discovery::hosted_search_loaded_tool_names(&output_items);
+        if hosted_tools.is_empty() {
+            Some(ProviderReplayUpdate::Clear)
+        } else {
+            Some(ProviderReplayUpdate::ClearWithHostedDiscovery {
+                owner_message_id: String::new(),
+                tool_names: hosted_tools,
+            })
+        }
     } else {
         None
-    };
-    Ok(response)
+    }
 }
 
 // ===========================================================================
@@ -3156,6 +3207,19 @@ pub(crate) enum ResponsesApiInputItem {
         status: tool_search::CompletedStatus,
         tools: Vec<ResponsesApiTool>,
     },
+    #[serde(rename = "tool_search_call")]
+    HostedToolSearchCall {
+        call_id: Option<String>,
+        execution: tool_search::ServerExecution,
+        arguments: serde_json::Value,
+    },
+    #[serde(rename = "tool_search_output")]
+    HostedToolSearchOutput {
+        call_id: Option<String>,
+        execution: tool_search::ServerExecution,
+        status: tool_search::CompletedStatus,
+        tools: Vec<ResponsesApiTool>,
+    },
     #[serde(rename = "additional_tools")]
     AdditionalTools {
         role: String,
@@ -3187,6 +3251,8 @@ pub(crate) enum ResponsesApiInputItem {
     FunctionCall {
         call_id: String,
         name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
         arguments: String,
     },
     #[serde(rename = "function_call_output")]

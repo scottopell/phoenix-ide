@@ -1065,3 +1065,277 @@ fn malformed_native_items_fail_instead_of_becoming_empty_turns_or_unowned_calls(
         assert!(project_output(&item).is_err());
     }
 }
+
+fn msg_tool_call(owner: &str, call_id: &str, name: &str, input: Value) -> LlmMessage {
+    LlmMessage {
+        source_message_id: Some(owner.into()),
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: call_id.into(),
+            name: name.into(),
+            input,
+        }],
+    }
+}
+
+fn msg_tool_result(id: &str, call_id: &str, output: &str) -> LlmMessage {
+    LlmMessage {
+        source_message_id: Some(id.into()),
+        role: MessageRole::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: call_id.into(),
+            content: output.into(),
+            images: vec![],
+            is_error: false,
+        }],
+    }
+}
+
+#[test]
+fn settled_hosted_discovery_replays_inline_and_namespaces_subsequent_calls() {
+    use phoenix_core::domain::tool_discovery::hosted_search_call_id;
+
+    let eager = ToolDefinition {
+        name: "read_file".into(),
+        description: "Read a file".into(),
+        input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        defer_loading: false,
+    };
+    let mut req = request(ToolDiscoveryMode::OpenAiHosted);
+    req.tool_availability = ToolAvailability::all(vec![eager.clone(), deferred()])
+        .with_discovery(
+            ToolDiscoveryMode::OpenAiHosted,
+            vec![ToolDiscoveryResult {
+                owner_message_id: "turn1-call".into(),
+                tool_call_id: hosted_search_call_id("turn1-call"),
+                result_message_id: "turn1-call".into(),
+                protocol: ToolDiscoveryProtocol::OpenAiHosted,
+                tools: vec![deferred()],
+            }],
+        )
+        .unwrap();
+    req.messages = vec![
+        msg_tool_call("turn0-eager", "eager-0", "read_file", json!({})),
+        msg_tool_result("turn0-res", "eager-0", "ok"),
+        msg_tool_call("turn1-call", "issue-1", "lookup_issue", json!({"id": 7})),
+        msg_tool_result("turn1-res", "issue-1", "Issue 7"),
+        LlmMessage {
+            source_message_id: Some("turn1-final".into()),
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::text("Done")],
+        },
+        msg_tool_call("turn2-call", "issue-2", "lookup_issue", json!({"id": 8})),
+        msg_tool_result("turn2-res", "issue-2", "Issue 8"),
+    ];
+    validate_results(&req).unwrap();
+    let wire = serde_json::to_value(super::super::translate_to_backend_request(
+        "gpt-6.2-sol",
+        &req,
+        false,
+        true,
+    ))
+    .unwrap();
+    assert_eq!(
+        wire["tools"],
+        json!([
+            {"type":"function","name":"read_file","description":"Read a file","parameters":eager.input_schema},
+            {"type":"function","name":"lookup_issue","description":"Find the requested issue","parameters":deferred().input_schema,"defer_loading":true},
+            {"type":"tool_search","execution":"server"}
+        ])
+    );
+    let input = wire["input"].as_array().unwrap();
+    let eager_fc = input
+        .iter()
+        .find(|item| item["type"] == "function_call" && item["call_id"] == "eager-0")
+        .unwrap();
+    assert!(eager_fc.get("namespace").is_none());
+
+    let call_idx = input
+        .iter()
+        .position(|item| item["type"] == "tool_search_call")
+        .expect("replayed hosted tool_search_call");
+    let output_idx = input
+        .iter()
+        .position(|item| item["type"] == "tool_search_output")
+        .expect("replayed hosted tool_search_output");
+    let fc1_idx = input
+        .iter()
+        .position(|item| item["type"] == "function_call" && item["call_id"] == "issue-1")
+        .unwrap();
+    assert_eq!((call_idx + 1, output_idx + 1), (output_idx, fc1_idx));
+    assert_eq!(input[call_idx]["execution"], "server");
+    assert!(input[call_idx]["call_id"].is_null());
+    assert_eq!(
+        input[call_idx]["arguments"],
+        json!({"paths": ["lookup_issue"]})
+    );
+    assert_eq!(input[output_idx]["execution"], "server");
+    assert!(input[output_idx]["call_id"].is_null());
+    assert_eq!(input[output_idx]["status"], "completed");
+    assert_eq!(input[output_idx]["tools"][0]["name"], "lookup_issue");
+    assert_eq!(input[output_idx]["tools"][0]["defer_loading"], true);
+    assert_eq!(input[fc1_idx]["namespace"], "lookup_issue");
+    let fc2 = input
+        .iter()
+        .find(|item| item["type"] == "function_call" && item["call_id"] == "issue-2")
+        .unwrap();
+    assert_eq!(fc2["namespace"], "lookup_issue");
+}
+
+#[test]
+fn settled_hosted_withdrawn_tool_keeps_historical_output_and_advisory() {
+    use phoenix_core::domain::tool_discovery::hosted_search_call_id;
+
+    let other = ToolDefinition {
+        name: "another_issue_tool".into(),
+        ..deferred()
+    };
+    let mut req = request(ToolDiscoveryMode::OpenAiHosted);
+    req.tool_availability =
+        ToolAvailability::new(vec![other.clone()], ["another_issue_tool".into()].into())
+            .unwrap()
+            .with_discovery(
+                ToolDiscoveryMode::OpenAiHosted,
+                vec![ToolDiscoveryResult {
+                    owner_message_id: "hosted-owner".into(),
+                    tool_call_id: hosted_search_call_id("hosted-owner"),
+                    result_message_id: "hosted-owner".into(),
+                    protocol: ToolDiscoveryProtocol::OpenAiHosted,
+                    tools: vec![deferred()],
+                }],
+            )
+            .unwrap();
+    req.messages = vec![LlmMessage {
+        source_message_id: Some("hosted-owner".into()),
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "old-call".into(),
+            name: "lookup_issue".into(),
+            input: json!({"id": 7}),
+        }],
+    }];
+    validate_results(&req).unwrap();
+    let wire = serde_json::to_value(super::super::translate_to_backend_request(
+        "gpt-6.2-sol",
+        &req,
+        false,
+        true,
+    ))
+    .unwrap();
+    assert!(wire["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| tool["name"] != "lookup_issue"));
+    assert!(wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["type"] == "tool_search_output"
+            && item["tools"][0]["name"] == "lookup_issue"));
+    assert!(wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["role"] == "developer"
+            && item["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("unavailable for new calls: lookup_issue"))));
+}
+
+#[test]
+fn hosted_discovery_not_duplicated_while_output_replay_is_active_and_rejects_orphans() {
+    use phoenix_core::domain::responses_replay::ResponsesResponseSet;
+    use phoenix_core::domain::tool_discovery::hosted_search_call_id;
+
+    let public = vec![ContentBlock::ToolUse {
+        id: "issue-1".into(),
+        name: "lookup_issue".into(),
+        input: json!({"id": 7}),
+    }];
+    let mut req = request(ToolDiscoveryMode::OpenAiHosted);
+    req.tool_availability = ToolAvailability::all(vec![deferred()])
+        .with_discovery(
+            ToolDiscoveryMode::OpenAiHosted,
+            vec![ToolDiscoveryResult {
+                owner_message_id: "hosted-owner".into(),
+                tool_call_id: hosted_search_call_id("hosted-owner"),
+                result_message_id: "hosted-owner".into(),
+                protocol: ToolDiscoveryProtocol::OpenAiHosted,
+                tools: vec![deferred()],
+            }],
+        )
+        .unwrap();
+    req.messages = vec![LlmMessage {
+        source_message_id: Some("hosted-owner".into()),
+        role: MessageRole::Assistant,
+        content: public.clone(),
+    }];
+    req.output_replay.push(
+        ResponsesResponseSet {
+            response_id: "r-hosted".into(),
+            model: "gpt-6.2-sol".into(),
+            owner_message_id: "hosted-owner".into(),
+            public_content: public,
+            output_items: vec![
+                json!({"type":"tool_search_call","execution":"server","call_id":null,"arguments":{"paths":["lookup_issue"]}}),
+                json!({"type":"tool_search_output","execution":"server","call_id":null,"status":"completed","tools":[{"type":"function","name":"lookup_issue","defer_loading":true}]}),
+                json!({"type":"function_call","call_id":"issue-1","name":"lookup_issue","namespace":"lookup_issue","arguments":"{\"id\":7}"}),
+            ],
+        }
+        .into(),
+    );
+    let wire = serde_json::to_value(super::super::translate_to_backend_request(
+        "gpt-6.2-sol",
+        &req,
+        false,
+        true,
+    ))
+    .unwrap();
+    let tso_count = wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "tool_search_output")
+        .count();
+    assert_eq!(
+        tso_count, 1,
+        "active output_replay must not emit duplicate hosted search items"
+    );
+
+    // Orphaned owner fails validation.
+    req.output_replay.clear();
+    req.messages[0].source_message_id = Some("different-owner".into());
+    assert!(validate_results(&req).is_err());
+}
+
+#[test]
+fn terminal_hosted_search_response_emits_clear_with_hosted_discovery() {
+    let response = super::super::normalize_responses_api_response_with_evidence(
+        serde_json::from_value(json!({
+            "id": "r-text-search",
+            "model": "gpt-6.2-sol",
+            "status": "completed",
+            "output": [
+                {"type":"tool_search_call","execution":"server","call_id":null,"arguments":{"paths":["lookup_issue"]}},
+                {"type":"tool_search_output","execution":"server","call_id":null,"status":"completed","tools":[{"type":"function","name":"lookup_issue"}]},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"lookup_issue takes id."}]}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }))
+        .unwrap(),
+        false,
+        ToolDiscoveryMode::OpenAiHosted,
+    )
+    .unwrap();
+    assert!(response.end_turn);
+    assert_eq!(
+        response.provider_replay,
+        Some(
+            phoenix_core::domain::provider_replay::ProviderReplayUpdate::ClearWithHostedDiscovery {
+                owner_message_id: String::new(),
+                tool_names: vec!["lookup_issue".into()],
+            }
+        )
+    );
+}
