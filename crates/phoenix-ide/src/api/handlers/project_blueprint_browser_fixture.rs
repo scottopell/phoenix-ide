@@ -49,7 +49,7 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
         use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage, UsageObservation};
         assert!(request.messages.iter().any(|message| message.role == MessageRole::User
-            && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Project member")))),
+            && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()))),
             "qualification provider did not receive the initial objective");
         if let Some(gate) = &self.gate {
             if gate
@@ -86,6 +86,27 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
             usage_observation: UsageObservation::default(),
             stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
         })
+    }
+
+    fn model_id(&self) -> &'static str {
+        "claude-sonnet-5-5"
+    }
+}
+
+#[derive(Debug)]
+struct PrivateBrowserLlm;
+
+#[async_trait::async_trait]
+impl phoenix_llm::LlmService for PrivateBrowserLlm {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        assert!(
+            request.tool_availability.declarations().is_empty(),
+            "private Project runtime exposed tools"
+        );
+        phoenix_llm::LlmService::complete(&ProjectQualificationLlm::default(), request).await
     }
 
     fn model_id(&self) -> &'static str {
@@ -356,6 +377,7 @@ struct MemberInput {
     request_id: String,
     #[serde(default)]
     workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace,
+    objective: Option<String>,
 }
 
 type FixtureError = (StatusCode, Json<serde_json::Value>);
@@ -478,12 +500,81 @@ async fn list_members(
     Ok(Json(json!({"members": members})))
 }
 
+#[cfg(target_os = "linux")]
+async fn accept_member_http(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::Extension(tasks): axum::Extension<EditTasks>,
+    Json(input): Json<MemberInput>,
+) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
+    if input.objective.is_none() {
+        return accept_member_owned(state, id, input, None).await;
+    }
+    let guard = tasks.edit_lock.clone().try_lock_owned().map_err(|_| {
+        fixture_error(
+            StatusCode::CONFLICT,
+            "qualification operation already in progress",
+        )
+    })?;
+    let uncertain = tasks.uncertain.clone();
+    if uncertain.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "qualification runtime quiescence is uncertain",
+        ));
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        let runtime_started = std::sync::atomic::AtomicBool::new(false);
+        let result = accept_member_owned(state, id, input, Some(&runtime_started)).await;
+        if result.is_ok() || !runtime_started.load(std::sync::atomic::Ordering::SeqCst) {
+            uncertain.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = tx.send(result);
+    });
+    tasks.handles.lock().unwrap().push(task);
+    rx.await
+        .map_err(|_| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, "member task stopped"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn accept_member_http(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<MemberInput>,
+) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
+    accept_member_owned(state, id, input, None).await
+}
+
+#[allow(dead_code)]
 async fn accept_member(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(input): Json<MemberInput>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
+    accept_member_owned(state, id, input, None).await
+}
+
+async fn accept_member_owned(
+    state: AppState,
+    id: String,
+    input: MemberInput,
+    _runtime_started: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
     use phoenix_db::{ProductCreationAcceptOutcome, ProductCreationIntent, ProductCreationOrigin};
+    if let Some(objective) = &input.objective {
+        if !cfg!(target_os = "linux")
+            || objective.trim().is_empty()
+            || input.workspace
+                != phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout
+        {
+            return Err(fixture_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "private direct objective is unavailable",
+            ));
+        }
+    }
     uuid::Uuid::parse_str(&input.request_id)
         .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
     let existing: Option<String> = sqlx::query_scalar(
@@ -523,7 +614,10 @@ async fn accept_member(
         access_plan: None,
         origin: ProductCreationOrigin::UserApi,
         cwd: id.clone(),
-        objective: "[[scenario:plain_text]] [[ttft:0]] Project member".into(),
+        objective: input
+            .objective
+            .clone()
+            .unwrap_or_else(|| "[[scenario:plain_text]] [[ttft:0]] Project member".into()),
         model: Some("claude-sonnet-5-5".into()),
         effort: None,
         images: Vec::new(),
@@ -556,6 +650,10 @@ async fn accept_member(
         .await;
     match outcome.map_err(|e| fixture_error(StatusCode::CONFLICT, &e))? {
         ProductCreationAcceptOutcome::Accepted(_) | ProductCreationAcceptOutcome::Replayed(_) => {
+            #[cfg(target_os = "linux")]
+            if input.objective.is_some() {
+                finish_private_member(&state, &id, &input.request_id, _runtime_started).await?;
+            }
             Ok((
                 StatusCode::ACCEPTED,
                 Json(member_receipt(&state, &input.request_id).await?),
@@ -566,6 +664,87 @@ async fn accept_member(
             "request identity conflict",
         )),
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn finish_private_member(
+    state: &AppState,
+    project_id: &str,
+    request_id: &str,
+    runtime_started: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), FixtureError> {
+    let internal = |error: String| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error);
+    if let Some(started) = runtime_started {
+        started.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let (conversation_id, wake) =
+        match crate::runtime::creation_worker::start_direct_project_member(
+            &state.runtime,
+            project_id,
+            request_id,
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                if let Some(started) = runtime_started {
+                    started.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                return Err(internal(error));
+            }
+        };
+    let wake = wake.map_err(internal)?;
+    if !matches!(
+        wake,
+        crate::runtime::SteeringWakeOutcome::Applied
+            | crate::runtime::SteeringWakeOutcome::NothingToDrain
+    ) {
+        return Err(internal(format!(
+            "private manager did not apply the objective wake: {wake:?}"
+        )));
+    }
+    let handle = state
+        .runtime
+        .private_project_test_handle(&conversation_id)
+        .await;
+    if handle.is_none() && wake == crate::runtime::SteeringWakeOutcome::NothingToDrain {
+        let messages = state
+            .db
+            .get_messages(&conversation_id)
+            .await
+            .map_err(|e| internal(e.to_string()))?;
+        if messages.iter().any(|message| {
+            message.message_id == request_id
+                && message.message_type == phoenix_core::domain::db_schema::MessageType::User
+        }) && messages.iter().any(|message| {
+            message.message_type == phoenix_core::domain::db_schema::MessageType::Agent
+        }) {
+            return Ok(());
+        }
+    }
+    let handle =
+        handle.ok_or_else(|| internal("private manager did not retain the runtime".into()))?;
+    let mut states = handle.state_rx.clone();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            if states.borrow_and_update().phase == crate::state_machine::ConvState::Idle {
+                let messages = state
+                    .db
+                    .get_messages(&conversation_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if messages.iter().any(|message| {
+                    message.message_type == phoenix_core::domain::db_schema::MessageType::Agent
+                }) {
+                    return Ok::<(), String>(());
+                }
+            }
+            states.changed().await.map_err(|e| e.to_string())?;
+        }
+    })
+    .await
+    .map_err(|_| internal("private exchange did not settle".into()))?
+    .map_err(internal)
 }
 
 async fn read(
@@ -1484,6 +1663,39 @@ async fn qualification_edit_rejects_contention_and_latches_failure() {
     assert!(tasks.handles.lock().unwrap().is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn private_member_rejection_does_not_latch_quiescence() {
+    let db = phoenix_db::Database::open_in_memory().await.unwrap();
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db,
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    let tasks = EditTasks::default();
+    for _ in 0..2 {
+        let result = accept_member_http(
+            State(state.clone()),
+            Path("missing-project".to_owned()),
+            axum::Extension(tasks.clone()),
+            Json(MemberInput {
+                request_id: "invalid-id".to_owned(),
+                workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout,
+                objective: Some("First objective".to_owned()),
+            }),
+        )
+        .await;
+        assert_eq!(
+            result.expect_err("invalid id must be rejected").0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(!tasks.uncertain.load(std::sync::atomic::Ordering::SeqCst));
+    }
+    tasks
+        .join()
+        .await
+        .expect("pre-admission rejection is quiescent");
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 async fn edit_published_member_owned(
@@ -1931,6 +2143,14 @@ async fn exchange_member_runtime_state(
         .try_get_handle(&conversation_id)
         .await
         .is_some();
+    #[cfg(unix)]
+    let private_manager_handle = state
+        .runtime
+        .private_project_test_handle(&conversation_id)
+        .await
+        .is_some();
+    #[cfg(not(unix))]
+    let private_manager_handle = false;
     Ok(Json(json!({
         "messages": messages,
         "durableTurns": turns,
@@ -1939,6 +2159,7 @@ async fn exchange_member_runtime_state(
         "steeringReceipts": receipts,
         "steeringExecutions": steering_executions,
         "activeRuntimeHandle": active_runtime_handle,
+        "privateManagerHandle": private_manager_handle,
     })))
 }
 
@@ -2179,7 +2400,7 @@ fn project_fixture_router(
         .route("/api/test/projects/blueprints/{id}/archive", post(archive))
         .route(
             "/api/test/projects/blueprints/{id}/members",
-            get(list_members).post(accept_member),
+            get(list_members).post(accept_member_http),
         )
         .route(
             "/api/test/projects/blueprints/{id}/members/{request_id}/publish",
@@ -2356,6 +2577,37 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         db.clone(),
         std::sync::Arc::new(ProjectQualificationLlm::default()),
     );
+    #[cfg(target_os = "linux")]
+    {
+        let tasks = EditTasks::default();
+        let result = accept_member_http(
+            State(state.clone()),
+            Path(project.clone()),
+            axum::Extension(tasks.clone()),
+            Json(MemberInput {
+                request_id: request.clone(),
+                workspace: ProductCreationWorkspace::UseThisCheckout,
+                objective: Some(intent.objective.clone()),
+            }),
+        )
+        .await;
+        let (status, detail) = result.expect_err("an existing claim must refuse a second starter");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(detail.0["error"]
+            .as_str()
+            .unwrap()
+            .contains("not claimable"));
+        assert!(!tasks.uncertain.load(std::sync::atomic::Ordering::SeqCst));
+        tasks
+            .join()
+            .await
+            .expect("pre-wake refusal must be quiescent");
+        let edit_guard = tasks
+            .edit_lock
+            .try_lock()
+            .expect("later fixture operations are not blocked");
+        drop(edit_guard);
+    }
     let fresh_request = uuid::Uuid::new_v4().to_string();
     db.accept_unowned_project_for_qualification(&fresh_request, &project, &intent, Some(&capture))
         .await
@@ -3262,6 +3514,7 @@ async fn external_parent_linked_checkout_full_lifecycle() {
         Json(MemberInput {
             request_id: request.clone(),
             workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+            objective: None,
         }),
     )
     .await
@@ -3594,7 +3847,7 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm::default()),
+        std::sync::Arc::new(PrivateBrowserLlm),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
     let mut ungated_state = state.clone();
@@ -3770,7 +4023,7 @@ async fn project_blueprint_real_browser() {
     drop(expected_roots);
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm::default()),
+        std::sync::Arc::new(PrivateBrowserLlm),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
     let edit_tasks = EditTasks::default();
@@ -3828,6 +4081,62 @@ async fn project_blueprint_real_browser() {
             .verify_published_project_workspace_for_qualification(direct_request)
             .await
             .unwrap();
+        let private_request = marker["privateRequestId"].as_str().unwrap();
+        let private_id = marker["privateRuntimeId"].as_str().unwrap();
+        let private_job = db
+            .get_product_creation_job(private_request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            private_job.published_conversation_id.as_deref(),
+            Some(private_id)
+        );
+        assert_eq!(
+            private_job
+                .published_product_id
+                .as_ref()
+                .map(ProductConversationId::as_str),
+            marker["privateMemberId"].as_str()
+        );
+        let private_workspace = db
+            .verify_published_project_workspace_for_qualification(private_request)
+            .await
+            .unwrap();
+        let private_messages = db.get_messages(private_id).await.unwrap();
+        assert_eq!(private_messages.len(), 2);
+        assert_eq!(private_messages[0].message_id, private_request);
+        assert_eq!(
+            private_messages[0].message_type,
+            phoenix_core::domain::db_schema::MessageType::User
+        );
+        assert!(
+            matches!(&private_messages[0].content, phoenix_core::domain::db_schema::MessageContent::User(user) if user.text == "Project member: explain this saved workspace.")
+        );
+        assert_eq!(
+            private_messages[1].message_type,
+            phoenix_core::domain::db_schema::MessageType::Agent
+        );
+        let private_handle = state
+            .runtime
+            .private_project_test_handle(private_id)
+            .await
+            .unwrap();
+        assert!(state.runtime.get_or_create(private_id).await.is_err());
+        state
+            .runtime
+            .evict_runtime(
+                private_id,
+                crate::runtime::EvictionReason::SteeringReconciliation,
+            )
+            .await;
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(60),
+            private_handle.event_tx.closed(),
+        )
+        .await
+        .expect("private runtime did not stop after eviction");
+        drop(private_handle);
         let old_runtime = std::sync::Arc::downgrade(&state.runtime);
         shutdown.send(()).expect("direct server still running");
         finish_edit_fixture(server, &edit_tasks, std::time::Duration::from_secs(60))
@@ -3860,9 +4169,26 @@ async fn project_blueprint_real_browser() {
                 .unwrap(),
             destination
         );
+        assert_eq!(
+            db.get_product_creation_job(private_request)
+                .await
+                .unwrap()
+                .unwrap(),
+            private_job
+        );
+        assert_eq!(
+            db.verify_published_project_workspace_for_qualification(private_request)
+                .await
+                .unwrap(),
+            private_workspace
+        );
+        assert_eq!(
+            serde_json::to_value(db.get_messages(private_id).await.unwrap()).unwrap(),
+            serde_json::to_value(&private_messages).unwrap()
+        );
         let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
             db.clone(),
-            std::sync::Arc::new(ProjectQualificationLlm::default()),
+            std::sync::Arc::new(PrivateBrowserLlm),
         );
         crate::api::federation::gate::enable_test_federation(&mut state);
         let edit_tasks = EditTasks::default();
@@ -4091,7 +4417,7 @@ async fn project_blueprint_real_browser() {
             .unwrap();
     assert_eq!(
         live_count,
-        if cfg!(target_os = "linux") { 2 } else { 1 },
+        if cfg!(target_os = "linux") { 3 } else { 1 },
         "retained Project member count"
     );
     let live_reservations: i64 = sqlx::query_scalar(
@@ -4400,6 +4726,7 @@ async fn project_blueprint_real_browser() {
         Json(MemberInput {
             request_id: lease_request.clone(),
             workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+            objective: None,
         }),
     )
     .await
@@ -4411,6 +4738,7 @@ async fn project_blueprint_real_browser() {
         Json(MemberInput {
             request_id: cancelled_exchange.clone(),
             workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+            objective: None,
         }),
     )
     .await
@@ -5070,6 +5398,7 @@ async fn project_blueprint_real_browser() {
         Json(MemberInput {
             request_id: cancelled_request.clone(),
             workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+            objective: None,
         }),
     )
     .await
@@ -5176,6 +5505,7 @@ async fn project_blueprint_real_browser() {
         Json(MemberInput {
             request_id: control_request.clone(),
             workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+            objective: None,
         }),
     )
     .await

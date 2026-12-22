@@ -161,7 +161,7 @@ function ProjectBlueprintForm({ mode }: { mode: BlueprintFormMode }) {
   );
 }
 
-type MemberAttempt = { projectId: string; requestId: string; workspace: ProjectWorkspace };
+type MemberAttempt = { projectId: string; requestId: string; workspace: ProjectWorkspace; objective?: string };
 type MemberSubmission =
   | { kind: 'idle' }
   | { kind: 'submitting'; attempt: MemberAttempt }
@@ -180,7 +180,8 @@ function loadMemberAttempt(projectId: string): MemberSubmission {
     const attempt = JSON.parse(stored) as Partial<MemberAttempt> | null;
     if (!attempt || attempt.projectId !== projectId || typeof attempt.requestId !== 'string'
       || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(attempt.requestId)
-      || (attempt.workspace !== 'managed_worktree' && attempt.workspace !== 'use_this_checkout')) {
+      || (attempt.workspace !== 'managed_worktree' && attempt.workspace !== 'use_this_checkout')
+      || (attempt.objective !== undefined && (typeof attempt.objective !== 'string' || !attempt.objective.trim() || attempt.workspace !== 'use_this_checkout'))) {
       return { kind: 'storage-error' };
     }
     return { kind: 'uncertain', attempt: attempt as MemberAttempt, message: 'The previous request outcome is uncertain. Retry the same request.' };
@@ -227,6 +228,10 @@ function ProjectMemberRequests({ projectId, direct, hasGit, knownMembers, recove
     const stored = loadMemberAttempt(projectId);
     return stored.kind === 'uncertain' ? stored.attempt.workspace : 'managed_worktree';
   });
+  const [objective, setObjective] = useState(() => {
+    const stored = loadMemberAttempt(projectId);
+    return stored.kind === 'uncertain' ? stored.attempt.objective ?? '' : '';
+  });
   const [result, setResult] = useState<{ kind: 'loading' } | { kind: 'loaded'; members: ProjectMember[] } | { kind: 'error'; message: string }>({ kind: 'loading' });
   const [inventoryState, setInventoryState] = useState<'complete' | 'loading' | 'incomplete'>('complete');
   const mounted = useRef(false);
@@ -264,6 +269,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit, knownMembers, recove
     const retry = submission.kind === 'uncertain';
     const attempt: MemberAttempt = retry ? submission.attempt : {
       projectId, requestId: crypto.randomUUID(), workspace: direct && hasGit ? workspace : 'managed_worktree',
+      ...(direct && hasGit && workspace === 'use_this_checkout' && objective.trim() ? { objective } : {}),
     };
     try {
       sessionStorage.setItem(memberAttemptKey(projectId), JSON.stringify(attempt));
@@ -274,7 +280,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit, knownMembers, recove
     inFlight.current = true;
     setSubmission({ kind: 'submitting', attempt });
     try {
-      const accepted = await requestProjectMember(attempt.projectId, attempt.requestId, attempt.workspace);
+      const accepted = await requestProjectMember(attempt.projectId, attempt.requestId, attempt.workspace, attempt.objective);
       await initialInventory.current;
       if (!mounted.current) return;
       let retained: ProjectMember[];
@@ -298,6 +304,7 @@ function ProjectMemberRequests({ projectId, direct, hasGit, knownMembers, recove
         }
       }).catch(() => { /* The receipt remains available without the inventory. */ });
       setWorkspace('managed_worktree');
+      setObjective('');
       setSubmission({ kind: 'idle' });
     } catch (error) {
       await initialInventory.current;
@@ -331,6 +338,9 @@ function ProjectMemberRequests({ projectId, direct, hasGit, knownMembers, recove
           <p>Using this checkout shares changes with other writers; Phoenix does not own the checkout.</p>
         </fieldset>
       )}
+      {direct && hasGit && workspace === 'use_this_checkout' && !recoveryOnly && <label>First objective (private qualification)
+        <textarea value={objective} onChange={event => setObjective(event.target.value)} disabled={submission.kind === 'submitting' || submission.kind === 'uncertain' || submission.kind === 'storage-error'} />
+      </label>}
       {(!recoveryOnly || submission.kind === 'uncertain' || submission.kind === 'submitting') && <button type="button" className="btn-secondary" disabled={(result.kind !== 'loaded' && submission.kind !== 'uncertain') || submission.kind === 'submitting' || submission.kind === 'storage-error'} onClick={() => void submit()}>
         Request Project member
       </button>}

@@ -103,11 +103,11 @@ export async function listProjectMembers(projectId: string, signal?: AbortSignal
   return { members: body.members };
 }
 
-export async function requestProjectMember(projectId: string, requestId: string, workspace: ProjectWorkspace): Promise<ProjectMember> {
+export async function requestProjectMember(projectId: string, requestId: string, workspace: ProjectWorkspace, objective?: string): Promise<ProjectMember> {
   const response = await fetch(membersPath(projectId), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(workspace === 'use_this_checkout' ? { requestId, workspace } : { requestId }),
+    body: JSON.stringify(workspace === 'use_this_checkout' ? { requestId, workspace, ...(objective ? { objective } : {}) } : { requestId }),
   });
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { error?: string; notAccepted?: boolean } | null;
