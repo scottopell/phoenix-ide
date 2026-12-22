@@ -618,4 +618,4 @@ Local MCP broker operators may approve reviewed read tools on a mixed-scope save
 Global Ember earns one reconciliation opportunity after successful genuine work, retains it while ordinary inputs or viable sources cover it, and spends it only with a direct system input commit: [384](384_bound-global-ember-reconciliation-to-one-opportunity.md), implementing REQ-GR-025–028 and affecting REQ-GR-007.
 
 
-Gmail Desktop OAuth uses an explicit native MCP opt-in, a protected fixed sibling client file, exact Google endpoints and a config/file-revision-bound grant excluded from broker and Ember eligibility: [388](388_opt-in-gmail-desktop-oauth-for-native-mcp.md), under REQ-MCP-022; live activation is separate.
+Gmail Desktop OAuth uses an explicit native MCP opt-in, a protected fixed sibling client file, exact Google endpoints and a config/file-revision-bound grant excluded from broker and Ember eligibility: [389](389_opt-in-gmail-desktop-oauth-for-native-mcp.md), under REQ-MCP-023; live activation is separate.

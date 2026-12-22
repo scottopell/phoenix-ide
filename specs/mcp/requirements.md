@@ -955,7 +955,8 @@ native slot's current config and the sidecar file revision used for authorizatio
 A grant is eligible for this path only while that recorded binding matches the
 configuration and file revision observed for the attempt. This requirement does
 not specify detection while Phoenix is stopped. Gmail Desktop grants SHALL NOT
-be eligible for the local MCP broker or Ember's native-user OAuth reference.
+be eligible for the local MCP broker, Ember's native-user OAuth reference, or
+ready legacy OAuth replacement (REQ-MCP-022).
 This opt-in SHALL NOT qualify or activate live tools by itself. Configurations
 without this opt-in retain the existing public-client and dynamic-registration
 behavior.

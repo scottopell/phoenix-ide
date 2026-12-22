@@ -249,7 +249,7 @@ rule ServerDiscovered {
         -- discovery resolves the issuer (OAuthClientPreconfigured).
         -- start_background_discovery / connect_one then spawns or connects
         -- (REQ-MCP-001, REQ-MCP-011).
-        -- REQ-MCP-022: gmailDesktop is recognized only on native config.toml
+        -- REQ-MCP-023: gmailDesktop is recognized only on native config.toml
         -- [mcp_servers.<slot>.oauth] with requireSignIn, an explicit clientId,
         -- and a valid explicit loopback callbackUrl or callbackPort. Only that
         -- opt-in reads the fixed sibling
@@ -1566,11 +1566,12 @@ invariant NativeOAuthInvocationKeepsItsGrantAndServingConnection {
 
 ------------------------------------------------------------
 invariant GmailDesktopGrantStaysBoundToOptedInNativeConfig {
-    -- REQ-MCP-022. Eligibility is per native slot and exact opt-in. A stored
+    -- REQ-MCP-023. Eligibility is per native slot and exact opt-in. A stored
     -- nonsecret binding must match the current config and sidecar file revision
     -- observed for the attempt. This states no detection guarantee while the
-    -- Phoenix process is stopped. Such grants are not broker- or Ember-eligible.
-    -- The option alone does not qualify or activate any live tool.
+    -- Phoenix process is stopped. Such grants are ineligible for broker, Ember,
+    -- and ready legacy OAuth replacement. The option alone does not qualify or
+    -- activate any live tool.
 }
 
 ------------------------------------------------------------

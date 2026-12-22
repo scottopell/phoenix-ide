@@ -1,8 +1,8 @@
-# ADR-388: Opt in to Gmail Desktop OAuth for native MCP
+# ADR-389: Opt in to Gmail Desktop OAuth for native MCP
 
 - **Status:** Accepted for disabled-by-default implementation
 - **Date:** 2026-12-21
-- **Affects:** REQ-MCP-010, REQ-MCP-011, REQ-MCP-012, REQ-MCP-020, REQ-MCP-022
+- **Affects:** REQ-MCP-010, REQ-MCP-011, REQ-MCP-012, REQ-MCP-020, REQ-MCP-023
 
 ## Context
 
@@ -37,7 +37,7 @@ Gmail Desktop grants are not eligible for the local MCP broker or Ember's native
 
 ## References
 
-- [MCP requirements](../mcp/requirements.md), REQ-MCP-022
+- [MCP requirements](../mcp/requirements.md), REQ-MCP-023
 - [MCP lifecycle](../mcp/mcp.allium), `GmailDesktopGrantStaysBoundToOptedInNativeConfig`
 - [ADR-375: Load MCP servers from the native user config](375_load-mcp-servers-from-native-user-config.md)
 - [ADR-251: Explicit loopback OAuth callback URLs reuse the fixed-port listener](251_explicit-loopback-oauth-callback-urls.md)

@@ -20260,6 +20260,22 @@ mod tests {
         db.upsert_mcp_oauth_registration(&registration)
             .await
             .unwrap();
+        let desktop = McpOAuthTokenWrite {
+            gmail_desktop_binding: Some(GmailDesktopBinding::from_bytes([0x5a; 32])),
+            ..new.clone()
+        };
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &desktop, 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_mcp_oauth_token("ready")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            predecessor
+        );
         let mut enlarged = new.clone();
         enlarged.scopes.push_str(" another");
         assert!(!db
