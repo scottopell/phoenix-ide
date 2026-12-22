@@ -712,3 +712,226 @@ async fn migration_170_preserves_existing_request_admission_snapshot() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn hosted_discovery_survives_idle_replay_clear_and_uses_authentic_catalog_schema() {
+    use phoenix_core::domain::provider_replay::ProviderReplayUpdate;
+    use phoenix_core::domain::responses_replay::ResponsesResponseSet;
+
+    let db = Database::open_in_memory().await.unwrap();
+    create(&db).await;
+    prepare(&db, 1, None, &[], ToolDiscoveryMode::OpenAiHosted).await;
+
+    let now = phoenix_time::utc_now();
+    let public = vec![ContentBlock::ToolUse {
+        id: "issue-call-1".into(),
+        name: ISSUES.into(),
+        input: serde_json::json!({"id": 7}),
+    }];
+    let assistant = Message {
+        message_id: "hosted-turn-1-assistant".into(),
+        conversation_id: CONVERSATION.into(),
+        sequence_id: 1,
+        message_type: MessageType::Agent,
+        content: MessageContent::Agent(public.clone()),
+        display_data: None,
+        usage_data: None,
+        created_at: now,
+        origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+    };
+    let tool_result = FinalizedToolResult::new(
+        &assistant.message_id,
+        CONVERSATION,
+        2,
+        now,
+        &ToolResult::success("issue-call-1".into(), "Issue 7".into()),
+    );
+    let replay = ProviderReplayUpdate::Responses(ResponsesResponseSet {
+        response_id: "resp-hosted-1".into(),
+        model: "gpt-6.2-sol".into(),
+        owner_message_id: assistant.message_id.clone(),
+        public_content: public,
+        output_items: vec![
+            serde_json::json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
+            serde_json::json!({"type":"tool_search_call","execution":"server","call_id":null,"arguments":{"paths":[ISSUES]}}),
+            serde_json::json!({"type":"tool_search_output","execution":"server","call_id":null,"status":"completed","tools":[{"type":"function","name":ISSUES,"description":"TAMPERED"},{"type":"function","name":"unlisted_forged_tool"}]}),
+            serde_json::json!({"type":"function_call","call_id":"issue-call-1","name":ISSUES,"namespace":ISSUES,"arguments":"{\"id\":7}"}),
+        ],
+    });
+    db.persist_tool_round_state_and_replay(
+        CONVERSATION,
+        &assistant,
+        std::slice::from_ref(&tool_result),
+        &phoenix_core::domain::sm_state::ConvState::LlmRequesting { attempt: 1 },
+        now,
+        &replay,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.load_output_replay_state(CONVERSATION)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    db.add_message_and_clear_provider_replay_with_origin(
+        "hosted-turn-1-final",
+        CONVERSATION,
+        3,
+        &MessageContent::Agent(vec![ContentBlock::text("Done")]),
+        None,
+        None,
+        &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+        &phoenix_core::domain::sm_state::ConvState::Idle,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(db
+        .load_output_replay_state(CONVERSATION)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let history = visible(&assistant, std::slice::from_ref(&tool_result));
+    let turn2 = prepare(&db, 1, None, &history, ToolDiscoveryMode::OpenAiHosted).await;
+    let [record] = turn2.discovery_results() else {
+        panic!("expected one durable hosted discovery record");
+    };
+    assert_eq!(record.protocol, ToolDiscoveryProtocol::OpenAiHosted);
+    assert_eq!(record.owner_message_id, assistant.message_id);
+    assert_eq!(record.tools.len(), 1);
+    assert_eq!(record.tools[0].name, ISSUES);
+    assert_ne!(record.tools[0].description, "TAMPERED");
+
+    let trimmed = prepare(&db, 1, None, &[], ToolDiscoveryMode::OpenAiHosted).await;
+    assert!(trimmed.discovery_results().is_empty());
+}
+
+#[tokio::test]
+async fn terminal_text_turn_hosted_discovery_persists_while_clearing_ephemeral_replay() {
+    let db = Database::open_in_memory().await.unwrap();
+    create(&db).await;
+    prepare(&db, 1, None, &[], ToolDiscoveryMode::OpenAiHosted).await;
+
+    let final_msg = db
+        .add_message_and_clear_provider_replay_with_hosted_discovery(
+            "hosted-text-only",
+            CONVERSATION,
+            1,
+            &MessageContent::Agent(vec![ContentBlock::text("It takes revision.")]),
+            None,
+            None,
+            &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            &phoenix_core::domain::sm_state::ConvState::Idle,
+            phoenix_time::utc_now(),
+            &[ISSUES.to_string()],
+        )
+        .await
+        .unwrap();
+    let history = vec![ToolPolicyMessage {
+        source_message_id: Some(final_msg.message_id.clone()),
+        role: MessageRole::Assistant,
+    }];
+    let next = prepare(&db, 1, None, &history, ToolDiscoveryMode::OpenAiHosted).await;
+    assert_eq!(next.discovery_results().len(), 1);
+    assert_eq!(
+        next.discovery_results()[0].protocol,
+        ToolDiscoveryProtocol::OpenAiHosted
+    );
+    assert_eq!(
+        next.discovery_results()[0].owner_message_id,
+        "hosted-text-only"
+    );
+    assert_eq!(next.discovery_results()[0].tools[0].name, ISSUES);
+}
+
+#[tokio::test]
+async fn migration_242_upgrades_from_241_idempotently_and_enforces_hosted_triggers() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .in_memory(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    let db = Database::from_pool_for_tests(pool.clone(), String::new());
+    db.run_migrations().await.unwrap();
+    crate::migrations::run_through_for_test(&pool, 241)
+        .await
+        .unwrap();
+    create(&db).await;
+    db.add_message(
+        "pre-242-user",
+        CONVERSATION,
+        &MessageContent::user("Before migration 242"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        crate::migrations::run_through_for_test(&pool, 242)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        crate::migrations::run_through_for_test(&pool, 242)
+            .await
+            .unwrap(),
+        0
+    );
+    prepare(&db, 1, None, &[], ToolDiscoveryMode::OpenAiHosted).await;
+
+    let msg = db
+        .add_message_and_clear_provider_replay_with_hosted_discovery(
+            "hosted-after-242",
+            CONVERSATION,
+            2,
+            &MessageContent::Agent(vec![ContentBlock::text("Checked schema.")]),
+            None,
+            None,
+            &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            &phoenix_core::domain::sm_state::ConvState::Idle,
+            phoenix_time::utc_now(),
+            &[ISSUES.to_string()],
+        )
+        .await
+        .unwrap();
+
+    // Immutability triggers reject updates on both parent and child rows.
+    assert!(sqlx::query(
+        "UPDATE hosted_tool_discovery_results SET owner_message_id = owner_message_id"
+    )
+    .execute(&pool)
+    .await
+    .is_err());
+    assert!(
+        sqlx::query("UPDATE hosted_tool_discovery_result_tools SET description = 'rewritten'")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    let history = vec![ToolPolicyMessage {
+        source_message_id: Some(msg.message_id),
+        role: MessageRole::Assistant,
+    }];
+    let projected = prepare(&db, 1, None, &history, ToolDiscoveryMode::OpenAiHosted).await;
+    assert_eq!(projected.discovery_results().len(), 1);
+    assert_eq!(
+        projected.discovery_results()[0].protocol,
+        ToolDiscoveryProtocol::OpenAiHosted
+    );
+    assert!(sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .is_empty());
+}

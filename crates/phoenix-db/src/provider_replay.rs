@@ -136,6 +136,9 @@ pub(crate) fn validate_goal_round_replay(
             set.owner_message_id == assistant.message_id && &set.public_content == blocks
         }
         ProviderReplayUpdate::Clear => true,
+        ProviderReplayUpdate::ClearWithHostedDiscovery {
+            owner_message_id, ..
+        } => owner_message_id == &assistant.message_id,
     };
     if !matches {
         return Err(DbError::Serialization(
@@ -450,6 +453,40 @@ impl Database {
         state: &phoenix_core::domain::sm_state::ConvState,
         state_updated_at: chrono::DateTime<chrono::Utc>,
     ) -> DbResult<phoenix_core::domain::db_schema::Message> {
+        self.add_message_and_clear_provider_replay_with_hosted_discovery(
+            message_id,
+            conversation_id,
+            sequence_id,
+            content,
+            display_data,
+            usage_data,
+            origin,
+            state,
+            state_updated_at,
+            &[],
+        )
+        .await
+    }
+
+    /// Commits the message, source, state, optional hosted tool discovery record,
+    /// and replay deletion in one transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if serialization, attachment insertion, or the transaction fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_message_and_clear_provider_replay_with_hosted_discovery(
+        &self,
+        message_id: &str,
+        conversation_id: &str,
+        sequence_id: i64,
+        content: &phoenix_core::domain::db_schema::MessageContent,
+        display_data: Option<&serde_json::Value>,
+        usage_data: Option<&phoenix_core::domain::db_schema::UsageData>,
+        origin: &phoenix_core::domain::db_schema::InputOrigin,
+        state: &phoenix_core::domain::sm_state::ConvState,
+        state_updated_at: chrono::DateTime<chrono::Utc>,
+        hosted_discovered_tools: &[String],
+    ) -> DbResult<phoenix_core::domain::db_schema::Message> {
         let mut tx = self.pool().begin().await?;
         let now = phoenix_time::utc_now();
         let content_json = content.to_stored_json();
@@ -508,6 +545,13 @@ impl Database {
             .execute(&mut *tx)
             .await?;
         record_exact_agent_ending_tx(&mut tx, conversation_id, message_id, content, state).await?;
+        crate::tool_discovery::record_hosted_replay_tx(
+            &mut tx,
+            conversation_id,
+            message_id,
+            hosted_discovered_tools,
+        )
+        .await?;
         sqlx::query("DELETE FROM active_responses_replay_sets WHERE conversation_id = ?1")
             .bind(conversation_id)
             .execute(&mut *tx)
@@ -600,6 +644,21 @@ impl Database {
     }
 }
 
+async fn clear_active_replay_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    conversation_id: &str,
+) -> DbResult<()> {
+    sqlx::query("DELETE FROM active_responses_replay_sets WHERE conversation_id = ?1")
+        .bind(conversation_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM active_provider_replay_state WHERE conversation_id = ?1")
+        .bind(conversation_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn apply_replay_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     conversation_id: &str,
@@ -661,6 +720,17 @@ pub(crate) async fn apply_replay_tx(
                 ),
             )
             .await?;
+            let hosted_tools =
+                phoenix_core::domain::tool_discovery::hosted_search_loaded_tool_names(
+                    &response.output_items,
+                );
+            crate::tool_discovery::record_hosted_replay_tx(
+                tx,
+                conversation_id,
+                &response.owner_message_id,
+                &hosted_tools,
+            )
+            .await?;
         }
         ProviderReplayUpdate::ChatCompletions(response) => {
             crate::responses_replay::append_tx(
@@ -672,15 +742,19 @@ pub(crate) async fn apply_replay_tx(
             )
             .await?;
         }
-        ProviderReplayUpdate::Clear => {
-            sqlx::query("DELETE FROM active_responses_replay_sets WHERE conversation_id = ?1")
-                .bind(conversation_id)
-                .execute(&mut **tx)
-                .await?;
-            sqlx::query("DELETE FROM active_provider_replay_state WHERE conversation_id = ?1")
-                .bind(conversation_id)
-                .execute(&mut **tx)
-                .await?;
+        ProviderReplayUpdate::Clear => clear_active_replay_tx(tx, conversation_id).await?,
+        ProviderReplayUpdate::ClearWithHostedDiscovery {
+            owner_message_id,
+            tool_names,
+        } => {
+            crate::tool_discovery::record_hosted_replay_tx(
+                tx,
+                conversation_id,
+                owner_message_id,
+                tool_names,
+            )
+            .await?;
+            clear_active_replay_tx(tx, conversation_id).await?;
         }
     }
     Ok(())

@@ -3080,6 +3080,7 @@ impl StateStore for InMemoryStorage {
         origin: &phoenix_core::domain::db_schema::InputOrigin,
         _state: &phoenix_core::domain::sm_state::ConvState,
         _state_updated_at: chrono::DateTime<chrono::Utc>,
+        _hosted_discovered_tools: &[String],
     ) -> Result<crate::db::Message, String> {
         self.add_message_with_seq_and_origin(
             message_id,

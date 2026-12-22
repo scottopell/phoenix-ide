@@ -23,6 +23,12 @@ pub enum ProviderReplayUpdate {
     Responses(super::responses_replay::ResponsesResponseSet),
     ChatCompletions(super::responses_replay::ChatResponseSet),
     Clear,
+    /// Clear ephemeral turn-scoped replay while durably recording server-side
+    /// hosted tool discoveries made on a terminal (`end_turn`) response.
+    ClearWithHostedDiscovery {
+        owner_message_id: String,
+        tool_names: Vec<String>,
+    },
 }
 
 impl ProviderReplayUpdate {
@@ -35,6 +41,10 @@ impl ProviderReplayUpdate {
                 Self::ChatCompletions(set.with_owner_message_id(owner_message_id))
             }
             Self::Clear => Self::Clear,
+            Self::ClearWithHostedDiscovery { tool_names, .. } => Self::ClearWithHostedDiscovery {
+                owner_message_id,
+                tool_names,
+            },
         }
     }
 }

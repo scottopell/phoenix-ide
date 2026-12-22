@@ -1373,6 +1373,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "managed_single_checkout",
         sql: include_str!("migrations/managed_single_checkout.sql"),
     },
+    Migration {
+        version: 245,
+        name: "hosted_tool_discovery",
+        sql: include_str!("migrations/hosted_tool_discovery.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17975,7 +17980,10 @@ pub(crate) mod tests {
         drop(db);
 
         let db = crate::Database::open(path).await.unwrap();
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        assert_eq!(
+            run_pending_migrations(db.pool()).await.unwrap(),
+            registered_after(243)
+        );
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
         assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
@@ -17997,6 +18005,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (245, "hosted_tool_discovery"),
         (244, "managed_single_checkout"),
         (243, "managed_direct_turn_edits"),
         (242, "managed_direct_turn_file_effects"),

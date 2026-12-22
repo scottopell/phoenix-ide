@@ -644,7 +644,9 @@ fn replay_kind(update: Option<&ProviderReplayUpdate>) -> &'static str {
         Some(ProviderReplayUpdate::Anthropic(_)) => "anthropic",
         Some(ProviderReplayUpdate::Responses(_)) => "responses",
         Some(ProviderReplayUpdate::ChatCompletions(_)) => "chat_completions",
-        Some(ProviderReplayUpdate::Clear) => "clear",
+        Some(
+            ProviderReplayUpdate::Clear | ProviderReplayUpdate::ClearWithHostedDiscovery { .. },
+        ) => "clear",
         None => "none",
     }
 }
@@ -658,7 +660,9 @@ fn record_replay_update(
         Some(ProviderReplayUpdate::Anthropic(set)) => anthropic_sets.push(set),
         Some(ProviderReplayUpdate::Responses(set)) => responses_sets.push(set.into()),
         Some(ProviderReplayUpdate::ChatCompletions(set)) => responses_sets.push(set.into()),
-        Some(ProviderReplayUpdate::Clear) => {
+        Some(
+            ProviderReplayUpdate::Clear | ProviderReplayUpdate::ClearWithHostedDiscovery { .. },
+        ) => {
             anthropic_sets.clear();
             responses_sets.clear();
         }

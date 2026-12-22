@@ -759,6 +759,7 @@ pub trait StateStore: Send + Sync {
         origin: &phoenix_core::domain::db_schema::InputOrigin,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
+        hosted_discovered_tools: &[String],
     ) -> Result<Message, String>;
 
     /// Record token usage for one LLM turn. Fire-and-forget; errors are logged
@@ -1752,6 +1753,7 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         origin: &phoenix_core::domain::db_schema::InputOrigin,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
+        hosted_discovered_tools: &[String],
     ) -> Result<Message, String> {
         (**self)
             .add_message_and_clear_provider_replay_with_origin(
@@ -1764,6 +1766,7 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
                 origin,
                 state,
                 state_updated_at,
+                hosted_discovered_tools,
             )
             .await
     }
@@ -3459,9 +3462,10 @@ impl StateStore for DatabaseStorage {
         origin: &phoenix_core::domain::db_schema::InputOrigin,
         state: &ConvState,
         state_updated_at: DateTime<Utc>,
+        hosted_discovered_tools: &[String],
     ) -> Result<Message, String> {
         self.db
-            .add_message_and_clear_provider_replay_with_origin(
+            .add_message_and_clear_provider_replay_with_hosted_discovery(
                 message_id,
                 conversation_id,
                 sequence_id,
@@ -3471,6 +3475,7 @@ impl StateStore for DatabaseStorage {
                 origin,
                 state,
                 state_updated_at,
+                hosted_discovered_tools,
             )
             .await
             .map_err(|error| error.to_string())
