@@ -68,6 +68,8 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
+| [390](390_constrain-gmail-desktop-ancestor-acls-and-consent.md) | Constrain Gmail Desktop ancestor ACLs and consent | Accepted; amends ADR-389 | REQ-MCP-023 |
+| [389](389_opt-in-gmail-desktop-oauth-for-native-mcp.md) | Opt in to Gmail Desktop OAuth for native MCP | Accepted for disabled-by-default implementation | REQ-MCP-010/011/012/020/023 |
 | [388](388_replace-a-ready-legacy-mcp-login-after-private-validation.md) | Replace a ready legacy MCP login after private validation | Accepted | REQ-MCP-005, REQ-MCP-007, REQ-MCP-011–014, REQ-MCP-022 |
 | [386](386_named-coordinators-pin-native-user-oauth-mcp-references.md) | Named Coordinators pin native-user OAuth MCP references under their own spelling | Accepted; extends ADR-385's reference contract to named identities | REQ-CEXT-010, REQ-CEXT-009, REQ-NCO-003, REQ-MCP-013, REQ-MCP-014 |
 | [385](385_ember-may-reference-a-pinned-native-user-oauth-mcp.md) | Ember may reference a pinned native-user OAuth MCP connection | Accepted; qualifies ADR-377's Coordinator-surface exclusion | REQ-CEXT-007/010, REQ-MCP-013 |
@@ -616,4 +618,7 @@ Local MCP broker operators may approve reviewed read tools on a mixed-scope save
 
 Global Ember earns one reconciliation opportunity after successful genuine work, retains it while ordinary inputs or viable sources cover it, and spends it only with a direct system input commit: [384](384_bound-global-ember-reconciliation-to-one-opportunity.md), implementing REQ-GR-025–028 and affecting REQ-GR-007.
 
-Standalone managed workspaces use external, identity-bound locations without changing Close recovery: [389](389_external-standalone-workspace-placement.md), affecting REQ-PROJ-005 and REQ-CCR-005.
+
+Gmail Desktop OAuth uses an explicit native MCP opt-in, a protected fixed sibling client file, exact Google endpoints and a config/file-revision-bound grant excluded from broker and Ember eligibility: [389](389_opt-in-gmail-desktop-oauth-for-native-mcp.md), under REQ-MCP-023; live activation is separate.
+
+Standalone managed workspaces use external, identity-bound locations without changing Close recovery: [391](391_external-standalone-workspace-placement.md), affecting REQ-PROJ-005 and REQ-CCR-005.

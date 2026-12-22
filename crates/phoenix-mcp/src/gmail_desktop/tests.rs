@@ -1,0 +1,947 @@
+use super::*;
+use crate::{
+    gmail_desktop_mode,
+    oauth::{GmailDesktopBinding, McpOAuthRefreshTarget, OAuthTokenRecord, OAuthTokenWrite},
+    GmailDesktopMode, McpClientManager, McpServerConfig, OAuthBearer, OAuthCallbackError,
+    OAuthHandshakeAction, OAuthRuntime, PendingAuthFlow, SupervisorHandle, SupervisorState,
+};
+use serde_json::{json, Value};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub(super) fn protected_test_dir() -> tempfile::TempDir {
+    // Darwin's per-user temp directory can have protected ancestry even when Home has an ACL.
+    // Linux commonly puts temp files under world-writable /tmp; use the checkout there.
+    #[cfg(target_os = "macos")]
+    let root = std::env::temp_dir();
+    #[cfg(not(target_os = "macos"))]
+    let root = std::env::current_dir().unwrap();
+
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(root.canonicalize().unwrap())
+        .expect("create synthetic credentials under a protected temp root")
+}
+
+const SCOPES: [&str; 2] = [
+    "https://www.googleapis.com/auth/gmail.messages.readonly",
+    "https://www.googleapis.com/auth/gmail.labels.readonly",
+];
+const BROADER_SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+
+const CONFIG_TEXT: &str = r#"version = 1
+
+[mcp_servers.gmail]
+type = "http"
+url = "https://gmailmcp.googleapis.com/mcp/v1"
+
+[mcp_servers.gmail.oauth]
+clientId = "desktop-client"
+callbackUrl = "http://127.0.0.1:43123/oauth/callback"
+scopes = "https://www.googleapis.com/auth/gmail.messages.readonly https://www.googleapis.com/auth/gmail.labels.readonly"
+requireSignIn = true
+gmailDesktop = true
+"#;
+
+fn fixture() -> (tempfile::TempDir, PathBuf, McpServerConfig) {
+    let dir = protected_test_dir();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, CONFIG_TEXT).unwrap();
+    std::fs::write(
+        dir.path().join("gmail-desktop-client.json"),
+        r#"{"installed":{"client_id":"desktop-client","client_secret":"fixture-secret","auth_uri":"https://ignored.invalid","token_uri":"https://ignored.invalid"}}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(
+        dir.path().join("gmail-desktop-client.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let config = McpClientManager::parse_native_mcp_config(CONFIG_TEXT, &config_path)
+        .unwrap()
+        .remove("gmail")
+        .unwrap();
+    (dir, config_path, config)
+}
+
+fn set_bound(config: &mut McpServerConfig, binding: GmailDesktopBinding) {
+    let McpServerConfig::Http {
+        auth: crate::HttpAuth::OAuth(oauth),
+        ..
+    } = config
+    else {
+        panic!("fixture is HTTP OAuth");
+    };
+    oauth.gmail_desktop = GmailDesktopMode::Bound(binding);
+}
+
+fn token(binding: GmailDesktopBinding) -> OAuthTokenWrite {
+    OAuthTokenWrite {
+        gmail_desktop_binding: Some(binding),
+        server_name: "gmail".into(),
+        refresh_target: Some(McpOAuthRefreshTarget {
+            issuer: ISSUER.into(),
+            token_endpoint: TOKEN_ENDPOINT.into(),
+            client_id: "desktop-client".into(),
+        }),
+        loopback_registration_id: None,
+        resource: RESOURCE.into(),
+        scopes: SCOPES.map(str::to_owned).into(),
+        access_token: "old-access".into(),
+        refresh_token: Some("old-refresh".into()),
+        expires_at: 1,
+    }
+}
+
+fn bound_fixture() -> (
+    tempfile::TempDir,
+    PathBuf,
+    McpServerConfig,
+    GmailDesktopBinding,
+) {
+    let (dir, config_path, mut config) = fixture();
+    let (binding, _) = crate::read_gmail_desktop(&config_path, "gmail", &config)
+        .unwrap()
+        .unwrap();
+    set_bound(&mut config, binding);
+    (dir, config_path, config, binding)
+}
+
+async fn restore_bearer(oauth: &OAuthRuntime, config: &McpServerConfig) -> Option<OAuthBearer> {
+    McpClientManager::required_bearer(oauth, "gmail", config, OAuthHandshakeAction::Refresh, None)
+        .await
+        .unwrap()
+}
+
+pub(crate) async fn bound_bearer_fixture() -> (tempfile::TempDir, McpServerConfig, OAuthBearer) {
+    let (dir, config_path, config, binding) = bound_fixture();
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path);
+    manager
+        .oauth
+        .store()
+        .replace_token(&OAuthTokenWrite {
+            expires_at: i64::MAX,
+            ..token(binding)
+        })
+        .await
+        .unwrap();
+    let bearer = restore_bearer(&manager.oauth, &config)
+        .await
+        .expect("fixture restores without refreshing");
+    (dir, config, bearer)
+}
+
+#[tokio::test]
+async fn consent_scope_ceiling_ignores_metadata_challenge_and_prior_expansion() {
+    let (_dir, config_path, config, _) = bound_fixture();
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path);
+    let (flow, consent_url) = prepare_fixture(&manager.oauth, &config).await;
+    assert_eq!(flow.scopes, SCOPES);
+    let url = reqwest::Url::parse(&consent_url).unwrap();
+    assert_eq!(
+        consent_url.split_once('?').unwrap().0,
+        AUTHORIZATION_ENDPOINT
+    );
+    let scopes: Vec<_> = url
+        .query_pairs()
+        .filter(|(key, _)| key == "scope")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    assert_eq!(scopes, [SCOPES.join(" ")]);
+}
+
+#[test]
+fn ordinary_oauth_consent_scope_expansion_is_preserved() {
+    let configured = crate::OAuthConfig::default();
+    let challenge = std::collections::HashMap::from([("scope".into(), "challenge.scope".into())]);
+    let scopes = crate::ordinary_oauth_scopes(
+        Some(&configured),
+        &challenge,
+        vec!["metadata.scope".into()],
+        &["prior.scope".into()],
+    );
+    assert_eq!(scopes, vec!["challenge.scope", "prior.scope"]);
+}
+
+#[test]
+fn manager_requires_exact_parsed_native_config_provenance() {
+    let (_dir, config_path, config) = fixture();
+    let (binding, credential) = crate::read_gmail_desktop(&config_path, "gmail", &config)
+        .unwrap()
+        .expect("matching parsed config admits the local credential");
+    assert_eq!(credential.secret(), "fixture-secret");
+
+    let mut changed = config.clone();
+    if let McpServerConfig::Http {
+        auth: crate::HttpAuth::OAuth(oauth),
+        ..
+    } = &mut changed
+    {
+        oauth
+            .scopes
+            .push("https://www.googleapis.com/auth/gmail.modify".into());
+    }
+    assert!(crate::read_gmail_desktop(&config_path, "gmail", &changed)
+        .unwrap()
+        .is_none());
+
+    let mut off = config;
+    if let McpServerConfig::Http {
+        auth: crate::HttpAuth::OAuth(oauth),
+        ..
+    } = &mut off
+    {
+        oauth.gmail_desktop = GmailDesktopMode::Off;
+    }
+    assert!(crate::read_gmail_desktop(&config_path, "gmail", &off)
+        .unwrap()
+        .is_none());
+    assert_ne!(binding.as_bytes(), &[0; 32]);
+}
+
+#[test]
+fn empty_or_invalid_opt_in_never_admits_the_desktop_credential() {
+    let (_dir, config_path, _) = fixture();
+    let ordinary = CONFIG_TEXT.replace("gmailDesktop = true\n", "");
+    let ordinary_config = McpClientManager::parse_native_mcp_config(&ordinary, &config_path)
+        .unwrap()
+        .remove("gmail")
+        .unwrap();
+    assert_eq!(gmail_desktop_mode(&ordinary_config), GmailDesktopMode::Off);
+    assert!(
+        crate::read_gmail_desktop(&config_path, "gmail", &ordinary_config)
+            .unwrap()
+            .is_none()
+    );
+
+    let port_only = CONFIG_TEXT.replace(
+        "callbackUrl = \"http://127.0.0.1:43123/oauth/callback\"",
+        "callbackPort = 43123",
+    );
+    std::fs::write(&config_path, &port_only).unwrap();
+    let port_config = McpClientManager::parse_native_mcp_config(&port_only, &config_path)
+        .unwrap()
+        .remove("gmail")
+        .unwrap();
+    let (_, callback, _) = crate::configured_gmail_desktop(&port_config).unwrap();
+    assert_eq!(callback.0, "http://localhost:43123/callback");
+    assert!(
+        crate::read_gmail_desktop(&config_path, "gmail", &port_config)
+            .unwrap()
+            .is_some()
+    );
+
+    for invalid in [
+        CONFIG_TEXT.replace(
+            "callbackUrl = \"http://127.0.0.1:43123/oauth/callback\"\n",
+            "",
+        ),
+        port_only.replace("callbackPort = 43123", "callbackPort = 0"),
+        CONFIG_TEXT.replace(&format!("scopes = \"{}\"\n", SCOPES.join(" ")), ""),
+        CONFIG_TEXT.replace("http://127.0.0.1:43123", "https://not-loopback.invalid"),
+        CONFIG_TEXT.replace(
+            "url = \"https://gmailmcp.googleapis.com/mcp/v1\"",
+            "url = \"https://other.example/mcp\"",
+        ),
+    ] {
+        assert_ne!(invalid, CONFIG_TEXT);
+        assert!(
+            McpClientManager::parse_native_mcp_config(&invalid, &config_path).is_err(),
+            "invalid Desktop opt-in must be rejected rather than widened"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_loader_admits_the_binding_but_actor_reload_cannot() {
+    let (dir, config_path, _) = fixture();
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path.clone());
+    manager.set_native_oauth_config_reader(Arc::new(|| None));
+    assert!(manager.read_trusted_native_config().is_none());
+
+    let import = dir.path().join("import.json");
+    std::fs::write(
+        &import,
+        serde_json::json!({"mcpServers": {
+            "gmail": {"type": "http", "url": "http://127.0.0.1:1/unused"},
+            "imported": {"type": "http", "url": RESOURCE, "oauth": {
+                "gmailDesktop": true,
+                "requireSignIn": true,
+                "clientId": "imported-client",
+                "callbackPort": 43123
+            }}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let fallback: std::collections::HashMap<_, _> =
+        McpClientManager::read_config_sources(&config_path, std::slice::from_ref(&import))
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(
+        gmail_desktop_mode(&fallback["gmail"]),
+        GmailDesktopMode::Unavailable
+    );
+    assert!(!fallback.contains_key("imported"));
+
+    manager.set_native_oauth_config_reader(Arc::new(move || {
+        McpClientManager::read_native_mcp_config(&config_path).ok()
+    }));
+    let native = manager.read_trusted_native_config().unwrap();
+    let mut native_slots = native.keys().cloned().collect();
+    let merged: std::collections::HashMap<_, _> =
+        McpClientManager::merge_config_sources(native, &[import], &mut native_slots)
+            .into_iter()
+            .collect();
+    assert!(matches!(
+        gmail_desktop_mode(&merged["gmail"]),
+        GmailDesktopMode::Bound(_)
+    ));
+    assert!(!merged.contains_key("imported"));
+    assert!(!native_slots.contains("gmail"));
+
+    let result = manager
+        .reload_with_configs(vec![("gmail".into(), merged["gmail"].clone())])
+        .await;
+    assert_eq!(result.added, ["gmail"]);
+    let config = manager.connected_config("gmail").await.unwrap();
+    assert_eq!(gmail_desktop_mode(&config), GmailDesktopMode::Unavailable);
+    assert!(manager
+        .oauth
+        .gmail_desktop_dispatch("gmail", &config)
+        .is_none());
+    manager.wait_for_servers_settled().await;
+    assert!(manager.pending_oauth_urls.read().await.is_empty());
+    manager.shutdown().await;
+}
+
+#[test]
+fn configured_grant_restore_rejects_mode_mismatch_and_file_invalidation() {
+    let (_dir, config_path, mut config) = fixture();
+    let (binding, _) = crate::read_gmail_desktop(&config_path, "gmail", &config)
+        .unwrap()
+        .unwrap();
+    set_bound(&mut config, binding);
+    let McpServerConfig::Http {
+        url,
+        auth: crate::HttpAuth::OAuth(oauth),
+        ..
+    } = &config
+    else {
+        panic!("fixture is HTTP OAuth");
+    };
+    let stored = token(binding);
+    assert!(crate::matches_required_grant(oauth, url, &stored));
+
+    let mut off = oauth.clone();
+    off.gmail_desktop = GmailDesktopMode::Off;
+    assert!(!crate::matches_required_grant(&off, url, &stored));
+    let mut ordinary = stored.clone();
+    ordinary.gmail_desktop_binding = None;
+    assert!(crate::matches_required_grant(&off, url, &ordinary));
+    assert!(!crate::matches_required_grant(oauth, url, &ordinary));
+    let mut unavailable = oauth.clone();
+    unavailable.gmail_desktop = GmailDesktopMode::Unavailable;
+    assert!(!crate::matches_required_grant(&unavailable, url, &stored));
+
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path.clone());
+    assert!(manager
+        .oauth
+        .gmail_desktop_dispatch("gmail", &config)
+        .is_some_and(|guard| guard.is_current()));
+    std::fs::write(
+        config_path
+            .parent()
+            .unwrap()
+            .join("gmail-desktop-client.json"),
+        r#"{"installed":{"client_id":"desktop-client","client_secret":"rotated-secret"}}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        config_path
+            .parent()
+            .unwrap()
+            .join("gmail-desktop-client.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(manager
+        .oauth
+        .gmail_desktop_dispatch("gmail", &config)
+        .is_some_and(|guard| !guard.is_current()));
+}
+
+#[tokio::test]
+async fn desktop_exchange_and_refresh_reject_invalid_token_fields() {
+    let invalid_expiries = [
+        None,
+        Some(json!(null)),
+        Some(json!("3600")),
+        Some(json!(1.5)),
+        Some(json!(0)),
+        Some(json!(-1)),
+        Some(json!(u64::MAX)),
+        Some(json!(i64::MAX)),
+    ];
+
+    let invalid_refresh_tokens = [json!(null), json!(123), json!(""), json!(" \t")];
+    let cases = invalid_expiries
+        .into_iter()
+        .map(|value| ("expires_in", value))
+        .chain(
+            invalid_refresh_tokens
+                .into_iter()
+                .map(|value| ("refresh_token", Some(value))),
+        );
+
+    for (field, value) in cases {
+        for exchange in [true, false] {
+            let mut body = token_reply();
+            if let Some(value) = &value {
+                body[field] = value.clone();
+            } else {
+                body.as_object_mut().unwrap().remove(field);
+            }
+            let (endpoint, request) = fake_endpoint(body, || {}).await;
+            let rejected = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+                .scope(endpoint, async {
+                    if exchange {
+                        matches!(
+                            crate::oauth::exchange_gmail_desktop_code(
+                                "client-id",
+                                "fixture-secret",
+                                "http://127.0.0.1/callback",
+                                "fixture-code",
+                                "fixture-verifier",
+                            )
+                            .await,
+                            Err(OAuthCallbackError::InvalidTokenResponse)
+                        )
+                    } else {
+                        matches!(
+                            crate::oauth::refresh_gmail_desktop_grant(
+                                "client-id",
+                                "fixture-secret",
+                                "old-refresh",
+                            )
+                            .await,
+                            Err(crate::oauth::OAuthRequestError::Permanent(_))
+                        )
+                    }
+                })
+                .await;
+            assert!(rejected, "did not reject {field} {value:?}");
+            await_request(request).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_without_scope_preserves_prior_grant_scopes() {
+    let (_dir, config_path, config, binding) = bound_fixture();
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path);
+    let store = manager.oauth.store();
+    let mut old = token(binding);
+    old.scopes.reverse();
+    let grant_id = store.replace_token(&old).await.unwrap();
+    let mut body = token_reply();
+    body.as_object_mut().unwrap().remove("refresh_token");
+    let (endpoint, request) = fake_endpoint(body, || {}).await;
+    let response = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .scope(endpoint, async {
+            crate::oauth_refresh(
+                &manager.oauth,
+                "gmail",
+                RESOURCE,
+                None,
+                &OAuthTokenRecord {
+                    grant_id,
+                    token: old.clone(),
+                },
+                Some(&config),
+            )
+            .await
+        })
+        .await;
+    let Ok(response) = response else {
+        panic!("bound Desktop grant did not refresh");
+    };
+    assert_eq!(response.access_token, "new-access");
+    let request = await_request(request).await;
+    assert!(request.starts_with("POST /token HTTP/1.1\r\n"));
+    assert!(request.contains("refresh_token=old-refresh"));
+    assert!(request.contains("client_secret=fixture-secret"));
+
+    let saved = store.token("gmail").await.unwrap().unwrap();
+    assert_eq!(saved.grant_id, grant_id);
+    assert_eq!(saved.token.access_token, "new-access");
+    assert_eq!(saved.token.gmail_desktop_binding, Some(binding));
+    assert_eq!(saved.token.refresh_token, old.refresh_token);
+    assert_eq!(saved.token.scopes, old.scopes);
+}
+
+#[tokio::test]
+async fn refresh_never_saves_a_broader_or_malformed_response_scope() {
+    let (_dir, config_path, config, binding) = bound_fixture();
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path);
+    let store = manager.oauth.store();
+    let old = OAuthTokenWrite {
+        expires_at: i64::MAX,
+        ..token(binding)
+    };
+    let grant_id = store.replace_token(&old).await.unwrap();
+    for scope in [
+        json!(broader_scope()),
+        json!(null),
+        json!(SCOPES.join("\t")),
+    ] {
+        let mut body = token_reply();
+        body["scope"] = scope;
+        let (endpoint, request) = fake_endpoint(body, || {}).await;
+        let result = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+            .scope(
+                endpoint,
+                crate::oauth_refresh(
+                    &manager.oauth,
+                    "gmail",
+                    RESOURCE,
+                    None,
+                    &OAuthTokenRecord {
+                        grant_id,
+                        token: old.clone(),
+                    },
+                    Some(&config),
+                ),
+            )
+            .await;
+        assert!(matches!(result, Err(crate::RefreshFailure::Rejected(_))));
+        assert!(await_request(request)
+            .await
+            .contains("refresh_token=old-refresh"));
+        let saved = store.token("gmail").await.unwrap().unwrap();
+        assert_eq!(saved.grant_id, grant_id);
+        assert_eq!(saved.token.access_token, old.access_token);
+        assert_eq!(saved.token.refresh_token, old.refresh_token);
+        assert_eq!(saved.token.scopes, old.scopes);
+        assert!(manager
+            .oauth
+            .unpersisted_refresh_tokens
+            .lock()
+            .unwrap()
+            .is_empty());
+    }
+    let restored = restore_bearer(&manager.oauth, &config).await.unwrap();
+    assert_eq!(restored.access_token, old.access_token);
+}
+
+#[tokio::test]
+async fn restore_discards_a_saved_broader_grant_without_refreshing() {
+    let (_dir, config_path, config, binding) = bound_fixture();
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path);
+    let store = manager.oauth.store();
+    let mut saved = OAuthTokenWrite {
+        expires_at: i64::MAX,
+        ..token(binding)
+    };
+    saved.scopes.push(BROADER_SCOPE.into());
+    store.replace_token(&saved).await.unwrap();
+    assert!(restore_bearer(&manager.oauth, &config).await.is_none());
+    assert!(store.token("gmail").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn callback_exchanges_and_saves_the_bound_grant_without_sharing_registration() {
+    exercise_callback(CallbackReply::Refreshable).await;
+}
+
+#[tokio::test]
+async fn callback_discards_exchange_if_sidecar_is_removed_before_reply() {
+    exercise_callback(CallbackReply::RemovedSidecar).await;
+}
+
+#[tokio::test]
+async fn callback_rejects_broader_scope_and_retires_the_flow() {
+    exercise_callback(CallbackReply::BroaderScope).await;
+}
+
+#[tokio::test]
+async fn callback_accepts_access_only_then_requires_sign_in_at_expiry() {
+    exercise_callback(CallbackReply::AccessOnly).await;
+}
+
+#[derive(Clone, Copy)]
+enum CallbackReply {
+    Refreshable,
+    RemovedSidecar,
+    BroaderScope,
+    AccessOnly,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn exercise_callback(reply: CallbackReply) {
+    let (_dir, config_path, config, binding) = bound_fixture();
+    let manager = Arc::new(McpClientManager::new());
+    manager.set_gmail_desktop_config_path(config_path.clone());
+    let store = manager.oauth.store();
+    let actor = SupervisorHandle::connecting(config.clone());
+    let epoch = actor.snapshot().epoch;
+    manager
+        .servers
+        .write()
+        .await
+        .insert("gmail".into(), actor.clone());
+    let (mut flow, consent_url) = prepare_fixture(&manager.oauth, &config).await;
+    let state = flow.state_nonce.clone();
+    let verifier = flow.pkce_verifier.clone();
+    flow.owner = Some((actor.clone(), epoch));
+    manager
+        .oauth
+        .pending
+        .lock()
+        .unwrap()
+        .insert("gmail".into(), flow);
+    manager
+        .pending_oauth_urls
+        .write()
+        .await
+        .insert("gmail".into(), consent_url.clone());
+    let listener = tokio::spawn(std::future::pending::<()>());
+    manager
+        .oauth
+        .loopback_listeners
+        .lock()
+        .unwrap()
+        .insert("gmail".into(), listener);
+
+    let mut body = token_reply();
+    let expected = match reply {
+        // Keep successful exchanges in Connecting to exercise persistence without reconnect I/O.
+        CallbackReply::Refreshable => OAuthCallbackError::Reconnect,
+        CallbackReply::AccessOnly => {
+            body.as_object_mut().unwrap().remove("refresh_token");
+            OAuthCallbackError::Reconnect
+        }
+        CallbackReply::BroaderScope => {
+            body["scope"] = json!(broader_scope());
+            OAuthCallbackError::GrantValidation
+        }
+        CallbackReply::RemovedSidecar => OAuthCallbackError::Superseded,
+    };
+    if expected != OAuthCallbackError::Reconnect {
+        assert!(
+            actor
+                .await_oauth(epoch, consent_url, "awaiting consent".into())
+                .await
+        );
+    }
+    let sidecar = config_path.with_file_name("gmail-desktop-client.json");
+    let (endpoint, request) = fake_endpoint(body, move || {
+        if matches!(reply, CallbackReply::RemovedSidecar) {
+            std::fs::remove_file(sidecar).unwrap();
+        }
+    })
+    .await;
+    crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .scope(endpoint, async {
+            for (nonce, issuer, error) in [
+                (
+                    "wrong-state",
+                    Some(ISSUER),
+                    OAuthCallbackError::StateMismatch,
+                ),
+                (state.as_str(), None, OAuthCallbackError::MissingIssuer),
+                (
+                    &state,
+                    Some("https://accounts.google.com/"),
+                    OAuthCallbackError::IssuerMismatch,
+                ),
+            ] {
+                assert_eq!(
+                    manager
+                        .complete_oauth_authorization(nonce, "unused", issuer)
+                        .await,
+                    Err(error)
+                );
+            }
+            assert!(store.token("gmail").await.unwrap().is_none());
+            assert_eq!(
+                manager
+                    .complete_oauth_authorization(&state, "fixture-code", Some(ISSUER))
+                    .await,
+                Err(expected)
+            );
+        })
+        .await;
+    let request = await_request(request).await;
+    for field in [
+        "grant_type=authorization_code",
+        "client_secret=fixture-secret",
+        "code=fixture-code",
+    ] {
+        assert!(request.contains(field));
+    }
+    assert!(request.contains(&format!("code_verifier={verifier}")));
+    assert!(store.registration(ISSUER).await.unwrap().is_none());
+    assert!(manager.oauth.pending.lock().unwrap().is_empty());
+    assert!(manager.pending_oauth_urls.read().await.is_empty());
+    assert!(manager.oauth.loopback_listeners.lock().unwrap().is_empty());
+    if expected != OAuthCallbackError::Reconnect {
+        assert!(store.token("gmail").await.unwrap().is_none());
+        assert!(matches!(actor.snapshot().state, SupervisorState::Failed));
+        assert!(actor.snapshot().pending_oauth_url.is_none());
+        return;
+    }
+    let saved = store.token("gmail").await.unwrap().unwrap();
+    assert_eq!(saved.token.gmail_desktop_binding, Some(binding));
+    assert_eq!(saved.token.access_token, "new-access");
+    assert!(saved.token.loopback_registration_id.is_none());
+    assert_eq!(saved.token.scopes, SCOPES);
+
+    let restored = McpClientManager::new();
+    restored.set_gmail_desktop_config_path(config_path.clone());
+    restored.set_oauth_store(store.clone());
+    let bearer = restore_bearer(&restored.oauth, &config).await.unwrap();
+    assert!(bearer.can_dispatch());
+    assert_eq!(bearer.access_token, "new-access");
+    if matches!(reply, CallbackReply::AccessOnly) {
+        assert!(saved.token.refresh_token.is_none());
+        let expired = OAuthTokenWrite {
+            expires_at: 1,
+            ..saved.token
+        };
+        assert!(store.refresh_token(saved.grant_id, &expired).await.unwrap());
+        // Connect must reach sign-in discovery rather than refresh or dispatch the expired bearer.
+        let (origin, discovery) = fake_discovery().await;
+        let result = crate::oauth::GMAIL_DESKTOP_TEST_DISCOVERY_ORIGIN
+            .scope(
+                origin,
+                McpClientManager::connect_one(
+                    "gmail",
+                    &config,
+                    Arc::clone(&restored.pending_oauth_urls),
+                    Arc::clone(&restored.oauth),
+                    OAuthHandshakeAction::Refresh,
+                    None,
+                ),
+            )
+            .await;
+        await_discovery(discovery).await;
+        let Err(failure) = result else {
+            panic!("expired access-only grant connected");
+        };
+        assert!(failure
+            .message
+            .contains("loopback OAuth callback needs Phoenix's own address"));
+        assert!(store.token("gmail").await.unwrap().is_none());
+    } else {
+        assert_eq!(saved.token.refresh_token.as_deref(), Some("new-refresh"));
+        std::fs::remove_file(config_path.with_file_name("gmail-desktop-client.json")).unwrap();
+        assert!(
+            !bearer.can_dispatch(),
+            "an already installed bearer stops being usable"
+        );
+        assert!(restore_bearer(&restored.oauth, &config).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn sidecar_removal_during_refresh_discards_the_reply() {
+    let (dir, config_path, mut config) = fixture();
+    let (binding, _) = crate::read_gmail_desktop(&config_path, "gmail", &config)
+        .unwrap()
+        .unwrap();
+    set_bound(&mut config, binding);
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path);
+    let store = manager.oauth.store();
+    let old = token(binding);
+    let grant_id = store.replace_token(&old).await.unwrap();
+    let sidecar = dir.path().join("gmail-desktop-client.json");
+    let (endpoint, request) = fake_endpoint(token_reply(), move || {
+        std::fs::remove_file(sidecar).unwrap();
+    })
+    .await;
+    let result = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .scope(endpoint, async {
+            crate::oauth_refresh(
+                &manager.oauth,
+                "gmail",
+                RESOURCE,
+                None,
+                &OAuthTokenRecord {
+                    grant_id,
+                    token: old,
+                },
+                Some(&config),
+            )
+            .await
+        })
+        .await;
+    assert!(matches!(result, Err(crate::RefreshFailure::Rejected(_))));
+    assert!(await_request(request)
+        .await
+        .contains("refresh_token=old-refresh"));
+    assert_eq!(
+        store
+            .token("gmail")
+            .await
+            .unwrap()
+            .unwrap()
+            .token
+            .access_token,
+        "old-access"
+    );
+    assert!(manager
+        .oauth
+        .unpersisted_refresh_tokens
+        .lock()
+        .unwrap()
+        .is_empty());
+}
+
+fn token_reply() -> Value {
+    json!({"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600, "token_type": "Bearer"})
+}
+
+fn broader_scope() -> String {
+    format!("{} {BROADER_SCOPE}", SCOPES.join(" "))
+}
+
+async fn prepare_fixture(
+    oauth: &OAuthRuntime,
+    config: &McpServerConfig,
+) -> (PendingAuthFlow, String) {
+    let (origin, discovery) = fake_discovery().await;
+    let challenge = format!(r#"Bearer error="insufficient_scope", scope="{BROADER_SCOPE}""#);
+    let prepared = crate::oauth::GMAIL_DESKTOP_TEST_DISCOVERY_ORIGIN
+        .scope(
+            origin,
+            crate::prepare_oauth_flow(
+                oauth,
+                "gmail",
+                config,
+                Some(&challenge),
+                vec!["https://www.googleapis.com/auth/gmail.send".into()],
+                None,
+            ),
+        )
+        .await
+        .expect("prepare Gmail Desktop flow using synthetic discovery");
+    await_discovery(discovery).await;
+    prepared
+}
+
+async fn fake_discovery() -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    fake_http(
+        [
+            (
+                "GET /.well-known/oauth-protected-resource/mcp/v1 HTTP/1.1\r\n",
+                json!({
+                    "resource": RESOURCE,
+                    "authorization_servers": [ISSUER],
+                    "scopes_supported": ["https://www.googleapis.com/auth/drive.readonly"],
+                }),
+            ),
+            (
+                "GET /.well-known/openid-configuration HTTP/1.1\r\n",
+                json!({
+                    "issuer": ISSUER,
+                    "authorization_endpoint": AUTHORIZATION_ENDPOINT,
+                    "token_endpoint": TOKEN_ENDPOINT,
+                    "code_challenge_methods_supported": ["S256"],
+                    "authorization_response_iss_parameter_supported": true,
+                }),
+            ),
+        ],
+        || {},
+    )
+    .await
+}
+
+async fn await_discovery(handle: tokio::task::JoinHandle<Vec<String>>) {
+    assert_eq!(await_http(handle).await.len(), 2);
+}
+
+async fn await_request(request: tokio::task::JoinHandle<Vec<String>>) -> String {
+    let [request]: [String; 1] = await_http(request).await.try_into().unwrap();
+    request
+}
+
+async fn await_http(handle: tokio::task::JoinHandle<Vec<String>>) -> Vec<String> {
+    phoenix_time::timer::timeout(phoenix_time::Duration::from_secs(10), handle)
+        .await
+        .expect("fixture must receive the expected HTTP requests")
+        .expect("HTTP fixture finished")
+}
+
+async fn fake_endpoint(
+    body: Value,
+    before_reply: impl FnOnce() + Send + 'static,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let (origin, handle) = fake_http([("POST /token HTTP/1.1\r\n", body)], before_reply).await;
+    (format!("{origin}/token"), handle)
+}
+
+async fn fake_http<const N: usize>(
+    replies: [(&'static str, Value); N],
+    before_last_reply: impl FnOnce() + Send + 'static,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let mut before_last_reply = Some(before_last_reply);
+        let mut requests = Vec::with_capacity(N);
+        for (index, (request_line, body)) in replies.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            let body_end = loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0, "client closed before sending its request");
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(header_end) =
+                    request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    let body_end = header_end + 4 + content_length;
+                    if request.len() >= body_end {
+                        break body_end;
+                    }
+                }
+            };
+            let request = String::from_utf8_lossy(&request[..body_end]).into_owned();
+            assert!(request.starts_with(request_line));
+            requests.push(request);
+            if index + 1 == N {
+                before_last_reply.take().unwrap()();
+            }
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    (format!("http://{address}"), handle)
+}

@@ -40,6 +40,22 @@ impl FromStr for McpOAuthGrantId {
     }
 }
 
+/// Nonsecret fingerprint binding a Gmail Desktop grant to its opened-file facts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GmailDesktopBinding([u8; 32]);
+
+impl GmailDesktopBinding {
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// Saved grant metadata for a native pin, without credential material.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeOAuthGrantCandidate {

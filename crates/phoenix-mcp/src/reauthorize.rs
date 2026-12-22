@@ -283,7 +283,7 @@ impl McpClientManager {
         if !self.ready_attempt_current(name, nonce, &target).await {
             return Err(OAuthCallbackError::Superseded);
         }
-        let response = flow.exchange(code).await?;
+        let response = flow.exchange_ordinary(code).await?;
         if !response.exact_scope_encoding {
             return Err(OAuthCallbackError::GrantValidation);
         }
@@ -297,6 +297,7 @@ impl McpClientManager {
             }),
             resource: flow.resource,
             loopback_registration_id: flow.registration.loopback_id(),
+            gmail_desktop_binding: None,
             scopes: response.scopes.unwrap_or(flow.scopes),
             access_token: response.access_token,
             refresh_token: response.refresh_token,

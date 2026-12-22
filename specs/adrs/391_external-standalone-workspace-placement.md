@@ -1,4 +1,4 @@
-# ADR-389: Place standalone managed workspaces outside input repositories
+# ADR-391: Place standalone managed workspaces outside input repositories
 
 - **Status:** Accepted
 - **Date:** 2026-12-22

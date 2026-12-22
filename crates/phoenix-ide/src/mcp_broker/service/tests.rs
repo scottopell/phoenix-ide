@@ -523,6 +523,7 @@ tools = {tools}
             refresh_token: Some(format!("synthetic-refresh-{bearer}")),
             expires_at: phoenix_time::utc_now().timestamp() + 3_600,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
         }
     }
 
