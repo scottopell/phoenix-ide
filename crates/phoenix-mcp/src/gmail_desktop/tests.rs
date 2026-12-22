@@ -5,7 +5,7 @@ use crate::{
     GmailDesktopMode, McpClientManager, McpServerConfig, OAuthBearer, OAuthCallbackError,
     OAuthHandshakeAction, OAuthRuntime, PendingAuthFlow, SupervisorHandle, SupervisorState,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -878,7 +878,7 @@ async fn await_request(request: tokio::task::JoinHandle<Vec<String>>) -> String 
 }
 
 async fn await_http(handle: tokio::task::JoinHandle<Vec<String>>) -> Vec<String> {
-    phoenix_time::timeout(std::time::Duration::from_secs(10), handle)
+    phoenix_time::timer::timeout(phoenix_time::Duration::from_secs(10), handle)
         .await
         .expect("fixture must receive the expected HTTP requests")
         .expect("HTTP fixture finished")
