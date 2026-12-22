@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tokio::task::JoinHandle;
 
 pub(crate) const MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
-pub(crate) pub(crate) const STREAMABLE_HTTP_VERSION: &str = "2025-03-26";
+pub(crate) const STREAMABLE_HTTP_VERSION: &str = "2025-03-26";
 const MCP_PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
 const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
 
