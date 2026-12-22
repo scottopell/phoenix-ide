@@ -326,6 +326,9 @@ async fn process_claimed_product_creation(
         if planned_path.to_str().is_none() {
             return Err("worktree path is not valid UTF-8".to_string());
         }
+        if !replaying_reservation {
+            ensure_workspace_parent_absent(&planned_path)?;
+        }
         let reserved = manager
             .db()
             .reserve_product_creation_resource(
@@ -409,6 +412,9 @@ async fn process_claimed_product_creation(
                     format!("could not inspect staging path {}: {error}", path.display())
                 })?;
                 let ownership_token = if already_present {
+                    if !replaying_reservation {
+                        return Err("new worktree path already exists".into());
+                    }
                     verify_existing_product_creation_staging(
                         &repo_root,
                         &path,
@@ -421,11 +427,17 @@ async fn process_claimed_product_creation(
                             "missing replayed worktree reservation requires manual recovery".into(),
                         );
                     }
-                    std::fs::create_dir_all(
-                        path.parent()
-                            .ok_or_else(|| "worktree path lacked parent".to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?;
+                    let workspace = path
+                        .parent()
+                        .ok_or_else(|| "worktree path lacked parent".to_string())?;
+                    let ancestors = workspace
+                        .parent()
+                        .ok_or_else(|| "workspace path lacked parent".to_string())?;
+                    std::fs::create_dir_all(ancestors).map_err(|error| error.to_string())?;
+                    if external_managed_worktree_path(&home, Path::new(&repo_root), &key)? != path {
+                        return Err("external workspace path changed before materialization".into());
+                    }
+                    create_workspace_parent(workspace)?;
                     run_git_with_timeout(
                         Path::new(&repo_root),
                         &[
@@ -4089,6 +4101,72 @@ mod product_creation_delivery_replay_tests {
         }
     }
 
+    #[test]
+    fn fresh_workspace_parent_creation_is_exclusive() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let checkout = workspace.join("checkout");
+        ensure_workspace_parent_absent(&checkout).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("keep"), b"user data").unwrap();
+        assert!(create_workspace_parent(&workspace).is_err());
+        assert_eq!(std::fs::read(workspace.join("keep")).unwrap(), b"user data");
+
+        let fresh = root.path().join("fresh");
+        ensure_workspace_parent_absent(&fresh.join("checkout")).unwrap();
+        create_workspace_parent(&fresh).unwrap();
+        assert!(fresh.is_dir());
+        assert!(create_workspace_parent(&fresh).is_err());
+    }
+
+    #[tokio::test]
+    async fn fresh_external_workspace_rejects_parent_containing_separate_git_dir_main() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let git_storage = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "occupied-parent", &repo).await;
+        let path = external_managed_worktree_path(
+            home.path(),
+            &repo,
+            claimed.job.product_conversation_id.as_str(),
+        )
+        .unwrap();
+        let workspace = path.parent().unwrap();
+        let main = workspace.join("unrelated-main");
+        std::fs::create_dir_all(&main).unwrap();
+        let git_dir = git_storage.path().join("separate.git");
+        crate::git_ops::run_git(
+            &main,
+            &["init", "--separate-git-dir", git_dir.to_str().unwrap()],
+        )
+        .unwrap();
+        std::fs::write(main.join("keep"), b"user data").unwrap();
+        let gitfile = std::fs::read(main.join(".git")).unwrap();
+
+        let error = process_claimed_product_creation(&manager, &claimed)
+            .await
+            .unwrap_err();
+        assert!(error.contains("workspace parent already exists"), "{error}");
+        assert!(db
+            .get_product_creation_resource_reservations("occupied-parent")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_product_creation_job("occupied-parent")
+            .await
+            .unwrap()
+            .unwrap()
+            .published_conversation_id
+            .is_none());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(main.join("keep")).unwrap(), b"user data");
+        assert_eq!(std::fs::read(main.join(".git")).unwrap(), gitfile);
+        assert!(git_dir.is_dir());
+    }
+
     #[tokio::test]
     async fn durable_external_reservation_reopens_existing_owned_worktree() {
         let (_directory, repo) = initialized_product_repository();
@@ -4110,6 +4188,7 @@ mod product_creation_delivery_replay_tests {
         )
         .unwrap();
         write_product_creation_owner_marker(&path, "replay-owner").unwrap();
+        assert!(path.parent().unwrap().is_dir());
         assert!(db
             .reserve_product_creation_resource(
                 "external-replay:worktree",
@@ -4267,7 +4346,9 @@ mod product_creation_delivery_replay_tests {
             claimed.job.product_conversation_id.as_str(),
         )
         .unwrap();
+        assert!(!worktree.parent().unwrap().exists());
         let result = Box::pin(process_product_creation_until_closed(&manager, claimed)).await;
+        assert!(worktree.parent().unwrap().is_dir());
         let job = db
             .get_product_creation_job("git-pin")
             .await
@@ -6806,6 +6887,30 @@ fn validate_existing_worktree(path: &Path) -> Result<(), (String, ErrorKind)> {
         ));
     }
     Ok(())
+}
+
+fn create_workspace_parent(workspace: &Path) -> Result<(), String> {
+    std::fs::create_dir(workspace).map_err(|error| {
+        format!(
+            "could not create workspace parent {}: {error}",
+            workspace.display()
+        )
+    })
+}
+
+fn ensure_workspace_parent_absent(path: &Path) -> Result<(), String> {
+    let workspace = path.parent().ok_or("worktree path lacked parent")?;
+    match std::fs::symlink_metadata(workspace) {
+        Ok(_) => Err(format!(
+            "workspace parent already exists: {}",
+            workspace.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot inspect workspace parent {}: {error}",
+            workspace.display()
+        )),
+    }
 }
 
 fn external_managed_worktree_path(
