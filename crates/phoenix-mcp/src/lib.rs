@@ -3502,6 +3502,8 @@ impl McpClientManager {
                     "Ready MCP sign-in did not complete."
                 }
                 OAuthCancellation::ReadyAttemptEnded => return Err(OAuthCallbackError::StateMismatch),
+                OAuthCancellation::ListenerExpired if flow.ready_reauthorization.as_ref()
+                    .is_some_and(reauthorize::ReadyReauthorization::is_claimed) => return Ok(()),
                 OAuthCancellation::ListenerExpired => {
                     "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in."
                 }

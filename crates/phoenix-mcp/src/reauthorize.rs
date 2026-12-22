@@ -548,6 +548,10 @@ impl ReadyReauthorization {
         .then_some(self.attempt_id)
     }
 
+    pub(super) fn is_claimed(&self) -> bool {
+        self.claimed
+    }
+
     pub(super) fn invalidate(&self) {
         self.invalidated.cancel();
     }
@@ -559,5 +563,86 @@ impl ReadyReauthorization {
             && self.predecessor == other.predecessor
             && self.scopes == other.scopes
             && self.loopback_registration_id == other.loopback_registration_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn finished_listener_status_cleanup_preserves_a_claimed_ready_callback() {
+        let manager = McpClientManager::new();
+        let config = super::super::McpServerConfig::Stdio {
+            command: "unused".into(),
+            args: Vec::new(),
+            env: std::collections::HashMap::new(),
+            tool_call_timeout: super::super::DEFAULT_TOOL_CALL_TIMEOUT,
+        };
+        let binding = McpConnectionBinding {
+            server_name: "fixture".into(),
+            handle: super::super::SupervisorHandle::connecting(config.clone()),
+            epoch: 0,
+            config: config.clone(),
+            native_grant: None,
+        };
+        let mut finished = tokio::spawn(std::future::ready(()));
+        (&mut finished).await.unwrap();
+        manager
+            .oauth
+            .loopback_listeners
+            .lock()
+            .unwrap()
+            .insert("fixture".into(), finished);
+        manager.oauth.pending.lock().unwrap().insert(
+            "fixture".into(),
+            super::super::PendingAuthFlow {
+                ready_reauthorization: Some(ReadyReauthorization {
+                    binding,
+                    attempt_id: uuid::Uuid::new_v4(),
+                    predecessor: McpOAuthGrantId::generate(),
+                    scopes: vec!["read".into()],
+                    loopback_registration_id: None,
+                    claimed: true,
+                    invalidated: tokio_util::sync::CancellationToken::new(),
+                    expires_at: None,
+                }),
+                owner: None,
+                config,
+                www_authenticate: None,
+                state_nonce: "fixture-nonce".into(),
+                pkce_verifier: "fixture-verifier".into(),
+                redirect_uri: "http://localhost:3118/callback".into(),
+                token_endpoint: "https://auth.example/token".into(),
+                issuer: "https://auth.example".into(),
+                iss_required: false,
+                registration: super::super::Registration::Shared(oauth::OAuthRegistrationRecord {
+                    auth_server: "https://auth.example".into(),
+                    client_id: "fixture".into(),
+                    client_secret: None,
+                    token_endpoint_auth_method: "none".into(),
+                    redirect_uri: None,
+                }),
+                resource: "https://mcp.example".into(),
+                scopes: vec!["read".into()],
+            },
+        );
+        manager.status().await;
+        assert!(manager
+            .oauth
+            .pending
+            .lock()
+            .unwrap()
+            .get("fixture")
+            .is_some());
+        manager
+            .cancel_oauth_authorization(
+                "fixture-nonce",
+                super::super::OAuthCancellation::ReadyAttemptEnded,
+            )
+            .await
+            .unwrap();
+        assert!(manager.oauth.pending.lock().unwrap().is_empty());
+        assert!(manager.oauth.loopback_listeners.lock().unwrap().is_empty());
     }
 }
