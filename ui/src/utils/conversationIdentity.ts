@@ -181,7 +181,11 @@ export function getProjectDisplayLabel(project: Pick<Project, 'canonical_path'>)
 
 export function getConversationProjectLabel(conversation: Pick<Conversation, 'project_name' | 'worktree_path' | 'cwd' | 'conv_mode_label'>): string | null {
   if (!isLowValueIdentifier(conversation.project_name)) return conversation.project_name!.trim();
-  if (normalizeModeKey(conversation.conv_mode_label) === 'product') return null;
+  if (normalizeModeKey(conversation.conv_mode_label) === 'product') {
+    const path = conversationRootPath(conversation)?.trim().replace(/\/+$/, '');
+    const legacyPath = path?.match(/^(.+)\/\.phoenix\/worktrees\/[^/]+$/);
+    return legacyPath ? getPathDisplayLabel(legacyPath[1]) : null;
+  }
   return getPathDisplayLabel(conversationRootPath(conversation));
 }
 
