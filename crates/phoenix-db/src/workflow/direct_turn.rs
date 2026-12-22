@@ -580,6 +580,10 @@ impl WorkflowRepository {
             )
             .await?;
         }
+        if !matches!(admission, TurnAdmission::EmberLiveness { .. }) {
+            crate::require_ordinary_project_chat_admission_tx(&mut tx.tx, &input.conversation().0)
+                .await?;
+        }
         if let Err(error) =
             require_product_conversation_admission_tx(&mut tx.tx, &input.conversation().0).await
         {

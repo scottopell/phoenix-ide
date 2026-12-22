@@ -15,6 +15,8 @@ struct ProjectQualificationLlm {
 }
 
 struct QualificationGate {
+    calls: std::sync::atomic::AtomicUsize,
+    expect_no_tools: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
     provider_dropped: tokio::sync::Notify,
@@ -23,6 +25,8 @@ struct QualificationGate {
 impl Default for QualificationGate {
     fn default() -> Self {
         Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            expect_no_tools: std::sync::atomic::AtomicBool::new(false),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Semaphore::new(0),
             provider_dropped: tokio::sync::Notify::new(),
@@ -48,6 +52,16 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
             && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Project member")))),
             "qualification provider did not receive the initial objective");
         if let Some(gate) = &self.gate {
+            if gate
+                .expect_no_tools
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                assert!(
+                    request.tool_availability.declarations().is_empty(),
+                    "private Project runtime exposed tools"
+                );
+            }
+            gate.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _notice = ProviderDropNotice(gate.clone());
             gate.entered.notify_one();
             gate.release
@@ -150,12 +164,12 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
         use phoenix_core::domain::llm_types::{ContentBlock, Usage};
         use std::sync::atomic::Ordering;
-        assert!(request
-            .messages
-            .iter()
-            .any(|message| message.content.iter().any(
-                |block| matches!(block, ContentBlock::Text { text } if text == self.1.text())
-            )));
+        assert!(request.messages.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text == self.1.text()))
+        }));
         let round = self.0.fetch_add(1, Ordering::SeqCst);
         let (content, end_turn) = match round {
             0 => (
@@ -1095,17 +1109,27 @@ async fn finish_exchange_member_claimed(
             .await
             .err()
             .unwrap_or_default();
-        if !ordinary_denial.contains("Project workspace is not an executable WorkScope environment")
-            || isolated.runtime.try_get_handle(staged_id).await.is_some()
-            || isolated
-                .runtime
-                .send_event(staged_id, crate::state_machine::Event::SteeringQueueChanged)
-                .await
-                .is_ok()
-        {
+        let ordinary_handle = isolated.runtime.try_get_handle(staged_id).await;
+        let ordinary_dispatch = isolated
+            .runtime
+            .send_event(staged_id, crate::state_machine::Event::SteeringQueueChanged)
+            .await;
+        if !ordinary_denial.contains("Project workspace requires private admission") {
             return Err(fixture_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "ordinary lookup or dispatch reached private qualification runtime",
+                &format!("unexpected ordinary admission result: {ordinary_denial}"),
+            ));
+        }
+        if ordinary_handle.is_some() {
+            return Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ordinary lookup exposed private qualification runtime",
+            ));
+        }
+        if ordinary_dispatch.is_ok() {
+            return Err(fixture_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ordinary dispatch reached private qualification runtime",
             ));
         }
         gate.release.add_permits(1);
@@ -1228,15 +1252,28 @@ async fn run_fixture_edit(
     tasks: EditTasks,
     edit: FixtureEdit,
 ) -> Result<Json<serde_json::Value>, FixtureError> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let edit_guard = tasks.edit_lock.clone().try_lock_owned().map_err(|_| {
+        fixture_error(
+            StatusCode::CONFLICT,
+            "qualification edit already in progress",
+        )
+    })?;
     let uncertain = tasks.uncertain.clone();
+    if uncertain.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "qualification runtime quiescence is uncertain",
+        ));
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let phase_marker = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let worker_stage = phase_marker.clone();
     let task = tokio::spawn(async move {
+        let _edit_guard = edit_guard;
         let result =
             edit_published_member_owned(state, project_id, request_id, worker_stage, edit).await;
-        if result.is_err() {
-            uncertain.store(true, std::sync::atomic::Ordering::SeqCst);
+        if result.is_ok() {
+            uncertain.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         let _ = tx.send(result);
     });
@@ -1244,7 +1281,7 @@ async fn run_fixture_edit(
     let result = rx
         .await
         .map_err(|_| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, "edit task stopped"))?;
-    result.map_err(|(status, _)| {
+    result.map_err(|(status, detail)| {
         let reason = match phase_marker.load(std::sync::atomic::Ordering::SeqCst) {
             0 => "member lookup",
             1 => "initial selection and snapshot",
@@ -1265,7 +1302,10 @@ async fn run_fixture_edit(
             16 => "edit history final agent",
             _ => "unknown stage",
         };
-        fixture_error(status, &format!("qualification failed at {reason}"))
+        fixture_error(
+            status,
+            &format!("qualification failed at {reason}: {}", detail.0),
+        )
     })
 }
 
@@ -1274,6 +1314,7 @@ async fn run_fixture_edit(
 struct EditTasks {
     handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     uncertain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    edit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 #[cfg(unix)]
@@ -1385,6 +1426,65 @@ async fn qualification_cleanup_reports_server_and_task_failures() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn qualification_edit_rejects_contention_and_latches_failure() {
+    let db = phoenix_db::Database::open_in_memory().await.unwrap();
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db,
+        std::sync::Arc::new(ProjectQualificationLlm::default()),
+    );
+    let tasks = EditTasks::default();
+    let guard = tasks.edit_lock.lock().await;
+    let result = run_fixture_edit(
+        state.clone(),
+        "missing-project".into(),
+        "missing-request".into(),
+        tasks.clone(),
+        FixtureEdit::Managed,
+    )
+    .await;
+    let (status, detail) = result.expect_err("concurrent edit must be refused");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(detail.0["error"], "qualification edit already in progress");
+    assert!(!tasks.uncertain.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(tasks.handles.lock().unwrap().is_empty());
+    drop(guard);
+
+    let result = run_fixture_edit(
+        state.clone(),
+        "missing-project".into(),
+        "missing-request".into(),
+        tasks.clone(),
+        FixtureEdit::Managed,
+    )
+    .await;
+    let (status, detail) = result.expect_err("missing member must fail");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(detail.0["error"]
+        .as_str()
+        .unwrap()
+        .contains("qualification failed at member lookup"));
+    assert!(tasks.uncertain.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(tasks.handles.lock().unwrap().len(), 1);
+    assert!(tasks.join().await.is_err());
+    let result = run_fixture_edit(
+        state,
+        "missing-project".into(),
+        "missing-request".into(),
+        tasks.clone(),
+        FixtureEdit::Managed,
+    )
+    .await;
+    let (status, detail) = result.expect_err("uncertain fixture must refuse another edit");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        detail.0["error"],
+        "qualification runtime quiescence is uncertain"
+    );
+    assert!(tasks.handles.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 async fn edit_published_member_owned(
     state: AppState,
@@ -1458,15 +1558,57 @@ async fn edit_published_member_owned(
         user_agent: None,
         skill_invocation: None,
     };
-    state
+    let ordinary_append = state
         .db
         .append_steering_entry(
             &runtime_id,
             &entry,
             &format!("qualification-edit:{message_id}"),
         )
+        .await;
+    if !matches!(
+        ordinary_append,
+        Err(phoenix_db::DbError::ProductCreationClaimLost)
+    ) {
+        return Err(fixture_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ordinary Project steering was not refused",
+        ));
+    }
+    // Synthetic preaccepted input, inserted without replacing concurrent work.
+    let mut tx = state
+        .db
+        .pool()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| internal(&e))?;
+    let inserted = sqlx::query(
+        "INSERT INTO steering_messages (message_id, conversation_id, ordinal, text, origin_kind)
+         SELECT ?1, ?2, 0, ?3, 'user_api'
+         WHERE NOT EXISTS (SELECT 1 FROM steering_messages WHERE conversation_id = ?2)",
+    )
+    .bind(&message_id)
+    .bind(&runtime_id)
+    .bind(&entry.text)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| internal(&e))?;
+    if inserted.rows_affected() != 1 {
+        return Err(fixture_error(
+            StatusCode::CONFLICT,
+            "qualification requires an empty steering queue",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO steering_acceptance_receipts (conversation_id, message_id, request_fingerprint)
+         VALUES (?1, ?2, NULL)",
+    )
+    .bind(&runtime_id)
+    .bind(&message_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| internal(&e))?;
+    tx.commit().await.map_err(|e| internal(&e))?;
     let before_refusal =
         exchange_member_runtime_state(State(isolated.clone()), Path(runtime_id.clone()))
             .await?
@@ -2261,10 +2403,47 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     let reopened_before_wake = reopened_before_wake
         .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
         .unwrap();
+    let gate = std::sync::Arc::new(QualificationGate::default());
+    gate.expect_no_tools
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let resumed = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_before_wake.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm::default()),
+        std::sync::Arc::new(ProjectQualificationLlm {
+            gate: Some(gate.clone()),
+        }),
     );
+    let retired_request = uuid::Uuid::new_v4().to_string();
+    let mut retired_intent = intent.clone();
+    retired_intent.model = Some("claude-sonnet-4-6".into());
+    db.accept_unowned_project_for_qualification(
+        &retired_request,
+        &project,
+        &retired_intent,
+        Some(&capture),
+    )
+    .await
+    .unwrap();
+    let retired_id = crate::runtime::creation_worker::create_direct_project_member(
+        &resumed.runtime,
+        &project,
+        &retired_request,
+    )
+    .await
+    .unwrap();
+    let retired_queue = db.get_steering_queue(&retired_id).await.unwrap();
+    assert_eq!(retired_queue.len(), 1);
+    let (_, wake) = crate::runtime::creation_worker::start_direct_project_member(
+        &resumed.runtime,
+        &project,
+        &retired_request,
+    )
+    .await
+    .unwrap();
+    assert!(wake
+        .unwrap_err()
+        .contains("model selection cannot be replaced"));
+    assert_eq!(db.get_steering_queue(&retired_id).await.unwrap().len(), 1);
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(
         crate::runtime::creation_worker::create_direct_project_member(
             &resumed.runtime,
@@ -2277,23 +2456,144 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     );
     let after = std::fs::metadata(&fresh_destination).unwrap();
     assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
-    let selected = crate::runtime::creation_worker::select_published_project_qualification(
+    let original_destination = fresh_destination.with_extension("original-project-workspace");
+    std::fs::rename(&fresh_destination, &original_destination).unwrap();
+    std::fs::create_dir(&fresh_destination).unwrap();
+    let substituted = crate::runtime::creation_worker::start_direct_project_member(
         &resumed.runtime,
+        &project,
         &fresh_request,
+    )
+    .await;
+    assert!(match substituted {
+        Err(_) => true,
+        Ok((id, wake)) => id == fresh_id && wake.is_err(),
+    });
+    assert!(resumed
+        .runtime
+        .wake_private_direct_project(&fresh_id, &fresh_request)
+        .await
+        .is_err());
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    std::fs::remove_dir(&fresh_destination).unwrap();
+    std::fs::rename(&original_destination, &fresh_destination).unwrap();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    resumed
+        .runtime
+        .private_project_test_materialization_barrier(&fresh_id, barrier.clone())
+        .await;
+    let subscribed_broadcaster = resumed.runtime.conversation_broadcaster(&fresh_id).await;
+    let _subscriber = subscribed_broadcaster.subscribe();
+    let mut cancelled_start = {
+        let runtime = resumed.runtime.clone();
+        let project = project.clone();
+        let request = fresh_request.clone();
+        tokio::spawn(async move {
+            crate::runtime::creation_worker::start_direct_project_member(
+                &runtime, &project, &request,
+            )
+            .await
+        })
+    };
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! {
+            _ = barrier.wait() => {},
+            result = &mut cancelled_start => match result {
+                Ok(Ok((_id, wake))) => panic!("admission ended before barrier: wake failed={}", wake.is_err()),
+                Ok(Err(error)) => panic!("admission failed before barrier: {error}"),
+                Err(error) => panic!("admission task failed before barrier: {error}"),
+            },
+        }
+    })
+    .await
+    .expect("admission did not reach materialization barrier");
+    let mut materialization = resumed
+        .runtime
+        .private_project_test_materialization_result(&fresh_id)
+        .await;
+    cancelled_start.abort();
+    assert!(cancelled_start.await.unwrap_err().is_cancelled());
+    let overlapping_retry = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        resumed
+            .runtime
+            .wake_private_direct_project(&fresh_id, &fresh_request),
+    )
+    .await
+    .expect("overlapping admission must return without joining the cancelled owner");
+    assert!(overlapping_retry
+        .unwrap_err()
+        .contains("in progress; retry"));
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), barrier.wait())
+        .await
+        .expect("cancelled materialization did not reach release barrier");
+    let cancelled_handle =
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                if let Some(result) = materialization.borrow_and_update().clone() {
+                    break result.unwrap();
+                }
+                materialization.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        cancelled_handle.event_tx.closed(),
     )
     .await
     .unwrap();
-    let (outcome, runtime) = resumed
-        .runtime
-        .wake_published_project_qualification(selected)
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let (first, second) = Box::pin(phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        async {
+            tokio::join!(
+                crate::runtime::creation_worker::start_direct_project_member(
+                    &resumed.runtime,
+                    &project,
+                    &fresh_request
+                ),
+                crate::runtime::creation_worker::start_direct_project_member(
+                    &resumed.runtime,
+                    &project,
+                    &fresh_request
+                ),
+            )
+        },
+    ))
+    .await
+    .unwrap();
+    let retry_broadcaster = resumed.runtime.conversation_broadcaster(&fresh_id).await;
+    assert_eq!(
+        subscribed_broadcaster.stream_incarnation(),
+        retry_broadcaster.stream_incarnation()
+    );
+    assert_eq!(retry_broadcaster.receiver_count(), 1);
+    for result in [first, second] {
+        let (id, wake) = result.unwrap();
+        assert_eq!(id, fresh_id);
+        assert!(matches!(
+            wake.unwrap(),
+            crate::runtime::SteeringWakeOutcome::Applied
+                | crate::runtime::SteeringWakeOutcome::NothingToDrain
+        ));
+    }
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), gate.entered.notified())
         .await
         .unwrap();
-    assert!(matches!(
-        outcome,
-        crate::runtime::SteeringWakeOutcome::Applied
-            | crate::runtime::SteeringWakeOutcome::NothingToDrain
-    ));
-    let mut states = runtime.handle.state_rx.clone();
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(resumed.runtime.get_or_create(&fresh_id).await.is_err());
+    assert!(resumed.runtime.try_get_handle(&fresh_id).await.is_none());
+    let handle = resumed
+        .runtime
+        .private_project_test_handle(&fresh_id)
+        .await
+        .unwrap();
+    let mut states = handle.state_rx.clone();
+    gate.release.add_permits(1);
     phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
         loop {
             if states.borrow_and_update().phase == crate::state_machine::ConvState::Idle {
@@ -2313,7 +2613,160 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     })
     .await
     .unwrap();
-    runtime.retire().await.unwrap();
+    let (replayed_id, replayed_wake) =
+        crate::runtime::creation_worker::start_direct_project_member(
+            &resumed.runtime,
+            &project,
+            &fresh_request,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed_id, fresh_id);
+    assert_eq!(
+        replayed_wake.unwrap(),
+        crate::runtime::SteeringWakeOutcome::NothingToDrain
+    );
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let queue_before = reopened_before_wake
+        .get_steering_queue(&fresh_id)
+        .await
+        .unwrap();
+    let rejected_entry = crate::state_machine::event::SteerEntry {
+        origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+        text: "transactional rejection".into(),
+        llm_text: None,
+        images: Vec::new(),
+        files: Vec::new(),
+        message_id: "forbidden-project-steering".into(),
+        user_agent: None,
+        skill_invocation: None,
+    };
+    assert!(reopened_before_wake
+        .append_steering_entry(&fresh_id, &rejected_entry, "forbidden-project-steering")
+        .await
+        .is_err());
+    let queue_after = reopened_before_wake
+        .get_steering_queue(&fresh_id)
+        .await
+        .unwrap();
+    assert_eq!(queue_before.len(), queue_after.len());
+    assert!(!queue_after
+        .iter()
+        .any(|entry| entry.message_id == rejected_entry.message_id));
+
+    let submitted = phoenix_core::domain::sm_event::SubmittedDirectTurnIdentity {
+        origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+        text: "transactional turn rejection".into(),
+        images: Vec::new(),
+        files: Vec::new(),
+        message_id: "forbidden-project-turn".into(),
+        user_agent: None,
+        skill_invocation: None,
+        expansion_policy:
+            phoenix_core::domain::sm_event::SubmittedDirectTurnExpansionPolicy::ExpandReferences,
+    };
+    let payload = phoenix_core::domain::sm_event::PreparedDirectTurnPayload::from_parts(
+        submitted.clone(),
+        phoenix_core::domain::sm_event::PreparedDirectTurnDelivery {
+            text: submitted.text.clone(),
+            llm_text: None,
+            images: Vec::new(),
+            files: Vec::new(),
+            user_agent: None,
+            skill_invocation: None,
+        },
+    );
+    let authority = phoenix_workflow::ConversationAuthority(fresh_id.clone());
+    let client_key = phoenix_workflow::ClientTurnKey::new(submitted.message_id.clone()).unwrap();
+    let repo = reopened_before_wake.workflow_repository();
+    let acceptance = repo
+        .accept_authoritative_turn(&phoenix_db::workflow::AcceptAuthoritativeTurn {
+            client_key: client_key.clone(),
+            prepared: phoenix_workflow::PreparedTurn::from_exact_payload(
+                &authority,
+                payload.to_exact_bytes().unwrap(),
+            ),
+            disposition: phoenix_workflow::AcceptedDisposition::Runtime,
+            accepted_at: phoenix_workflow::Timestamp(1),
+        })
+        .await
+        .established()
+        .expect("turn rejection must be classified");
+    assert!(matches!(
+        acceptance,
+        Err(phoenix_db::DbError::ProductCreationClaimLost)
+    ));
+    assert!(matches!(
+        repo.lookup_scoped_direct_turn_replay(&authority, &client_key, &submitted)
+            .await
+            .unwrap(),
+        phoenix_db::workflow::ScopedDirectTurnReplayLookup::Missing
+    ));
+
+    let ordinary_chat = crate::send_chat_service::SendChatApplicationService::new(
+        resumed.db.clone(),
+        resumed.runtime.clone(),
+    );
+    let rejected = ordinary_chat
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: fresh_id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "ordinary input must not be accepted".into(),
+            message_id: "forbidden-ordinary-input".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::ExpandReferences,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        crate::send_chat_service::SendChatOutcome::Rejected {
+            code: "project_private_admission",
+            ..
+        }
+    ));
+    assert!(!reopened_before_wake
+        .get_messages(&fresh_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.message_id == "forbidden-ordinary-input"));
+
+    std::fs::rename(&fresh_destination, &original_destination).unwrap();
+    std::fs::create_dir(&fresh_destination).unwrap();
+    assert!(resumed.runtime.get_or_create(&fresh_id).await.is_err());
+    assert!(resumed.runtime.try_get_handle(&fresh_id).await.is_none());
+    assert!(resumed
+        .runtime
+        .wake_private_direct_project(&fresh_id, &fresh_request)
+        .await
+        .is_err());
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    std::fs::remove_dir(&fresh_destination).unwrap();
+    std::fs::rename(&original_destination, &fresh_destination).unwrap();
+    resumed
+        .runtime
+        .evict_runtime(
+            &fresh_id,
+            crate::runtime::EvictionReason::SteeringReconciliation,
+        )
+        .await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        .await
+        .unwrap();
+    let (replayed_id, replayed_wake) =
+        crate::runtime::creation_worker::start_direct_project_member(
+            &resumed.runtime,
+            &project,
+            &fresh_request,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed_id, fresh_id);
+    assert!(replayed_wake.is_ok());
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let messages = reopened_before_wake.get_messages(&fresh_id).await.unwrap();
     assert_eq!(
         messages
@@ -3452,7 +3905,10 @@ async fn project_blueprint_real_browser() {
     let _ = shutdown.send(());
     let cleanup =
         finish_edit_fixture(server, &edit_tasks, std::time::Duration::from_secs(60)).await;
-    assert!(cleanup.is_ok(), "qualification cleanup failed: {cleanup:?}; browser completion: {completion:?}; browser status: {status:?}");
+    assert!(
+        cleanup.is_ok(),
+        "qualification cleanup failed: {cleanup:?}; browser completion: {completion:?}; browser status: {status:?}"
+    );
     completion.expect("browser completion timed out").unwrap();
     let status = status.expect("browser did not exit").unwrap();
     assert!(status.success(), "browser failed: {status}");

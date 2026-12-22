@@ -141,6 +141,8 @@ impl Session {
             turn_trigger: runtime.turn_trigger_slot(),
             broadcast_tx: broadcast,
             identity: Arc::new(()),
+            private_project_request: None,
+            private_project_gate: None,
             state_rx,
             startup_llm_recovery_ack: Arc::new(tokio::sync::Mutex::new(None)),
         };

@@ -164,6 +164,8 @@ async fn uncertain_registered_setting_closes_authority_and_stops_https_superviso
             turn_trigger: Arc::new(std::sync::Mutex::new(None)),
             broadcast_tx: broadcaster.clone(),
             identity: Arc::new(()),
+            private_project_request: None,
+            private_project_gate: None,
             state_rx,
             startup_llm_recovery_ack: Arc::new(tokio::sync::Mutex::new(None)),
         },

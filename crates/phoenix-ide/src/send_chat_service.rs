@@ -745,6 +745,18 @@ impl SendChatApplicationService {
             return Ok(outcome);
         }
 
+        if self
+            .db
+            .conversation_has_project_mapping(&conversation.id)
+            .await
+            .map_err(|error| map_db_internal_error(&error))?
+        {
+            return Ok(SendChatOutcome::Rejected {
+                message: "Project workspace requires private admission".into(),
+                code: "project_private_admission",
+            });
+        }
+
         if let Some(name) = named_coordinator.as_deref() {
             if self
                 .db

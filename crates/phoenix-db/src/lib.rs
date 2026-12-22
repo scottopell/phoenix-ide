@@ -2185,6 +2185,22 @@ fn parse_listed_conversation_row(row: SqliteRow) -> Result<ListedConversation, s
     conversation_from_row(row, state)
 }
 
+async fn require_ordinary_project_chat_admission_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    conversation_id: &str,
+) -> DbResult<()> {
+    let mapped: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM conversations c JOIN work_scopes w ON w.id = c.work_scope_id WHERE c.id = ?1 AND w.project_mapping_request_id IS NOT NULL)",
+    )
+    .bind(conversation_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if mapped {
+        return Err(DbError::ProductCreationClaimLost);
+    }
+    Ok(())
+}
+
 impl Database {
     /// Returns whether these handles share the same database authority identity.
     ///
@@ -8525,6 +8541,7 @@ impl Database {
             }
             federation_enrollment::require_federation_send_authority_tx(&mut tx, authority).await?;
         }
+        require_ordinary_project_chat_admission_tx(&mut tx, id).await?;
         let requires_claim: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM product_creation_jobs creation
              JOIN conversations c ON c.product_conversation_id = creation.product_conversation_id

@@ -3629,6 +3629,7 @@ pub struct ToolRegistryExecutor {
 }
 
 enum ToolExecutionPolicy {
+    NoTools,
     Registry(Box<RegistryToolExecutor>),
     Named(Box<NamedCoordinatorToolExecutor>),
 }
@@ -3707,6 +3708,13 @@ impl NamedCoordinatorToolExecutor {
 }
 
 impl ToolRegistryExecutor {
+    #[allow(dead_code, reason = "private Project admission is not enabled")]
+    pub(super) fn no_tools() -> Self {
+        Self {
+            policy: ToolExecutionPolicy::NoTools,
+        }
+    }
+
     pub fn builtin_only(
         registry: ToolRegistry,
         agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
@@ -3755,7 +3763,7 @@ impl ToolRegistryExecutor {
     fn map_registry(self, f: impl FnOnce(RegistryToolExecutor) -> RegistryToolExecutor) -> Self {
         match self.policy {
             ToolExecutionPolicy::Registry(executor) => Self::registry(f(*executor)),
-            ToolExecutionPolicy::Named(_) => self,
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => self,
         }
     }
 
@@ -3797,12 +3805,15 @@ impl ToolExecutor for ToolRegistryExecutor {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.foreground_execution(name),
             // Named tools may have external side effects. Preserve call order.
-            ToolExecutionPolicy::Named(_) => crate::tools::ForegroundExecution::Serial,
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
+                crate::tools::ForegroundExecution::Serial
+            }
         }
     }
 
     async fn execute(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
         match &self.policy {
+            ToolExecutionPolicy::NoTools => None,
             ToolExecutionPolicy::Registry(executor) => executor.execute(call, ctx).await,
             ToolExecutionPolicy::Named(executor) => executor.execute(call, ctx).await,
         }
@@ -3818,6 +3829,7 @@ impl ToolExecutor for ToolRegistryExecutor {
         language: crate::llm_language::LlmLanguage,
     ) -> Vec<phoenix_llm::ToolDefinition> {
         match &self.policy {
+            ToolExecutionPolicy::NoTools => Vec::new(),
             ToolExecutionPolicy::Registry(executor) => {
                 executor.definitions_for_language(language).await
             }
@@ -3828,7 +3840,9 @@ impl ToolExecutor for ToolRegistryExecutor {
     fn clearable_tool_names(&self) -> std::collections::HashSet<String> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.clearable_tool_names(),
-            ToolExecutionPolicy::Named(_) => std::collections::HashSet::new(),
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
+                std::collections::HashSet::new()
+            }
         }
     }
 
@@ -3837,20 +3851,20 @@ impl ToolExecutor for ToolRegistryExecutor {
     ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_skill_catalog(),
-            ToolExecutionPolicy::Named(_) => None,
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
     }
 
     fn coordinator_extension_prompt(&self) -> Option<String> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_extension_prompt(),
-            ToolExecutionPolicy::Named(_) => None,
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
     }
 
     async fn require_current_named_coordinator(&self) -> Result<(), String> {
         match &self.policy {
-            ToolExecutionPolicy::Registry(_) => {
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Registry(_) => {
                 Err("Named Coordinator requires a named tool executor".into())
             }
             ToolExecutionPolicy::Named(executor) => executor.require_current().await,
@@ -4171,6 +4185,15 @@ mod tool_registry_executor_tests {
         async fn run(&self, _input: Value, _ctx: ToolContext) -> ToolOutput {
             ToolOutput::success("ok")
         }
+    }
+
+    #[tokio::test]
+    async fn no_tools_cannot_upgrade_to_a_writing_registry() {
+        let executor = ToolRegistryExecutor::no_tools();
+        assert!(executor.definitions().await.is_empty());
+        executor.upgrade_to_work_mode();
+        assert!(executor.definitions().await.is_empty());
+        assert!(executor.clearable_tool_names().is_empty());
     }
 
     #[tokio::test]

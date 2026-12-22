@@ -3017,6 +3017,7 @@ where
         phoenix_core::domain::creation_protocol::CreationClaim,
     )>,
     startup_llm_recovery: StartupLlmRecovery,
+    startup_steering_parked: bool,
     startup_llm_recovery_ack: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     creation_settlement_disposition: CreationSettlementDisposition,
     storage: S,
@@ -3399,6 +3400,7 @@ where
             state_updated_at: phoenix_time::utc_now(),
             startup_creation_completion: None,
             startup_llm_recovery: StartupLlmRecovery::SettleInterrupted,
+            startup_steering_parked: false,
             startup_llm_recovery_ack: None,
             creation_settlement_disposition: CreationSettlementDisposition::Continue,
             storage,
@@ -3512,6 +3514,12 @@ where
 
     pub(crate) fn with_startup_llm_recovery(mut self, recovery: StartupLlmRecovery) -> Self {
         self.startup_llm_recovery = recovery;
+        self
+    }
+
+    #[allow(dead_code, reason = "private Project admission is not enabled")]
+    pub(crate) fn with_startup_steering_parked(mut self) -> Self {
+        self.startup_steering_parked = true;
         self
     }
 
@@ -3920,7 +3928,7 @@ where
                 return exit;
             }
         };
-        let startup_drain = if continuation_opening_pending {
+        let startup_drain = if continuation_opening_pending || self.startup_steering_parked {
             StartupSteeringDrainOutcome::NotNeeded
         } else {
             match self.commit_startup_steering_queue().await {
