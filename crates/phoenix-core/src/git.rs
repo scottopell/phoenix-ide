@@ -299,7 +299,8 @@ pub fn detect_git_repo_root(path: &Path) -> Option<String> {
         .output()
         .ok()?;
     if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        let root = String::from_utf8_lossy(&output.stdout);
+        Some(root.strip_suffix('\n').unwrap_or(&root).to_string())
     } else {
         None
     }
@@ -748,6 +749,23 @@ mod tests {
         git(path, &["add", name]);
         git(path, &["commit", "-m", "commit"]);
         git_out(path, &["rev-parse", "HEAD^{commit}"])
+    }
+
+    #[test]
+    fn detect_git_repo_root_preserves_whitespace_in_sibling_repository_names() {
+        let parent = temp_dir();
+        for name in ["repo", "repo ", "repo\n"] {
+            let repo = parent.path().join(name);
+            std::fs::create_dir(&repo).expect("create repository directory");
+            git(&repo, &["init", "--quiet"]);
+            let nested = repo.join("nested");
+            std::fs::create_dir(&nested).expect("create nested directory");
+            let expected = repo.canonicalize().expect("canonical repository path");
+            assert_eq!(
+                detect_git_repo_root(&nested),
+                Some(expected.to_string_lossy().into_owned())
+            );
+        }
     }
 
     #[test]
