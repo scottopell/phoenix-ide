@@ -44,13 +44,21 @@ try {
   phase = 'pre-auth invocation refused';
   assert.equal(await invoke(), 409);
 
-  async function callback(title) {
+  async function callback(title, diagnostic) {
     const [tab] = await Promise.all([context.waitForEvent('page', { timeout: 10000 }), signIn.click()]);
     await tab.getByRole('heading', { name: title }).waitFor({ timeout: 10000 });
+    if (diagnostic) {
+      await tab.getByText(diagnostic).waitFor();
+    }
+    const content = await tab.locator('body').innerText();
+    assert.ok(!/fixture-private|fixture-code|client_secret is missing\./.test(content));
     await tab.close();
   }
   phase = 'wrong state';
-  await callback('Authorization failed');
+  await callback('Authorization failed', /state mismatch/);
+  await checkPending();
+  phase = 'token endpoint rejection';
+  await callback('Authorization failed', /HTTP 4xx.*token endpoint reported a missing client secret/);
   await checkPending();
   const checkAuthenticated = async () => {
     await page.getByRole('button', { name: 'Refresh status' }).click();

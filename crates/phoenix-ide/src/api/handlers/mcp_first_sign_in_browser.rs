@@ -85,6 +85,14 @@ async fn token(
                 URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
             assert!(traffic.challenge.as_deref() == Some(challenge.as_str()));
             if traffic.code_requests == 1 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid_request", "error_description": "client_secret is missing.",
+                        "error_uri": "https://fixture-private.test", "extra": "fixture-private"})),
+                )
+                    .into_response();
+            }
+            if traffic.code_requests == 2 {
                 ("initial-access", "initial-refresh")
             } else {
                 ("renewed-access", "renewed-refresh")
@@ -355,7 +363,10 @@ async fn qualify() {
     assert!(db.get_mcp_oauth_token(SLOT).await.unwrap().is_some());
     {
         let t = traffic.lock().unwrap();
-        assert_eq!(t.code_requests, 2, "only valid callbacks exchanged codes");
+        assert_eq!(
+            t.code_requests, 3,
+            "only state-valid callbacks exchanged codes"
+        );
         assert_eq!(t.refresh_requests, 2, "rotation and definitive rejection");
         assert_eq!(t.calls, 5, "no failed tool call was replayed");
         assert!(

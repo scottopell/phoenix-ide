@@ -396,6 +396,16 @@ matches the issuer of the validated authorization-server metadata, and only
 then exchange the code (plus verifier) for an access token at the token
 endpoint.
 
+WHEN sign-in fails at the OAuth callback, THE SYSTEM SHALL report the failure
+stage using fixed diagnostics: malformed redirect, unmatched state, missing or
+mismatched issuer, transport failure, token endpoint rejection, unusable token
+response, grant validation, or persistence. For token endpoint rejections the
+system SHALL report the HTTP status class and MAY classify a bounded error
+response using an allowlist of OAuth error codes and exact known conditions.
+The diagnostic SHALL NOT include callback values, URLs, credentials, or raw
+provider response fields. A failed callback SHALL NOT resolve or alter a
+replacement or unrelated pending flow.
+
 THE SYSTEM SHALL include the MCP server's canonical URI as the `resource`
 parameter (RFC 8707 Resource Indicators) on both the authorization request and
 the token request, so the issued token is audience-bound to that server.

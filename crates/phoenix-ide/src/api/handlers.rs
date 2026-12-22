@@ -9332,55 +9332,65 @@ fn html_escape(text: &str) -> String {
 /// The local OAuth redirect endpoint for MCP servers (REQ-MCP-011): validates
 /// the callback against the pending flow (state nonce + iss), exchanges the
 /// code, and reconnects the server in the background.
-async fn mcp_oauth_callback(
-    State(state): State<AppState>,
-    Query(params): Query<McpOAuthCallbackParams>,
-) -> Response {
-    // An error redirect (operator denied, server rejected) fails the flow it
-    // belongs to.
-    if params.error.is_some() {
-        let detail = "The authorization server denied sign-in or reported an error.";
-        if let Some(state_nonce) = &params.state {
-            state
-                .mcp_manager
-                .fail_oauth_authorization(state_nonce, detail)
-                .await;
-        }
-        return (
-            StatusCode::BAD_REQUEST,
-            mcp_oauth_callback_page("Authorization failed", detail),
-        )
-            .into_response();
-    }
-
-    let (Some(code), Some(state_nonce)) = (&params.code, &params.state) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            mcp_oauth_callback_page(
-                "Invalid callback",
-                "The redirect is missing its 'code' or 'state' parameter.",
-            ),
-        )
-            .into_response();
+async fn mcp_oauth_callback(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
+    let Ok(Query(params)) = Query::<McpOAuthCallbackParams>::try_from_uri(&uri) else {
+        return malformed_mcp_oauth_callback();
     };
+    let Some(state_nonce) = params.state.as_deref().filter(|value| !value.is_empty()) else {
+        return malformed_mcp_oauth_callback();
+    };
+    let failure = match (params.code.as_deref(), params.error.as_deref()) {
+        (Some(code), None) if !code.is_empty() => {
+            match state
+                .mcp_manager
+                .complete_oauth_authorization(state_nonce, code, params.iss.as_deref())
+                .await
+            {
+                Ok(server_name) => {
+                    return mcp_oauth_callback_page(
+                        "Authorization complete",
+                        &format!("Phoenix is connecting to MCP server '{server_name}'."),
+                    )
+                    .into_response();
+                }
+                Err(error) => error,
+            }
+        }
+        (None, Some(error)) if !error.is_empty() => {
+            if state
+                .mcp_manager
+                .fail_oauth_authorization(state_nonce)
+                .await
+                .is_some()
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    mcp_oauth_callback_page(
+                        "Authorization failed",
+                        "The authorization server denied sign-in or reported an error.",
+                    ),
+                )
+                    .into_response();
+            }
+            phoenix_mcp::OAuthCallbackError::StateMismatch
+        }
+        _ => return malformed_mcp_oauth_callback(),
+    };
+    tracing::warn!(diagnostic = %failure, "MCP OAuth callback rejected");
+    (
+        StatusCode::BAD_REQUEST,
+        mcp_oauth_callback_page("Authorization failed", &failure.to_string()),
+    )
+        .into_response()
+}
 
-    if let Ok(server_name) = state
-        .mcp_manager
-        .complete_oauth_authorization(state_nonce, code, params.iss.as_deref())
-        .await
-    {
-        return mcp_oauth_callback_page(
-            "Authorization complete",
-            &format!("Phoenix is connecting to MCP server '{server_name}'."),
-        )
-        .into_response();
-    }
-    tracing::warn!("MCP OAuth callback rejected");
+fn malformed_mcp_oauth_callback() -> Response {
+    tracing::warn!("Malformed MCP OAuth callback");
     (
         StatusCode::BAD_REQUEST,
         mcp_oauth_callback_page(
-            "Authorization failed",
-            "Phoenix could not complete MCP sign-in. Return to MCP status to try again.",
+            "Invalid callback",
+            "The redirect must contain a state and exactly one authorization code or error.",
         ),
     )
         .into_response()
@@ -13518,49 +13528,33 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn mcp_oauth_callback_rejects_unmatched_state_and_error_redirects() {
-        use axum::extract::Query;
-
+    async fn mcp_oauth_callback_distinguishes_malformed_and_unmatched_without_echoing_input() {
         let state = make_test_state().await;
-
-        // A callback matching no pending flow is rejected (REQ-MCP-011).
-        let response = super::mcp_oauth_callback(
-            State(state.clone()),
-            Query(super::McpOAuthCallbackParams {
-                code: Some("code-1".to_string()),
-                state: Some("nonexistent".to_string()),
-                iss: None,
-                error: None,
-            }),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-        // A missing code/state pair is rejected.
-        let response = super::mcp_oauth_callback(
-            State(state.clone()),
-            Query(super::McpOAuthCallbackParams {
-                code: None,
-                state: None,
-                iss: None,
-                error: None,
-            }),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-        // An error redirect reports the denial.
-        let response = super::mcp_oauth_callback(
-            State(state),
-            Query(super::McpOAuthCallbackParams {
-                code: None,
-                state: Some("nonexistent".to_string()),
-                iss: None,
-                error: Some("access_denied".to_string()),
-            }),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        for (query, expected) in [
+            ("code=private-code&state=private-state", "state mismatch"),
+            ("error=private-error&state=private-state", "state mismatch"),
+            ("code=private-code", "Invalid callback"),
+            ("code=&state=private-state", "Invalid callback"),
+            ("code=private-code&state=", "Invalid callback"),
+            (
+                "code=private-code&error=private-error&state=private-state",
+                "Invalid callback",
+            ),
+            (
+                "code=private-code&state=private-state&state=private-other",
+                "Invalid callback",
+            ),
+        ] {
+            let uri = format!("/api/mcp/oauth/callback?{query}").parse().unwrap();
+            let response = super::mcp_oauth_callback(State(state.clone()), uri).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(body.contains(expected));
+            assert!(!body.contains("private-"));
+        }
     }
 
     #[tokio::test]
