@@ -2682,7 +2682,10 @@ mod epoch_tests {
                     .await
             }
         });
-        calls.recv().await.unwrap();
+        phoenix_time::timer::timeout(Duration::from_secs(10), calls.recv())
+            .await
+            .expect("replacement call reached the test transport")
+            .expect("test transport kept its call channel open");
         releases.add_permits(1);
         assert!(new_call.await.unwrap().is_ok());
         actor.remove().await.unwrap();
