@@ -342,6 +342,19 @@ describe('ready MCP reauthorization', () => {
     expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
   });
 
+  it('does not offer a delayed link once status identifies another attempt', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    let finishStart!: (response: Response) => void;
+    fetchStub.mockReturnValueOnce(new Promise(resolve => { finishStart = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    getMcpStatus.mockResolvedValue([{ ...pending, ready_reauthorization_attempt_id: 'another-attempt' }]);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(2));
+    await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+  });
+
   it('discards a late response if the row stopped serving and came back', async () => {
     vi.stubGlobal('confirm', vi.fn(() => true));
     let finishStart!: (response: Response) => void;

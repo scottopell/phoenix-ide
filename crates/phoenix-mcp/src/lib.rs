@@ -4778,17 +4778,9 @@ impl McpClientManager {
                 }
                 SupervisorState::Removed => continue,
             };
-            let ready_reauthorization_attempt_id = if state == McpConnState::Ready {
-                self.oauth
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .get(&name)
-                    .and_then(|flow| flow.ready_reauthorization.as_ref())
-                    .and_then(|attempt| attempt.pending_id_on(&handle, snapshot.epoch))
-            } else {
-                None
-            };
+            let ready_reauthorization_attempt_id = (state == McpConnState::Ready)
+                .then(|| self.ready_reauthorization_attempt_id(&name, &handle, snapshot.epoch))
+                .flatten();
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 state,

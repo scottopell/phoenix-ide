@@ -91,8 +91,9 @@ function McpReauthorization({ name, status, showError }: {
     return () => clearTimeout(timer);
   }, [state]);
 
-  // A read begun before the POST returned can still report the old eligibility.
-  if (state.kind === 'link' && status && status.attemptId !== state.attemptId && status.requestedAt > state.receivedAt) {
+  // An older read can report no attempt, but a different receipt is not ours.
+  if (state.kind === 'link' && status && status.attemptId !== state.attemptId
+      && (status.attemptId !== undefined || status.requestedAt > state.receivedAt)) {
     setState({ kind: 'idle' });
   }
 

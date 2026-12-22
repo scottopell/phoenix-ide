@@ -65,6 +65,13 @@ fn allowed_scopes(granted: &[String], ceiling: &[String], configured: &[String])
 }
 
 impl McpClientManager {
+    pub(super) fn ready_reauthorization_attempt_id(
+        &self, name: &str, handle: &super::SupervisorHandle, epoch: u64,
+    ) -> Option<uuid::Uuid> {
+        self.oauth.pending.lock().unwrap().get(name)?
+            .ready_reauthorization.as_ref()?.pending_id_on(handle, epoch)
+    }
+
     pub(super) async fn ready_reauthorization_target(
         &self,
         name: &str,
@@ -189,7 +196,7 @@ impl McpClientManager {
                 () = phoenix_time::timer::sleep_until(deadline) => {},
             }
             if let Some(manager) = manager.upgrade() {
-                manager
+                let _ = manager
                     .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
                     .await;
             }
@@ -233,7 +240,7 @@ impl McpClientManager {
                 .finish_ready_reauthorization(&name, &nonce, &code, flow, target)
                 .await;
             if result.is_err() {
-                manager
+                let _ = manager
                     .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
                     .await;
             }
