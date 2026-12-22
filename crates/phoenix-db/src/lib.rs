@@ -1035,7 +1035,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthLoopbackRegistration
 }
 
 pub use phoenix_core::mcp_oauth_grant::{
-    McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
+    GmailDesktopBinding, McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
 };
 
 /// OAuth credentials for one MCP server, audience-bound to `resource_uri`.
@@ -1045,6 +1045,7 @@ pub struct McpOAuthTokenWrite {
     pub server_name: String,
     pub refresh_target: Option<McpOAuthRefreshTarget>,
     pub loopback_registration_id: Option<i64>,
+    pub gmail_desktop_binding: Option<GmailDesktopBinding>,
     pub resource_uri: String,
     pub scopes: String,
     pub access_token: String,
@@ -1075,6 +1076,18 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthTokenRow {
             token: McpOAuthTokenWrite {
                 server_name: row.try_get("server_name")?,
                 loopback_registration_id: row.try_get("loopback_registration_id")?,
+                gmail_desktop_binding: row
+                    .try_get::<Option<&[u8]>, _>("gmail_desktop_binding")?
+                    .map(|bytes| {
+                        bytes
+                            .try_into()
+                            .map(GmailDesktopBinding::from_bytes)
+                            .map_err(|error| sqlx::Error::ColumnDecode {
+                                index: "gmail_desktop_binding".to_owned(),
+                                source: Box::new(error),
+                            })
+                    })
+                    .transpose()?,
                 refresh_target: match row.try_get::<Option<String>, _>("refresh_issuer")? {
                     Some(issuer) => Some(McpOAuthRefreshTarget {
                         issuer,
@@ -1176,7 +1189,8 @@ macro_rules! mcp_broker_grant_projection {
                     CASE WHEN length(CAST(scopes AS BLOB)) <= ?2 THEN scopes END AS scopes",
             $extra_columns,
             " FROM state
-              LEFT JOIN mcp_oauth_tokens ON server_name = ?1 AND NOT removal_pending AND NOT disabled",
+              LEFT JOIN mcp_oauth_tokens ON server_name = ?1 AND NOT removal_pending AND NOT disabled
+                  AND gmail_desktop_binding IS NULL",
         )
     };
 }
@@ -4382,7 +4396,8 @@ impl Database {
     ) -> DbResult<Option<McpOAuthTokenRow>> {
         Ok(sqlx::query_as(
             "SELECT server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
-                    loopback_registration_id, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id
+                    loopback_registration_id, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id,
+                    gmail_desktop_binding
              FROM mcp_oauth_tokens WHERE server_name = ?1",
         )
         .bind(server_name)
@@ -4403,8 +4418,9 @@ impl Database {
         sqlx::query(
             "INSERT INTO mcp_oauth_tokens
              (server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
-              loopback_registration_id, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+              loopback_registration_id, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id,
+              gmail_desktop_binding)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(server_name) DO UPDATE SET
                  resource_uri = excluded.resource_uri, scopes = excluded.scopes,
                  access_token = excluded.access_token, refresh_token = excluded.refresh_token,
@@ -4413,7 +4429,8 @@ impl Database {
                  grant_id = excluded.grant_id,
                  refresh_issuer = excluded.refresh_issuer,
                  refresh_endpoint = excluded.refresh_endpoint,
-                 refresh_client_id = excluded.refresh_client_id",
+                 refresh_client_id = excluded.refresh_client_id,
+                 gmail_desktop_binding = excluded.gmail_desktop_binding",
         )
         .bind(&token.server_name)
         .bind(&token.resource_uri)
@@ -4426,6 +4443,7 @@ impl Database {
         .bind(token.refresh_target.as_ref().map(|target| target.issuer.as_str()))
         .bind(token.refresh_target.as_ref().map(|target| target.token_endpoint.as_str()))
         .bind(token.refresh_target.as_ref().map(|target| target.client_id.as_str()))
+        .bind(token.gmail_desktop_binding.as_ref().map(|binding| binding.as_bytes().as_slice()))
         .execute(&self.pool)
         .await?;
         Ok(grant_id)
@@ -4451,6 +4469,7 @@ impl Database {
         };
         if target.issuer != registration.auth_server
             || target.client_id != registration.client_id
+            || token.gmail_desktop_binding.is_some()
             || predecessor == replacement
             || expected_scopes.is_empty()
             || token.expires_at <= now
@@ -4467,6 +4486,7 @@ impl Database {
                  refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11
              WHERE server_name = ?1 AND resource_uri = ?2
                  AND grant_id = ?12 AND scopes = ?13 AND refresh_client_id IS NULL
+                 AND gmail_desktop_binding IS NULL
                  AND loopback_registration_id IS ?7
                  AND ((?7 IS NULL AND EXISTS (
                     SELECT 1 FROM mcp_oauth_registrations WHERE auth_server = ?9 AND client_id = ?11
@@ -4517,7 +4537,9 @@ impl Database {
              SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
                  refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11
              WHERE server_name = ?1 AND resource_uri = ?2 AND loopback_registration_id IS ?7
-                 AND grant_id = ?8",
+                 AND grant_id = ?8 AND gmail_desktop_binding IS ?12
+                 AND (gmail_desktop_binding IS NULL OR
+                      (refresh_issuer IS ?9 AND refresh_endpoint IS ?10 AND refresh_client_id IS ?11))",
         )
         .bind(&token.server_name)
         .bind(&token.resource_uri)
@@ -4545,6 +4567,7 @@ impl Database {
                 .as_ref()
                 .map(|target| target.client_id.as_str()),
         )
+        .bind(token.gmail_desktop_binding.as_ref().map(|binding| binding.as_bytes().as_slice()))
         .execute(&self.pool)
         .await?;
         Ok(changed.rows_affected() == 1)
@@ -4590,7 +4613,7 @@ impl Database {
     ) -> DbResult<Option<NativeOAuthGrantCandidate>> {
         let candidate: Option<(Vec<u8>, bool)> = sqlx::query_as(
             "SELECT grant_id, refresh_client_id IS NOT NULL FROM mcp_oauth_tokens
-             WHERE server_name = ?1 AND resource_uri = ?2
+             WHERE server_name = ?1 AND resource_uri = ?2 AND gmail_desktop_binding IS NULL
                  AND NOT EXISTS (
                      SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1
                  )
@@ -20201,6 +20224,7 @@ mod tests {
             resource_uri: "https://fixture.example/mcp".into(),
             scopes: scope,
             access_token: "fixture-old".into(),
+            gmail_desktop_binding: None,
             refresh_token: None,
             expires_at: 60,
             refresh_target: None,
@@ -20236,19 +20260,15 @@ mod tests {
         db.upsert_mcp_oauth_registration(&registration)
             .await
             .unwrap();
-        let mut enlarged = new.clone();
-        enlarged.scopes.push_str(" another");
-        assert!(!db
-            .replace_legacy_mcp_oauth_token(
-                predecessor,
-                &ceiling,
-                &registration,
-                next,
-                &enlarged,
-                1
-            )
-            .await
-            .unwrap());
+        assert_rejects_invalid_ready_oauth_replacements(
+            &db,
+            predecessor,
+            &ceiling,
+            &registration,
+            next,
+            &new,
+        )
+        .await;
         db.disable_mcp_server("ready").await.unwrap();
         assert!(!db
             .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &new, 1)
@@ -20291,6 +20311,38 @@ mod tests {
         let saved = db.get_mcp_oauth_token("ready").await.unwrap().unwrap();
         assert_eq!(saved.grant_id, next);
         assert!(saved.token == new);
+    }
+
+    async fn assert_rejects_invalid_ready_oauth_replacements(
+        db: &Database,
+        predecessor: McpOAuthGrantId,
+        ceiling: &[String],
+        registration: &McpOAuthRegistrationRow,
+        next: McpOAuthGrantId,
+        new: &McpOAuthTokenWrite,
+    ) {
+        let mut enlarged = new.clone();
+        enlarged.scopes.push_str(" another");
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(predecessor, ceiling, registration, next, &enlarged, 1)
+            .await
+            .unwrap());
+        let desktop = McpOAuthTokenWrite {
+            gmail_desktop_binding: Some(GmailDesktopBinding::from_bytes([0x5a; 32])),
+            ..new.clone()
+        };
+        assert!(!db
+            .replace_legacy_mcp_oauth_token(predecessor, ceiling, registration, next, &desktop, 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_mcp_oauth_token(&desktop.server_name)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            predecessor
+        );
     }
 
     #[tokio::test]
@@ -20347,6 +20399,7 @@ mod tests {
         let token = McpOAuthTokenWrite {
             refresh_target: None,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
             server_name: "remote".into(),
             resource_uri: "https://mcp.example/mcp".into(),
             scopes: "read".into(),
@@ -20422,6 +20475,7 @@ mod tests {
             refresh_token: Some("rt".into()),
             expires_at: 1_900_000_000,
             loopback_registration_id: Some(original.id),
+            gmail_desktop_binding: None,
         };
         let grant_id = db.replace_mcp_oauth_token(&token).await.unwrap();
 
@@ -20461,6 +20515,7 @@ mod tests {
         let token = McpOAuthTokenWrite {
             refresh_target: None,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
             server_name: "linear".to_string(),
             resource_uri: "https://mcp.linear.app/mcp".to_string(),
             scopes: "read write".to_string(),
@@ -20507,6 +20562,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gmail_desktop_binding_persists_but_excludes_broker_and_native_candidates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gmail-desktop.db");
+        let db = Database::open_migrated_for_test(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let binding = GmailDesktopBinding::from_bytes([0x5a; 32]);
+        let target = McpOAuthRefreshTarget {
+            issuer: "https://accounts.google.example".into(),
+            token_endpoint: "https://oauth2.google.example/token".into(),
+            client_id: "desktop-client".into(),
+        };
+        let token = McpOAuthTokenWrite {
+            server_name: "gmail-desktop".into(),
+            refresh_target: Some(target.clone()),
+            loopback_registration_id: None,
+            gmail_desktop_binding: Some(binding),
+            resource_uri: "https://gmail.example/mcp".into(),
+            scopes: "mail.read".into(),
+            access_token: "synthetic-access".into(),
+            refresh_token: Some("synthetic-refresh".into()),
+            expires_at: 1_900_000_000,
+        };
+        let grant_id = db.replace_mcp_oauth_token(&token).await.unwrap();
+        assert!(
+            db.get_mcp_oauth_token("gmail-desktop")
+                .await
+                .unwrap()
+                .unwrap()
+                .token
+                == token
+        );
+        assert!(db
+            .native_mcp_oauth_grant_candidate("gmail-desktop", &token.resource_uri, 0)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .native_mcp_oauth_maintenance_candidate("gmail-desktop", &token.resource_uri, 0)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("gmail-desktop").await.unwrap(),
+            McpBrokerGrantState::Missing
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("gmail-desktop").await.unwrap(),
+            McpBrokerGrantState::Missing
+        ));
+
+        let rotated = McpOAuthTokenWrite {
+            access_token: "rotated-access".into(),
+            refresh_token: Some("rotated-refresh".into()),
+            ..token.clone()
+        };
+        assert!(db
+            .refresh_mcp_oauth_token(grant_id, &rotated)
+            .await
+            .unwrap());
+        let changed_target = McpOAuthTokenWrite {
+            refresh_target: Some(McpOAuthRefreshTarget {
+                client_id: "other-client".into(),
+                ..target.clone()
+            }),
+            ..rotated.clone()
+        };
+        assert!(!db
+            .refresh_mcp_oauth_token(grant_id, &changed_target)
+            .await
+            .unwrap());
+        let changed_binding = McpOAuthTokenWrite {
+            gmail_desktop_binding: Some(GmailDesktopBinding::from_bytes([0x6b; 32])),
+            ..rotated
+        };
+        assert!(!db
+            .refresh_mcp_oauth_token(grant_id, &changed_binding)
+            .await
+            .unwrap());
+
+        db.pool().close().await;
+        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+        run_pending_migrations(db.pool()).await.unwrap();
+        let persisted = db
+            .get_mcp_oauth_token("gmail-desktop")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.grant_id, grant_id);
+        assert_eq!(persisted.token.gmail_desktop_binding, Some(binding));
+        assert!(persisted.token.refresh_target == Some(target));
+    }
+
+    #[tokio::test]
     async fn mcp_broker_projections_report_the_exact_slot_and_honor_removal_and_disable() {
         let db = Database::open_in_memory().await.unwrap();
         let token = McpOAuthTokenWrite {
@@ -20518,6 +20667,7 @@ mod tests {
             refresh_token: Some("synthetic-refresh".into()),
             expires_at: 1_900_000_000,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
         };
         let grant_id = db.replace_mcp_oauth_token(&token).await.unwrap();
         let metadata = McpBrokerGrantFields {
@@ -20599,6 +20749,7 @@ mod tests {
             refresh_token: None,
             expires_at: 1_900_000_000,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
         };
         assert_eq!(token.scopes.len(), MCP_BROKER_SCOPE_MAX_BYTES);
         let expected = McpBrokerScopes::from_approved(scopes).unwrap();
@@ -20638,6 +20789,7 @@ mod tests {
             refresh_token: None,
             expires_at: 1_900_000_000,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
         };
         db.replace_mcp_oauth_token(&token).await.unwrap();
         let McpBrokerGrantState::Available(saved) =
@@ -20707,6 +20859,7 @@ mod tests {
             refresh_token: Some("synthetic-refresh".into()),
             expires_at: 1_900_000_000,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
         };
         db.replace_mcp_oauth_token(&token).await.unwrap();
         // Reading an excluded credential from a matching row fails the query.
@@ -20714,6 +20867,7 @@ mod tests {
             "ALTER TABLE mcp_oauth_tokens RENAME TO stored_tokens;
              CREATE VIEW mcp_oauth_tokens AS
              SELECT server_name, grant_id, resource_uri, scopes, expires_at, access_token,
+                    gmail_desktop_binding,
                     json_extract('malformed ' || refresh_token, '$') AS refresh_token
              FROM stored_tokens;",
         )
@@ -20727,7 +20881,7 @@ mod tests {
         sqlx::raw_sql(
             "DROP VIEW mcp_oauth_tokens;
              CREATE VIEW mcp_oauth_tokens AS
-             SELECT server_name, grant_id, resource_uri, scopes, expires_at,
+             SELECT server_name, grant_id, resource_uri, scopes, expires_at, gmail_desktop_binding,
                     json_extract('malformed ' || access_token, '$') AS access_token,
                     json_extract('malformed ' || refresh_token, '$') AS refresh_token
              FROM stored_tokens;",
@@ -21065,6 +21219,7 @@ mod tests {
             refresh_token: Some("refresh-secret".into()),
             expires_at: 1,
             loopback_registration_id: None,
+            gmail_desktop_binding: None,
         })
         .await
         .unwrap();

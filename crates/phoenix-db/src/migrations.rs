@@ -1211,6 +1211,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_unowned_publication",
         sql: include_str!("migrations/project_unowned_publication.sql"),
     },
+    Migration {
+        version: 226,
+        name: "gmail_desktop_grant_binding",
+        sql: include_str!("migrations/gmail_desktop_grant_binding.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17800,6 +17805,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (226, "gmail_desktop_grant_binding"),
         (225, "project_unowned_publication"),
         (224, "project_unowned_preparation"),
         (223, "project_workspace_parent_authority"),
@@ -23979,6 +23985,7 @@ pub(crate) mod tests {
                 refresh_token: Some("legacy-refresh".into()),
                 expires_at: 1_900_000_000,
                 loopback_registration_id: None,
+                gmail_desktop_binding: None,
             },
             McpOAuthTokenWrite {
                 refresh_target: None,
@@ -23989,6 +23996,7 @@ pub(crate) mod tests {
                 refresh_token: None,
                 expires_at: 1_900_000_001,
                 loopback_registration_id: Some(registration.id),
+                gmail_desktop_binding: None,
             },
         ];
         for token in &tokens {

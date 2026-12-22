@@ -910,3 +910,74 @@ without rolling back. Replacement SHALL NOT replay an old tool operation or
 claim to recall work already dispatched upstream. New ordinary calls may use
 the new login after publication; pins and retained selections for the old grant
 SHALL NOT authorize use of the replacement.
+
+---
+
+### REQ-MCP-023: Opt-In Google Gmail Desktop OAuth Client
+
+WHERE a native `config.toml` HTTP server entry has `[mcp_servers.<slot>.oauth]` with
+`requireSignIn = true`, an explicit `clientId`, and `gmailDesktop = true`, THE
+SYSTEM SHALL use the narrowly qualified Gmail Desktop authorization path. The
+configuration key is `gmailDesktop` in Phoenix's native TOML `mcp_servers`
+table; this option SHALL NOT be inferred from the endpoint, client ID, server
+name, or presence of the sidecar.
+
+The path SHALL accept only the exact resource
+`https://gmailmcp.googleapis.com/mcp/v1`, the exact issuer
+`https://accounts.google.com`, and the exact token endpoint
+`https://oauth2.googleapis.com/token`. It SHALL NOT follow redirects, substitute
+endpoints, or fall back to discovery or dynamic client registration. The
+existing OAuth authorization-code flow, PKCE, and first-sign-in remain in force.
+This Desktop path SHALL require an explicit loopback callback (`callbackUrl`
+or `callbackPort`); it SHALL NOT substitute the deployment's default callback
+for an omitted or invalid one.
+
+Desktop consent SHALL require and request only an explicit nonempty `oauth.scopes`
+set. It SHALL NOT add scopes from discovery, challenges, or previous grants.
+A new, refreshed, or restored Desktop grant SHALL contain the configured required
+scopes and no scopes outside that set. If an initial response omits `scope`, the
+requested set applies; if a refresh response omits it, the previous granted set
+applies. Desktop code exchange and refresh responses SHALL specify a positive
+integer `expires_in` that yields a representable expiration time. If a Desktop
+response contains `refresh_token`, it SHALL be a nonblank string. An initial
+grant that omits `refresh_token` permits access only until expiry, after which
+recovery requires explicit sign-in. A refresh that omits `refresh_token` retains
+the previous refresh token.
+
+When and only when this opt-in is present, THE SYSTEM SHALL read the fixed sibling
+file `gmail-desktop-client.json` beside the resolved protected user `config.toml`.
+The config location SHALL use the runtime's native user-config resolver: use
+an absolute `XDG_CONFIG_HOME`, use the user's home configuration root if it is
+unset or empty, and reject a nonempty relative value. The file SHALL be a JSON object
+with exactly one `installed` object and exactly one `client_id` and
+`client_secret` in that object. The installed `client_id` SHALL exactly equal
+the configured `oauth.clientId`. The system SHALL NOT accept inline secrets,
+environment-variable secrets, or operator-selected sidecar paths for this opt-in.
+Without the opt-in, Phoenix SHALL NOT read the sidecar.
+
+The config and sidecar SHALL be singly linked regular files owned by the
+effective user with mode `0600` or `0400`, with no symbolic-link path component
+or unsafe ancestry. Each ancestor directory SHALL be root- or effective-user-owned
+and not writable by group or other. On macOS both files SHALL have no extended ACL
+and every ancestor's ACL SHALL be assessable. An ancestor ACL may allow or deny directory
+list, search, attribute/security reads, and synchronization, and may deny delete.
+No other rights or inheritance/propagation flags are accepted. A missing,
+malformed, mismatched, or unsafe sidecar
+SHALL fail this opt-in path and SHALL NOT trigger a weaker credential source or
+OAuth flow.
+
+A persisted nonsecret binding for a grant from this path SHALL identify the
+native slot's current config and the sidecar file revision used for authorization.
+A grant is eligible for this path only while that recorded binding matches the
+configuration and file revision observed for the attempt. This requirement does
+not specify detection while Phoenix is stopped. Gmail Desktop grants SHALL NOT
+be eligible for the local MCP broker, Ember's native-user OAuth reference, or
+ready legacy OAuth replacement (REQ-MCP-022).
+This opt-in SHALL NOT qualify or activate live tools by itself. Configurations
+without this opt-in retain the existing public-client and dynamic-registration
+behavior.
+
+**Rationale:** Gmail Desktop's installed-client secret is held in a dedicated,
+operator-owned local file, not in the portable MCP configuration or process
+environment. Fixed endpoints and exact opt-in prevent a special-purpose client
+from changing the trust behavior of other MCP servers.

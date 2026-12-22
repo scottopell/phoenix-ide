@@ -819,6 +819,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let mcp_manager = Arc::new(crate::tools::mcp::McpClientManager::new());
     mcp_manager.set_oauth_store(Arc::new(mcp_oauth_store::DbOAuthStore::new(db.clone())));
     if let Ok(path) = runtime_env.user_config_path() {
+        mcp_manager.set_gmail_desktop_config_path(path.clone());
         let trust = coordinator_extensions::PathTrust::production();
         mcp_manager.set_native_oauth_config_reader(Arc::new(move || {
             let root = trust.resolve_dir(path.parent()?).ok()?;

@@ -51,6 +51,7 @@ fn token_write(record: &OAuthTokenWrite) -> McpOAuthTokenWrite {
         server_name: record.server_name.clone(),
         refresh_target: record.refresh_target.clone(),
         loopback_registration_id: record.loopback_registration_id,
+        gmail_desktop_binding: record.gmail_desktop_binding,
         resource_uri: record.resource.clone(),
         scopes: record.scopes.join(" "),
         access_token: record.access_token.clone(),
@@ -129,6 +130,7 @@ impl OAuthStore for DbOAuthStore {
                 server_name: row.token.server_name,
                 refresh_target: row.token.refresh_target,
                 loopback_registration_id: row.token.loopback_registration_id,
+                gmail_desktop_binding: row.token.gmail_desktop_binding,
                 resource: row.token.resource_uri,
                 scopes: row
                     .token
