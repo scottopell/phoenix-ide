@@ -1141,12 +1141,12 @@ fn canonical_pr_context_worktree(worktree: &Path) -> Result<std::path::PathBuf, 
     let canonical = std::fs::canonicalize(worktree).map_err(|error| {
         PrMonitorError::BadRequest(format!("Conversation worktree cannot be resolved: {error}"))
     })?;
-    let prefix = run_git(&canonical, &["rev-parse", "--show-prefix"]).map_err(|_| {
+    let inside = run_git(&canonical, &["rev-parse", "--is-inside-work-tree"]).map_err(|_| {
         PrMonitorError::BadRequest("Conversation worktree is not a git repository".to_string())
     })?;
-    if !prefix.is_empty() {
+    if inside != "true" {
         return Err(PrMonitorError::BadRequest(
-            "Conversation worktree is not the root of its git repository".to_string(),
+            "Conversation worktree is not inside a git worktree".to_string(),
         ));
     }
     Ok(canonical)
@@ -3575,6 +3575,18 @@ mod tests {
             .expect("expected an error")
             .to_string()
             .contains("tracked by Git"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_supports_an_ignored_repository_subdirectory() {
+        let temp = fixture_repo();
+        let subdir = temp.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        std::fs::write(subdir.join(".gitignore"), ".phoenix/pr-context/\n").unwrap();
+        let relative = ".phoenix/pr-context/pr-subdir.json";
+        create_pr_context_artifact_secure(&subdir, relative, b"complete").unwrap();
+        assert_eq!(std::fs::read(subdir.join(relative)).unwrap(), b"complete");
     }
 
     #[cfg(unix)]
