@@ -9357,22 +9357,23 @@ async fn mcp_oauth_callback(State(state): State<AppState>, uri: axum::http::Uri)
             }
         }
         (None, Some(error)) if !error.is_empty() => {
-            if state
+            match state
                 .mcp_manager
-                .fail_oauth_authorization(state_nonce)
+                .fail_oauth_authorization(state_nonce, params.iss.as_deref())
                 .await
-                .is_some()
             {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    mcp_oauth_callback_page(
-                        "Authorization failed",
-                        "The authorization server denied sign-in or reported an error.",
-                    ),
-                )
-                    .into_response();
+                Ok(()) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        mcp_oauth_callback_page(
+                            "Authorization failed",
+                            "The authorization server denied sign-in or reported an error.",
+                        ),
+                    )
+                        .into_response();
+                }
+                Err(error) => error,
             }
-            phoenix_mcp::OAuthCallbackError::StateMismatch
         }
         _ => return malformed_mcp_oauth_callback(),
     };

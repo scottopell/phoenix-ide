@@ -6644,7 +6644,7 @@ pub(crate) mod tests {
             .unwrap();
         let first = query_params(&pending_auth_url(&manager).await.unwrap());
         manager
-            .fail_oauth_authorization(&first["state"])
+            .fail_oauth_authorization(&first["state"], Some(&server.base()))
             .await
             .unwrap();
         manager
@@ -6742,7 +6742,7 @@ pub(crate) mod tests {
             .split_whitespace()
             .any(|scope| scope == "mcp.read"));
         manager
-            .fail_oauth_authorization(&params["state"])
+            .fail_oauth_authorization(&params["state"], Some(&server.base()))
             .await
             .unwrap();
         manager
@@ -7202,7 +7202,7 @@ pub(crate) mod tests {
         let old_url = pending_auth_url(&manager).await.unwrap();
         let old = query_params(&old_url);
         manager
-            .fail_oauth_authorization(&old["state"])
+            .fail_oauth_authorization(&old["state"], Some(&server.base()))
             .await
             .unwrap();
         assert!(matches!(
@@ -7239,6 +7239,12 @@ pub(crate) mod tests {
         assert_eq!(
             manager
                 .complete_oauth_authorization(&old["state"], "old", Some(&server.base()))
+                .await,
+            Err(crate::OAuthCallbackError::StateMismatch)
+        );
+        assert_eq!(
+            manager
+                .fail_oauth_authorization(&old["state"], Some(&server.base()))
                 .await,
             Err(crate::OAuthCallbackError::StateMismatch)
         );
@@ -7587,10 +7593,31 @@ pub(crate) mod tests {
             .expect_err("missing iss must be rejected");
         assert_eq!(err, crate::OAuthCallbackError::MissingIssuer);
 
+        for (issuer, expected) in [
+            (
+                Some("https://other-issuer.example"),
+                crate::OAuthCallbackError::IssuerMismatch,
+            ),
+            (None, crate::OAuthCallbackError::MissingIssuer),
+        ] {
+            assert_eq!(
+                manager.fail_oauth_authorization(&state, issuer).await,
+                Err(expected)
+            );
+            assert_eq!(
+                pending_auth_url(&manager).await.as_deref(),
+                Some(auth_url.as_str())
+            );
+        }
+
         // No code ever reached the token endpoint, and the flow is intact for
         // a correct callback.
         assert!(server.recorded_for_path("/token").is_empty());
-        assert!(pending_auth_url(&manager).await.is_some());
+        manager
+            .fail_oauth_authorization(&state, Some(&server.base()))
+            .await
+            .expect("matching issuer may resolve a provider denial");
+        assert!(pending_auth_url(&manager).await.is_none());
     }
 
     #[tokio::test]
