@@ -2579,6 +2579,7 @@ mod epoch_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn ready_replacement_owns_the_commit_against_queued_recovery_and_replay() {
         let (mut old, stopped) = retry_shutdown_server(0);
         old.config = http_config();
