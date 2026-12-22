@@ -131,9 +131,10 @@ Confirm, then select **Continue to** the provider shown on the server’s row.
 Use the intended account: Phoenix cannot tell whether it is the same one. For
 a loopback callback, use a browser on the computer running Phoenix. Connection
 health and sign-in progress are separate: the old connection can keep working
-while the new sign-in is pending. **Check sign-in status** checks the same request;
-it does not open consent or start another one. If the current tab has no link,
-finish in the original tab if it still has the link or is already at the provider.
+while the new sign-in is pending. **Check sign-in status** does not open consent
+or start another request. If the provider tab didn’t open, **Reopen** uses the
+same link while it is still current. If this tab has no link, finish in the
+original tab if it still has the link or is already at the provider.
 Otherwise let the request expire (about 25 minutes) and try again when **Sign in
 again** returns. The callback page reports whether authorization completed;
 **Connected** alone does not confirm it. Phoenix does not remove the old login if you

@@ -84,10 +84,11 @@ type SignInStatus =
   | { kind: 'current'; canStart: boolean; attemptId: string | undefined; requestedAt: number }
   | { kind: 'checking' | 'stale'; attemptId: string | undefined };
 
-function McpReauthorization({ name, status, refreshStatus }: {
+function McpReauthorization({ name, status, refreshStatus, showError }: {
   name: string;
   status: SignInStatus;
   refreshStatus: () => void;
+  showError: McpStatusPanelProps['showError'];
 }) {
   const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
   const receipt = state.kind === 'link' ? state.attemptId : undefined;
@@ -116,7 +117,8 @@ function McpReauthorization({ name, status, refreshStatus }: {
     try {
       const result = await api.reauthorizeMcpServer(name);
       if ('error' in result) {
-        setState({ kind: 'failed', message: 'The provider’s sign-in link already specifies access scopes. Phoenix didn’t replace your login.' });
+        setState({ kind: 'failed', message: 'Sign-in couldn’t start. Phoenix didn’t replace your login.' });
+        showError(`Couldn’t start sign-in for ${name}: the provider’s link already specifies access scopes.`, 8000);
         return;
       }
       const link = oauthLink(result.authorization_url);
@@ -124,7 +126,8 @@ function McpReauthorization({ name, status, refreshStatus }: {
       setState({ kind: 'link', link, attemptId: result.attempt_id, receivedAt: performance.now(), opened: false });
       refreshStatus();
     } catch {
-      setState({ kind: 'failed', message: 'Couldn’t get a sign-in link. Check whether a sign-in is already pending.' });
+      setState({ kind: 'failed', message: 'Check whether a sign-in is already pending.' });
+      showError(`Couldn’t get a sign-in link for ${name}.`, 5000);
       refreshStatus();
     }
   }
@@ -139,7 +142,7 @@ function McpReauthorization({ name, status, refreshStatus }: {
     message = 'Starting sign-in…';
   } else if (confirmed) {
     message = state.opened ? `Finish in the ${state.link.provider} tab, then return here.` : 'Finish signing in with the intended account.';
-    action = state.opened ? 'check' : 'continue';
+    action = 'continue';
   } else if (state.kind === 'link') {
     if (status.kind === 'stale') {
       message = 'Couldn’t check this sign-in. Check status to recover the link.';
@@ -169,15 +172,15 @@ function McpReauthorization({ name, status, refreshStatus }: {
       {message && <div role="status" className="mcp-reauthorize-message">{message}</div>}
       {action === 'continue' && state.kind === 'link' && (
         <>
-          <a href={state.link.href} target="_blank" rel="noopener noreferrer" className="btn-primary"
+          <a href={state.link.href} target="_blank" rel="noopener noreferrer" className={state.opened ? 'btn-secondary' : 'btn-primary'}
             onClick={() => setState({ ...state, opened: true })}
-            aria-label={`Continue to ${state.link.provider} for ${name} (opens in a new tab)`}>
-            Continue to {state.link.provider} &rarr;
+            aria-label={`${state.opened ? 'Reopen' : 'Continue to'} ${state.link.provider} for ${name} (opens in a new tab)`}>
+            {state.opened ? 'Reopen' : 'Continue to'} {state.link.provider} &rarr;
           </a>
           {state.link.loopback && <OAuthLoopbackWarning />}
         </>
       )}
-      {action === 'check' && <button type="button" className="btn-secondary" onClick={() => {
+      {(action === 'check' || (confirmed && state.opened)) && <button type="button" className="btn-secondary" onClick={() => {
         if (state.kind === 'failed' && canStart) setState({ kind: 'idle' });
         refreshStatus();
       }}>Check sign-in status</button>}
@@ -419,7 +422,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                 </span>
               </button>
               {management && !readOnly && server.enabled && server.state === 'ready' && (
-                <McpReauthorization name={server.name} refreshStatus={checkReauthorization}
+                <McpReauthorization name={server.name} refreshStatus={checkReauthorization} showError={showError}
                   status={!reloading && status.kind === 'current'
                     ? { kind: 'current', canStart: server.can_reauthorize === true, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
                     : { kind: status.kind === 'stale' ? 'stale' : 'checking', attemptId: server.ready_reauthorization_attempt_id }} />

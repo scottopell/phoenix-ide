@@ -337,7 +337,7 @@
   overflow-wrap: anywhere;
 }
 
-.mcp-reauthorize .btn-primary {
+.mcp-reauthorize a {
   max-width: 100%;
   text-decoration: none;
   white-space: normal;

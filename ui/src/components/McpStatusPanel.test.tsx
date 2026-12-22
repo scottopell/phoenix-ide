@@ -381,7 +381,14 @@ describe('ready MCP reauthorization', () => {
     link.addEventListener('click', event => event.preventDefault(), { once: true });
     fireEvent.click(link);
     expect(screen.getByText('Finish in the provider.example tab, then return here.')).toBeVisible();
-    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    const reopen = { name: /Reopen provider\.example for healthy/ };
+    expect(screen.getByRole('link', reopen)).toHaveAttribute('href', url);
+    getMcpStatus.mockRejectedValueOnce(new Error('status unavailable'));
+    fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
+    expect(await screen.findByText(/Couldn’t check this sign-in/)).toBeVisible();
+    expect(screen.queryByRole('link', reopen)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
+    expect(await screen.findByRole('link', reopen)).toHaveAttribute('href', url);
     getMcpStatus.mockResolvedValue([eligible]);
     fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
     expect(await screen.findByText('Sign-in ended without replacing the current login.')).toBeVisible();
@@ -454,9 +461,11 @@ describe('ready MCP reauthorization', () => {
   it('explains a provider scope conflict without opening a consent link', async () => {
     vi.stubGlobal('confirm', vi.fn(() => true));
     fetchStub.mockResolvedValueOnce(Response.json({ error: 'provider_scope_conflict' }, { status: 409 }));
-    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    const showError = vi.fn();
+    render(<McpStatusPanel management showToast={vi.fn()} showError={showError} />);
     fireEvent.click(await screen.findByRole('button', start));
-    expect(await screen.findByText(/The provider’s sign-in link already specifies access scopes/)).toBeVisible();
+    expect(await screen.findByText(/Phoenix didn’t replace your login/)).toBeVisible();
+    expect(showError).toHaveBeenCalledWith(expect.stringMatching(/healthy.*provider’s link already specifies access scopes/), 8000);
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
   });
 
@@ -467,9 +476,11 @@ describe('ready MCP reauthorization', () => {
   ])('withholds a malformed provider link (%s)', async (_description, authorizationUrl) => {
     vi.stubGlobal('confirm', vi.fn(() => true));
     fetchStub.mockImplementationOnce(async () => Response.json({ authorization_url: authorizationUrl, attempt_id: attemptId }));
-    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    const showError = vi.fn();
+    render(<McpStatusPanel management showToast={vi.fn()} showError={showError} />);
     fireEvent.click(await screen.findByRole('button', start));
-    expect(await screen.findByText(/Couldn’t get a sign-in link/)).toBeVisible();
+    expect(await screen.findByText(/Check whether a sign-in is already pending/)).toBeVisible();
+    expect(showError).toHaveBeenCalledWith('Couldn’t get a sign-in link for healthy.', 5000);
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
   });
 });
