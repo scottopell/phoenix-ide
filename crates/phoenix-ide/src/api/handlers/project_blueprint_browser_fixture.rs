@@ -97,6 +97,7 @@ impl phoenix_llm::LlmService for ProjectQualificationLlm {
 #[derive(Debug, Default)]
 struct PrivateBrowserLlm {
     objectives: std::sync::Mutex<Vec<String>>,
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -105,11 +106,12 @@ impl phoenix_llm::LlmService for PrivateBrowserLlm {
         &self,
         request: &phoenix_llm::LlmRequest,
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        use phoenix_core::domain::llm_types::{ContentBlock, MessageRole};
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert!(
             request.tool_availability.declarations().is_empty(),
             "private Project runtime exposed tools"
         );
-        use phoenix_core::domain::llm_types::{ContentBlock, MessageRole};
         {
             let mut objectives = self.objectives.lock().unwrap();
             objectives.extend(
@@ -587,13 +589,16 @@ async fn accept_member(
     Box::pin(accept_member_owned(state, id, input, None)).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn accept_member_owned(
     state: AppState,
     id: String,
     input: MemberInput,
-    _runtime_started: Option<&std::sync::atomic::AtomicBool>,
+    runtime_started: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), FixtureError> {
     use phoenix_db::{ProductCreationAcceptOutcome, ProductCreationIntent, ProductCreationOrigin};
+    #[cfg(not(target_os = "linux"))]
+    let _ = runtime_started;
     if let Some(objective) = &input.objective {
         if !cfg!(target_os = "linux")
             || objective.trim().is_empty()
@@ -687,7 +692,7 @@ async fn accept_member_owned(
                     &state,
                     &id,
                     &input.request_id,
-                    _runtime_started,
+                    runtime_started,
                 ))
                 .await?;
             }
@@ -4100,6 +4105,8 @@ async fn project_blueprint_real_browser() {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"{\"phase\":\"ready\"}\n").await.unwrap();
     #[cfg(target_os = "linux")]
+    let reopened_provider = std::sync::Arc::new(PrivateBrowserLlm::default());
+    #[cfg(target_os = "linux")]
     let (db, state, shutdown, server, edit_tasks, direct_marker) = {
         let mut line = String::new();
         let n = phoenix_time::timer::timeout(
@@ -4249,7 +4256,7 @@ async fn project_blueprint_real_browser() {
         );
         let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
             db.clone(),
-            std::sync::Arc::new(PrivateBrowserLlm::default()),
+            reopened_provider.clone(),
         );
         crate::api::federation::gate::enable_test_federation(&mut state);
         let edit_tasks = EditTasks::default();
@@ -4299,6 +4306,14 @@ async fn project_blueprint_real_browser() {
     completion.expect("browser completion timed out").unwrap();
     let status = status.expect("browser did not exit").unwrap();
     assert!(status.success(), "browser failed: {status}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        reopened_provider
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "settled replay must not invoke the reopened provider"
+    );
     let receipt: serde_json::Value = serde_json::from_str(&result).expect("browser receipt");
     #[cfg(target_os = "linux")]
     for (marker_key, receipt_key) in [
