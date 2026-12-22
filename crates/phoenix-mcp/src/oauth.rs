@@ -1518,7 +1518,18 @@ fn gmail_desktop_token_endpoint() -> String {
 #[cfg(test)]
 fn gmail_desktop_token_endpoint() -> String {
     GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
-        .try_with(Clone::clone)
+        .try_with(|endpoint| {
+            let url = reqwest::Url::parse(endpoint).expect("valid synthetic token endpoint");
+            assert!(
+                url.scheme() == "http"
+                    && url
+                        .host_str()
+                        .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+                        .is_some_and(|ip| ip.is_loopback()),
+                "synthetic token endpoint must use numeric IPv4 loopback"
+            );
+            endpoint.clone()
+        })
         .expect("Gmail Desktop token tests must provide a synthetic endpoint")
 }
 
@@ -1596,11 +1607,8 @@ fn desktop_metadata_mismatch() -> OAuthRequestError {
 }
 
 pub(super) fn gmail_desktop_token_client() -> Result<reqwest::Client, OAuthRequestError> {
-    reqwest::Client::builder()
+    super::gmail_desktop::http_client_builder()
         .timeout(OAUTH_HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .retry(reqwest::retry::never())
         .build()
         .map_err(|_| OAuthRequestError::Permanent("could not initialize OAuth HTTP client".into()))
 }

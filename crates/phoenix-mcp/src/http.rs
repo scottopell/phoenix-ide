@@ -193,13 +193,12 @@ impl HttpTransport {
             .build()
             .map_err(|e| format!("MCP server '{name}': failed to build HTTP client: {e}"))?;
 
-        let exact_endpoint_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
         let exact_endpoint_client = if matches!(bearer_policy, BearerPolicy::GmailDesktop(_)) {
-            exact_endpoint_client.no_proxy()
+            crate::gmail_desktop::http_client_builder()
         } else {
-            exact_endpoint_client
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
         };
         let exact_endpoint_client = exact_endpoint_client.build().map_err(|e| {
             format!("MCP server '{name}': failed to build exact-endpoint HTTP client: {e}")
@@ -2115,9 +2114,12 @@ pub(crate) mod tests {
                 Err(TransportError::Unauthorized { .. })
             ));
             assert!(stream.open(None).await.is_err());
+            let mut retiring = connect(&url).unwrap();
+            retiring.url.clone_from(&server.url);
+            *retiring.session_id.lock().unwrap() = Some("still-local".into());
+            retiring.shutdown().await.unwrap();
+            assert_eq!(server.recorded().len(), 3);
         }
-        *transport.session_id.lock().unwrap() = Some("still-local".into());
-        transport.shutdown().await.unwrap();
         assert_eq!(
             server.recorded().len(),
             3,

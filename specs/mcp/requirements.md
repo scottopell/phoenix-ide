@@ -929,7 +929,9 @@ The path SHALL accept only the exact resource
 endpoints, or fall back to discovery or dynamic client registration. The
 existing OAuth authorization-code flow, PKCE, first-sign-in, scope construction,
 and explicit loopback callback validation and use SHALL otherwise remain in
-force; an invalid callback SHALL fail rather than be replaced.
+force. This Desktop path SHALL require an explicit loopback callback (`callbackUrl`
+or `callbackPort`); it SHALL NOT substitute the deployment's default callback
+for an omitted or invalid one.
 
 When and only when this opt-in is present, THE SYSTEM SHALL read the fixed sibling
 file `gmail-desktop-client.json` beside the resolved protected user `config.toml`.

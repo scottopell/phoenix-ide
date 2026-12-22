@@ -157,11 +157,30 @@ fn empty_or_invalid_opt_in_never_admits_the_desktop_credential() {
             .is_none()
     );
 
+    let port_only = CONFIG_TEXT.replace(
+        "callbackUrl = \"http://127.0.0.1:43123/oauth/callback\"",
+        "callbackPort = 43123",
+    );
+    std::fs::write(&config_path, &port_only).unwrap();
+    let port_config = McpClientManager::parse_native_mcp_config(&port_only, &config_path)
+        .unwrap()
+        .remove("gmail")
+        .unwrap();
+    let (_, callback, _) = crate::configured_gmail_desktop(&port_config).unwrap();
+    assert_eq!(callback.0, "http://localhost:43123/callback");
+    assert!(
+        crate::read_gmail_desktop(&config_path, "gmail", &port_config)
+            .unwrap()
+            .is_some()
+    );
+
     for invalid in [
         CONFIG_TEXT.replace(
             "callbackUrl = \"http://127.0.0.1:43123/oauth/callback\"\n",
             "",
         ),
+        port_only.replace("callbackPort = 43123", "callbackPort = 0"),
+        CONFIG_TEXT.replace("http://127.0.0.1:43123", "https://not-loopback.invalid"),
         CONFIG_TEXT.replace(
             "url = \"https://gmailmcp.googleapis.com/mcp/v1\"",
             "url = \"https://other.example/mcp\"",
@@ -177,22 +196,56 @@ fn empty_or_invalid_opt_in_never_admits_the_desktop_credential() {
 
 #[tokio::test]
 async fn native_loader_admits_the_binding_but_actor_reload_cannot() {
-    let (_dir, config_path, config) = fixture();
+    let (dir, config_path, _) = fixture();
     let manager = McpClientManager::new();
-    manager.set_gmail_desktop_config_path(config_path);
-    let mut native = std::collections::HashMap::from([("gmail".into(), config)]);
+    manager.set_gmail_desktop_config_path(config_path.clone());
+    manager.set_native_oauth_config_reader(Arc::new(|| None));
+    assert!(manager.read_trusted_native_config().is_none());
+
+    let import = dir.path().join("import.json");
+    std::fs::write(
+        &import,
+        serde_json::json!({"mcpServers": {
+            "gmail": {"type": "http", "url": "http://127.0.0.1:1/unused"},
+            "imported": {"type": "http", "url": RESOURCE, "oauth": {
+                "gmailDesktop": true,
+                "requireSignIn": true,
+                "clientId": "imported-client",
+                "callbackPort": 43123
+            }}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let fallback: std::collections::HashMap<_, _> =
+        McpClientManager::read_config_sources(&config_path, std::slice::from_ref(&import))
+            .unwrap()
+            .into_iter()
+            .collect();
     assert_eq!(
-        gmail_desktop_mode(&native["gmail"]),
+        gmail_desktop_mode(&fallback["gmail"]),
         GmailDesktopMode::Unavailable
     );
-    manager.bind_native_gmail_desktop(&mut native);
+    assert!(!fallback.contains_key("imported"));
+
+    manager.set_native_oauth_config_reader(Arc::new(move || {
+        McpClientManager::read_native_mcp_config(&config_path).ok()
+    }));
+    let native = manager.read_trusted_native_config().unwrap();
+    let mut native_slots = native.keys().cloned().collect();
+    let merged: std::collections::HashMap<_, _> =
+        McpClientManager::merge_config_sources(native, &[import], &mut native_slots)
+            .into_iter()
+            .collect();
     assert!(matches!(
-        gmail_desktop_mode(&native["gmail"]),
+        gmail_desktop_mode(&merged["gmail"]),
         GmailDesktopMode::Bound(_)
     ));
+    assert!(!merged.contains_key("imported"));
+    assert!(!native_slots.contains("gmail"));
 
     let result = manager
-        .reload_with_configs(native.into_iter().collect())
+        .reload_with_configs(vec![("gmail".into(), merged["gmail"].clone())])
         .await;
     assert_eq!(result.added, ["gmail"]);
     let config = manager.connected_config("gmail").await.unwrap();
@@ -332,8 +385,7 @@ async fn exercise_callback(remove_before_reply: bool) {
     let manager = Arc::new(McpClientManager::new());
     manager.set_gmail_desktop_config_path(config_path.clone());
     let store = manager.oauth.store();
-    // A connecting actor accepts a current callback snapshot, but refuses the
-    // recovery transition, so this test never starts a real resource request.
+    // Keep the callback owner current without transitioning into a new connection.
     let actor = SupervisorHandle::connecting(config.clone());
     manager
         .servers

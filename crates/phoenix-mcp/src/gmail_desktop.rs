@@ -13,6 +13,29 @@ pub(super) const ADVERTISED_AUTHORIZATION_SERVER: &str = "https://accounts.googl
 pub(super) const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 pub(super) const AUTHORIZATION_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 
+pub(super) fn http_client_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    #[cfg(test)]
+    let builder = builder.dns_resolver(std::sync::Arc::new(NoTestDns));
+    builder
+}
+
+// The pinned Google hosts cannot resolve in unit tests. Numeric loopback fixtures do not need DNS.
+#[cfg(test)]
+struct NoTestDns;
+
+#[cfg(test)]
+impl reqwest::dns::Resolve for NoTestDns {
+    fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async {
+            Err(std::io::Error::other("Gmail Desktop unit tests do not use DNS").into())
+        })
+    }
+}
+
 const CONFIG_NAME: &[u8] = b"config.toml";
 const CLIENT_NAME: &[u8] = b"gmail-desktop-client.json";
 const MAX_CONFIG: usize = 1024 * 1024;

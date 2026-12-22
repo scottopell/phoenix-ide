@@ -36,7 +36,7 @@ This is a public-client flow, not client-secret support or evidence of compatibi
 
 ### Google Gmail Desktop client
 
-Native Phoenix TOML can opt in with `[mcp_servers.<slot>.oauth]`, `gmailDesktop = true`, `requireSignIn = true`, an explicit Desktop `clientId`, and a loopback `callbackUrl`. This selects only `https://gmailmcp.googleapis.com/mcp/v1`, the Google Accounts issuer and authorization endpoint, and `https://oauth2.googleapis.com/token`. Phoenix does not follow redirects, substitute endpoints, or fall back to DCR for this mode. Existing PKCE, first-sign-in, and scope rules remain in force. This does not establish live interoperability.
+Native Phoenix TOML can opt in with `[mcp_servers.<slot>.oauth]`, `gmailDesktop = true`, `requireSignIn = true`, an explicit Desktop `clientId`, and either a loopback `callbackUrl` or `callbackPort`. This selects only `https://gmailmcp.googleapis.com/mcp/v1`, the Google Accounts issuer and authorization endpoint, and `https://oauth2.googleapis.com/token`. Phoenix does not follow redirects, substitute endpoints, or fall back to DCR for this mode. Existing PKCE, first-sign-in, and scope rules remain in force. This does not establish live interoperability.
 
 Local configuration shape (placeholders only; this does not authorize a real account):
 

@@ -18,7 +18,7 @@ The native TOML source is named `mcp_servers` (ADR-375), while existing JSON sou
 
 ## Decision
 
-A native `[mcp_servers.<slot>.oauth]` table may opt in with `gmailDesktop = true` only when the same table has `requireSignIn = true` and an explicit `clientId`. No other source, endpoint, server name, or discovered identity implies opt-in. The opt-in selects exactly resource `https://gmailmcp.googleapis.com/mcp/v1`, issuer `https://accounts.google.com`, and token endpoint `https://oauth2.googleapis.com/token`. The selected endpoints are exact: no redirects, alternate endpoint, discovery fallback, or DCR fallback is permitted.
+A native `[mcp_servers.<slot>.oauth]` table may opt in with `gmailDesktop = true` only when the same table has `requireSignIn = true`, an explicit `clientId`, and a valid explicit loopback `callbackUrl` or `callbackPort`. No other source, endpoint, server name, or discovered identity implies opt-in. The opt-in selects exactly resource `https://gmailmcp.googleapis.com/mcp/v1`, issuer `https://accounts.google.com`, and token endpoint `https://oauth2.googleapis.com/token`. The selected endpoints are exact: no redirects, alternate endpoint, discovery fallback, or DCR fallback is permitted.
 
 The secret source is exactly `gmail-desktop-client.json`, a sibling of the resolved protected user `config.toml`. Use the native user-config resolver: an absolute `XDG_CONFIG_HOME`, the user's home configuration root when unset or empty, and rejection of a nonempty relative value. Read the sidecar only for the explicit opt-in. Its JSON must contain an `installed` object with `client_id` and `client_secret`, and `installed.client_id` must exactly match `oauth.clientId`. No inline secret, environment secret, or configurable path is accepted.
 

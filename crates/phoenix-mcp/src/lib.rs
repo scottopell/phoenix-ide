@@ -6331,13 +6331,15 @@ impl McpClientManager {
     /// Panics if the native OAuth config-reader lock is poisoned.
     pub async fn reload(&self) -> Result<McpReloadResult, String> {
         let _serial = self.reload_serial.lock().await;
-        let reader = self.native_oauth_config_reader.read().unwrap().clone();
-        let mut trusted = reader.and_then(|read| read());
-        if let Some(native) = trusted.as_mut() {
-            self.bind_native_gmail_desktop(native);
-        }
-        let (configs, native_slots) = Self::read_all_configs(trusted)?;
+        let (configs, native_slots) = Self::read_all_configs(self.read_trusted_native_config())?;
         Ok(self.reload_from_actor_configs(configs, native_slots).await)
+    }
+
+    fn read_trusted_native_config(&self) -> Option<HashMap<String, McpServerConfig>> {
+        let reader = self.native_oauth_config_reader.read().unwrap().clone()?;
+        let mut native = reader()?;
+        self.bind_native_gmail_desktop(&mut native);
+        Some(native)
     }
 
     fn bind_native_gmail_desktop(&self, native: &mut HashMap<String, McpServerConfig>) {
