@@ -4164,9 +4164,7 @@ async fn project_blueprint_real_browser() {
         std::sync::Arc::new(PrivateBrowserLlm::default()),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
-    let mut ungated_state = state.clone();
-    ungated_state.password = None;
-    let (production_router, inventory) = super::create_router_with_inventory(ungated_state);
+    let (production_router, inventory) = super::create_router_with_inventory(state.clone());
     for path in inventory.owner_layer.iter().chain(&inventory.peer_layer) {
         assert!(!path.starts_with("/api/test/projects"));
         assert!(!path.starts_with("/api/private/projects"));
