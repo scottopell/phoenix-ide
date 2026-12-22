@@ -874,8 +874,15 @@ tools, run calls or start a second authorization if validation fails.
 The callback SHALL use the fixed diagnostics in REQ-MCP-011, distinguishing a
 failed private handshake from a saved replacement whose connection is not ready.
 
-Settings SHALL stop offering the consent link when fresh status no longer
-reports its exact attempt ID, including when another attempt has replaced it.
+Before offering the consent link, Settings SHALL confirm its exact attempt ID
+with status requested after the start response. It SHALL stop offering the link
+if later status no longer reports that ID. A ready loopback attempt SHALL use
+the existing listener acceptance and completion grace in REQ-MCP-020.
+
+If protected-resource metadata cannot be discovered directly, the ready start
+MAY request only an `initialize` challenge from the exact configured endpoint,
+without credentials, session ID, redirects, or follow-up MCP operations. The
+challenge SHALL supply only the metadata location, not scopes.
 
 THE SYSTEM SHALL bind the temporary attempt to the exact trusted source and
 configuration, predecessor grant and serving supervisor incarnation and epoch.

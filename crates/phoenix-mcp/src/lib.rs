@@ -2595,6 +2595,24 @@ fn ordinary_oauth_scopes(
     scopes
 }
 
+async fn ready_resource_metadata_challenge(url: &str) -> Option<HashMap<String, String>> {
+    let response = oauth::pinned_oauth_http_client().ok()?.post(url)
+        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params(http::STREAMABLE_HTTP_VERSION, serde_json::json!({}))}))
+        .send().await.ok()?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    let challenge = response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)?
+        .to_str()
+        .ok()?;
+    // Only use the metadata link, never challenge scopes or a bearer.
+    let metadata = oauth::parse_bearer_challenge(challenge).remove("resource_metadata")?;
+    Some(HashMap::from([("resource_metadata".into(), metadata)]))
+}
+
 #[allow(clippy::too_many_lines)] // Authorization discovery and the matching flow record share one scope.
 async fn prepare_oauth_flow(
     oauth_rt: &OAuthRuntime,
@@ -2624,7 +2642,15 @@ async fn prepare_oauth_flow(
         .map(oauth::parse_bearer_challenge)
         .unwrap_or_default();
 
-    let prm = oauth::fetch_protected_resource_metadata(&client, url, &challenge).await?;
+    let prm = match oauth::fetch_protected_resource_metadata(&client, url, &challenge).await {
+        Err(error) if retained.is_some() => {
+            let Some(discovered) = ready_resource_metadata_challenge(url).await else {
+                return Err(error);
+            };
+            oauth::fetch_protected_resource_metadata(&client, url, &discovered).await?
+        }
+        result => result?,
+    };
     let bound = if let Some(id) = retained
         .as_ref()
         .and_then(|request| request.loopback_registration_id)

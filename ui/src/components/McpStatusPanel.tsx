@@ -78,10 +78,11 @@ type Reauthorization =
   | { kind: 'idle' | 'starting' }
   | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number };
 
-function McpReauthorization({ name, status, showError }: {
+function McpReauthorization({ name, status, showError, refreshStatus }: {
   name: string;
   status: { canStart: boolean; attemptId: string | undefined; requestedAt: number } | undefined;
   showError: McpStatusPanelProps['showError'];
+  refreshStatus: () => Promise<void>;
 }) {
   const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
 
@@ -93,7 +94,7 @@ function McpReauthorization({ name, status, showError }: {
 
   // An older read can report no attempt, but a different receipt is not ours.
   if (state.kind === 'link' && status && status.attemptId !== state.attemptId
-      && (status.attemptId !== undefined || status.requestedAt > state.receivedAt)) {
+      && (status.attemptId !== undefined || status.requestedAt >= state.receivedAt)) {
     setState({ kind: 'idle' });
   }
 
@@ -116,6 +117,7 @@ function McpReauthorization({ name, status, showError }: {
       const link = oauthLink(result.authorization_url);
       if (!link || typeof result.attempt_id !== 'string' || !result.attempt_id) throw new Error('Invalid MCP sign-in link');
       setState({ kind: 'link', link, attemptId: result.attempt_id, receivedAt: performance.now() });
+      void refreshStatus();
     } catch {
       setState({ kind: 'idle' });
       showError(`Could not start sign-in for ${name}. Refresh status and try again.`, 5000);
@@ -123,9 +125,11 @@ function McpReauthorization({ name, status, showError }: {
   }
 
   if (!status || (state.kind === 'idle' && !status.canStart)) return null;
+  const confirmed = state.kind === 'link' && status.attemptId === state.attemptId
+    && status.requestedAt >= state.receivedAt;
   return (
     <div className="mcp-reauthorize">
-      {state.kind === 'link' ? (
+      {confirmed ? (
         <>
           <a href={state.link.href} target="_blank" rel="noopener noreferrer" className="mcp-oauth-link"
             aria-label={`Continue to provider for ${name} (opens in a new tab)`}>
@@ -134,9 +138,9 @@ function McpReauthorization({ name, status, showError }: {
           {state.link.loopback && <OAuthLoopbackWarning />}
         </>
       ) : (
-        <button type="button" className="btn-secondary" disabled={state.kind === 'starting'} onClick={start}
-          aria-label={state.kind === 'starting' ? `Starting sign-in for ${name}` : `Sign in again to ${name}`}>
-          {state.kind === 'starting' ? 'Starting sign-in…' : 'Sign in again'}
+        <button type="button" className="btn-secondary" disabled={state.kind !== 'idle'} onClick={start}
+          aria-label={state.kind !== 'idle' ? `Starting sign-in for ${name}` : `Sign in again to ${name}`}>
+          {state.kind !== 'idle' ? 'Starting sign-in…' : 'Sign in again'}
         </button>
       )}
     </div>
@@ -190,6 +194,8 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
     const interval = setInterval(() => { void fetchStatus(); }, 3000);
     return () => clearInterval(interval);
   }, [fetchStatus, shouldPoll, reloading]);
+
+  const confirmReauthorization = useCallback(() => fetchStatus(true), [fetchStatus]);
 
   const handleRefresh = () => {
     setStatus(revalidateStatus);
@@ -370,7 +376,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                 </span>
               </button>
               {management && !readOnly && server.enabled && server.state === 'ready' && (
-                <McpReauthorization name={server.name} showError={showError}
+                <McpReauthorization name={server.name} showError={showError} refreshStatus={confirmReauthorization}
                   status={!reloading && status.kind === 'current'
                     ? { canStart: server.can_reauthorize === true, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
                     : undefined} />

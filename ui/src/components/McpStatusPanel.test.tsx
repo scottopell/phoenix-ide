@@ -238,7 +238,10 @@ describe('ready MCP reauthorization', () => {
 
   beforeEach(() => {
     getMcpStatus.mockResolvedValue([eligible]);
-    fetchStub.mockReset().mockImplementation(async () => Response.json({ authorization_url: url, attempt_id: attemptId }));
+    fetchStub.mockReset().mockImplementation(async () => {
+      getMcpStatus.mockResolvedValue([pending]);
+      return Response.json({ authorization_url: url, attempt_id: attemptId });
+    });
     vi.stubGlobal('fetch', fetchStub);
   });
 
@@ -288,7 +291,7 @@ describe('ready MCP reauthorization', () => {
     fireEvent.click(refresh);
     await screen.findByText('Connected · 1 tool');
     await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
-    const link = screen.getByRole('link', continueToProvider);
+    const link = await screen.findByRole('link', continueToProvider);
     expect(link).toHaveAttribute('href', url);
     expect(link).toHaveAttribute('target', '_blank');
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
@@ -321,25 +324,27 @@ describe('ready MCP reauthorization', () => {
     await screen.findByRole('link', continueToProvider);
     getMcpStatus.mockResolvedValue([latest]);
     fireEvent.click(refresh);
-    await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(4));
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
     expect(screen.getByText('Connected · 1 tool')).toBeVisible();
   });
 
-  it('does not treat a read begun before the POST finished as proof of completion', async () => {
+  it('does not offer consent until a status request after the POST confirms its receipt', async () => {
     vi.stubGlobal('confirm', vi.fn(() => true));
-    let finishRead!: (servers: McpServerStatus[]) => void;
     let finishStart!: (response: Response) => void;
+    let finishStatus!: (servers: McpServerStatus[]) => void;
     fetchStub.mockReturnValueOnce(new Promise(resolve => { finishStart = resolve; }));
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', start));
-    getMcpStatus.mockReturnValueOnce(new Promise(resolve => { finishRead = resolve; }));
+    getMcpStatus.mockResolvedValueOnce([pending]);
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await screen.findByText('Connected · 1 tool');
+    getMcpStatus.mockReturnValueOnce(new Promise(resolve => { finishStatus = resolve; }));
     await act(async () => finishStart(Response.json({ authorization_url: url, attempt_id: attemptId })));
-    await act(async () => finishRead([eligible]));
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    await act(async () => finishStatus([pending]));
     expect(screen.getByRole('link', continueToProvider)).toHaveAttribute('href', url);
-    expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
   });
 
   it('does not offer a delayed link once status identifies another attempt', async () => {

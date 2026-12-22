@@ -55,6 +55,8 @@ struct Provider {
     authorization_query: Mutex<String>,
     consents: AtomicUsize,
     incompatible_issuer_reads: AtomicUsize,
+    challenge_only: AtomicBool,
+    unauthenticated_probes: AtomicUsize,
     exchanges: AtomicUsize,
     posts: AtomicUsize,
     calls: Mutex<Vec<(String, String)>>,
@@ -83,6 +85,8 @@ async fn synthetic_provider(
         authorization_query: Mutex::new(PROVIDER_QUERY.into()),
         consents: AtomicUsize::new(0),
         incompatible_issuer_reads: AtomicUsize::new(0),
+        challenge_only: AtomicBool::new(false),
+        unauthenticated_probes: AtomicUsize::new(0),
         sessions: Mutex::default(),
         deletions: AtomicUsize::new(0),
         reuse_old_session: AtomicBool::new(false),
@@ -110,11 +114,21 @@ async fn synthetic_provider(
         )
         .route(
             "/.well-known/oauth-protected-resource/mcp",
-            get(move || std::future::ready(Json(resource_metadata.clone()))),
+            get({
+                let resource_metadata = resource_metadata.clone();
+                move |State(provider): State<Arc<Provider>>| {
+                    let response = if provider.challenge_only.load(Ordering::SeqCst) {
+                        StatusCode::NOT_FOUND.into_response()
+                    } else {
+                        Json(resource_metadata.clone()).into_response()
+                    };
+                    std::future::ready(response)
+                }
+            }),
         )
         .route(
-            "/.well-known/oauth-authorization-server/incompatible-issuer",
-            get(incompatible_authorization_metadata),
+            "/challenge-resource",
+            get(move || std::future::ready(Json(resource_metadata.clone()))),
         )
         .route("/authorize", get(authorize))
         .route("/token", post(token))
@@ -215,7 +229,6 @@ async fn mcp(
     headers: HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
-    provider.posts.fetch_add(1, Ordering::Relaxed);
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -226,8 +239,27 @@ async fn mcp(
             assert_eq!(message["method"], "initialize");
             return StatusCode::FORBIDDEN.into_response();
         }
-        _ => return StatusCode::UNAUTHORIZED.into_response(),
+        _ => {
+            assert!(headers.get(header::AUTHORIZATION).is_none());
+            assert!(headers.get("mcp-session-id").is_none());
+            assert_eq!(message["method"], "initialize");
+            provider
+                .unauthenticated_probes
+                .fetch_add(1, Ordering::Relaxed);
+            let base = provider.issuer.strip_suffix("/issuer").unwrap();
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    format!(
+                "Bearer resource_metadata=\"{base}/challenge-resource\", scope=\"{BROADER_SCOPE}\""
+            ),
+                )],
+            )
+                .into_response();
+        }
     };
+    provider.posts.fetch_add(1, Ordering::Relaxed);
     if bearer == OLD_ACCESS && provider.old_revoked.load(Ordering::SeqCst) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -668,7 +700,13 @@ async fn journey(home: &Path, interrupt: bool) {
     }
     *provider.authorization_query.lock().unwrap() = PROVIDER_QUERY.into();
 
+    provider.challenge_only.store(true, Ordering::SeqCst);
+    let probes = provider.unauthenticated_probes.load(Ordering::Relaxed);
     let callback = callback_for("replace").await;
+    assert_eq!(
+        provider.unauthenticated_probes.load(Ordering::Relaxed),
+        probes + 1
+    );
     provider.hold_initialize.store(true, Ordering::SeqCst);
     let inflight = {
         let (app, callback) = (app.clone(), callback.clone());

@@ -53,7 +53,7 @@ pub(super) struct ReadyReauthorization {
     loopback_registration_id: Option<i64>,
     claimed: bool,
     invalidated: tokio_util::sync::CancellationToken,
-    expires_at: phoenix_time::timer::Instant,
+    expires_at: Option<phoenix_time::timer::Instant>,
 }
 
 fn allowed_scopes(granted: &[String], ceiling: &[String], configured: &[String]) -> bool {
@@ -119,6 +119,10 @@ impl McpClientManager {
         {
             return None;
         }
+        let expires_at = super::oauth_config(&binding.config)
+            .and_then(|config| config.callback.as_ref())
+            .is_none()
+            .then(|| phoenix_time::timer::Instant::now() + CONSENT_WINDOW);
         Some(ReadyReauthorization {
             binding,
             attempt_id: uuid::Uuid::new_v4(),
@@ -127,7 +131,7 @@ impl McpClientManager {
             loopback_registration_id: saved.token.loopback_registration_id,
             claimed: false,
             invalidated: tokio_util::sync::CancellationToken::new(),
-            expires_at: phoenix_time::timer::Instant::now() + CONSENT_WINDOW,
+            expires_at,
         })
     }
 
@@ -202,7 +206,14 @@ impl McpClientManager {
             tokio::select! {
                 () = superseded => {},
                 () = invalidated.cancelled() => {},
-                () = phoenix_time::timer::sleep_until(deadline) => {},
+                () = async {
+                    if let Some(deadline) = deadline {
+                        phoenix_time::timer::sleep_until(deadline).await;
+                    } else {
+                        // The existing loopback listener owns both acceptance and completion grace.
+                        std::future::pending().await
+                    }
+                } => {},
             }
             if let Some(manager) = manager.upgrade() {
                 let _ = manager
@@ -369,7 +380,9 @@ impl McpClientManager {
     ) -> bool {
         let binding = &target.binding;
         if target.invalidated.is_cancelled()
-            || target.expires_at <= phoenix_time::timer::Instant::now()
+            || target
+                .expires_at
+                .is_some_and(|deadline| deadline <= phoenix_time::timer::Instant::now())
             || self.disabled_servers.read().await.contains(name)
             || !self
                 .oauth
@@ -529,7 +542,9 @@ impl ReadyReauthorization {
         (self.binding.handle.same_actor(handle)
             && self.binding.epoch == epoch
             && !self.invalidated.is_cancelled()
-            && self.expires_at > phoenix_time::timer::Instant::now())
+            && self
+                .expires_at
+                .is_none_or(|deadline| deadline > phoenix_time::timer::Instant::now()))
         .then_some(self.attempt_id)
     }
 
