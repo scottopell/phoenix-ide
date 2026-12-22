@@ -111,9 +111,11 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   }, [asking]);
 
   useEffect(() => {
-    if (!focusStep.current) return;
+    if (asking || !focusStep.current) return;
     focusStep.current = false;
-    if (document.activeElement === document.body) stepMessage.current?.focus();
+    const active = document.activeElement;
+    const next = stepMessage.current;
+    if (active === document.body || active === next?.parentElement) next?.focus();
   });
 
   const receipt = state.kind === 'link' ? state.attemptId : undefined;
@@ -176,11 +178,18 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
         </p>
         <div className="mcp-reauthorize-actions">
           {status.kind === 'stale' ? (
-            <button type="button" className="btn-secondary" onClick={refreshStatus}>Check sign-in status</button>
+            <button type="button" className="btn-secondary" onClick={event => {
+              if (document.activeElement === event.currentTarget) {
+                focusStep.current = true;
+                confirmation.current?.focus();
+              }
+              refreshStatus();
+            }}>Check sign-in status</button>
           ) : (
             <button type="button" className="btn-primary" disabled={!canStart} onClick={start}>Prepare sign-in link</button>
           )}
           <button type="button" className="btn-secondary" onClick={() => {
+            focusStep.current = false;
             returnFocus.current = true;
             setState({ kind: 'idle' });
           }}>Cancel</button>

@@ -289,6 +289,19 @@ describe('ready MCP reauthorization', () => {
     expect(fetchStub).not.toHaveBeenCalled();
   });
 
+  it('keeps focus in the row if a status retry replaces the confirmation with a pending notice', async () => {
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', start));
+    getMcpStatus.mockRejectedValueOnce(new Error('status unavailable'));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    const check = await screen.findByRole('button', { name: 'Check sign-in status' });
+    check.focus();
+    getMcpStatus.mockResolvedValue([pending]);
+    fireEvent.click(check);
+    expect(await screen.findByText(/This tab doesn’t have the sign-in link/)).toHaveFocus();
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
   it.each([
     { mode: 'read-only settings', management: true, readOnly: true, server: eligible },
     { mode: 'failed slot', management: true, server: { ...eligible, state: 'failed' as const } },

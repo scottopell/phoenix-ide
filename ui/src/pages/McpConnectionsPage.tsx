@@ -18,7 +18,7 @@ export function McpConnectionsPage() {
               <Link className="btn-secondary" to="/"><ArrowLeft size={15} aria-hidden="true" /> Conversations</Link>
             </header>
             <p>Manage the MCP servers configured on your Phoenix host. No conversation required.</p>
-            <p>Signing in connects Phoenix to the provider. It doesn’t give an assistant or another app access.</p>
+            <p>Signing in authorizes Phoenix with the provider. It doesn’t grant access that requires separate approval.</p>
             <p>The server’s row shows your next step and whether it is still connected.</p>
             <p><strong>Reload configuration</strong> reads the host configuration again and retries failed connections.</p>
             <McpStatusPanel management showToast={showSuccess} showError={showError} />
