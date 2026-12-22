@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useId } from 'react';
 import { api } from '../api';
 import type { McpServerStatus } from '../api';
 import { GroundingSection, GroundingState } from './GroundingPanel';
@@ -37,6 +37,7 @@ function oauthLink(value: unknown) {
   const host = callback?.hostname;
   return {
     href: url.href,
+    provider: url.hostname,
     loopback: host === 'localhost' || host === 'localhost.' || host === '[::1]' || /^127(?:\.\d+){3}$/.test(host ?? ''),
   };
 }
@@ -75,74 +76,186 @@ interface McpStatusPanelProps {
 const REAUTHORIZATION_WINDOW_MS = 25 * 60 * 1000;
 
 type Reauthorization =
-  | { kind: 'idle' | 'starting' }
-  | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number };
+  | { kind: 'idle' | 'confirming' | 'starting' | 'ended' }
+  | { kind: 'failed'; message: string }
+  | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number; opened: boolean };
 
-function McpReauthorization({ name, status, showError, refreshStatus }: {
+type SignInStatus =
+  | { kind: 'current'; canStart: boolean; attemptId: string | undefined; requestedAt: number }
+  | { kind: 'checking' | 'stale'; attemptId: string | undefined };
+
+function McpReauthorization({ name, status, refreshStatus, showError }: {
   name: string;
-  status: { canStart: boolean; attemptId: string | undefined; requestedAt: number } | undefined;
+  status: SignInStatus;
+  refreshStatus: () => void;
   showError: McpStatusPanelProps['showError'];
-  refreshStatus: () => Promise<void>;
 }) {
   const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
+  const confirmationDetails = useId();
+  const confirmation = useRef<HTMLDivElement>(null);
+  const signInButton = useRef<HTMLButtonElement>(null);
+  const stepMessage = useRef<HTMLDivElement>(null);
+  const focusStep = useRef(false);
+  const returnFocus = useRef(false);
+  const asking = state.kind === 'confirming';
+  const [observedPending, setObservedPending] = useState(false);
+  const current = status.kind === 'current' ? status : undefined;
+  const canStart = current?.canStart === true && current.attemptId === undefined;
 
   useEffect(() => {
-    if (state.kind !== 'link') return;
-    const timer = setTimeout(() => setState({ kind: 'idle' }), REAUTHORIZATION_WINDOW_MS);
-    return () => clearTimeout(timer);
-  }, [state]);
+    if (asking) confirmation.current?.focus();
+    else if (returnFocus.current) {
+      returnFocus.current = false;
+      signInButton.current?.focus();
+    }
+  }, [asking]);
 
-  // An older read can report no attempt, but a different receipt is not ours.
-  if (state.kind === 'link' && status && status.attemptId !== state.attemptId
-      && (status.attemptId !== undefined || status.requestedAt >= state.receivedAt)) {
-    setState({ kind: 'idle' });
+  useEffect(() => {
+    if (asking || !focusStep.current) return;
+    focusStep.current = false;
+    const active = document.activeElement;
+    const next = stepMessage.current;
+    if (active === document.body || active === next?.parentElement) next?.focus();
+  });
+
+  const receipt = state.kind === 'link' ? state.attemptId : undefined;
+
+  useEffect(() => {
+    if (receipt === undefined) return;
+    const timer = setTimeout(() => setState({ kind: 'ended' }), REAUTHORIZATION_WINDOW_MS);
+    return () => clearTimeout(timer);
+  }, [receipt]);
+
+  if (current) {
+    const pending = current.attemptId !== undefined;
+    if (observedPending !== pending) {
+      setObservedPending(pending);
+      if (!pending && (state.kind === 'idle' || state.kind === 'failed')) setState({ kind: 'ended' });
+    }
+  }
+  if (asking && current && !canStart) setState({ kind: 'idle' });
+
+  // Only reads started after the POST response can confirm or rule out its attempt.
+  if (state.kind === 'link' && status.kind === 'current' && status.attemptId !== state.attemptId
+      && status.requestedAt >= state.receivedAt) {
+    setState({ kind: 'ended' });
   }
 
-  async function start() {
-    if (!status?.canStart || state.kind !== 'idle') return;
-    if (!window.confirm([
-      `Use the intended provider account for ${name}. Phoenix cannot verify that it is the same account.`,
-      'Phoenix keeps the current login until a replacement is ready, but the provider can revoke it even if you cancel. Phoenix cannot restore a revoked login.',
-      'After a successful sign-in, the server reconnects and chats use the new login. Existing Ember, Coordinator, and broker pins to the old login stop working. Review them and pin the new login explicitly.',
-    ].join('\n\n'))) return;
+  async function start(event: React.MouseEvent<HTMLButtonElement>) {
+    if (!canStart || !asking) return;
 
+    focusStep.current = document.activeElement === event.currentTarget;
     setState({ kind: 'starting' });
     try {
       const result = await api.reauthorizeMcpServer(name);
       if ('error' in result) {
-        setState({ kind: 'idle' });
-        showError(`Cannot sign in again to ${name}: the provider's sign-in URL already specifies access scopes. Phoenix kept your current login.`, 8000);
+        setState({ kind: 'failed', message: 'The provider’s sign-in link already specifies access scopes. Phoenix didn’t replace your login.' });
+        showError(`Couldn’t start sign-in for ${name}: the provider’s link already specifies access scopes.`, 8000);
         return;
       }
       const link = oauthLink(result.authorization_url);
       if (!link || typeof result.attempt_id !== 'string' || !result.attempt_id) throw new Error('Invalid MCP sign-in link');
-      setState({ kind: 'link', link, attemptId: result.attempt_id, receivedAt: performance.now() });
-      void refreshStatus();
+      setState({ kind: 'link', link, attemptId: result.attempt_id, receivedAt: performance.now(), opened: false });
+      refreshStatus();
     } catch {
-      setState({ kind: 'idle' });
-      showError(`Could not start sign-in for ${name}. Refresh status and try again.`, 5000);
+      setState({ kind: 'failed', message: 'Check whether a sign-in is already pending.' });
+      showError(`Couldn’t get a sign-in link for ${name}.`, 5000);
+      refreshStatus();
     }
   }
 
-  if (!status || (state.kind === 'idle' && !status.canStart)) return null;
-  const confirmed = state.kind === 'link' && status.attemptId === state.attemptId
-    && status.requestedAt >= state.receivedAt;
+  if (asking) {
+    return (
+      <div className="mcp-reauthorize mcp-reauthorize-notice" role="group" ref={confirmation} tabIndex={-1}
+        aria-label={`Prepare sign-in for ${name}`} aria-describedby={`${confirmationDetails}-step ${confirmationDetails}-risks`}>
+        <div className="mcp-reauthorize-message" id={`${confirmationDetails}-step`}>
+          This only prepares a link. You’ll sign in on the provider’s site.
+        </div>
+        <p className="mcp-reauthorize-details" id={`${confirmationDetails}-risks`}>
+          Use the intended account; Phoenix can’t verify it’s the same one. The provider may revoke your current login even
+          if you cancel, and Phoenix can’t restore it. If you finish signing in, existing approvals for the old login stop
+          working. Review and approve access again.
+        </p>
+        <div className="mcp-reauthorize-actions">
+          {status.kind === 'stale' ? (
+            <button type="button" className="btn-secondary" onClick={event => {
+              if (document.activeElement === event.currentTarget) {
+                focusStep.current = true;
+                confirmation.current?.focus();
+              }
+              refreshStatus();
+            }}>Check sign-in status</button>
+          ) : (
+            <button type="button" className="btn-primary" disabled={!canStart} onClick={start}>Prepare sign-in link</button>
+          )}
+          <button type="button" className="btn-secondary" onClick={() => {
+            focusStep.current = false;
+            returnFocus.current = true;
+            setState({ kind: 'idle' });
+          }}>Cancel</button>
+        </div>
+      </div>
+    );
+  }
+
+  const confirming = state.kind === 'link' && current !== undefined && current.requestedAt < state.receivedAt;
+  const confirmed = state.kind === 'link' && current !== undefined && !confirming && current.attemptId === state.attemptId;
+  let message: string | undefined;
+  let action: 'start' | 'check' | 'continue' | undefined;
+  if (state.kind === 'starting') {
+    message = 'Preparing the sign-in link…';
+  } else if (confirmed) {
+    message = state.opened ? `Finish in the ${state.link.provider} tab, then return here.` : 'Finish signing in with the intended account.';
+    action = 'continue';
+  } else if (state.kind === 'link') {
+    if (status.kind === 'stale') {
+      message = 'Couldn’t check this sign-in. Check status to recover the link.';
+      action = 'check';
+    } else {
+      message = 'Checking the sign-in link…';
+    }
+  } else if (current?.attemptId !== undefined) {
+    message = 'Sign-in is pending. This tab doesn’t have the sign-in link. Finish in the original tab, or wait for this request to expire (about 25 minutes).';
+    action = 'check';
+  } else if (status.attemptId !== undefined && status.kind !== 'current') {
+    message = status.kind === 'checking' ? 'Checking sign-in status…' : 'Couldn’t check this sign-in. Check status again.';
+    action = status.kind === 'stale' ? 'check' : undefined;
+  } else if (state.kind === 'failed') {
+    message = state.message;
+    action = 'check';
+  } else if (state.kind === 'ended') {
+    if (!current) {
+      message = status.kind === 'checking' ? 'Checking sign-in status…' : 'Couldn’t check this sign-in. Check status again.';
+      action = status.kind === 'stale' ? 'check' : undefined;
+    } else {
+      message = canStart ? 'Sign-in ended without replacing the current login.' : 'Sign-in is no longer pending. Check the provider tab for the result.';
+      action = canStart ? 'start' : undefined;
+    }
+  } else if (canStart) {
+    action = 'start';
+  }
+
+  if (!message && !action) return null;
   return (
-    <div className="mcp-reauthorize">
-      {confirmed ? (
+    <div className={`mcp-reauthorize${message ? ' mcp-reauthorize-notice' : ''}`}>
+      {message && <div role="status" className="mcp-reauthorize-message" ref={stepMessage} tabIndex={-1}>{message}</div>}
+      {action === 'continue' && state.kind === 'link' && (
         <>
-          <a href={state.link.href} target="_blank" rel="noopener noreferrer" className="mcp-oauth-link"
-            aria-label={`Continue to provider for ${name} (opens in a new tab)`}>
-            Continue to provider &rarr;
+          <a href={state.link.href} target="_blank" rel="noopener noreferrer" className={state.opened ? 'btn-secondary' : 'btn-primary'}
+            onClick={() => setState({ ...state, opened: true })}
+            aria-label={`${state.opened ? 'Reopen' : 'Continue to'} ${state.link.provider} for ${name} (opens in a new tab)`}>
+            {state.opened ? 'Reopen' : 'Continue to'} {state.link.provider} &rarr;
           </a>
           {state.link.loopback && <OAuthLoopbackWarning />}
         </>
-      ) : (
-        <button type="button" className="btn-secondary" disabled={state.kind !== 'idle'} onClick={start}
-          aria-label={state.kind !== 'idle' ? `Starting sign-in for ${name}` : `Sign in again to ${name}`}>
-          {state.kind !== 'idle' ? 'Starting sign-in…' : 'Sign in again'}
-        </button>
       )}
+      {(action === 'check' || (confirmed && state.opened)) && <button type="button" className="btn-secondary" onClick={event => {
+        if (document.activeElement === event.currentTarget) stepMessage.current?.focus();
+        if (state.kind === 'failed' && canStart) setState({ kind: 'ended' });
+        refreshStatus();
+      }}>Check sign-in status</button>}
+      {action === 'start' && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => setState({ kind: 'confirming' })}
+        aria-label={`Sign in again to ${name}`}>Sign in again</button>}
     </div>
   );
 }
@@ -195,7 +308,10 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
     return () => clearInterval(interval);
   }, [fetchStatus, shouldPoll, reloading]);
 
-  const confirmReauthorization = useCallback(() => fetchStatus(true), [fetchStatus]);
+  const checkReauthorization = useCallback(() => {
+    setStatus(revalidateStatus);
+    void fetchStatus(true);
+  }, [fetchStatus]);
 
   const handleRefresh = () => {
     setStatus(revalidateStatus);
@@ -376,10 +492,10 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                 </span>
               </button>
               {management && !readOnly && server.enabled && server.state === 'ready' && (
-                <McpReauthorization name={server.name} showError={showError} refreshStatus={confirmReauthorization}
+                <McpReauthorization name={server.name} refreshStatus={checkReauthorization} showError={showError}
                   status={!reloading && status.kind === 'current'
-                    ? { canStart: server.can_reauthorize === true, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
-                    : undefined} />
+                    ? { kind: 'current', canStart: server.can_reauthorize === true, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
+                    : { kind: status.kind === 'stale' ? 'stale' : 'checking', attemptId: server.ready_reauthorization_attempt_id }} />
               )}
               {expandedServers.has(server.name) && (
                 server.state === 'failed' || server.state === 'connecting' || server.state === 'recovering' ? (
