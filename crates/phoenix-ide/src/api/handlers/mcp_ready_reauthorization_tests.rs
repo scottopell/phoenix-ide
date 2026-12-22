@@ -842,7 +842,7 @@ async fn journey(home: &Path, interrupt: bool) {
         if decision == "token_rejected" {
             let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
             let body = std::str::from_utf8(&bytes).unwrap();
-            assert!(body.contains("HTTP 4xx: invalid_grant"));
+            assert!(body.contains("HTTP 4xx): invalid_grant"));
             assert!(!body.contains(PRIVATE_TOKEN_ERROR));
         }
         assert_eq!(provider.exchanges.load(Ordering::Relaxed), exchanges);
