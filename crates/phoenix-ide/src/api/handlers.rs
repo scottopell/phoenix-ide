@@ -20149,6 +20149,7 @@ mod lifecycle_handler_tests {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "router authentication matrix")]
     #[tokio::test]
     async fn peer_and_owner_fallbacks_keep_their_auth_boundaries() {
         let mut state = make_test_state().await;
