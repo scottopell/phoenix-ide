@@ -3612,11 +3612,39 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
     assert!(
         matches!(&messages[0].content, phoenix_core::domain::db_schema::MessageContent::User(user) if user.text == objective)
     );
+    assert!(matches!(&messages[1].content,
+        phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+        if blocks.iter().any(|block| matches!(block, phoenix_core::domain::llm_types::ContentBlock::Text { text } if text == "I've analyzed the situation and here's what I found."))));
+    let exchange: Vec<_> = messages
+        .iter()
+        .map(|message| (message.message_id.clone(), message.content.clone()))
+        .collect();
     assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(
         *provider.objectives.lock().unwrap(),
         vec![objective.to_string()]
     );
+    let conflict_body = json!({"requestId": request, "workspace": "use_this_checkout", "objective": "different objective"}).to_string();
+    let conflict = axum::http::Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(conflict_body))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(conflict).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    tasks
+        .join()
+        .await
+        .expect("classified conflict must not retain custody");
+    assert_eq!(
+        app.clone().oneshot(send()).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    tasks.join().await.unwrap();
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let destination = db
         .verify_published_project_workspace_for_qualification(&request)
         .await
@@ -3658,7 +3686,12 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
             .unwrap(),
         destination
     );
-    assert_eq!(db.get_messages(&runtime_id).await.unwrap().len(), 2);
+    let reopened_messages = db.get_messages(&runtime_id).await.unwrap();
+    let reopened_exchange: Vec<_> = reopened_messages
+        .iter()
+        .map(|message| (message.message_id.clone(), message.content.clone()))
+        .collect();
+    assert_eq!(reopened_exchange, exchange);
     let reopened = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
         provider.clone(),

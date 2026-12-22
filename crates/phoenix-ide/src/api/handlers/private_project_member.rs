@@ -264,7 +264,11 @@ async fn submit_owned(
     .map_err(|error| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
     match outcome {
         ProductCreationAcceptOutcome::Conflict => {
-            return Err(fixture_error(StatusCode::CONFLICT, "request conflict"))
+            #[cfg(test)]
+            if let Some(started) = &runtime_started {
+                started.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Err(fixture_error(StatusCode::CONFLICT, "request conflict"));
         }
         ProductCreationAcceptOutcome::Accepted(_) | ProductCreationAcceptOutcome::Replayed(_) => {}
     }
