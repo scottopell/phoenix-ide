@@ -36,7 +36,7 @@ This is a public-client flow, not client-secret support or evidence of compatibi
 
 ### Google Gmail Desktop client
 
-Native Phoenix TOML can opt in with `[mcp_servers.<slot>.oauth]`, `gmailDesktop = true`, `requireSignIn = true`, an explicit Desktop `clientId`, and either a loopback `callbackUrl` or `callbackPort`. This selects only `https://gmailmcp.googleapis.com/mcp/v1`, the Google Accounts issuer and authorization endpoint, and `https://oauth2.googleapis.com/token`. Phoenix does not follow redirects, substitute endpoints, or fall back to DCR for this mode. Existing PKCE, first-sign-in, and scope rules remain in force. This does not establish live interoperability.
+Native Phoenix TOML can opt in with `[mcp_servers.<slot>.oauth]`, `gmailDesktop = true`, `requireSignIn = true`, an explicit Desktop `clientId`, a nonempty `scopes` set, and either a loopback `callbackUrl` or `callbackPort`. This selects only `https://gmailmcp.googleapis.com/mcp/v1`, the Google Accounts issuer and authorization endpoint, and `https://oauth2.googleapis.com/token`. Phoenix does not follow redirects, substitute endpoints, or fall back to DCR for this mode. Phoenix requests only the configured scopes and rejects widened grants at exchange, refresh, and restore. PKCE and explicit first sign-in remain required. This does not establish live interoperability.
 
 Local configuration shape (placeholders only; this does not authorize a real account):
 
@@ -50,9 +50,12 @@ requireSignIn = true
 clientId = "placeholder-client-id.apps.googleusercontent.com"
 gmailDesktop = true
 callbackUrl = "http://127.0.0.1:8765/oauth-return"
+scopes = "https://www.googleapis.com/auth/gmail.messages.readonly https://www.googleapis.com/auth/gmail.labels.readonly"
 ```
 
-Only that opt-in reads `gmail-desktop-client.json` beside `$XDG_CONFIG_HOME/phoenix-ide/config.toml` (if `XDG_CONFIG_HOME` is absolute) or `~/.config/phoenix-ide/config.toml` (if unset or empty). The JSON shape is `{"installed":{"client_id":"placeholder-client-id.apps.googleusercontent.com","client_secret":"placeholder-secret"}}`; the ID must exactly match `oauth.clientId`. The config and sidecar must be effective-user-owned, singly linked regular files with mode `0600` or `0400`. The ancestry must not be symlinked or writable by group/other; on macOS the files and their checked ancestors must have no extended ACL. An otherwise private config under a macOS home directory can fail this check if the home directory itself has an ACL. Do not remove system ACLs to make the path eligible. A relative, nonempty `XDG_CONFIG_HOME` is rejected, not treated as unset. Do not put a real secret in TOML, the environment, documentation, or fixtures. Without `gmailDesktop = true`, Phoenix does not open the sidecar. A missing or invalid sidecar does not fall back to another client.
+Only that opt-in reads `gmail-desktop-client.json` beside `$XDG_CONFIG_HOME/phoenix-ide/config.toml` (if `XDG_CONFIG_HOME` is absolute) or `~/.config/phoenix-ide/config.toml` (if unset or empty). The JSON shape is `{"installed":{"client_id":"placeholder-client-id.apps.googleusercontent.com","client_secret":"placeholder-secret"}}`; the ID must exactly match `oauth.clientId`. The config and sidecar must be effective-user-owned, singly linked regular files with mode `0600` or `0400`. The ancestry must not be symlinked or writable by group/other. On macOS both files must be ACL-free, but checked directories may have assessable, non-inheriting ACLs limited to non-mutating rights (including `deny delete` and `allow search`). Do not change or remove system ACLs to make a path eligible. A relative, nonempty `XDG_CONFIG_HOME` is rejected, not treated as unset. Do not put a real secret in TOML, the environment, documentation, or fixtures. Without `gmailDesktop = true`, Phoenix does not open the sidecar. A missing or invalid sidecar does not fall back to another client.
+
+If Google does not return a refresh token, the grant is usable only until the access token expires. Use **Sign in** on the Gmail slot when prompted to recover; the initial consent is not a promise of unattended refresh.
 
 A grant from this path is only eligible while its stored nonsecret binding matches the native slot's current config and the sidecar revision observed for the attempt. The contract makes no claim about detecting changes while Phoenix is stopped. Such grants are not eligible for broker or Ember use; the option itself does not qualify or activate tools. Existing public-client and DCR behavior remains unchanged when opted out.
 

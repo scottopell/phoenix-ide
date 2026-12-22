@@ -36,6 +36,9 @@ impl reqwest::dns::Resolve for NoTestDns {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_acl;
+
 const CONFIG_NAME: &[u8] = b"config.toml";
 const CLIENT_NAME: &[u8] = b"gmail-desktop-client.json";
 const MAX_CONFIG: usize = 1024 * 1024;
@@ -137,11 +140,10 @@ fn open_private_file(dirfd: libc::c_int, name: &[u8]) -> Result<(File, libc::sta
         ));
     }
     let file = unsafe { File::from_raw_fd(fd) };
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-        return Err("cannot verify Gmail Desktop credential file".into());
-    }
-    let stat = unsafe { stat.assume_init() };
+    #[cfg(target_os = "macos")]
+    let stat = macos_acl::protected_stat(file.as_raw_fd(), macos_acl::Kind::File)?;
+    #[cfg(not(target_os = "macos"))]
+    let stat = plain_stat(file.as_raw_fd())?;
     let uid = unsafe { libc::geteuid() };
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG
         || stat.st_uid != uid
@@ -153,8 +155,6 @@ fn open_private_file(dirfd: libc::c_int, name: &[u8]) -> Result<(File, libc::sta
                 .into(),
         );
     }
-    #[cfg(target_os = "macos")]
-    check_no_extended_acl(file.as_raw_fd())?;
     Ok((file, stat))
 }
 
@@ -229,6 +229,10 @@ fn open_parent(path: &Path) -> Result<(OwnedFd, Vec<u8>), String> {
         return Err("cannot open filesystem root".into());
     }
     let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    #[cfg(target_os = "macos")]
+    let directory_open = libc::O_SEARCH;
+    #[cfg(not(target_os = "macos"))]
+    let directory_open = libc::O_RDONLY | libc::O_DIRECTORY;
     for component in path
         .parent()
         .ok_or("Gmail Desktop config path has no parent")?
@@ -244,7 +248,7 @@ fn open_parent(path: &Path) -> Result<(OwnedFd, Vec<u8>), String> {
             libc::openat(
                 dir.as_raw_fd(),
                 c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                directory_open | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             )
         };
         if next < 0 {
@@ -254,11 +258,10 @@ fn open_parent(path: &Path) -> Result<(OwnedFd, Vec<u8>), String> {
             ));
         }
         let candidate = unsafe { OwnedFd::from_raw_fd(next) };
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::fstat(candidate.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-            return Err("cannot verify config directory".into());
-        }
-        let st = unsafe { st.assume_init() };
+        #[cfg(target_os = "macos")]
+        let st = macos_acl::protected_stat(candidate.as_raw_fd(), macos_acl::Kind::Ancestor)?;
+        #[cfg(not(target_os = "macos"))]
+        let st = plain_stat(candidate.as_raw_fd())?;
         let uid = unsafe { libc::geteuid() };
         if st.st_mode & libc::S_IFMT != libc::S_IFDIR
             || (st.st_uid != uid && st.st_uid != 0)
@@ -266,50 +269,18 @@ fn open_parent(path: &Path) -> Result<(OwnedFd, Vec<u8>), String> {
         {
             return Err("Gmail Desktop config has an unsafe ancestor directory".into());
         }
-        #[cfg(target_os = "macos")]
-        check_no_extended_acl(candidate.as_raw_fd())?;
         dir = candidate;
     }
     Ok((dir, leaf))
 }
 
-#[cfg(target_os = "macos")]
-fn check_no_extended_acl(fd: libc::c_int) -> Result<(), String> {
-    unsafe extern "C" {
-        fn filesec_init() -> *mut libc::c_void;
-        fn filesec_free(fsec: *mut libc::c_void);
-        fn filesec_query_property(
-            fsec: *mut libc::c_void,
-            property: libc::c_int,
-            valid: *mut libc::c_int,
-        ) -> libc::c_int;
-        #[cfg_attr(target_arch = "x86_64", link_name = "fstatx_np$INODE64")]
-        fn fstatx_np(
-            fd: libc::c_int,
-            stat: *mut libc::stat,
-            fsec: *mut libc::c_void,
-        ) -> libc::c_int;
-    }
-    const FILESEC_ACL: libc::c_int = 5;
-    let fsec = unsafe { filesec_init() };
-    if fsec.is_null() {
-        return Err("cannot allocate Gmail Desktop ACL inspection".into());
-    }
+#[cfg(not(target_os = "macos"))]
+fn plain_stat(fd: libc::c_int) -> Result<libc::stat, String> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    let mut valid = 0;
-    let inspected = unsafe {
-        let inspected = fstatx_np(fd, stat.as_mut_ptr(), fsec) == 0
-            && filesec_query_property(fsec, FILESEC_ACL, &mut valid) == 0;
-        filesec_free(fsec);
-        inspected
-    };
-    if !inspected {
-        return Err("cannot verify Gmail Desktop credential ACL".into());
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err("cannot verify Gmail Desktop protected path".into());
     }
-    if valid != 0 {
-        return Err("Gmail Desktop protected path has an extended ACL".into());
-    }
-    Ok(())
+    Ok(unsafe { stat.assume_init() })
 }
 
 #[cfg(test)]
@@ -436,19 +407,58 @@ mod file_tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn change_fixture_acl(path: &Path, args: &[&str]) {
+        let result = std::process::Command::new("/bin/chmod")
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn admits_non_mutating_home_ancestor_and_search_only_lookup() {
+        let d = fixture();
+        let home = d.path().join("home");
+        let settings = home.join(".config/phoenix-ide");
+        std::fs::create_dir_all(&settings).unwrap();
+        for name in ["config.toml", "gmail-desktop-client.json"] {
+            std::fs::rename(d.path().join(name), settings.join(name)).unwrap();
+        }
+        let config = settings.join("config.toml");
+        let load = || read(&config, |_| Ok(Some("abc".into())));
+        change_fixture_acl(&home, &["+a", "everyone deny delete"]);
+        change_fixture_acl(&home, &["+a", "everyone allow search"]);
+        let reported_case = load();
+        change_fixture_acl(&home, &["+a#", "0", "everyone deny list"]);
+        let search_only = load();
+        change_fixture_acl(&home, &["-N"]);
+        assert!(reported_case.unwrap().is_some());
+        assert!(search_only.unwrap().is_some());
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn refuses_darwin_acl_on_sidecar_or_ancestor() {
-        for (leaf, right) in [("gmail-desktop-client.json", "read"), ("", "add_file")] {
+        for (leaf, entry) in [
+            ("config.toml", "everyone allow read"),
+            ("gmail-desktop-client.json", "everyone allow read"),
+            ("", "everyone allow add_file"),
+            ("", "everyone allow search,directory_inherit"),
+        ] {
             let d = fixture();
             let config = d.path().join("config.toml");
             assert!(read(&config, |_| Ok(Some("abc".into()))).is_ok());
-            assert!(std::process::Command::new("chmod")
-                .args(["+a", &format!("everyone allow {right}")])
-                .arg(d.path().join(leaf))
-                .status()
-                .unwrap()
-                .success());
-            assert!(read(&config, |_| Ok(Some("abc".into())))
+            let path = d.path().join(leaf);
+            change_fixture_acl(&path, &["+a", entry]);
+            let result = read(&config, |_| Ok(Some("abc".into())));
+            change_fixture_acl(&path, &["-N"]);
+            assert!(result
                 .err()
                 .is_some_and(|error| error.contains("extended ACL")));
         }

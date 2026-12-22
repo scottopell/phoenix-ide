@@ -256,10 +256,17 @@ rule ServerDiscovered {
         -- gmail-desktop-client.json; its installed.client_id must exactly match
         -- clientId, and the protected regular file, ownership, 0600/0400 mode,
         -- ancestry and macOS ACL checks must pass before its secret can enter
-        -- the OAuth code exchange or refresh. Never inspect it for another source
+        -- the OAuth code exchange or refresh. Both macOS files have no ACL;
+        -- checked ancestors may have only assessable non-inheriting ACLs limited
+        -- to non-mutating rights, including deny delete and allow search.
+        -- Never inspect it for another source
         -- or an unopted slot. The fixed resource, issuer and token endpoint are
         -- exact and redirect-free; ordinary public-client/DCR discovery is
         -- unchanged. The explicit configured loopback redirect is not replaced.
+        -- Desktop consent requests only its nonempty configured scope set.
+        -- Exchange, refresh and restore require exactly that set. Omitted scope
+        -- inherits the requested set on exchange and the prior set on refresh.
+        -- A grant without a refresh token needs explicit sign-in after expiry.
         -- A stored nonsecret grant binding includes current slot config and
         -- sidecar revision. Gmail Desktop grants are excluded from broker and
         -- Ember eligibility and do not qualify or activate tools.

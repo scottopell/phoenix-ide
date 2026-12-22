@@ -927,11 +927,18 @@ The path SHALL accept only the exact resource
 `https://accounts.google.com`, and the exact token endpoint
 `https://oauth2.googleapis.com/token`. It SHALL NOT follow redirects, substitute
 endpoints, or fall back to discovery or dynamic client registration. The
-existing OAuth authorization-code flow, PKCE, first-sign-in, scope construction,
-and explicit loopback callback validation and use SHALL otherwise remain in
-force. This Desktop path SHALL require an explicit loopback callback (`callbackUrl`
+existing OAuth authorization-code flow, PKCE, and first-sign-in remain in force.
+This Desktop path SHALL require an explicit loopback callback (`callbackUrl`
 or `callbackPort`); it SHALL NOT substitute the deployment's default callback
 for an omitted or invalid one.
+
+Desktop consent SHALL require and request only an explicit nonempty `oauth.scopes`
+set. It SHALL NOT add scopes from discovery, challenges, or previous grants.
+A new, refreshed, or restored Desktop grant SHALL contain the configured required
+scopes and no scopes outside that set. If an initial response omits `scope`, the
+requested set applies; if a refresh response omits it, the previous granted set
+applies. A successful response without `refresh_token` grants access only until
+its access token expires; afterward, recovery requires explicit sign-in.
 
 When and only when this opt-in is present, THE SYSTEM SHALL read the fixed sibling
 file `gmail-desktop-client.json` beside the resolved protected user `config.toml`.
@@ -945,8 +952,12 @@ is part of this contract. Without the opt-in, Phoenix SHALL NOT read the sidecar
 
 The config and sidecar SHALL be singly linked regular files owned by the
 effective user with mode `0600` or `0400`, with no symbolic-link path component
-or unsafe ancestry. On macOS the files and their checked ancestors SHALL have
-no extended ACL. A missing, malformed, mismatched, or unsafe sidecar
+or unsafe ancestry. On macOS both files SHALL have no extended ACL. Each checked
+ancestor SHALL be root- or effective-user-owned, not writable by group or other,
+and its ACL must be assessable. An ancestor ACL may allow or deny directory
+list, search, attribute/security reads, and synchronization, and may deny delete.
+No other rights or inheritance/propagation flags are accepted. A missing,
+malformed, mismatched, or unsafe sidecar
 SHALL fail this opt-in path and SHALL NOT trigger a weaker credential source or
 OAuth flow.
 

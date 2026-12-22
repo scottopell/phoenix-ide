@@ -1514,6 +1514,7 @@ pub(super) async fn refresh_gmail_desktop_grant(
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT: String;
+    pub(super) static GMAIL_DESKTOP_TEST_DISCOVERY_ORIGIN: String;
 }
 
 #[cfg(not(test))]
@@ -1524,19 +1525,45 @@ fn gmail_desktop_token_endpoint() -> String {
 #[cfg(test)]
 fn gmail_desktop_token_endpoint() -> String {
     GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
-        .try_with(|endpoint| {
-            let url = reqwest::Url::parse(endpoint).expect("valid synthetic token endpoint");
-            assert!(
-                url.scheme() == "http"
-                    && url
-                        .host_str()
-                        .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
-                        .is_some_and(|ip| ip.is_loopback()),
-                "synthetic token endpoint must use numeric IPv4 loopback"
-            );
-            endpoint.clone()
-        })
+        .try_with(|endpoint| gmail_desktop_test_url(endpoint).to_string())
         .expect("Gmail Desktop token tests must provide a synthetic endpoint")
+}
+
+#[cfg(test)]
+fn gmail_desktop_test_url(endpoint: &str) -> reqwest::Url {
+    let url = reqwest::Url::parse(endpoint).expect("valid synthetic Gmail Desktop URL");
+    assert!(
+        url.scheme() == "http"
+            && url
+                .host_str()
+                .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+                .is_some_and(|ip| ip.is_loopback())
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "synthetic Gmail Desktop URL must use numeric IPv4 loopback"
+    );
+    url
+}
+
+async fn fetch_gmail_desktop_metadata(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Value, OAuthRequestError> {
+    #[cfg(test)]
+    let endpoint = GMAIL_DESKTOP_TEST_DISCOVERY_ORIGIN
+        .try_with(|origin| {
+            let mut endpoint = gmail_desktop_test_url(origin);
+            assert_eq!(endpoint.path(), "/", "use a synthetic discovery origin");
+            let pinned = reqwest::Url::parse(url).expect("valid pinned discovery URL");
+            endpoint.set_path(pinned.path());
+            endpoint
+        })
+        .expect("Gmail Desktop discovery tests must provide a synthetic origin");
+    #[cfg(test)]
+    let url = endpoint.as_str();
+    fetch_json(client, url).await
 }
 
 pub(super) async fn fetch_gmail_desktop_resource_metadata(
@@ -1549,7 +1576,7 @@ pub(super) async fn fetch_gmail_desktop_resource_metadata(
         None => candidates.first().ok_or_else(desktop_metadata_mismatch)?,
         Some(_) => return Err(desktop_metadata_mismatch()),
     };
-    let doc = fetch_json(client, candidate).await?;
+    let doc = fetch_gmail_desktop_metadata(client, candidate).await?;
     parse_gmail_desktop_resource_metadata(&doc)
 }
 
@@ -1574,7 +1601,7 @@ fn parse_gmail_desktop_resource_metadata(
 pub(super) async fn fetch_gmail_desktop_auth_metadata(
     client: &reqwest::Client,
 ) -> Result<AuthServerMetadata, OAuthRequestError> {
-    let doc = fetch_json(
+    let doc = fetch_gmail_desktop_metadata(
         client,
         "https://accounts.google.com/.well-known/openid-configuration",
     )
