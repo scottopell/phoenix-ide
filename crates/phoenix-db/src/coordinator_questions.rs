@@ -5,10 +5,26 @@
 //! Coordinator withdraws it. Answers and dismissals carry a reply that is
 //! delivered back to the Coordinator once; withdrawals deliver nothing.
 
+use std::collections::{HashMap, HashSet};
+
+use phoenix_core::domain::db_schema::{InputOriginKind, MessageContent, MessageType};
+use phoenix_core::domain::llm_types::ContentBlock;
 use phoenix_core::domain::sm_state::UserQuestion;
+use serde::Deserialize;
 use sqlx::Row;
 
 use crate::{Database, DbError, DbResult};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenQuestionsSnapshot {
+    open_questions: Vec<OpenQuestionId>,
+}
+
+#[derive(Deserialize)]
+struct OpenQuestionId {
+    request_id: String,
+}
 
 /// An open question as the user sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +223,121 @@ impl Database {
                 })
             })
             .collect()
+    }
+
+    /// Return the open-question request IDs from the most recent successful
+    /// `list_user_questions` call in `conversation_id` if no question-mutating
+    /// event (`post_user_question`, `withdraw_user_question`, or a delivered
+    /// `coordinator_question_reply` message) occurred after it.
+    ///
+    /// Returns `Ok(None)` when no prior successful `list_user_questions` call
+    /// exists in this transcript or when a subsequent event could have changed
+    /// the open-question set.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub async fn last_unchanged_coordinator_question_list_ids(
+        &self,
+        conversation_id: &str,
+    ) -> DbResult<Option<Vec<String>>> {
+        const PAGE_SIZE: i64 = 64;
+        let reply_origin = InputOriginKind::CoordinatorQuestionReply.as_str();
+        let mut before_sequence: Option<i64> = None;
+        let mut list_results: HashMap<String, Vec<String>> = HashMap::new();
+        let mut successful_tool_ids: HashSet<String> = HashSet::new();
+
+        loop {
+            let rows = sqlx::query(
+                "SELECT sequence_id, message_type, origin_kind, content
+                 FROM messages
+                 WHERE conversation_id = ?1
+                   AND (?2 IS NULL OR sequence_id < ?2)
+                   AND (message_type IN ('agent', 'tool') OR origin_kind = ?3)
+                 ORDER BY sequence_id DESC
+                 LIMIT ?4",
+            )
+            .bind(conversation_id)
+            .bind(before_sequence)
+            .bind(reply_origin)
+            .bind(PAGE_SIZE)
+            .fetch_all(&self.pool)
+            .await?;
+
+            if rows.is_empty() {
+                return Ok(None);
+            }
+
+            let fetched_len = i64::try_from(rows.len()).unwrap_or(PAGE_SIZE);
+            for row in rows {
+                let seq: i64 = row.try_get("sequence_id")?;
+                before_sequence = Some(seq);
+
+                let origin_kind: String = row.try_get("origin_kind")?;
+                if origin_kind == reply_origin {
+                    return Ok(None);
+                }
+
+                let msg_type: String = row.try_get("message_type")?;
+                let content_str: String = row.try_get("content")?;
+                match msg_type.as_str() {
+                    "tool" => {
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&content_str)
+                        else {
+                            continue;
+                        };
+                        if let Ok(MessageContent::Tool(tool_content)) =
+                            MessageContent::from_stored_json(MessageType::Tool, value)
+                        {
+                            if !tool_content.is_error {
+                                if let Ok(snapshot) = serde_json::from_str::<OpenQuestionsSnapshot>(
+                                    tool_content.content(),
+                                ) {
+                                    let ids = snapshot
+                                        .open_questions
+                                        .into_iter()
+                                        .map(|item| item.request_id)
+                                        .collect();
+                                    list_results.insert(tool_content.tool_use_id.clone(), ids);
+                                }
+                                successful_tool_ids.insert(tool_content.tool_use_id);
+                            }
+                        }
+                    }
+                    "agent" => {
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&content_str)
+                        else {
+                            continue;
+                        };
+                        if let Ok(MessageContent::Agent(blocks)) =
+                            MessageContent::from_stored_json(MessageType::Agent, value)
+                        {
+                            for block in blocks.iter().rev() {
+                                if let ContentBlock::ToolUse { id, name, .. } = block {
+                                    match name.as_str() {
+                                        "post_user_question" | "withdraw_user_question"
+                                            if successful_tool_ids.contains(id) =>
+                                        {
+                                            return Ok(None);
+                                        }
+                                        "list_user_questions" => {
+                                            if let Some(ids) = list_results.get(id) {
+                                                return Ok(Some(ids.clone()));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if fetched_len < PAGE_SIZE {
+                return Ok(None);
+            }
+        }
     }
 }
 
@@ -451,5 +582,157 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(db.get_messages(&ember).await.unwrap()[0].origin, origin);
+    }
+
+    async fn record_tool_round(
+        db: &Database,
+        conv_id: &str,
+        seq: i64,
+        call_id: &str,
+        tool_name: &str,
+        output: &str,
+        is_error: bool,
+    ) {
+        db.add_message_with_seq(
+            &format!("a-{seq}"),
+            conv_id,
+            seq,
+            &MessageContent::Agent(vec![ContentBlock::tool_use(
+                call_id,
+                tool_name,
+                serde_json::json!({}),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.add_message_with_seq(
+            &format!("t-{seq}"),
+            conv_id,
+            seq + 1,
+            &MessageContent::tool(call_id, output, is_error),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn last_unchanged_list_tracks_mutations_and_skips_errors() {
+        let db = Database::open_in_memory().await.unwrap();
+        let ember = coordinator(&db).await;
+
+        assert_eq!(
+            db.last_unchanged_coordinator_question_list_ids(&ember)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let list_one = serde_json::json!({"open_questions": [{"request_id": "q-1"}]}).to_string();
+        record_tool_round(
+            &db,
+            &ember,
+            1,
+            "call-list-1",
+            "list_user_questions",
+            &list_one,
+            false,
+        )
+        .await;
+        assert_eq!(
+            db.last_unchanged_coordinator_question_list_ids(&ember)
+                .await
+                .unwrap(),
+            Some(vec!["q-1".to_string()])
+        );
+
+        // Errored repeat list and failed post do not hide or reset the prior successful snapshot.
+        record_tool_round(
+            &db,
+            &ember,
+            3,
+            "call-list-2",
+            "list_user_questions",
+            "No change since your last list_user_questions call",
+            true,
+        )
+        .await;
+        record_tool_round(
+            &db,
+            &ember,
+            5,
+            "call-post-err",
+            "post_user_question",
+            "invalid input",
+            true,
+        )
+        .await;
+        assert_eq!(
+            db.last_unchanged_coordinator_question_list_ids(&ember)
+                .await
+                .unwrap(),
+            Some(vec!["q-1".to_string()])
+        );
+
+        // A successful post_user_question resets the snapshot.
+        let post_ok = serde_json::json!({"request_id": "q-2", "status": "posted"}).to_string();
+        record_tool_round(
+            &db,
+            &ember,
+            7,
+            "call-post-ok",
+            "post_user_question",
+            &post_ok,
+            false,
+        )
+        .await;
+        assert_eq!(
+            db.last_unchanged_coordinator_question_list_ids(&ember)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Another list_user_questions followed by a coordinator_question_reply resets again.
+        let list_two =
+            serde_json::json!({"open_questions": [{"request_id": "q-1"}, {"request_id": "q-2"}]})
+                .to_string();
+        record_tool_round(
+            &db,
+            &ember,
+            9,
+            "call-list-3",
+            "list_user_questions",
+            &list_two,
+            false,
+        )
+        .await;
+        assert_eq!(
+            db.last_unchanged_coordinator_question_list_ids(&ember)
+                .await
+                .unwrap(),
+            Some(vec!["q-1".to_string(), "q-2".to_string()])
+        );
+
+        db.add_message_with_seq_and_origin(
+            "reply-q1",
+            &ember,
+            11,
+            &MessageContent::user("Answer"),
+            None,
+            None,
+            &phoenix_core::domain::db_schema::InputOrigin::CoordinatorQuestionReply,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.last_unchanged_coordinator_question_list_ids(&ember)
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

@@ -151,16 +151,21 @@ confirms the agent heard them and is ready for their decision.
 
 ### REQ-AUQ-008: Low-Overhead Tool Availability
 
-THE SYSTEM SHALL mark the question tool as deferred for tool search on models
+THE SYSTEM SHALL mark the ordinary blocking question tool (`ask_user_question`) as deferred for tool search on models
 that support it
 
 WHEN the model does not support tool search
 THE SYSTEM SHALL include the tool in the standard tool list
 
-**Rationale:** The question tool is used infrequently relative to core tools
+THE Coordinator's non-blocking question tools (`post_user_question`, `list_user_questions`, `withdraw_user_question`) SHALL load eagerly in the standard tool list.
+
+**Rationale:** The blocking question tool is used infrequently relative to core tools
 like bash and patch. Deferring it via tool search reduces context token cost
 without impacting availability -- the model discovers it when it needs to ask
-a question.
+a question. For the Coordinator, `post_user_question` is paired with eager
+`list_user_questions` and `withdraw_user_question`; keeping it eager avoids
+re-discovering it after turn-boundary replay clears and prevents models from
+falling back to repeated `list_user_questions` calls.
 
 ---
 
@@ -325,6 +330,13 @@ THE Coordinator SHALL be able to list its open questions with their request
 identities, oldest first,
 AND its prompt SHALL direct it to check that list before asking and after a
 continuation, so it does not ask again what is already open.
+
+WHEN the Coordinator calls `list_user_questions` again in the same transcript
+AND no `post_user_question`, `withdraw_user_question`, or delivered
+`coordinator_question_reply` has occurred since the last successful listing
+AND the live open-question request identities are unchanged
+THE SYSTEM SHALL return a tool error naming the unchanged open request
+identities and directing the Coordinator not to poll.
 
 **Rationale:** A question that no longer matters should not wait for the user.
 
