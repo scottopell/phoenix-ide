@@ -125,12 +125,10 @@ async fn peer_fallback_auth(
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
-    if request.uri().path() == "/api/federation/peer"
-        || request.uri().path().starts_with("/api/federation/peer/")
-    {
-        super::auth::peer_auth_middleware(State(state), request, next).await
-    } else {
+    if request.uri().path().starts_with("/api/private/projects/") {
         next.run(request).await
+    } else {
+        super::auth::peer_auth_middleware(State(state), request, next).await
     }
 }
 
@@ -20172,6 +20170,11 @@ mod lifecycle_handler_tests {
             .await
             .unwrap();
         assert_eq!(disabled.status(), StatusCode::FORBIDDEN);
+        let disabled_share = create_router(state.clone())
+            .oneshot(request("GET", "/api/share/missing/unknown", None))
+            .await
+            .unwrap();
+        assert_eq!(disabled_share.status(), StatusCode::FORBIDDEN);
 
         state
             .runtime
@@ -20199,6 +20202,12 @@ mod lifecycle_handler_tests {
             (
                 "POST",
                 "/api/private/projects/missing",
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "GET",
+                "/api/share/missing/unknown",
                 None,
                 StatusCode::UNAUTHORIZED,
             ),
