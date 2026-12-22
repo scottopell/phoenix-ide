@@ -211,7 +211,7 @@ impl McpClientManager {
                         phoenix_time::timer::sleep_until(deadline).await;
                     } else {
                         // The existing loopback listener owns both acceptance and completion grace.
-                        std::future::pending().await
+                        std::future::pending::<()>().await;
                     }
                 } => {},
             }
