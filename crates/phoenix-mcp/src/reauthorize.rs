@@ -66,10 +66,19 @@ fn allowed_scopes(granted: &[String], ceiling: &[String], configured: &[String])
 
 impl McpClientManager {
     pub(super) fn ready_reauthorization_attempt_id(
-        &self, name: &str, handle: &super::SupervisorHandle, epoch: u64,
+        &self,
+        name: &str,
+        handle: &super::SupervisorHandle,
+        epoch: u64,
     ) -> Option<uuid::Uuid> {
-        self.oauth.pending.lock().unwrap().get(name)?
-            .ready_reauthorization.as_ref()?.pending_id_on(handle, epoch)
+        self.oauth
+            .pending
+            .lock()
+            .unwrap()
+            .get(name)?
+            .ready_reauthorization
+            .as_ref()?
+            .pending_id_on(handle, epoch)
     }
 
     pub(super) async fn ready_reauthorization_target(
