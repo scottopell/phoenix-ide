@@ -768,7 +768,7 @@ async fn sidecar_removal_during_refresh_discards_the_reply() {
     let grant_id = store.replace_token(&old).await.unwrap();
     let sidecar = dir.path().join("gmail-desktop-client.json");
     let (endpoint, request) = fake_endpoint(token_reply(), move || {
-        std::fs::remove_file(sidecar).unwrap()
+        std::fs::remove_file(sidecar).unwrap();
     })
     .await;
     let result = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
