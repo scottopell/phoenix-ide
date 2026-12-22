@@ -573,9 +573,9 @@ async fn managed_siblings_have_distinct_external_checkouts() {
     let db = Database::open_in_memory().await.unwrap();
     let home = tempfile::tempdir().unwrap();
     let manager = manager(db.clone(), home.path());
-    let managed = intent(&fixture.repo, ProductCreationWorkspace::ManagedWorktree);
-    accept(&db, "sibling-one", &managed).await;
-    accept(&db, "sibling-two", &managed).await;
+    let creation_intent = intent(&fixture.repo, ProductCreationWorkspace::ManagedWorktree);
+    accept(&db, "sibling-one", &creation_intent).await;
+    accept(&db, "sibling-two", &creation_intent).await;
     drain_pending_jobs(&manager).await.unwrap();
     let first = job(&db, "sibling-one").await;
     let second = job(&db, "sibling-two").await;

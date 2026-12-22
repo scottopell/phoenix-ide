@@ -94,7 +94,10 @@ WHEN a new standalone managed worktree is created for a Git-backed ProductConver
 THE SYSTEM SHALL place it at `Developer/Phoenix/{product-conversation-id}/checkout` beneath the server user's home directory, outside the input repository
 AND SHALL NOT modify the source checkout's files, index, refs, tracked ignore files, or local Git exclude to accommodate the workspace
 AND SHALL preserve the exact persisted destination and repository association of an existing reservation rather than move or replace it
+AND SHALL reject placement within any selected checkout or its main checkout using actual filesystem identities, including case aliases
 AND SHALL accept replay only for the exact legacy destination or the exact external destination under the configured home, retaining other reservations for investigation
+AND SHALL verify a replayed worktree's exact root and Git common directory against the current source before accepting its ownership marker
+AND SHALL NOT publish a direct conversation while an active worktree reservation exists, including when the source no longer resolves as Git
 AND SHALL retain an active reservation and report an actionable ambiguity on creation failure without assuming a missing path proves safe release
 AND SHALL serialize cancellation cleanup with repository mutation and retain a missing reserved path as ambiguous
 

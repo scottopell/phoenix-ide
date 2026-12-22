@@ -1,8 +1,17 @@
-# ADR-389: External standalone managed workspaces
+# ADR-389: Place standalone managed workspaces outside input repositories
+
+- **Status:** Accepted
+- **Date:** 2026-12-22
+- **Affects:** `specs/conversation-creation`, `specs/work-lifecycle`
 
 ## Context
 
 Standalone managed conversations previously allocated linked worktrees below the source repository and modified its local Git exclude. The owner requested stable workspaces outside input roots without changing operational Close, migrating existing workspaces, or modifying source ignore and index data.
+
+## Options considered
+
+- Keep managed worktrees within source repositories and modify local ignore configuration.
+- Place newly allocated managed worktrees outside input repositories while retaining existing reservations.
 
 ## Decision
 
