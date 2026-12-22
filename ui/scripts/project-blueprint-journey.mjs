@@ -1306,16 +1306,16 @@ try {
     assert.equal(privateSnapshot.product_conversation_id, privatePublished.id);
     const privateRuntimeId = privateSnapshot.writable_transcript_row_id;
     assert.ok(privateRuntimeId && ![liveRuntimeId, directRuntimeId].includes(privateRuntimeId));
-    const privateExchange = await readInitialExchange(privateView, privatePublished.requestId, { objective: privateObjective });
-    await privateView.waitForFunction(async ({ runtimeId, requestId, assistantMessageId }) => {
+    await privateView.waitForFunction(async ({ runtimeId, requestId }) => {
       const response = await fetch(`/api/test/projects/blueprints/runtime-state/${encodeURIComponent(runtimeId)}`);
       if (!response.ok) return false;
       const state = await response.json();
       return state.privateManagerIdle && state.steeringQueue.length === 0
         && state.messages.length === 2
         && state.messages.some(row => row[0] === requestId && row[2] === 'user')
-        && state.messages.some(row => row[0] === assistantMessageId && row[2] === 'agent');
-    }, { runtimeId: privateRuntimeId, requestId: privatePublished.requestId, assistantMessageId: privateExchange.assistantMessageId }, { timeout: 180000 });
+        && state.messages.some(row => row[2] === 'agent');
+    }, { runtimeId: privateRuntimeId, requestId: privatePublished.requestId }, { timeout: 180000 });
+    const privateExchange = await readInitialExchange(privateView, privatePublished.requestId, { objective: privateObjective });
     const privateBeforeReopen = await readRuntimeState(privateView, privateRuntimeId);
     assert.equal(privateBeforeReopen.privateManagerHandle, true, 'the server manager owns the private runtime');
     async function replayPrivateMember(tab) {

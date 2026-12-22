@@ -127,8 +127,13 @@ async fn submit(
         let (tx, rx) = tokio::sync::oneshot::channel();
         let uncertain = tasks.uncertain.clone();
         let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = tasks.submit_gate.lock().unwrap().take();
         let task = tokio::spawn(async move {
             let _guard = guard;
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
             let result = Box::pin(submit_owned(state, id, input, Some(started.clone()))).await;
             if result.is_ok() || !started.load(Ordering::SeqCst) {
                 uncertain.store(false, Ordering::SeqCst);
@@ -215,6 +220,10 @@ async fn submit_owned(
         access_plan: None,
         workspace: input.workspace,
     };
+    #[cfg(test)]
+    if let Some(started) = &runtime_started {
+        started.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let outcome = crate::conversation_actions::accept_private_direct_project(
         &state.runtime,
         &request,
@@ -227,10 +236,6 @@ async fn submit_owned(
             return Err(fixture_error(StatusCode::CONFLICT, "request conflict"))
         }
         ProductCreationAcceptOutcome::Accepted(_) | ProductCreationAcceptOutcome::Replayed(_) => {}
-    }
-    #[cfg(test)]
-    if let Some(started) = runtime_started {
-        started.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let (_, wake) = crate::runtime::creation_worker::start_direct_project_member(
         &state.runtime,

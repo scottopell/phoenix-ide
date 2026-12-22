@@ -1474,7 +1474,16 @@ async fn run_fixture_edit(
 pub(super) struct EditTasks {
     pub(super) handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     pub(super) uncertain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drain_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) edit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(super) submit_gate: std::sync::Arc<std::sync::Mutex<Option<SubmitGate>>>,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub(super) struct SubmitGate {
+    pub(super) entered: std::sync::Arc<tokio::sync::Notify>,
+    pub(super) release: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(unix)]
@@ -1485,7 +1494,10 @@ impl EditTasks {
         for task in tasks {
             failed |= task.await.is_err();
         }
-        if failed || self.uncertain.load(std::sync::atomic::Ordering::SeqCst) {
+        if failed
+            || self.uncertain.load(std::sync::atomic::Ordering::SeqCst)
+            || self.drain_failed.load(std::sync::atomic::Ordering::SeqCst)
+        {
             Err("edit task failed or panicked; runtime quiescence uncertain")
         } else {
             Ok(())
@@ -1509,7 +1521,12 @@ async fn finish_edit_fixture(
     };
     let tasks_result = match phoenix_time::timer::timeout(limit, tasks.join()).await {
         Ok(result) => result.map_err(str::to_string),
-        Err(_) => Err("fixture edit task drain timed out".to_string()),
+        Err(_) => {
+            tasks
+                .drain_failed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err("fixture edit task drain timed out".to_string())
+        }
     };
     match (server_result, tasks_result) {
         (Ok(()), Ok(())) => Ok(()),
@@ -1563,6 +1580,10 @@ async fn qualification_cleanup_bounds_failure_and_preserves_workspace() {
         .await
         .expect_err("stalled edit must fail cleanup");
     assert!(error.contains("edit task drain timed out"));
+    assert!(
+        tasks.join().await.is_err(),
+        "a timed-out drain cannot prove quiescence"
+    );
     drop(fixture);
     assert!(path.exists());
     std::fs::remove_dir_all(path).unwrap();
@@ -3472,6 +3493,11 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
         provider.clone(),
     );
     let tasks = EditTasks::default();
+    let gate = SubmitGate {
+        entered: std::sync::Arc::new(tokio::sync::Notify::new()),
+        release: std::sync::Arc::new(tokio::sync::Notify::new()),
+    };
+    *tasks.submit_gate.lock().unwrap() = Some(gate.clone());
     let app = super::private_project_member::router()
         .layer(axum::Extension(tasks.clone()))
         .layer(axum::middleware::from_fn_with_state(
@@ -3492,10 +3518,19 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
             .body(axum::body::Body::from(body.clone()))
             .unwrap()
     };
-    assert_eq!(
-        app.clone().oneshot(send()).await.unwrap().status(),
-        StatusCode::ACCEPTED
-    );
+    let request_task = tokio::spawn(app.clone().oneshot(send()));
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), gate.entered.notified())
+        .await
+        .expect("owned submission did not start");
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    assert!(tasks.uncertain.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(tasks.handles.lock().unwrap().len(), 1);
+    gate.release.notify_one();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(180), tasks.join())
+        .await
+        .expect("owned submission did not drain")
+        .expect("owned submission must settle after disconnect");
     let job = db
         .get_product_creation_job(&request)
         .await
