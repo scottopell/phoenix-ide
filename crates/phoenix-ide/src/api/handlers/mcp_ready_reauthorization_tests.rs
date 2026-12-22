@@ -130,6 +130,10 @@ async fn synthetic_provider(
             "/challenge-resource",
             get(move || std::future::ready(Json(resource_metadata.clone()))),
         )
+        .route(
+            "/.well-known/oauth-authorization-server/incompatible-issuer",
+            get(|state| std::future::ready(incompatible_authorization_metadata(state))),
+        )
         .route("/authorize", get(authorize))
         .route("/token", post(token))
         .route("/mcp", post(mcp).delete(retire))
@@ -150,7 +154,7 @@ async fn authorization_metadata(State(provider): State<Arc<Provider>>) -> Json<V
     }))
 }
 
-async fn incompatible_authorization_metadata(State(provider): State<Arc<Provider>>) -> Json<Value> {
+fn incompatible_authorization_metadata(State(provider): State<Arc<Provider>>) -> Json<Value> {
     provider
         .incompatible_issuer_reads
         .fetch_add(1, Ordering::Relaxed);
