@@ -87,6 +87,13 @@ impl OAuthTokenRecord {
     }
 }
 
+/// The lifecycle that owns publication of a retained broker exchange.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BrokerRotationSettlement {
+    BrokerHandoff,
+    OrdinaryRefresh,
+}
+
 /// Persistence for OAuth registrations and tokens. The production impl is
 /// backed by `phoenix-db`; tests (and a manager constructed without a
 /// database) use [`MemoryOAuthStore`]. Errors are display strings — OAuth
@@ -150,6 +157,7 @@ pub trait OAuthStore: Send + Sync {
         _previous_scope_text: &str,
         _registration: &OAuthRegistrationRecord,
         _token: &OAuthTokenWrite,
+        _settlement: BrokerRotationSettlement,
     ) -> Result<bool, String> {
         Err("Broker renewal is unsupported by this store".into())
     }

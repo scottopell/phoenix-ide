@@ -34,6 +34,8 @@ pub(super) struct Service {
     fixture_root: Option<Vec<u8>>,
     #[cfg(test)]
     renewal_verification_events: Option<RenewalVerificationEvents>,
+    #[cfg(test)]
+    before_renewal_events: Option<RenewalVerificationEvents>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +207,8 @@ impl Service {
             fixture_root: None,
             #[cfg(test)]
             renewal_verification_events: None,
+            #[cfg(test)]
+            before_renewal_events: None,
         }
     }
 
@@ -334,7 +338,9 @@ impl Service {
             None
         };
         let grant = self.eligible(approved).await?;
-        let renewal = if renewal.is_none() && grant.kind == McpBrokerBearerKind::Renewed {
+        let renewal = if grant.kind == McpBrokerBearerKind::Saved {
+            None
+        } else if renewal.is_none() {
             let (manager, _) = self
                 .renewal
                 .as_ref()
@@ -491,6 +497,8 @@ impl Service {
             .renewal
             .as_ref()
             .ok_or_else(|| Failure::before(Code::ReauthRequired))?;
+        #[cfg(test)]
+        Self::pause_for_fixture(self.before_renewal_events.as_ref()).await;
         let result = manager
             .renew_broker_grant(broker_pin(approved), deadline, stop.clone())
             .await;
@@ -508,14 +516,19 @@ impl Service {
         };
         let (manager, _) = self.renewal.as_ref().expect("renewed reads have a manager");
         #[cfg(test)]
-        if let Some(events) = self.renewal_verification_events.as_ref() {
+        Self::pause_for_fixture(self.renewal_verification_events.as_ref()).await;
+        let result = manager.verify_broker_renewal(binding, session_bearer).await;
+        self.renewal_outcome(approved, result).await
+    }
+
+    #[cfg(test)]
+    async fn pause_for_fixture(events: Option<&RenewalVerificationEvents>) {
+        if let Some(events) = events {
             let (resume, wait) = tokio::sync::oneshot::channel();
             if events.send(resume).is_ok() {
                 let _ = wait.await;
             }
         }
-        let result = manager.verify_broker_renewal(binding, session_bearer).await;
-        self.renewal_outcome(approved, result).await
     }
 
     async fn renewal_outcome<T>(

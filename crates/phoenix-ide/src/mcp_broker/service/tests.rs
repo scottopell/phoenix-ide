@@ -506,6 +506,7 @@ struct Fixture {
     upstream: Upstream,
     db: Database,
     renewal_verification_events: Option<RenewalVerificationEvents>,
+    before_renewal_events: Option<RenewalVerificationEvents>,
 }
 
 #[derive(Clone, Copy)]
@@ -542,6 +543,7 @@ impl Fixture {
             upstream,
             db: Database::open_in_memory().await.unwrap(),
             renewal_verification_events: None,
+            before_renewal_events: None,
         }
     }
 
@@ -597,6 +599,7 @@ tools = {tools}
         let listener = Listener::bind_for_tests(policy.socket_path(), &anchor).unwrap();
         let mut service = Service::new(policy, super::SavedGrants::new(self.db.clone()));
         service.renewal_verification_events = self.renewal_verification_events.clone();
+        service.before_renewal_events = self.before_renewal_events.clone();
         let stop = CancellationToken::new();
         if let Some(manager) = renewal {
             service = service.with_renewal(manager, stop.clone());
@@ -1290,7 +1293,7 @@ mod renewal {
 
     impl RenewalFixture {
         async fn start(home: &Path, recorded_target: bool) -> Self {
-            Self::start_with_options(home, recorded_target, None, None).await
+            Self::start_with_options(home, recorded_target, None, None, None).await
         }
 
         async fn start_with_options(
@@ -1298,6 +1301,7 @@ mod renewal {
             recorded_target: bool,
             renewal_verification_events: Option<RenewalVerificationEvents>,
             first_idle_get: Option<LatePage>,
+            before_renewal_events: Option<RenewalVerificationEvents>,
         ) -> Self {
             let upstream = Upstream::start_with_tls(
                 fs::read(home.join("root.pem")).unwrap(),
@@ -1308,6 +1312,7 @@ mod renewal {
             *upstream.transcript.first_idle_get.lock().unwrap() = first_idle_get;
             let mut fixture = Fixture::with_upstream(upstream).await;
             fixture.renewal_verification_events = renewal_verification_events;
+            fixture.before_renewal_events = before_renewal_events;
             let endpoint = &fixture.upstream.endpoint;
             let issuer = endpoint.strip_suffix(PATH).unwrap();
             let native = home.join("phoenix-ide/config.toml");
@@ -1888,7 +1893,8 @@ mod renewal {
     async fn rotation_during_verification_refuses_stale_bearer(home: &Path) {
         for after_open in [false, true] {
             let (verified, mut verifications) = mpsc::unbounded_channel();
-            let run = RenewalFixture::start_with_options(home, true, Some(verified), None).await;
+            let run =
+                RenewalFixture::start_with_options(home, true, Some(verified), None, None).await;
             let f = &run.fixture;
             let discovery = f.discover_with("initial").await;
             run.expire().await;
@@ -1956,7 +1962,7 @@ mod renewal {
     async fn live_binding_change_after_eligibility_refuses_before_dispatch(home: &Path) {
         for change_registration in [false, true] {
             let (hook, mut verifications) = mpsc::unbounded_channel();
-            let run = RenewalFixture::start_with_options(home, true, Some(hook), None).await;
+            let run = RenewalFixture::start_with_options(home, true, Some(hook), None, None).await;
             let f = &run.fixture;
             let discovery = f.discover_with("initial").await;
             run.expire().await;
@@ -2118,6 +2124,37 @@ mod renewal {
         run.close().await;
     }
 
+    async fn ordinary_same_grant_refresh_after_expiry_read_needs_no_broker_receipt(home: &Path) {
+        let (hook, mut events) = mpsc::unbounded_channel();
+        let run = RenewalFixture::start_with_options(home, true, None, None, Some(hook)).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let args = calendar_args(None);
+        let ordinary = async {
+            let resume =
+                phoenix_time::timer::timeout(Duration::from_secs(4), async { events.recv().await })
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut row = run.store.token(SLOT).await.unwrap().unwrap();
+            row.token.expires_at = phoenix_time::utc_now().timestamp() + 3600;
+            row.token.access_token = "rotated".into();
+            assert!(run
+                .store
+                .refresh_token(run.grant, &row.token)
+                .await
+                .unwrap());
+            resume.send(()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), ordinary);
+        assert_data(&reply, &page(1));
+        f.upstream
+            .assert_session("rotated", Some(json!({"name":CALENDAR, "arguments":args})));
+        run.assert_exchanges(0);
+        run.close().await;
+    }
+
     async fn fresh_broker_reads_cannot_repin_a_changed_registration(home: &Path) {
         let run = RenewalFixture::start(home, true).await;
         let f = &run.fixture;
@@ -2243,7 +2280,7 @@ mod renewal {
 
     async fn rotated_idle_stream_still_reports_session_reset(home: &Path) {
         let (hold, old_get, release) = hold_response();
-        let run = RenewalFixture::start_with_options(home, true, None, Some(hold)).await;
+        let run = RenewalFixture::start_with_options(home, true, None, Some(hold), None).await;
         let f = &run.fixture;
         exchange_started(old_get).await;
         let discovery = f.discover_with("initial").await;
@@ -2308,6 +2345,7 @@ mod renewal {
             saved_rotation_is_invisible_while_its_acceptance_is_held(home).await;
             native_edit_during_publication_cannot_authorize_fresh_reads(home).await;
             fresh_broker_reads_cannot_repin_a_changed_registration(home).await;
+            ordinary_same_grant_refresh_after_expiry_read_needs_no_broker_receipt(home).await;
             delayed_ordinary_401_cannot_refresh_or_replay_after_rotation(home).await;
             changed_scopes_and_legacy_refuse(home).await;
             malformed_returned_scopes_fail_closed(home).await;

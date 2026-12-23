@@ -1991,6 +1991,20 @@ impl OAuthRuntime {
         refresh: PendingTokenRefresh,
         desktop: Option<Arc<GmailDesktopDispatch>>,
     ) -> Result<OAuthBearer, RefreshFailure> {
+        self.settle_refreshed_token(
+            refresh,
+            desktop,
+            oauth::BrokerRotationSettlement::OrdinaryRefresh,
+        )
+        .await
+    }
+
+    async fn settle_refreshed_token(
+        &self,
+        refresh: PendingTokenRefresh,
+        desktop: Option<Arc<GmailDesktopDispatch>>,
+        settlement: oauth::BrokerRotationSettlement,
+    ) -> Result<OAuthBearer, RefreshFailure> {
         if refresh.token.gmail_desktop_binding != desktop.as_ref().map(|guard| guard.binding)
             || desktop.as_ref().is_some_and(|guard| !guard.is_current())
         {
@@ -2010,6 +2024,7 @@ impl OAuthRuntime {
                     &proof.scope_text,
                     &proof.registration,
                     &refresh.token,
+                    settlement,
                 )
                 .await
         } else {

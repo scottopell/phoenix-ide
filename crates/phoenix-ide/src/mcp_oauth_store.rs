@@ -9,7 +9,8 @@ use crate::db::{
     McpOAuthTokenWrite, NativeOAuthGrantCandidate,
 };
 use crate::tools::mcp::oauth::{
-    LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
+    BrokerRotationSettlement, LoopbackRegistration, OAuthRegistrationRecord, OAuthStore,
+    OAuthTokenRecord, OAuthTokenWrite,
 };
 use async_trait::async_trait;
 
@@ -290,20 +291,22 @@ impl OAuthStore for DbOAuthStore {
         previous_scope_text: &str,
         registration: &OAuthRegistrationRecord,
         token: &OAuthTokenWrite,
+        settlement: BrokerRotationSettlement,
     ) -> Result<bool, String> {
         let staged = self
             .db
-            .refresh_mcp_broker_grant(
+            .settle_mcp_broker_rotation(
                 previous.grant_id,
                 &token_write(&previous.token),
                 previous_scope_text,
                 &registration_row(registration),
                 &token_write(token),
+                settlement == BrokerRotationSettlement::BrokerHandoff,
             )
             .await
             .map_err(|_| "broker renewal could not be saved".to_owned())?;
         #[cfg(test)]
-        if staged {
+        if staged && settlement == BrokerRotationSettlement::BrokerHandoff {
             Self::pause_at_gate(&self.broker_save_gate).await;
         }
         Ok(staged)

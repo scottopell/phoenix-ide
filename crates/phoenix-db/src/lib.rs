@@ -4660,6 +4660,30 @@ impl Database {
         registration: &McpOAuthRegistrationRow,
         token: &McpOAuthTokenWrite,
     ) -> DbResult<bool> {
+        self.settle_mcp_broker_rotation(
+            grant,
+            previous,
+            previous_scope_text,
+            registration,
+            token,
+            true,
+        )
+        .await
+    }
+
+    /// Persist a retained broker rotation through ordinary manager recovery, or stage it for broker acceptance.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot compare and update the exact predecessor.
+    pub async fn settle_mcp_broker_rotation(
+        &self,
+        grant: McpOAuthGrantId,
+        previous: &McpOAuthTokenWrite,
+        previous_scope_text: &str,
+        registration: &McpOAuthRegistrationRow,
+        token: &McpOAuthTokenWrite,
+        pending: bool,
+    ) -> DbResult<bool> {
         if token.refresh_target != previous.refresh_target
             || token.server_name != previous.server_name
             || token.resource_uri != previous.resource_uri
@@ -4671,7 +4695,7 @@ impl Database {
         let Some(query) = bind_mcp_broker_exact_row(
             mcp_broker_exact_row!(
                 "UPDATE mcp_oauth_tokens SET scopes = ?15, access_token = ?16,
-                     refresh_token = ?17, expires_at = ?18, broker_rotation_state = 1, broker_accepted_registration = NULL",
+                     refresh_token = ?17, expires_at = ?18, broker_rotation_state = ?19, broker_accepted_registration = NULL",
                 "0, 2"
             ),
             &grant,
@@ -4686,6 +4710,7 @@ impl Database {
             .bind(&token.access_token)
             .bind(&token.refresh_token)
             .bind(token.expires_at)
+            .bind(pending)
             .execute(&self.pool)
             .await?;
         Ok(changed.rows_affected() == 1)
@@ -21075,6 +21100,48 @@ mod tests {
         let db = Database::open_migrated_for_test(path).await.unwrap();
         assert!(!db
             .approved_mcp_broker_rotation_current(id, &rotated, &changed_registration)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn mcp_broker_retained_response_settled_by_ordinary_oauth_does_not_stay_pending() {
+        let db = Database::open_in_memory().await.unwrap();
+        let (registration, previous, rotated) = broker_rotation_tokens();
+        db.upsert_mcp_oauth_registration(&registration)
+            .await
+            .unwrap();
+        let grant = db.replace_mcp_oauth_token(&previous).await.unwrap();
+        let mut wrong = previous.clone();
+        wrong.refresh_token = Some("not-the-predecessor".into());
+        assert!(!db
+            .settle_mcp_broker_rotation(
+                grant,
+                &wrong,
+                &previous.scopes,
+                &registration,
+                &rotated,
+                false
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .settle_mcp_broker_rotation(
+                grant,
+                &previous,
+                &previous.scopes,
+                &registration,
+                &rotated,
+                false
+            )
+            .await
+            .unwrap());
+        assert!(
+            matches!(db.mcp_broker_grant(&previous.server_name).await.unwrap(),
+            McpBrokerGrantState::Available(grant) if grant.kind == McpBrokerBearerKind::Saved && grant.access_token == rotated.access_token)
+        );
+        assert!(!db
+            .approved_mcp_broker_rotation_current(grant, &rotated, &registration)
             .await
             .unwrap());
     }

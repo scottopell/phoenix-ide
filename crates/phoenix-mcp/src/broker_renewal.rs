@@ -409,7 +409,15 @@ impl McpClientManager {
                 matches_required_grant(required, pin.endpoint.as_str(), &refresh.token)
             });
         let remains_expired = refresh.token.expires_at <= phoenix_time::utc_now().timestamp();
-        let Ok(bearer) = self.oauth.persist_refreshed_token(refresh, None).await else {
+        let Ok(bearer) = self
+            .oauth
+            .settle_refreshed_token(
+                refresh,
+                None,
+                oauth::BrokerRotationSettlement::BrokerHandoff,
+            )
+            .await
+        else {
             return self.uncommitted_broker_rotation(saved, Unavailable).await;
         };
         if !approved {
