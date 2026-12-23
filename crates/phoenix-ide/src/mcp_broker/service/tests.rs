@@ -761,6 +761,7 @@ fn assert_eligible(reply: &Value) {
     );
 }
 
+#[track_caller]
 fn assert_error(reply: &Value, code: &str, dispatch: &str) {
     assert_eq!(
         reply,
@@ -1843,7 +1844,7 @@ mod renewal {
             .await;
         assert_error(
             &fixture.call(&discovery, CALENDAR, &args).await,
-            "unavailable",
+            "reauth_required",
             "not_sent",
         );
         fixture.upstream.assert_no_requests();

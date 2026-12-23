@@ -138,10 +138,10 @@ impl McpClientManager {
         deadline: Instant,
         stop: CancellationToken,
     ) -> RenewalResult {
-        let binding = self
-            .bind_connection(&pin.slot)
-            .await
-            .map_err(|_| Unavailable)?;
+        let binding = match self.bind_connection(&pin.slot).await {
+            Ok(binding) => binding,
+            Err(_) => return Err(self.unready_broker_renewal(&pin).await),
+        };
         if !https_target(pin.endpoint.as_str())
             || !matches!(&binding.config, McpServerConfig::Http { url, .. } if url == pin.endpoint.as_str())
         {
@@ -156,6 +156,27 @@ impl McpClientManager {
             result = receive.wait_for(Option::is_some) => {
                 result.map_err(|_| Unavailable)?.as_ref().ok_or(Unavailable)?.clone()
             }
+        }
+    }
+
+    async fn unready_broker_renewal(&self, pin: &BrokerGrantPin) -> BrokerRenewalError {
+        let saved = self.oauth.store().token(&pin.slot).await;
+        if saved.is_ok_and(|saved| {
+            saved.is_some_and(|row| {
+                row.grant_id == pin.grant_id
+                    && row.token.resource == oauth::canonical_resource(pin.endpoint.as_str())
+                    && scopes_match(pin, &row.token.scopes)
+                    && row.is_expired()
+                    && row
+                        .token
+                        .refresh_token
+                        .as_deref()
+                        .is_none_or(|token| token.trim().is_empty())
+            })
+        }) {
+            ReauthRequired
+        } else {
+            Unavailable
         }
     }
 
