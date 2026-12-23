@@ -6855,11 +6855,14 @@ async fn project_blueprint_real_browser() {
     temp.safe_to_remove = true;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     use std::os::unix::fs::DirBuilderExt;
+    #[cfg(target_os = "macos")]
+    let _mac_authority =
+        phoenix_db::product_creation::workspace_preparation::mac_fixture_authority::install();
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
         safe_to_remove: false,
@@ -6971,6 +6974,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             composition_parent: parent.clone(),
             interrupt_claim: Some(interrupt_tx),
             delivery_wake: Some(wake_tx),
+            home: root.clone(),
         },
     );
     state.runtime.start_creation_worker().await.unwrap();
@@ -6991,6 +6995,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     assert_eq!(reservations.len(), 1);
     assert_eq!(reservations[0].status, "present");
     let checkout = std::path::PathBuf::from(&reservations[0].resource_identity);
+    assert!(checkout.starts_with(root.join("Developer/Phoenix")));
     assert_ne!(
         std::fs::canonicalize(&checkout).unwrap(),
         std::fs::canonicalize(&source).unwrap()
@@ -7146,24 +7151,9 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::fs::read_to_string(sibling.join("keep")).unwrap(),
         "git-content"
     );
-    let history_before_reopen = db.get_messages(&id).await.unwrap();
-    assert!(history_before_reopen.len() >= 4);
-    let reopened = db
-        .verify_published_project_workspace_for_qualification(&request)
-        .await
-        .unwrap();
-    assert_eq!(reopened, conversation.cwd);
-    assert_eq!(
-        serde_json::to_value(db.get_messages(&id).await.unwrap()).unwrap(),
-        serde_json::to_value(history_before_reopen).unwrap()
-    );
-    assert_eq!(
-        db.get_product_creation_resource_reservations(&request)
-            .await
-            .unwrap()[0]
-            .resource_identity,
-        checkout.to_str().unwrap()
-    );
+    let history_before_reopen = serde_json::to_value(db.get_messages(&id).await.unwrap()).unwrap();
+    assert!(history_before_reopen.as_array().unwrap().len() >= 4);
+    let expected_cwd = conversation.cwd.clone();
     state
         .runtime
         .signal_fatal_local_authority("private worker test shutdown");
@@ -7179,5 +7169,69 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
         .lock()
         .unwrap() = None;
+    drop(db);
+    let reopened_db =
+        phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap()
+            .with_qualification_composition_parent(&parent)
+            .unwrap();
+    let reopen_gate = std::sync::Arc::new(QualificationGate::default());
+    let reopened_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        reopened_db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm {
+            gate: Some(reopen_gate.clone()),
+            ..Default::default()
+        }),
+    );
+    let reopened = reopened_db
+        .verify_published_project_workspace_for_qualification(&request)
+        .await
+        .unwrap();
+    assert_eq!(reopened, expected_cwd);
+    assert_eq!(
+        reopened_db.get_conversation(&id).await.unwrap().cwd,
+        expected_cwd
+    );
+    assert_eq!(
+        reopened_db
+            .get_product_creation_resource_reservations(&request)
+            .await
+            .unwrap()[0]
+            .resource_identity,
+        checkout.to_str().unwrap()
+    );
+    let selected = crate::runtime::creation_worker::select_published_project_qualification(
+        &reopened_state.runtime,
+        &request,
+    )
+    .await
+    .unwrap();
+    let (outcome, private) = Box::pin(
+        reopened_state
+            .runtime
+            .wake_published_project_qualification(selected),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::runtime::SteeringWakeOutcome::NothingToDrain
+    ));
+    assert_eq!(
+        private.handle.state_rx.borrow().phase,
+        crate::state_machine::ConvState::Idle
+    );
+    assert_eq!(
+        reopen_gate.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
+        history_before_reopen
+    );
+    private.retire().await.unwrap();
+    drop(reopened_state);
+    drop(reopened_db);
     temp.safe_to_remove = true;
 }

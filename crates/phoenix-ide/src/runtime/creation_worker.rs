@@ -7,6 +7,7 @@ pub(crate) struct PrivateWorkerQualification {
     pub composition_parent: PathBuf,
     pub interrupt_claim: Option<tokio::sync::oneshot::Sender<()>>,
     pub delivery_wake: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    pub home: PathBuf,
 }
 
 #[cfg(all(test, unix))]
@@ -2361,6 +2362,20 @@ pub(crate) async fn prepare_project_root_start(
         "{}-project-root-{ordinal}",
         claimed.job.product_conversation_id
     );
+    #[cfg(all(test, unix))]
+    let qualification_home = PRIVATE_WORKER_QUALIFICATION
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|config| config.request_id == request_id)
+        .map(|config| config.home.clone());
+    #[cfg(all(test, unix))]
+    let path = if let Some(home) = qualification_home {
+        external_managed_worktree_path(&home, Path::new(&repository), &key)?
+    } else {
+        deterministic_worktree_path(&repository, &key)
+    };
+    #[cfg(not(all(test, unix)))]
     let path = deterministic_worktree_path(&repository, &key);
     let path = path
         .to_str()
