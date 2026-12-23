@@ -1743,7 +1743,6 @@ async fn edit_published_member_owned(
     let cwd = std::path::Path::new(&cwd);
     let (link_name, other_name) = match edit {
         FixtureEdit::Managed => ("0-managed", "1-shared"),
-        #[cfg(target_os = "linux")]
         FixtureEdit::Shared => ("1-shared", "0-managed"),
     };
     let link = cwd.join(link_name);
@@ -7140,8 +7139,16 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let job = match job {
+        Ok(job) => job,
+        Err(error) => panic!(
+            "worker publication timed out: {error}; job={:?}; reservations={:?}",
+            db.get_product_creation_job(&request).await,
+            db.get_product_creation_resource_reservations(&request)
+                .await,
+        ),
+    };
     assert!(job.claim_generation > first.claim_generation);
     let id = job.published_conversation_id.unwrap();
     let conversation = db.get_conversation(&id).await.unwrap();
