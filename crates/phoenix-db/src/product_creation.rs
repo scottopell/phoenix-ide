@@ -968,7 +968,7 @@ impl Database {
     /// Panics if the test clock mutex is poisoned.
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_set_product_creation_now(&self, now: DateTime<Utc>) {
-        *self.product_creation_test_now.lock().unwrap() = Some(now);
+        self.product_creation_test_now.lock().unwrap().now = Some(now);
     }
 
     /// # Panics
@@ -976,7 +976,34 @@ impl Database {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn test_product_creation_now(&self) -> Option<DateTime<Utc>> {
-        *self.product_creation_test_now.lock().unwrap()
+        self.product_creation_test_now.lock().unwrap().now
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn qualification_enable_worker_project(&self, request_id: &str) {
+        self.product_creation_test_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .private_worker_request = Some(request_id.to_owned());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn qualification_is_worker_project(&self, request_id: &str) -> bool {
+        self.private_worker_project_request().as_deref() == Some(request_id)
+    }
+
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(clippy::unused_self))]
+    fn private_worker_project_request(&self) -> Option<String> {
+        #[cfg(any(test, feature = "test-support"))]
+        return self
+            .product_creation_test_now
+            .lock()
+            .unwrap()
+            .private_worker_request
+            .clone();
+        #[cfg(not(any(test, feature = "test-support")))]
+        None
     }
 
     #[cfg_attr(not(any(test, feature = "test-support")), allow(clippy::unused_self))]
@@ -2287,7 +2314,7 @@ impl Database {
                  updated_at_unix_micros = ?4
              WHERE request_id = (
                  SELECT request_id FROM product_creation_jobs
-                 WHERE NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+                 WHERE (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?5)
                    AND (status = 'accepted'
                     OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?4)
                     OR (status = 'claimed' AND claim_lease_until_unix_micros <= ?4))
@@ -2323,6 +2350,7 @@ impl Database {
         .bind(token)
         .bind(lease_until)
         .bind(now_str)
+        .bind(self.private_worker_project_request())
         .fetch_optional(&self.pool)
         .await?
         .map(parse_product_creation_job_row)
@@ -3127,13 +3155,14 @@ impl Database {
              FROM product_creation_jobs
              WHERE status = 'delivery_pending'
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
-               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?2)
                AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= ?1)
                AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= ?1)
              ORDER BY delivery_retry_at_unix_micros, updated_at_unix_micros, request_id
              LIMIT 1",
         )
         .bind(now_micros)
+        .bind(self.private_worker_project_request())
         .fetch_optional(&mut *tx)
         .await?;
         let Some((request_id, delivery_attempt_count)) = candidate else {
@@ -3149,7 +3178,7 @@ impl Database {
                  updated_at_unix_micros = ?4
              WHERE request_id = ?5 AND status = 'delivery_pending'
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
-               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?7)
                AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= ?4)
                AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= ?4)
                AND delivery_attempt_count = ?6",
@@ -3160,6 +3189,7 @@ impl Database {
         .bind(now_micros)
         .bind(&request_id)
         .bind(delivery_attempt_count)
+        .bind(self.private_worker_project_request())
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() != 1 {
@@ -4644,10 +4674,10 @@ impl Database {
         let deadline: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(deadline) FROM (
                  SELECT accepted_at_unix_micros AS deadline
-                 FROM product_creation_jobs WHERE status = 'accepted' AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+                 FROM product_creation_jobs WHERE status = 'accepted' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
                  UNION ALL SELECT retry_at_unix_micros
-                 FROM product_creation_jobs WHERE status = 'retry_scheduled' AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
-                 UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed' AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+                 FROM product_creation_jobs WHERE status = 'retry_scheduled' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                 UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
                  UNION ALL SELECT CASE
                      WHEN delivery_retry_at_unix_micros IS NULL THEN claim_lease_until_unix_micros
                      WHEN claim_lease_until_unix_micros IS NULL THEN delivery_retry_at_unix_micros
@@ -4655,7 +4685,7 @@ impl Database {
                      ELSE claim_lease_until_unix_micros
                  END FROM product_creation_jobs
                  WHERE status = 'delivery_pending'
-                   AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+                   AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
                    AND EXISTS (
                        SELECT 1 FROM conversations c
                        WHERE c.id = product_creation_jobs.published_conversation_id
@@ -4673,6 +4703,7 @@ impl Database {
                    AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
              )",
         )
+        .bind(self.private_worker_project_request())
         .fetch_one(&self.pool)
         .await?;
         Ok(deadline.map(unix_micros_to_datetime).transpose()?)

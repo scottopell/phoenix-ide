@@ -1,6 +1,19 @@
 #[cfg(test)]
 static TEST_PUBLICATION_CONTENTION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+#[cfg(all(test, unix))]
+pub(crate) struct PrivateWorkerQualification {
+    pub request_id: String,
+    pub composition_parent: PathBuf,
+    pub interrupt_claim: Option<tokio::sync::oneshot::Sender<()>>,
+    pub delivery_wake: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+}
+
+#[cfg(all(test, unix))]
+pub(crate) static PRIVATE_WORKER_QUALIFICATION: std::sync::Mutex<
+    Option<PrivateWorkerQualification>,
+> = std::sync::Mutex::new(None);
+
 use crate::api::handlers::{generate_slug, slugify_label, title_from_text};
 use crate::db::{
     ConvMode, ConversationCreationMetadataUpdate, CreationClaimOutcome, ErrorKind, NonEmptyString,
@@ -170,6 +183,13 @@ async fn process_claimed_product_creation(
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
     use crate::db::ProductCreationProvisioningStage as Stage;
+    #[cfg(all(test, unix))]
+    if manager
+        .db()
+        .qualification_is_worker_project(&claimed.job.request_id)
+    {
+        return Box::pin(stage_private_worker_project(manager, claimed)).await;
+    }
 
     let job = &claimed.job;
     let mut current_stage = job.provisioning_stage;
@@ -1225,6 +1245,38 @@ async fn deliver_product_creation_objective(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
+    #[cfg(all(test, unix))]
+    if manager
+        .db()
+        .qualification_is_worker_project(&claimed.job.request_id)
+    {
+        return run_product_creation_until_closed(manager, claimed, async {
+            let result = async {
+                deliver_direct_project_objective(manager, claimed).await?;
+                let id = claimed
+                    .job
+                    .published_conversation_id
+                    .as_deref()
+                    .ok_or("missing staged conversation")?;
+                manager
+                    .wake_private_direct_project(id, &claimed.job.request_id)
+                    .await?;
+                Ok(())
+            }
+            .await;
+            let signal = PRIVATE_WORKER_QUALIFICATION
+                .lock()
+                .unwrap()
+                .as_mut()
+                .filter(|config| config.request_id == claimed.job.request_id)
+                .and_then(|config| config.delivery_wake.take());
+            if let Some(signal) = signal {
+                let _ = signal.send(result.clone());
+            }
+            result
+        })
+        .await;
+    }
     run_product_creation_until_closed(
         manager,
         claimed,
@@ -2071,6 +2123,203 @@ fn read_product_creation_owner_marker(worktree_path: &Path) -> Result<Option<Str
             "could not read product creation owner marker: {error}"
         )),
     }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::too_many_lines)]
+async fn stage_private_worker_project(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+) -> Result<(), String> {
+    use crate::db::ProductCreationProvisioningStage as Stage;
+    use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
+    let db = manager.db();
+    let job = &claimed.job;
+    let request = &job.request_id;
+    let parent = PRIVATE_WORKER_QUALIFICATION
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|config| config.request_id == *request)
+        .map(|config| config.composition_parent.clone())
+        .ok_or("missing private worker qualification")?;
+    let reservations = db
+        .get_product_creation_resource_reservations(request)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !reservations
+        .iter()
+        .any(|reservation| reservation.status == "present")
+    {
+        let (oid, _, checkout) = prepare_project_root_start(db, claimed, 0).await?;
+        let (repository, expected) = db
+            .claimed_project_git_root(request, 0, &claimed.claim)
+            .await
+            .map_err(|error| error.to_string())?;
+        let owner = format!("project:{request}:0");
+        let effect = format!("project-effect:{request}:0");
+        if !db
+            .admit_project_creation_effect(request, 0, &claimed.claim, &effect)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err("Project checkout effect admission lost".into());
+        }
+        let source = PathBuf::from(&repository);
+        let destination = PathBuf::from(&checkout);
+        let pin = oid.clone();
+        let token = owner.clone();
+        let evidence = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            use std::io::Write;
+            use std::os::unix::fs::MetadataExt;
+            let _lock = RepositoryMutationLock::acquire(&source).map_err(|error| error.0)?;
+            crate::project_root_observation::verify_checkout_identity(&source, &expected)?;
+            if destination.exists() {
+                return Err("unsettled destination already exists".into());
+            }
+            std::fs::create_dir_all(destination.parent().ok_or("missing checkout parent")?)
+                .map_err(|error| error.to_string())?;
+            let output = phoenix_core::git::test_command(&[])
+                .args(["worktree", "add", "--detach"])
+                .arg(&destination)
+                .arg(&pin)
+                .current_dir(&source)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                return Err(format!(
+                    "git worktree add: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            crate::project_root_observation::verify_checkout_identity(&source, &expected)?;
+            let identity = crate::project_root_observation::checkout_identity(&destination)?;
+            if identity.common_dir != expected.common_dir {
+                return Err("checkout repository changed".into());
+            }
+            let registration = phoenix_core::git::observe_linked_worktree_fingerprint(&destination)
+                .ok_or("linked checkout registration missing")?;
+            let git_dir = git_path_output(
+                &destination,
+                &["rev-parse", "--absolute-git-dir"],
+                Duration::from_secs(30),
+            )?;
+            let mut marker = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(git_dir.join(PRODUCT_CREATION_OWNER_MARKER))
+                .map_err(|e| e.to_string())?;
+            marker
+                .write_all(token.as_bytes())
+                .and_then(|()| marker.sync_all())
+                .map_err(|e| e.to_string())?;
+            let metadata = std::fs::metadata(&destination).map_err(|e| e.to_string())?;
+            if identity.checkout != format!("{}:{}", metadata.dev(), metadata.ino()) {
+                return Err("checkout identity changed".into());
+            }
+            Ok((
+                identity.checkout,
+                format!("{}:{registration}", identity.git_dir),
+                identity.common_dir,
+            ))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let physical = phoenix_db::ProjectCreationPhysicalEvidence {
+            ownership_token: &owner,
+            exact_checkout_oid: &oid,
+            checkout_identity: &evidence.0,
+            registration_identity: &evidence.1,
+            common_identity: &evidence.2,
+        };
+        if !db
+            .settle_project_creation_effect(request, 0, &claimed.claim, &effect, &physical)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err("Project checkout settlement lost".into());
+        }
+        let interrupt = PRIVATE_WORKER_QUALIFICATION
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|config| config.request_id == *request)
+            .and_then(|config| config.interrupt_claim.take());
+        if let Some(signal) = interrupt {
+            let _ = signal.send(());
+            return Ok(());
+        }
+    }
+    let destination = parent.join(job.product_conversation_id.as_str());
+    db.prepare_project_workspace(request, &claimed.claim, &destination)
+        .await
+        .map_err(|e| e.to_string())?;
+    let destination = db
+        .read_prepared_project_workspace(request, &claimed.claim)
+        .await
+        .map_err(|e| e.to_string())?;
+    for stage in [
+        Stage::ResolveRepository,
+        Stage::ResolveStartingPin,
+        Stage::MaterializeWorktree,
+        Stage::FinalizeAttachments,
+        Stage::CommitMetadata,
+    ] {
+        if !db
+            .advance_product_creation_provisioning_stage(request, &claimed.claim, stage)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Project preparation claim lost".into());
+        }
+    }
+    let now = phoenix_time::utc_now();
+    let conversation = crate::db::Conversation {
+        id: uuid::Uuid::new_v4().to_string(),
+        product_conversation_id: job.product_conversation_id.clone(),
+        slug: Some(generate_slug()),
+        title: Some(title_from_text(&job.intent.objective)),
+        cwd: destination.clone(),
+        parent_conversation_id: None,
+        user_initiated: true,
+        state: ConvState::Idle,
+        state_updated_at: now,
+        created_at: now,
+        updated_at: now,
+        archived: true,
+        model: job.intent.model.clone(),
+        effort: job.intent.effort,
+        service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
+        project_id: None,
+        conv_mode: ConvMode::Direct,
+        runtime_role: RuntimeRole::User,
+        attached_work_scope_id: Some(WorkScopeId::new()),
+        desired_base_branch: None,
+        message_count: 0,
+        transcript_generation: 1,
+        seed_parent_id: None,
+        seed_label: None,
+        continued_in_conv_id: None,
+        llm_language: job.intent.llm_language,
+        spawned_from_conversation_id: None,
+    };
+    let input = phoenix_db::ProductCreationPublishInput {
+        request_id: request.clone(),
+        claim: claimed.claim.clone(),
+        conversation,
+        authority_kind: AuthorityKind::Work,
+        environment: EnvironmentContext::UnownedCwd { cwd: destination },
+        git_publication: None,
+    };
+    if !db
+        .publish_prepared_project_for_qualification(&input)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("Project staging claim lost".into());
+    }
+    manager.kick_creation_worker();
+    Ok(())
 }
 
 #[allow(dead_code, reason = "Project scheduler is not yet enabled")]

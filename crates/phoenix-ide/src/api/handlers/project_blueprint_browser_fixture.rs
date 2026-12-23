@@ -6854,3 +6854,330 @@ async fn project_blueprint_real_browser() {
     assert_eq!(cleanup.job.request_id, request_id);
     temp.safe_to_remove = true;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut temp = QualificationTemp {
+        dir: Some(tempfile::tempdir().unwrap()),
+        safe_to_remove: false,
+    };
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let source = root.join("source");
+    let shared = root.join("shared");
+    let parent = root.join("compositions");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["init", "-q", "-b", "main"])
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(source.join("keep"), "git-content").unwrap();
+    std::fs::write(shared.join("keep"), "shared-content").unwrap();
+    std::fs::write(
+        shared.join("qualification-runtime-patch"),
+        FixtureEdit::Shared.before(),
+    )
+    .unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["add", "keep"])
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
+    assert!(phoenix_core::git::test_command(&[])
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial"
+        ])
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
+    let sibling = root.join("sibling-checkout");
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["worktree", "add", "--detach"])
+        .arg(&sibling)
+        .arg("HEAD")
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
+    let db = phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+        .await
+        .unwrap()
+        .with_qualification_composition_parent(&parent)
+        .unwrap();
+    let gate = std::sync::Arc::new(QualificationGate::default());
+    gate.release.add_permits(1);
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm {
+            gate: Some(gate.clone()),
+            ..Default::default()
+        }),
+    );
+    let project = uuid::Uuid::new_v4().to_string();
+    let request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(
+        &project,
+        "worker managed shared",
+        &[
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: source.to_str().unwrap().into(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared.to_str().unwrap().into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let (status, _) = accept_member(
+        State(state.clone()),
+        Path(project.clone()),
+        Json(MemberInput {
+            request_id: request.clone(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+            objective: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    db.qualification_enable_worker_project(&request);
+    let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel();
+    let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+    *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
+        .lock()
+        .unwrap() = Some(
+        crate::runtime::creation_worker::PrivateWorkerQualification {
+            request_id: request.clone(),
+            composition_parent: parent.clone(),
+            interrupt_claim: Some(interrupt_tx),
+            delivery_wake: Some(wake_tx),
+        },
+    );
+    state.runtime.start_creation_worker().await.unwrap();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(120), interrupt_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.status, "claimed");
+    let reservations = db
+        .get_product_creation_resource_reservations(&request)
+        .await
+        .unwrap();
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(reservations[0].status, "present");
+    let checkout = std::path::PathBuf::from(&reservations[0].resource_identity);
+    assert_ne!(
+        std::fs::canonicalize(&checkout).unwrap(),
+        std::fs::canonicalize(&source).unwrap()
+    );
+    assert!(reservations[0].ownership_token.is_some());
+    assert!(!phoenix_core::git::test_command(&[])
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .current_dir(&checkout)
+        .status()
+        .unwrap()
+        .success());
+    sqlx::query(
+        "UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1",
+    )
+    .bind(&request)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    state.runtime.kick_creation_worker();
+    let job = phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let job = db
+                .get_product_creation_job(&request)
+                .await
+                .unwrap()
+                .unwrap();
+            if job.status == "published" {
+                break job;
+            }
+            assert!(
+                !["failed", "delivery_failed"].contains(&job.status.as_str()),
+                "worker failed: {job:?}"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(job.claim_generation > first.claim_generation);
+    let id = job.published_conversation_id.unwrap();
+    let conversation = db.get_conversation(&id).await.unwrap();
+    assert!(!conversation.archived);
+    assert_eq!(
+        std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join("0-managed")).unwrap(),
+        checkout
+    );
+    assert_eq!(
+        std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join("1-shared")).unwrap(),
+        shared
+    );
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(120), wake_rx)
+        .await
+        .expect("worker delivery wake did not finish")
+        .expect("worker delivery wake signal dropped")
+        .expect("worker delivery wake failed");
+    if phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
+        .await
+        .is_err()
+    {
+        let handle = state.runtime.private_project_test_handle(&id).await;
+        let phase = handle
+            .as_ref()
+            .map(|handle| format!("{:?}", handle.state_rx.borrow().phase));
+        panic!("initial objective never reached the provider; phase={phase:?}; job={:?}; messages={:?}", db.get_product_creation_job(&request).await.unwrap(), db.get_messages(&id).await.unwrap());
+    }
+    let receipt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM steering_acceptance_receipts WHERE conversation_id=?1 AND message_id=?2")
+        .bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(receipt, 1);
+    let handle = state
+        .runtime
+        .private_project_test_handle(&id)
+        .await
+        .expect("initial objective runtime missing after provider entry");
+    let mut phases = handle.state_rx.clone();
+    let initial_messages = phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let phase = phases.borrow_and_update().phase.clone();
+            let messages = db.get_messages(&id).await.unwrap();
+            let agents = messages.iter().filter(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent).count();
+            if phase == crate::state_machine::ConvState::Idle && agents > 0 {
+                break messages;
+            }
+            if matches!(phase, crate::state_machine::ConvState::Failed { .. } | crate::state_machine::ConvState::CreationFailed { .. } | crate::state_machine::ConvState::Error { .. }) {
+                panic!("initial objective failed at {phase:?}; messages={messages:?}");
+            }
+            phases.changed().await.unwrap_or_else(|error| panic!("initial objective runtime ended at {phase:?}: {error}; messages={messages:?}"));
+        }
+    }).await.unwrap_or_else(|_| panic!("initial objective failed to settle; phase={:?}", phases.borrow().phase));
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        initial_messages
+            .iter()
+            .filter(|m| m.message_id == request
+                && m.message_type == phoenix_core::domain::db_schema::MessageType::User)
+            .count(),
+        1
+    );
+    assert_eq!(
+        initial_messages
+            .iter()
+            .filter(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent)
+            .count(),
+        1
+    );
+    assert_eq!(initial_messages.len(), 2);
+    assert!(
+        matches!(&initial_messages[0].content, phoenix_core::domain::db_schema::MessageContent::User(user)
+        if user.text == "[[scenario:plain_text]] [[ttft:0]] Project member")
+    );
+    assert!(
+        matches!(&initial_messages[1].content, phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+        if matches!(blocks.as_slice(), [phoenix_core::domain::llm_types::ContentBlock::Text { text }] if text == "I've analyzed the situation and here's what I found."))
+    );
+    state
+        .runtime
+        .evict_runtime(&id, crate::runtime::EvictionReason::SteeringReconciliation)
+        .await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        .await
+        .expect("initial runtime did not retire");
+    drop(handle);
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let tasks = EditTasks::default();
+    let exchange = run_fixture_edit(
+        state.clone(),
+        project,
+        request.clone(),
+        tasks.clone(),
+        FixtureEdit::Shared,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exchange.0["runtimeId"], id);
+    assert_eq!(
+        std::fs::read_to_string(
+            shared.join(FixtureEdit::Shared.path().trim_start_matches("1-shared/"))
+        )
+        .unwrap(),
+        FixtureEdit::Shared.after()
+    );
+    assert_eq!(
+        std::fs::read_to_string(source.join("keep")).unwrap(),
+        "git-content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("keep")).unwrap(),
+        "git-content"
+    );
+    assert!(!source.join("qualification-runtime-patch").exists());
+    assert!(!checkout.join("qualification-runtime-patch").exists());
+    assert!(!sibling.join("qualification-runtime-patch").exists());
+    assert_eq!(
+        std::fs::read_to_string(sibling.join("keep")).unwrap(),
+        "git-content"
+    );
+    let history_before_reopen = db.get_messages(&id).await.unwrap();
+    assert!(history_before_reopen.len() >= 4);
+    let reopened = db
+        .verify_published_project_workspace_for_qualification(&request)
+        .await
+        .unwrap();
+    assert_eq!(reopened, conversation.cwd);
+    assert_eq!(
+        serde_json::to_value(db.get_messages(&id).await.unwrap()).unwrap(),
+        serde_json::to_value(history_before_reopen).unwrap()
+    );
+    assert_eq!(
+        db.get_product_creation_resource_reservations(&request)
+            .await
+            .unwrap()[0]
+            .resource_identity,
+        checkout.to_str().unwrap()
+    );
+    state
+        .runtime
+        .signal_fatal_local_authority("private worker test shutdown");
+    let weak = std::sync::Arc::downgrade(&state.runtime);
+    drop(state);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+        while weak.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
+        .lock()
+        .unwrap() = None;
+    temp.safe_to_remove = true;
+}

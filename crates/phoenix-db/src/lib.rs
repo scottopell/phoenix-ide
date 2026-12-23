@@ -1959,6 +1959,13 @@ fn observe_connections(
 /// connections can be out; the rest of the pool stays available to settlement.
 pub const TOOL_PREPARATION_READS: usize = 4;
 
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct ProductCreationTestControl {
+    now: Option<chrono::DateTime<chrono::Utc>>,
+    private_worker_request: Option<String>,
+}
+
 pub struct Database {
     authority_identity: std::sync::Arc<()>,
     pool: SqlitePool,
@@ -1988,8 +1995,7 @@ pub struct Database {
         std::sync::Mutex<Option<automatic_continuation_settings::SettingsCommitTestPause>>,
     >,
     #[cfg(any(test, feature = "test-support"))]
-    product_creation_test_now:
-        std::sync::Arc<std::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>>>,
+    product_creation_test_now: std::sync::Arc<std::sync::Mutex<ProductCreationTestControl>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) steering_capacity_test_control: SteeringCapacityTestControl,
 }

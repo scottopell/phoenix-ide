@@ -6283,11 +6283,22 @@ impl RuntimeManager {
         {
             return Err("Project admission requires the published member".into());
         }
+        #[cfg(test)]
+        let workspace = if self.db().qualification_is_worker_project(request_id) {
+            self.db()
+                .verify_published_project_workspace_for_qualification(request_id)
+                .await
+        } else {
+            self.db()
+                .verify_published_direct_project_workspace(request_id)
+                .await
+        };
+        #[cfg(not(test))]
         let workspace = self
             .db()
             .verify_published_direct_project_workspace(request_id)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await;
+        let workspace = workspace.map_err(|e| e.to_string())?;
         let conversation = self
             .db()
             .get_conversation(conversation_id)

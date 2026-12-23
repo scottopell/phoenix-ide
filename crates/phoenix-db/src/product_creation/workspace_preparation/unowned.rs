@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(db.test_product_creation_now(), Some(claim.lease_until));
         let after_fence: (i64, i64, Option<String>) = sqlx::query_as("SELECT (SELECT count(*) FROM conversations WHERE id='stale-unowned-publication'), (SELECT count(*) FROM work_scopes WHERE project_mapping_request_id='direct'), published_conversation_id FROM product_creation_jobs WHERE request_id='direct'").fetch_one(db.pool()).await.unwrap();
         assert_eq!(after_fence, (0, 0, None));
-        *db.product_creation_test_now.lock().unwrap() = None;
+        db.product_creation_test_now.lock().unwrap().now = None;
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=1 WHERE request_id='direct'").execute(db.pool()).await.unwrap();
         assert!(!db
             .publish_product_creation_inner(&input, Some(destination.to_str().unwrap()), true)
