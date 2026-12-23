@@ -8,6 +8,7 @@ impl Database {
     ///
     /// # Errors
     /// Returns an error if claim, custody, capture, or filesystem identity is invalid.
+    #[allow(clippy::too_many_lines)]
     pub async fn prepare_parent_first_project_directory(
         &self,
         request_id: &str,
@@ -221,6 +222,7 @@ impl Database {
         mode: i64,
     ) -> DbResult<String> {
         use std::os::unix::fs::MetadataExt;
+        #[allow(clippy::type_complexity)]
         let facts: (String,String,String,String,String,String,String,String,String,String,String,String,String,String) = sqlx::query_as(
             "SELECT p.destination,p.parent_identity,p.directory_identity,p.shared_link_identity,g.resolved_path,g.checkout_identity,g.git_dir_identity,g.common_dir_identity,x.resolved_path,x.directory_identity,r.resource_identity,e.checkout_identity,e.registration_identity,e.common_identity FROM project_parent_first_preparations p JOIN product_creation_project_roots g ON g.request_id=p.request_id AND g.ordinal=0 AND g.kind='git_checkout' JOIN product_creation_project_roots x ON x.request_id=p.request_id AND x.ordinal=1 AND x.kind='directory' JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE p.request_id=?1 AND p.directory_identity IS NOT NULL AND p.shared_link_identity IS NOT NULL AND (SELECT count(*) FROM product_creation_project_roots z WHERE z.request_id=p.request_id)=2")
             .bind(request_id).fetch_one(&self.pool).await?;
@@ -281,17 +283,17 @@ impl Database {
         {
             return Err(DbError::Serialization("managed child changed".into()));
         }
-        if mode != 2 {
+        if mode == 2 {
+            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings b JOIN product_creation_jobs j ON j.request_id=b.request_id JOIN conversations c ON c.work_scope_id=b.work_scope_id AND c.id=j.published_conversation_id AND c.archived=0 WHERE j.request_id=?1 AND j.status='published' AND b.destination=?2)").bind(request_id).bind(&facts.0).fetch_one(&self.pool).await?;
+            if !valid {
+                return Err(DbError::Serialization("published workspace changed".into()));
+            }
+        } else {
             let oid: String = sqlx::query_scalar("SELECT exact_checkout_oid FROM product_creation_project_root_starts WHERE request_id=?1 AND ordinal=0").bind(request_id).fetch_one(&self.pool).await?;
             verify_checkout_head(&checkout, &oid)?;
             let claim = claim.ok_or_else(|| DbError::Serialization("missing claim".into()))?;
             require_live_lease(async { Ok(sqlx::query_scalar("SELECT j.claim_lease_until_unix_micros FROM product_creation_jobs j JOIN project_parent_first_preparations p ON p.request_id=j.request_id WHERE j.request_id=?1 AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND p.destination=?5 AND p.directory_identity=?6 AND ((?7=0 AND j.status='claimed' AND p.generation=?2 AND p.worker_id=?3 AND p.claim_token=?4) OR (?7=1 AND j.status='delivery_pending' AND EXISTS (SELECT 1 FROM valid_project_workspace_bindings b WHERE b.request_id=j.request_id)))")
                 .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(&facts.0).bind(&facts.2).bind(mode).fetch_optional(&self.pool).await?) }, || self.product_creation_fence_now()).await?;
-        } else {
-            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings b JOIN product_creation_jobs j ON j.request_id=b.request_id JOIN conversations c ON c.work_scope_id=b.work_scope_id AND c.id=j.published_conversation_id AND c.archived=0 WHERE j.request_id=?1 AND j.status='published' AND b.destination=?2)").bind(request_id).bind(&facts.0).fetch_one(&self.pool).await?;
-            if !valid {
-                return Err(DbError::Serialization("published workspace changed".into()));
-            }
         }
         if fd_identity(&open_directory_nofollow(&destination)?)? != facts.2 {
             return Err(DbError::Serialization(

@@ -6974,7 +6974,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .claim_next_product_creation(
             "foreign-fixture",
             "foreign-token",
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             chrono::Duration::minutes(10),
         )
         .await
