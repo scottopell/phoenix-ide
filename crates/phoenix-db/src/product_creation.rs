@@ -8068,6 +8068,9 @@ mod product_creation_tests {
                 .is_err());
             sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('damaged-project', 'Project', 0)").execute(db.pool()).await.unwrap();
             sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('damaged-project', 0, 'git_checkout', ?1)").bind(git.to_str().unwrap()).execute(db.pool()).await.unwrap();
+            let shared = root.path().join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('damaged-project', 1, 'directory', ?1)").bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
             let project = db
                 .get_project_blueprint("damaged-project")
                 .await
