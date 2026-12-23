@@ -10,10 +10,7 @@ use super::{
 use phoenix_time::timer::{sleep_until, Instant};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -64,7 +61,7 @@ struct BrokerFlight {
     pin: BrokerGrantPin,
     binding: McpConnectionBinding,
     outcome: watch::Receiver<Option<RenewalResult>>,
-    deadline: Arc<Mutex<Instant>>,
+    deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 impl McpClientManager {
@@ -89,27 +86,15 @@ impl McpClientManager {
         {
             return Err(Denied);
         }
-        loop {
-            let mut receive = self.start_or_join_broker_renewal(
-                pin.clone(),
-                binding.clone(),
-                deadline,
-                stop.clone(),
-            )?;
-            let outcome = tokio::select! {
-                biased;
-                () = stop.cancelled() => return Err(Unavailable),
-                () = sleep_until(deadline) => return Err(Deadline),
-                result = receive.wait_for(Option::is_some) => {
-                    result.map_err(|_| Unavailable)?.as_ref().ok_or(Unavailable)?.clone()
-                }
-            };
-            // A flight can close admission just as this later waiter joins it.
-            // A flight-level deadline precedes exchange; only that outcome can re-enroll.
-            if matches!(outcome, Err(Deadline)) && Instant::now() < deadline {
-                continue;
+        let mut receive =
+            self.start_or_join_broker_renewal(pin, binding, deadline, stop.clone())?;
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(Unavailable),
+            () = sleep_until(deadline) => Err(Deadline),
+            result = receive.wait_for(Option::is_some) => {
+                result.map_err(|_| Unavailable)?.as_ref().ok_or(Unavailable)?.clone()
             }
-            return outcome;
         }
     }
 
@@ -122,18 +107,20 @@ impl McpClientManager {
     ) -> Result<watch::Receiver<Option<RenewalResult>>, BrokerRenewalError> {
         let mut flights = self.oauth.broker_renewals.0.lock().unwrap();
         if let Some(active) = flights.get(&pin.slot) {
-            if active.pin == pin
-                && active.binding.handle.incarnation == binding.handle.incarnation
-                && active.binding.epoch == binding.epoch
-            {
-                let mut latest = active.deadline.lock().unwrap();
-                *latest = (*latest).max(deadline);
-                return Ok(active.outcome.clone());
+            let mut latest = active.deadline.lock().unwrap();
+            if let Some(until) = latest.as_mut() {
+                if active.pin == pin
+                    && active.binding.handle.incarnation == binding.handle.incarnation
+                    && active.binding.epoch == binding.epoch
+                {
+                    *until = (*until).max(deadline);
+                    return Ok(active.outcome.clone());
+                }
+                return Err(Unavailable);
             }
-            return Err(Unavailable);
         }
         let (send, receive) = watch::channel(None);
-        let deadline = Arc::new(Mutex::new(deadline));
+        let deadline = Arc::new(Mutex::new(Some(deadline)));
         flights.insert(
             pin.slot.clone(),
             BrokerFlight {
@@ -147,11 +134,16 @@ impl McpClientManager {
         self.spawn_background(async move {
             let slot = pin.slot.clone();
             let result = manager
-                .renew_broker_grant_owned(pin, binding, deadline, stop)
+                .renew_broker_grant_owned(pin, binding, deadline.clone(), stop)
                 .await;
             let mut flights = manager.oauth.broker_renewals.0.lock().unwrap();
             send.send_replace(Some(result));
-            flights.remove(&slot);
+            if flights
+                .get(&slot)
+                .is_some_and(|flight| Arc::ptr_eq(&flight.deadline, &deadline))
+            {
+                flights.remove(&slot);
+            }
         });
         Ok(receive)
     }
@@ -160,19 +152,19 @@ impl McpClientManager {
         self: &Arc<Self>,
         pin: BrokerGrantPin,
         binding: McpConnectionBinding,
-        deadline: Arc<Mutex<Instant>>,
+        deadline: Arc<Mutex<Option<Instant>>>,
         stop: CancellationToken,
     ) -> RenewalResult {
         let gate = self.oauth.mutation_gate(&pin.slot);
         let wait = gate.lock();
         tokio::pin!(wait);
         let _owner = loop {
-            let latest = *deadline.lock().unwrap();
+            let latest = (*deadline.lock().unwrap()).ok_or(Deadline)?;
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return Err(Unavailable),
                 () = sleep_until(latest) => {
-                    if Instant::now() >= *deadline.lock().unwrap() { return Err(Deadline); }
+                    if !can_admit(&deadline) { return Err(Deadline); }
                 }
                 owner = &mut wait => break owner,
             }
@@ -189,8 +181,8 @@ impl McpClientManager {
             saved,
             registration: verified.registration.clone(),
         };
-        let (guard, admission_expired) =
-            self.broker_exchange_guard(&verified, &original, deadline, stop.clone());
+        let guard =
+            self.broker_exchange_guard(&verified, &original, deadline.clone(), stop.clone());
         let retained = self
             .oauth
             .unpersisted_refresh_tokens
@@ -238,7 +230,7 @@ impl McpClientManager {
                         broker: None,
                     }
                 }
-                Err(RefreshFailure::Permanent(_)) if admission_expired.load(Ordering::Relaxed) => {
+                Err(RefreshFailure::Permanent(_)) if deadline.lock().unwrap().is_none() => {
                     return Err(Deadline);
                 }
                 Err(RefreshFailure::Transient(..) | RefreshFailure::Permanent(_)) => {
@@ -264,24 +256,21 @@ impl McpClientManager {
         self: &Arc<Self>,
         verified: &BrokerRenewalBinding,
         saved: &BrokerRefreshPredecessor,
-        deadline: Arc<Mutex<Instant>>,
+        deadline: Arc<Mutex<Option<Instant>>>,
         stop: CancellationToken,
-    ) -> (NativeDispatchGuard, Arc<AtomicBool>) {
+    ) -> NativeDispatchGuard {
         let manager = Arc::clone(self);
         let approved = Arc::new(verified.clone());
         let expected = Arc::new(saved.clone());
-        let admission_expired = Arc::new(AtomicBool::new(false));
-        let guard_expiry = admission_expired.clone();
-        let guard = NativeDispatchGuard {
+        NativeDispatchGuard {
             grant: verified.pin.grant_id,
             verify: Arc::new(move || {
-                let (manager, approved, expected, stop, deadline, expired) = (
+                let (manager, approved, expected, stop, deadline) = (
                     manager.clone(),
                     approved.clone(),
                     expected.clone(),
                     stop.clone(),
                     deadline.clone(),
-                    guard_expiry.clone(),
                 );
                 Box::pin(async move {
                     let current = match manager
@@ -303,15 +292,13 @@ impl McpClientManager {
                         .broker_predecessor_scope_text(&approved.pin)
                         .await
                         .map_err(|_| NativeEligibilityStoreUnavailable)?;
-                    if Instant::now() >= *deadline.lock().unwrap() {
-                        expired.store(true, Ordering::Relaxed);
-                        return Ok(false);
-                    }
-                    Ok(current && scopes == expected.scope_text && !stop.is_cancelled())
+                    Ok(current
+                        && scopes == expected.scope_text
+                        && !stop.is_cancelled()
+                        && can_admit(&deadline))
                 })
             }),
-        };
-        (guard, admission_expired)
+        }
     }
 
     async fn publish_broker_renewal(
@@ -512,6 +499,17 @@ impl McpClientManager {
         }
         Ok(saved)
     }
+}
+
+fn can_admit(window: &Mutex<Option<Instant>>) -> bool {
+    let mut until = window.lock().unwrap();
+    if until.is_some_and(|deadline| Instant::now() < deadline) {
+        return true;
+    }
+    // Close to new joiners in the same lock that admits them. Once closed,
+    // this flight cannot send; a later request starts a separate flight.
+    *until = None;
+    false
 }
 
 fn scopes_match(pin: &BrokerGrantPin, saved: &[String]) -> bool {
