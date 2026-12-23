@@ -247,6 +247,20 @@ async fn token(State(provider): State<Arc<Provider>>, Form(form): Form<Params>) 
     Json(reply).into_response()
 }
 
+fn resource_challenge(provider: &Provider, metadata_path: &str, scope: Option<&str>) -> Response {
+    let base = provider.issuer.strip_suffix("/issuer").unwrap();
+    let mut challenge = format!("Bearer resource_metadata=\"{base}{metadata_path}\"");
+    if let Some(scope) = scope {
+        use std::fmt::Write as _;
+        write!(challenge, " scope=\"{scope}\"").unwrap();
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, challenge)],
+    )
+        .into_response()
+}
+
 async fn mcp(
     State(provider): State<Arc<Provider>>,
     headers: HeaderMap,
@@ -269,30 +283,12 @@ async fn mcp(
             provider
                 .unauthenticated_probes
                 .fetch_add(1, Ordering::Relaxed);
-            let base = provider.issuer.strip_suffix("/issuer").unwrap();
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(
-                    header::WWW_AUTHENTICATE,
-                    format!(
-                "Bearer resource_metadata=\"{base}/challenge-resource\", scope=\"{BROADER_SCOPE}\""
-            ),
-                )],
-            )
-                .into_response();
+            return resource_challenge(&provider, "/challenge-resource", Some(BROADER_SCOPE));
         }
     };
     provider.posts.fetch_add(1, Ordering::Relaxed);
     if bearer == OLD_ACCESS && provider.reject_old_bearer.load(Ordering::SeqCst) {
-        let base = provider.issuer.strip_suffix("/issuer").unwrap();
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(
-                header::WWW_AUTHENTICATE,
-                format!("Bearer resource_metadata=\"{base}/refresh-resource\""),
-            )],
-        )
-            .into_response();
+        return resource_challenge(&provider, "/refresh-resource", None);
     }
     if matches!(bearer, OLD_ACCESS | RENEWED_ACCESS) && provider.old_revoked.load(Ordering::SeqCst)
     {
@@ -635,7 +631,10 @@ async fn journey(home: &Path, interrupt: bool) {
         .unwrap();
     let app = create_router(state);
     let cookie = owner_session(&app).await;
-    if !interrupt {
+    if interrupt {
+        json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
+        manager.wait_for_servers_settled().await;
+    } else {
         // A historical row has no exchange provenance; a new ordinary callback would populate it.
         write_slot(home, &provider.endpoint, false);
         json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
@@ -662,9 +661,6 @@ async fn journey(home: &Path, interrupt: bool) {
         manager.wait_for_servers_settled().await;
         assert_eq!(provider.refreshes.load(Ordering::Relaxed), 1);
         assert_eq!(provider.consents.load(Ordering::Relaxed), 0);
-    } else {
-        json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
-        manager.wait_for_servers_settled().await;
     }
     let predecessor_bearer = if interrupt {
         OLD_ACCESS
