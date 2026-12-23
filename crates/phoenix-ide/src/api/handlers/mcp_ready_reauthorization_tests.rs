@@ -252,7 +252,7 @@ fn resource_challenge(provider: &Provider, metadata_path: &str, scope: Option<&s
     let mut challenge = format!("Bearer resource_metadata=\"{base}{metadata_path}\"");
     if let Some(scope) = scope {
         use std::fmt::Write as _;
-        write!(challenge, " scope=\"{scope}\"").unwrap();
+        write!(challenge, ", scope=\"{scope}\"").unwrap();
     }
     (
         StatusCode::UNAUTHORIZED,
