@@ -36,6 +36,7 @@ const INSPECT: &str = "/api/mcp/status?ember_grant=ready-reauthorization-fixture
 const OWNER: &str = "synthetic-reauthorization-owner";
 const CLIENT: &str = "synthetic-reauthorization-client";
 const OLD_ACCESS: &str = "synthetic-legacy-bearer";
+const RENEWED_ACCESS: &str = "synthetic-renewed-legacy-bearer";
 const NEW_ACCESS: &str = "synthetic-replacement-bearer";
 const REJECTED_ACCESS: &str = "synthetic-failed-handshake-bearer";
 const DEFAULT_SCOPE: &str = "provider.default";
@@ -59,7 +60,7 @@ struct Provider {
     unauthenticated_probes: AtomicUsize,
     exchanges: AtomicUsize,
     refreshes: AtomicUsize,
-    reject_old_initialize: AtomicBool,
+    reject_old_bearer: AtomicBool,
     posts: AtomicUsize,
     calls: Mutex<Vec<(String, String)>>,
     hold_initialize: AtomicBool,
@@ -94,7 +95,7 @@ async fn synthetic_provider(
         reuse_old_session: AtomicBool::new(false),
         exchanges: AtomicUsize::new(0),
         refreshes: AtomicUsize::new(0),
-        reject_old_initialize: AtomicBool::new(false),
+        reject_old_bearer: AtomicBool::new(false),
         posts: AtomicUsize::new(0),
         calls: Mutex::default(),
         hold_initialize: AtomicBool::new(false),
@@ -212,7 +213,7 @@ async fn token(State(provider): State<Arc<Provider>>, Form(form): Form<Params>) 
         assert!(!form.contains_key("scope"));
         provider.refreshes.fetch_add(1, Ordering::Relaxed);
         return Json(
-            json!({"access_token": OLD_ACCESS, "token_type": "Bearer", "expires_in": 3600}),
+            json!({"access_token": RENEWED_ACCESS, "token_type": "Bearer", "expires_in": 3600}),
         )
         .into_response();
     }
@@ -256,7 +257,7 @@ async fn mcp(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     let bearer = match bearer {
-        Some(bearer @ (OLD_ACCESS | NEW_ACCESS)) => bearer,
+        Some(bearer @ (OLD_ACCESS | RENEWED_ACCESS | NEW_ACCESS)) => bearer,
         Some(REJECTED_ACCESS) => {
             assert_eq!(message["method"], "initialize");
             return StatusCode::FORBIDDEN.into_response();
@@ -282,10 +283,7 @@ async fn mcp(
         }
     };
     provider.posts.fetch_add(1, Ordering::Relaxed);
-    if bearer == OLD_ACCESS
-        && message["method"] == "initialize"
-        && provider.reject_old_initialize.swap(false, Ordering::SeqCst)
-    {
+    if bearer == OLD_ACCESS && provider.reject_old_bearer.load(Ordering::SeqCst) {
         let base = provider.issuer.strip_suffix("/issuer").unwrap();
         return (
             StatusCode::UNAUTHORIZED,
@@ -296,7 +294,8 @@ async fn mcp(
         )
             .into_response();
     }
-    if bearer == OLD_ACCESS && provider.old_revoked.load(Ordering::SeqCst) {
+    if matches!(bearer, OLD_ACCESS | RENEWED_ACCESS) && provider.old_revoked.load(Ordering::SeqCst)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     if bearer == NEW_ACCESS
@@ -658,7 +657,7 @@ async fn journey(home: &Path, interrupt: bool) {
         ordinary_call(&provider, &manager, OLD_ACCESS).await;
 
         write_slot(home, &provider.endpoint, true);
-        provider.reject_old_initialize.store(true, Ordering::SeqCst);
+        provider.reject_old_bearer.store(true, Ordering::SeqCst);
         json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
         manager.wait_for_servers_settled().await;
         assert_eq!(provider.refreshes.load(Ordering::Relaxed), 1);
@@ -667,7 +666,13 @@ async fn journey(home: &Path, interrupt: bool) {
         json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
         manager.wait_for_servers_settled().await;
     }
+    let predecessor_bearer = if interrupt {
+        OLD_ACCESS
+    } else {
+        RENEWED_ACCESS
+    };
     let old_row = saved_grant(&db).await;
+    assert!(old_row.token.access_token == predecessor_bearer);
     assert_eq!(old_row.grant_id, legacy);
     assert!(old_row.token.refresh_target.is_none());
     assert_eq!(old_row.token.scopes, provider.scope);
@@ -682,7 +687,7 @@ async fn journey(home: &Path, interrupt: bool) {
     );
     assert_broker_grant(&db, legacy, &provider.scope).await;
     assert_eq!(provider.exchanges.load(Ordering::Relaxed), 0);
-    let old_session = ordinary_call(&provider, &manager, OLD_ACCESS).await;
+    let old_session = ordinary_call(&provider, &manager, predecessor_bearer).await;
 
     let unauthenticated = browser_request("POST", START).body(Body::empty()).unwrap();
     assert_eq!(
@@ -834,7 +839,7 @@ async fn journey(home: &Path, interrupt: bool) {
         expect_ready(&app, &cookie, ReadyState::Eligible).await;
         assert!(saved_grant(&db).await == old_row);
         assert_eq!(
-            ordinary_call(&provider, &manager, OLD_ACCESS).await,
+            ordinary_call(&provider, &manager, predecessor_bearer).await,
             old_session
         );
     }
@@ -859,7 +864,7 @@ async fn journey(home: &Path, interrupt: bool) {
     );
     assert_eq!(provider.exchanges.load(Ordering::Relaxed), 1);
     assert_eq!(
-        ordinary_call(&provider, &manager, OLD_ACCESS).await,
+        ordinary_call(&provider, &manager, predecessor_bearer).await,
         old_session
     );
     for action in ["disable", "enable"] {
@@ -879,7 +884,7 @@ async fn journey(home: &Path, interrupt: bool) {
     assert_eq!(inflight.await.unwrap().status(), StatusCode::BAD_REQUEST);
     assert!(saved_grant(&db).await == old_row);
     assert_eq!(
-        ordinary_call(&provider, &manager, OLD_ACCESS).await,
+        ordinary_call(&provider, &manager, predecessor_bearer).await,
         old_session
     );
 
@@ -924,7 +929,7 @@ async fn journey(home: &Path, interrupt: bool) {
         );
         expect_ready(&app, &cookie, ReadyState::ConsentPending(attempt_id)).await;
         assert_eq!(
-            ordinary_call(&provider, &manager, OLD_ACCESS).await,
+            ordinary_call(&provider, &manager, predecessor_bearer).await,
             old_session
         );
         assert!(saved_grant(&db).await == old_row);
@@ -1007,7 +1012,7 @@ async fn journey(home: &Path, interrupt: bool) {
             expect_ready(&app, &cookie, ReadyState::Eligible).await;
             assert!(saved_grant(&db).await == old_row);
             assert_eq!(
-                ordinary_call(&provider, &manager, OLD_ACCESS).await,
+                ordinary_call(&provider, &manager, predecessor_bearer).await,
                 old_session
             );
         }
