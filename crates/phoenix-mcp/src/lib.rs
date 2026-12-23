@@ -334,6 +334,18 @@ pub trait McpTransport: Send + Sync {
     ) -> Result<Value, TransportError>;
 
     /// Dispatch only with the bearer for the admitted native OAuth grant.
+    /// Send a call using only the credential observed when the actor admitted it.
+    async fn request_admitted(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        sink: &dyn ServerMessageSink,
+        _credential: Option<&OAuthBearer>,
+    ) -> Result<Value, TransportError> {
+        self.request(method, params, timeout, sink).await
+    }
+
     async fn request_bound(
         &self,
         _method: &str,
@@ -1351,6 +1363,7 @@ impl McpServer {
             config: self.config.clone(),
             tools_changed: Arc::clone(&self.tools_changed),
             session_reset: Arc::clone(&self.session_reset),
+            admitted_bearer: self.oauth_bearer.read().unwrap().clone(),
             oauth_bearer: Arc::clone(&self.oauth_bearer),
             tools: Arc::clone(&self.tools),
         }
@@ -1480,6 +1493,7 @@ pub(crate) struct CallContext {
     config: McpServerConfig,
     tools_changed: Arc<AtomicBool>,
     session_reset: Arc<SessionReset>,
+    admitted_bearer: Option<OAuthBearer>,
     oauth_bearer: SharedBearer,
 }
 
@@ -1511,7 +1525,17 @@ impl CallContext {
                     .request_bound(method, params, timeout, &sink, guard)
                     .await
             }
-            None => self.transport.request(method, params, timeout, &sink).await,
+            None => {
+                self.transport
+                    .request_admitted(
+                        method,
+                        params,
+                        timeout,
+                        &sink,
+                        self.admitted_bearer.as_ref(),
+                    )
+                    .await
+            }
         }
     }
 

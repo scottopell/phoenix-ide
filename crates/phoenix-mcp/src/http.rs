@@ -173,6 +173,12 @@ pub struct HttpTransport {
     next_id: AtomicU64,
 }
 
+enum HttpRequestAuthority<'a> {
+    Current,
+    Admitted(Option<&'a OAuthBearer>),
+    Bound(OAuthBearer, HeaderValue),
+}
+
 impl HttpTransport {
     /// Build the transport. Performs no I/O; the connection is exercised by
     /// the `initialize` handshake.
@@ -701,12 +707,23 @@ impl HttpTransport {
 
     fn request_credentials(
         &self,
-        bound: Option<(OAuthBearer, HeaderValue)>,
+        authority: HttpRequestAuthority<'_>,
     ) -> Result<(&reqwest::Client, Option<OAuthBearer>, Option<HeaderValue>), TransportError> {
-        if let Some((bearer, header)) = bound {
-            return Ok((&self.exact_endpoint_client, Some(bearer), Some(header)));
-        }
-        let snapshot = checked_bearer_snapshot(self.oauth_bearer.as_ref())?;
+        let snapshot = match authority {
+            HttpRequestAuthority::Current => checked_bearer_snapshot(self.oauth_bearer.as_ref())?,
+            HttpRequestAuthority::Admitted(expected) => {
+                check_request_bearer(
+                    self.oauth_bearer.as_ref(),
+                    expected,
+                    self.bearer_policy,
+                    false,
+                )?;
+                expected.cloned()
+            }
+            HttpRequestAuthority::Bound(bearer, header) => {
+                return Ok((&self.exact_endpoint_client, Some(bearer), Some(header)));
+            }
+        };
         let header = snapshot
             .as_ref()
             .and_then(|bearer| token_header(bearer, self.bearer_policy));
@@ -736,12 +753,13 @@ impl HttpTransport {
         params: Value,
         timeout: Duration,
         sink: &dyn ServerMessageSink,
-        bound_bearer: Option<(OAuthBearer, HeaderValue)>,
+        authority: HttpRequestAuthority<'_>,
     ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json_rpc_request(id, method, params);
-        let bound = bound_bearer.is_some();
-        let (client, sent_bearer, header) = self.request_credentials(bound_bearer)?;
+        let bound = matches!(authority, HttpRequestAuthority::Bound(..));
+        let report_session_expiry = matches!(authority, HttpRequestAuthority::Admitted(Some(_)));
+        let (client, sent_bearer, header) = self.request_credentials(authority)?;
         let authenticated = header.is_some();
         let (builder, sent_session_id) = self.post_with_bearer(client, timeout, header);
         let request = builder
@@ -777,7 +795,11 @@ impl HttpTransport {
         {
             mark_rejected(self.oauth_bearer.as_ref(), sent_bearer.as_ref());
         }
-        let response = Self::classify_status(response, sent_session_id.as_deref())?;
+        let response = Self::classify_status(response, sent_session_id.as_deref());
+        if report_session_expiry && matches!(response, Err(TransportError::SessionExpired)) {
+            self.sink.on_session_reset();
+        }
+        let response = response?;
 
         let content_type = response
             .headers()
@@ -876,12 +898,14 @@ impl HttpTransport {
         notification: &Value,
         guard: Option<&NativeDispatchGuard>,
     ) -> Result<(), TransportError> {
-        let bound = if let Some(guard) = guard {
-            Some(guarded_bearer(self.oauth_bearer.as_ref(), guard, self.bearer_policy).await?)
+        let authority = if let Some(guard) = guard {
+            let (bearer, header) =
+                guarded_bearer(self.oauth_bearer.as_ref(), guard, self.bearer_policy).await?;
+            HttpRequestAuthority::Bound(bearer, header)
         } else {
-            None
+            HttpRequestAuthority::Current
         };
-        let (client, sent, header) = self.request_credentials(bound)?;
+        let (client, sent, header) = self.request_credentials(authority)?;
         let (builder, sent_session_id) =
             self.post_with_bearer(client, crate::NOTIFY_TIMEOUT, header);
         check_request_bearer(
@@ -912,8 +936,32 @@ impl McpTransport for HttpTransport {
         timeout: Duration,
         sink: &dyn ServerMessageSink,
     ) -> Result<Value, TransportError> {
-        self.while_active(self.request_active(method, params, timeout, sink, None))
-            .await
+        self.while_active(self.request_active(
+            method,
+            params,
+            timeout,
+            sink,
+            HttpRequestAuthority::Current,
+        ))
+        .await
+    }
+
+    async fn request_admitted(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        sink: &dyn ServerMessageSink,
+        credential: Option<&OAuthBearer>,
+    ) -> Result<Value, TransportError> {
+        self.while_active(self.request_active(
+            method,
+            params,
+            timeout,
+            sink,
+            HttpRequestAuthority::Admitted(credential),
+        ))
+        .await
     }
 
     async fn request_bound(
@@ -933,7 +981,7 @@ impl McpTransport for HttpTransport {
                     params,
                     timeout,
                     sink,
-                    Some((bearer.clone(), header)),
+                    HttpRequestAuthority::Bound(bearer.clone(), header),
                 )
                 .await;
             self.observe_bound_failure(&bearer, &result);
@@ -2346,6 +2394,38 @@ pub(crate) mod tests {
             .await;
         assert!(matches!(result, Err(TransportError::NotDispatched(_))));
         assert_eq!(server.recorded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_http_worker_cannot_select_a_bearer_rotated_after_its_actor_admission() {
+        let server = TestServer::start(vec![]).await;
+        let grant = crate::McpOAuthGrantId::generate();
+        let shared: crate::SharedBearer = Arc::default();
+        let before_admission = OAuthBearer::new("synthetic-first".into(), grant);
+        let mut rotated = OAuthBearer::new("synthetic-next".into(), grant);
+        rotated.generation = 1;
+        *shared.write().unwrap() = Some(rotated);
+        let transport = HttpTransport::connect(
+            "remote",
+            &server.url,
+            &HashMap::new(),
+            &HttpAuth::None,
+            shared,
+            discard_sink(),
+        )
+        .unwrap();
+        let error = transport
+            .request_admitted(
+                "tools/call",
+                serde_json::json!({}),
+                Duration::from_secs(2),
+                discard_sink().as_ref(),
+                Some(&before_admission),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TransportError::NotDispatched(_)));
+        assert!(server.recorded().is_empty());
     }
 
     #[tokio::test]

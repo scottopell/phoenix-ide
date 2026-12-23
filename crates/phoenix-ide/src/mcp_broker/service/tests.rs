@@ -82,7 +82,7 @@ struct Transcript {
     connections: AtomicUsize,
     sessions: AtomicUsize,
     late_page: Mutex<Option<LatePage>>,
-    late_unauthorized: Mutex<Option<LatePage>>,
+    late_call_failure: Mutex<Option<(LatePage, StatusCode)>>,
     first_idle_get: Mutex<Option<LatePage>>,
     rotated_idle_reset: AtomicBool,
     reconnected: Notify,
@@ -399,14 +399,14 @@ async fn fixture_stream_response(trace: &Transcript, auth: Option<&str>) -> Resp
 }
 
 async fn fixture_call_error(trace: &Transcript) -> Option<StatusCode> {
-    let hold = trace.late_unauthorized.lock().unwrap().take();
-    if let Some(LatePage { requested, release }) = hold {
+    let hold = trace.late_call_failure.lock().unwrap().take();
+    if let Some((LatePage { requested, release }, status)) = hold {
         requested.send(()).unwrap();
         timeout(Duration::from_secs(8), release)
             .await
             .unwrap()
             .unwrap();
-        return Some(StatusCode::UNAUTHORIZED);
+        return Some(status);
     }
     trace.next_call_error.lock().unwrap().take()
 }
@@ -1980,7 +1980,8 @@ mod renewal {
         let f = &run.fixture;
         let discovery = f.discover_with("initial").await;
         let (hold, old_posted, release_old) = hold_response();
-        *f.upstream.transcript.late_unauthorized.lock().unwrap() = Some(hold);
+        *f.upstream.transcript.late_call_failure.lock().unwrap() =
+            Some((hold, StatusCode::UNAUTHORIZED));
         let older = tokio::spawn({
             let manager = run.manager.clone();
             async move { manager.call_tool(SLOT, CALENDAR, calendar_args(None)).await }
@@ -2017,6 +2018,56 @@ mod renewal {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].session, calls[0].session);
         assert_eq!(after[0].auth.as_deref(), Some("Bearer rotated"));
+        run.assert_exchanges(1);
+        run.close().await;
+    }
+
+    async fn delayed_ordinary_404_recovers_session_without_replaying(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        let trace = &f.upstream.transcript;
+        let (hold, old_posted, release_old) = hold_response();
+        *trace.late_call_failure.lock().unwrap() = Some((hold, StatusCode::NOT_FOUND));
+        let older = tokio::spawn({
+            let manager = run.manager.clone();
+            async move { manager.call_tool(SLOT, CALENDAR, calendar_args(None)).await }
+        });
+        exchange_started(old_posted).await;
+        run.expire().await;
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        assert_data(
+            &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
+            &page(1),
+        );
+        assert!(futures::poll!(Box::pin(trace.reconnected.notified())).is_ready());
+        release_old.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(5), older)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        phoenix_time::timer::timeout(Duration::from_secs(6), trace.reconnected.notified())
+            .await
+            .unwrap();
+        run.manager.wait_for_servers_settled().await;
+        assert_eq!(run.manager.status().await[0].state, McpConnState::Ready);
+        let requests = f.upstream.take_requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|req| req.rpc["method"] == "tools/call")
+                .count(),
+            2
+        );
+        assert!(
+            requests
+                .iter()
+                .filter(|req| req.rpc["method"] == "initialize"
+                    && req.auth.as_deref() == Some("Bearer rotated"))
+                .count()
+                == 2
+        );
         run.assert_exchanges(1);
         run.close().await;
     }
@@ -2095,6 +2146,7 @@ mod renewal {
             persistence_failure_keeps_the_single_rotation(home).await;
             retained_rotation_cannot_overwrite_same_id_predecessor_change(home).await;
             departed_waiter_does_not_abandon_rotation(home).await;
+            delayed_ordinary_404_recovers_session_without_replaying(home).await;
             rotated_idle_stream_still_reports_session_reset(home).await;
             rejected_call_is_not_replayed(home).await;
             println!("{COMPLETE}");
