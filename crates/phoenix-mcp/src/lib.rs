@@ -4791,7 +4791,7 @@ impl McpClientManager {
                         .recover_pinned_binding(
                             &McpConnectionBinding {
                                 server_name: name.clone(),
-                                handle,
+                                handle: handle.clone(),
                                 epoch: current.epoch,
                                 config: current.config,
                                 native_grant: Some(grant),
@@ -4803,6 +4803,13 @@ impl McpClientManager {
                     let _ = manager
                         .recover_actor(&name, &handle, current.epoch, None)
                         .await;
+                }
+                let after = handle.snapshot();
+                if cause == ResetCause::Session
+                    && after.epoch != current.epoch
+                    && ready_reset_transport(&after, &reset)
+                {
+                    reset.signal(ResetCause::Session);
                 }
             }
         });
