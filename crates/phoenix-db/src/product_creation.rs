@@ -12023,7 +12023,7 @@ mod product_creation_tests {
             crate::migrations::run_pending_migrations(db.pool())
                 .await
                 .unwrap(),
-            3
+            4
         );
         assert!(db
             .get_product_creation_job("candidate")
@@ -12106,7 +12106,7 @@ mod product_creation_tests {
             crate::migrations::run_pending_migrations(db.pool())
                 .await
                 .unwrap(),
-            4
+            5
         );
         let job = db
             .get_product_creation_job("legacy-interrupted")
