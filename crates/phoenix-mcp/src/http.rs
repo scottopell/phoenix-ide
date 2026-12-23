@@ -516,6 +516,11 @@ fn check_request_bearer(
         ));
     }
     if let Some(now) = current.as_ref() {
+        if bound && now.rejected && expected.is_some_and(|selected| !selected.rejected) {
+            return Err(TransportError::NotDispatched(
+                "native MCP bearer was rejected during admission".into(),
+            ));
+        }
         if policy.requires_bearer() && (now.rejected || !now.is_unexpired()) {
             return Err(TransportError::Unauthorized {
                 www_authenticate: None,
@@ -2252,7 +2257,7 @@ pub(crate) mod tests {
         let server = TestServer::start(vec![accepted()]).await;
         let grant = crate::McpOAuthGrantId::generate();
         let shared: crate::SharedBearer = Arc::default();
-        let transport = HttpTransport::connect(
+        let mut transport = HttpTransport::connect(
             "remote",
             &server.url,
             &HashMap::new(),
@@ -2314,6 +2319,9 @@ pub(crate) mod tests {
             Some("Bearer synthetic-next")
         );
 
+        transport.bearer_policy = BearerPolicy::Required;
+        shared.write().unwrap().as_mut().unwrap().expires_at =
+            Some(crate::oauth::now_unix() + 3600);
         let concurrent_rejection = NativeDispatchGuard {
             grant,
             verify: Arc::new({
