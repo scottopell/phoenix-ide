@@ -85,6 +85,8 @@ pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
             Ok(format!("{}:{}", m.dev(), m.ino()))
         }
         fn git_dir(path: &Path, flag: &str) -> Result<PathBuf, String> {
+            use std::os::unix::ffi::OsStringExt;
+
             let mut command = phoenix_core::git::command();
             for (key, _) in std::env::vars_os() {
                 if key.as_encoded_bytes().starts_with(b"GIT_") {
@@ -103,7 +105,6 @@ pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
             if !output.status.success() {
                 return Err("cannot inspect Git directory".into());
             }
-            use std::os::unix::ffi::OsStringExt;
             let mut value = output.stdout;
             if value.pop() != Some(b'\n') {
                 return Err("Git directory output is not newline terminated".into());
