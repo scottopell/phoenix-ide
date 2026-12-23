@@ -1261,43 +1261,12 @@ async fn deliver_product_creation_objective_inner(
     Ok(())
 }
 
-async fn cleanup_and_retry_unpublished_product_creation(
+async fn cleanup_source_identity_is_valid(
     manager: &Arc<RuntimeManager>,
     request_id: &str,
     claim: &crate::db::ProductCreationClaim,
-    fallback_job: &crate::db::ProductCreationJobRecord,
     provisioning_error: &str,
-) -> Result<(), String> {
-    let current = manager
-        .db()
-        .get_product_creation_job(request_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "product creation job disappeared after worker failure".to_string())?;
-    if current.status != "claimed"
-        || current.published_product_id.is_some()
-        || current.published_conversation_id.is_some()
-    {
-        return Ok(());
-    }
-    let cleanup_job = if current.staging_path.is_some() {
-        &current
-    } else {
-        fallback_job
-    };
-    if !manager
-        .db()
-        .renew_product_creation_claim(
-            request_id,
-            claim,
-            phoenix_time::utc_now(),
-            chrono::Duration::seconds(30),
-        )
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        return Ok(());
-    }
+) -> Result<bool, String> {
     let current = manager
         .db()
         .get_product_creation_job(request_id)
@@ -1336,8 +1305,51 @@ async fn cleanup_and_retry_unpublished_product_creation(
                     "could not fence ambiguous source identity after creation failure".into(),
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+async fn cleanup_and_retry_unpublished_product_creation(
+    manager: &Arc<RuntimeManager>,
+    request_id: &str,
+    claim: &crate::db::ProductCreationClaim,
+    fallback_job: &crate::db::ProductCreationJobRecord,
+    provisioning_error: &str,
+) -> Result<(), String> {
+    let current = manager
+        .db()
+        .get_product_creation_job(request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "product creation job disappeared after worker failure".to_string())?;
+    if current.status != "claimed"
+        || current.published_product_id.is_some()
+        || current.published_conversation_id.is_some()
+    {
+        return Ok(());
+    }
+    let cleanup_job = if current.staging_path.is_some() {
+        &current
+    } else {
+        fallback_job
+    };
+    if !manager
+        .db()
+        .renew_product_creation_claim(
+            request_id,
+            claim,
+            phoenix_time::utc_now(),
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(());
+    }
+    if !cleanup_source_identity_is_valid(manager, request_id, claim, provisioning_error).await? {
+        return Ok(());
     }
     let reservations = manager
         .db()

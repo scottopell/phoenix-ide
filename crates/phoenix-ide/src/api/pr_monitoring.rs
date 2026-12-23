@@ -1162,14 +1162,53 @@ fn create_pr_context_artifact_secure(
 }
 
 #[cfg(unix)]
+fn open_pr_context_directory(
+    worktree: &Path,
+    relative_path: &str,
+    components: &[&std::ffi::OsStr],
+) -> Result<std::fs::File, PrMonitorError> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::{mkdirat, Mode};
+    use std::fs::File;
+
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut directory = File::from(open(worktree, flags, Mode::empty()).map_err(|error| {
+        pr_context_path_error(
+            relative_path,
+            &format!("cannot open worktree directory: {error}"),
+        )
+    })?);
+    for component in &components[..2] {
+        match mkdirat(&directory, *component, Mode::S_IRWXU) {
+            Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+            Err(error) => {
+                return Err(pr_context_path_error(
+                    relative_path,
+                    &format!("cannot create context directory: {error}"),
+                ))
+            }
+        }
+        directory = File::from(
+            openat(&directory, *component, flags, Mode::empty()).map_err(|error| {
+                pr_context_path_error(
+                    relative_path,
+                    &format!("context directory is not a real directory: {error}"),
+                )
+            })?,
+        );
+    }
+    Ok(directory)
+}
+
+#[cfg(unix)]
 fn create_pr_context_artifact_with_hook(
     worktree: &Path,
     relative_path: &str,
     body: &[u8],
     before_link: impl FnOnce(&Path, &str),
 ) -> Result<(), PrMonitorError> {
-    use nix::fcntl::{open, openat, AtFlags, OFlag};
-    use nix::sys::stat::{fstatat, mkdirat, Mode};
+    use nix::fcntl::{openat, AtFlags, OFlag};
+    use nix::sys::stat::{fstatat, Mode};
     use nix::unistd::{linkat, unlinkat, UnlinkatFlags};
     use std::fs::File;
     use std::io::Write as _;
@@ -1189,36 +1228,7 @@ fn create_pr_context_artifact_with_hook(
     );
     let temporary_relative = format!(".phoenix/pr-context/{temp_name}");
     ensure_pr_context_destination_safe(&worktree, &temporary_relative)?;
-    let directory_flags =
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let root = File::from(
-        open(&worktree, directory_flags, Mode::empty()).map_err(|error| {
-            pr_context_path_error(
-                relative_path,
-                &format!("cannot open worktree directory: {error}"),
-            )
-        })?,
-    );
-    let mut directory = root;
-    for component in &components[..2] {
-        match mkdirat(&directory, *component, Mode::S_IRWXU) {
-            Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
-            Err(error) => {
-                return Err(pr_context_path_error(
-                    relative_path,
-                    &format!("cannot create context directory: {error}"),
-                ));
-            }
-        }
-        directory = File::from(
-            openat(&directory, *component, directory_flags, Mode::empty()).map_err(|error| {
-                pr_context_path_error(
-                    relative_path,
-                    &format!("context directory is not a real directory: {error}"),
-                )
-            })?,
-        );
-    }
+    let directory = open_pr_context_directory(&worktree, relative_path, &components)?;
 
     let descriptor = openat(
         &directory,
