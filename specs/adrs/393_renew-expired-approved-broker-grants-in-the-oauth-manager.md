@@ -42,7 +42,10 @@ and `not_sent` evidence for pre-dispatch refusals. `check` and owner inspection 
 Reconcile the saved rotation and serving bearer within the ordinary supervisor. Pause new sends
 while the save is in progress. Install a valid same-grant rotation in place under a new epoch;
 otherwise retire the old bearer if the saved state changed or cannot be verified. A delayed failure
-from before reconciliation supplies no recovery or replay authority under the new epoch.
+from before reconciliation supplies no recovery or replay authority under the new epoch. Save first
+as pending for broker use, then publish conditionally after installation; a process restart cannot
+expose a rotation that never passed acceptance. Preserve bearer-specific rejection during temporary
+suspension without treating it as a terminal absence of credentials.
 
 ## Consequences
 

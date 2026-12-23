@@ -544,10 +544,14 @@ fn check_request_bearer(
 fn mark_rejected(shared: Option<&SharedBearer>, sent: Option<&OAuthBearer>) -> bool {
     if let (Some(shared), Some(sent)) = (shared, sent) {
         let mut installed = shared.write().unwrap();
-        if let Some(current) = installed
-            .as_mut()
-            .filter(|current| !current.rejected && *current == sent)
-        {
+        if let Some(current) = installed.as_mut().filter(|current| {
+            !current.rejected
+                && current.generation == sent.generation
+                && current.grant_id == sent.grant_id
+                && current.access_token == sent.access_token
+                && current.expires_at == sent.expires_at
+                && current.desktop == sent.desktop
+        }) {
             current.rejected = true;
             return true;
         }
@@ -1426,11 +1430,14 @@ impl ServerStream {
         }
     }
 
-    /// Whether a usable OAuth bearer token is currently held. Distinct from the
-    /// shared cell merely existing: a `HttpAuth::None` server carries the cell
-    /// but holds no token, and a GET-stream 401/403 there is unrecoverable.
+    /// Whether there is an OAuth bearer to recover, even if dispatch is suspended.
     fn has_bearer(&self) -> bool {
-        bearer_header(self.oauth_bearer.as_ref(), self.bearer_policy).is_some()
+        self.oauth_bearer.as_ref().is_some_and(|shared| {
+            shared.read().unwrap().as_ref().is_some_and(|bearer| {
+                self.bearer_policy.admits(bearer)
+                    && HeaderValue::from_str(&bearer.access_token).is_ok()
+            })
+        })
     }
 
     /// Forward server-initiated messages in one SSE event to the protocol
@@ -4918,6 +4925,71 @@ pub(crate) mod tests {
         assert!(!shared.read().unwrap().as_ref().unwrap().rejected);
         assert!(mark_rejected(Some(&shared), Some(&rotated)));
         assert!(!mark_rejected(Some(&shared), Some(&rotated)));
+    }
+
+    #[tokio::test]
+    async fn suspended_bearer_sse_401_retries_and_rejects_only_the_sent_generation() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        for rotated in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let sent = OAuthBearer::for_test("predecessor");
+            let shared = Arc::new(std::sync::RwLock::new(Some(sent.clone())));
+            let transport = HttpTransport::connect(
+                "remote",
+                &url,
+                &HashMap::new(),
+                &HttpAuth::None,
+                Arc::clone(&shared),
+                discard_sink(),
+            )
+            .unwrap();
+            let stream = transport.server_stream();
+            let respond = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(socket).lines();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    "GET /mcp HTTP/1.1"
+                );
+                let mut authenticated = false;
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    authenticated |= line.eq_ignore_ascii_case("authorization: Bearer predecessor");
+                }
+                assert!(authenticated);
+
+                let mut installed = sent.clone();
+                installed.suspended = true;
+                installed.generation += u64::from(rotated);
+                *shared.write().unwrap() = Some(installed);
+                lines
+                    .into_inner()
+                    .into_inner()
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            let mut cursor = None;
+            let (outcome, ()) = phoenix_time::timer::timeout(Duration::from_secs(5), async {
+                tokio::join!(stream.connect_once(&mut cursor), respond)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(outcome, StreamOutcome::Disconnected { reason, .. }
+                if reason.starts_with("GET stream rejected with HTTP 401")));
+            assert_eq!(shared.read().unwrap().as_ref().unwrap().rejected, !rotated);
+
+            *shared.write().unwrap() = None;
+            assert!(matches!(
+                stream.classify_stream_status(reqwest::StatusCode::UNAUTHORIZED),
+                Some(StreamOutcome::Fatal(_))
+            ));
+        }
     }
 
     #[tokio::test]

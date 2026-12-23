@@ -333,15 +333,20 @@ impl McpClientManager {
                     if current != expected.saved || stop.is_cancelled() {
                         return Ok(false);
                     }
-                    let current = manager
-                        .verify_broker_registration(&approved, &current)
+                    let still_exact = manager
+                        .oauth
+                        .store()
+                        .broker_predecessor_current(
+                            &expected.saved,
+                            &expected.scope_text,
+                            &expected.registration,
+                        )
                         .await
                         .map_err(|_| NativeEligibilityStoreUnavailable)?;
-                    let scopes = manager
-                        .broker_predecessor_scope_text(&approved.pin)
-                        .await
-                        .map_err(|_| NativeEligibilityStoreUnavailable)?;
-                    if !current || scopes != expected.scope_text {
+                    if !still_exact
+                        || !manager.current_broker_config(&approved)
+                        || approved.connection.handle.snapshot().epoch != approved.connection.epoch
+                    {
                         return Ok(false);
                     }
                     let admitted = phase.lock().unwrap().admit(&stop).is_ok();
@@ -378,7 +383,7 @@ impl McpClientManager {
     }
 
     async fn commit_broker_rotation(
-        &self,
+        self: &Arc<Self>,
         verified: &BrokerRenewalBinding,
         saved: &OAuthTokenRecord,
         refresh: super::PendingTokenRefresh,
@@ -413,7 +418,7 @@ impl McpClientManager {
         if remains_expired {
             return Retire(ReauthRequired);
         }
-        if let Err(error) = self.verify_broker_renewal(verified).await {
+        if let Err(error) = self.verify_broker_candidate(verified).await {
             return Retire(error);
         }
         match self.oauth.store().token(&pin.slot).await {
@@ -424,7 +429,37 @@ impl McpClientManager {
                     && scopes_match(pin, &latest.token.scopes)
                     && !stop.is_cancelled() =>
             {
-                Install(bearer)
+                let binding = verified.clone();
+                let manager = Arc::clone(self);
+                let stop = stop.clone();
+                Install {
+                    bearer,
+                    publish: Box::pin(async move {
+                        if latest.is_expired()
+                            || stop.is_cancelled()
+                            || !manager.current_broker_config(&binding)
+                        {
+                            return Ok(false);
+                        }
+                        let store = manager.oauth.store();
+                        if !store
+                            .accept_broker_rotation(&latest, &binding.registration)
+                            .await?
+                        {
+                            return Ok(false);
+                        }
+                        if latest.is_expired()
+                            || stop.is_cancelled()
+                            || !manager.current_broker_config(&binding)
+                        {
+                            store
+                                .withhold_broker_rotation(&latest, &binding.registration)
+                                .await?;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    }),
+                }
             }
             Ok(_) | Err(_) => Retire(Unavailable),
         }
@@ -441,11 +476,109 @@ impl McpClientManager {
         }
     }
 
-    /// Check a renewal binding without network access before opening or using a broker session.
+    /// Resolve live authority for a stored bearer whose publisher was the broker manager.
     ///
     /// # Errors
-    /// Refuses a replaced/revoked grant, changed connection, or unusable access token.
+    /// Refuses a missing, changed, or untrusted native connection.
+    pub async fn broker_published_binding(&self, pin: BrokerGrantPin) -> RenewalResult {
+        let connection = self
+            .bind_connection(&pin.slot)
+            .await
+            .map_err(|_| Unavailable)?;
+        if !matches!(&connection.config, McpServerConfig::Http { url, .. } if url == pin.endpoint.as_str())
+        {
+            return Err(Denied);
+        }
+        let current = self.broker_renewal_record(&pin, &connection).await?;
+        self.broker_renewal_binding(pin, connection, &current).await
+    }
+
+    /// Compare the readable, published rotation with the exact session bearer and live binding.
+    ///
+    /// # Errors
+    /// Refuses an unaccepted rotation, a changed credential or binding, or a revoked grant.
     pub async fn verify_broker_renewal(
+        &self,
+        binding: &BrokerRenewalBinding,
+        session_bearer: Option<&str>,
+    ) -> Result<(), BrokerRenewalError> {
+        let current = self
+            .broker_renewal_record(&binding.pin, &binding.connection)
+            .await?;
+        if current.is_expired() || !oauth::usable_broker_bearer(&current.token.access_token) {
+            return Err(ReauthRequired);
+        }
+        if session_bearer.is_some_and(|bearer| bearer != current.token.access_token) {
+            return Err(Unavailable);
+        }
+        if current.token.refresh_target.as_ref() != Some(&binding.target)
+            || current.token.loopback_registration_id != binding.loopback_registration_id
+        {
+            return Err(Denied);
+        }
+        // Keep the actor identity stable across the final SQLite proof of both row and registration.
+        let servers = self.servers.read().await;
+        let handle = servers
+            .get(&binding.pin.slot)
+            .filter(|handle| handle.same_actor(&binding.connection.handle))
+            .ok_or(Denied)?;
+        if !self
+            .oauth
+            .store()
+            .approved_broker_rotation_current(&current, &binding.registration)
+            .await
+            .map_err(|_| Unavailable)?
+        {
+            return Err(Denied);
+        }
+        self.verify_serving_broker_binding(binding, handle, &current)
+    }
+
+    fn verify_serving_broker_binding(
+        &self,
+        binding: &BrokerRenewalBinding,
+        handle: &super::SupervisorHandle,
+        current: &OAuthTokenRecord,
+    ) -> Result<(), BrokerRenewalError> {
+        // Re-open the bounded native definition after the last database await. Do not interleave
+        // another awaited read between this binding decision and handing admission to the caller.
+        if !self.current_broker_config(binding) {
+            return Err(Denied);
+        }
+        let snapshot = handle.snapshot();
+        if snapshot.epoch != binding.connection.epoch
+            || snapshot.config != binding.connection.config
+            || !snapshot.native_user_source
+            || snapshot.pending_oauth_url.is_some()
+            || self
+                .oauth
+                .pending
+                .lock()
+                .unwrap()
+                .contains_key(&binding.pin.slot)
+        {
+            return Err(Denied);
+        }
+        if matches!(snapshot.state, SupervisorState::Ready(server) if server.is_alive()
+        && server.oauth_bearer.read().unwrap().as_ref().is_some_and(|installed| {
+            !installed.suspended && !installed.rejected && installed.grant_id == current.grant_id
+                && installed.access_token == current.token.access_token
+                && installed.is_unexpired()
+        })) {
+            Ok(())
+        } else {
+            Err(Unavailable)
+        }
+    }
+
+    fn current_broker_config(&self, binding: &BrokerRenewalBinding) -> bool {
+        let reader = self.native_oauth_config_reader.read().unwrap().clone();
+        reader.and_then(|read| read()).is_some_and(|configs| {
+            configs.get(&binding.pin.slot) == Some(&binding.connection.config)
+        })
+    }
+
+    async fn verify_broker_candidate(
         &self,
         binding: &BrokerRenewalBinding,
     ) -> Result<(), BrokerRenewalError> {

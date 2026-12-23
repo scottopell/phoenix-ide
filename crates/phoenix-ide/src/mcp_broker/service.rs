@@ -4,7 +4,9 @@ use super::{
     policy::{AuthorizedGrant, Denial, Policy},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use phoenix_db::{McpBrokerAccessGrant, McpBrokerGrantFields, McpBrokerGrantState};
+use phoenix_db::{
+    McpBrokerAccessGrant, McpBrokerBearerKind, McpBrokerGrantFields, McpBrokerGrantState,
+};
 use phoenix_mcp::broker::{Dispatch, ReadError, ReadErrorKind, ReadSession, Tool};
 use phoenix_mcp::{BrokerGrantPin, BrokerRenewalBinding, BrokerRenewalError, McpClientManager};
 use phoenix_time::timer::{timeout_at, Instant};
@@ -332,6 +334,21 @@ impl Service {
             None
         };
         let grant = self.eligible(approved).await?;
+        let renewal = if renewal.is_none() && grant.kind == McpBrokerBearerKind::Renewed {
+            let (manager, _) = self
+                .renewal
+                .as_ref()
+                .ok_or_else(|| Failure::before(Code::Unavailable))?;
+            Some(
+                self.renewal_outcome(
+                    approved,
+                    manager.broker_published_binding(broker_pin(approved)).await,
+                )
+                .await?,
+            )
+        } else {
+            renewal
+        };
         let authority = ReadAuthority {
             grant: &grant,
             renewal: renewal.as_ref(),
@@ -369,8 +386,8 @@ impl Service {
         // Even a valid old page cannot establish coverage after the slot changed.
         if result.is_ok() {
             let checked = async {
-                self.verify_renewal(approved, authority.renewal).await?;
-                self.eligible(approved).await
+                self.eligible(approved).await?;
+                self.verify_renewal(approved, authority.renewal, None).await
             }
             .await;
             checked.map_err(|error| Failure(error.0, dispatch_state(dispatch)))?;
@@ -433,19 +450,25 @@ impl Service {
         approved: &AuthorizedGrant<'_>,
         authority: &ReadAuthority<'_>,
     ) -> Result<(), Failure> {
-        self.verify_renewal(approved, authority.renewal).await?;
         let current = self.eligible(approved).await?;
-        if current.access_token != authority.grant.access_token {
+        if current.access_token != authority.grant.access_token
+            || current.kind != authority.grant.kind
+        {
             return Err(Failure::before(Code::Unavailable));
         }
-        Ok(())
+        self.verify_renewal(
+            approved,
+            authority.renewal,
+            Some(&authority.grant.access_token),
+        )
+        .await
     }
 
     async fn eligible(
         &self,
         approved: &AuthorizedGrant<'_>,
     ) -> Result<McpBrokerAccessGrant, Failure> {
-        let grant = available(self.grants.lookup_access(approved.slot).await)?;
+        let grant = available(approved, self.grants.lookup_access(approved.slot).await)?;
         validate_approval(approved, &grant.metadata)?;
         Ok(grant)
     }
@@ -454,7 +477,7 @@ impl Service {
         &self,
         approved: &AuthorizedGrant<'_>,
     ) -> Result<McpBrokerGrantFields, Failure> {
-        let metadata = available(self.grants.lookup_metadata(approved.slot).await)?;
+        let metadata = available(approved, self.grants.lookup_metadata(approved.slot).await)?;
         validate_binding(approved, &metadata)?;
         Ok(metadata)
     }
@@ -469,16 +492,7 @@ impl Service {
             .as_ref()
             .ok_or_else(|| Failure::before(Code::ReauthRequired))?;
         let result = manager
-            .renew_broker_grant(
-                BrokerGrantPin {
-                    slot: approved.slot.into(),
-                    endpoint: approved.endpoint.clone(),
-                    grant_id: *approved.grant_id,
-                    scopes: approved.scopes.as_set().clone(),
-                },
-                deadline,
-                stop.clone(),
-            )
+            .renew_broker_grant(broker_pin(approved), deadline, stop.clone())
             .await;
         self.renewal_outcome(approved, result).await
     }
@@ -487,26 +501,21 @@ impl Service {
         &self,
         approved: &AuthorizedGrant<'_>,
         binding: Option<&BrokerRenewalBinding>,
+        session_bearer: Option<&str>,
     ) -> Result<(), Failure> {
         let Some(binding) = binding else {
             return Ok(());
         };
         let (manager, _) = self.renewal.as_ref().expect("renewed reads have a manager");
-        let outcome = self
-            .renewal_outcome(approved, manager.verify_broker_renewal(binding).await)
-            .await;
         #[cfg(test)]
-        if let Some(events) = self
-            .renewal_verification_events
-            .as_ref()
-            .filter(|_| outcome.is_ok())
-        {
+        if let Some(events) = self.renewal_verification_events.as_ref() {
             let (resume, wait) = tokio::sync::oneshot::channel();
             if events.send(resume).is_ok() {
                 let _ = wait.await;
             }
         }
-        outcome
+        let result = manager.verify_broker_renewal(binding, session_bearer).await;
+        self.renewal_outcome(approved, result).await
     }
 
     async fn renewal_outcome<T>(
@@ -517,7 +526,15 @@ impl Service {
         match result {
             Ok(result) => Ok(result),
             Err(error) => {
-                self.saved_metadata(approved).await?;
+                let state = self.grants.lookup_metadata(approved.slot).await;
+                let metadata = match state {
+                    Ok(
+                        McpBrokerGrantState::RotationPending(metadata)
+                        | McpBrokerGrantState::Available(metadata),
+                    ) => metadata,
+                    other => available(approved, other)?,
+                };
+                validate_binding(approved, &metadata)?;
                 Err(Failure::before(match error {
                     BrokerRenewalError::Denied => Code::Denied,
                     BrokerRenewalError::ReauthRequired => Code::ReauthRequired,
@@ -548,9 +565,25 @@ impl Service {
     }
 }
 
-fn available<T>(state: phoenix_db::DbResult<McpBrokerGrantState<T>>) -> Result<T, Failure> {
+fn broker_pin(approved: &AuthorizedGrant<'_>) -> BrokerGrantPin {
+    BrokerGrantPin {
+        slot: approved.slot.into(),
+        endpoint: approved.endpoint.clone(),
+        grant_id: *approved.grant_id,
+        scopes: approved.scopes.as_set().clone(),
+    }
+}
+
+fn available<T>(
+    approved: &AuthorizedGrant<'_>,
+    state: phoenix_db::DbResult<McpBrokerGrantState<T>>,
+) -> Result<T, Failure> {
     match state.map_err(|_| Failure::before(Code::Unavailable))? {
         McpBrokerGrantState::Available(grant) => Ok(grant),
+        McpBrokerGrantState::RotationPending(metadata) => {
+            validate_approval(approved, &metadata)?;
+            Err(Failure::before(Code::Unavailable))
+        }
         McpBrokerGrantState::Missing => Err(Failure::before(Code::ReauthRequired)),
         McpBrokerGrantState::Disabled
         | McpBrokerGrantState::RemovalPending

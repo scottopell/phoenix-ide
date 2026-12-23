@@ -13,13 +13,72 @@ use crate::tools::mcp::oauth::{
 };
 use async_trait::async_trait;
 
+#[cfg(test)]
+type RotationSavedGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 pub struct DbOAuthStore {
     db: Database,
+    #[cfg(test)]
+    broker_save_gate: std::sync::Mutex<Option<RotationSavedGate>>,
+    #[cfg(test)]
+    broker_accept_gate: std::sync::Mutex<Option<RotationSavedGate>>,
 }
 
 impl DbOAuthStore {
     pub fn new(db: Database) -> Self {
-        Self { db }
+        Self {
+            db,
+            #[cfg(test)]
+            broker_save_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            broker_accept_gate: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_broker_save(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate(&self.broker_save_gate)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_broker_acceptance(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate(&self.broker_accept_gate)
+    }
+
+    #[cfg(test)]
+    fn arm_gate(
+        gate: &std::sync::Mutex<Option<RotationSavedGate>>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (ready, event) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        assert!(gate.lock().unwrap().replace((ready, wait)).is_none());
+        (event, resume)
+    }
+
+    #[cfg(test)]
+    async fn pause_at_gate(gate: &std::sync::Mutex<Option<RotationSavedGate>>) {
+        let gate = gate.lock().unwrap().take();
+        if let Some((arrived, resume)) = gate {
+            if arrived.send(()).is_ok() {
+                let _ = resume.await;
+            }
+        }
     }
 }
 
@@ -232,7 +291,8 @@ impl OAuthStore for DbOAuthStore {
         registration: &OAuthRegistrationRecord,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String> {
-        self.db
+        let staged = self
+            .db
             .refresh_mcp_broker_grant(
                 previous.grant_id,
                 &token_write(&previous.token),
@@ -241,7 +301,79 @@ impl OAuthStore for DbOAuthStore {
                 &token_write(token),
             )
             .await
-            .map_err(|_| "broker renewal could not be saved".into())
+            .map_err(|_| "broker renewal could not be saved".to_owned())?;
+        #[cfg(test)]
+        if staged {
+            Self::pause_at_gate(&self.broker_save_gate).await;
+        }
+        Ok(staged)
+    }
+
+    async fn broker_predecessor_current(
+        &self,
+        current: &OAuthTokenRecord,
+        raw_scopes: &str,
+        registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        self.db
+            .mcp_broker_predecessor_current(
+                current.grant_id,
+                &token_write(&current.token),
+                raw_scopes,
+                &registration_row(registration),
+            )
+            .await
+            .map_err(|_| "broker predecessor could not be verified".into())
+    }
+
+    async fn accept_broker_rotation(
+        &self,
+        current: &OAuthTokenRecord,
+        registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        let accepted = self
+            .db
+            .accept_mcp_broker_rotation(
+                current.grant_id,
+                &token_write(&current.token),
+                &registration_row(registration),
+            )
+            .await
+            .map_err(|_| "broker rotation could not be accepted".to_owned())?;
+        #[cfg(test)]
+        if accepted {
+            Self::pause_at_gate(&self.broker_accept_gate).await;
+        }
+        Ok(accepted)
+    }
+
+    async fn withhold_broker_rotation(
+        &self,
+        current: &OAuthTokenRecord,
+        registration: &OAuthRegistrationRecord,
+    ) -> Result<(), String> {
+        self.db
+            .withhold_mcp_broker_rotation(
+                current.grant_id,
+                &token_write(&current.token),
+                &registration_row(registration),
+            )
+            .await
+            .map_err(|_| "broker rotation could not be withheld".into())
+    }
+    async fn approved_broker_rotation_current(
+        &self,
+        current: &OAuthTokenRecord,
+        registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        self.db
+            .approved_mcp_broker_rotation_current(
+                current.grant_id,
+                &token_write(&current.token),
+                &registration_row(registration),
+            )
+            .await
+            .map_err(|_| "approved broker rotation could not be verified".into())
     }
 
     async fn delete_grant(

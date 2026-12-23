@@ -153,6 +153,35 @@ pub trait OAuthStore: Send + Sync {
     ) -> Result<bool, String> {
         Err("Broker renewal is unsupported by this store".into())
     }
+    async fn broker_predecessor_current(
+        &self,
+        _current: &OAuthTokenRecord,
+        _raw_scopes: &str,
+        _registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
+    async fn accept_broker_rotation(
+        &self,
+        _current: &OAuthTokenRecord,
+        _registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
+    async fn withhold_broker_rotation(
+        &self,
+        _current: &OAuthTokenRecord,
+        _registration: &OAuthRegistrationRecord,
+    ) -> Result<(), String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
+    async fn approved_broker_rotation_current(
+        &self,
+        _current: &OAuthTokenRecord,
+        _registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
     async fn delete_grant(
         &self,
         server_name: &str,

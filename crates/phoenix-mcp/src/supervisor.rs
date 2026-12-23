@@ -124,7 +124,10 @@ pub(crate) type CommitReady = futures::future::BoxFuture<'static, Result<bool, S
 
 pub(crate) enum BrokerReconciliation {
     Preserve(crate::BrokerRenewalError),
-    Install(OAuthBearer),
+    Install {
+        bearer: OAuthBearer,
+        publish: CommitReady,
+    },
     Retire(crate::BrokerRenewalError),
 }
 
@@ -1973,15 +1976,23 @@ impl Actor {
         self.broker_reconciled_epoch = Some(self.epoch);
         self.recovery_from = None;
         let error = match result {
-            BrokerReconciliation::Install(mut bearer)
-                if server.is_alive() && bearer.grant_id == grant =>
-            {
+            BrokerReconciliation::Install {
+                mut bearer,
+                publish,
+            } if server.is_alive() && bearer.grant_id == grant => {
                 bearer.generation = self.epoch;
+                bearer.suspended = true;
                 *server.oauth_bearer.write().unwrap() = Some(bearer);
-                self.publish_snapshot(None, None);
-                return Ok(self.epoch);
+                if matches!(publish.await, Ok(true)) {
+                    if let Some(installed) = &mut *server.oauth_bearer.write().unwrap() {
+                        installed.suspended = false;
+                    }
+                    self.publish_snapshot(None, None);
+                    return Ok(self.epoch);
+                }
+                Unavailable
             }
-            BrokerReconciliation::Install(_) => Unavailable,
+            BrokerReconciliation::Install { .. } => Unavailable,
             BrokerReconciliation::Retire(error) => error,
             BrokerReconciliation::Preserve(_) => unreachable!(),
         };
@@ -2256,7 +2267,10 @@ mod epoch_tests {
                                 if valid {
                                     next.grant_id = grant;
                                 }
-                                BrokerReconciliation::Install(next)
+                                BrokerReconciliation::Install {
+                                    bearer: next,
+                                    publish: Box::pin(async { Ok(true) }),
+                                }
                             }),
                         )
                         .await

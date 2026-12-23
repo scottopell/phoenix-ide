@@ -270,10 +270,21 @@ original saved row and registration, not only the grant ID, before publishing. T
 return only a bounded outcome and opaque binding to the broker, not OAuth credentials or provider details. A late completion SHALL NOT restore removed
 state or install over a superseding grant or slot configuration.
 
+A broker rotation is saved in a non-broker-readable state. It SHALL become readable only after the
+supervisor installs the replacement and an exact conditional publication confirms the same row and
+registration. A read overlapping the save, including one that sees the new expiry, SHALL NOT obtain
+an unpublished bearer. An unaccepted rotation SHALL remain unavailable to broker consumers even
+across restart until a valid owner-managed grant replacement or ordinary refresh supersedes it.
+Owner inspection and `check` SHALL NOT wait for this publication. A new acquisition using an
+accepted broker rotation SHALL still prove the exact current ready native connection before sending;
+an updated expiry alone is not sufficient authority.
+
 Before opening a broker session, THE SYSTEM SHALL re-read the saved grant and recheck approval,
 exact grant ID, resource, configured endpoint and complete scopes. The accepted slot binding,
 recorded target and registration SHALL still match those verified for renewal. Only a usable,
-unexpired bearer from that same grant can proceed within the remaining request budget. The manager
+unexpired bearer from that same grant can proceed within the remaining request budget. For a renewed
+session, the final dispatch check SHALL compare the exact published bearer, target and registration
+in one saved snapshot and confirm the live native definition and serving actor after that read. The manager
 MAY record a valid changed scope set under its existing rotation rules, but changed or unprovable
 scopes SHALL NOT authorize the request. A present scope value that cannot be proved SHALL NOT be
 interpreted as omission; absent scopes may carry forward the proven complete prior set only when the

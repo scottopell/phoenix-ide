@@ -76,7 +76,7 @@ Errors look like `{"v":1,"ok":false,"code":"approval_required","dispatch":"not_s
 - `source_changed` / `stale_capability`: the pinned source or tool no longer matches. Do not continue an existing traversal with rediscovered revisions.
 - `reauth_required`: no usable grant, including an expired grant the request cannot renew, definitive renewal rejection, or upstream insufficient scope. Check ordinary Phoenix; no sign-in URL is returned. A plain upstream 403 is `upstream_forbidden`.
 - `denied`: the requested access is not approved, including when the complete scope set changes or cannot be verified.
-- `unavailable` includes temporary renewal failure; `deadline_exceeded` can include time spent waiting for renewal. A renewal refusal before the broker session reports `not_sent` if a reply is sent. EOF still says nothing about dispatch.
+- `unavailable` includes temporary renewal failure or a saved rotation that has not been accepted; owner inspection can report `rotation_pending`. A refused or interrupted handoff does not make that bearer available on restart; `deadline_exceeded` can include time spent waiting for renewal. A renewal refusal before the broker session reports `not_sent` if a reply is sent. EOF still says nothing about dispatch.
 - `unauthenticated`, `invalid_request`, `unsupported_version`, `busy`, `tool_rejected`, `invalid_result`, `too_large`.
 
 ## Check local approval before serving cached data

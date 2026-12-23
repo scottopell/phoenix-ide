@@ -506,7 +506,10 @@ epoch, or retire the predecessor without authenticated cleanup if the saved rota
 A failed save may restore admission only when the saved predecessor still matches. A response or
 recovery claim from before the new epoch SHALL NOT refresh the new credential or replay its call.
 Idle session reset observation SHALL continue for the serving transport; a reset attributed to a
-superseded bearer SHALL NOT recover the newly installed bearer.
+superseded bearer SHALL NOT recover the newly installed bearer. A rejection during temporary
+suspension applies if it came from the exact installed bearer, and suspension alone SHALL NOT
+terminate the GET retry loop. Broker visibility of a saved rotation is separately fenced until its
+exact saved row and registration are accepted after installation.
 
 WHEN a forward schema migration adds grant IDs to saved OAuth rows,
 THE SYSTEM SHALL assign a distinct ID to each existing row AND preserve its

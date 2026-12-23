@@ -1386,6 +1386,15 @@ mod renewal {
             }
         }
 
+        fn renewal_pin(&self) -> phoenix_mcp::BrokerGrantPin {
+            phoenix_mcp::BrokerGrantPin {
+                slot: SLOT.into(),
+                endpoint: self.fixture.upstream.endpoint.parse().unwrap(),
+                grant_id: self.grant,
+                scopes: SCOPES.map(str::to_owned).into(),
+            }
+        }
+
         async fn expire(&self) {
             let mut row = self.store.token(SLOT).await.unwrap().unwrap();
             assert_eq!(row.grant_id, self.grant);
@@ -1520,16 +1529,18 @@ mod renewal {
         let first = f.call(&discovery, CALENDAR, &args);
         let overlapping = async {
             exchange_started(seen).await;
-            let mut second = std::pin::pin!(f.call(&discovery, CALENDAR, &args));
-            assert!(
-                timeout(Duration::from_millis(100), &mut second)
-                    .await
-                    .is_err(),
-                "a second read did not wait for the held renewal"
+            let join = run.manager.renew_broker_grant(
+                run.renewal_pin(),
+                Instant::now() + Duration::from_secs(6),
+                CancellationToken::new(),
             );
+            tokio::pin!(join);
+            assert!(futures::poll!(&mut join).is_pending());
             run.assert_exchanges(1);
             f.upstream.assert_no_requests();
             release.send(()).unwrap();
+            assert!(join.await.is_ok());
+            let second = f.call(&discovery, CALENDAR, &args);
             second.await
         };
         let (first, second) = tokio::join!(first, overlapping);
@@ -1840,21 +1851,7 @@ mod renewal {
         run.expire().await;
         let (hold, seen, release) = hold_response();
         run.respond_to_refresh(&SCOPES.join(" "), Some(hold));
-        let pin = phoenix_mcp::BrokerGrantPin {
-            slot: SLOT.into(),
-            endpoint: run
-                .store
-                .token(SLOT)
-                .await
-                .unwrap()
-                .unwrap()
-                .token
-                .resource
-                .parse()
-                .unwrap(),
-            grant_id: run.grant,
-            scopes: SCOPES.map(str::to_owned).into(),
-        };
+        let pin = run.renewal_pin();
         let manager = run.manager.clone();
         let waiter = tokio::spawn(async move {
             manager
@@ -1868,7 +1865,17 @@ mod renewal {
         exchange_started(seen).await;
         waiter.abort();
         assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
-        release.send(()).unwrap();
+        {
+            let join = run.manager.renew_broker_grant(
+                run.renewal_pin(),
+                Instant::now() + Duration::from_secs(6),
+                CancellationToken::new(),
+            );
+            tokio::pin!(join);
+            assert!(futures::poll!(&mut join).is_pending());
+            release.send(()).unwrap();
+            assert!(join.await.is_ok());
+        }
         assert_data(
             &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
             &page(1),
@@ -1946,32 +1953,167 @@ mod renewal {
         }
     }
 
+    async fn live_binding_change_after_eligibility_refuses_before_dispatch(home: &Path) {
+        for change_registration in [false, true] {
+            let (hook, mut verifications) = mpsc::unbounded_channel();
+            let run = RenewalFixture::start_with_options(home, true, Some(hook), None).await;
+            let f = &run.fixture;
+            let discovery = f.discover_with("initial").await;
+            run.expire().await;
+            run.respond_to_refresh(&SCOPES.join(" "), None);
+            let args = calendar_args(None);
+            let change = async {
+                let before_open = phoenix_time::timer::timeout(Duration::from_secs(4), async {
+                    verifications.recv().await
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                before_open.send(()).unwrap();
+                let before_dispatch = phoenix_time::timer::timeout(Duration::from_secs(4), async {
+                    verifications.recv().await
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                // The final broker DB eligibility read already returned. Change only the binding.
+                let saved = run.store.token(SLOT).await.unwrap().unwrap();
+                if change_registration {
+                    let issuer = &saved.token.refresh_target.as_ref().unwrap().issuer;
+                    let mut registration = run.store.registration(issuer).await.unwrap().unwrap();
+                    registration.redirect_uri =
+                        Some("https://127.0.0.1/changed-at-dispatch".into());
+                    run.store.upsert_registration(&registration).await.unwrap();
+                } else {
+                    let native = home.join("phoenix-ide/config.toml");
+                    let original = fs::read_to_string(&native).unwrap();
+                    let changed = original.replace(
+                        &saved.token.resource,
+                        &format!("{}/changed", saved.token.resource),
+                    );
+                    assert_ne!(original, changed);
+                    fs::write(native, changed).unwrap();
+                }
+                assert!(run.store.token(SLOT).await.unwrap().unwrap() == saved);
+                drop(verifications);
+                before_dispatch.send(()).unwrap();
+            };
+            let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), change);
+            assert_error(&reply, "denied", "not_sent");
+            let requests = f.upstream.take_requests();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|req| req.rpc["method"].as_str().unwrap_or(req.verb.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/list",
+                    "tools/list"
+                ]
+            );
+            run.assert_exchanges(1);
+            run.close().await;
+        }
+    }
+
     async fn assert_installed_predecessor_retired(run: &RenewalFixture) {
         assert_eq!(run.manager.status().await[0].state, McpConnState::Failed);
         assert!(run.manager.bind_connection(SLOT).await.is_err());
         run.fixture.upstream.assert_no_requests();
     }
 
-    async fn saved_rotation_with_failed_revalidation_retires_session(home: &Path) {
+    async fn saved_rotation_is_invisible_while_its_acceptance_is_held(home: &Path) {
+        for change_registration in [false, true] {
+            let run = RenewalFixture::start(home, true).await;
+            let f = &run.fixture;
+            let discovery = f.discover_with("initial").await;
+            run.expire().await;
+            let (saved, release) = run.store.hold_next_broker_save();
+            run.respond_to_refresh(&SCOPES.join(" "), None);
+            let args = calendar_args(None);
+            let while_saved = async {
+                exchange_started(saved).await;
+                run.assert_rotation(&SCOPES).await;
+                assert_error(&f.discover().await, "unavailable", "not_sent");
+                assert_error(
+                    &f.call(&discovery, CALENDAR, &args).await,
+                    "unavailable",
+                    "not_sent",
+                );
+                f.assert_check_error(&discovery, CALENDAR, "unavailable")
+                    .await;
+                f.upstream.assert_no_requests();
+                if change_registration {
+                    let row = run.store.token(SLOT).await.unwrap().unwrap();
+                    let issuer = &row.token.refresh_target.as_ref().unwrap().issuer;
+                    let mut registration = run.store.registration(issuer).await.unwrap().unwrap();
+                    registration.redirect_uri = Some("https://127.0.0.1/changed-after-save".into());
+                    run.store.upsert_registration(&registration).await.unwrap();
+                }
+                release.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), while_saved);
+            run.assert_exchanges(1);
+            if change_registration {
+                assert_error(&result, "denied", "not_sent");
+                assert_installed_predecessor_retired(&run).await;
+                assert_error(
+                    &f.call(&discovery, CALENDAR, &args).await,
+                    "unavailable",
+                    "not_sent",
+                );
+                f.upstream.assert_no_requests();
+            } else {
+                assert_data(&result, &page(1));
+                assert_eligible(&f.check(&discovery, CALENDAR).await);
+                f.upstream
+                    .assert_session("rotated", Some(json!({"name":CALENDAR,"arguments":args})));
+            }
+            run.close().await;
+        }
+    }
+
+    async fn native_edit_during_publication_cannot_authorize_fresh_reads(home: &Path) {
         let run = RenewalFixture::start(home, true).await;
         let f = &run.fixture;
         let discovery = f.discover_with("initial").await;
         run.expire().await;
-        // Fire after the exact conditional write has applied, before manager revalidation.
-        sqlx::query("CREATE TRIGGER fixture_change_registration AFTER UPDATE OF access_token ON mcp_oauth_tokens
-                    WHEN NEW.access_token = 'rotated' BEGIN
-                      UPDATE mcp_oauth_registrations SET redirect_uri = 'https://127.0.0.1/changed'
-                        WHERE auth_server = NEW.refresh_issuer;
-                    END").execute(f.db.pool()).await.unwrap();
+        let (published, release) = run.store.hold_next_broker_acceptance();
         run.respond_to_refresh(&SCOPES.join(" "), None);
-        assert_error(
-            &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
-            "denied",
-            "not_sent",
-        );
-        run.assert_exchanges(1);
-        run.assert_rotation(&SCOPES).await;
+        let args = calendar_args(None);
+        let while_accepting = async {
+            exchange_started(published).await;
+            assert!(matches!(
+                f.db.mcp_broker_grant(SLOT).await.unwrap(),
+                phoenix_db::McpBrokerGrantState::Available(_)
+            ));
+            assert_error(&f.discover().await, "unavailable", "not_sent");
+            let native = home.join("phoenix-ide/config.toml");
+            let original = fs::read_to_string(&native).unwrap();
+            let changed = original.replace(
+                &f.upstream.endpoint,
+                &format!("{}/changed", f.upstream.endpoint),
+            );
+            assert_ne!(original, changed);
+            fs::write(native, changed).unwrap();
+            assert_error(
+                &f.call(&discovery, CALENDAR, &args).await,
+                "denied",
+                "not_sent",
+            );
+            f.upstream.assert_no_requests();
+            release.send(()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), while_accepting);
+        assert_error(&reply, "unavailable", "not_sent");
+        assert!(matches!(
+            f.db.mcp_broker_grant(SLOT).await.unwrap(),
+            phoenix_db::McpBrokerGrantState::RotationPending(_)
+        ));
         assert_installed_predecessor_retired(&run).await;
+        run.assert_exchanges(1);
         run.close().await;
     }
 
@@ -2135,7 +2277,9 @@ mod renewal {
             passive_then_concurrent_reads(home).await;
             expired_discovery_renews_only_the_current_native_endpoint(home).await;
             rotation_during_verification_refuses_stale_bearer(home).await;
-            saved_rotation_with_failed_revalidation_retires_session(home).await;
+            live_binding_change_after_eligibility_refuses_before_dispatch(home).await;
+            saved_rotation_is_invisible_while_its_acceptance_is_held(home).await;
+            native_edit_during_publication_cannot_authorize_fresh_reads(home).await;
             delayed_ordinary_401_cannot_refresh_or_replay_after_rotation(home).await;
             changed_scopes_and_legacy_refuse(home).await;
             malformed_returned_scopes_fail_closed(home).await;
