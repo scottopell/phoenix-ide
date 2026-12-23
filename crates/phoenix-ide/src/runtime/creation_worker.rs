@@ -3900,11 +3900,11 @@ mod product_creation_delivery_replay_tests {
             let worker = tokio::spawn(async move {
                 reconcile_creation_cleanup_with_hook(&worker_manager, &worker_cleanup, hook).await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(60), entered_rx)
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(60), entered_rx)
                 .await
                 .unwrap()
                 .unwrap();
-            tokio::time::timeout(
+            phoenix_time::timer::timeout(
                 std::time::Duration::from_secs(60),
                 sqlx::query("INSERT INTO app_settings (key, value) VALUES ('unrelated', 'ok')")
                     .execute(db.pool()),
