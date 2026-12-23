@@ -150,7 +150,6 @@ const EDIT_TOOL_ID: &str = "project-qualification-managed-edit";
 #[derive(Clone, Copy)]
 enum FixtureEdit {
     Managed,
-    #[cfg(target_os = "linux")]
     Shared,
 }
 
@@ -159,42 +158,36 @@ impl FixtureEdit {
     fn text(self) -> &'static str {
         match self {
             Self::Managed => EDIT_TEXT,
-            #[cfg(target_os = "linux")]
             Self::Shared => "Edit the shared Project fixture sentinel.",
         }
     }
     fn tool_id(self) -> &'static str {
         match self {
             Self::Managed => EDIT_TOOL_ID,
-            #[cfg(target_os = "linux")]
             Self::Shared => "project-qualification-shared-edit",
         }
     }
     fn path(self) -> &'static str {
         match self {
             Self::Managed => "0-managed/keep",
-            #[cfg(target_os = "linux")]
             Self::Shared => "1-shared/qualification-runtime-patch",
         }
     }
     fn before(self) -> &'static str {
         match self {
             Self::Managed => "git-content",
-            #[cfg(target_os = "linux")]
             Self::Shared => "shared-runtime-patch-before",
         }
     }
     fn after(self) -> &'static str {
         match self {
             Self::Managed => "git-content-edited",
-            #[cfg(target_os = "linux")]
             Self::Shared => "shared-runtime-patch-after",
         }
     }
     fn reply(self) -> &'static str {
         match self {
             Self::Managed => "Managed fixture edit complete.",
-            #[cfg(target_os = "linux")]
             Self::Shared => "Shared fixture edit complete.",
         }
     }
@@ -6860,9 +6853,6 @@ async fn project_blueprint_real_browser() {
 #[allow(clippy::too_many_lines)]
 async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     use std::os::unix::fs::DirBuilderExt;
-    #[cfg(target_os = "macos")]
-    let _mac_authority =
-        phoenix_db::product_creation::workspace_preparation::mac_fixture_authority::install();
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
         safe_to_remove: false,
@@ -6919,11 +6909,20 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .status()
         .unwrap()
         .success());
-    let db = phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
-        .await
-        .unwrap()
-        .with_qualification_composition_parent(&parent)
-        .unwrap();
+    let mut db =
+        phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        db = db.with_qualification_composition_parent(&parent).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        db = db
+            .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+            .unwrap();
+    }
     let gate = std::sync::Arc::new(QualificationGate::default());
     gate.release.add_permits(1);
     let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
@@ -7170,12 +7169,22 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .lock()
         .unwrap() = None;
     drop(db);
-    let reopened_db =
+    let mut reopened_db =
         phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
             .await
-            .unwrap()
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        reopened_db = reopened_db
             .with_qualification_composition_parent(&parent)
             .unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        reopened_db = reopened_db
+            .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+            .unwrap();
+    }
     let reopen_gate = std::sync::Arc::new(QualificationGate::default());
     let reopened_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),
