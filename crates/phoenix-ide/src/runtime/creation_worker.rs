@@ -189,7 +189,11 @@ async fn process_claimed_product_creation(
         .db()
         .qualification_is_worker_project(&claimed.job.request_id)
     {
-        return Box::pin(stage_private_worker_project(manager, claimed)).await;
+        let result = Box::pin(stage_private_worker_project(manager, claimed)).await;
+        if let Err(error) = &result {
+            eprintln!("private worker qualification failed: {error}");
+        }
+        return result;
     }
 
     let job = &claimed.job;
