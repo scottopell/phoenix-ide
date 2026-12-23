@@ -6772,13 +6772,29 @@ async fn project_blueprint_real_browser() {
     assert!(listed.iter().any(|c| c.id == "ordinary-read-control"));
     assert!(!listed.iter().any(|c| c.id == member_id));
     assert!(verified.list_archived_conversations().await.is_ok());
-    assert!(verified
+    assert!(!verified
         .request_product_creation_deletion(
             &original_request_id,
             deadline + chrono::Duration::hours(2)
         )
         .await
         .unwrap());
+    let after_refused_deletion: (i64, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT claim_generation, status, published_product_id, published_conversation_id FROM product_creation_jobs WHERE request_id=?1",
+    )
+    .bind(&original_request_id)
+    .fetch_one(verified.pool())
+    .await
+    .unwrap();
+    let reservation_after_refusal: (i64, String) = sqlx::query_as(
+        "SELECT generation, status FROM product_creation_resource_reservations WHERE request_id=?1 AND id=(SELECT reservation_id FROM project_workspace_preparations WHERE request_id=?1)",
+    )
+    .bind(&original_request_id)
+    .fetch_one(verified.pool())
+    .await
+    .unwrap();
+    assert_eq!(after_refused_deletion, cancellation);
+    assert_eq!(reservation_after_refusal, reservation_after);
     assert!(verified
         .claim_next_product_creation_cleanup(
             "mixed-cleanup",
