@@ -1854,7 +1854,9 @@ async fn edit_published_member_owned(
             phase_marker.store(4, std::sync::atomic::Ordering::SeqCst);
             return Err(fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &error));
         }
-        Err(error) if error.contains("workspace mapping changed") => {}
+        Err(error)
+            if error.contains("workspace mapping changed")
+                || error == "Serialization error: shared link changed" => {}
         Ok((_, private)) => {
             phase_marker.store(5, std::sync::atomic::Ordering::SeqCst);
             if let Err(error) = private.cancel_bounded().await {
