@@ -26,6 +26,8 @@ pub struct DbOAuthStore {
     broker_save_gate: std::sync::Mutex<Option<RotationSavedGate>>,
     #[cfg(test)]
     broker_accept_gate: std::sync::Mutex<Option<RotationSavedGate>>,
+    #[cfg(test)]
+    broker_proof_gate: std::sync::Mutex<Option<RotationSavedGate>>,
 }
 
 impl DbOAuthStore {
@@ -36,6 +38,8 @@ impl DbOAuthStore {
             broker_save_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             broker_accept_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            broker_proof_gate: std::sync::Mutex::new(None),
         }
     }
 
@@ -57,6 +61,16 @@ impl DbOAuthStore {
         tokio::sync::oneshot::Sender<()>,
     ) {
         Self::arm_gate(&self.broker_accept_gate)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_broker_predecessor_proof(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate(&self.broker_proof_gate)
     }
 
     #[cfg(test)]
@@ -318,7 +332,8 @@ impl OAuthStore for DbOAuthStore {
         raw_scopes: &str,
         registration: &OAuthRegistrationRecord,
     ) -> Result<bool, String> {
-        self.db
+        let current = self
+            .db
             .mcp_broker_predecessor_current(
                 current.grant_id,
                 &token_write(&current.token),
@@ -326,7 +341,12 @@ impl OAuthStore for DbOAuthStore {
                 &registration_row(registration),
             )
             .await
-            .map_err(|_| "broker predecessor could not be verified".into())
+            .map_err(|_| "broker predecessor could not be verified".to_owned())?;
+        #[cfg(test)]
+        if current {
+            Self::pause_at_gate(&self.broker_proof_gate).await;
+        }
+        Ok(current)
     }
 
     async fn accept_broker_rotation(

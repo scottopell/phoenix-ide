@@ -1943,6 +1943,43 @@ mod renewal {
         run.close().await;
     }
 
+    async fn disable_cannot_overtake_final_enabled_predecessor_proof(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let predecessor = run.store.token(SLOT).await.unwrap().unwrap();
+        let (proved, admit) = run.store.hold_next_broker_predecessor_proof();
+        let (hold, sent, release) = hold_response();
+        run.respond_to_refresh(&SCOPES.join(" "), Some(hold));
+        let disable = async {
+            exchange_started(proved).await;
+            let write_entered = std::cell::Cell::new(false);
+            let disable = run.manager.set_server_enabled(SLOT, false, async {
+                write_entered.set(true);
+                f.db.disable_mcp_server(SLOT).await
+            });
+            tokio::pin!(disable);
+            assert!(futures::poll!(&mut disable).is_pending());
+            assert!(
+                !write_entered.get(),
+                "disablement write entered while admission owned the availability fence"
+            );
+            run.assert_exchanges(0);
+            admit.send(()).unwrap();
+            disable.await.unwrap();
+            exchange_started(sent).await;
+            release.send(()).unwrap();
+        };
+        let args = calendar_args(None);
+        let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), disable);
+        assert_error(&reply, "denied", "not_sent");
+        run.assert_exchanges(1);
+        f.upstream.assert_no_requests();
+        assert!(run.store.token(SLOT).await.unwrap().unwrap() == predecessor);
+        run.close().await;
+    }
+
     async fn disable_during_exchange_does_not_publish(home: &Path) {
         let run = RenewalFixture::start(home, true).await;
         let f = &run.fixture;
@@ -2595,6 +2632,7 @@ mod renewal {
             replacement_during_refresh_refuses(home).await;
             registration_change_during_exchange_refuses(home).await;
             disable_before_exchange_admission_sends_nothing(home).await;
+            disable_cannot_overtake_final_enabled_predecessor_proof(home).await;
             disable_during_exchange_does_not_publish(home).await;
             persistence_failure_keeps_the_single_rotation(home).await;
             retained_rotation_cannot_overwrite_same_id_predecessor_change(home).await;
