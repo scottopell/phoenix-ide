@@ -14,3 +14,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - name: Run disposable private composition fixture
         run: cargo test -p phoenix-db private_managed_checkout_shared_link_round_trip -- --nocapture
+      - name: Check private test-support compilation
+        run: cargo check -p phoenix-db --features test-support

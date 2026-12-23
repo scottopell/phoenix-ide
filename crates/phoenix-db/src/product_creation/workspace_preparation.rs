@@ -1769,5 +1769,5 @@ mod tests {
 mod direct_qualification;
 
 mod unowned;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod private_managed;

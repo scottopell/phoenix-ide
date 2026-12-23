@@ -366,12 +366,6 @@ async fn private_managed_checkout_shared_link_round_trip() {
     let oid = git(&source, &["rev-parse", "HEAD"]);
     let mut db = Database::open_in_memory().await.unwrap();
     db.external_composition_parent = Some(ExternalCompositionParent::observe(&parent).unwrap());
-    sqlx::raw_sql(include_str!(
-        "../../migrations/private_managed_composition.sql"
-    ))
-    .execute(db.pool())
-    .await
-    .unwrap();
     sqlx::query("INSERT INTO named_projects(id,name,created_at_us) VALUES('p','Project',0)")
         .execute(db.pool())
         .await
@@ -484,6 +478,13 @@ async fn private_managed_checkout_shared_link_round_trip() {
         .is_err());
     let publication: (Option<String>, Option<String>) = sqlx::query_as("SELECT published_product_id,published_conversation_id FROM product_creation_jobs WHERE request_id='private-fixture'").fetch_one(db.pool()).await.unwrap();
     assert_eq!(publication, (None, None));
+    for sql in [
+        "INSERT OR REPLACE INTO private_managed_compositions SELECT * FROM private_managed_compositions WHERE request_id = 'private-fixture'",
+        "INSERT OR REPLACE INTO product_creation_project_roots SELECT * FROM product_creation_project_roots WHERE request_id = 'private-fixture' AND ordinal = 1",
+        "INSERT OR REPLACE INTO product_creation_projects SELECT * FROM product_creation_projects WHERE request_id = 'private-fixture'",
+    ] {
+        assert!(sqlx::query(sql).execute(db.pool()).await.is_err(), "{sql}");
+    }
     let saved_shared = temp.path().join("saved-shared");
     std::fs::rename(&shared, &saved_shared).unwrap();
     std::fs::create_dir(&shared).unwrap();
