@@ -11,6 +11,7 @@ use phoenix_core::llm_language::LlmLanguage;
 use sqlx::SqliteConnection;
 
 mod initial_execution;
+mod input_custody;
 #[cfg(unix)]
 pub(crate) mod workspace_preparation;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
@@ -1537,7 +1538,10 @@ impl Database {
         capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
         direct: bool,
     ) -> DbResult<ProductCreationAcceptOutcome> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (mut tx, custody) = input_custody::reservation_preflight(&self.pool, |reservations| {
+            input_custody::project_input_conflict(reservations, request_id, capture)
+        })
+        .await?;
         if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
             let owner: Option<(String, String)> = sqlx::query_as(
                 "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1",
@@ -1559,6 +1563,11 @@ impl Database {
                     ProductCreationAcceptOutcome::Conflict
                 },
             );
+        }
+        if custody.map_err(DbError::Serialization)? {
+            return Err(DbError::Serialization(
+                "Project input is reserved for unpublished creation".into(),
+            ));
         }
         normalize_product_creation_intent(intent)?;
         if !direct && intent.workspace != ProductCreationWorkspace::ManagedWorktree {
@@ -1646,10 +1655,15 @@ impl Database {
         use crate::workflow::LocalAuthorityResult::{
             DurableFactEstablished, DurableFactUnclassified,
         };
-        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
-            Ok(tx) => tx,
-            Err(error) => return DurableFactEstablished(Err(error.into())),
-        };
+        let (mut tx, custody) =
+            match input_custody::reservation_preflight(&self.pool, |reservations| {
+                input_custody::project_input_conflict(reservations, request_id, capture)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => return DurableFactEstablished(Err(error.into())),
+            };
         let decision: DbResult<Option<ProductCreationAcceptOutcome>> = async {
             if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
                 let owner: Option<(String, String)> = sqlx::query_as(
@@ -1660,6 +1674,9 @@ impl Database {
                     && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
                     && job.intent.matches_retry(&intent)
                 { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
+            }
+            if custody.map_err(DbError::Serialization)? {
+                return Err(DbError::Serialization("Project input is reserved for unpublished creation".into()));
             }
             let language: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'default_llm_language'")
                 .fetch_optional(&mut *tx).await?;
@@ -1828,15 +1845,43 @@ impl Database {
                 .fetch_optional(&mut *tx)
                 .await
         );
-        let intent = rollback_try!(
-            tx,
-            resolve(ProductCreationResolution::New {
-                default_llm_language: language
-                    .as_deref()
-                    .map(LlmLanguage::parse_or_default)
-                    .unwrap_or_default(),
+        if tx.rollback().await.is_err() {
+            return LocalAuthorityResult::DurableFactUnclassified;
+        }
+        let intent = established_try!(resolve(ProductCreationResolution::New {
+            default_llm_language: language
+                .as_deref()
+                .map(LlmLanguage::parse_or_default)
+                .unwrap_or_default(),
+        }));
+        established_try!(normalize_product_creation_intent(&intent));
+        let input = std::path::Path::new(&intent.cwd);
+        let (mut tx, custody) = established_try!(
+            input_custody::reservation_preflight(&self.pool, |reservations| {
+                if intent.workspace == ProductCreationWorkspace::UseThisCheckout {
+                    let canonical = std::fs::canonicalize(input)
+                        .map_err(|error| format!("checkout is unavailable: {error}"))?;
+                    #[cfg(unix)]
+                    crate::project_root_observation::checkout_identity(&canonical)?;
+                    #[cfg(not(unix))]
+                    if !canonical.is_dir() {
+                        return Err("checkout is not a directory".into());
+                    }
+                }
+                reservations.conflicts(request_id, &[input])
             })
+            .await
         );
+        if let Some(transcript_id) = current_gc_transcript_id {
+            rollback_try!(
+                tx,
+                super::product_conversation_rename::require_current_gc_tx(&mut tx, transcript_id)
+                    .await
+            );
+        }
+        if let Some(authority) = authority {
+            rollback_try!(tx, authority.require_tx(&mut tx).await);
+        }
         rollback_try!(
             tx,
             require_creation_origin_tx(
@@ -1844,11 +1889,75 @@ impl Database {
                 local_instance_id,
                 current_gc_transcript_id,
                 authority,
-                &intent.origin,
+                &intent.origin
             )
             .await
         );
-        rollback_try!(tx, normalize_product_creation_intent(&intent));
+        let current_language: Option<String> = rollback_try!(
+            tx,
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'default_llm_language'")
+                .fetch_optional(&mut *tx)
+                .await
+        );
+        let winner = rollback_try!(
+            tx,
+            Self::get_product_creation_job_on(&mut tx, request_id).await
+        );
+        if let Some(existing) = winner {
+            let is_project: bool = rollback_try!(
+                tx,
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id = ?1)"
+                )
+                .bind(request_id)
+                .fetch_one(&mut *tx)
+                .await
+            );
+            if is_project {
+                if tx.rollback().await.is_err() {
+                    return LocalAuthorityResult::DurableFactUnclassified;
+                }
+                return LocalAuthorityResult::DurableFactEstablished(Ok(
+                    ProductCreationAcceptOutcome::Conflict,
+                ));
+            }
+            rollback_try!(
+                tx,
+                require_creation_retry_owner(
+                    &existing.intent.origin,
+                    local_instance_id,
+                    current_gc_transcript_id,
+                    authority,
+                )
+            );
+            if tx.rollback().await.is_err() {
+                return LocalAuthorityResult::DurableFactUnclassified;
+            }
+            return LocalAuthorityResult::DurableFactEstablished(Ok(
+                if existing.intent.matches_retry(&intent) {
+                    ProductCreationAcceptOutcome::Replayed(existing)
+                } else {
+                    ProductCreationAcceptOutcome::Conflict
+                },
+            ));
+        }
+        if current_language != language {
+            rollback_try!(
+                tx,
+                Err::<(), _>(DbError::Serialization(
+                    "creation preflight changed; retry request".into()
+                ))
+            );
+        }
+        let conflict = rollback_try!(tx, custody.map_err(DbError::Serialization));
+        if conflict {
+            rollback_try!(
+                tx,
+                Err::<(), _>(DbError::Serialization(
+                    "creation input is unavailable or reserved for unpublished creation".into()
+                ))
+            );
+        }
         let inserted = rollback_try!(
             tx,
             Self::insert_product_creation_job_on(
@@ -2710,7 +2819,29 @@ impl Database {
         direct: bool,
         #[cfg(test)] expire_before_commit: bool,
     ) -> DbResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let roots: Vec<String> = sqlx::query_scalar(
+            "SELECT resolved_path FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal",
+        )
+        .bind(&input.request_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let (mut tx, custody) = input_custody::reservation_preflight(&self.pool, |reservations| {
+            let mut paths: Vec<&std::path::Path> = roots
+                .iter()
+                .map(|root| std::path::Path::new(root))
+                .collect();
+            if let EnvironmentContext::UnownedCwd { cwd } = &input.environment {
+                paths.push(std::path::Path::new(cwd));
+            }
+            reservations.conflicts(&input.request_id, &paths)
+        })
+        .await?;
+        if custody.map_err(DbError::Serialization)? {
+            tx.rollback().await?;
+            return Err(DbError::Serialization(
+                "publication input is reserved for unpublished creation".into(),
+            ));
+        }
         let project: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM product_creation_projects WHERE request_id = ?1)",
         )
@@ -4008,7 +4139,18 @@ impl Database {
         if effect_token.is_empty() {
             return Err(DbError::Serialization("empty cleanup effect token".into()));
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (mut tx, referenced) = input_custody::reference_preflight(&self.pool, |references| {
+            references.conflicts(
+                &cleanup.job.request_id,
+                std::path::Path::new(&reservation.resource_identity),
+            )
+        })
+        .await?;
+        let referenced = referenced.map_err(DbError::Serialization)?;
+        if referenced {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let now = self.product_creation_fence_now();
         let result = sqlx::query(
             "INSERT INTO product_creation_project_effect_admissions
@@ -5724,6 +5866,13 @@ mod product_creation_tests {
     #[tokio::test]
     async fn workspace_round_trips_through_the_job_row() {
         let db = Database::open_in_memory().await.unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(checkout.path())
+            .status()
+            .unwrap()
+            .success());
         for (request, workspace) in [
             (
                 "workspace-managed",
@@ -5734,7 +5883,7 @@ mod product_creation_tests {
                 ProductCreationWorkspace::UseThisCheckout,
             ),
         ] {
-            let mut requested = intent("/repo", request);
+            let mut requested = intent(checkout.path().to_str().unwrap(), request);
             requested.workspace = workspace;
             db.accept_product_creation(request, &requested)
                 .await
@@ -7792,6 +7941,175 @@ mod product_creation_tests {
                 .unwrap(),
             ProductCreationAcceptOutcome::Conflict
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reservation_preflight_refreshes_after_full_reserve_release_delete() {
+        let db = Database::open_in_memory().await.unwrap();
+        let owner = intent("/custody-aba", "owner");
+        db.accept_product_creation("aba-owner", &owner)
+            .await
+            .unwrap();
+        let now = phoenix_time::utc_now();
+        let claim = db
+            .claim_product_creation(
+                "aba-owner",
+                "worker",
+                "token",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let concurrent_db = db.clone();
+        let task = tokio::spawn(async move {
+            started_rx.await.unwrap();
+            assert!(concurrent_db
+                .reserve_product_creation_resource(
+                    "aba-reservation",
+                    "aba-owner",
+                    &claim.claim,
+                    "/repo",
+                    "/custody-aba",
+                    now
+                )
+                .await
+                .unwrap());
+            sqlx::query("UPDATE product_creation_resource_reservations SET status = 'released' WHERE id = 'aba-reservation'").execute(concurrent_db.pool()).await.unwrap();
+            sqlx::query(
+                "DELETE FROM product_creation_resource_reservations WHERE id = 'aba-reservation'",
+            )
+            .execute(concurrent_db.pool())
+            .await
+            .unwrap();
+            done_tx.send(()).unwrap();
+        });
+        let mut started = Some(started_tx);
+        let mut attempts = 0;
+        let (tx, result) = input_custody::reservation_preflight(db.pool(), |_| {
+            attempts += 1;
+            if let Some(started) = started.take() {
+                started.send(()).unwrap();
+                done_rx.recv().unwrap();
+            }
+            Ok(false)
+        })
+        .await
+        .unwrap();
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 2);
+        tx.rollback().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_project_capture_rejects_reserved_and_replaced_roots_but_replays() {
+        let db = Database::open_in_memory().await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let git = temp.path().join("git");
+        let shared = temp.path().join("shared");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&git)
+            .status()
+            .unwrap()
+            .success());
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('custody-project', 'Project', 0)").execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('custody-project', 0, 'git_checkout', ?1), ('custody-project', 1, 'directory', ?2)")
+            .bind(git.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        let project = db
+            .get_project_blueprint("custody-project")
+            .await
+            .unwrap()
+            .unwrap();
+        let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
+        let mut direct = intent(git.to_str().unwrap(), "private project");
+        direct.workspace = ProductCreationWorkspace::UseThisCheckout;
+        let accepted = db
+            .accept_private_direct_project_classified(
+                "project-before",
+                "custody-project",
+                Some(&capture),
+                |_| Ok(direct.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            accepted,
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        let owner = intent(git.to_str().unwrap(), "owner");
+        db.accept_product_creation("project-owner", &owner)
+            .await
+            .unwrap();
+        let now = phoenix_time::utc_now();
+        let claim = db
+            .claim_product_creation(
+                "project-owner",
+                "worker",
+                "token",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "project-reservation",
+                "project-owner",
+                &claim.claim,
+                git.to_str().unwrap(),
+                shared.to_str().unwrap(),
+                now
+            )
+            .await
+            .unwrap());
+        let replay = db
+            .accept_private_direct_project_classified(
+                "project-before",
+                "custody-project",
+                Some(&capture),
+                |_| Ok(direct.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(replay, ProductCreationAcceptOutcome::Replayed(_)));
+        assert!(db
+            .accept_private_direct_project_classified(
+                "project-blocked",
+                "custody-project",
+                Some(&capture),
+                |_| Ok(direct.clone())
+            )
+            .await
+            .established()
+            .unwrap()
+            .is_err());
+        sqlx::query("UPDATE product_creation_resource_reservations SET status = 'released' WHERE id = 'project-reservation'").execute(db.pool()).await.unwrap();
+        std::fs::rename(&shared, temp.path().join("old-shared")).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        assert!(db
+            .accept_private_direct_project_classified(
+                "project-stale",
+                "custody-project",
+                Some(&capture),
+                |_| Ok(direct.clone())
+            )
+            .await
+            .established()
+            .unwrap()
+            .is_err());
     }
 
     #[tokio::test]

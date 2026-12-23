@@ -674,3 +674,108 @@ async fn default_workspace_still_allocates_a_managed_worktree() {
         "allocated_worktree"
     );
 }
+
+async fn reserve_fixture_checkout(
+    db: &Database,
+    fixture: &Fixture,
+) -> crate::db::ClaimedProductCreationJob {
+    let owner = intent(&fixture.repo, ProductCreationWorkspace::ManagedWorktree);
+    accept(db, "custody-owner", &owner).await;
+    let now = phoenix_time::utc_now();
+    let claim = db
+        .claim_product_creation(
+            "custody-owner",
+            "custody-worker",
+            "custody-token",
+            now,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db
+        .reserve_product_creation_resource(
+            "custody-reservation",
+            "custody-owner",
+            &claim.claim,
+            fixture.repo.to_str().unwrap(),
+            fixture.repo.to_str().unwrap(),
+            now,
+        )
+        .await
+        .unwrap());
+    claim
+}
+
+#[tokio::test]
+async fn unpublished_reservation_fences_real_shared_checkout_and_preserves_replay() {
+    let fixture = dirty_checkout();
+    let db = Database::open_in_memory().await.unwrap();
+    let original = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
+    accept(&db, "already-accepted", &original).await;
+    reserve_fixture_checkout(&db, &fixture).await;
+    assert!(matches!(
+        db.accept_product_creation("already-accepted", &original)
+            .await
+            .unwrap(),
+        ProductCreationAcceptOutcome::Replayed(_)
+    ));
+    assert!(db
+        .accept_product_creation("new-supplied", &original)
+        .await
+        .is_err());
+    #[cfg(unix)]
+    {
+        let alias = fixture._directory.path().join("alias");
+        std::os::unix::fs::symlink(&fixture.repo, &alias).unwrap();
+        let aliased = intent(
+            &alias.join("pkg/sub"),
+            ProductCreationWorkspace::UseThisCheckout,
+        );
+        assert!(db
+            .accept_product_creation("aliased-supplied", &aliased)
+            .await
+            .is_err());
+    }
+    assert!(db
+        .get_product_creation_job("new-supplied")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn shared_checkout_worker_refuses_publication_after_cleanup_admission() {
+    let fixture = dirty_checkout();
+    let db = Database::open_in_memory().await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
+    let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
+    accept(&db, "shared-before-admission", &shared).await;
+    let now = phoenix_time::utc_now();
+    let claimed = db
+        .claim_product_creation(
+            "shared-before-admission",
+            "shared-worker",
+            "shared-token",
+            now,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = reserve_fixture_checkout(&db, &fixture).await;
+    sqlx::query("INSERT INTO product_creation_project_effect_admissions (reservation_id, request_id, generation, worker_id, claim_token, effect_token, resource_identity, admitted_at_unix_micros) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
+        .bind("custody-reservation").bind("custody-owner").bind(owner.claim.generation)
+        .bind(&owner.claim.worker_id).bind(&owner.claim.token).bind("test-effect")
+        .bind(fixture.repo.to_str().unwrap()).bind(now.timestamp_micros())
+        .execute(db.pool()).await.unwrap();
+    assert!(process_claimed_product_creation(&manager, &claimed)
+        .await
+        .is_err());
+    assert!(job(&db, "shared-before-admission")
+        .await
+        .published_conversation_id
+        .is_none());
+    assert!(fixture.cwd.is_dir());
+}

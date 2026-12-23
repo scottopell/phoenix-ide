@@ -4282,6 +4282,115 @@ mod product_creation_delivery_replay_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
+    async fn cleanup_refuses_checkout_already_accepted_as_shared_input() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "referenced-cleanup", &repo).await;
+        let path = deterministic_worktree_path(
+            repo.to_str().unwrap(),
+            claimed.job.product_conversation_id.as_str(),
+        );
+        let (oid, base) = strict_product_creation_pin(&repo).unwrap();
+        let source = phoenix_db::project_root_observation::checkout_identity(&repo).unwrap();
+        assert!(db
+            .pin_product_creation_with_source(
+                "referenced-cleanup",
+                &claimed.claim,
+                &oid,
+                &base,
+                repo.to_str().unwrap(),
+                &source
+            )
+            .await
+            .unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::git_ops::run_git(
+            &repo,
+            &["worktree", "add", "--detach", path.to_str().unwrap(), &oid],
+        )
+        .unwrap();
+        write_product_creation_owner_marker(&path, "owner").unwrap();
+        db.accept_product_creation(
+            "shared-reference",
+            &ProductCreationIntent {
+                access_plan: None,
+                origin: phoenix_db::ProductCreationOrigin::UserApi,
+                cwd: path.to_string_lossy().into_owned(),
+                objective: "inspect".to_string(),
+                model: None,
+                effort: None,
+                llm_language: LlmLanguage::Caveman,
+                images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::UseThisCheckout,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "referenced-cleanup:worktree",
+                "referenced-cleanup",
+                &claimed.claim,
+                repo.to_str().unwrap(),
+                path.to_str().unwrap(),
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .record_product_creation_resource_ownership(
+                "referenced-cleanup",
+                &claimed.claim,
+                path.to_str().unwrap(),
+                "owner",
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap());
+        let original = phoenix_db::project_root_observation::checkout_identity(&path).unwrap();
+        assert!(db
+            .record_product_creation_worktree_identity(
+                "referenced-cleanup:worktree",
+                &claimed.claim,
+                &original
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .cancel_product_creation("referenced-cleanup", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "cleaner",
+                "token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!reconcile_product_creation_reservation(
+            &manager,
+            &cleanup,
+            &cleanup.reservations[0]
+        )
+        .await
+        .unwrap());
+        assert!(path.is_dir());
+        let job = db
+            .get_product_creation_job("referenced-cleanup")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "cleanup_ambiguous");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn cleanup_uses_admitted_identity_before_removing_replacement() {
         let (_directory, repo) = initialized_product_repository();
         let db = Database::open_in_memory().await.unwrap();

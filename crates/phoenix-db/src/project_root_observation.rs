@@ -178,6 +178,18 @@ impl ValidatedProjectCapture {
     pub(crate) fn roots(&self) -> &[CapturedRoot] {
         &self.roots
     }
+
+    pub(crate) fn verify_current(&self) -> Result<(), String> {
+        for (kind, _, resolved, checkout, directory) in &self.roots {
+            let path = Path::new(resolved);
+            match (kind.as_str(), checkout, directory) {
+                ("git_checkout", Some(expected), None) => verify_checkout_identity(path, expected)?,
+                ("directory", None, Some(expected)) if directory_identity(path)? == *expected => {}
+                _ => return Err("Project root identity changed or is incomplete".into()),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Validate and capture paths without lossy conversion.

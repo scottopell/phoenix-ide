@@ -1,0 +1,219 @@
+use std::path::{Component, Path, PathBuf};
+
+/// Resolve existing components, including symlinks, without requiring a reserved
+/// destination to have been materialized yet.
+fn resolved_path(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("input path is not absolute: {}", path.display()));
+    }
+    let mut resolved = PathBuf::from("/");
+    let mut missing = false;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                resolved.push(name);
+                if !missing {
+                    match std::fs::symlink_metadata(&resolved) {
+                        Ok(_) => {
+                            resolved = std::fs::canonicalize(&resolved).map_err(|e| {
+                                format!("cannot resolve {}: {e}", resolved.display())
+                            })?;
+                            if !std::fs::metadata(&resolved)
+                                .map_err(|e| format!("cannot inspect {}: {e}", resolved.display()))?
+                                .is_dir()
+                            {
+                                return Err(format!("not a directory: {}", resolved.display()));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
+                        Err(e) => {
+                            return Err(format!("cannot inspect {}: {e}", resolved.display()))
+                        }
+                    }
+                }
+            }
+            _ => return Err(format!("invalid input path: {}", path.display())),
+        }
+    }
+    Ok(resolved)
+}
+
+/// Whether deleting `target` would remove `reference` on ordinary local layouts.
+pub(super) fn target_contains_reference(target: &Path, reference: &Path) -> Result<bool, String> {
+    let target = resolved_path(target)?;
+    let reference = resolved_path(reference)?;
+    Ok(reference.starts_with(target))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReservationSnapshot {
+    reservations: Vec<(String, String, String, i64, String, i64)>,
+    reservation_events: i64,
+}
+
+impl ReservationSnapshot {
+    pub(super) async fn read(connection: &mut sqlx::SqliteConnection) -> Result<Self, sqlx::Error> {
+        let rows = sqlx::query_as(
+            "SELECT r.id, r.request_id, r.resource_identity, r.generation, r.status, r.updated_at_unix_micros \
+             FROM product_creation_resource_reservations r \
+             JOIN product_creation_jobs j ON j.request_id = r.request_id \
+             WHERE j.published_conversation_id IS NULL \
+             ORDER BY r.id",
+        )
+        .fetch_all(&mut *connection)
+        .await?;
+        let reservation_events = sqlx::query_scalar(
+            "SELECT reservation_events FROM product_creation_custody_epoch WHERE singleton = 1",
+        )
+        .fetch_one(connection)
+        .await?;
+        Ok(Self {
+            reservations: rows,
+            reservation_events,
+        })
+    }
+
+    pub(super) fn conflicts(&self, request_id: &str, inputs: &[&Path]) -> Result<bool, String> {
+        for (_, owner, target, _, status, _) in &self.reservations {
+            if owner == request_id || status == "released" {
+                continue;
+            }
+            for input in inputs {
+                if target_contains_reference(Path::new(target), input)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub(super) fn project_input_conflict(
+    reservations: &ReservationSnapshot,
+    request_id: &str,
+    capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
+) -> Result<bool, String> {
+    let capture = capture.ok_or_else(|| "validated Project capture required".to_string())?;
+    capture.verify_current()?;
+    let inputs: Vec<&Path> = capture
+        .roots()
+        .iter()
+        .map(|root| Path::new(&root.2))
+        .collect();
+    reservations.conflicts(request_id, &inputs)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReferenceSnapshot(Vec<(String, String, i64, Option<String>, String)>);
+
+impl ReferenceSnapshot {
+    pub(super) async fn read(connection: &mut sqlx::SqliteConnection) -> Result<Self, sqlx::Error> {
+        let rows = sqlx::query_as(
+            "SELECT 'job-cwd', j.request_id, -1, j.request_id, j.cwd \
+             FROM product_creation_jobs j \
+             WHERE j.status IN ('accepted', 'claimed', 'retry_scheduled') \
+             UNION ALL \
+             SELECT 'job-root', r.request_id, r.ordinal, r.request_id, r.resolved_path \
+             FROM product_creation_project_roots r JOIN product_creation_jobs j ON j.request_id = r.request_id \
+             WHERE j.status IN ('accepted', 'claimed', 'retry_scheduled') \
+             UNION ALL \
+             SELECT 'scope-cwd', s.id, -1, s.project_mapping_request_id, e.cwd \
+             FROM work_scopes s JOIN work_scope_environments e ON e.work_scope_id = s.id \
+             WHERE s.lifecycle = 'active' AND e.cwd IS NOT NULL \
+             UNION ALL \
+             SELECT 'scope-worktree', s.id, -1, s.project_mapping_request_id, e.worktree_path \
+             FROM work_scopes s JOIN work_scope_environments e ON e.work_scope_id = s.id \
+             WHERE s.lifecycle = 'active' AND e.worktree_path IS NOT NULL \
+             UNION ALL \
+             SELECT 'scope-project-root', s.id, r.ordinal, s.project_mapping_request_id, r.resolved_path \
+             FROM work_scopes s JOIN product_creation_project_roots r ON r.request_id = s.project_mapping_request_id \
+             WHERE s.lifecycle = 'active' \
+             UNION ALL \
+             SELECT 'member-override', c.id, -1, s.project_mapping_request_id, c.sub_agent_cwd_override \
+             FROM conversations c JOIN work_scopes s ON s.id = c.work_scope_id \
+             WHERE s.lifecycle = 'active' AND c.sub_agent_cwd_override IS NOT NULL \
+             ORDER BY 1, 2, 3, 4, 5",
+        )
+        .fetch_all(connection)
+        .await?;
+        Ok(Self(rows))
+    }
+
+    pub(super) fn conflicts(&self, request_id: &str, target: &Path) -> Result<bool, String> {
+        for (kind, _, _, owner, reference) in &self.0 {
+            let own_pending_input =
+                kind.starts_with("job-") && owner.as_deref() == Some(request_id);
+            if !own_pending_input && target_contains_reference(target, Path::new(reference))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub(super) async fn reservation_preflight<'a, F>(
+    pool: &'a sqlx::SqlitePool,
+    mut validate: F,
+) -> Result<(sqlx::Transaction<'a, sqlx::Sqlite>, Result<bool, String>), sqlx::Error>
+where
+    F: FnMut(&ReservationSnapshot) -> Result<bool, String>,
+{
+    loop {
+        let mut connection = pool.acquire().await?;
+        let before = ReservationSnapshot::read(&mut connection).await?;
+        drop(connection);
+        let result = validate(&before);
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if ReservationSnapshot::read(&mut tx).await? == before {
+            return Ok((tx, result));
+        }
+        tx.rollback().await?;
+    }
+}
+
+pub(super) async fn reference_preflight<'a, F>(
+    pool: &'a sqlx::SqlitePool,
+    mut validate: F,
+) -> Result<(sqlx::Transaction<'a, sqlx::Sqlite>, Result<bool, String>), sqlx::Error>
+where
+    F: FnMut(&ReferenceSnapshot) -> Result<bool, String>,
+{
+    loop {
+        let mut connection = pool.acquire().await?;
+        let before = ReferenceSnapshot::read(&mut connection).await?;
+        drop(connection);
+        let result = validate(&before);
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if ReferenceSnapshot::read(&mut tx).await? == before {
+            return Ok((tx, result));
+        }
+        tx.rollback().await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directional_relationship_handles_absent_destinations_and_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("checkout");
+        assert!(target_contains_reference(&target, &target.join("nested")).unwrap());
+        assert!(!target_contains_reference(&target, &root.path().join("checkout-other")).unwrap());
+        assert!(!target_contains_reference(&target, root.path()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_aliases_resolve_before_comparison() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+        assert!(target_contains_reference(&checkout, &alias).unwrap());
+        assert!(target_contains_reference(&alias, &checkout.join("future")).unwrap());
+    }
+}

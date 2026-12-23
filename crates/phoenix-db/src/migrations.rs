@@ -1231,6 +1231,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "product_creation_cleanup_evidence",
         sql: include_str!("migrations/product_creation_cleanup_evidence.sql"),
     },
+    Migration {
+        version: 230,
+        name: "product_creation_custody_epoch",
+        sql: include_str!("migrations/product_creation_custody_epoch.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17820,6 +17825,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (230, "product_creation_custody_epoch"),
         (229, "product_creation_cleanup_evidence"),
         (228, "product_creation_worktree_identity"),
         (227, "product_creation_source_identity"),
