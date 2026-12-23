@@ -2,9 +2,10 @@ use super::super::local::Listener;
 use super::{Policy, Service};
 use axum::{
     body::to_bytes,
-    extract::{Request, State},
+    extract::{Form, Request, State},
     http::{header, Method, StatusCode},
     response::{IntoResponse, Response},
+    routing::post,
     Json, Router,
 };
 use hyper_util::{
@@ -13,10 +14,12 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use phoenix_db::{Database, McpOAuthGrantId, McpOAuthTokenWrite};
+use phoenix_mcp::McpClientManager;
 use phoenix_time::timer::{timeout, Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     fs,
     io::Write as _,
@@ -32,7 +35,7 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, UnixStream},
     process::Command,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Notify},
     task::{JoinHandle, JoinSet},
 };
 use tokio_rustls::TlsAcceptor;
@@ -51,6 +54,7 @@ const START: &str = "2030-01-01T00:00:00Z";
 const END: &str = "2030-01-02T00:00:00Z";
 const CURSOR: &str = "fixture-calendar-page-2";
 const PROTOCOL: &str = "2025-06-18";
+const TOKEN_PATH: &str = "/oauth/token";
 
 struct RequestSeen {
     verb: Method,
@@ -66,12 +70,22 @@ struct LatePage {
     release: oneshot::Receiver<()>,
 }
 
+struct TokenExchange {
+    status: StatusCode,
+    response: Value,
+    hold: Option<LatePage>,
+}
+
 #[derive(Default)]
 struct Transcript {
     requests: Mutex<Vec<RequestSeen>>,
     connections: AtomicUsize,
     sessions: AtomicUsize,
     late_page: Mutex<Option<LatePage>>,
+    token_forms: Mutex<Vec<HashMap<String, String>>>,
+    next_exchange: Mutex<Option<TokenExchange>>,
+    next_call_error: Mutex<Option<StatusCode>>,
+    stream_seen: Notify,
 }
 
 struct Upstream {
@@ -91,17 +105,26 @@ impl Upstream {
     async fn start() -> Self {
         let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let root = generated.cert.pem().into_bytes();
+        Self::start_with_tls(
+            root,
+            generated.cert.der().clone(),
+            rustls::pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()),
+        )
+        .await
+    }
+
+    async fn start_with_tls(
+        root: Vec<u8>,
+        leaf: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivatePkcs8KeyDer<'static>,
+    ) -> Self {
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(
-            vec![generated.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der())
-                .into(),
-        )
+        .with_single_cert(vec![leaf], key.into())
         .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(tls));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -109,6 +132,7 @@ impl Upstream {
         let transcript = Arc::new(Transcript::default());
         let trace = Arc::clone(&transcript);
         let router = Router::new()
+            .route(TOKEN_PATH, post(serve_refresh))
             .fallback(serve_fixture)
             .with_state(Arc::clone(&transcript));
         let task = tokio::spawn(async move {
@@ -222,6 +246,29 @@ impl Upstream {
     }
 }
 
+async fn serve_refresh(
+    State(trace): State<Arc<Transcript>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    trace.token_forms.lock().unwrap().push(form);
+    let exchange = trace.next_exchange.lock().unwrap().take();
+    let Some(exchange) = exchange else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_grant"})),
+        )
+            .into_response();
+    };
+    if let Some(LatePage { requested, release }) = exchange.hold {
+        if requested.send(()).is_err()
+            || !matches!(timeout(Duration::from_secs(8), release).await, Ok(Ok(())))
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    (exchange.status, Json(exchange.response)).into_response()
+}
+
 async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let body = to_bytes(body, 64 * 1024).await.unwrap();
@@ -248,21 +295,14 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
     }
     match auth.as_deref() {
         Some("Bearer initial" | "Bearer rotated" | "Bearer replacement") => {}
-        Some("Bearer rejected") => {
-            let host = header("host").unwrap();
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(
-                    header::WWW_AUTHENTICATE,
-                    format!("Bearer resource_metadata=\"https://{host}/oauth/protected-resource\""),
-                )],
-            )
-                .into_response();
-        }
+        Some("Bearer rejected") => return fixture_auth_challenge(&header("host").unwrap()),
         _ => return StatusCode::UNAUTHORIZED.into_response(),
     }
     if parts.method == Method::DELETE {
         return StatusCode::NO_CONTENT.into_response();
+    }
+    if parts.method == Method::GET {
+        trace.stream_seen.notify_one();
     }
     if parts.method != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -293,6 +333,9 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
         )
             .into_response(),
         Some("tools/call") if rpc["params"]["name"] == CALENDAR => {
+            if let Some(status) = trace.next_call_error.lock().unwrap().take() {
+                return status.into_response();
+            }
             let args = &rpc["params"]["arguments"];
             let data = match fixture_calendar_page(
                 &trace,
@@ -320,6 +363,17 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
         }
         _ => StatusCode::BAD_REQUEST.into_response(),
     }
+}
+
+fn fixture_auth_challenge(host: &str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            header::WWW_AUTHENTICATE,
+            format!("Bearer resource_metadata=\"https://{host}/oauth/protected-resource\""),
+        )],
+    )
+        .into_response()
 }
 
 async fn fixture_calendar_page(
@@ -439,13 +493,17 @@ impl Default for SocketPolicy<'_> {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_upstream(Upstream::start().await).await
+    }
+
+    async fn with_upstream(upstream: Upstream) -> Self {
         let anchor = tempfile::tempdir_in("/tmp").unwrap();
         fs::set_permissions(anchor.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let socket_path = anchor.path().canonicalize().unwrap().join("broker.sock");
         Self {
             anchor,
             socket_path,
-            upstream: Upstream::start().await,
+            upstream,
             db: Database::open_in_memory().await.unwrap(),
         }
     }
@@ -463,6 +521,16 @@ impl Fixture {
         grant: McpOAuthGrantId,
         config: SocketPolicy<'_>,
         replies: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    ) -> Socket {
+        self.start_socket_with_service(grant, config, replies, None)
+    }
+
+    fn start_socket_with_service(
+        &self,
+        grant: McpOAuthGrantId,
+        config: SocketPolicy<'_>,
+        replies: Option<mpsc::UnboundedSender<Vec<u8>>>,
+        renewal: Option<Arc<McpClientManager>>,
     ) -> Socket {
         let alias = config.alias;
         let verifier = hex(&Sha256::digest(config.key));
@@ -491,8 +559,12 @@ tools = {tools}
         let anchor = self.anchor.path().canonicalize().unwrap();
         let listener = Listener::bind_for_tests(policy.socket_path(), &anchor).unwrap();
         let mut service = Service::new(policy, super::SavedGrants::new(self.db.clone()));
-        service.fixture_root = Some(self.upstream.root.clone());
         let stop = CancellationToken::new();
+        if let Some(manager) = renewal {
+            service = service.with_renewal(manager, stop.clone());
+        } else {
+            service.fixture_root = Some(self.upstream.root.clone());
+        }
         let listener_stop = stop.clone();
         let task = tokio::spawn(async move {
             listener
@@ -1152,4 +1224,691 @@ async fn unix_python_calendar_completes_or_stops_before_late_final_page() {
     assert!(started.elapsed() < Duration::from_secs(10));
     fixture.upstream.assert_calendar_traversal();
     socket.close().await;
+}
+
+// On macOS reqwest uses Keychain trust, not SSL_CERT_FILE; never install a fixture CA globally.
+#[cfg(target_os = "linux")]
+mod renewal {
+    use super::*;
+    use crate::{coordinator_extensions::PathTrust, mcp_oauth_store::DbOAuthStore};
+    use phoenix_db::McpOAuthRefreshTarget;
+    use phoenix_mcp::{
+        oauth::{OAuthRegistrationRecord, OAuthStore, OAuthTokenWrite},
+        McpConnState,
+    };
+    use std::os::unix::fs::MetadataExt as _;
+
+    const OAUTH_CLIENT: &str = "synthetic-broker-client";
+    const OLD_REFRESH: &str = "synthetic-original-refresh";
+    const ROTATED_REFRESH: &str = "synthetic-rotated-refresh";
+
+    struct RenewalFixture {
+        fixture: Fixture,
+        manager: Arc<McpClientManager>,
+        store: Arc<DbOAuthStore>,
+        grant: McpOAuthGrantId,
+        socket: Socket,
+    }
+
+    impl RenewalFixture {
+        async fn start(home: &Path, recorded_target: bool) -> Self {
+            let upstream = Upstream::start_with_tls(
+                fs::read(home.join("root.pem")).unwrap(),
+                fs::read(home.join("leaf.der")).unwrap().into(),
+                fs::read(home.join("leaf-key.der")).unwrap().into(),
+            )
+            .await;
+            let fixture = Fixture::with_upstream(upstream).await;
+            let endpoint = &fixture.upstream.endpoint;
+            let issuer = endpoint.strip_suffix(PATH).unwrap();
+            let native = home.join("phoenix-ide/config.toml");
+            let dir = native.parent().unwrap();
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+            &native,
+            format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{endpoint}'\noauth = true\n"),
+        )
+        .unwrap();
+            let trust = PathTrust::anchored(home, vec![home.metadata().unwrap().uid()]);
+            let manager = Arc::new(McpClientManager::new());
+            manager.set_native_oauth_config_reader(Arc::new(move || {
+                let dir = trust.resolve_dir(native.parent()?).ok()?;
+                let contents = trust.read_file(&dir, "config.toml", 1024 * 1024).ok()?;
+                McpClientManager::parse_native_mcp_config(&contents, &native).ok()
+            }));
+            let store = Arc::new(DbOAuthStore::new(fixture.db.clone()));
+            manager.set_oauth_store(store.clone());
+            store
+                .upsert_registration(&OAuthRegistrationRecord {
+                    auth_server: issuer.into(),
+                    redirect_uri: None,
+                    client_id: OAUTH_CLIENT.into(),
+                    client_secret: None,
+                    token_endpoint_auth_method: "none".into(),
+                })
+                .await
+                .unwrap();
+            let grant = store
+                .replace_token(&OAuthTokenWrite {
+                    server_name: SLOT.into(),
+                    refresh_target: recorded_target.then(|| McpOAuthRefreshTarget {
+                        issuer: issuer.into(),
+                        token_endpoint: format!("{issuer}{TOKEN_PATH}"),
+                        client_id: OAUTH_CLIENT.into(),
+                    }),
+                    loopback_registration_id: None,
+                    gmail_desktop_binding: None,
+                    resource: endpoint.clone(),
+                    scopes: SCOPES.map(str::to_owned).into(),
+                    access_token: "initial".into(),
+                    refresh_token: Some(OLD_REFRESH.into()),
+                    expires_at: phoenix_time::utc_now().timestamp() + 3600,
+                })
+                .await
+                .unwrap();
+            assert_eq!(manager.reload().await.unwrap().added, [SLOT]);
+            manager.wait_for_servers_settled().await;
+            let status = manager.status().await;
+            assert_eq!(status.len(), 1, "{status:?}");
+            assert_eq!(status[0].state, McpConnState::Ready, "{status:?}");
+            assert!(status[0].pending_oauth_url.is_none(), "{status:?}");
+            timeout(
+                Duration::from_secs(5),
+                fixture.upstream.transcript.stream_seen.notified(),
+            )
+            .await
+            .expect("ordinary MCP connection did not try its initial GET stream");
+            let startup = fixture.upstream.take_requests();
+            assert!(startup.iter().all(|req| req.uri == PATH
+                && req.auth.as_deref() == Some("Bearer initial")
+                && req.rpc["method"] != "tools/call"));
+            let socket = fixture.start_socket_with_service(
+                grant,
+                SocketPolicy::default(),
+                None,
+                Some(manager.clone()),
+            );
+            Self {
+                fixture,
+                manager,
+                store,
+                grant,
+                socket,
+            }
+        }
+
+        async fn expire(&self) {
+            let mut row = self.store.token(SLOT).await.unwrap().unwrap();
+            assert_eq!(row.grant_id, self.grant);
+            row.token.expires_at = phoenix_time::utc_now().timestamp() - 1;
+            assert!(self
+                .store
+                .refresh_token(self.grant, &row.token)
+                .await
+                .unwrap());
+        }
+
+        fn respond_to_refresh(&self, scope: &str, hold: Option<LatePage>) {
+            self.arm_exchange(TokenExchange {
+                status: StatusCode::OK,
+                response: json!({
+                    "access_token": "rotated",
+                    "refresh_token": ROTATED_REFRESH,
+                    "token_type": "Bearer",
+                    "scope": scope,
+                    "expires_in": 3600,
+                }),
+                hold,
+            });
+        }
+
+        fn arm_exchange(&self, exchange: TokenExchange) {
+            assert!(self
+                .fixture
+                .upstream
+                .transcript
+                .next_exchange
+                .lock()
+                .unwrap()
+                .replace(exchange)
+                .is_none());
+        }
+
+        fn assert_exchanges(&self, expected: usize) {
+            let trace = &self.fixture.upstream.transcript;
+            let forms = trace.token_forms.lock().unwrap();
+            assert_eq!(forms.len(), expected, "unexpected OAuth exchanges");
+            for form in forms.iter() {
+                assert_eq!(
+                    form,
+                    &HashMap::from([
+                        ("grant_type".into(), "refresh_token".into()),
+                        ("refresh_token".into(), OLD_REFRESH.into()),
+                        ("client_id".into(), OAUTH_CLIENT.into()),
+                        ("resource".into(), self.fixture.upstream.endpoint.clone()),
+                    ])
+                );
+            }
+        }
+
+        async fn assert_rotation(&self, scopes: &[&str]) {
+            let row = self.store.token(SLOT).await.unwrap().unwrap();
+            assert_eq!(row.grant_id, self.grant);
+            assert_eq!(row.token.scopes, scopes);
+            assert_eq!(row.token.access_token, "rotated");
+            assert_eq!(row.token.refresh_token.as_deref(), Some(ROTATED_REFRESH));
+            assert!(row.token.expires_at > phoenix_time::utc_now().timestamp());
+        }
+
+        async fn close(self) {
+            self.socket.close().await;
+            self.manager.shutdown().await;
+        }
+    }
+
+    fn hold_response() -> (LatePage, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (requested, seen) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        (
+            LatePage {
+                requested,
+                release: wait,
+            },
+            seen,
+            release,
+        )
+    }
+
+    async fn exchange_started(seen: oneshot::Receiver<()>) {
+        timeout(Duration::from_secs(5), seen)
+            .await
+            .expect("no pinned refresh arrived")
+            .unwrap();
+    }
+
+    async fn passive_then_concurrent_reads(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let accepted = f.upstream.transcript.connections.load(Ordering::SeqCst);
+        f.assert_check_error(&discovery, CALENDAR, "reauth_required")
+            .await;
+        assert_eq!(
+            serde_json::to_value(crate::mcp_broker::inspect(&f.db, &run.manager, SLOT).await)
+                .unwrap(),
+            json!({"status":"not_eligible", "reason":"grant_expired"}),
+        );
+        assert_error(
+            &f.request(json!({"op":"discover", "token":hex(&ROTATED_KEY_BYTES)}))
+                .await,
+            "unauthenticated",
+            "not_sent",
+        );
+        assert_error(
+            &f.call(&discovery, WRITE, &json!({"description":"never sent"}))
+                .await,
+            "denied",
+            "not_sent",
+        );
+        let mut bogus_source = discovery.clone();
+        bogus_source["source_revision"] = json!("unselected");
+        assert_error(
+            &f.call(&bogus_source, CALENDAR, &calendar_args(None)).await,
+            "source_changed",
+            "not_sent",
+        );
+        f.upstream.assert_no_requests();
+        run.assert_exchanges(0);
+        assert_eq!(
+            f.upstream.transcript.connections.load(Ordering::SeqCst),
+            accepted
+        );
+
+        let (hold, seen, release) = hold_response();
+        run.respond_to_refresh(&SCOPES.join(" "), Some(hold));
+        let args = calendar_args(None);
+        let first = f.call(&discovery, CALENDAR, &args);
+        let overlapping = async {
+            exchange_started(seen).await;
+            let mut second = std::pin::pin!(f.call(&discovery, CALENDAR, &args));
+            assert!(
+                timeout(Duration::from_millis(100), &mut second)
+                    .await
+                    .is_err(),
+                "a second read did not wait for the held renewal"
+            );
+            run.assert_exchanges(1);
+            f.upstream.assert_no_requests();
+            release.send(()).unwrap();
+            second.await
+        };
+        let (first, second) = tokio::join!(first, overlapping);
+        assert_data(&first, &page(1));
+        assert_data(&second, &page(1));
+        run.assert_exchanges(1);
+        run.assert_rotation(&SCOPES).await;
+        let requests = f.upstream.take_requests();
+        assert!(
+            requests.iter().all(|request| request.uri == PATH
+                && request.auth.as_deref() == Some("Bearer rotated")
+                && matches!(request.verb, Method::POST | Method::DELETE)),
+            "unexpected MCP probe or stale bearer"
+        );
+        for (method, count) in [("initialize", 2), ("tools/call", 2)] {
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| request.rpc["method"] == method)
+                    .count(),
+                count,
+                "{method}"
+            );
+        }
+        assert_eligible(&f.check(&discovery, CALENDAR).await);
+        f.upstream.assert_no_requests();
+        run.manager
+            .call_tool(SLOT, CALENDAR, calendar_args(None))
+            .await
+            .unwrap();
+        let ordinary = f.upstream.take_requests();
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].rpc["method"], "tools/call");
+        assert_eq!(ordinary[0].auth.as_deref(), Some("Bearer rotated"));
+        run.assert_exchanges(1);
+        run.close().await;
+    }
+
+    async fn expired_discovery_renews_only_the_current_native_endpoint(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        run.expire().await;
+        let native_config = home.join("phoenix-ide/config.toml");
+        let original = fs::read_to_string(&native_config).unwrap();
+        let endpoint = run.store.token(SLOT).await.unwrap().unwrap().token.resource;
+        let changed = original.replace(&endpoint, &format!("{endpoint}/unapproved"));
+        assert_ne!(original, changed);
+        fs::write(&native_config, changed).unwrap();
+        assert_error(&f.discover().await, "denied", "not_sent");
+        run.assert_exchanges(0);
+        f.upstream.assert_no_requests();
+        fs::write(&native_config, original).unwrap();
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        let _ = f.discover_with("rotated").await;
+        run.assert_exchanges(1);
+        run.assert_rotation(&SCOPES).await;
+        run.close().await;
+    }
+
+    async fn changed_scopes_and_legacy_refuse(home: &Path) {
+        for recorded_target in [true, false] {
+            let run = RenewalFixture::start(home, recorded_target).await;
+            let f = &run.fixture;
+            let discovery = f.discover_with("initial").await;
+            run.expire().await;
+            let code = if recorded_target {
+                run.respond_to_refresh(SCOPES[0], None);
+                "denied"
+            } else {
+                "reauth_required"
+            };
+            assert_error(
+                &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
+                code,
+                "not_sent",
+            );
+            run.assert_exchanges(usize::from(recorded_target));
+            f.upstream.assert_no_requests();
+            if recorded_target {
+                run.assert_rotation(&SCOPES[..1]).await;
+                f.assert_check_error(&discovery, CALENDAR, "denied").await;
+            }
+            run.close().await;
+        }
+    }
+
+    async fn malformed_returned_scopes_fail_closed(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        run.arm_exchange(TokenExchange {
+            status: StatusCode::OK,
+            response: json!({"access_token":"rotated", "refresh_token":ROTATED_REFRESH,
+                "token_type":"Bearer", "scope": null, "expires_in":3600}),
+            hold: None,
+        });
+        assert_error(
+            &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
+            "denied",
+            "not_sent",
+        );
+        run.assert_exchanges(1);
+        run.assert_rotation(&[]).await;
+        f.assert_check_error(&discovery, CALENDAR, "denied").await;
+        f.upstream.assert_no_requests();
+        run.close().await;
+    }
+
+    async fn refresh_failure_does_not_fall_back(home: &Path) {
+        for (status, error, code) in [
+            (StatusCode::BAD_REQUEST, "invalid_grant", "reauth_required"),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "unavailable",
+            ),
+        ] {
+            let run = RenewalFixture::start(home, true).await;
+            let f = &run.fixture;
+            let discovery = f.discover_with("initial").await;
+            run.expire().await;
+            run.arm_exchange(TokenExchange {
+                status,
+                response: json!({"error":error}),
+                hold: None,
+            });
+            let reply = f.call(&discovery, CALENDAR, &calendar_args(None)).await;
+            assert_error(&reply, code, "not_sent");
+            run.assert_exchanges(1);
+            f.upstream.assert_no_requests();
+            run.close().await;
+        }
+    }
+
+    async fn replacement_during_refresh_refuses(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let (hold, seen, release) = hold_response();
+        run.respond_to_refresh(&SCOPES.join(" "), Some(hold));
+        let args = calendar_args(None);
+        let replace = async {
+            exchange_started(seen).await;
+            let replacement = f.replace("replacement").await;
+            release.send(()).unwrap();
+            replacement
+        };
+        let (reply, replacement) = tokio::join!(f.call(&discovery, CALENDAR, &args), replace);
+        assert_error(&reply, "approval_required", "not_sent");
+        let row = run.store.token(SLOT).await.unwrap().unwrap();
+        assert_eq!(row.grant_id, replacement);
+        assert_eq!(row.token.access_token, "replacement");
+        run.assert_exchanges(1);
+        f.upstream.assert_no_requests();
+        run.close().await;
+    }
+
+    async fn persistence_failure_keeps_the_single_rotation(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        sqlx::query(
+            "CREATE TRIGGER fail_fixture_rotation BEFORE UPDATE OF access_token ON mcp_oauth_tokens
+             WHEN NEW.access_token = 'rotated' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END",
+        )
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        let args = calendar_args(None);
+        assert_error(
+            &f.call(&discovery, CALENDAR, &args).await,
+            "unavailable",
+            "not_sent",
+        );
+        f.upstream.assert_no_requests();
+        run.assert_exchanges(1);
+        f.assert_check_error(&discovery, CALENDAR, "reauth_required")
+            .await;
+        sqlx::query("DROP TRIGGER fail_fixture_rotation")
+            .execute(f.db.pool())
+            .await
+            .unwrap();
+        assert_data(&f.call(&discovery, CALENDAR, &args).await, &page(1));
+        run.assert_exchanges(1);
+        run.assert_rotation(&SCOPES).await;
+        run.close().await;
+    }
+
+    async fn retained_rotation_cannot_overwrite_same_id_predecessor_change(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        sqlx::query("CREATE TRIGGER force_retention BEFORE UPDATE OF access_token ON mcp_oauth_tokens
+                     WHEN NEW.access_token = 'rotated' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END")
+            .execute(f.db.pool()).await.unwrap();
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        let args = calendar_args(None);
+        assert_error(
+            &f.call(&discovery, CALENDAR, &args).await,
+            "unavailable",
+            "not_sent",
+        );
+        sqlx::query("DROP TRIGGER force_retention")
+            .execute(f.db.pool())
+            .await
+            .unwrap();
+        let mut newer = run.store.token(SLOT).await.unwrap().unwrap();
+        newer.token.refresh_token = Some("fixture-newer-predecessor".into());
+        assert!(run
+            .store
+            .refresh_token(run.grant, &newer.token)
+            .await
+            .unwrap());
+        assert_error(
+            &f.call(&discovery, CALENDAR, &args).await,
+            "unavailable",
+            "not_sent",
+        );
+        let actual = run.store.token(SLOT).await.unwrap().unwrap();
+        assert!(
+            actual == newer,
+            "a retained refresh must not overwrite a changed predecessor"
+        );
+        run.assert_exchanges(1);
+        f.upstream.assert_no_requests();
+        run.close().await;
+    }
+
+    async fn registration_change_during_exchange_refuses(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let (hold, seen, release) = hold_response();
+        run.respond_to_refresh(&SCOPES.join(" "), Some(hold));
+        let change = async {
+            exchange_started(seen).await;
+            let row = run.store.token(SLOT).await.unwrap().unwrap();
+            let issuer = &row.token.refresh_target.as_ref().unwrap().issuer;
+            let mut registration = run.store.registration(issuer).await.unwrap().unwrap();
+            registration.redirect_uri = Some("https://127.0.0.1/changed".into());
+            run.store.upsert_registration(&registration).await.unwrap();
+            release.send(()).unwrap();
+        };
+        let args = calendar_args(None);
+        let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), change);
+        assert_error(&reply, "denied", "not_sent");
+        run.assert_exchanges(1);
+        let unchanged = run.store.token(SLOT).await.unwrap().unwrap();
+        assert_eq!(unchanged.grant_id, run.grant);
+        assert_eq!(unchanged.token.access_token, "initial");
+        assert_error(
+            &f.call(&discovery, CALENDAR, &args).await,
+            "denied",
+            "not_sent",
+        );
+        run.assert_exchanges(1);
+        f.upstream.assert_no_requests();
+        run.close().await;
+    }
+
+    async fn disable_during_exchange_does_not_publish(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let (hold, seen, release) = hold_response();
+        run.respond_to_refresh(&SCOPES.join(" "), Some(hold));
+        let disable = async {
+            exchange_started(seen).await;
+            run.manager
+                .set_server_enabled(SLOT, false, f.db.disable_mcp_server(SLOT))
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+        };
+        let args = calendar_args(None);
+        let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), disable);
+        assert_error(&reply, "denied", "not_sent");
+        f.upstream.assert_no_requests();
+        run.assert_exchanges(1);
+        let row = run.store.token(SLOT).await.unwrap().unwrap();
+        assert_eq!(row.token.access_token, "initial");
+        run.manager
+            .set_server_enabled(SLOT, true, f.db.enable_mcp_server(SLOT))
+            .await
+            .unwrap();
+        assert_data(&f.call(&discovery, CALENDAR, &args).await, &page(1));
+        run.assert_exchanges(1);
+        run.assert_rotation(&SCOPES).await;
+        run.close().await;
+    }
+
+    async fn departed_waiter_does_not_abandon_rotation(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let (hold, seen, release) = hold_response();
+        run.respond_to_refresh(&SCOPES.join(" "), Some(hold));
+        let pin = phoenix_mcp::BrokerGrantPin {
+            slot: SLOT.into(),
+            endpoint: run
+                .store
+                .token(SLOT)
+                .await
+                .unwrap()
+                .unwrap()
+                .token
+                .resource
+                .parse()
+                .unwrap(),
+            grant_id: run.grant,
+            scopes: SCOPES.map(str::to_owned).into(),
+        };
+        let manager = run.manager.clone();
+        let waiter = tokio::spawn(async move {
+            manager
+                .renew_broker_grant(
+                    pin,
+                    Instant::now() + Duration::from_secs(10),
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        exchange_started(seen).await;
+        waiter.abort();
+        assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
+        release.send(()).unwrap();
+        assert_data(
+            &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
+            &page(1),
+        );
+        run.assert_exchanges(1);
+        run.assert_rotation(&SCOPES).await;
+        run.close().await;
+    }
+
+    async fn rejected_call_is_not_replayed(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        *f.upstream.transcript.next_call_error.lock().unwrap() = Some(StatusCode::UNAUTHORIZED);
+        let args = calendar_args(None);
+        let reply = f.call(&discovery, CALENDAR, &args).await;
+        assert_error(&reply, "reauth_required", "sent");
+        f.upstream
+            .assert_session("rotated", Some(json!({"name":CALENDAR, "arguments":args})));
+        run.assert_exchanges(1);
+        run.close().await;
+    }
+
+    #[tokio::test]
+    async fn unix_broker_renews_only_the_approved_expired_native_grant() {
+        const HOME: &str = "PHOENIX_TEST_BROKER_RENEWAL_HOME";
+        const COMPLETE: &str = "broker-renewal-fixture-complete";
+        let test = concat!(
+            module_path!(),
+            "::unix_broker_renews_only_the_approved_expired_native_grant"
+        );
+        let test = test.strip_prefix("phoenix_ide::").unwrap_or(test);
+        if let Some(home) = std::env::var_os(HOME) {
+            let home = Path::new(&home);
+            passive_then_concurrent_reads(home).await;
+            expired_discovery_renews_only_the_current_native_endpoint(home).await;
+            changed_scopes_and_legacy_refuse(home).await;
+            malformed_returned_scopes_fail_closed(home).await;
+            refresh_failure_does_not_fall_back(home).await;
+            replacement_during_refresh_refuses(home).await;
+            registration_change_during_exchange_refuses(home).await;
+            disable_during_exchange_does_not_publish(home).await;
+            persistence_failure_keeps_the_single_rotation(home).await;
+            retained_rotation_cannot_overwrite_same_id_predecessor_change(home).await;
+            departed_waiter_does_not_abandon_rotation(home).await;
+            rejected_call_is_not_replayed(home).await;
+            println!("{COMPLETE}");
+            return;
+        }
+
+        // Isolate process-global TLS trust and the manager's native and legacy config lookup.
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let mut ca = rcgen::CertificateParams::default();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca.distinguished_name
+            .push(rcgen::DnType::CommonName, "Phoenix Synthetic Broker CA");
+        ca.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+        let ca =
+            rcgen::CertifiedIssuer::self_signed(ca, rcgen::KeyPair::generate().unwrap()).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .signed_by(&key, &ca)
+            .unwrap();
+        fs::write(home.join("root.pem"), ca.pem()).unwrap();
+        fs::write(home.join("leaf.der"), leaf.der()).unwrap();
+        fs::write(home.join("leaf-key.der"), key.serialize_der()).unwrap();
+        fs::create_dir(home.join("roots")).unwrap();
+        let output = timeout(
+            Duration::from_secs(40),
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env_clear()
+                .env(HOME, &home)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("SSL_CERT_FILE", home.join("root.pem"))
+                .env("SSL_CERT_DIR", home.join("roots"))
+                .current_dir(&home)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("isolated renewal fixture exceeded its deadline")
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.lines().any(|line| line == COMPLETE), "{stdout}");
+    }
 }

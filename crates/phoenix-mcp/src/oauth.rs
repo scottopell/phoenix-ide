@@ -137,6 +137,14 @@ pub trait OAuthStore: Send + Sync {
         predecessor: McpOAuthGrantId,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String>;
+    async fn refresh_broker_grant(
+        &self,
+        _previous: &OAuthTokenRecord,
+        _registration: &OAuthRegistrationRecord,
+        _token: &OAuthTokenWrite,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
     async fn delete_grant(
         &self,
         server_name: &str,
@@ -588,6 +596,21 @@ pub(crate) fn pinned_oauth_http_client() -> Result<reqwest::Client, String> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "failed to build pinned OAuth HTTP client".into())
+}
+
+pub(super) fn usable_broker_bearer(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+pub(crate) fn broker_oauth_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(OAUTH_HTTP_TIMEOUT)
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| "failed to build broker OAuth HTTP client".into())
 }
 
 async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, OAuthRequestError> {
@@ -1733,6 +1756,25 @@ pub async fn refresh_grant(
     refresh_token: &str,
     resource: &str,
 ) -> Result<TokenResponse, OAuthRequestError> {
+    refresh_grant_with_policy(
+        client,
+        token_endpoint,
+        registration,
+        refresh_token,
+        resource,
+        false,
+    )
+    .await
+}
+
+pub(super) async fn refresh_grant_with_policy(
+    client: &reqwest::Client,
+    token_endpoint: &str,
+    registration: &OAuthRegistrationRecord,
+    refresh_token: &str,
+    resource: &str,
+    broker: bool,
+) -> Result<TokenResponse, OAuthRequestError> {
     let response = send_token_grant(
         client,
         token_endpoint,
@@ -1745,6 +1787,16 @@ pub async fn refresh_grant(
     )
     .await
     .map_err(OAuthRequestError::request)?;
+    if broker && !response.status().is_success() {
+        if response.status() == reqwest::StatusCode::BAD_REQUEST
+            && read_standard_token_error(response).await == Some(StandardTokenError::InvalidGrant)
+        {
+            return Err(OAuthRequestError::Rejected("saved grant rejected".into()));
+        }
+        return Err(OAuthRequestError::Permanent(
+            "saved token endpoint unavailable".into(),
+        ));
+    }
     refresh_token_response(response, TokenResponsePolicy::Ordinary).await
 }
 

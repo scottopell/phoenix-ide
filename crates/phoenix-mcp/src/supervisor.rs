@@ -420,6 +420,19 @@ impl SupervisorHandle {
             .unwrap_or_else(|_| RecoveryClaim::Unavailable(stopped()))
     }
 
+    pub(crate) async fn install_renewed_bearer(&self, epoch: u64, bearer: OAuthBearer) -> bool {
+        let (reply, receive) = oneshot::channel();
+        self.mailbox
+            .send(Command::InstallRenewedBearer {
+                epoch,
+                bearer,
+                reply,
+            })
+            .await
+            .is_ok()
+            && receive.await.unwrap_or(false)
+    }
+
     pub(crate) async fn finish_oauth_recovery(
         &self,
         epoch: u64,
@@ -872,6 +885,11 @@ enum Command {
         observed_epoch: u64,
         kind: RecoveryKind,
         reply: oneshot::Sender<RecoveryClaim>,
+    },
+    InstallRenewedBearer {
+        epoch: u64,
+        bearer: OAuthBearer,
+        reply: oneshot::Sender<bool>,
     },
     FinishOAuthRecovery {
         epoch: u64,
@@ -1590,6 +1608,32 @@ impl Actor {
                 } else {
                     let _ = reply.send(RecoveryClaim::Unavailable(self.not_ready_message()));
                 }
+            }
+            Command::InstallRenewedBearer {
+                epoch,
+                bearer,
+                reply,
+            } => {
+                let installed = match &self.state {
+                    SupervisorState::Ready(server) if self.epoch == epoch && server.is_alive() => {
+                        let mut current = server.oauth_bearer.write().unwrap();
+                        if current
+                            .as_ref()
+                            .is_some_and(|current| current.grant_id == bearer.grant_id)
+                        {
+                            *current = Some(bearer);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    SupervisorState::Ready(_)
+                    | SupervisorState::Connecting
+                    | SupervisorState::Recovering
+                    | SupervisorState::Failed
+                    | SupervisorState::Removed => false,
+                };
+                let _ = reply.send(installed);
             }
             Command::FinishOAuthRecovery {
                 epoch,

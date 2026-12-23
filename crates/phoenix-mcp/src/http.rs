@@ -6690,6 +6690,8 @@ pub(crate) mod tests {
             .insert(
                 "remote".into(),
                 crate::PendingTokenRefresh {
+                    broker: None,
+                    exact_scope_encoding: true,
                     predecessor: McpOAuthGrantId::generate(),
                     token,
                 },

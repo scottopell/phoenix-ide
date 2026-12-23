@@ -11,6 +11,8 @@
 //! them as Phoenix tools lives in the `phoenix-tools` crate. Spec: `specs/mcp/`.
 
 pub mod broker;
+mod broker_renewal;
+pub use broker_renewal::{BrokerGrantPin, BrokerRenewalBinding, BrokerRenewalError};
 mod gmail_desktop;
 pub mod http;
 pub mod oauth;
@@ -1800,6 +1802,8 @@ impl PendingAuthFlow {
 
 #[derive(Clone)]
 struct PendingTokenRefresh {
+    broker: Option<broker_renewal::BrokerRefreshPredecessor>,
+    exact_scope_encoding: bool,
     predecessor: McpOAuthGrantId,
     token: OAuthTokenWrite,
 }
@@ -1809,6 +1813,7 @@ struct PendingTokenRefresh {
 /// base is the server's own externally reachable address, set once the
 /// listener is bound.
 struct OAuthRuntime {
+    broker_renewals: broker_renewal::BrokerRenewals,
     store: std::sync::RwLock<Arc<dyn OAuthStore>>,
     slot_fences: std::sync::Mutex<HashMap<String, OAuthSlotFences>>,
     gmail_desktop_config_path: std::sync::OnceLock<PathBuf>,
@@ -1850,6 +1855,7 @@ impl Default for OAuthRuntime {
             pending_publications: tokio::sync::watch::channel(0).0,
             pending: std::sync::Mutex::new(HashMap::new()),
             unpersisted_refresh_tokens: std::sync::Mutex::new(HashMap::new()),
+            broker_renewals: broker_renewal::BrokerRenewals::default(),
             loopback_listeners: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -1912,11 +1918,17 @@ impl OAuthRuntime {
                 "Gmail Desktop client binding changed".into(),
             ));
         }
-        let saved = self
-            .store()
-            .refresh_token(refresh.predecessor, &refresh.token)
-            .await
-            .map_err(|error| RefreshFailure::Transient(error, Duration::ZERO))?;
+        let store = self.store();
+        let saved = if let Some(proof) = &refresh.broker {
+            store
+                .refresh_broker_grant(&proof.saved, &proof.registration, &refresh.token)
+                .await
+        } else {
+            store
+                .refresh_token(refresh.predecessor, &refresh.token)
+                .await
+        }
+        .map_err(|error| RefreshFailure::Transient(error, Duration::ZERO))?;
         self.unpersisted_refresh_tokens
             .lock()
             .unwrap()
@@ -2183,6 +2195,8 @@ async fn exchange_desktop_refresh(
         ));
     }
     Ok(PendingTokenRefresh {
+        broker: None,
+        exact_scope_encoding: response.exact_scope_encoding,
         predecessor: record.grant_id,
         token: OAuthTokenWrite {
             access_token: response.access_token,
@@ -2218,6 +2232,7 @@ enum RefreshRoute<'a> {
     Pinned {
         guard: &'a NativeDispatchGuard,
         require_public_client: bool,
+        broker_registration: Option<&'a OAuthRegistrationRecord>,
     },
 }
 
@@ -2279,8 +2294,22 @@ async fn exchange_refresh(
             "stored token has no refresh token".to_string(),
         ));
     };
+    let is_broker = matches!(
+        route,
+        RefreshRoute::Pinned {
+            broker_registration: Some(_),
+            ..
+        }
+    );
     let client = match route {
-        RefreshRoute::Pinned { .. } => oauth::pinned_oauth_http_client(),
+        RefreshRoute::Pinned {
+            broker_registration: Some(_),
+            ..
+        } => oauth::broker_oauth_http_client(),
+        RefreshRoute::Pinned {
+            broker_registration: None,
+            ..
+        } => oauth::pinned_oauth_http_client(),
         RefreshRoute::Discover { .. } => oauth::oauth_http_client(),
     }
     .map_err(RefreshFailure::Permanent)?;
@@ -2298,6 +2327,7 @@ async fn exchange_refresh(
         RefreshRoute::Pinned {
             guard,
             require_public_client,
+            broker_registration,
         } => {
             let unavailable =
                 || RefreshFailure::Permanent("Pinned OAuth refresh target is unavailable".into());
@@ -2315,6 +2345,7 @@ async fn exchange_refresh(
                 record.auth_server == target.issuer
                     && record.client_id == target.client_id
                     && (!require_public_client || public_client(record))
+                    && broker_registration.is_none_or(|expected| expected == record)
             })
             .ok_or_else(unavailable)?;
             match guard.check_current().await {
@@ -2347,17 +2378,20 @@ async fn exchange_refresh(
             (target, registration)
         }
     };
-    let response = oauth::refresh_grant(
+    let response = oauth::refresh_grant_with_policy(
         &client,
         &target.token_endpoint,
         &registration,
         &refresh_token,
         &token.resource,
+        is_broker,
     )
     .await
     .map_err(token_refresh_failure)?;
 
     Ok(PendingTokenRefresh {
+        broker: None,
+        exact_scope_encoding: response.exact_scope_encoding,
         predecessor,
         token: OAuthTokenWrite {
             gmail_desktop_binding: None,
@@ -4477,6 +4511,7 @@ impl McpClientManager {
                         RefreshRoute::Pinned {
                             guard: &guard,
                             require_public_client: required.is_some(),
+                            broker_registration: None,
                         },
                     )
                     .await
@@ -10886,6 +10921,8 @@ for line in sys.stdin:
         } = PinnedRecoveryFixture::new(&server.url).await;
         store.reads_until_failure.store(1, Ordering::SeqCst);
         let rotated = PendingTokenRefresh {
+            broker: None,
+            exact_scope_encoding: true,
             predecessor: grant,
             token: oauth::OAuthTokenWrite {
                 access_token: "rotated-access-retained".into(),

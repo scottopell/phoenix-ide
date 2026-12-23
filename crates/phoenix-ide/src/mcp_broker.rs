@@ -17,7 +17,8 @@ use phoenix_db::Database;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use phoenix_mcp::oauth::canonical_resource;
+use phoenix_mcp::{oauth::canonical_resource, McpClientManager};
+use std::sync::Arc;
 
 pub(crate) struct Host {
     stop: CancellationToken,
@@ -38,9 +39,13 @@ impl Running {
 }
 
 impl Host {
-    pub(crate) fn start(db: Database, shutdown: &CancellationToken) -> Self {
+    pub(crate) fn start(
+        db: Database,
+        manager: Arc<McpClientManager>,
+        shutdown: &CancellationToken,
+    ) -> Self {
         let stop = shutdown.child_token();
-        let running = start_listener(db, stop.clone());
+        let running = start_listener(db, manager, stop.clone());
         Self { stop, running }
     }
 
@@ -67,7 +72,11 @@ impl Drop for Host {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn start_listener(db: Database, stop: CancellationToken) -> Option<Running> {
+fn start_listener(
+    db: Database,
+    manager: Arc<McpClientManager>,
+    stop: CancellationToken,
+) -> Option<Running> {
     let policy = match policy::Policy::load() {
         Ok(policy) => policy?,
         Err(reason) => {
@@ -82,7 +91,8 @@ fn start_listener(db: Database, stop: CancellationToken) -> Option<Running> {
             return None;
         }
     };
-    let service = service::Service::new(policy, grants::SavedGrants::new(db));
+    let service = service::Service::new(policy, grants::SavedGrants::new(db))
+        .with_renewal(manager, stop.clone());
     let unlink = Box::new(listener.unlink_on_stop());
     let task = tokio::spawn(async move {
         if let Err(error) = listener
@@ -99,7 +109,11 @@ fn start_listener(db: Database, stop: CancellationToken) -> Option<Running> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn start_listener(_db: Database, _stop: CancellationToken) -> Option<Running> {
+fn start_listener(
+    _db: Database,
+    _manager: Arc<McpClientManager>,
+    _stop: CancellationToken,
+) -> Option<Running> {
     None
 }
 

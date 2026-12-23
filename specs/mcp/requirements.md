@@ -497,6 +497,13 @@ occupying the slot; late refresh results SHALL NOT restore a deleted row or
 overwrite a replacement. A retained refresh response SHALL carry its predecessor
 ID and SHALL be discarded when that grant no longer occupies the slot.
 
+WHEN an approved broker acquisition needs an expired grant renewed
+THE SYSTEM SHALL route it to the existing OAuth manager as specified in
+[REQ-MCPB-009](../mcp-broker/requirements.md#req-mcpb-009-renew-only-the-expired-approved-grant-on-acquisition).
+Credential-only renewal does not replace the serving MCP session: the manager
+SHALL install the renewed bearer only on the same ready actor and epoch, after
+confirming the saved grant and approved scope set remain current.
+
 WHEN a forward schema migration adds grant IDs to saved OAuth rows,
 THE SYSTEM SHALL assign a distinct ID to each existing row AND preserve its
 credentials, resource, scopes, expiry, registration binding, and any pending

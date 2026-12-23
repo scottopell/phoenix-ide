@@ -35,12 +35,20 @@ tools = ["list_events"]
 | `metadata_unavailable` | Phoenix couldn't read or decode the saved metadata locally. Check Phoenix's local database health and retry inspection; this is not a provider login prompt. |
 | `scope_metadata_too_large` | The complete scope text exceeds 16 KiB. Do not approve it; use a separate grant only if the provider offers one with a reviewable complete scope set. |
 | `scope_metadata_invalid` | The exact scope tokens cannot be verified. Do not guess or normalize them; inspect again only after the ordinary authorization has valid saved metadata. |
-| `grant_missing`, `grant_expired`, `disabled`, `removal_pending`, `resource_mismatch`, `scopes_missing` | Check the saved authorization and slot in ordinary Phoenix. No broker request starts sign-in or changes the grant. |
+| `grant_missing`, `grant_expired`, `disabled`, `removal_pending`, `resource_mismatch`, `scopes_missing` | Check the saved authorization and slot in ordinary Phoenix. Inspection never renews a grant or starts sign-in. |
 | `unknown_slot`, `stdio`, `static_auth`, `non_https`, `unavailable` | Check the exact saved slot, its connection type and whether Phoenix is on a supported host. |
 
-A fresh authorization replaces the saved grant even in the same slot with the same scopes. Inspect it, review it, repin it for each intended client, and restart. A same-grant refresh preserves approval if the resource and full scope set still match. An ordinary Phoenix connection being ready is not enough.
-
 Broker v1 requires an exact HTTPS Streamable HTTP endpoint, native OAuth and JSON object results. The upstream must support fresh sessions and, for pagination, cursors that work across sessions. SSE POST responses must finish within the deadline; a result event on a stream that stays open is not enough. Static/no-auth HTTP, stdio (including `mcp-remote` wrappers for legacy HTTP+SSE), prose-only results and upstreams that require server-initiated requests are outside v1.
+
+## Expiry and owner sign-in
+
+An authorized `discover` or `call` can renew an expired saved grant before acquisition. Phoenix's OAuth manager uses the recorded issuer, token endpoint and client for that same native-user HTTPS slot. It does not look for a new issuer, request consent or use the ordinary MCP session. The broker opens its own session only if the renewed bearer is usable and the grant ID, endpoint and full approved scope set still match. Renewal consumes part of the same request deadline. It does not need a chat turn or change the pinned source revision.
+
+Owner inspection and `check` remain local. Until the grant is renewed, inspection can report `grant_expired` and `check` can return `reauth_required` / `not_sent` even while ordinary MCP shows Ready. Ready describes the connection, not broker eligibility. The broker does not run background renewal, renew on upstream rejection or replay a call.
+
+An expired legacy grant without its original exchange target cannot be renewed by the broker. Don't toggle or reload a working slot to try to refresh it. If Settings offers **Sign in again** on an eligible Ready legacy slot, the owner can use it to replace the grant (see [ADR-388](../specs/adrs/388_replace-a-ready-legacy-mcp-login-after-private-validation.md)). Use the ordinary owner sign-in action if the slot is already unauthorized and Settings offers it instead. If neither is offered, ask the OAuth owner rather than deleting or editing the grant. Use the intended account; Phoenix cannot confirm it matches the old account, and the provider may revoke the old authorization before replacement completes.
+
+A successful sign-in creates a new grant ID, even for the same account, endpoint and scopes. Verify the account, endpoint, complete scopes and tools; inspect the new ID through `broker_grant`; explicitly repin each intended client grant; then restart Phoenix and rediscover. Do not carry forward cached records or source revisions from the old grant. Ember and named Coordinator pins require their own owner review and approval; updating broker policy does not change them.
 
 ## Wire
 
@@ -66,8 +74,10 @@ Errors look like `{"v":1,"ok":false,"code":"approval_required","dispatch":"not_s
 
 - `approval_required`: saved grant replaced or lineage unavailable. Owner inspection/reapproval is needed, not a client login.
 - `source_changed` / `stale_capability`: the pinned source or tool no longer matches. Do not continue an existing traversal with rediscovered revisions.
-- `reauth_required`: grant absent, expired, rejected or upstream insufficient scope. Check ordinary Phoenix; no sign-in URL is returned. A plain upstream 403 is `upstream_forbidden`.
-- `denied`, `unauthenticated`, `invalid_request`, `unsupported_version`, `busy`, `unavailable`, `tool_rejected`, `invalid_result`, `too_large`, `deadline_exceeded`.
+- `reauth_required`: no usable grant, including an expired grant the request cannot renew, definitive renewal rejection, or upstream insufficient scope. Check ordinary Phoenix; no sign-in URL is returned. A plain upstream 403 is `upstream_forbidden`.
+- `denied`: the requested access is not approved, including when the complete scope set changes or cannot be verified.
+- `unavailable` includes temporary renewal failure; `deadline_exceeded` can include time spent waiting for renewal. A renewal refusal before the broker session reports `not_sent` if a reply is sent. EOF still says nothing about dispatch.
+- `unauthenticated`, `invalid_request`, `unsupported_version`, `busy`, `tool_rejected`, `invalid_result`, `too_large`.
 
 ## Check local approval before serving cached data
 

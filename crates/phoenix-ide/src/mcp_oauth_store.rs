@@ -214,6 +214,23 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())
     }
 
+    async fn refresh_broker_grant(
+        &self,
+        previous: &OAuthTokenRecord,
+        registration: &OAuthRegistrationRecord,
+        token: &OAuthTokenWrite,
+    ) -> Result<bool, String> {
+        self.db
+            .refresh_mcp_broker_grant(
+                previous.grant_id,
+                &token_write(&previous.token),
+                &registration_row(registration),
+                &token_write(token),
+            )
+            .await
+            .map_err(|_| "broker renewal could not be saved".into())
+    }
+
     async fn delete_grant(
         &self,
         server_name: &str,

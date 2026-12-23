@@ -4540,6 +4540,57 @@ impl Database {
         Ok(changed.rows_affected() == 1)
     }
 
+    /// Persist one broker rotation against the exact previously admitted row and registration.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot complete the comparison and update.
+    pub async fn refresh_mcp_broker_grant(
+        &self,
+        grant: McpOAuthGrantId,
+        previous: &McpOAuthTokenWrite,
+        registration: &McpOAuthRegistrationRow,
+        token: &McpOAuthTokenWrite,
+    ) -> DbResult<bool> {
+        let Some(target) = previous.refresh_target.as_ref() else {
+            return Ok(false);
+        };
+        if target.issuer != registration.auth_server
+            || target.client_id != registration.client_id
+            || token.refresh_target != previous.refresh_target
+            || token.server_name != previous.server_name
+            || token.resource_uri != previous.resource_uri
+            || token.loopback_registration_id != previous.loopback_registration_id
+            || token.gmail_desktop_binding.is_some()
+            || previous.gmail_desktop_binding.is_some()
+        {
+            return Ok(false);
+        }
+        let changed = sqlx::query(
+            "UPDATE mcp_oauth_tokens
+             SET scopes = ?5, access_token = ?6, refresh_token = ?7, expires_at = ?8
+             WHERE server_name = ?1 AND grant_id = ?2 AND resource_uri = ?3
+                 AND loopback_registration_id IS ?4 AND gmail_desktop_binding IS NULL
+                 AND scopes = ?9 AND access_token = ?10 AND refresh_token IS ?11 AND expires_at = ?12
+                 AND refresh_issuer = ?13 AND refresh_endpoint = ?14 AND refresh_client_id = ?15
+                 AND ((?4 IS NULL AND EXISTS (
+                    SELECT 1 FROM mcp_oauth_registrations WHERE auth_server = ?13 AND client_id = ?15
+                        AND redirect_uri IS ?16 AND client_secret IS ?17 AND token_endpoint_auth_method = ?18
+                 )) OR (?4 IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM mcp_oauth_loopback_registrations WHERE id = ?4 AND auth_server = ?13 AND client_id = ?15
+                        AND redirect_uri IS ?16 AND client_secret IS ?17 AND token_endpoint_auth_method = ?18
+                 )))
+                 AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)",
+        ).bind(&previous.server_name).bind(grant.as_bytes().as_slice()).bind(&previous.resource_uri)
+            .bind(previous.loopback_registration_id).bind(&token.scopes).bind(&token.access_token)
+            .bind(&token.refresh_token).bind(token.expires_at).bind(&previous.scopes).bind(&previous.access_token)
+            .bind(&previous.refresh_token).bind(previous.expires_at).bind(&target.issuer)
+            .bind(&target.token_endpoint).bind(&target.client_id).bind(&registration.redirect_uri)
+            .bind(&registration.client_secret).bind(&registration.token_endpoint_auth_method)
+            .execute(&self.pool).await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
     /// Persist a refresh only if its predecessor still occupies the slot.
     /// Returns `false` if the grant was removed or replaced.
     ///

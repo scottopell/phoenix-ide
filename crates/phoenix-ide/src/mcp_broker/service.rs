@@ -1,18 +1,21 @@
 use super::{
-    check_metadata,
     grants::SavedGrants,
     local::MAX_REPLY_BYTES,
     policy::{AuthorizedGrant, Denial, Policy},
-    Eligibility,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use phoenix_db::{McpBrokerAccessGrant, McpBrokerGrantFields, McpBrokerGrantState};
 use phoenix_mcp::broker::{Dispatch, ReadError, ReadErrorKind, ReadSession, Tool};
+use phoenix_mcp::{BrokerGrantPin, BrokerRenewalBinding, BrokerRenewalError, McpClientManager};
 use phoenix_time::timer::{timeout_at, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +23,7 @@ mod tests;
 pub(super) struct Service {
     policy: Policy,
     grants: SavedGrants,
+    renewal: Option<(Arc<McpClientManager>, CancellationToken)>,
     #[cfg(test)]
     fixture_root: Option<Vec<u8>>,
 }
@@ -156,6 +160,11 @@ struct Binding {
     tool: String,
 }
 
+struct ReadAuthority<'a> {
+    grant: &'a McpBrokerAccessGrant,
+    renewal: Option<&'a BrokerRenewalBinding>,
+}
+
 struct Selection {
     binding: Binding,
     schema_revision: String,
@@ -183,9 +192,19 @@ impl Service {
         Self {
             policy,
             grants,
+            renewal: None,
             #[cfg(test)]
             fixture_root: None,
         }
+    }
+
+    pub(super) fn with_renewal(
+        mut self,
+        manager: Arc<McpClientManager>,
+        stop: CancellationToken,
+    ) -> Self {
+        self.renewal = Some((manager, stop));
+        self
     }
 
     pub(super) async fn handle(&self, frame: Vec<u8>, deadline: Instant) -> Vec<u8> {
@@ -295,10 +314,17 @@ impl Service {
         dispatch: &Mutex<Dispatch>,
         deadline: Instant,
     ) -> Result<Reply, Failure> {
-        let grant = self.eligible(approved).await?;
+        let metadata = self.saved_metadata(approved).await?;
         if let Some(call) = &selection {
             call.binding.require_revision(&source_revision)?;
         }
+        let renewal = if expired(&metadata) {
+            Some(self.renew_for_read(approved, deadline).await?)
+        } else {
+            None
+        };
+        let grant = self.eligible(approved).await?;
+        self.verify_renewal(approved, renewal.as_ref()).await?;
         let mut session = self
             .open(approved.endpoint.as_str(), &grant.access_token)
             .await?;
@@ -306,7 +332,10 @@ impl Service {
             .connected(
                 &mut session,
                 approved,
-                &grant,
+                ReadAuthority {
+                    grant: &grant,
+                    renewal: renewal.as_ref(),
+                },
                 source_revision,
                 selection,
                 dispatch,
@@ -325,9 +354,12 @@ impl Service {
         .await;
         // Even a valid old page cannot establish coverage after the slot changed.
         if result.is_ok() {
-            self.eligible(approved)
-                .await
-                .map_err(|error| Failure(error.0, dispatch_state(dispatch)))?;
+            let checked = async {
+                self.eligible(approved).await?;
+                self.verify_renewal(approved, renewal.as_ref()).await
+            }
+            .await;
+            checked.map_err(|error| Failure(error.0, dispatch_state(dispatch)))?;
         }
         result
     }
@@ -336,7 +368,7 @@ impl Service {
         &self,
         session: &mut ReadSession,
         approved: &AuthorizedGrant<'_>,
-        grant: &McpBrokerAccessGrant,
+        authority: ReadAuthority<'_>,
         source_revision: String,
         call: Option<Selection>,
         dispatch: &Mutex<Dispatch>,
@@ -367,7 +399,8 @@ impl Service {
             .find(|tool| tool.name == call.binding.tool)
             .filter(|tool| schema_revision(tool) == call.schema_revision)
             .ok_or_else(|| Failure::before(Code::StaleCapability))?;
-        self.check_bearer(approved, grant).await?;
+        self.check_bearer(approved, authority.grant).await?;
+        self.verify_renewal(approved, authority.renewal).await?;
         // A cancelled future has no more evidence until the transport classifies it.
         *dispatch.lock().expect("dispatch evidence lock") = Dispatch::Unknown;
         let result = session.call(&tool.name, call.arguments).await;
@@ -403,9 +436,69 @@ impl Service {
         Ok(grant)
     }
 
-    async fn validate_saved_metadata(&self, approved: &AuthorizedGrant<'_>) -> Result<(), Failure> {
+    async fn saved_metadata(
+        &self,
+        approved: &AuthorizedGrant<'_>,
+    ) -> Result<McpBrokerGrantFields, Failure> {
         let metadata = available(self.grants.lookup_metadata(approved.slot).await)?;
-        validate_approval(approved, &metadata)
+        validate_binding(approved, &metadata)?;
+        Ok(metadata)
+    }
+
+    async fn renew_for_read(
+        &self,
+        approved: &AuthorizedGrant<'_>,
+        deadline: Instant,
+    ) -> Result<BrokerRenewalBinding, Failure> {
+        let (manager, stop) = self
+            .renewal
+            .as_ref()
+            .ok_or_else(|| Failure::before(Code::ReauthRequired))?;
+        let result = manager
+            .renew_broker_grant(
+                BrokerGrantPin {
+                    slot: approved.slot.into(),
+                    endpoint: approved.endpoint.clone(),
+                    grant_id: *approved.grant_id,
+                    scopes: approved.scopes.as_set().clone(),
+                },
+                deadline,
+                stop.clone(),
+            )
+            .await;
+        self.renewal_outcome(approved, result).await
+    }
+
+    async fn verify_renewal(
+        &self,
+        approved: &AuthorizedGrant<'_>,
+        binding: Option<&BrokerRenewalBinding>,
+    ) -> Result<(), Failure> {
+        let Some(binding) = binding else {
+            return Ok(());
+        };
+        let (manager, _) = self.renewal.as_ref().expect("renewed reads have a manager");
+        self.renewal_outcome(approved, manager.verify_broker_renewal(binding).await)
+            .await
+    }
+
+    async fn renewal_outcome<T>(
+        &self,
+        approved: &AuthorizedGrant<'_>,
+        result: Result<T, BrokerRenewalError>,
+    ) -> Result<T, Failure> {
+        match result {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.saved_metadata(approved).await?;
+                Err(Failure::before(match error {
+                    BrokerRenewalError::Denied => Code::Denied,
+                    BrokerRenewalError::ReauthRequired => Code::ReauthRequired,
+                    BrokerRenewalError::Unavailable => Code::Unavailable,
+                    BrokerRenewalError::Deadline => Code::DeadlineExceeded,
+                }))
+            }
+        }
     }
 
     async fn check_local(
@@ -414,7 +507,8 @@ impl Service {
         binding: &Binding,
         source_revision: &str,
     ) -> Result<(), Failure> {
-        self.validate_saved_metadata(approved).await?;
+        let metadata = self.saved_metadata(approved).await?;
+        require_unexpired(&metadata)?;
         binding.require_revision(source_revision)
     }
 
@@ -443,17 +537,32 @@ fn validate_approval(
     approved: &AuthorizedGrant<'_>,
     grant: &McpBrokerGrantFields,
 ) -> Result<(), Failure> {
+    validate_binding(approved, grant)?;
+    require_unexpired(grant)
+}
+
+fn validate_binding(
+    approved: &AuthorizedGrant<'_>,
+    grant: &McpBrokerGrantFields,
+) -> Result<(), Failure> {
     if grant.grant_id != *approved.grant_id {
         return Err(Failure::before(Code::ApprovalRequired));
     }
-    check_metadata(grant, approved.endpoint).map_err(|reason| {
-        Failure::before(match reason {
-            Eligibility::Expired => Code::ReauthRequired,
-            Eligibility::ResourceMismatch => Code::Denied,
-        })
-    })?;
-    if &grant.scopes != approved.scopes {
+    if grant.resource_uri != phoenix_mcp::oauth::canonical_resource(approved.endpoint.as_str())
+        || &grant.scopes != approved.scopes
+    {
         return Err(Failure::before(Code::Denied));
+    }
+    Ok(())
+}
+
+fn expired(grant: &McpBrokerGrantFields) -> bool {
+    grant.expires_at <= phoenix_time::utc_now().timestamp()
+}
+
+fn require_unexpired(grant: &McpBrokerGrantFields) -> Result<(), Failure> {
+    if expired(grant) {
+        return Err(Failure::before(Code::ReauthRequired));
     }
     Ok(())
 }
