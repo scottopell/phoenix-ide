@@ -58,17 +58,15 @@ impl Database {
         let destination_text = destination
             .to_str()
             .ok_or_else(|| DbError::Serialization("workspace path is not UTF-8".into()))?;
-        let (mut tx, referenced) =
-            crate::product_creation::input_custody::reference_preflight(&self.pool, |references| {
-                references.conflicts(request_id, &destination)
-            })
-            .await?;
-        if referenced.map_err(DbError::Serialization)?
-            || crate::product_creation::input_custody::ReservationSnapshot::read(&mut tx)
-                .await?
-                .target_conflicts(request_id, &destination)
-                .map_err(DbError::Serialization)?
-        {
+        let (mut tx, conflict) = crate::product_creation::input_custody::custody_preflight(
+            &self.pool,
+            |references, reservations| {
+                Ok(references.conflicts(request_id, &destination)?
+                    || reservations.target_conflicts(request_id, &destination)?)
+            },
+        )
+        .await?;
+        if conflict.map_err(DbError::Serialization)? {
             return Err(DbError::Serialization(
                 "workspace destination conflicts with existing custody".into(),
             ));

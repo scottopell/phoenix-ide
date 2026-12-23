@@ -296,6 +296,30 @@ where
     Err(crate::DbError::CreationCustodyContended)
 }
 
+pub(crate) async fn custody_preflight<F>(
+    pool: &sqlx::SqlitePool,
+    mut validate: F,
+) -> crate::DbResult<(sqlx::Transaction<'_, sqlx::Sqlite>, Result<bool, String>)>
+where
+    F: FnMut(&ReferenceSnapshot, &ReservationSnapshot) -> Result<bool, String>,
+{
+    for _ in 0..PREFLIGHT_MAX_ATTEMPTS {
+        let mut read_tx = pool.begin().await?;
+        let references = ReferenceSnapshot::read(&mut read_tx).await?;
+        let reservations = ReservationSnapshot::read(&mut read_tx).await?;
+        read_tx.rollback().await?;
+        let result = validate(&references, &reservations);
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if ReferenceSnapshot::read(&mut tx).await? == references
+            && ReservationSnapshot::read(&mut tx).await? == reservations
+        {
+            return Ok((tx, result));
+        }
+        tx.rollback().await?;
+    }
+    Err(crate::DbError::CreationCustodyContended)
+}
+
 pub(crate) async fn reference_preflight<F>(
     pool: &sqlx::SqlitePool,
     mut validate: F,
