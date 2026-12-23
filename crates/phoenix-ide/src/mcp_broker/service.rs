@@ -343,7 +343,12 @@ impl Service {
             .await;
         // Cleanup is optional and does not turn a completed read into a timeout.
         let cleanup = async {
-            if self.check_bearer(approved, &grant).await.is_ok() {
+            if self.check_bearer(approved, &grant).await.is_ok()
+                && self
+                    .verify_renewal(approved, renewal.as_ref())
+                    .await
+                    .is_ok()
+            {
                 session.close().await;
             }
         };

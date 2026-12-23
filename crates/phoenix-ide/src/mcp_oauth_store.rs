@@ -214,9 +214,21 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())
     }
 
+    async fn broker_scope_predecessor(
+        &self,
+        slot: &str,
+        grant: McpOAuthGrantId,
+    ) -> Result<Option<String>, String> {
+        self.db
+            .mcp_broker_scope_predecessor(slot, grant)
+            .await
+            .map_err(|_| "broker predecessor could not be read".into())
+    }
+
     async fn refresh_broker_grant(
         &self,
         previous: &OAuthTokenRecord,
+        previous_scope_text: &str,
         registration: &OAuthRegistrationRecord,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String> {
@@ -224,6 +236,7 @@ impl OAuthStore for DbOAuthStore {
             .refresh_mcp_broker_grant(
                 previous.grant_id,
                 &token_write(&previous.token),
+                previous_scope_text,
                 &registration_row(registration),
                 &token_write(token),
             )

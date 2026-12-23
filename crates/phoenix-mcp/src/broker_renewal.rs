@@ -38,6 +38,7 @@ use BrokerRenewalError::{Deadline, Denied, ReauthRequired, Unavailable};
 #[derive(Clone)]
 pub(super) struct BrokerRefreshPredecessor {
     pub(super) saved: OAuthTokenRecord,
+    pub(super) scope_text: String,
     pub(super) registration: OAuthRegistrationRecord,
 }
 
@@ -60,6 +61,7 @@ struct BrokerFlight {
     pin: BrokerGrantPin,
     binding: McpConnectionBinding,
     outcome: watch::Receiver<Option<RenewalResult>>,
+    deadline: Arc<Mutex<Instant>>,
 }
 
 impl McpClientManager {
@@ -109,17 +111,21 @@ impl McpClientManager {
                 && active.binding.handle.incarnation == binding.handle.incarnation
                 && active.binding.epoch == binding.epoch
             {
+                let mut latest = active.deadline.lock().unwrap();
+                *latest = (*latest).max(deadline);
                 return Ok(active.outcome.clone());
             }
             return Err(Unavailable);
         }
         let (send, receive) = watch::channel(None);
+        let deadline = Arc::new(Mutex::new(deadline));
         flights.insert(
             pin.slot.clone(),
             BrokerFlight {
                 pin: pin.clone(),
                 binding: binding.clone(),
                 outcome: receive.clone(),
+                deadline: deadline.clone(),
             },
         );
         let manager = Arc::clone(self);
@@ -139,15 +145,22 @@ impl McpClientManager {
         self: &Arc<Self>,
         pin: BrokerGrantPin,
         binding: McpConnectionBinding,
-        deadline: Instant,
+        deadline: Arc<Mutex<Instant>>,
         stop: CancellationToken,
     ) -> RenewalResult {
         let gate = self.oauth.mutation_gate(&pin.slot);
-        let _owner = tokio::select! {
-            biased;
-            () = stop.cancelled() => return Err(Unavailable),
-            () = sleep_until(deadline) => return Err(Deadline),
-            owner = gate.lock() => owner,
+        let wait = gate.lock();
+        tokio::pin!(wait);
+        let _owner = loop {
+            let latest = *deadline.lock().unwrap();
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return Err(Unavailable),
+                () = sleep_until(latest) => {
+                    if Instant::now() >= *deadline.lock().unwrap() { return Err(Deadline); }
+                }
+                owner = &mut wait => break owner,
+            }
         };
         let saved = self.broker_renewal_record(&pin, &binding).await?;
         let verified = self.broker_renewal_binding(pin, binding, &saved).await?;
@@ -159,7 +172,12 @@ impl McpClientManager {
         }
         let pin = &verified.pin;
         let binding = &verified.connection;
-        let guard = self.broker_exchange_guard(&verified, &saved, deadline, stop.clone());
+        let original = BrokerRefreshPredecessor {
+            scope_text: self.broker_predecessor_scope_text(pin).await?,
+            saved,
+            registration: verified.registration.clone(),
+        };
+        let guard = self.broker_exchange_guard(&verified, &original, deadline, stop.clone());
         let retained = self
             .oauth
             .unpersisted_refresh_tokens
@@ -170,7 +188,7 @@ impl McpClientManager {
             .cloned();
         let mut refreshed = if let Some(retained) = retained {
             let proof = retained.broker.as_ref().ok_or(Unavailable)?;
-            if proof.saved != saved {
+            if proof.saved != original.saved || proof.scope_text != original.scope_text {
                 self.oauth
                     .unpersisted_refresh_tokens
                     .lock()
@@ -185,7 +203,7 @@ impl McpClientManager {
         } else {
             let rotation = exchange_refresh(
                 &self.oauth,
-                &saved,
+                &original.saved,
                 RefreshRoute::Pinned {
                     guard: &guard,
                     require_public_client: required_sign_in(&binding.config).is_some(),
@@ -198,10 +216,10 @@ impl McpClientManager {
                 Err(RefreshFailure::Rejected(_)) => {
                     // Keep the expired row and durably retire only the rejected
                     // refresh credential, not an unrelated or replaced grant.
-                    let mut rejected = saved.token.clone();
+                    let mut rejected = original.saved.token.clone();
                     rejected.refresh_token = None;
                     super::PendingTokenRefresh {
-                        predecessor: saved.grant_id,
+                        predecessor: original.saved.grant_id,
                         token: rejected,
                         exact_scope_encoding: true,
                         broker: None,
@@ -211,29 +229,26 @@ impl McpClientManager {
                     return Err(Unavailable)
                 }
             };
-            rotation.broker = Some(BrokerRefreshPredecessor {
-                saved: saved.clone(),
-                registration: verified.registration.clone(),
-            });
+            rotation.broker = Some(original.clone());
             rotation
         };
         if !refreshed.exact_scope_encoding {
             refreshed.token.scopes.clear();
         }
         if !oauth::usable_broker_bearer(&refreshed.token.access_token) {
-            refreshed.token.expires_at = saved.token.expires_at;
+            refreshed.token.expires_at = original.saved.token.expires_at;
             refreshed.token.scopes.clear();
         }
         self.oauth.retain_refresh(&pin.slot, &refreshed);
-        self.publish_broker_renewal(verified, &saved, refreshed, &stop)
+        self.publish_broker_renewal(verified, &original.saved, refreshed, &stop)
             .await
     }
 
     fn broker_exchange_guard(
         self: &Arc<Self>,
         verified: &BrokerRenewalBinding,
-        saved: &OAuthTokenRecord,
-        deadline: Instant,
+        saved: &BrokerRefreshPredecessor,
+        deadline: Arc<Mutex<Instant>>,
         stop: CancellationToken,
     ) -> NativeDispatchGuard {
         let manager = Arc::clone(self);
@@ -242,11 +257,12 @@ impl McpClientManager {
         NativeDispatchGuard {
             grant: verified.pin.grant_id,
             verify: Arc::new(move || {
-                let (manager, approved, expected, stop) = (
+                let (manager, approved, expected, stop, deadline) = (
                     manager.clone(),
                     approved.clone(),
                     expected.clone(),
                     stop.clone(),
+                    deadline.clone(),
                 );
                 Box::pin(async move {
                     let current = match manager
@@ -257,14 +273,24 @@ impl McpClientManager {
                         Err(Unavailable) => return Err(NativeEligibilityStoreUnavailable),
                         Err(Denied | ReauthRequired | Deadline) => return Ok(false),
                     };
-                    if current != *expected || stop.is_cancelled() || Instant::now() >= deadline {
+                    if current != expected.saved
+                        || stop.is_cancelled()
+                        || Instant::now() >= *deadline.lock().unwrap()
+                    {
                         return Ok(false);
                     }
                     let current = manager
                         .verify_broker_registration(&approved, &current)
                         .await
                         .map_err(|_| NativeEligibilityStoreUnavailable)?;
-                    Ok(current && !stop.is_cancelled() && Instant::now() < deadline)
+                    let scopes = manager
+                        .broker_predecessor_scope_text(&approved.pin)
+                        .await
+                        .map_err(|_| NativeEligibilityStoreUnavailable)?;
+                    Ok(current
+                        && scopes == expected.scope_text
+                        && !stop.is_cancelled()
+                        && Instant::now() < *deadline.lock().unwrap())
                 })
             }),
         }
@@ -386,6 +412,30 @@ impl McpClientManager {
             && self.broker_registration(saved).await?.as_ref() == Some(&binding.registration))
     }
 
+    async fn broker_predecessor_scope_text(
+        &self,
+        pin: &BrokerGrantPin,
+    ) -> Result<String, BrokerRenewalError> {
+        let raw = self
+            .oauth
+            .store()
+            .broker_scope_predecessor(&pin.slot, pin.grant_id)
+            .await
+            .map_err(|_| Unavailable)?
+            .ok_or(Denied)?;
+        if raw
+            .split(' ')
+            .filter(|scope| !scope.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .eq(pin.scopes.iter().map(String::as_str))
+        {
+            Ok(raw)
+        } else {
+            Err(Denied)
+        }
+    }
+
     async fn broker_renewal_record(
         &self,
         pin: &BrokerGrantPin,
@@ -404,6 +454,9 @@ impl McpClientManager {
             || saved.token.gmail_desktop_binding.is_some()
         {
             return Err(Denied);
+        }
+        if saved.is_expired() && saved.token.refresh_token.is_none() {
+            return Err(ReauthRequired);
         }
         let target = saved.token.refresh_target.as_ref().ok_or(ReauthRequired)?;
         if !https_target(&target.issuer) || !https_target(&target.token_endpoint) {

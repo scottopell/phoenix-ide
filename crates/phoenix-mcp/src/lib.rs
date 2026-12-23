@@ -1921,7 +1921,12 @@ impl OAuthRuntime {
         let store = self.store();
         let saved = if let Some(proof) = &refresh.broker {
             store
-                .refresh_broker_grant(&proof.saved, &proof.registration, &refresh.token)
+                .refresh_broker_grant(
+                    &proof.saved,
+                    &proof.scope_text,
+                    &proof.registration,
+                    &refresh.token,
+                )
                 .await
         } else {
             store

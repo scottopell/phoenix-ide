@@ -4540,6 +4540,26 @@ impl Database {
         Ok(changed.rows_affected() == 1)
     }
 
+    /// Read the exact bounded scope column for a broker refresh comparison.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot read the row.
+    pub async fn mcp_broker_scope_predecessor(
+        &self,
+        slot: &str,
+        grant: McpOAuthGrantId,
+    ) -> DbResult<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT scopes FROM mcp_oauth_tokens WHERE server_name = ?1
+            AND grant_id = ?2 AND length(CAST(scopes AS BLOB)) <= ?3",
+        )
+        .bind(slot)
+        .bind(grant.as_bytes().as_slice())
+        .bind(mcp_broker_scopes::SCOPE_BYTE_LIMIT)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// Persist one broker rotation against the exact previously admitted row and registration.
     ///
     /// # Errors
@@ -4548,6 +4568,7 @@ impl Database {
         &self,
         grant: McpOAuthGrantId,
         previous: &McpOAuthTokenWrite,
+        previous_scope_text: &str,
         registration: &McpOAuthRegistrationRow,
         token: &McpOAuthTokenWrite,
     ) -> DbResult<bool> {
@@ -4583,7 +4604,7 @@ impl Database {
                  AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)",
         ).bind(&previous.server_name).bind(grant.as_bytes().as_slice()).bind(&previous.resource_uri)
             .bind(previous.loopback_registration_id).bind(&token.scopes).bind(&token.access_token)
-            .bind(&token.refresh_token).bind(token.expires_at).bind(&previous.scopes).bind(&previous.access_token)
+            .bind(&token.refresh_token).bind(token.expires_at).bind(previous_scope_text).bind(&previous.access_token)
             .bind(&previous.refresh_token).bind(previous.expires_at).bind(&target.issuer)
             .bind(&target.token_endpoint).bind(&target.client_id).bind(&registration.redirect_uri)
             .bind(&registration.client_secret).bind(&registration.token_endpoint_auth_method)

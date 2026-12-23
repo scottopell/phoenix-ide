@@ -137,9 +137,17 @@ pub trait OAuthStore: Send + Sync {
         predecessor: McpOAuthGrantId,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String>;
+    async fn broker_scope_predecessor(
+        &self,
+        _slot: &str,
+        _grant: McpOAuthGrantId,
+    ) -> Result<Option<String>, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
     async fn refresh_broker_grant(
         &self,
         _previous: &OAuthTokenRecord,
+        _previous_scope_text: &str,
         _registration: &OAuthRegistrationRecord,
         _token: &OAuthTokenWrite,
     ) -> Result<bool, String> {
@@ -1796,6 +1804,30 @@ pub(super) async fn refresh_grant_with_policy(
         return Err(OAuthRequestError::Permanent(
             "saved token endpoint unavailable".into(),
         ));
+    }
+    if broker {
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| OAuthRequestError::Transport("token response unreadable".into()))?;
+        let mut token = decode_token_grant(&body, TokenResponsePolicy::Ordinary)
+            .map_err(|detail| OAuthRequestError::Permanent(detail.into()))?;
+        // A duplicate scope member must not become an apparently valid set
+        // via the general-purpose JSON object's last-value-wins behavior.
+        #[derive(serde::Deserialize)]
+        struct ScopeMember {
+            #[serde(rename = "scope")]
+            _scope: Option<serde::de::IgnoredAny>,
+        }
+        token.exact_scope_encoding &= serde_json::from_slice::<ScopeMember>(&body).is_ok()
+            && token.scopes.as_ref().is_none_or(|scopes| {
+                scopes
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == scopes.len()
+            });
+        return Ok(token);
     }
     refresh_token_response(response, TokenResponsePolicy::Ordinary).await
 }
