@@ -6921,9 +6921,14 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .unwrap()
         .with_qualification_composition_parent(&parent)
         .unwrap();
+    let gate = std::sync::Arc::new(QualificationGate::default());
+    gate.release.add_permits(1);
     let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
-        std::sync::Arc::new(ProjectQualificationLlm::default()),
+        std::sync::Arc::new(ProjectQualificationLlm {
+            gate: Some(gate.clone()),
+            ..Default::default()
+        }),
     );
     let project = uuid::Uuid::new_v4().to_string();
     let request = uuid::Uuid::new_v4().to_string();
@@ -7034,9 +7039,73 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join("1-shared")).unwrap(),
         shared
     );
+    if phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
+        .await
+        .is_err()
+    {
+        let handle = state.runtime.private_project_test_handle(&id).await;
+        let phase = handle
+            .as_ref()
+            .map(|handle| format!("{:?}", handle.state_rx.borrow().phase));
+        panic!("initial objective never reached the provider; phase={phase:?}; job={:?}; messages={:?}", db.get_product_creation_job(&request).await.unwrap(), db.get_messages(&id).await.unwrap());
+    }
     let receipt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM steering_acceptance_receipts WHERE conversation_id=?1 AND message_id=?2")
         .bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
     assert_eq!(receipt, 1);
+    let handle = state
+        .runtime
+        .private_project_test_handle(&id)
+        .await
+        .expect("initial objective runtime missing after provider entry");
+    let mut phases = handle.state_rx.clone();
+    let initial_messages = phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let phase = phases.borrow_and_update().phase.clone();
+            let messages = db.get_messages(&id).await.unwrap();
+            let agents = messages.iter().filter(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent).count();
+            if phase == crate::state_machine::ConvState::Idle && agents > 0 {
+                break messages;
+            }
+            if matches!(phase, crate::state_machine::ConvState::Failed { .. } | crate::state_machine::ConvState::CreationFailed { .. } | crate::state_machine::ConvState::Error { .. }) {
+                panic!("initial objective failed at {phase:?}; messages={messages:?}");
+            }
+            phases.changed().await.unwrap_or_else(|error| panic!("initial objective runtime ended at {phase:?}: {error}; messages={messages:?}"));
+        }
+    }).await.unwrap_or_else(|_| panic!("initial objective failed to settle; phase={:?}", phases.borrow().phase));
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        initial_messages
+            .iter()
+            .filter(|m| m.message_id == request
+                && m.message_type == phoenix_core::domain::db_schema::MessageType::User)
+            .count(),
+        1
+    );
+    assert_eq!(
+        initial_messages
+            .iter()
+            .filter(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent)
+            .count(),
+        1
+    );
+    assert_eq!(initial_messages.len(), 2);
+    assert!(
+        matches!(&initial_messages[0].content, phoenix_core::domain::db_schema::MessageContent::User(user)
+        if user.text == "[[scenario:plain_text]] [[ttft:0]] Project member")
+    );
+    assert!(
+        matches!(&initial_messages[1].content, phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+        if matches!(blocks.as_slice(), [phoenix_core::domain::llm_types::ContentBlock::Text { text }] if text == "I've analyzed the situation and here's what I found."))
+    );
+    state
+        .runtime
+        .evict_runtime(&id, crate::runtime::EvictionReason::SteeringReconciliation)
+        .await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        .await
+        .expect("initial runtime did not retire");
+    drop(handle);
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let tasks = EditTasks::default();
     let exchange = run_fixture_edit(
         state.clone(),
