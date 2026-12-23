@@ -66,6 +66,8 @@ entity CreationJob {
     creation_intent: String
     workspace: CreationWorkspace
     accepted_handle: String
+    published_product_id: String?
+    published_conversation_id: String?
 
     claim_owner: CreationWorker?
     claim_token: String?
@@ -102,7 +104,8 @@ entity CreationJob {
         cancelled -> deletion_pending
         failed -> deletion_pending
         deletion_pending -> cleanup_ambiguous
-        terminal: ready, cleanup_ambiguous
+        cleanup_ambiguous -> deletion_pending
+        terminal: ready
     }
 
     invariant AttemptBudgetBounded {
@@ -133,7 +136,26 @@ entity CreationJob {
 
 entity WorktreeReservation {
     job: CreationJob
+    generation: Integer
+    repository_identity: String
+    resource_identity: String
+    ownership_token: String?
     active: Boolean
+}
+
+entity CleanupAdmission {
+    reservation: WorktreeReservation
+    job: CreationJob
+    generation: Integer
+    worker_id: String
+    claim_token: String
+    effect_token: String
+    repository_identity: String
+    resource_identity: String
+    ownership_token: String?
+    unresolved: Boolean
+    source_evidence: String?
+    target_evidence: String?
 }
 
 entity StagedAggregate {
@@ -666,11 +688,58 @@ rule CancelledHiddenAggregateRemoved {
     ensures: SelectedUnownedWorkingDirectoryPreserved(job.request_id)
 }
 
+-- Cleanup helpers
+-- current_cleanup_claim_matches(job, worker, token, generation) -> Boolean:
+--   the worker, token, and generation match the job's cleanup claim and its lease is live.
+-- cleanup_resource_custody_uncontested(job, reservation) -> Boolean:
+--   no competing active reservation or admission targets the resource, and no
+--   conflicting project preparation or physical evidence claims it.
+-- source_identity_evidence(job) -> String?: the exact recorded source root and
+--   physical checkout, Git-directory, and common-directory identities, or null.
+-- target_identity_evidence(reservation) -> String?: the exact recorded target
+--   checkout, Git-directory, and common-directory identities, or null.
+-- deletion_origin_and_preparation_eligible(job) -> Boolean: the objective is not
+--   federated and no unowned project preparation exists for the job.
+
+rule CleanupEffectAdmitted {
+    when: CleanupClaimAdmitsEffect(job, reservation, worker_id, claim_token, effect_token)
+
+    requires: job.status in { cancelling, deletion_pending }
+    requires: reservation.job = job
+    requires: reservation.active = true
+    requires: reservation.generation = job.generation
+    requires: job.published_product_id = null
+    requires: job.published_conversation_id = null
+    requires: current_cleanup_claim_matches(job, worker_id, claim_token, job.generation)
+    requires: cleanup_resource_custody_uncontested(job, reservation)
+    requires: not CleanupAdmission.exists(job: job, unresolved: true)
+
+    ensures: CleanupAdmission.created(reservation: reservation, job: job, generation: job.generation, worker_id: worker_id, claim_token: claim_token, effect_token: effect_token, repository_identity: reservation.repository_identity, resource_identity: reservation.resource_identity, ownership_token: reservation.ownership_token, unresolved: true, source_evidence: source_identity_evidence(job), target_evidence: target_identity_evidence(reservation))
+}
+
+rule ConfirmedCleanupEffectSettled {
+    when: CleanupEffectConfirmed(admission, worker_id, claim_token, effect_token)
+
+    requires: admission.unresolved = true
+    requires: admission.worker_id = worker_id
+    requires: admission.claim_token = claim_token
+    requires: admission.effect_token = effect_token
+    requires: admission.reservation.generation = admission.generation
+    requires: admission.reservation.repository_identity = admission.repository_identity
+    requires: admission.reservation.resource_identity = admission.resource_identity
+    requires: admission.reservation.ownership_token = admission.ownership_token
+    requires: source_identity_evidence(admission.job) = admission.source_evidence
+    requires: target_identity_evidence(admission.reservation) = admission.target_evidence
+    ensures: admission.unresolved = false
+    ensures: admission.reservation.active = false
+}
+
 rule CancelledCreationPreserved {
     when: ResourceReconciliationCompleted(job)
 
     requires: job.status = cancelling
     requires: not StagedAggregate.exists(job: job)
+    requires: not WorktreeReservation.exists(job: job, active: true)
 
     ensures: job.status = cancelled
     ensures: CancelledCreationVisible(job.request_id, job.creation_intent)
@@ -680,6 +749,10 @@ rule CreationDeletionHidesImmediately {
     when: UserDeletesCreation(user, job)
 
     requires: job.status in { accepted, claimed, retry_scheduled, cancelling, cancelled, failed, cleanup_ambiguous }
+    requires: not CleanupAdmission.exists(job: job, unresolved: true)
+    requires: deletion_origin_and_preparation_eligible(job)
+    requires: job.published_product_id = null
+    requires: job.published_conversation_id = null
 
     ensures: job.generation = job.generation + 1
     ensures: job.status = deletion_pending
@@ -688,6 +761,10 @@ rule CreationDeletionHidesImmediately {
     ensures: job.lease_until = null
     ensures: CreationHiddenFromNormalSurfaces(job.request_id)
     ensures: ResourceReconciliationRequested(job)
+
+    @guidance
+        -- Atomically transfer each unreleased reservation to the new generation
+        -- and cleanup-required state while revoking both creation and cleanup claims.
 }
 
 rule DeletionCompletesAfterReconciliation {
@@ -695,6 +772,7 @@ rule DeletionCompletesAfterReconciliation {
 
     requires: job.status = deletion_pending
     requires: not StagedAggregate.exists(job: job)
+    requires: not WorktreeReservation.exists(job: job, active: true)
 
     ensures: CreationTombstoneDeletionRequested(job)
 }
@@ -712,6 +790,23 @@ rule AmbiguousCleanupPreservesRecord {
 ------------------------------------------------------------
 -- Surfaces
 ------------------------------------------------------------
+
+contract CleanupCustody {
+    @invariant AdmittedCleanupRetainsExclusiveCustody
+        -- A live cleanup claimant admits the effect against its exact reservation.
+        -- Only the matching admission may settle a confirmed effect and release it,
+        -- even after the claimant's lease expires. Uncertain effects retain their
+        -- admission, reservation, and diagnostic; no competing claim or transition
+        -- may repeat the effect or release its reservation.
+        -- The cleanup claim match includes its live lease. Uncontested custody
+        -- excludes other active reservations or admissions for the same resource,
+        -- conflicting preparations, and project physical evidence.
+        -- source_identity_evidence and target_identity_evidence represent the exact
+        -- recorded physical identities, including absence; settlement requires
+        -- these and the admitted repository, resource, and nullable owner unchanged.
+        -- deletion_origin_and_preparation_eligible excludes federated objectives and
+        -- requests with an unowned project preparation. Published jobs are excluded.
+}
 
 contract CreationReceiptRetention {
     @invariant InitialTerminalReceiptIndependentOfWatch
@@ -751,6 +846,7 @@ surface CreationControls {
     context job: CreationJob
     contracts:
         fulfils CreationReceiptRetention
+        fulfils CleanupCustody
 
     exposes:
         job.status

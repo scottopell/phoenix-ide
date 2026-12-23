@@ -99,6 +99,8 @@ AND SHALL reject placement within any selected checkout or its main checkout usi
 AND SHALL reject placement beneath an existing Git checkout and reject a destination that cannot be represented losslessly in the persisted path format before reserving it
 AND SHALL accept replay only for the exact legacy destination or the exact external destination under the configured home, retaining other reservations for investigation
 AND SHALL verify a replayed worktree's exact root and Git common directory against the current source before accepting its ownership marker
+AND SHALL record the materialized worktree's physical identity under the creation claim and verify it before replay adoption
+AND SHALL retain the reservation for manual investigation when that identity is missing or mismatched
 AND SHALL retain a missing replayed reservation for investigation, including one without a recorded ownership token, rather than materialize it from an unverified replacement source
 AND SHALL NOT publish a direct conversation while an active worktree reservation exists, including when the source no longer resolves as Git
 AND SHALL retain an active reservation and report an actionable ambiguity on creation failure without assuming a missing path proves safe release
@@ -377,10 +379,18 @@ THE SYSTEM SHALL offer Start over and Delete for the cancelled record
 
 ### REQ-CCR-008: Deletion During Creation
 
-WHEN a user deletes a non-ready creation record
+WHEN a user deletes an eligible creation record without an unresolved admitted cleanup effect
 THE SYSTEM SHALL immediately omit it from normal user-facing conversation surfaces
 AND SHALL retain an internal deletion-pending record until owned resources are safely reconciled or explicit ambiguity is recorded
 AND SHALL physically delete the record only after reconciliation succeeds
+
+WHILE an admitted cleanup effect remains unresolved
+THE SYSTEM SHALL reject deletion without changing the record or releasing its custody
+
+A record is eligible when its status is accepted, claimed, retry-scheduled,
+cancelling, cancelled, failed, or cleanup-ambiguous, it has no published product
+or conversation, its objective is not federated, and it has no unowned project
+preparation.
 
 ### REQ-CCR-009: Durable Scheduling
 

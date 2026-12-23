@@ -1226,6 +1226,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "product_creation_worktree_identity",
         sql: include_str!("migrations/product_creation_worktree_identity.sql"),
     },
+    Migration {
+        version: 229,
+        name: "product_creation_cleanup_evidence",
+        sql: include_str!("migrations/product_creation_cleanup_evidence.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17815,6 +17820,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (229, "product_creation_cleanup_evidence"),
         (228, "product_creation_worktree_identity"),
         (227, "product_creation_source_identity"),
         (226, "gmail_desktop_grant_binding"),

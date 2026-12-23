@@ -4027,7 +4027,19 @@ impl Database {
         .bind(&reservation.ownership_token).bind(&reservation.status)
         .execute(&mut *tx).await?;
         if result.rows_affected() == 1 {
-            sqlx::query("UPDATE product_creation_jobs SET last_error = 'Cleanup effect admitted; if interrupted, inspect the reservation and filesystem before manual recovery' WHERE request_id = ?1")
+            sqlx::query("INSERT INTO product_creation_cleanup_evidence
+                (reservation_id, repository_identity, resource_identity, ownership_token,
+                 source_root, source_checkout, source_git_dir, source_common_dir,
+                 target_checkout, target_git_dir, target_common_dir)
+                SELECT r.id, r.repository_identity, r.resource_identity, r.ownership_token,
+                       s.source_root, s.checkout_identity, s.git_dir_identity, s.common_dir_identity,
+                       t.checkout_identity, t.git_dir_identity, t.common_dir_identity
+                FROM product_creation_resource_reservations r
+                LEFT JOIN product_creation_source_identities s ON s.request_id = r.request_id
+                LEFT JOIN product_creation_worktree_identities t ON t.reservation_id = r.id
+                WHERE r.id = ?1")
+                .bind(&reservation.id).execute(&mut *tx).await?;
+            crate::list_write::query("UPDATE product_creation_jobs SET last_error = 'Cleanup effect admitted; if interrupted, inspect the reservation and filesystem before manual recovery' WHERE request_id = ?1")
                 .bind(&cleanup.job.request_id).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -4042,7 +4054,7 @@ impl Database {
         reason: &str,
     ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result = sqlx::query(
+        let result = crate::list_write::query(
             "UPDATE product_creation_jobs SET status = 'cleanup_ambiguous', last_error = ?1,
                 deletion_requested_at_unix_micros = NULL,
                 cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL,
@@ -4073,10 +4085,21 @@ impl Database {
         let result = sqlx::query(
             "UPDATE product_creation_resource_reservations SET status = 'released', updated_at_unix_micros = ?1
              WHERE id = ?2 AND request_id = ?3 AND generation = ?4 AND status = ?5
-               AND repository_identity = ?6 AND resource_identity = ?7 AND ownership_token = ?8
+               AND repository_identity = ?6 AND resource_identity = ?7 AND ownership_token IS ?8
                AND EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a
+                   JOIN product_creation_cleanup_evidence e ON e.reservation_id = a.reservation_id
+                   LEFT JOIN product_creation_source_identities s ON s.request_id = a.request_id
+                   LEFT JOIN product_creation_worktree_identities t ON t.reservation_id = a.reservation_id
                    WHERE a.reservation_id = ?2 AND a.request_id = ?3 AND a.generation = ?4
-                     AND a.worker_id = ?9 AND a.claim_token = ?10 AND a.effect_token = ?11)",
+                     AND a.worker_id = ?9 AND a.claim_token = ?10 AND a.effect_token = ?11
+                     AND a.resource_identity = product_creation_resource_reservations.resource_identity
+                     AND e.repository_identity = product_creation_resource_reservations.repository_identity
+                     AND e.resource_identity = product_creation_resource_reservations.resource_identity
+                     AND e.ownership_token IS product_creation_resource_reservations.ownership_token
+                     AND e.source_root IS s.source_root AND e.source_checkout IS s.checkout_identity
+                     AND e.source_git_dir IS s.git_dir_identity AND e.source_common_dir IS s.common_dir_identity
+                     AND e.target_checkout IS t.checkout_identity AND e.target_git_dir IS t.git_dir_identity
+                     AND e.target_common_dir IS t.common_dir_identity)",
         )
         .bind(self.product_creation_fence_now()).bind(&reservation.id).bind(&cleanup.job.request_id)
         .bind(cleanup.claim.generation).bind(&reservation.status).bind(&reservation.repository_identity)

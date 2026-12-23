@@ -4152,14 +4152,27 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn cleanup_fences_stale_claim_and_missing_source_without_releasing_owned_worktree() {
+        assert_cleanup_fences_unproven_ownership(false).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_fences_mismatched_reservation_without_releasing_owned_worktree() {
+        assert_cleanup_fences_unproven_ownership(true).await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn assert_cleanup_fences_unproven_ownership(mismatch: bool) {
         let (_directory, repo) = initialized_product_repository();
         let db = Database::open_in_memory().await.unwrap();
         let home = tempfile::tempdir().unwrap();
         let manager = test_runtime_manager(db.clone(), home.path());
         let claimed = accept_and_claim_product_at(&db, "cleanup-source", &repo).await;
-        let path = home.path().join("owned-checkout");
+        let path = deterministic_worktree_path(
+            repo.to_str().unwrap(),
+            claimed.job.product_conversation_id.as_str(),
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         crate::git_ops::run_git(
             &repo,
             &[
@@ -4193,6 +4206,14 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap());
+        assert!(db
+            .record_product_creation_worktree_identity(
+                "cleanup-source:worktree",
+                &claimed.claim,
+                &phoenix_db::project_root_observation::checkout_identity(&path).unwrap(),
+            )
+            .await
+            .unwrap());
         sqlx::query("UPDATE product_creation_jobs SET pin_exact_checkout_oid = 'abc123', pin_logical_base = 'main', pin_freshness = 'fresh' WHERE request_id = 'cleanup-source'")
             .execute(db.pool()).await.unwrap();
         assert!(db
@@ -4216,21 +4237,15 @@ mod product_creation_delivery_replay_tests {
                 .await
                 .unwrap()
         );
-        let mut replaced = cleanup.reservations[0].clone();
-        replaced.ownership_token = Some("different-owner".into());
+        let mut reservation = cleanup.reservations[0].clone();
+        if mismatch {
+            reservation.ownership_token = Some("different-owner".into());
+        }
         assert!(
-            !reconcile_product_creation_reservation(&manager, &cleanup, &replaced)
+            !reconcile_product_creation_reservation(&manager, &cleanup, &reservation)
                 .await
                 .unwrap()
         );
-        assert!(path.exists());
-        assert!(!reconcile_product_creation_reservation(
-            &manager,
-            &cleanup,
-            &cleanup.reservations[0]
-        )
-        .await
-        .unwrap());
         assert!(path.exists());
         let reservations = db
             .get_product_creation_resource_reservations("cleanup-source")
@@ -4244,7 +4259,13 @@ mod product_creation_delivery_replay_tests {
             .unwrap()
             .unwrap();
         assert_eq!(job.status, "cleanup_ambiguous");
-        assert!(job.last_error.unwrap().contains("source identity"));
+        let error = job.last_error.unwrap();
+        let expected = if mismatch {
+            "admission rejected"
+        } else {
+            "source identity"
+        };
+        assert!(error.contains(expected), "{error}");
     }
 
     #[tokio::test]
@@ -4377,7 +4398,10 @@ mod product_creation_delivery_replay_tests {
                     "do not delete"
                 );
                 if scenario == 4 {
-                    assert!(path.exists());
+                    let relocated = repo
+                        .with_extension("original")
+                        .join(path.strip_prefix(&repo).unwrap());
+                    assert!(relocated.exists());
                 }
                 let job = db
                     .get_product_creation_job("owned-cleanup")
@@ -4397,7 +4421,7 @@ mod product_creation_delivery_replay_tests {
                     .fetch_one(db.pool())
                     .await
                     .unwrap();
-                assert_eq!(admitted, if scenario == 6 { 0 } else { 1 });
+                assert_eq!(admitted, i64::from(scenario != 6));
                 assert!(job
                     .last_error
                     .as_deref()
@@ -4431,6 +4455,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn admitted_creation_cleanup_blocks_reclaim_and_settles_after_expiry() {
         let (_directory, repo) = initialized_product_repository();
         let db = Database::open_in_memory().await.unwrap();
@@ -4471,6 +4496,10 @@ mod product_creation_delivery_replay_tests {
             .unwrap()
             .unwrap();
         let reservation = &cleanup.reservations[0];
+        sqlx::query("INSERT INTO product_creation_source_identities (request_id, source_root, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, 'original', 'original', 'original', 'original')")
+            .bind(&cleanup.job.request_id).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_worktree_identities (reservation_id, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, 'original', 'original', 'original')")
+            .bind(&reservation.id).execute(db.pool()).await.unwrap();
         assert!(db
             .admit_product_creation_cleanup_effect(&cleanup, reservation, "effect")
             .await
@@ -4499,6 +4528,32 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap()
             .is_none());
+        sqlx::query("UPDATE product_creation_resource_reservations SET ownership_token = 'replacement' WHERE id = ?1")
+            .bind(&reservation.id).execute(db.pool()).await.unwrap();
+        let mut altered = reservation.clone();
+        altered.ownership_token = Some("replacement".to_string());
+        assert!(!db
+            .settle_product_creation_cleanup_effect(&cleanup, &altered, "effect")
+            .await
+            .unwrap());
+        sqlx::query("UPDATE product_creation_resource_reservations SET ownership_token = 'owner' WHERE id = ?1")
+            .bind(&reservation.id).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT OR REPLACE INTO product_creation_source_identities (request_id, source_root, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, 'original', 'new', 'original', 'original')")
+            .bind(&cleanup.job.request_id).execute(db.pool()).await.unwrap();
+        assert!(!db
+            .settle_product_creation_cleanup_effect(&cleanup, reservation, "effect")
+            .await
+            .unwrap());
+        sqlx::query("INSERT OR REPLACE INTO product_creation_source_identities (request_id, source_root, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, 'original', 'original', 'original', 'original')")
+            .bind(&cleanup.job.request_id).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT OR REPLACE INTO product_creation_worktree_identities (reservation_id, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, 'new', 'original', 'original')")
+            .bind(&reservation.id).execute(db.pool()).await.unwrap();
+        assert!(!db
+            .settle_product_creation_cleanup_effect(&cleanup, reservation, "effect")
+            .await
+            .unwrap());
+        sqlx::query("INSERT OR REPLACE INTO product_creation_worktree_identities (reservation_id, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, 'original', 'original', 'original')")
+            .bind(&reservation.id).execute(db.pool()).await.unwrap();
         assert!(!db
             .settle_product_creation_cleanup_effect(&cleanup, reservation, "wrong-effect")
             .await
@@ -4521,6 +4576,48 @@ mod product_creation_delivery_replay_tests {
                 .status,
             "released"
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_settlement_matches_null_owner_without_proving_custody() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let claimed = accept_and_claim_product_at(&db, "null-owner", &repo).await;
+        assert!(db
+            .reserve_product_creation_resource(
+                "null-owner:worktree",
+                "null-owner",
+                &claimed.claim,
+                repo.to_str().unwrap(),
+                "/tmp/null-owner",
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .cancel_product_creation("null-owner", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "worker",
+                "token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let reservation = &cleanup.reservations[0];
+        assert!(reservation.ownership_token.is_none());
+        assert!(db
+            .admit_product_creation_cleanup_effect(&cleanup, reservation, "effect")
+            .await
+            .unwrap());
+        assert!(db
+            .settle_product_creation_cleanup_effect(&cleanup, reservation, "effect")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -4768,7 +4865,7 @@ mod product_creation_delivery_replay_tests {
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
         assert_eq!(
             phoenix_db::run_pending_migrations(db.pool()).await.unwrap(),
-            2
+            3
         );
         let environment =
             phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(home.path());
@@ -5289,6 +5386,15 @@ mod product_creation_delivery_replay_tests {
 
     #[tokio::test]
     async fn replay_rejects_replaced_recorded_worktree() {
+        assert_replay_rejects_unproven_worktree(true).await;
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_worktree_without_recorded_identity() {
+        assert_replay_rejects_unproven_worktree(false).await;
+    }
+
+    async fn assert_replay_rejects_unproven_worktree(replace: bool) {
         let (_directory, repo) = initialized_product_repository();
         let db = Database::open_in_memory().await.unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -5329,29 +5435,35 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap());
-        assert!(db
-            .record_product_creation_worktree_identity(
-                "replaced-worktree:worktree",
-                &claimed.claim,
-                &phoenix_db::project_root_observation::checkout_identity(&path).unwrap(),
-            )
-            .await
-            .unwrap());
-        let gitfile = std::fs::read(path.join(".git")).unwrap();
         let original = path.with_extension("original");
-        std::fs::rename(&path, &original).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join(".git"), gitfile).unwrap();
+        if replace {
+            assert!(db
+                .record_product_creation_worktree_identity(
+                    "replaced-worktree:worktree",
+                    &claimed.claim,
+                    &phoenix_db::project_root_observation::checkout_identity(&path).unwrap(),
+                )
+                .await
+                .unwrap());
+            let gitfile = std::fs::read(path.join(".git")).unwrap();
+            std::fs::rename(&path, &original).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join(".git"), gitfile).unwrap();
+        }
         std::fs::write(path.join("foreign-data"), "preserve").unwrap();
         let error = process_claimed_product_creation(&manager, &claimed)
             .await
             .unwrap_err();
-        assert!(
-            error.contains("worktree identity requires manual recovery"),
-            "{error}"
-        );
+        let expected = if replace {
+            "worktree identity requires manual recovery"
+        } else {
+            "existing worktree lacked recorded identity"
+        };
+        assert!(error.contains(expected), "{error}");
         assert!(path.join("foreign-data").exists());
-        assert!(original.exists());
+        if replace {
+            assert!(original.exists());
+        }
         assert!(db
             .get_product_creation_job("replaced-worktree")
             .await
