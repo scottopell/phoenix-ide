@@ -1742,7 +1742,6 @@ async fn edit_published_member_owned(
     let cwd = std::path::Path::new(&cwd);
     let (link_name, other_name) = match edit {
         FixtureEdit::Managed => ("0-managed", "1-shared"),
-        #[cfg(target_os = "linux")]
         FixtureEdit::Shared => ("1-shared", "0-managed"),
     };
     let link = cwd.join(link_name);
