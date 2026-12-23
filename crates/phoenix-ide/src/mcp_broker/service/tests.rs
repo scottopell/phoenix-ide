@@ -2110,9 +2110,36 @@ mod renewal {
         assert_error(&reply, "unavailable", "not_sent");
         assert!(matches!(
             f.db.mcp_broker_grant(SLOT).await.unwrap(),
-            phoenix_db::McpBrokerGrantState::RotationPending(_)
+            phoenix_db::McpBrokerGrantState::Available(saved) if saved.kind == phoenix_db::McpBrokerBearerKind::Renewed
         ));
         assert_installed_predecessor_retired(&run).await;
+        assert_error(&f.discover().await, "unavailable", "not_sent");
+        run.assert_exchanges(1);
+        run.close().await;
+    }
+
+    async fn fresh_broker_reads_cannot_repin_a_changed_registration(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        let args = calendar_args(None);
+        assert_data(&f.call(&discovery, CALENDAR, &args).await, &page(1));
+        f.upstream.take_requests();
+        let row = run.store.token(SLOT).await.unwrap().unwrap();
+        let issuer = &row.token.refresh_target.as_ref().unwrap().issuer;
+        let mut registration = run.store.registration(issuer).await.unwrap().unwrap();
+        registration.redirect_uri = Some("https://127.0.0.1/other-registration".into());
+        run.store.upsert_registration(&registration).await.unwrap();
+        assert!(run.store.token(SLOT).await.unwrap().unwrap() == row);
+        assert_error(&f.discover().await, "denied", "not_sent");
+        assert_error(
+            &f.call(&discovery, CALENDAR, &args).await,
+            "denied",
+            "not_sent",
+        );
+        f.upstream.assert_no_requests();
         run.assert_exchanges(1);
         run.close().await;
     }
@@ -2280,6 +2307,7 @@ mod renewal {
             live_binding_change_after_eligibility_refuses_before_dispatch(home).await;
             saved_rotation_is_invisible_while_its_acceptance_is_held(home).await;
             native_edit_during_publication_cannot_authorize_fresh_reads(home).await;
+            fresh_broker_reads_cannot_repin_a_changed_registration(home).await;
             delayed_ordinary_401_cannot_refresh_or_replay_after_rotation(home).await;
             changed_scopes_and_legacy_refuse(home).await;
             malformed_returned_scopes_fail_closed(home).await;

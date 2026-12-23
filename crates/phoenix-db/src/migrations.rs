@@ -1256,7 +1256,12 @@ const MIGRATIONS: &[Migration] = &[
         version: 232,
         name: "mcp_broker_rotation_state",
         sql: "ALTER TABLE mcp_oauth_tokens ADD COLUMN broker_rotation_state INTEGER NOT NULL
-              DEFAULT 0 CHECK (broker_rotation_state IN (0, 1, 2));",
+              DEFAULT 0 CHECK (broker_rotation_state IN (0, 1, 2));
+              ALTER TABLE mcp_oauth_tokens ADD COLUMN broker_accepted_registration BLOB CHECK (
+                  (broker_rotation_state = 2 AND typeof(broker_accepted_registration) = 'blob'
+                      AND length(broker_accepted_registration) = 32)
+                  OR (broker_rotation_state != 2 AND broker_accepted_registration IS NULL)
+              );",
     },
 ];
 

@@ -46,6 +46,8 @@ from before reconciliation supplies no recovery or replay authority under the ne
 as pending for broker use, then publish conditionally after installation; a process restart cannot
 expose a rotation that never passed acceptance. Preserve bearer-specific rejection during temporary
 suspension without treating it as a terminal absence of credentials.
+The durable acceptance records a private identity for the exact OAuth registration. Later broker
+reads of that rotation must match it and the live serving connection, even on a fresh request.
 
 ## Consequences
 

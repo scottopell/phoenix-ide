@@ -347,20 +347,6 @@ impl OAuthStore for DbOAuthStore {
         Ok(accepted)
     }
 
-    async fn withhold_broker_rotation(
-        &self,
-        current: &OAuthTokenRecord,
-        registration: &OAuthRegistrationRecord,
-    ) -> Result<(), String> {
-        self.db
-            .withhold_mcp_broker_rotation(
-                current.grant_id,
-                &token_write(&current.token),
-                &registration_row(registration),
-            )
-            .await
-            .map_err(|_| "broker rotation could not be withheld".into())
-    }
     async fn approved_broker_rotation_current(
         &self,
         current: &OAuthTokenRecord,

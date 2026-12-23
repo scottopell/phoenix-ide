@@ -448,16 +448,12 @@ impl McpClientManager {
                         {
                             return Ok(false);
                         }
-                        if latest.is_expired()
-                            || stop.is_cancelled()
-                            || !manager.current_broker_config(&binding)
-                        {
-                            store
-                                .withhold_broker_rotation(&latest, &binding.registration)
-                                .await?;
-                            return Ok(false);
-                        }
-                        Ok(true)
+                        // The exact durable CAS is acceptance, not a tentative publication.
+                        // A later change can still retire this actor; subsequent reads must
+                        // prove the saved registration and a live installation independently.
+                        Ok(!latest.is_expired()
+                            && !stop.is_cancelled()
+                            && manager.current_broker_config(&binding))
                     }),
                 }
             }

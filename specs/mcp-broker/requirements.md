@@ -276,8 +276,10 @@ registration. A read overlapping the save, including one that sees the new expir
 an unpublished bearer. An unaccepted rotation SHALL remain unavailable to broker consumers even
 across restart until a valid owner-managed grant replacement or ordinary refresh supersedes it.
 Owner inspection and `check` SHALL NOT wait for this publication. A new acquisition using an
-accepted broker rotation SHALL still prove the exact current ready native connection before sending;
-an updated expiry alone is not sufficient authority.
+accepted broker rotation SHALL still prove the exact current ready native connection and the
+registration pinned at durable acceptance before sending. An updated expiry or a currently matching
+client ID alone is not sufficient authority. If the live connection changes after acceptance, the
+stored receipt does not keep that connection eligible.
 
 Before opening a broker session, THE SYSTEM SHALL re-read the saved grant and recheck approval,
 exact grant ID, resource, configured endpoint and complete scopes. The accepted slot binding,
