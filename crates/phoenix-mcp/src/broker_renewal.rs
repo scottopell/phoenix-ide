@@ -383,10 +383,34 @@ impl McpClientManager {
                 .commit_broker_rotation(&binding, &saved, refresh, &stop)
                 .await
         });
-        verified.connection.epoch = actor
+        let epoch = actor
             .handle
             .reconcile_broker_rotation(actor.epoch, verified.pin.grant_id, commit)
-            .await?;
+            .await;
+        if epoch.is_err() {
+            let retirement = self
+                .oauth
+                .unpersisted_refresh_tokens
+                .lock()
+                .unwrap()
+                .get(&verified.pin.slot)
+                .filter(|pending| {
+                    pending.predecessor == verified.pin.grant_id
+                        && pending.token.refresh_token.is_none()
+                })
+                .cloned();
+            if let Some(retirement) = retirement {
+                let _ = self
+                    .oauth
+                    .settle_refreshed_token(
+                        retirement,
+                        None,
+                        oauth::BrokerRotationSettlement::BrokerHandoff,
+                    )
+                    .await;
+            }
+        }
+        verified.connection.epoch = epoch?;
         Ok(verified)
     }
 
@@ -398,6 +422,22 @@ impl McpClientManager {
         stop: &CancellationToken,
     ) -> BrokerReconciliation {
         use BrokerReconciliation::{Install, Preserve, Retire};
+        if refresh.token.refresh_token.is_none() {
+            // This only removes the exact spent refresh credential. It cannot
+            // grant access, so even disablement or removal intent must not defer it.
+            return match self
+                .oauth
+                .settle_refreshed_token(
+                    refresh,
+                    None,
+                    oauth::BrokerRotationSettlement::BrokerHandoff,
+                )
+                .await
+            {
+                Ok(_) => Retire(ReauthRequired),
+                Err(_) => self.uncommitted_broker_rotation(saved, Unavailable).await,
+            };
+        }
         let current = match self
             .broker_renewal_record(&verified.pin, &verified.connection)
             .await

@@ -4671,6 +4671,45 @@ impl Database {
         .await
     }
 
+    /// Clear a spent refresh credential without enabling the slot or publishing an access bearer.
+    /// A different predecessor, even with the same grant ID, is not affected.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot compare and update the exact predecessor.
+    pub async fn retire_mcp_broker_refresh(
+        &self,
+        grant: McpOAuthGrantId,
+        previous: &McpOAuthTokenWrite,
+        raw_scopes: &str,
+    ) -> DbResult<bool> {
+        let Some(target) = previous.refresh_target.as_ref() else {
+            return Ok(false);
+        };
+        Ok(sqlx::query(
+            "UPDATE mcp_oauth_tokens SET refresh_token = NULL
+            WHERE server_name = ?1 AND grant_id = ?2 AND resource_uri = ?3
+                AND loopback_registration_id IS ?4 AND gmail_desktop_binding IS NULL
+                AND scopes = ?5 AND access_token = ?6 AND refresh_token = ?7 AND expires_at = ?8
+                AND refresh_issuer = ?9 AND refresh_endpoint = ?10 AND refresh_client_id = ?11
+                AND broker_rotation_state IN (0, 2)",
+        )
+        .bind(&previous.server_name)
+        .bind(grant.as_bytes().as_slice())
+        .bind(&previous.resource_uri)
+        .bind(previous.loopback_registration_id)
+        .bind(raw_scopes)
+        .bind(&previous.access_token)
+        .bind(&previous.refresh_token)
+        .bind(previous.expires_at)
+        .bind(&target.issuer)
+        .bind(&target.token_endpoint)
+        .bind(&target.client_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
     /// Persist a retained broker rotation through ordinary manager recovery, or stage it for broker acceptance.
     ///
     /// # Errors

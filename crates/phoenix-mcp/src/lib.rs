@@ -2017,20 +2017,28 @@ impl OAuthRuntime {
             ));
         }
         let store = self.store();
-        let saved = if let Some(proof) = &refresh.broker {
-            store
-                .refresh_broker_grant(
-                    &proof.saved,
-                    &proof.scope_text,
-                    &proof.registration,
-                    &refresh.token,
-                    settlement,
-                )
-                .await
-        } else {
-            store
-                .refresh_token(refresh.predecessor, &refresh.token)
-                .await
+        let saved = match (&refresh.broker, &refresh.token.refresh_token) {
+            (Some(proof), None) => {
+                store
+                    .retire_broker_refresh(&proof.saved, &proof.scope_text)
+                    .await
+            }
+            (Some(proof), Some(_)) => {
+                store
+                    .refresh_broker_grant(
+                        &proof.saved,
+                        &proof.scope_text,
+                        &proof.registration,
+                        &refresh.token,
+                        settlement,
+                    )
+                    .await
+            }
+            (None, _) => {
+                store
+                    .refresh_token(refresh.predecessor, &refresh.token)
+                    .await
+            }
         }
         .map_err(|error| RefreshFailure::Transient(error, Duration::ZERO))?;
         self.unpersisted_refresh_tokens

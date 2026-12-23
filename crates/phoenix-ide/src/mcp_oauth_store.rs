@@ -326,6 +326,17 @@ impl OAuthStore for DbOAuthStore {
         Ok(staged)
     }
 
+    async fn retire_broker_refresh(
+        &self,
+        previous: &OAuthTokenRecord,
+        raw_scopes: &str,
+    ) -> Result<bool, String> {
+        self.db
+            .retire_mcp_broker_refresh(previous.grant_id, &token_write(&previous.token), raw_scopes)
+            .await
+            .map_err(|_| "broker refresh credential could not be retired".into())
+    }
+
     async fn broker_predecessor_current(
         &self,
         current: &OAuthTokenRecord,

@@ -1780,6 +1780,87 @@ mod renewal {
         run.close().await;
     }
 
+    async fn disable_after_malformed_exchange_keeps_spent_token_retired_across_restart(
+        home: &Path,
+    ) {
+        let temp = tempfile::tempdir_in(home).unwrap();
+        let path = temp.path().join("spent-refresh.sqlite");
+        let path = path.to_str().unwrap();
+        let db = Database::open_migrated_for_test(path).await.unwrap();
+        let run = RenewalFixture::start_with_database(home, true, None, None, None, db).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let (hold, admitted, release) = hold_response();
+        run.arm_exchange(TokenExchange {
+            status: StatusCode::OK,
+            response: json!({"access_token":42}),
+            hold: Some(hold),
+        });
+        let disable = async {
+            exchange_started(admitted).await;
+            run.manager
+                .set_server_enabled(SLOT, false, f.db.disable_mcp_server(SLOT))
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+        };
+        let args = calendar_args(None);
+        let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), disable);
+        assert_error(&reply, "denied", "not_sent");
+        run.assert_exchanges(1);
+        assert_installed_predecessor_retired(&run).await;
+        let RenewalFixture {
+            mut fixture,
+            manager,
+            store,
+            grant,
+            socket,
+        } = run;
+        socket.close().await;
+        manager.shutdown().await;
+        drop(manager);
+        drop(store);
+        fixture.db.pool().close().await;
+        fixture.db = Database::open_migrated_for_test(path).await.unwrap();
+        let store = Arc::new(DbOAuthStore::new(fixture.db.clone()));
+        let manager = native_manager(home, &store);
+        manager
+            .set_server_enabled(SLOT, true, fixture.db.enable_mcp_server(SLOT))
+            .await
+            .unwrap();
+        let saved = store.token(SLOT).await.unwrap().unwrap();
+        assert_eq!(saved.grant_id, grant);
+        assert!(saved.is_expired() && saved.token.refresh_token.is_none());
+        let socket = fixture.start_socket_with_service(
+            grant,
+            SocketPolicy::default(),
+            None,
+            Some(manager.clone()),
+        );
+        fixture
+            .assert_check_error(&discovery, CALENDAR, "reauth_required")
+            .await;
+        assert_error(
+            &fixture.call(&discovery, CALENDAR, &args).await,
+            "unavailable",
+            "not_sent",
+        );
+        fixture.upstream.assert_no_requests();
+        assert_eq!(
+            fixture
+                .upstream
+                .transcript
+                .token_forms
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        socket.close().await;
+        manager.shutdown().await;
+    }
+
     async fn refresh_failure_does_not_fall_back(home: &Path) {
         for (status, error, code) in [
             (StatusCode::BAD_REQUEST, "invalid_grant", "reauth_required"),
@@ -2656,6 +2737,7 @@ mod renewal {
             malformed_returned_scopes_fail_closed(home).await;
             unusable_returned_bearer_preserves_rotation(home).await;
             malformed_success_without_replacement_retires_the_predecessor(home).await;
+            disable_after_malformed_exchange_keeps_spent_token_retired_across_restart(home).await;
             refresh_failure_does_not_fall_back(home).await;
             replacement_during_refresh_refuses(home).await;
             registration_change_during_exchange_refuses(home).await;

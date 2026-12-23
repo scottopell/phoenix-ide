@@ -264,7 +264,8 @@ The manager SHALL recheck the binding under the existing slot mutation fence imm
 exchange, serializing admission with disablement under the slot's availability fence. A successful
 exchange with a definite replacement refresh token but an unusable access bearer SHALL settle the
 rotation without making it broker-readable. If a successful reply cannot prove refresh credential
-continuity, THE SYSTEM SHALL NOT re-exchange the possibly consumed predecessor. Concurrent eligible requests SHALL join an in-flight renewal or re-read a completed
+continuity, THE SYSTEM SHALL retire only the exact possibly consumed predecessor refresh credential
+without publishing a bearer, even if the slot became disabled or is pending removal. Concurrent eligible requests SHALL join an in-flight renewal or re-read a completed
 same-grant renewal instead of exchanging the same rotating refresh token twice. A later waiter
 SHALL NOT revive expired unsent work. It may join an already admitted exact renewal even after the
 original waiter expires. THE SYSTEM SHALL

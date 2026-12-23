@@ -161,6 +161,13 @@ pub trait OAuthStore: Send + Sync {
     ) -> Result<bool, String> {
         Err("Broker renewal is unsupported by this store".into())
     }
+    async fn retire_broker_refresh(
+        &self,
+        _previous: &OAuthTokenRecord,
+        _raw_scopes: &str,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
     async fn broker_predecessor_current(
         &self,
         _current: &OAuthTokenRecord,
