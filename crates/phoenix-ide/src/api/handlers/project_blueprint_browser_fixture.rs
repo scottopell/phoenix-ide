@@ -6870,8 +6870,13 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let source = root.join("source");
     let shared = root.join("shared");
-    let parent = root.join("compositions");
+    let developer = root.join("Developer");
+    let parent = developer.join("Phoenix");
     std::fs::create_dir(&shared).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&developer)
+        .unwrap();
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&parent)
@@ -6951,6 +6956,62 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     )
     .await
     .unwrap();
+    let rejected_request = uuid::Uuid::new_v4().to_string();
+    let (status, _) = accept_member(
+        State(state.clone()),
+        Path(project.clone()),
+        Json(MemberInput {
+            request_id: rejected_request.clone(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+            objective: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    db.qualification_enable_worker_project(&rejected_request);
+    let rejected = db
+        .claim_next_product_creation(
+            "foreign-fixture",
+            "foreign-token",
+            chrono::Utc::now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rejected.job.request_id, rejected_request);
+    let foreign = parent.join(&rejected.job.product_conversation_id);
+    std::fs::create_dir(&foreign).unwrap();
+    std::fs::write(foreign.join("sentinel"), "foreign").unwrap();
+    assert!(db
+        .prepare_parent_first_project_directory(&rejected_request, &rejected.claim)
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(foreign.join("sentinel")).unwrap(),
+        "foreign"
+    );
+    let evidence: (Option<String>,) = sqlx::query_as(
+        "SELECT directory_identity FROM project_parent_first_preparations WHERE request_id=?1",
+    )
+    .bind(&rejected_request)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(evidence.0.is_none());
+    let retained_foreign = parent.join("retained-foreign-fixture");
+    std::fs::rename(&foreign, &retained_foreign).unwrap();
+    assert!(db
+        .prepare_parent_first_project_directory(&rejected_request, &rejected.claim)
+        .await
+        .is_err());
+    assert!(!foreign.exists());
+    assert_eq!(
+        std::fs::read_to_string(retained_foreign.join("sentinel")).unwrap(),
+        "foreign"
+    );
+
     let (status, _) = accept_member(
         State(state.clone()),
         Path(project.clone()),
@@ -6995,7 +7056,12 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     assert_eq!(reservations.len(), 1);
     assert_eq!(reservations[0].status, "present");
     let checkout = std::path::PathBuf::from(&reservations[0].resource_identity);
-    assert!(checkout.starts_with(root.join("Developer/Phoenix")));
+    let workspace = checkout.parent().unwrap();
+    assert_eq!(workspace.parent().unwrap(), root.join("Developer/Phoenix"));
+    assert_eq!(checkout.file_name().unwrap(), "0-managed");
+    let checkout_metadata = std::fs::symlink_metadata(&checkout).unwrap();
+    assert!(checkout_metadata.file_type().is_dir());
+    assert!(!checkout_metadata.file_type().is_symlink());
     assert_ne!(
         std::fs::canonicalize(&checkout).unwrap(),
         std::fs::canonicalize(&source).unwrap()
@@ -7038,6 +7104,17 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     let id = job.published_conversation_id.unwrap();
     let conversation = db.get_conversation(&id).await.unwrap();
     assert!(!conversation.archived);
+    assert_eq!(std::path::Path::new(&conversation.cwd), workspace);
+    assert_eq!(
+        workspace.file_name().unwrap(),
+        conversation.product_conversation_id.as_str()
+    );
+    let shared_exposure = workspace.join("1-shared");
+    assert!(std::fs::symlink_metadata(&shared_exposure)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read_link(&shared_exposure).unwrap(), shared);
     assert_eq!(
         std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join("0-managed")).unwrap(),
         checkout
@@ -7176,6 +7253,28 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .unwrap()
             .with_qualification_composition_parent(&parent)
             .unwrap();
+    let displaced_checkout = workspace.join("displaced-checkout");
+    std::fs::rename(&checkout, &displaced_checkout).unwrap();
+    std::fs::create_dir(&checkout).unwrap();
+    assert!(reopened_db
+        .verify_project_workspace_for_reopen(&request)
+        .await
+        .is_err());
+    std::fs::remove_dir(&checkout).unwrap();
+    std::fs::rename(&displaced_checkout, &checkout).unwrap();
+    let displaced_link = workspace.join("displaced-shared");
+    std::fs::rename(&shared_exposure, &displaced_link).unwrap();
+    std::os::unix::fs::symlink(&shared, &shared_exposure).unwrap();
+    assert!(reopened_db
+        .verify_project_workspace_for_reopen(&request)
+        .await
+        .is_err());
+    std::fs::remove_file(&shared_exposure).unwrap();
+    std::fs::rename(&displaced_link, &shared_exposure).unwrap();
+    reopened_db
+        .verify_project_workspace_for_reopen(&request)
+        .await
+        .unwrap();
     let reopen_gate = std::sync::Arc::new(QualificationGate::default());
     let reopened_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),

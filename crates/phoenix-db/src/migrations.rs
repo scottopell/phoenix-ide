@@ -1252,6 +1252,11 @@ const MIGRATIONS: &[Migration] = &[
         WHEN OLD.cleanup_effect_token IS NOT NULL
         BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;",
     },
+    Migration {
+        version: 232,
+        name: "project_parent_first",
+        sql: include_str!("migrations/project_parent_first.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17841,6 +17846,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (232, "project_parent_first"),
         (231, "legacy_creation_cleanup_admission"),
         (230, "product_creation_custody_epoch"),
         (229, "product_creation_cleanup_evidence"),

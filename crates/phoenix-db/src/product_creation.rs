@@ -2277,6 +2277,15 @@ impl Database {
                 "invalid Project root start".into(),
             ));
         }
+        if input_custody::ReservationSnapshot::read(&mut tx)
+            .await?
+            .parent_first_target_conflicts(request_id, std::path::Path::new(path))
+            .map_err(DbError::Serialization)?
+        {
+            return Err(DbError::Serialization(
+                "Project destination conflicts with parent-first workspace custody".into(),
+            ));
+        }
         let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions WHERE resource_identity = ?1) OR EXISTS(SELECT 1 FROM project_unowned_preparations WHERE destination = ?1 OR request_id = ?2)")
             .bind(path).bind(request_id).fetch_one(&mut *tx).await?;
         if occupied {
@@ -3078,6 +3087,9 @@ impl Database {
                    AND ((?7 = 0 AND EXISTS (SELECT 1 FROM project_workspace_preparations p
                        WHERE p.request_id = ?1 AND p.destination = ?3
                          AND p.generation = ?4 AND p.worker_id = ?5 AND p.claim_token = ?6))
+                     OR (?7 = 0 AND EXISTS (SELECT 1 FROM project_parent_first_preparations p
+                       WHERE p.request_id=?1 AND p.destination=?3 AND p.generation=?4 AND p.worker_id=?5 AND p.claim_token=?6
+                         AND p.directory_identity IS NOT NULL AND p.shared_link_identity IS NOT NULL))
                      OR (?7 = 1 AND EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id=?1 AND u.destination=?3
                        AND u.generation=?4 AND u.worker_id=?5 AND u.claim_token=?6
                        AND u.directory_identity IS NOT NULL AND u.checkout_link_identity IS NOT NULL AND u.shared_link_identity IS NOT NULL)))",
@@ -3716,6 +3728,16 @@ impl Database {
         resource_identity: &str,
         now: DateTime<Utc>,
     ) -> DbResult<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if input_custody::ReservationSnapshot::read(&mut tx)
+            .await?
+            .parent_first_target_conflicts(request_id, std::path::Path::new(resource_identity))
+            .map_err(DbError::Serialization)?
+        {
+            return Err(DbError::Serialization(
+                "resource destination conflicts with parent-first workspace custody".into(),
+            ));
+        }
         let inserted = sqlx::query(
             "INSERT INTO product_creation_resource_reservations (
                 id, request_id, generation, repository_identity, resource_identity,
@@ -3749,8 +3771,9 @@ impl Database {
         .bind(datetime_to_unix_micros(now))
         .bind(&claim.worker_id)
         .bind(&claim.token)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(inserted.rows_affected() == 1)
     }
 

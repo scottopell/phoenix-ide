@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod parent_first;
+
 use super::*;
 
 struct VerifiedWorkspace {
@@ -1045,6 +1048,17 @@ impl Database {
         use std::os::unix::fs::MetadataExt;
         if mode != 2 && claim.is_none() {
             return Err(DbError::Serialization("missing claim".into()));
+        }
+        let parent_first: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM project_parent_first_preparations WHERE request_id=?1)",
+        )
+        .bind(request_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if parent_first {
+            return self
+                .verify_parent_first_workspace(request_id, claim, mode)
+                .await;
         }
         {
             let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND git_policy='direct')")
