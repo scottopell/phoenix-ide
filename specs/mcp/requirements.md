@@ -403,8 +403,12 @@ endpoint.
 WHEN sign-in fails at the OAuth callback, THE SYSTEM SHALL report the failure
 stage using fixed diagnostics: malformed redirect, unmatched state, missing or
 mismatched issuer, transport failure, token endpoint rejection, unusable token
-response, grant validation, or persistence. For token endpoint rejections the
-system SHALL report the HTTP status class and MAY classify a bounded error
+response, grant validation, or persistence. For an authorization-error redirect,
+Phoenix SHALL validate the state and issuer before showing a fixed message for
+recognized error codes: refusal, rejected permissions, client registration,
+request settings, required browser interaction, or provider service failure.
+It SHALL use a generic message for unknown codes. For token endpoint rejections,
+Phoenix SHALL report the HTTP status class and MAY classify a bounded error
 response using an allowlist of OAuth error codes and exact known conditions.
 The diagnostic SHALL NOT include callback values, URLs, credentials, or raw
 provider response fields. A failed callback SHALL NOT resolve or alter a
