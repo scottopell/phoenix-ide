@@ -712,7 +712,22 @@ async fn process_claimed_product_creation(
     {
         Ok(published) => published,
         Err(crate::db::DbError::CreationCustodyContended) => {
-            tracing::debug!(request_id = %job.request_id, "publication preflight contended; allowing the claim to expire for retry");
+            match manager
+                .db()
+                .defer_contended_product_creation(
+                    &job.request_id,
+                    &claimed.claim,
+                    product_creation_now(manager),
+                )
+                .await
+            {
+                Ok(deferred) => {
+                    tracing::debug!(request_id = %job.request_id, deferred, "publication preflight contended; yielding for retry")
+                }
+                Err(error) => {
+                    tracing::warn!(request_id = %job.request_id, %error, "could not defer contended publication; preserving claim for expiry")
+                }
+            }
             return Ok(());
         }
         Err(error) => return Err(error.to_string()),
@@ -3597,6 +3612,62 @@ mod product_creation_delivery_replay_tests {
         .await
         .unwrap()
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn contended_publication_deferral_yields_queue_and_preserves_reservation() {
+        let db = Database::open_in_memory().await.unwrap();
+        let first = accept_and_claim_product_at(&db, "contended", Path::new("/tmp")).await;
+        let now = phoenix_time::utc_now();
+        assert!(db
+            .reserve_product_creation_resource(
+                "contended:worktree",
+                "contended",
+                &first.claim,
+                "/tmp",
+                "/tmp/contended-worktree",
+                now,
+            )
+            .await
+            .unwrap());
+        db.accept_product_creation("unrelated", &first.job.intent)
+            .await
+            .unwrap();
+        assert!(db
+            .defer_contended_product_creation("contended", &first.claim, now)
+            .await
+            .unwrap());
+        assert!(!db
+            .defer_contended_product_creation("contended", &first.claim, now)
+            .await
+            .unwrap());
+        let deferred = product_creation_job(&db, "contended").await;
+        assert_eq!(deferred.status, "retry_scheduled");
+        assert_eq!(deferred.attempt_count, first.job.attempt_count);
+        let next = db
+            .claim_next_product_creation("next", "next-token", now, chrono::Duration::seconds(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.job.request_id, "unrelated");
+        let replay = db
+            .claim_product_creation(
+                "contended",
+                "replay",
+                "replay-token",
+                deferred.retry_at.unwrap(),
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(replay.claim.generation > first.claim.generation);
+        let reservations = db
+            .get_product_creation_resource_reservations("contended")
+            .await
+            .unwrap();
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(reservations[0].resource_identity, "/tmp/contended-worktree");
     }
 
     #[tokio::test]

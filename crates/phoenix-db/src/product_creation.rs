@@ -1663,7 +1663,7 @@ impl Database {
             .await
             {
                 Ok(result) => result,
-                Err(error) => return DurableFactEstablished(Err(error.into())),
+                Err(error) => return DurableFactEstablished(Err(error)),
             };
         let decision: DbResult<Option<ProductCreationAcceptOutcome>> = async {
             if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
@@ -2515,6 +2515,36 @@ impl Database {
         .fetch_one(&self.pool)
         .await?;
         Ok(exists == 1)
+    }
+
+    pub async fn defer_contended_product_creation(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        now: DateTime<Utc>,
+    ) -> DbResult<bool> {
+        let updated = crate::list_write::query(
+            "UPDATE product_creation_jobs
+             SET status = 'retry_scheduled', claim_worker_id = NULL, claim_token = NULL,
+                 claim_lease_until_unix_micros = NULL, retry_at_unix_micros = ?4,
+                 updated_at_unix_micros = ?5
+             WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?2
+               AND claim_worker_id = ?3 AND claim_token = ?6
+               AND claim_lease_until_unix_micros > ?5
+               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
+        )
+        .bind(request_id)
+        .bind(claim.generation)
+        .bind(&claim.worker_id)
+        .bind(datetime_to_unix_micros(now + chrono::Duration::seconds(30)))
+        .bind(datetime_to_unix_micros(now))
+        .bind(&claim.token)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
     }
 
     pub async fn schedule_product_creation_retry(
@@ -8070,7 +8100,14 @@ mod product_creation_tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let other = db.clone();
         let task = tokio::spawn(async move {
-            while request_rx.recv().await.is_some() {
+            while phoenix_time::timer::timeout(
+                std::time::Duration::from_secs(60),
+                request_rx.recv(),
+            )
+            .await
+            .expect("contention test request channel must make progress")
+            .is_some()
+            {
                 sqlx::query("UPDATE product_creation_custody_epoch SET reservation_events = reservation_events + 1 WHERE singleton = 1")
                     .execute(other.pool()).await.unwrap();
                 done_tx.send(()).unwrap();
