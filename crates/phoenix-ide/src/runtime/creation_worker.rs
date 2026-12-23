@@ -3971,6 +3971,68 @@ mod product_creation_delivery_replay_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_worker_retains_damaged_checkout_evidence() {
+        for dangling in [false, true] {
+            let (_directory, repo) = initialized_product_repository();
+            let target = repo.join("damaged-checkout");
+            if dangling {
+                std::os::unix::fs::symlink(repo.join("missing"), &target).unwrap();
+            } else {
+                std::fs::write(&target, b"evidence").unwrap();
+            }
+            let db = Database::open_in_memory().await.unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let manager = test_runtime_manager(db.clone(), home.path());
+            db.create_conversation(
+                "legacy-damaged",
+                "legacy-damaged",
+                repo.to_str().unwrap(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let lease = phoenix_time::utc_now() + chrono::Duration::minutes(5);
+            sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, generation, intent_json, accepted_at, created_at, updated_at, cleanup_worker_id, cleanup_token, cleanup_lease_until) VALUES ('legacy', 'legacy-damaged', 'cancelling', 'validate_intent', 1, '{}', 't', 't', 't', 'worker', 'token', ?1)")
+                .bind(lease.to_rfc3339()).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES ('legacy-res', 'legacy', 1, ?1, ?2, 'cleanup_required', 't', 't')")
+                .bind(repo.to_str().unwrap()).bind(target.to_str().unwrap()).execute(db.pool()).await.unwrap();
+            let intent =
+                serde_json::from_value(serde_json::json!({"cwd": repo, "text": "test"})).unwrap();
+            let cleanup = crate::db::CreationCleanupJob {
+                job_id: "legacy".into(),
+                conversation_id: "legacy-damaged".into(),
+                intent,
+                status: "cancelling".into(),
+                generation: 1,
+                worker_id: "worker".into(),
+                token: "token".into(),
+                lease_until: lease,
+                reservations: vec![crate::db::CreationResourceReservation {
+                    id: "legacy-res".into(),
+                    job_id: "legacy".into(),
+                    generation: 1,
+                    repository_identity: repo.to_string_lossy().into_owned(),
+                    resource_identity: target.to_string_lossy().into_owned(),
+                    status: "cleanup_required".into(),
+                }],
+            };
+            assert!(reconcile_creation_cleanup(&manager, &cleanup)
+                .await
+                .is_err());
+            let metadata = std::fs::symlink_metadata(&target).unwrap();
+            assert_eq!(metadata.file_type().is_symlink(), dangling);
+            if !dangling {
+                assert_eq!(std::fs::read(&target).unwrap(), b"evidence");
+            }
+            let status: String = sqlx::query_scalar("SELECT status FROM conversation_creation_resource_reservations WHERE id = 'legacy-res'").fetch_one(db.pool()).await.unwrap();
+            assert_eq!(status, "cleanup_required");
+        }
+    }
+
     fn product_repository_refs(repo: &Path) -> String {
         crate::git_ops::run_git(
             repo,
