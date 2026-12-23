@@ -722,10 +722,10 @@ async fn process_claimed_product_creation(
                 .await
             {
                 Ok(deferred) => {
-                    tracing::debug!(request_id = %job.request_id, deferred, "publication preflight contended; yielding for retry")
+                    tracing::debug!(request_id = %job.request_id, deferred, "publication preflight contended; yielding for retry");
                 }
                 Err(error) => {
-                    tracing::warn!(request_id = %job.request_id, %error, "could not defer contended publication; preserving claim for expiry")
+                    tracing::warn!(request_id = %job.request_id, %error, "could not defer contended publication; preserving claim for expiry");
                 }
             }
             return Ok(());

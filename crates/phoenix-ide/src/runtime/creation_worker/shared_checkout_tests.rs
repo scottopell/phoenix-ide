@@ -36,7 +36,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 struct Fixture {
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     repo: PathBuf,
     /// A subdirectory of the checkout: the conversation must keep exactly this path.
     cwd: PathBuf,
@@ -73,7 +73,7 @@ fn dirty_checkout() -> Fixture {
     std::fs::write(repo.join("debug.log"), "ignored\n").unwrap();
     let cwd = repo.join("pkg/sub");
     Fixture {
-        _directory: directory,
+        directory,
         repo,
         cwd,
     }
@@ -396,7 +396,7 @@ async fn shared_checkout_fails_if_checkout_disappears_after_acceptance() {
         .unwrap()
         .unwrap();
     let git_dir = fixture.repo.join(".git");
-    let moved_git_dir = fixture._directory.path().join("saved-git-dir");
+    let moved_git_dir = fixture.directory.path().join("saved-git-dir");
     std::fs::rename(&git_dir, &moved_git_dir).unwrap();
 
     let error = process_claimed_product_creation(&manager, &claimed)
@@ -745,7 +745,7 @@ async fn unpublished_reservation_fences_real_shared_checkout_and_preserves_repla
         .is_err());
     #[cfg(unix)]
     {
-        let alias = fixture._directory.path().join("alias");
+        let alias = fixture.directory.path().join("alias");
         std::os::unix::fs::symlink(&fixture.repo, &alias).unwrap();
         let aliased = intent(
             &alias.join("pkg/sub"),
