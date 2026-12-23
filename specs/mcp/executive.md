@@ -127,11 +127,18 @@ ID or the consent URL for this ready sign-in. If the provider's authorization
 endpoint already specifies `scope`, Phoenix refuses to open consent and leaves
 the connection alone.
 
-Confirm that you intend to replace the login, then select **Continue to
-provider**. Use the intended account: Phoenix cannot tell whether it is the
-same one. For a loopback callback, open the link from a browser on the computer
-running Phoenix. The row stays connected while you decide. Closing the consent
-tab leaves the attempt to expire. Phoenix does not remove the old login if you
+Select **Prepare sign-in link**. This does not open the provider or sign you in.
+Then select **Continue to** the provider shown on the server’s row.
+Use the intended account: Phoenix cannot tell whether it is the same one. For
+a loopback callback, use a browser on the computer running Phoenix. Connection
+health and sign-in progress are separate: the old connection can keep working
+while the new sign-in is pending. **Check sign-in status** does not open consent
+or start another request. If the provider tab didn’t open, **Reopen** uses the
+same link while it is still current. If this tab has no link, finish in the
+original tab if it still has the link or is already at the provider.
+Otherwise let the request expire (about 25 minutes) and try again when **Sign in
+again** returns. The callback page reports whether authorization completed;
+**Connected** alone does not confirm it. Phoenix does not remove the old login if you
 cancel or if the replacement fails before saving, but the provider can revoke,
 rotate, or supersede the old authorization or session during sign-in. Phoenix
 cannot restore provider-revoked access.

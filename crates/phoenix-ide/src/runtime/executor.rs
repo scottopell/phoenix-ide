@@ -89,6 +89,7 @@ mod concurrent_tools_tests;
 mod continuation;
 mod native_spawn;
 use native_spawn::{NativeSpawnCutoff, NativeSpawnHandoff, NativeSpawnPhase};
+mod identical_tool_loop;
 mod self_goal;
 #[cfg(test)]
 mod self_goal_tests;
@@ -3216,6 +3217,7 @@ where
     /// Task 24684 was originally numbered 24679 in commit history — see
     /// the task file for the rebase-time renumbering note.
     parent_tool_cycle_count: u32,
+    identical_tool_loop_guard: Box<identical_tool_loop::IdenticalToolLoopGuard>,
     active_direct_turn: Option<Box<crate::runtime::traits::ActiveDirectTurn>>,
     pending_direct_turn_terminal: Option<Box<crate::runtime::traits::ActiveDirectTurnTerminal>>,
     direct_turn_terminal_fact: TerminalFactDurability,
@@ -3475,6 +3477,7 @@ where
             grace_turn_granted: false,
             grace_turn_started_at: None,
             parent_tool_cycle_count: 0,
+            identical_tool_loop_guard: Box::default(),
             direct_turn_materialization_aborted: false,
             proposed_direct_turn_state: None,
             proposed_approval_state: None,
@@ -5037,8 +5040,15 @@ where
             }
         }
 
+        let completed_tool_for_loop_guard = self.completed_tool_for_outcome(&outcome);
+
         let result = match reduce_outcome(&self.state, &self.context, outcome, llm_observation) {
             Ok(r) => {
+                self.update_loop_guard_after_transition(
+                    completed_tool_for_loop_guard,
+                    false,
+                    &r.new_state,
+                );
                 if is_llm_outcome {
                     self.pending_provider_replay_update =
                         replay_update.map(|(update, owner_message_id)| {
@@ -5315,6 +5325,7 @@ where
 
         if matches!(event, Event::UserMessage { .. }) {
             self.parent_tool_cycle_count = 0;
+            self.identical_tool_loop_guard.reset();
             self.tracking_observation_pending = true;
         }
 
@@ -5439,6 +5450,16 @@ where
             };
             let authoritative_event =
                 matches!(current_event, Event::AuthoritativeUserMessage { .. });
+            let completed_tool_for_loop_guard = match &current_event {
+                Event::ToolComplete {
+                    tool_use_id,
+                    result,
+                } => self
+                    .executing_tool_by_id(tool_use_id)
+                    .map(|tool| (tool, result.clone())),
+                _ => None,
+            };
+            let tool_round_complete = matches!(current_event, Event::ToolRoundComplete { .. });
             let result = match transition(&self.state, &self.context, current_event) {
                 Ok(r) => r,
                 Err(e) => {
@@ -5461,8 +5482,14 @@ where
 
             if authoritative_event {
                 self.parent_tool_cycle_count = 0;
+                self.identical_tool_loop_guard.reset();
                 self.tracking_observation_pending = true;
             }
+            self.update_loop_guard_after_transition(
+                completed_tool_for_loop_guard,
+                tool_round_complete,
+                &result.new_state,
+            );
             if matches!(
                 terminal_event,
                 Event::LlmError { .. } | Event::ServerOverloaded { .. }
@@ -8383,6 +8410,109 @@ where
         })
     }
 
+    fn executing_tool_by_id(&self, tool_use_id: &str) -> Option<ToolCall> {
+        let ConvState::ToolExecuting {
+            current_tool,
+            remaining_tools,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        std::iter::once(current_tool)
+            .chain(remaining_tools.iter())
+            .find(|tool| tool.id == tool_use_id)
+            .cloned()
+    }
+
+    fn completed_tool_for_outcome(
+        &self,
+        outcome: &EffectOutcome,
+    ) -> Option<(ToolCall, ToolResult)> {
+        match outcome {
+            EffectOutcome::Tool(ToolExecOutcome::Completed(result)) => self
+                .executing_tool_by_id(&result.tool_use_id)
+                .map(|tool| (tool, result.clone())),
+            EffectOutcome::Tool(ToolExecOutcome::Failed { tool_use_id, error }) => self
+                .executing_tool_by_id(tool_use_id)
+                .map(|tool| (tool, ToolResult::error(tool_use_id.clone(), error.clone()))),
+            _ => None,
+        }
+    }
+
+    fn update_loop_guard_after_transition(
+        &mut self,
+        completed_tool: Option<(ToolCall, ToolResult)>,
+        tool_round_complete: bool,
+        new_state: &ConvState,
+    ) {
+        if let Some((tool, tool_result)) = completed_tool {
+            if matches!(
+                self.identical_tool_loop_guard
+                    .observe_completion(&tool, &tool_result),
+                identical_tool_loop::CompletionObservation::Progressed
+            ) {
+                self.identical_tool_loop_guard.clear_pending_halt();
+            }
+        } else if tool_round_complete {
+            self.identical_tool_loop_guard.reset();
+        }
+        if matches!(new_state, ConvState::Idle | ConvState::Error { .. }) {
+            self.identical_tool_loop_guard.reset();
+        }
+    }
+
+    async fn halt_identical_tool_loop(
+        &mut self,
+        tool_name: &str,
+        attempts: u32,
+    ) -> Result<Event, String> {
+        let mut admitted = self.admit_authoritative_effect()?;
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        let text = format!(
+            "Repeated identical tool call loop halted: `{tool_name}` was called {attempts} \
+             consecutive times with identical arguments and unchanged output, ignoring the \
+             previous block error. Send another message to continue."
+        );
+        let content = crate::db::MessageContent::system(text);
+
+        let seq = self.broadcast_tx.next_seq();
+        match self
+            .storage
+            .add_message_with_seq(
+                &msg_id,
+                &self.context.conversation_id,
+                seq,
+                &content,
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(msg) => {
+                let _ = self
+                    .broadcast_tx
+                    .admitted_publication(&mut admitted)
+                    .persisted_message(msg);
+            }
+            Err(e) => {
+                admitted.close("identical_tool_loop_persistence");
+                tracing::warn!(
+                    error = %e,
+                    "Failed to persist identical tool loop halt system message"
+                );
+                return Err(e);
+            }
+        }
+
+        Ok(Event::UserCancel {
+            reason: Some(format!(
+                "identical_tool_call_loop ({tool_name} x{attempts})"
+            )),
+            cause: crate::state_machine::event::CancelCause::RuntimeToolCycleCap,
+        })
+    }
+
     fn start_selected_spawn_agents_tool(
         &mut self,
         current: tool_preparation::CurrentSelection,
@@ -9955,7 +10085,50 @@ where
                 Ok(None)
             }
 
-            AuthoritativeEffect::ExecuteTool { tool } => self.begin_tool_preparation(&tool),
+            AuthoritativeEffect::ExecuteTool { tool } => {
+                if !matches!(
+                    self.foreground_dispatch,
+                    tool_preparation::ForegroundDispatch::OrdinaryBatch(_)
+                ) {
+                    match self
+                        .identical_tool_loop_guard
+                        .check_before_execute(&tool, !self.context.is_sub_agent)
+                    {
+                        identical_tool_loop::PreExecuteAction::Allow => {}
+                        identical_tool_loop::PreExecuteAction::Block { attempt, message } => {
+                            tracing::warn!(
+                                conv_id = %self.context.conversation_id,
+                                tool = %tool.name(),
+                                attempt,
+                                "blocking repeated identical tool call"
+                            );
+                            return Ok(Some(Event::ToolComplete {
+                                tool_use_id: tool.id.clone(),
+                                result: ToolResult::error(tool.id.clone(), message),
+                            }));
+                        }
+                        identical_tool_loop::PreExecuteAction::BlockAndHalt {
+                            attempt,
+                            tool_name,
+                            message,
+                        } => {
+                            tracing::warn!(
+                                conv_id = %self.context.conversation_id,
+                                tool = %tool_name,
+                                attempt,
+                                "repeated identical tool call persisted after block; halting turn"
+                            );
+                            self.identical_tool_loop_guard
+                                .set_pending_halt(tool_name, attempt);
+                            return Ok(Some(Event::ToolComplete {
+                                tool_use_id: tool.id.clone(),
+                                result: ToolResult::error(tool.id.clone(), message),
+                            }));
+                        }
+                    }
+                }
+                self.begin_tool_preparation(&tool)
+            }
 
             AuthoritativeEffect::ScheduleRetry {
                 delay,
@@ -10510,6 +10683,7 @@ where
             SteeringDrainPostCommit::StartLlmAndNotifyState => {
                 self.reset_turn_guidance();
                 self.parent_tool_cycle_count = 0;
+                self.identical_tool_loop_guard.reset();
                 self.tracking_observation_pending = true;
                 let _ = self
                     .broadcast_tx
@@ -10785,6 +10959,22 @@ where
                 reason: Some("conversation_in_history".to_string()),
                 cause: crate::state_machine::event::CancelCause::UserRequested,
             }));
+        }
+        if !self.context.is_sub_agent {
+            if let Some((tool_name, attempts)) = self.identical_tool_loop_guard.take_pending_halt()
+            {
+                self.identical_tool_loop_guard.reset();
+                tracing::warn!(
+                    conv_id = %self.context.conversation_id,
+                    tool = %tool_name,
+                    attempts,
+                    "parent conversation repeated identical tool call after block; halting"
+                );
+                return self
+                    .halt_identical_tool_loop(&tool_name, attempts)
+                    .await
+                    .map(Some);
+            }
         }
         // Parent-conversation tool-use cycle cap (task 24680). Sub-agents
         // have their own lifetime cap below (REQ-PROJ-008); this branch
@@ -25602,6 +25792,79 @@ mod steer_drain_detector_tests {
         );
         if let Some(task) = runtime.llm_task_handle.take() {
             task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn out_of_order_batch_sibling_completion_resets_identical_tool_streak() {
+        let make_batch = |round: usize| {
+            let a = ToolCall::new(
+                format!("a-{round}"),
+                ToolInput::from_name_and_value("read_file", serde_json::json!({"path": "a.rs"})),
+            );
+            let b = ToolCall::new(
+                format!("b-{round}"),
+                ToolInput::from_name_and_value("read_file", serde_json::json!({"path": "b.rs"})),
+            );
+            let assistant = AssistantMessage::new(
+                format!("assistant-{round}"),
+                vec![
+                    ContentBlock::tool_use(
+                        a.id.clone(),
+                        "read_file",
+                        serde_json::json!({"path": "a.rs"}),
+                    ),
+                    ContentBlock::tool_use(
+                        b.id.clone(),
+                        "read_file",
+                        serde_json::json!({"path": "b.rs"}),
+                    ),
+                ],
+                None,
+                None,
+            );
+            let state = ConvState::ToolExecuting {
+                current_tool: a.clone(),
+                remaining_tools: vec![b.clone()],
+                completed_results: Vec::new(),
+                pending_sub_agents: Vec::new(),
+                assistant_message: assistant,
+            };
+            (state, a, b)
+        };
+
+        let (state1, _, _) = make_batch(1);
+        let (mut runtime, _storage) =
+            build_runtime_with_state_and_queue("out-of-order-batch", state1, vec![]);
+
+        // Repeat 3 batches where sibling B (in remaining_tools) finishes before A (current_tool).
+        for round in 1..=3 {
+            let (state, tool_a, tool_b) = make_batch(round);
+            runtime.state = state;
+            assert_eq!(
+                runtime
+                    .identical_tool_loop_guard
+                    .check_before_execute(&tool_a, true),
+                identical_tool_loop::PreExecuteAction::Allow
+            );
+            let resolved_b = runtime
+                .executing_tool_by_id(&tool_b.id)
+                .expect("remaining_tools sibling must resolve");
+            let b_res = ToolResult::success(tool_b.id, "b-out".into());
+            runtime.update_loop_guard_after_transition(
+                Some((resolved_b, b_res)),
+                false,
+                &runtime.state.clone(),
+            );
+            let resolved_a = runtime
+                .executing_tool_by_id(&tool_a.id)
+                .expect("current_tool must resolve");
+            let a_res = ToolResult::success(tool_a.id, "a-out".into());
+            runtime.update_loop_guard_after_transition(
+                Some((resolved_a, a_res)),
+                false,
+                &runtime.state.clone(),
+            );
         }
     }
 

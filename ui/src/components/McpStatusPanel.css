@@ -322,7 +322,37 @@
   padding: 4px 0 8px 12px;
 }
 
-.mcp-reauthorize .mcp-oauth-link {
-  margin-left: 0;
+.mcp-reauthorize-notice {
+  margin: 0 12px 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+}
+
+.mcp-reauthorize-message {
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.mcp-reauthorize .mcp-reauthorize-details {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.mcp-reauthorize-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.mcp-reauthorize a {
+  max-width: 100%;
+  text-decoration: none;
   white-space: normal;
+  overflow-wrap: anywhere;
 }

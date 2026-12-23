@@ -5141,6 +5141,224 @@ mod tests {
         );
     }
 
+    async fn run_loop_breaker_turn(
+        conv_id: &str,
+        prompt: &str,
+        llm: Arc<MockLlmClient>,
+        tools: Arc<MockToolExecutor>,
+        cap: u32,
+    ) -> Arc<InMemoryStorage> {
+        use crate::runtime::{ConversationRuntime, SseEvent};
+        use crate::state_machine::ConvContext;
+        use std::path::PathBuf;
+        use tokio::sync::mpsc;
+
+        let storage = Arc::new(InMemoryStorage::new());
+        let context = ConvContext::new(
+            conv_id,
+            PathBuf::from("/tmp"),
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
+        let (event_tx, event_rx) = mpsc::channel(32);
+        let broadcast_tx = crate::runtime::SseBroadcaster::new(256, 0);
+        let mut broadcast_rx = broadcast_tx.subscribe();
+
+        let runtime = ConversationRuntime::new(
+            context,
+            ConvState::Idle,
+            storage.clone(),
+            llm,
+            tools,
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx.clone(),
+            broadcast_tx,
+        )
+        .with_parent_tool_cycle_cap(cap);
+
+        tokio::spawn(async move { runtime.run().await });
+
+        event_tx
+            .send(Event::UserMessage {
+                text: prompt.to_string(),
+                llm_text: None,
+                images: vec![],
+                files: vec![],
+                message_id: uuid::Uuid::new_v4().to_string(),
+                user_agent: None,
+                skill_invocation: None,
+            })
+            .await
+            .unwrap();
+
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(5);
+        let mut agent_done = false;
+        while phoenix_time::timer::Instant::now() < deadline {
+            if let Ok(Ok(SseEvent::AgentDone { .. })) =
+                phoenix_time::timer::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
+            {
+                agent_done = true;
+                break;
+            }
+        }
+        assert!(agent_done, "Runtime should reach Idle for {conv_id}");
+        storage
+    }
+
+    fn tool_call_response(id: String, name: &str, input: serde_json::Value) -> LlmResponse {
+        LlmResponse {
+            provider_replay: None,
+            content: vec![ContentBlock::tool_use(id, name, input)],
+            end_turn: false,
+            usage: Usage::default(),
+            usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_identical_tool_call_loop_blocks_on_third_and_halts_on_fourth() {
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        for idx in 1..=6 {
+            llm.queue_response(tool_call_response(
+                format!("call-{idx}"),
+                "query_database",
+                serde_json::json!({ "sql": "SELECT 1" }),
+            ));
+        }
+
+        let tools =
+            Arc::new(MockToolExecutor::new().with_tool("query_database", ToolOutput::success("1")));
+        let storage = run_loop_breaker_turn(
+            "loop-breaker-conv",
+            "Start identical loop",
+            llm,
+            tools.clone(),
+            100,
+        )
+        .await;
+
+        assert_eq!(
+            tools.recorded_executions().len(),
+            2,
+            "Only attempts 1 and 2 should execute; attempts 3 and 4 must be blocked before execution"
+        );
+
+        let messages = storage.get_messages("loop-breaker-conv").await.unwrap();
+        let blocked_errors: Vec<_> = messages
+            .iter()
+            .filter_map(|m| match &m.content {
+                MessageContent::Tool(result) if result.is_error => Some(result.content()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            blocked_errors.len(),
+            2,
+            "Expected block errors on attempts 3 and 4"
+        );
+        assert!(blocked_errors[0].contains("Repeated identical tool call blocked"));
+        assert!(blocked_errors[1].contains("halting turn"));
+
+        let has_halt_system_message = messages.iter().any(|m| {
+            matches!(m.message_type, MessageType::System)
+                && match &m.content {
+                    MessageContent::System(s) => {
+                        s.text.contains("Repeated identical tool call loop halted")
+                    }
+                    _ => false,
+                }
+        });
+        assert!(
+            has_halt_system_message,
+            "Expected a system message explaining the identical tool call loop halt"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_identical_tool_call_loop_exempts_bash_peek_polling() {
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        for idx in 1..=5 {
+            llm.queue_response(tool_call_response(
+                format!("peek-{idx}"),
+                "bash",
+                serde_json::json!({ "op": "peek", "handle": "b-1" }),
+            ));
+        }
+        llm.queue_response(LlmResponse {
+            provider_replay: None,
+            content: vec![ContentBlock::text("Finished polling.")],
+            end_turn: true,
+            usage: Usage::default(),
+            usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        });
+
+        let tools =
+            Arc::new(MockToolExecutor::new().with_tool("bash", ToolOutput::success("running")));
+        run_loop_breaker_turn("peek-exempt-conv", "Poll handle", llm, tools.clone(), 100).await;
+
+        assert_eq!(
+            tools.recorded_executions().len(),
+            5,
+            "All 5 bash peek calls should execute"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_identical_tool_call_loop_allows_recovery_after_block() {
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        for idx in 1..=3 {
+            llm.queue_response(tool_call_response(
+                format!("call-{idx}"),
+                "query_database",
+                serde_json::json!({ "sql": "SELECT 1" }),
+            ));
+        }
+        llm.queue_response(LlmResponse {
+            provider_replay: None,
+            content: vec![ContentBlock::text("Recovered after block.")],
+            end_turn: true,
+            usage: Usage::default(),
+            usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        });
+
+        let tools =
+            Arc::new(MockToolExecutor::new().with_tool("query_database", ToolOutput::success("1")));
+        let storage = run_loop_breaker_turn(
+            "loop-recovery-conv",
+            "Recover from block",
+            llm,
+            tools.clone(),
+            100,
+        )
+        .await;
+        assert_eq!(tools.recorded_executions().len(), 2);
+
+        let messages = storage.get_messages("loop-recovery-conv").await.unwrap();
+        let has_halt_system_message = messages.iter().any(|m| {
+            matches!(m.message_type, MessageType::System)
+                && match &m.content {
+                    MessageContent::System(s) => {
+                        s.text.contains("Repeated identical tool call loop halted")
+                    }
+                    _ => false,
+                }
+        });
+        assert!(
+            !has_halt_system_message,
+            "Recovery after block must not emit a halt system message"
+        );
+    }
+
     /// Regression test for task 24683: every `SseEvent::Token` for a given
     /// LLM turn must land on the broadcast channel before the corresponding
     /// `SseEvent::Message`.
