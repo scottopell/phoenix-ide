@@ -90,7 +90,6 @@ enum StagingOwnershipConflict {
     OwnerMarkerMismatch,
     OwnerMarkerUnreadable,
     MissingReservedResource,
-    SourceIdentityChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +101,6 @@ enum StagingCleanupOutcome {
 
 fn staging_ownership_conflict_diagnostic(conflict: StagingOwnershipConflict) -> &'static str {
     match conflict {
-        StagingOwnershipConflict::SourceIdentityChanged => "product creation staging cleanup source identity is missing or changed; inspect the source and reservation before manual recovery",
         StagingOwnershipConflict::MissingDurableToken => {
             "product creation staging cleanup ownership conflict: durable ownership token is missing"
         }
@@ -1491,155 +1489,104 @@ async fn cleanup_unpublished_product_staging_path_with_hook(
             }
             Err((message, _)) => return Err(message),
         };
-        cleanup_product_staging_locked(&repo_root, &path, ownership_token.as_deref())
+        match path.try_exists() {
+            Ok(false) => {
+                return Ok(StagingCleanupOutcome::OwnershipConflict(
+                    StagingOwnershipConflict::MissingReservedResource,
+                ))
+            }
+            Ok(true) => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect product creation staging path {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+        let Some(expected_owner) = ownership_token else {
+            return Ok(StagingCleanupOutcome::OwnershipConflict(
+                StagingOwnershipConflict::MissingDurableToken,
+            ));
+        };
+        if validate_worktree_belongs_to_repository(&repo_root, &path).is_err() {
+            return Ok(StagingCleanupOutcome::OwnershipConflict(
+                StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
+            ));
+        }
+        let Ok(actual_root) = git_path_output(
+            &path,
+            &["rev-parse", "--show-toplevel"],
+            Duration::from_secs(30),
+        ) else {
+            return Ok(StagingCleanupOutcome::OwnershipConflict(
+                StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
+            ));
+        };
+        let Ok(expected_root) = path.canonicalize() else {
+            return Ok(StagingCleanupOutcome::OwnershipConflict(
+                StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
+            ));
+        };
+        if actual_root != expected_root {
+            return Ok(StagingCleanupOutcome::OwnershipConflict(
+                StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
+            ));
+        }
+        match read_product_creation_owner_marker(&path) {
+            Ok(Some(actual_owner)) if actual_owner == expected_owner => {}
+            Ok(Some(_)) => {
+                return Ok(StagingCleanupOutcome::OwnershipConflict(
+                    StagingOwnershipConflict::OwnerMarkerMismatch,
+                ));
+            }
+            Ok(None) => {
+                return Ok(StagingCleanupOutcome::OwnershipConflict(
+                    StagingOwnershipConflict::OwnerMarkerMissing,
+                ));
+            }
+            Err(_) => {
+                return Ok(StagingCleanupOutcome::OwnershipConflict(
+                    StagingOwnershipConflict::OwnerMarkerUnreadable,
+                ));
+            }
+        }
+        crate::git_ops::run_git(
+            Path::new(&repo_root),
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                path.to_string_lossy().as_ref(),
+            ],
+        )?;
+        Ok(StagingCleanupOutcome::Cleaned)
     })
     .await
 }
 
-fn cleanup_product_staging_locked(
-    repo_root: &str,
-    path: &Path,
-    ownership_token: Option<&str>,
-) -> Result<StagingCleanupOutcome, String> {
-    match path.try_exists() {
-        Ok(false) => {
-            return Ok(StagingCleanupOutcome::OwnershipConflict(
-                StagingOwnershipConflict::MissingReservedResource,
-            ))
-        }
-        Ok(true) => {}
-        Err(error) => {
-            return Err(format!(
-                "could not inspect product creation staging path {}: {error}",
-                path.display()
-            ));
-        }
-    }
-    let Some(expected_owner) = ownership_token else {
-        return Ok(StagingCleanupOutcome::OwnershipConflict(
-            StagingOwnershipConflict::MissingDurableToken,
-        ));
-    };
-    if validate_worktree_belongs_to_repository(repo_root, path).is_err() {
-        return Ok(StagingCleanupOutcome::OwnershipConflict(
-            StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
-        ));
-    }
-    let Ok(actual_root) = git_path_output(
-        path,
-        &["rev-parse", "--show-toplevel"],
-        Duration::from_secs(30),
-    ) else {
-        return Ok(StagingCleanupOutcome::OwnershipConflict(
-            StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
-        ));
-    };
-    let Ok(expected_root) = path.canonicalize() else {
-        return Ok(StagingCleanupOutcome::OwnershipConflict(
-            StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
-        ));
-    };
-    if actual_root != expected_root {
-        return Ok(StagingCleanupOutcome::OwnershipConflict(
-            StagingOwnershipConflict::ExistingOccupantNotProvablyOwned,
-        ));
-    }
-    match read_product_creation_owner_marker(path) {
-        Ok(Some(actual_owner)) if actual_owner == expected_owner => {}
-        Ok(Some(_)) => {
-            return Ok(StagingCleanupOutcome::OwnershipConflict(
-                StagingOwnershipConflict::OwnerMarkerMismatch,
-            ));
-        }
-        Ok(None) => {
-            return Ok(StagingCleanupOutcome::OwnershipConflict(
-                StagingOwnershipConflict::OwnerMarkerMissing,
-            ));
-        }
-        Err(_) => {
-            return Ok(StagingCleanupOutcome::OwnershipConflict(
-                StagingOwnershipConflict::OwnerMarkerUnreadable,
-            ));
-        }
-    }
-    crate::git_ops::run_git(
-        Path::new(repo_root),
-        &[
-            "worktree",
-            "remove",
-            "--force",
-            path.to_string_lossy().as_ref(),
-        ],
-    )?;
-    Ok(StagingCleanupOutcome::Cleaned)
-}
-
-#[allow(clippy::too_many_lines)]
 async fn reconcile_product_creation_reservation(
     manager: &Arc<RuntimeManager>,
     cleanup: &crate::db::ProductCreationCleanupJob,
     reservation: &crate::db::ProductCreationResourceReservation,
 ) -> Result<bool, String> {
-    let admitted = manager.acquire_local_authority_pass().map_err(|()| {
+    let _owner = manager.acquire_local_authority_pass().map_err(|()| {
         "product creation cleanup rejected after local authority closure".to_string()
     })?;
-    let db = manager.db().clone();
-    let cleanup = cleanup.clone();
-    let reservation = reservation.clone();
-    run_admitted_blocking(admitted, move || {
-        let repo = &reservation.repository_identity;
-        let path = Path::new(&reservation.resource_identity);
-        let _lock = match RepositoryMutationLock::acquire(Path::new(repo)) {
-            Ok(lock) => Some(lock),
-            Err((_, _)) if missing_repository_and_resource(Path::new(repo), path) => None,
-            Err((message, _)) => return Err(message),
-        };
-        tokio::runtime::Handle::current().block_on(async {
-            let mut tx = db.pool().begin_with("BEGIN IMMEDIATE").await.map_err(|e| e.to_string())?;
-            let now = phoenix_time::utc_now().timestamp_micros();
-            let authoritative: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM product_creation_jobs j JOIN product_creation_resource_reservations r ON r.request_id = j.request_id WHERE j.request_id = ?1 AND j.status = ?2 AND j.claim_generation = ?3 AND j.cleanup_worker_id = ?4 AND j.cleanup_token = ?5 AND j.cleanup_lease_until_unix_micros > ?6 AND r.id = ?7 AND r.generation = ?3 AND r.status = ?8 AND r.repository_identity = ?9 AND r.resource_identity = ?10 AND r.ownership_token IS ?11 AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id) AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id))"
-            ).bind(&cleanup.job.request_id).bind(&cleanup.job.status).bind(cleanup.claim.generation)
-                .bind(&cleanup.claim.worker_id).bind(&cleanup.claim.token).bind(now).bind(&reservation.id)
-                .bind(&reservation.status).bind(repo).bind(&reservation.resource_identity)
-                .bind(&reservation.ownership_token).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
-            if !authoritative { return Ok(false); }
-            let source: Option<(String, String, String, String)> = sqlx::query_as(
-                "SELECT source_root, checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_source_identities WHERE request_id = ?1"
-            ).bind(&cleanup.job.request_id).fetch_optional(&mut *tx).await.map_err(|e| e.to_string())?;
-            let source_valid = if cleanup.job.pin_exact_checkout_oid.is_some() {
-                source.is_some_and(|(root, checkout, git_dir, common_dir)| {
-                    root == *repo && phoenix_db::project_root_observation::verify_checkout_identity(
-                        Path::new(&root), &phoenix_db::project_root_observation::CheckoutIdentity { checkout, git_dir, common_dir }
-                    ).is_ok()
-                })
-            } else { true };
-            let outcome = if source_valid && _lock.is_none() {
-                StagingCleanupOutcome::AlreadyAbsent
-            } else if source_valid {
-                cleanup_product_staging_locked(repo, path, reservation.ownership_token.as_deref())?
-            } else {
-                StagingCleanupOutcome::OwnershipConflict(StagingOwnershipConflict::SourceIdentityChanged)
-            };
-            let now = phoenix_time::utc_now().timestamp_micros();
-            if let StagingCleanupOutcome::OwnershipConflict(conflict) = outcome {
-                let result = sqlx::query("UPDATE product_creation_jobs SET status = 'cleanup_ambiguous', retry_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = ?1, updated_at_unix_micros = ?2 WHERE request_id = ?3 AND status = ?4 AND claim_generation = ?5 AND cleanup_worker_id = ?6 AND cleanup_token = ?7 AND cleanup_lease_until_unix_micros > ?2")
-                    .bind(staging_ownership_conflict_diagnostic(conflict)).bind(now).bind(&cleanup.job.request_id)
-                    .bind(&cleanup.job.status).bind(cleanup.claim.generation).bind(&cleanup.claim.worker_id).bind(&cleanup.claim.token)
-                    .execute(&mut *tx).await.map_err(|e| e.to_string())?;
-                if result.rows_affected() == 1 { tx.commit().await.map_err(|e| e.to_string())?; }
-                return Ok(false);
-            }
-            let result = sqlx::query("UPDATE product_creation_resource_reservations SET status = 'released', updated_at_unix_micros = ?1 WHERE id = ?2 AND request_id = ?3 AND generation = ?4 AND status = ?5 AND repository_identity = ?6 AND resource_identity = ?7 AND ownership_token IS ?8 AND EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id = ?3 AND j.status = ?9 AND j.claim_generation = ?4 AND j.cleanup_worker_id = ?10 AND j.cleanup_token = ?11 AND j.cleanup_lease_until_unix_micros > ?1)")
-                .bind(now).bind(&reservation.id).bind(&cleanup.job.request_id).bind(cleanup.claim.generation)
-                .bind(&reservation.status).bind(repo).bind(&reservation.resource_identity).bind(&reservation.ownership_token)
-                .bind(&cleanup.job.status).bind(&cleanup.claim.worker_id).bind(&cleanup.claim.token)
-                .execute(&mut *tx).await.map_err(|e| e.to_string())?;
-            if result.rows_affected() != 1 { return Ok(false); }
-            tx.commit().await.map_err(|e| e.to_string())?;
-            Ok(true)
-        })
-    }).await.map_err(|e| e.to_string())?
+    let current = manager
+        .db()
+        .get_product_creation_resource_reservations(&cleanup.job.request_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !current.contains(reservation) {
+        return Ok(false);
+    }
+    let reason = "automatic creation cleanup cannot prove uninterrupted custody of the reserved worktree; inspect the source identity, repository registration, reservation and owner marker before manual recovery";
+    let _ = manager
+        .db()
+        .mark_claimed_product_creation_cleanup_ambiguous(cleanup, reason, phoenix_time::utc_now())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(false)
 }
 
 async fn reconcile_product_creation_cleanup(
@@ -4755,7 +4702,9 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         assert_eq!(Path::new(&conversation.cwd), path);
         assert_eq!(
-            read_product_creation_owner_marker(path).unwrap().as_deref(),
+            read_product_creation_owner_marker(&path)
+                .unwrap()
+                .as_deref(),
             Some("replay-owner")
         );
     }
@@ -4816,7 +4765,9 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         assert_eq!(Path::new(&conversation.cwd), path);
         assert_eq!(
-            read_product_creation_owner_marker(path).unwrap().as_deref(),
+            read_product_creation_owner_marker(&path)
+                .unwrap()
+                .as_deref(),
             Some("legacy-owner")
         );
         assert!(!home.path().join("Developer/Phoenix").exists());
