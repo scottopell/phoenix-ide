@@ -78,6 +78,7 @@ jobs:
                 or test(runtime::creation_worker::product_creation_delivery_replay_tests::owned_creation_cleanup_completes_cancellation_and_deletion)
                 or test(runtime::creation_worker::product_creation_delivery_replay_tests::admitted_creation_cleanup_blocks_reclaim_and_settles_after_expiry)
                 or test(runtime::creation_worker::product_creation_delivery_replay_tests::legacy_identityless_pin_is_not_adopted_after_upgrade)
+                or test(runtime::creation_worker::product_creation_delivery_replay_tests::replay_rejects_replaced_recorded_worktree)
                 or test(browser_retirement)
                 or test(coordinator_bash_executes_owned_home_with_zero_ordinary_conversations)
                 or test(real_bash_wait_zero_and_normal_bounds_preserve_child_without_replay)

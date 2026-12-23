@@ -466,6 +466,11 @@ async fn process_claimed_product_creation(
             );
         }
         let persisted_ownership_token = Some(ownership_token.clone());
+        let recorded_worktree_identity = manager
+            .db()
+            .product_creation_worktree_identity(&reservation.id)
+            .await
+            .map_err(|error| error.to_string())?;
         let (worktree, ownership_token, new_identity) = tokio::task::spawn_blocking({
             let repo_root = repo_root.clone();
             let oid = oid.clone();
@@ -486,6 +491,14 @@ async fn process_claimed_product_creation(
                     if !replaying_reservation {
                         return Err("new worktree path already exists".into());
                     }
+                    let identity = recorded_worktree_identity.as_ref().ok_or_else(|| {
+                        "existing worktree lacked recorded identity; manual recovery required"
+                            .to_string()
+                    })?;
+                    phoenix_db::project_root_observation::verify_checkout_identity(&path, identity)
+                        .map_err(|error| {
+                            format!("worktree identity requires manual recovery: {error}")
+                        })?;
                     verify_existing_product_creation_staging(
                         &repo_root,
                         &path,
@@ -4646,6 +4659,7 @@ mod product_creation_delivery_replay_tests {
             &published.job.product_conversation_id,
             &published_path_str,
         );
+        conversation.archived = false;
         conversation.model = Some("gpt-6.2-sol".to_string());
         conversation.conv_mode = ConvMode::DetachedProductCreation {
             worktree_path: NonEmptyString::new(published_path_str.clone()).unwrap(),
@@ -5242,6 +5256,14 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap());
+        assert!(db
+            .record_product_creation_worktree_identity(
+                "external-replay:worktree",
+                &claimed.claim,
+                &phoenix_db::project_root_observation::checkout_identity(&path).unwrap(),
+            )
+            .await
+            .unwrap());
         let _delivery_result = process_claimed_product_creation(&manager, &claimed).await;
         let job = db
             .get_product_creation_job("external-replay")
@@ -5263,6 +5285,80 @@ mod product_creation_delivery_replay_tests {
                 .as_deref(),
             Some("replay-owner")
         );
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_replaced_recorded_worktree() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "replaced-worktree", &repo).await;
+        let path = external_managed_worktree_path(
+            manager.runtime_home(),
+            &repo,
+            claimed.job.product_conversation_id.as_str(),
+        )
+        .unwrap();
+        let (oid, _) = strict_product_creation_pin(&repo).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::git_ops::run_git(
+            &repo,
+            &["worktree", "add", "--detach", path.to_str().unwrap(), &oid],
+        )
+        .unwrap();
+        write_product_creation_owner_marker(&path, "owner").unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "replaced-worktree:worktree",
+                "replaced-worktree",
+                &claimed.claim,
+                repo.to_str().unwrap(),
+                path.to_str().unwrap(),
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .record_product_creation_resource_ownership(
+                "replaced-worktree",
+                &claimed.claim,
+                path.to_str().unwrap(),
+                "owner",
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .record_product_creation_worktree_identity(
+                "replaced-worktree:worktree",
+                &claimed.claim,
+                &phoenix_db::project_root_observation::checkout_identity(&path).unwrap(),
+            )
+            .await
+            .unwrap());
+        let gitfile = std::fs::read(path.join(".git")).unwrap();
+        let original = path.with_extension("original");
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join(".git"), gitfile).unwrap();
+        std::fs::write(path.join("foreign-data"), "preserve").unwrap();
+        let error = process_claimed_product_creation(&manager, &claimed)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("worktree identity requires manual recovery"),
+            "{error}"
+        );
+        assert!(path.join("foreign-data").exists());
+        assert!(original.exists());
+        assert!(db
+            .get_product_creation_job("replaced-worktree")
+            .await
+            .unwrap()
+            .unwrap()
+            .published_conversation_id
+            .is_none());
     }
 
     #[tokio::test]
@@ -5302,6 +5398,14 @@ mod product_creation_delivery_replay_tests {
                 path.to_str().unwrap(),
                 "legacy-owner",
                 phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .record_product_creation_worktree_identity(
+                "legacy-reopen:worktree",
+                &claimed.claim,
+                &phoenix_db::project_root_observation::checkout_identity(&path).unwrap(),
             )
             .await
             .unwrap());
