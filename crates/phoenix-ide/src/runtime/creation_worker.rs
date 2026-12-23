@@ -5349,7 +5349,7 @@ mod product_creation_delivery_replay_tests {
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
         assert_eq!(
             phoenix_db::run_pending_migrations(db.pool()).await.unwrap(),
-            3
+            4
         );
         let environment =
             phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(home.path());
