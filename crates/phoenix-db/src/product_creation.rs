@@ -8040,6 +8040,77 @@ mod product_creation_tests {
         assert_eq!(project_rows, 0);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn damaged_legacy_reservation_allows_unrelated_ordinary_and_project_inputs() {
+        for dangling in [false, true] {
+            let db = Database::open_in_memory().await.unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let checkout = root.path().join("checkout");
+            let git = root.path().join("git");
+            std::fs::create_dir(&git).unwrap();
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["init", "-q"])
+                .arg(&git)
+                .status()
+                .unwrap()
+                .success());
+            if dangling {
+                std::os::unix::fs::symlink(root.path().join("missing"), &checkout).unwrap();
+            } else {
+                std::fs::write(&checkout, b"evidence").unwrap();
+            }
+            db.create_conversation("damaged-conv", "legacy", "/tmp", true, None, Some("gpt-5"))
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, generation, intent_json, accepted_at, created_at, updated_at) VALUES ('damaged-job', 'damaged-conv', 'cancelling', 'validate_intent', 1, '{}', 't', 't', 't')").execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES ('damaged-res', 'damaged-job', 1, '/tmp', ?1, 'cleanup_required', 't', 't')").bind(checkout.to_str().unwrap()).execute(db.pool()).await.unwrap();
+            assert!(matches!(
+                db.accept_product_creation("unrelated", &intent(git.to_str().unwrap(), "ordinary"))
+                    .await
+                    .unwrap(),
+                ProductCreationAcceptOutcome::Accepted(_)
+            ));
+            assert!(db
+                .accept_product_creation("overlap", &intent(checkout.to_str().unwrap(), "overlap"))
+                .await
+                .is_err());
+            sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('damaged-project', 'Project', 0)").execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('damaged-project', 0, 'git_checkout', ?1)").bind(git.to_str().unwrap()).execute(db.pool()).await.unwrap();
+            let project = db
+                .get_project_blueprint("damaged-project")
+                .await
+                .unwrap()
+                .unwrap();
+            let capture =
+                crate::project_root_observation::validate_project_capture(&project).unwrap();
+            let mut direct = intent(git.to_str().unwrap(), "project");
+            direct.workspace = ProductCreationWorkspace::UseThisCheckout;
+            let result = db
+                .accept_private_direct_project_classified(
+                    "unrelated-project",
+                    "damaged-project",
+                    Some(&capture),
+                    |_| Ok(direct.clone()),
+                )
+                .await
+                .established()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, ProductCreationAcceptOutcome::Accepted(_)));
+            let (tx, conflict) = input_custody::reservation_preflight(db.pool(), |snapshot| {
+                snapshot.conflicts("", &[git.as_path()])
+            })
+            .await
+            .unwrap();
+            assert!(!conflict.unwrap());
+            tx.rollback().await.unwrap();
+            let status: String = sqlx::query_scalar("SELECT status FROM conversation_creation_resource_reservations WHERE id = 'damaged-res'").fetch_one(db.pool()).await.unwrap();
+            assert_eq!(status, "cleanup_required");
+            assert!(std::fs::symlink_metadata(&checkout).is_ok());
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_winner_resolves_omitted_choice_and_rejects_explicit_conflict() {
         for explicit in [false, true] {
@@ -8064,10 +8135,12 @@ mod product_creation_tests {
             let result = db
                 .accept_product_creation_resolved("race-choice", None, |resolution| {
                     let language = match resolution {
-                        ProductCreationResolution::New { llm_language } => {
+                        ProductCreationResolution::New {
+                            default_llm_language,
+                        } => {
                             start.take().unwrap().send(()).unwrap();
                             done_rx.recv().unwrap();
-                            llm_language
+                            default_llm_language
                         }
                         ProductCreationResolution::Existing(existing) if !explicit => {
                             existing.intent.llm_language
@@ -8200,6 +8273,8 @@ mod product_creation_tests {
             .settle_legacy_creation_cleanup(&cleanup, "legacy-res", "wrong-effect")
             .await
             .unwrap());
+        std::fs::remove_dir_all(target).unwrap();
+        assert!(!std::path::Path::new(target).exists());
         assert!(db
             .settle_legacy_creation_cleanup(&cleanup, "legacy-res", "effect")
             .await

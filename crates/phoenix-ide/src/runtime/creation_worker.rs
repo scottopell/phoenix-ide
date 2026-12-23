@@ -7970,6 +7970,23 @@ mod product_creation_staging_ownership_tests {
 mod partial_worktree_cleanup_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_preserves_damaged_regular_file_and_dangling_link() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("checkout");
+        std::fs::write(&target, b"evidence").unwrap();
+        assert!(remove_owned_worktree_for_cleanup("unused", &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"evidence");
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), &target).unwrap();
+        assert!(remove_owned_worktree_for_cleanup("unused", &target).is_err());
+        assert!(std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
     #[test]
     fn cleanup_removes_unregistered_partial_directory() {
         let repo = tempfile::tempdir().unwrap();
