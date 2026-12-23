@@ -7051,73 +7051,6 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         "foreign"
     );
 
-    let swapped_request = uuid::Uuid::new_v4().to_string();
-    let (status, _) = accept_member(
-        State(state.clone()),
-        Path(project.clone()),
-        Json(MemberInput {
-            request_id: swapped_request.clone(),
-            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
-            objective: None,
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, StatusCode::ACCEPTED);
-    db.qualification_enable_worker_project(&swapped_request);
-    let swapped = db
-        .claim_next_product_creation(
-            "swap-fixture",
-            "swap-token",
-            phoenix_time::utc_now(),
-            chrono::Duration::minutes(10),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(swapped.job.request_id, swapped_request);
-    *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
-        .lock()
-        .unwrap() = Some(
-        crate::runtime::creation_worker::PrivateWorkerQualification {
-            request_id: swapped_request.clone(),
-            composition_parent: parent.clone(),
-            interrupt_claim: None,
-            delivery_wake: None,
-            home: root.clone(),
-            swap_workspace_before_git: true,
-        },
-    );
-    let swap_result = Box::pin(
-        crate::runtime::creation_worker::stage_private_worker_project(&state.runtime, &swapped),
-    )
-    .await;
-    assert!(swap_result.is_err(), "substituted workspace was accepted");
-    let replacement = parent.join(swapped.job.product_conversation_id.as_str());
-    assert_eq!(
-        std::fs::read_to_string(replacement.join("foreign-sentinel")).unwrap(),
-        "foreign"
-    );
-    assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 1);
-    let swapped_job = db
-        .get_product_creation_job(&swapped_request)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(swapped_job.published_conversation_id.is_none());
-    assert!(swapped_job.published_product_id.is_none());
-    let unresolved: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id=?1",
-    )
-    .bind(&swapped_request)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(unresolved, 1);
-    *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
-        .lock()
-        .unwrap() = None;
-
     let (status, _) = accept_member(
         State(state.clone()),
         Path(project.clone()),
@@ -7305,7 +7238,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     let tasks = EditTasks::default();
     let exchange = run_fixture_edit(
         state.clone(),
-        project,
+        project.clone(),
         request.clone(),
         tasks.clone(),
         FixtureEdit::Shared,
@@ -7447,6 +7380,77 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         history_before_reopen
     );
     private.retire().await.unwrap();
+    {
+        let db = reopened_db.clone();
+        let state = reopened_state.clone();
+        let swapped_request = uuid::Uuid::new_v4().to_string();
+        let (status, _) = accept_member(
+            State(state.clone()),
+            Path(project.clone()),
+            Json(MemberInput {
+                request_id: swapped_request.clone(),
+                workspace:
+                    phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+                objective: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        db.qualification_enable_worker_project(&swapped_request);
+        let swapped = db
+            .claim_next_product_creation(
+                "swap-fixture",
+                "swap-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(swapped.job.request_id, swapped_request);
+        *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
+            .lock()
+            .unwrap() = Some(
+            crate::runtime::creation_worker::PrivateWorkerQualification {
+                request_id: swapped_request.clone(),
+                composition_parent: parent.clone(),
+                interrupt_claim: None,
+                delivery_wake: None,
+                home: root.clone(),
+                swap_workspace_before_git: true,
+            },
+        );
+        let swap_result = Box::pin(
+            crate::runtime::creation_worker::stage_private_worker_project(&state.runtime, &swapped),
+        )
+        .await;
+        assert!(swap_result.is_err(), "substituted workspace was accepted");
+        let replacement = parent.join(swapped.job.product_conversation_id.as_str());
+        assert_eq!(
+            std::fs::read_to_string(replacement.join("foreign-sentinel")).unwrap(),
+            "foreign"
+        );
+        assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 1);
+        let swapped_job = db
+            .get_product_creation_job(&swapped_request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(swapped_job.published_conversation_id.is_none());
+        assert!(swapped_job.published_product_id.is_none());
+        let unresolved: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id=?1",
+        )
+        .bind(&swapped_request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(unresolved, 1);
+        *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
+            .lock()
+            .unwrap() = None;
+    }
     drop(reopened_state);
     drop(reopened_db);
     temp.safe_to_remove = true;
