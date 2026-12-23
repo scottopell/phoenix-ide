@@ -23,6 +23,13 @@ describe('resolveFilePathCopyValues', () => {
     });
   });
 
+  it('preserves significant whitespace in root and file names', () => {
+    expect(resolveFilePathCopyValues(' file.ts ', '/repo/project ')).toEqual({
+      absolutePath: '/repo/project / file.ts ',
+      relativePath: ' file.ts ',
+    });
+  });
+
   it('handles root trailing slashes and duplicate path slashes', () => {
     expect(resolveFilePathCopyValues('src//main.rs', '/repo/project/')).toEqual({
       absolutePath: '/repo/project/src/main.rs',

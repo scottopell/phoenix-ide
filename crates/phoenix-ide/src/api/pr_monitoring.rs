@@ -847,12 +847,15 @@ pub(crate) fn capture_pr_auto_fix_context_for_pr(
     pr_number: u64,
     llm_language: phoenix_core::llm_language::LlmLanguage,
 ) -> Result<PrAutoFixCapture, PrMonitorError> {
-    if !worktree.is_dir() || run_git(worktree, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+    let worktree = canonical_pr_context_worktree(worktree).map_err(|_| {
+        PrMonitorError::BadRequest("Conversation worktree is not a git repository".to_string())
+    })?;
+    if !worktree.is_dir() || run_git(&worktree, &["rev-parse", "--is-inside-work-tree"]).is_err() {
         return Err(PrMonitorError::BadRequest(
             "Conversation worktree is not a git repository".to_string(),
         ));
     }
-    let client = ShellGhClient::new(worktree);
+    let client = ShellGhClient::new(&worktree);
     let repo = GhRepoView {
         owner: GhRepoOwner {
             login: repo_owner.to_string(),
@@ -872,7 +875,7 @@ pub(crate) fn capture_pr_auto_fix_context_for_pr(
         response,
         baseline,
         feedback_status,
-    } = match capture_pr_auto_fix_context_for_pr_item(worktree, &target, pr, &client, llm_language)
+    } = match capture_pr_auto_fix_context_for_pr_item(&worktree, &target, pr, &client, llm_language)
     {
         Ok(captured) => captured,
         Err(PrMonitorError::BadRequest(message)) => {
@@ -970,6 +973,21 @@ struct CapturedPrAutoFixContext {
     feedback_status: Option<PrFeedbackStatus>,
 }
 
+fn valid_pr_repository_identity(target: &GhPrTarget) -> bool {
+    fn valid_component(value: &str) -> bool {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            && value != "."
+            && value != ".."
+    }
+
+    valid_component(&target.repo_owner)
+        && valid_component(&target.repo_name)
+        && target.pr_number > 0
+}
+
 fn capture_pr_auto_fix_context_for_pr_item(
     worktree: &Path,
     target: &GhPrTarget,
@@ -977,6 +995,11 @@ fn capture_pr_auto_fix_context_for_pr_item(
     client: &dyn GhClient,
     llm_language: phoenix_core::llm_language::LlmLanguage,
 ) -> Result<CapturedPrAutoFixContext, PrMonitorError> {
+    if !valid_pr_repository_identity(target) {
+        return Err(PrMonitorError::BadRequest(
+            "PR context unavailable: repository identity is missing or invalid".to_string(),
+        ));
+    }
     let display_state = normalize_pr_display_state(&pr.state, pr.is_draft);
     if display_state != PrDisplayState::Open {
         return Err(PrMonitorError::BadRequest(
@@ -1033,23 +1056,16 @@ fn capture_pr_auto_fix_context_for_pr_item(
         },
     };
 
-    let dir = worktree.join(".phoenix").join("pr-context");
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        PrMonitorError::Internal(format!("Failed to create PR context directory: {e}"))
-    })?;
     let safe_ts = fetched_at.replace([':', '.'], "-");
     let repo_slug = pr_context_repo_slug(&target.repo_owner, &target.repo_name);
     let rel_path = format!(
         ".phoenix/pr-context/pr-{repo_slug}-{}-{safe_ts}.json",
         artifact.pr.number
     );
-    let path = worktree.join(&rel_path);
+    ensure_pr_context_destination_safe(worktree, &rel_path)?;
     let body = serde_json::to_string_pretty(&artifact)
         .map_err(|e| PrMonitorError::Internal(format!("Failed to encode PR context: {e}")))?;
-    std::fs::write(&path, body).map_err(|e| {
-        PrMonitorError::Internal(format!("Failed to write PR context artifact: {e}"))
-    })?;
-    prune_pr_context_bundles(&dir, &repo_slug, artifact.pr.number, PR_CONTEXT_RETAIN);
+    create_pr_context_artifact_secure(worktree, &rel_path, body.as_bytes())?;
 
     let message = phoenix_core::llm_language::pr_auto_fix_instruction(llm_language, &rel_path);
     let baseline = artifact.baseline();
@@ -1065,13 +1081,6 @@ fn capture_pr_auto_fix_context_for_pr_item(
         feedback_status,
     })
 }
-
-/// Number of most-recent context bundles to retain per PR number in a worktree.
-/// Each capture writes a fresh, timestamped bundle and hands its path to the
-/// agent; older bundles for the same PR exist only to cover an agent still
-/// reading a just-superseded file, so a small margin suffices. Unpruned, these
-/// accumulate unbounded — one bundle per "Address PR feedback & CI" click.
-const PR_CONTEXT_RETAIN: usize = 3;
 
 #[cfg(test)]
 mod pr_context_repo_slug_tests {
@@ -1128,36 +1137,277 @@ fn pr_context_repo_slug(repo_owner: &str, repo_name: &str) -> String {
     format!("{readable}-{:016x}", hasher.finish())
 }
 
-/// Delete all but the newest `keep` context bundles for `repo_slug` + `pr_number` in `dir`.
-/// Bundles are named `pr-{repo}-{n}-{ts}.json` with a lexicographically-sortable
-/// timestamp, so filename order is chronological order. The `pr-{repo}-{n}-`
-/// prefix (trailing dash) keeps neighboring repo/PR combinations distinct.
-/// Best-effort: an unreadable directory or a failed unlink is logged at debug
-/// and skipped — pruning is hygiene, never load-bearing for the capture that
-/// triggered it.
-fn prune_pr_context_bundles(dir: &Path, repo_slug: &str, pr_number: u64, keep: usize) {
-    let prefix = format!("pr-{repo_slug}-{pr_number}-");
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+fn canonical_pr_context_worktree(worktree: &Path) -> Result<std::path::PathBuf, PrMonitorError> {
+    let canonical = std::fs::canonicalize(worktree).map_err(|error| {
+        PrMonitorError::BadRequest(format!("Conversation worktree cannot be resolved: {error}"))
+    })?;
+    let inside = run_git(&canonical, &["rev-parse", "--is-inside-work-tree"]).map_err(|_| {
+        PrMonitorError::BadRequest("Conversation worktree is not a git repository".to_string())
+    })?;
+    if inside != "true" {
+        return Err(PrMonitorError::BadRequest(
+            "Conversation worktree is not inside a git worktree".to_string(),
+        ));
+    }
+    Ok(canonical)
+}
+
+#[cfg(unix)]
+fn create_pr_context_artifact_secure(
+    worktree: &Path,
+    relative_path: &str,
+    body: &[u8],
+) -> Result<(), PrMonitorError> {
+    create_pr_context_artifact_with_hook(worktree, relative_path, body, |_, _| {})
+}
+
+#[cfg(unix)]
+fn open_pr_context_directory(
+    worktree: &Path,
+    relative_path: &str,
+    components: &[&std::ffi::OsStr],
+) -> Result<std::fs::File, PrMonitorError> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::{mkdirat, Mode};
+    use std::fs::File;
+
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut directory = File::from(open(worktree, flags, Mode::empty()).map_err(|error| {
+        pr_context_path_error(
+            relative_path,
+            &format!("cannot open worktree directory: {error}"),
+        )
+    })?);
+    for component in &components[..2] {
+        match mkdirat(&directory, *component, Mode::S_IRWXU) {
+            Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+            Err(error) => {
+                return Err(pr_context_path_error(
+                    relative_path,
+                    &format!("cannot create context directory: {error}"),
+                ))
+            }
+        }
+        directory = File::from(
+            openat(&directory, *component, flags, Mode::empty()).map_err(|error| {
+                pr_context_path_error(
+                    relative_path,
+                    &format!("context directory is not a real directory: {error}"),
+                )
+            })?,
+        );
+    }
+    Ok(directory)
+}
+
+#[cfg(unix)]
+fn create_pr_context_artifact_with_hook(
+    worktree: &Path,
+    relative_path: &str,
+    body: &[u8],
+    before_link: impl FnOnce(&Path, &str),
+) -> Result<(), PrMonitorError> {
+    use nix::fcntl::{openat, AtFlags, OFlag};
+    use nix::sys::stat::{fstatat, Mode};
+    use nix::unistd::{linkat, unlinkat, UnlinkatFlags};
+    use std::fs::File;
+    use std::io::Write as _;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let worktree = canonical_pr_context_worktree(worktree)?;
+    ensure_pr_context_destination_safe(&worktree, relative_path)?;
+    let components = pr_context_components(&worktree, relative_path)?;
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(
+        "{}-temporary-{}-{id}.json",
+        components[2].to_string_lossy(),
+        std::process::id()
+    );
+    let temporary_relative = format!(".phoenix/pr-context/{temp_name}");
+    ensure_pr_context_destination_safe(&worktree, &temporary_relative)?;
+    let directory = open_pr_context_directory(&worktree, relative_path, &components)?;
+
+    let descriptor = openat(
+        &directory,
+        temp_name.as_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .map_err(|error| {
+        pr_context_path_error(
+            relative_path,
+            &format!("cannot create private temporary artifact: {error}"),
+        )
+    })?;
+    let mut file = File::from(descriptor);
+    let metadata = file.metadata().map_err(|error| {
+        pr_context_path_error(
+            relative_path,
+            &format!("cannot inspect temporary artifact: {error}"),
+        )
+    })?;
+    #[allow(clippy::unnecessary_cast)] // dev_t and ino_t differ by platform.
+    let matches_file = |name: &std::ffi::OsStr| {
+        fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map(|stat| {
+                (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && stat.st_dev as u64 == metadata.dev()
+                    && stat.st_ino as u64 == metadata.ino()
+            })
+            .unwrap_or(false)
     };
-    let mut bundles: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix))
-        })
-        .collect();
-    bundles.sort_unstable();
-    bundles.reverse(); // newest (lexicographically-greatest timestamp) first
-    for stale in bundles.into_iter().skip(keep) {
-        if let Err(e) = std::fs::remove_file(&stale) {
-            tracing::debug!(path = %stale.display(), error = %e, "failed to prune stale PR context bundle");
+    let remove_our_temporary = || {
+        if matches_file(std::ffi::OsStr::new(&temp_name)) {
+            if let Err(error) = unlinkat(&directory, temp_name.as_str(), UnlinkatFlags::NoRemoveDir)
+            {
+                tracing::warn!(temporary = %temp_name, error = %error, "could not remove temporary artifact link");
+            }
+        }
+    };
+    if let Err(error) = file.write_all(body).and_then(|()| file.sync_all()) {
+        remove_our_temporary();
+        return Err(pr_context_path_error(
+            relative_path,
+            &format!("cannot write temporary artifact: {error}"),
+        ));
+    }
+    before_link(&worktree.join(".phoenix/pr-context"), &temp_name);
+    if !matches_file(std::ffi::OsStr::new(&temp_name)) {
+        return Err(pr_context_path_error(
+            relative_path,
+            "temporary artifact identity changed; entry retained",
+        ));
+    }
+
+    if let Err(error) = linkat(
+        &directory,
+        temp_name.as_str(),
+        &directory,
+        components[2],
+        AtFlags::empty(),
+    ) {
+        let explanation = if error == nix::errno::Errno::EEXIST {
+            "that timestamped destination already exists; it was left unchanged".to_string()
+        } else {
+            error.to_string()
+        };
+        remove_our_temporary();
+        return Err(pr_context_path_error(
+            relative_path,
+            &format!("cannot safely publish artifact: {explanation}"),
+        ));
+    }
+    if !matches_file(components[2]) {
+        return Err(pr_context_path_error(
+            relative_path,
+            "published artifact identity changed; entries retained",
+        ));
+    }
+    remove_our_temporary();
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_pr_context_artifact_secure(
+    _worktree: &Path,
+    relative_path: &str,
+    _body: &[u8],
+) -> Result<(), PrMonitorError> {
+    Err(pr_context_path_error(
+        relative_path,
+        "safe descriptor-relative no-follow creation is unavailable on this platform",
+    ))
+}
+
+fn pr_context_path_error(relative_path: &str, reason: &str) -> PrMonitorError {
+    PrMonitorError::Internal(format!(
+        "Refusing PR context artifact destination `{relative_path}`: {reason}"
+    ))
+}
+
+fn pr_context_components<'a>(
+    worktree: &Path,
+    relative_path: &'a str,
+) -> Result<[&'a std::ffi::OsStr; 3], PrMonitorError> {
+    let relative = Path::new(relative_path);
+    let components: Vec<_> = relative.components().collect();
+    if components.len() != 3
+        || components[0] != std::path::Component::Normal(std::ffi::OsStr::new(".phoenix"))
+        || components[1] != std::path::Component::Normal(std::ffi::OsStr::new("pr-context"))
+        || !components[2]
+            .as_os_str()
+            .to_string_lossy()
+            .starts_with("pr-")
+        || !components[2]
+            .as_os_str()
+            .to_string_lossy()
+            .ends_with(".json")
+    {
+        return Err(pr_context_path_error(
+            relative_path,
+            "the path is not an exact PR-context filename",
+        ));
+    }
+    let parts = [
+        components[0].as_os_str(),
+        components[1].as_os_str(),
+        components[2].as_os_str(),
+    ];
+    if worktree.as_os_str().is_empty() {
+        return Err(pr_context_path_error(relative_path, "empty worktree path"));
+    }
+    Ok(parts)
+}
+
+fn ensure_pr_context_destination_safe(
+    worktree: &Path,
+    relative_path: &str,
+) -> Result<(), PrMonitorError> {
+    let worktree = canonical_pr_context_worktree(worktree)?;
+    let internal_error = |reason: String| {
+        PrMonitorError::Internal(format!(
+            "Refusing PR context artifact destination `{relative_path}`: {reason}"
+        ))
+    };
+    let components = pr_context_components(&worktree, relative_path)
+        .map_err(|_| internal_error("the path is not an exact PR-context filename".into()))?;
+
+    let mut current = worktree.clone();
+    for component in &components {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(internal_error(format!(
+                    "path component `{}` is a symbolic link",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(internal_error(format!(
+                    "cannot inspect `{}`: {error}",
+                    current.display()
+                )));
+            }
         }
     }
+
+    let path_arg = relative_path;
+    let tracked = run_git(&worktree, &["ls-files", "--cached", "--", path_arg])
+        .map_err(|error| internal_error(format!("cannot verify index state: {error}")))?;
+    if !tracked.trim().is_empty() {
+        return Err(internal_error("the destination is tracked by Git".into()));
+    }
+    run_git(&worktree, &["check-ignore", "--quiet", "--", path_arg]).map_err(|error| {
+        internal_error(format!(
+            "the destination is not already ignored by Git (add an ignore rule outside Phoenix before retrying): {error}"
+        ))
+    })?;
+    Ok(())
 }
 
 fn fresh_response(
@@ -2598,6 +2848,7 @@ mod tests {
         assert_eq!(response.unavailable_reason, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_auto_fix_context_targets_explicit_cross_repo_identity() {
         let gh = FakeGh {
@@ -2607,8 +2858,9 @@ mod tests {
             ..FakeGh::default()
         };
 
+        let temp = fixture_repo();
         let capture = capture_pr_auto_fix_context_for_branch_with_client(
-            Path::new("."),
+            temp.path(),
             "branch",
             &gh,
             phoenix_core::llm_language::LlmLanguage::PhoenixNative,
@@ -3199,9 +3451,10 @@ mod tests {
         assert_eq!(coverage_health(&feedback), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn context_writes_typed_artifact_and_no_push_prompt() {
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_repo();
         let gh = FakeGh {
             prs: Ok(vec![pr(7, "OPEN", false, "2026-01-01")]),
             checks: Ok(vec![check("test", "FAILURE", "fail")]),
@@ -3264,6 +3517,13 @@ mod tests {
         assert_eq!(artifact["feedback"]["total"], 0);
         assert_eq!(artifact["feedback"]["unresolved"], 0);
         assert_eq!(artifact["feedback"]["items"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            std::fs::read_dir(temp.path().join(".phoenix/pr-context"))
+                .unwrap()
+                .count(),
+            1,
+            "successful publication leaves no temporary artifact behind"
+        );
     }
 
     #[test]
@@ -3280,39 +3540,344 @@ mod tests {
         assert!(snippet.snippet.is_char_boundary(snippet.snippet.len()));
     }
 
-    #[test]
-    fn prune_keeps_newest_n_per_repo_and_pr_and_ignores_other_bundles() {
-        let temp = TempDir::new().unwrap();
-        let dir = temp.path();
-        for ts in ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"] {
-            std::fs::write(dir.join(format!("pr-owner--repo-12-{ts}.json")), "x").unwrap();
-        }
-        std::fs::write(dir.join("pr-owner--repo-1-2026-01-01.json"), "x").unwrap();
-        std::fs::write(dir.join("pr-other--repo-12-2026-01-04.json"), "x").unwrap();
+    fn fixture_git_repo() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        run_git(temp.path(), &["init", "-q"]).unwrap();
+        run_git(temp.path(), &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(temp.path(), &["config", "user.name", "Fixture"]).unwrap();
+        temp
+    }
 
-        prune_pr_context_bundles(dir, "owner--repo", 12, 2);
+    fn fixture_repo_without_pr_context_ignore() -> tempfile::TempDir {
+        let temp = fixture_git_repo();
+        std::fs::write(
+            temp.path().join(".gitignore"),
+            "!.phoenix/\n!.phoenix/pr-context/\n!.phoenix/pr-context/*\n",
+        )
+        .unwrap();
+        temp
+    }
 
-        let mut remaining: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        remaining.sort();
-        assert_eq!(
-            remaining,
-            vec![
-                "pr-other--repo-12-2026-01-04.json".to_string(),
-                "pr-owner--repo-1-2026-01-01.json".to_string(),
-                "pr-owner--repo-12-2026-01-03.json".to_string(),
-                "pr-owner--repo-12-2026-01-04.json".to_string(),
-            ]
-        );
+    fn fixture_repo() -> tempfile::TempDir {
+        let temp = fixture_git_repo();
+        std::fs::write(temp.path().join(".gitignore"), ".phoenix/pr-context/\n").unwrap();
+        temp
+    }
+
+    fn fixture_repo_ignoring_json_files() -> tempfile::TempDir {
+        let temp = fixture_git_repo();
+        std::fs::write(
+            temp.path().join(".gitignore"),
+            ".phoenix/pr-context/*.json\n",
+        )
+        .unwrap();
+        temp
     }
 
     #[test]
-    fn prune_on_missing_dir_is_a_noop() {
-        let temp = TempDir::new().unwrap();
-        // Must not panic when the directory does not exist.
-        prune_pr_context_bundles(&temp.path().join("nope"), "owner--repo", 1, 3);
+    fn repository_identity_validation_rejects_uncertain_values() {
+        for (owner, name, number) in [
+            ("", "repo", 1),
+            ("owner", "", 1),
+            ("owner/x", "repo", 1),
+            ("owner", "repo", 0),
+        ] {
+            assert!(!valid_pr_repository_identity(&GhPrTarget {
+                repo_owner: owner.to_string(),
+                repo_name: name.to_string(),
+                pr_number: number,
+            }));
+        }
+        assert!(valid_pr_repository_identity(&GhPrTarget {
+            repo_owner: "owner-name".to_string(),
+            repo_name: "repo.name".to_string(),
+            pr_number: 1,
+        }));
+    }
+
+    #[test]
+    fn artifact_guard_accepts_exact_ignored_untracked_path() {
+        let temp = fixture_repo();
+        let relative = ".phoenix/pr-context/pr-owner--repo-7-2026-01-01T00-00-00-000Z.json";
+        ensure_pr_context_destination_safe(temp.path(), relative).unwrap();
+    }
+
+    #[test]
+    fn artifact_guard_rejects_not_ignored_tracked_and_symlink_destinations() {
+        let temp = fixture_repo_without_pr_context_ignore();
+        let relative = ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json";
+        assert!(ensure_pr_context_destination_safe(temp.path(), relative)
+            .expect_err("expected an error")
+            .to_string()
+            .contains("not already ignored"));
+
+        std::fs::write(temp.path().join(".gitignore"), ".phoenix/pr-context/\n").unwrap();
+        std::fs::create_dir_all(temp.path().join(".phoenix/pr-context")).unwrap();
+        std::fs::write(temp.path().join(relative), "existing").unwrap();
+        run_git(temp.path(), &["add", "-f", relative]).unwrap();
+        assert!(ensure_pr_context_destination_safe(temp.path(), relative)
+            .expect_err("expected an error")
+            .to_string()
+            .contains("tracked by Git"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_supports_an_ignored_repository_subdirectory() {
+        let temp = fixture_repo();
+        let subdir = temp.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        std::fs::write(subdir.join(".gitignore"), ".phoenix/pr-context/\n").unwrap();
+        let relative = ".phoenix/pr-context/pr-subdir.json";
+        create_pr_context_artifact_secure(&subdir, relative, b"complete").unwrap();
+        assert_eq!(std::fs::read(subdir.join(relative)).unwrap(), b"complete");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_temporary_path_creates_no_directory() {
+        let temp = fixture_git_repo();
+        let relative = ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json";
+        std::fs::write(temp.path().join(".gitignore"), format!("/{relative}\n")).unwrap();
+        let error =
+            create_pr_context_artifact_secure(temp.path(), relative, b"complete").unwrap_err();
+        assert!(error.to_string().contains("not already ignored"));
+        assert!(!temp.path().join(".phoenix").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_preserves_prior_context_files() {
+        let temp = fixture_repo();
+        let dir = temp.path().join(".phoenix/pr-context");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..5 {
+            std::fs::write(dir.join(format!("pr-old-{n}.json")), b"old").unwrap();
+        }
+        create_pr_context_artifact_secure(temp.path(), ".phoenix/pr-context/pr-new.json", b"new")
+            .unwrap();
+        for n in 0..5 {
+            assert_eq!(
+                std::fs::read(dir.join(format!("pr-old-{n}.json"))).unwrap(),
+                b"old"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_publishers_leave_one_complete_artifact() {
+        let temp = fixture_repo();
+        let relative = ".phoenix/pr-context/pr-concurrent.json";
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = [b"first".as_slice(), b"second".as_slice()]
+                .into_iter()
+                .map(|body| {
+                    let barrier = &barrier;
+                    let root = temp.path();
+                    scope.spawn(move || {
+                        create_pr_context_artifact_with_hook(root, relative, body, |_, _| {
+                            barrier.wait();
+                        })
+                    })
+                })
+                .collect();
+            let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+        });
+        let dir = temp.path().join(".phoenix/pr-context");
+        let content = std::fs::read(temp.path().join(relative)).unwrap();
+        assert!(content == b"first" || content == b"second");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn substituted_temporary_artifact_is_not_accepted_or_removed() {
+        let temp = fixture_repo();
+        let relative = ".phoenix/pr-context/pr-substitution.json";
+        let result = create_pr_context_artifact_with_hook(
+            temp.path(),
+            relative,
+            b"expected",
+            |dir, name| {
+                std::fs::rename(dir.join(name), dir.join("original.json")).unwrap();
+                std::fs::write(dir.join(name), b"foreign").unwrap();
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("identity changed"));
+        let dir = temp.path().join(".phoenix/pr-context");
+        assert_eq!(
+            std::fs::read(dir.join("original.json")).unwrap(),
+            b"expected"
+        );
+        assert!(!dir.join("pr-substitution.json").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().any(|entry| {
+            let entry = entry.unwrap();
+            entry.file_name().to_string_lossy().contains("temporary-")
+                && std::fs::read(entry.path()).unwrap() == b"foreign"
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_json_path_is_guarded_by_narrow_ignore_rule_before_publication() {
+        let temp = fixture_repo_ignoring_json_files();
+        let relative = ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json";
+        create_pr_context_artifact_secure(temp.path(), relative, b"complete").unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join(relative)).unwrap(),
+            b"complete"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path().join(".phoenix/pr-context"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_worktree_argument_is_resolved_before_descriptor_writes() {
+        let temp = fixture_repo();
+        let parent = tempfile::tempdir().unwrap();
+        let alias = parent.path().join("worktree-alias");
+        std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+        let relative = ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json";
+        create_pr_context_artifact_secure(&alias, relative, b"resolved root").unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join(relative)).unwrap(),
+            b"resolved root"
+        );
+        assert!(!parent.path().join(".phoenix").exists());
+    }
+
+    #[test]
+    fn capture_refuses_unignored_destination_without_changing_fixture() {
+        let temp = fixture_repo_without_pr_context_ignore();
+        let before = run_git(temp.path(), &["status", "--porcelain"]).unwrap();
+        let gh = FakeGh {
+            prs: Ok(vec![pr(7, "OPEN", false, "2026-01-01")]),
+            repo: Ok(repo()),
+            ..FakeGh::default()
+        };
+        let Err(error) = capture_pr_auto_fix_context_for_pr_item(
+            temp.path(),
+            &gh_pr_target(&repo(), 7),
+            pr(7, "OPEN", false, "2026-01-01"),
+            &gh,
+            phoenix_core::llm_language::LlmLanguage::PhoenixNative,
+        ) else {
+            panic!("expected an error")
+        };
+        assert!(error.to_string().contains("not already ignored"));
+        assert!(!temp.path().join(".phoenix").exists());
+        assert_eq!(
+            run_git(temp.path(), &["status", "--porcelain"]).unwrap(),
+            before
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_rejects_symlinked_context_parent_without_mutating_target() {
+        let temp = fixture_repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join(".phoenix")).unwrap();
+        let before = std::fs::read_dir(outside.path()).unwrap().count();
+        let gh = FakeGh {
+            prs: Ok(vec![pr(7, "OPEN", false, "2026-01-01")]),
+            repo: Ok(repo()),
+            ..FakeGh::default()
+        };
+
+        let Err(error) = capture_pr_auto_fix_context_for_pr_item(
+            temp.path(),
+            &gh_pr_target(&repo(), 7),
+            pr(7, "OPEN", false, "2026-01-01"),
+            &gh,
+            phoenix_core::llm_language::LlmLanguage::PhoenixNative,
+        ) else {
+            panic!("expected an error")
+        };
+
+        assert!(error.to_string().contains("symbolic link"));
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), before);
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_name_collision_preserves_existing_ignored_artifact() {
+        let temp = fixture_repo();
+        let relative = ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json";
+        let path = temp.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "original").unwrap();
+        let error = create_pr_context_artifact_secure(temp.path(), relative, b"replacement")
+            .expect_err("expected an error");
+        assert!(error
+            .to_string()
+            .contains("already exists; it was left unchanged"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_dir(temp.path().join(".phoenix/pr-context"))
+                .unwrap()
+                .count(),
+            1,
+            "failed publication removes its own temporary entry"
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn unsupported_platform_refuses_before_creating_context_directories() {
+        let temp = fixture_repo();
+        let error = create_pr_context_artifact_secure(
+            temp.path(),
+            ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json",
+            b"complete artifact",
+        )
+        .expect_err("expected an error");
+        assert!(error.to_string().contains("unavailable on this platform"));
+        assert!(!temp.path().join(".phoenix").exists());
+    }
+
+    #[test]
+    fn artifact_guard_rejects_linked_parent_and_unsafe_paths() {
+        let temp = fixture_repo();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path(), temp.path().join(".phoenix")).unwrap();
+            let err = ensure_pr_context_destination_safe(
+                temp.path(),
+                ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json",
+            )
+            .expect_err("expected an error");
+            assert!(err.to_string().contains("symbolic link"));
+        }
+        assert!(ensure_pr_context_destination_safe(temp.path(), "../escape.json").is_err());
+
+        #[cfg(unix)]
+        {
+            let final_link = fixture_repo();
+
+            std::fs::create_dir_all(final_link.path().join(".phoenix/pr-context")).unwrap();
+            let relative = ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json";
+            std::os::unix::fs::symlink(
+                final_link.path().join("outside"),
+                final_link.path().join(relative),
+            )
+            .unwrap();
+            assert!(
+                ensure_pr_context_destination_safe(final_link.path(), relative)
+                    .expect_err("expected an error")
+                    .to_string()
+                    .contains("symbolic link")
+            );
+        }
     }
 
     #[test]
@@ -3325,7 +3890,7 @@ mod tests {
 
     #[test]
     fn non_open_auto_fix_error_carries_observations() {
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_repo();
         let gh = FakeGh {
             prs: Ok(vec![pr(7, "MERGED", false, "2026-01-01")]),
             repo: Ok(repo()),
@@ -3337,7 +3902,7 @@ mod tests {
             &gh,
             phoenix_core::llm_language::LlmLanguage::PhoenixNative,
         )
-        .unwrap_err();
+        .expect_err("expected an error");
         match err {
             PrMonitorError::BadRequestWithObservations {
                 message,
@@ -3357,7 +3922,7 @@ mod tests {
 
     #[test]
     fn context_failure_writes_no_artifact() {
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_repo();
         let gh = FakeGh {
             prs: Ok(vec![]),
             ..FakeGh::default()
@@ -3368,7 +3933,7 @@ mod tests {
             &gh,
             phoenix_core::llm_language::LlmLanguage::PhoenixNative,
         )
-        .unwrap_err();
+        .expect_err("expected an error");
         assert!(matches!(err, PrMonitorError::BadRequest(_)));
         assert!(!temp.path().join(".phoenix/pr-context").exists());
     }

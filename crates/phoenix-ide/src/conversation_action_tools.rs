@@ -640,11 +640,10 @@ impl RoutedTool for CreateConversation {
 }
 
 fn validated_creation_directory(cwd: &str, home: &std::path::Path) -> Result<String, String> {
-    let cwd = cwd.trim();
     let path = if cwd == "~" {
         home.to_path_buf()
     } else if let Some(relative) = cwd.strip_prefix("~/") {
-        home.join(relative)
+        home.join(relative.trim_start_matches('/'))
     } else {
         std::path::PathBuf::from(cwd)
     };

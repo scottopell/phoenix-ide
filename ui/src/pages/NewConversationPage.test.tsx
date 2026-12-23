@@ -1,10 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { NewConversationPage } from './NewConversationPage';
 import { recoveryDiscoveryDelay } from './recoveryPolling';
 import { ConversationProvider } from '../conversation';
 import type { ProductConversationCreationObservation } from '../api';
+import type { ProductConversationCreationRecoveryResponse } from '../generated/ProductConversationCreationRecoveryResponse';
 import { ApiResponseError } from '../api';
 
 const { apiMock, creationStoreMock, creationStoreState } = vi.hoisted(() => ({
@@ -226,6 +227,19 @@ describe('NewConversationPage', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Send' })[0]!);
     await waitFor(() => expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({
       cwd: selectedPath, objective: 'Check the selected directory',
+    })));
+  });
+
+  it('sends a cwd with trailing whitespace unchanged', async () => {
+    const cwd = '/home/user/projects ';
+    renderPage();
+    await settleInitialPageWork();
+    fireEvent.change(screen.getAllByRole('textbox', { name: 'Directory' })[0]!, { target: { value: cwd } });
+    fireEvent.change(screen.getAllByPlaceholderText('What would you like to work on?')[0]!, { target: { value: 'Use the exact path' } });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Send' })[0]).toBeEnabled());
+    fireEvent.click(screen.getAllByRole('button', { name: 'Send' })[0]!);
+    await waitFor(() => expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({
+      cwd, objective: 'Use the exact path',
     })));
   });
 
@@ -492,6 +506,43 @@ describe('NewConversationPage', () => {
     await waitFor(() => expect(apiMock.deleteProductConversationCreation).toHaveBeenCalledExactlyOnceWith('exact-request'));
     await waitFor(() => expect(screen.queryByLabelText('Current creation result')).not.toBeInTheDocument());
     expect(storedCreation()).toBeNull();
+  });
+
+  it.each([false, true])('retains blocked deletion guidance while re-observation is pending (discovery row: %s)', async (hasDiscoveryRow) => {
+    apiMock.getProductConversationCreation.mockReset();
+    apiMock.deleteProductConversationCreation.mockReset().mockResolvedValue(undefined);
+    seedAcceptedCreation('blocked-request', 'blocked-product');
+    apiMock.getProductConversationCreation.mockResolvedValueOnce({
+      kind: 'failed', request_id: 'blocked-request', product_conversation_id: 'blocked-product',
+      status: 'cleanup_ambiguous', provisioning_stage: 'resolve_repository',
+      stage_updated_at: '2026-01-01T00:00:00Z', error: 'Ownership remains ambiguous', allowed_actions: ['delete'],
+    }).mockImplementation(() => new Promise(() => {}));
+    if (hasDiscoveryRow) {
+      const response: ProductConversationCreationRecoveryResponse = { product_creations: [{
+        request_id: 'blocked-request', status: 'cleanup_ambiguous', cwd: '/repo', objective: 'Blocked creation',
+        model: 'claude', effort: null, access_plan: null, workspace: 'managed_worktree', images: [],
+        llm_language: 'English', updated_at: '2026-01-01T00:00:00Z',
+        last_error: null, allowed_actions: ['delete'], published_product_conversation_id: null,
+      }], next_cursor: null };
+      apiMock.listProductConversationCreations.mockResolvedValue(response);
+    } else {
+      apiMock.listProductConversationCreations.mockRejectedValue(new Error('Discovery unavailable'));
+    }
+    apiMock.deleteProductConversationCreation.mockRejectedValueOnce(new ApiResponseError('Deletion is blocked; retry after the effect completes.', 400));
+    renderPage();
+    const exact = (await screen.findAllByLabelText('Current creation result'))[0]!;
+    fireEvent.click(within(exact).getByRole('button', { name: 'Discard' }));
+    await waitFor(() => expect(apiMock.deleteProductConversationCreation).toHaveBeenCalledWith('blocked-request'));
+    await waitFor(() => expect(apiMock.getProductConversationCreation).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByLabelText('Current creation result')).not.toBeInTheDocument());
+    const guidance = 'Deletion is blocked; retry after the effect completes.';
+    const cards = document.querySelectorAll('.new-conv-card, .new-conv-content.mobile-only');
+    expect(cards).toHaveLength(2);
+    await waitFor(() => {
+      for (const card of cards) expect(within(card as HTMLElement).getAllByText(guidance)).toHaveLength(1);
+    });
+    expect(storedCreation()).not.toBeNull();
+    apiMock.getProductConversationCreation.mockReset();
   });
 
   it.each(['retry_delivery', 'cancel', 'delete'] as const)('resumes exact observation after a lost %s action response', async (action) => {

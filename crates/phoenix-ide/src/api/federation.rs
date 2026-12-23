@@ -4109,11 +4109,10 @@ fn native_db_error(error: crate::db::DbError) -> NativeActionFailure {
 }
 
 fn normalized_native_cwd(cwd: &str, home: &std::path::Path) -> Result<String, NativeActionFailure> {
-    let cwd = cwd.trim();
     let path = if cwd == "~" {
         home.to_path_buf()
     } else if let Some(suffix) = cwd.strip_prefix("~/") {
-        home.join(suffix)
+        home.join(suffix.trim_start_matches('/'))
     } else {
         std::path::PathBuf::from(cwd)
     };
@@ -4863,7 +4862,8 @@ fn native_verify_create_options(
 
 fn native_absolute_path(path: &str) -> bool {
     // Remote paths may be Windows or Unix; never resolve them on the source host.
-    native_option_string(path)
+    !path.is_empty()
+        && !path.chars().any(char::is_control)
         && (path.starts_with('/')
             || path.starts_with("\\\\")
             || (path.as_bytes().get(1) == Some(&b':')
@@ -4875,8 +4875,7 @@ fn native_absolute_path(path: &str) -> bool {
 }
 
 fn source_native_options_cwd(cwd: &str) -> Result<String, FederationClientError> {
-    let cwd = cwd.trim();
-    if !native_option_string(cwd) {
+    if cwd.is_empty() || cwd.chars().any(char::is_control) {
         return Err(native_protocol("invalid cwd"));
     }
     Ok(cwd.to_owned())
@@ -5457,6 +5456,25 @@ pub(crate) async fn remote_native_rename(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_cwd_helpers_preserve_trailing_space_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("project ");
+        std::fs::create_dir(&selected).unwrap();
+        let cwd = selected.to_string_lossy().into_owned();
+
+        assert_eq!(source_native_options_cwd(&cwd).unwrap(), cwd);
+        assert!(native_absolute_path(&cwd));
+        assert_eq!(
+            normalized_native_cwd(&cwd, temp.path()).unwrap(),
+            selected
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        );
+    }
 
     fn remote_continue_fixture() -> RemoteContinueRequest {
         let caller_instance_id = InstanceId::new();

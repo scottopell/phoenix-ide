@@ -901,7 +901,7 @@ async fn managed_worktrees_disk(
         Ok(paths) => paths,
         Err(e) => {
             tracing::debug!(error = %e, "managed worktree aggregate: failed to enumerate worktrees");
-            return not_measured_managed_worktrees(LABEL, PATTERN);
+            return not_measured_managed_worktrees(LABEL);
         }
     };
     let conversations = match db.managed_worktree_conversations().await {
@@ -937,20 +937,17 @@ async fn managed_worktrees_disk(
         Ok(value) => value,
         Err(e) => {
             tracing::debug!(error = %e, "managed worktree aggregate: sizing task failed");
-            not_measured_managed_worktrees(LABEL, PATTERN)
+            not_measured_managed_worktrees(LABEL)
         }
     }
 }
 
-fn not_measured_managed_worktrees(
-    label: &str,
-    pattern: &str,
-) -> (DiskEntry, Vec<ManagedWorktreeDiskEntry>) {
+fn not_measured_managed_worktrees(label: &str) -> (DiskEntry, Vec<ManagedWorktreeDiskEntry>) {
     (
         DiskEntry {
             category: DiskCategory::ManagedWorktrees,
             label: label.to_string(),
-            path: pattern.to_string(),
+            path: unknown_aggregate_path(),
             size: DiskSize::NotMeasured,
         },
         Vec::new(),
@@ -991,6 +988,7 @@ fn managed_worktrees_from_conversations_with_authority(
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut total: u64 = 0;
     let mut any = false;
+    let mut legacy_placement_only = true;
     let by_path = worktree_conversation_index(conversations);
     let mut details = Vec::new();
 
@@ -999,6 +997,7 @@ fn managed_worktrees_from_conversations_with_authority(
             continue;
         }
         let wt = Path::new(path);
+        legacy_placement_only &= is_legacy_managed_worktree_path(wt);
         let repository = crate::git_ops::repo_root_from_phoenix_worktree(wt).map(|root| {
             if !roots.contains(&root) {
                 roots.push(root.clone());
@@ -1030,7 +1029,11 @@ fn managed_worktrees_from_conversations_with_authority(
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    let path = aggregate_pattern_path(&roots, pattern);
+    let path = if legacy_placement_only && !roots.is_empty() {
+        aggregate_pattern_path(&roots, pattern)
+    } else {
+        unknown_aggregate_path()
+    };
     let size = if any {
         DiskSize::Measured { bytes: total }
     } else {
@@ -1144,6 +1147,21 @@ fn disk_size_rank(size: &DiskSize) -> (u8, u64) {
     }
 }
 
+fn is_legacy_managed_worktree_path(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "worktrees")
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == ".phoenix")
+}
+
+fn unknown_aggregate_path() -> String {
+    "Unknown (managed worktree placement unavailable or non-legacy)".to_string()
+}
+
 fn aggregate_pattern_path(roots: &[PathBuf], pattern: &str) -> String {
     match roots {
         [root] => root.join(pattern).display().to_string(),
@@ -1162,10 +1180,8 @@ fn aggregate_pattern_path(roots: &[PathBuf], pattern: &str) -> String {
 /// project's `{repo_root}/.phoenix/worktrees/`, so there is no single
 /// startup-known path to size — the set is resolved per request from the DB.
 ///
-/// Each `.phoenix/pr-context` directory is small and owned (capacity-bounded by
-/// the capture-site retention), so summing them is a cheap bounded walk, not an
-/// open-ended recursion. A failed DB query yields a `NotMeasured` row rather
-/// than failing the whole snapshot.
+/// A failed DB query yields a `NotMeasured` row rather than failing the whole
+/// snapshot.
 async fn pr_context_aggregate(db: &crate::db::Database) -> DiskEntry {
     const LABEL: &str = "PR auto-fix context";
     const PATTERN: &str = ".phoenix/worktrees/*/.phoenix/pr-context";
@@ -1177,7 +1193,7 @@ async fn pr_context_aggregate(db: &crate::db::Database) -> DiskEntry {
             return DiskEntry {
                 category: DiskCategory::PrContext,
                 label: LABEL.to_string(),
-                path: PATTERN.to_string(),
+                path: unknown_aggregate_path(),
                 size: DiskSize::NotMeasured,
             };
         }
@@ -1195,12 +1211,14 @@ fn pr_context_entry_from_paths<'a>(
     let mut any = false;
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut legacy_placement_only = true;
 
     for path in paths {
         if !seen.insert(path.to_string()) {
             continue;
         }
         let wt = Path::new(path);
+        legacy_placement_only &= is_legacy_managed_worktree_path(wt);
         let ctx_dir = wt.join(".phoenix").join("pr-context");
         if let Some(root) = crate::git_ops::repo_root_from_phoenix_worktree(wt) {
             if !roots.contains(&root) {
@@ -1214,7 +1232,11 @@ fn pr_context_entry_from_paths<'a>(
         total = total.saturating_add(dir_size(&ctx_dir));
     }
 
-    let path = aggregate_pattern_path(&roots, pattern);
+    let path = if legacy_placement_only && !roots.is_empty() {
+        aggregate_pattern_path(&roots, pattern)
+    } else {
+        unknown_aggregate_path()
+    };
     let size = if any {
         DiskSize::Measured { bytes: total }
     } else {
@@ -1988,6 +2010,46 @@ mod tests {
     }
 
     #[test]
+    fn empty_worktree_and_context_inventories_have_unknown_aggregate_paths() {
+        let (worktrees, _) = managed_worktrees_from_conversations(
+            "Managed worktrees",
+            ".phoenix/worktrees/*",
+            &[],
+            &[],
+        );
+        let context = pr_context_entry_from_paths(
+            "PR context",
+            ".phoenix/worktrees/*/.phoenix/pr-context",
+            std::iter::empty(),
+        );
+        assert_eq!(worktrees.path, unknown_aggregate_path());
+        assert_eq!(context.path, unknown_aggregate_path());
+        assert_eq!(worktrees.size, DiskSize::Absent);
+        assert_eq!(context.size, DiskSize::Absent);
+    }
+
+    #[test]
+    fn managed_worktrees_aggregate_does_not_claim_legacy_path_for_external_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = dir.path().join("Developer/Phoenix/conversation/checkout");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("source.rs"), b"code").unwrap();
+
+        let (entry, _) = managed_worktrees_from_conversations(
+            "Managed worktrees",
+            ".phoenix/worktrees/*",
+            &[],
+            &[external.to_string_lossy().to_string()],
+        );
+
+        assert_eq!(entry.size, DiskSize::Measured { bytes: 4 });
+        assert_eq!(
+            entry.path,
+            "Unknown (managed worktree placement unavailable or non-legacy)"
+        );
+    }
+
+    #[test]
     fn context_exhausted_uncontinued_worktree_is_live_not_leftover() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
@@ -2073,6 +2135,28 @@ mod tests {
             repo.join(".phoenix/worktrees/*/.phoenix/pr-context")
                 .display()
                 .to_string()
+        );
+    }
+
+    #[test]
+    fn pr_context_aggregate_does_not_claim_legacy_path_for_external_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = dir.path().join("Developer/Phoenix/conversation/checkout");
+        let ctx = external.join(".phoenix/pr-context");
+        fs::create_dir_all(&ctx).unwrap();
+        fs::write(ctx.join("context.json"), b"1234").unwrap();
+        let external = external.to_string_lossy().to_string();
+
+        let entry = pr_context_entry_from_paths(
+            "PR auto-fix context",
+            ".phoenix/worktrees/*/.phoenix/pr-context",
+            [external.as_str()],
+        );
+
+        assert_eq!(entry.size, DiskSize::Measured { bytes: 4 });
+        assert_eq!(
+            entry.path,
+            "Unknown (managed worktree placement unavailable or non-legacy)"
         );
     }
 

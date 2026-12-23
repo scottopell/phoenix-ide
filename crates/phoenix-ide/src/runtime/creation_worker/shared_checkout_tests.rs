@@ -15,15 +15,19 @@ use phoenix_core::llm_language::LlmLanguage;
 use phoenix_llm::ModelRegistry;
 use std::collections::BTreeMap;
 
-fn manager(db: Database) -> Arc<RuntimeManager> {
-    Arc::new(RuntimeManager::new(
+fn manager(db: Database, home: &Path) -> Arc<RuntimeManager> {
+    let environment = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(home);
+    let retriever = Arc::new(db.fts_retriever());
+    Arc::new(RuntimeManager::new_with_message_retriever_and_runtime_env(
         db,
         Arc::new(ModelRegistry::new_empty()),
+        retriever,
         PlatformCapability::None {
             details: "test".to_string(),
         },
         Arc::new(McpClientManager::new()),
         None,
+        &environment,
     ))
 }
 
@@ -32,7 +36,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 struct Fixture {
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     repo: PathBuf,
     /// A subdirectory of the checkout: the conversation must keep exactly this path.
     cwd: PathBuf,
@@ -69,7 +73,7 @@ fn dirty_checkout() -> Fixture {
     std::fs::write(repo.join("debug.log"), "ignored\n").unwrap();
     let cwd = repo.join("pkg/sub");
     Fixture {
-        _directory: directory,
+        directory,
         repo,
         cwd,
     }
@@ -191,7 +195,8 @@ async fn shared_checkout_publishes_in_the_exact_directory_and_survives_close() {
     let fixture = dirty_checkout();
     let before = snapshot(&fixture.repo);
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
 
     accept(
         &db,
@@ -247,7 +252,8 @@ async fn retrying_a_shared_request_replays_without_a_second_effect() {
     let fixture = dirty_checkout();
     let before = snapshot(&fixture.repo);
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
     let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
     accept(&db, "shared-retry", &shared).await;
     drain_pending_jobs(&manager).await.unwrap();
@@ -291,7 +297,8 @@ async fn cancelling_a_shared_request_leaves_the_checkout_alone() {
     let fixture = dirty_checkout();
     let before = snapshot(&fixture.repo);
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
 
     // Cancelled before any worker touched it.
     accept(
@@ -346,21 +353,40 @@ async fn cancelling_a_shared_request_leaves_the_checkout_alone() {
 }
 
 #[tokio::test]
-async fn failed_shared_creation_on_a_plain_directory_creates_nothing() {
+async fn shared_checkout_rejects_plain_directory_at_acceptance() {
     let directory = tempfile::tempdir().unwrap();
     let plain = directory.path().canonicalize().unwrap();
     std::fs::write(plain.join("keep.txt"), "mine\n").unwrap();
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let shared = intent(&plain, ProductCreationWorkspace::UseThisCheckout);
+
+    assert!(db
+        .accept_product_creation("shared-plain", &shared)
+        .await
+        .is_err());
+    assert!(db
+        .get_product_creation_job("shared-plain")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(std::fs::read_dir(&plain).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn shared_checkout_fails_if_checkout_disappears_after_acceptance() {
+    let fixture = dirty_checkout();
+    let db = Database::open_in_memory().await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
     accept(
         &db,
-        "shared-plain",
-        &intent(&plain, ProductCreationWorkspace::UseThisCheckout),
+        "shared-disappeared",
+        &intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout),
     )
     .await;
     let claimed = db
         .claim_product_creation(
-            "shared-plain",
+            "shared-disappeared",
             "worker",
             "token",
             phoenix_time::utc_now(),
@@ -369,19 +395,20 @@ async fn failed_shared_creation_on_a_plain_directory_creates_nothing() {
         .await
         .unwrap()
         .unwrap();
+    let git_dir = fixture.repo.join(".git");
+    let moved_git_dir = fixture.directory.path().join("saved-git-dir");
+    std::fs::rename(&git_dir, &moved_git_dir).unwrap();
 
     let error = process_claimed_product_creation(&manager, &claimed)
         .await
         .unwrap_err();
     assert!(error.contains("requires a Git checkout"), "{error}");
-    let failed = job(&db, "shared-plain").await;
-    assert!(failed.published_conversation_id.is_none());
-    assert_no_git_ownership(&db, "shared-plain").await;
-    assert_eq!(
-        std::fs::read_dir(&plain).unwrap().count(),
-        1,
-        "nothing was created in the directory"
-    );
+    assert!(job(&db, "shared-disappeared")
+        .await
+        .published_conversation_id
+        .is_none());
+    assert_no_git_ownership(&db, "shared-disappeared").await;
+    std::fs::rename(&moved_git_dir, git_dir).unwrap();
 }
 
 #[tokio::test]
@@ -389,47 +416,48 @@ async fn shared_checkout_keeps_ordinary_path_validation_and_never_creates_direct
     let fixture = dirty_checkout();
     let before = snapshot(&fixture.repo);
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
     let link = fixture.repo.with_extension("link");
     std::os::unix::fs::symlink(&fixture.repo, &link).unwrap();
     let missing = fixture.repo.join("not-created-yet");
-    for (request_id, cwd, expected) in [
-        ("shared-symlink", link.clone(), None),
-        (
-            "shared-missing",
-            missing.clone(),
-            Some("needs an existing directory"),
-        ),
-    ] {
-        accept(
-            &db,
-            request_id,
-            &intent(&cwd, ProductCreationWorkspace::UseThisCheckout),
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
+    accept(
+        &db,
+        "shared-symlink",
+        &intent(&link, ProductCreationWorkspace::UseThisCheckout),
+    )
+    .await;
+    let claimed = db
+        .claim_product_creation(
+            "shared-symlink",
+            "worker",
+            "token",
+            phoenix_time::utc_now(),
+            chrono::Duration::seconds(30),
         )
-        .await;
-        let claimed = db
-            .claim_product_creation(
-                request_id,
-                "worker",
-                "token",
-                phoenix_time::utc_now(),
-                chrono::Duration::seconds(30),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let error = process_claimed_product_creation(&manager, &claimed)
-            .await
-            .unwrap_err();
-        if let Some(expected) = expected {
-            assert!(error.contains(expected), "{error}");
-        }
-        assert!(job(&db, request_id)
-            .await
-            .published_conversation_id
-            .is_none());
-        assert_no_git_ownership(&db, request_id).await;
-    }
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(process_claimed_product_creation(&manager, &claimed)
+        .await
+        .is_err());
+    assert!(job(&db, "shared-symlink")
+        .await
+        .published_conversation_id
+        .is_none());
+    assert_no_git_ownership(&db, "shared-symlink").await;
+    assert!(db
+        .accept_product_creation(
+            "shared-missing",
+            &intent(&missing, ProductCreationWorkspace::UseThisCheckout)
+        )
+        .await
+        .is_err());
+    assert!(db
+        .get_product_creation_job("shared-missing")
+        .await
+        .unwrap()
+        .is_none());
     assert!(!missing.exists());
     std::fs::remove_file(&link).unwrap();
     assert_eq!(snapshot(&fixture.repo), before);
@@ -439,7 +467,8 @@ async fn shared_checkout_keeps_ordinary_path_validation_and_never_creates_direct
 async fn shared_and_managed_conversations_coexist_and_close_independently() {
     let fixture = dirty_checkout();
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
     let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
     accept(&db, "shared-a", &shared).await;
     accept(&db, "shared-b", &shared).await;
@@ -469,7 +498,16 @@ async fn shared_and_managed_conversations_coexist_and_close_independently() {
     let (managed_job, managed_conversation) = &published[2];
     assert_eq!(managed_conversation.conv_mode.label(), "Product");
     let managed_worktree = PathBuf::from(&managed_conversation.cwd);
-    assert!(managed_worktree.starts_with(fixture.repo.join(".phoenix/worktrees")));
+    assert_eq!(
+        managed_worktree,
+        manager
+            .runtime_home()
+            .canonicalize()
+            .unwrap()
+            .join("Developer/Phoenix")
+            .join(managed_job.product_conversation_id.as_str())
+            .join("checkout")
+    );
     assert!(managed_worktree.is_dir());
     assert_eq!(published[0].1.cwd, published[1].1.cwd);
     assert_eq!(published[0].1.cwd, fixture.cwd.to_string_lossy());
@@ -549,10 +587,58 @@ fn git_status_of(snapshot: &CheckoutSnapshot) -> String {
 }
 
 #[tokio::test]
-async fn default_workspace_still_allocates_a_managed_worktree() {
+async fn managed_siblings_have_distinct_external_checkouts() {
     let fixture = dirty_checkout();
     let db = Database::open_in_memory().await.unwrap();
-    let manager = manager(db.clone());
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
+    let creation_intent = intent(&fixture.repo, ProductCreationWorkspace::ManagedWorktree);
+    accept(&db, "sibling-one", &creation_intent).await;
+    accept(&db, "sibling-two", &creation_intent).await;
+    drain_pending_jobs(&manager).await.unwrap();
+    let first = job(&db, "sibling-one").await;
+    let second = job(&db, "sibling-two").await;
+    let first_conversation = db
+        .get_conversation(first.published_conversation_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    let second_conversation = db
+        .get_conversation(second.published_conversation_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    let root = home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Developer/Phoenix");
+    let first_path = root
+        .join(first.product_conversation_id.as_str())
+        .join("checkout");
+    let second_path = root
+        .join(second.product_conversation_id.as_str())
+        .join("checkout");
+    assert_ne!(first_path, second_path);
+    assert_eq!(Path::new(&first_conversation.cwd), first_path);
+    assert_eq!(Path::new(&second_conversation.cwd), second_path);
+    std::fs::write(first_path.join("sibling-only"), b"one").unwrap();
+    assert!(!second_path.join("sibling-only").exists());
+    assert!(!fixture.repo.join("sibling-only").exists());
+}
+
+#[tokio::test]
+async fn default_workspace_still_allocates_a_managed_worktree() {
+    let fixture = dirty_checkout();
+    std::fs::write(
+        fixture.repo.join(".git/info/exclude"),
+        b"existing-rule\n\xff\xfe",
+    )
+    .unwrap();
+    let before = snapshot(&fixture.repo);
+    let index_before = std::fs::read(fixture.repo.join(".git/index")).unwrap();
+    let exclude_before = std::fs::read(fixture.repo.join(".git/info/exclude")).unwrap();
+    let db = Database::open_in_memory().await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
     accept(
         &db,
         "managed-default",
@@ -569,10 +655,323 @@ async fn default_workspace_still_allocates_a_managed_worktree() {
         .get_conversation(published.published_conversation_id.as_ref().unwrap())
         .await
         .unwrap();
+    let after = snapshot(&fixture.repo);
+    assert_eq!(before.files, after.files);
+    let without_worktree_registration = |snapshot: &CheckoutSnapshot| {
+        snapshot
+            .git_state
+            .iter()
+            .filter(|entry| !entry.starts_with("[\"worktree\", \"list\", \"--porcelain\"]\n"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        without_worktree_registration(&before),
+        without_worktree_registration(&after)
+    );
+    assert_eq!(
+        index_before,
+        std::fs::read(fixture.repo.join(".git/index")).unwrap()
+    );
+    assert_eq!(
+        exclude_before,
+        std::fs::read(fixture.repo.join(".git/info/exclude")).unwrap()
+    );
     assert_eq!(conversation.conv_mode.label(), "Product");
-    assert!(Path::new(&conversation.cwd).starts_with(fixture.repo.join(".phoenix/worktrees")));
+    assert_eq!(
+        PathBuf::from(&conversation.cwd),
+        manager
+            .runtime_home()
+            .canonicalize()
+            .unwrap()
+            .join("Developer/Phoenix")
+            .join(published.product_conversation_id.as_str())
+            .join("checkout")
+    );
     assert_eq!(
         environment_kind(&db, &conversation.id).await,
         "allocated_worktree"
     );
+}
+
+async fn reserve_fixture_checkout(
+    db: &Database,
+    fixture: &Fixture,
+) -> crate::db::ClaimedProductCreationJob {
+    let owner = intent(&fixture.repo, ProductCreationWorkspace::ManagedWorktree);
+    accept(db, "custody-owner", &owner).await;
+    let now = phoenix_time::utc_now();
+    let claim = db
+        .claim_product_creation(
+            "custody-owner",
+            "custody-worker",
+            "custody-token",
+            now,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db
+        .reserve_product_creation_resource(
+            "custody-reservation",
+            "custody-owner",
+            &claim.claim,
+            fixture.repo.to_str().unwrap(),
+            fixture.repo.to_str().unwrap(),
+            now,
+        )
+        .await
+        .unwrap());
+    claim
+}
+
+#[tokio::test]
+async fn unpublished_reservation_fences_real_shared_checkout_and_preserves_replay() {
+    let fixture = dirty_checkout();
+    let db = Database::open_in_memory().await.unwrap();
+    let original = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
+    accept(&db, "already-accepted", &original).await;
+    reserve_fixture_checkout(&db, &fixture).await;
+    assert!(matches!(
+        db.accept_product_creation("already-accepted", &original)
+            .await
+            .unwrap(),
+        ProductCreationAcceptOutcome::Replayed(_)
+    ));
+    assert!(db
+        .accept_product_creation("new-supplied", &original)
+        .await
+        .is_err());
+    #[cfg(unix)]
+    {
+        let alias = fixture.directory.path().join("alias");
+        std::os::unix::fs::symlink(&fixture.repo, &alias).unwrap();
+        let aliased = intent(
+            &alias.join("pkg/sub"),
+            ProductCreationWorkspace::UseThisCheckout,
+        );
+        assert!(db
+            .accept_product_creation("aliased-supplied", &aliased)
+            .await
+            .is_err());
+    }
+    assert!(db
+        .get_product_creation_job("new-supplied")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn shared_checkout_publication_fence_uses_the_durable_reservation() {
+    let fixture = dirty_checkout();
+    let db = Database::open_in_memory().await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
+    let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
+    accept(&db, "shared-before-reservation", &shared).await;
+    let claimed = db
+        .claim_product_creation(
+            "shared-before-reservation",
+            "shared-worker",
+            "shared-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reserve_fixture_checkout(&db, &fixture).await;
+
+    assert!(process_claimed_product_creation(&manager, &claimed)
+        .await
+        .is_err());
+    assert!(job(&db, "shared-before-reservation")
+        .await
+        .published_conversation_id
+        .is_none());
+    let effect_admissions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1",
+    )
+    .bind("shared-before-reservation")
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(effect_admissions, 0, "shared checkout admits no Git effect");
+    assert!(fixture.cwd.is_dir());
+}
+
+#[tokio::test]
+async fn shared_checkout_is_rejected_after_real_cleanup_admission() {
+    let fixture = dirty_checkout();
+    let db = Database::open_in_memory().await.unwrap();
+    let owner_intent = intent(&fixture.repo, ProductCreationWorkspace::ManagedWorktree);
+    accept(&db, "cleanup-first-owner", &owner_intent).await;
+    let owner = db
+        .claim_product_creation(
+            "cleanup-first-owner",
+            "owner-worker",
+            "owner-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let resource = fixture.cwd.to_string_lossy().into_owned();
+    assert!(db
+        .reserve_product_creation_resource(
+            "cleanup-first-owner:resource",
+            "cleanup-first-owner",
+            &owner.claim,
+            &resource,
+            &resource,
+            phoenix_time::utc_now(),
+        )
+        .await
+        .unwrap());
+    assert!(db
+        .record_product_creation_resource_ownership(
+            "cleanup-first-owner",
+            &owner.claim,
+            &resource,
+            "cleanup-first-owner-token",
+            phoenix_time::utc_now(),
+        )
+        .await
+        .unwrap());
+    assert!(db
+        .cancel_product_creation("cleanup-first-owner", phoenix_time::utc_now())
+        .await
+        .unwrap());
+    let cleanup = db
+        .claim_next_product_creation_cleanup(
+            "cleanup-worker",
+            "cleanup-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db
+        .admit_product_creation_cleanup_effect(
+            &cleanup,
+            &cleanup.reservations[0],
+            "cleanup-first-effect"
+        )
+        .await
+        .unwrap());
+    let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
+    assert!(db
+        .accept_product_creation("shared-after-cleanup", &shared)
+        .await
+        .is_err());
+    assert!(db
+        .get_product_creation_job("shared-after-cleanup")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(fixture.cwd.is_dir());
+}
+
+#[tokio::test]
+async fn real_cleanup_admission_refuses_checkout_accepted_as_shared_first() {
+    let fixture = dirty_checkout();
+    let db = Database::open_in_memory().await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let manager = manager(db.clone(), home.path());
+    let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
+    accept(&db, "shared-before-cleanup", &shared).await;
+    let shared_claim = db
+        .claim_product_creation(
+            "shared-before-cleanup",
+            "shared-worker",
+            "shared-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let owner_intent = intent(&fixture.repo, ProductCreationWorkspace::ManagedWorktree);
+    accept(&db, "cleanup-owner", &owner_intent).await;
+    let owner = db
+        .claim_product_creation(
+            "cleanup-owner",
+            "owner-worker",
+            "owner-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let resource = fixture.repo.to_string_lossy().into_owned();
+    assert!(db
+        .reserve_product_creation_resource(
+            "cleanup-owner:resource",
+            "cleanup-owner",
+            &owner.claim,
+            &resource,
+            &resource,
+            phoenix_time::utc_now(),
+        )
+        .await
+        .unwrap());
+    assert!(db
+        .record_product_creation_resource_ownership(
+            "cleanup-owner",
+            &owner.claim,
+            &resource,
+            "cleanup-owner-token",
+            phoenix_time::utc_now(),
+        )
+        .await
+        .unwrap());
+    assert!(db
+        .cancel_product_creation("cleanup-owner", phoenix_time::utc_now())
+        .await
+        .unwrap());
+    let cleanup = db
+        .claim_next_product_creation_cleanup(
+            "cleanup-worker",
+            "cleanup-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let reservation = &cleanup.reservations[0];
+    assert!(!db
+        .admit_product_creation_cleanup_effect(&cleanup, reservation, "real-cleanup-effect")
+        .await
+        .unwrap());
+
+    assert!(process_claimed_product_creation(&manager, &shared_claim)
+        .await
+        .is_err());
+    assert!(job(&db, "shared-before-cleanup")
+        .await
+        .published_conversation_id
+        .is_none());
+    let shared_effect_admissions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1",
+    )
+    .bind("shared-before-cleanup")
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(shared_effect_admissions, 0);
+    let cleanup_effect_admissions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1",
+    )
+    .bind("cleanup-owner")
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(cleanup_effect_admissions, 0);
 }

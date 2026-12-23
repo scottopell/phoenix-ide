@@ -46,6 +46,49 @@ describe('conversationIdentity', () => {
     }))).toBe('Phoenix IDE');
   });
 
+  it('does not use a managed Product workspace as a project label', () => {
+    const managed = makeConversation({
+      conv_mode_label: 'Product',
+      project_name: null,
+      cwd: '/Users/alice/Developer/Phoenix/id/checkout',
+      worktree_path: '/Users/alice/Developer/Phoenix/id/checkout',
+      slug: '',
+    });
+    expect(getConversationProjectLabel(managed)).toBeNull();
+    expect(getConversationDisplayTitle(managed)).toBe('Untitled conversation');
+    expect(getConversationProjectLabel({ ...managed, project_name: 'source-repo' })).toBe('source-repo');
+    expect(getConversationProjectLabel({ ...managed, cwd: '/custom/workspace', worktree_path: '/custom/workspace' })).toBeNull();
+  });
+
+  it('retains meaningful source labels for legacy Product worktrees', () => {
+    const legacy = makeConversation({
+      conv_mode_label: 'Product',
+      project_name: null,
+      cwd: '/Users/alice/source-repo/.phoenix/worktrees/123e4567-e89b-12d3-a456-426614174000/',
+      slug: '',
+    });
+    expect(getConversationProjectLabel(legacy)).toBe('source-repo');
+    expect(getConversationProjectLabel({ ...legacy, cwd: '/unrelated', worktree_path: legacy.cwd })).toBe('source-repo');
+    expect(getConversationDisplayTitle(legacy)).toBe('source-repo');
+    expect(getConversationProjectLabel({ ...legacy, project_name: 'Named project' })).toBe('Named project');
+    expect(getConversationProjectLabel({ ...legacy, cwd: '/repo/123e4567-e89b-12d3-a456-426614174000/.phoenix/worktrees/id' })).toBeNull();
+    expect(getConversationProjectLabel({ ...legacy, cwd: '/repo/source-repo/.phoenix/worktrees/id/nested' })).toBeNull();
+    expect(getConversationProjectLabel({ ...legacy, worktree_path: '/custom/workspace' })).toBeNull();
+  });
+
+  it('preserves a supplied checkout directory as a project label', () => {
+    expect(getConversationProjectLabel(makeConversation({
+      conv_mode_label: 'Direct',
+      project_name: null,
+      cwd: '/Users/alice/projects/checkout',
+    }))).toBe('checkout');
+    expect(getConversationProjectLabel(makeConversation({
+      conv_mode_label: 'Direct',
+      project_name: 'checkout',
+      cwd: '/Users/alice/projects/checkout',
+    }))).toBe('checkout');
+  });
+
   it('rejects worktree and hash-like project leaves for conversation labels', () => {
     expect(getConversationProjectLabel(makeConversation({
       project_name: null,

@@ -4,7 +4,7 @@ export interface ResolvedFilePathCopyValues {
 }
 
 function normalizeSegments(path: string): string {
-  const collapsed = path.trim().replace(/\/+/g, '/');
+  const collapsed = path.replace(/\/+/g, '/');
   const absolute = collapsed.startsWith('/');
   const segments: string[] = [];
 

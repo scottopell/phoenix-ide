@@ -1216,6 +1216,42 @@ const MIGRATIONS: &[Migration] = &[
         name: "gmail_desktop_grant_binding",
         sql: include_str!("migrations/gmail_desktop_grant_binding.sql"),
     },
+    Migration {
+        version: 227,
+        name: "product_creation_source_identity",
+        sql: include_str!("migrations/product_creation_source_identity.sql"),
+    },
+    Migration {
+        version: 228,
+        name: "product_creation_worktree_identity",
+        sql: include_str!("migrations/product_creation_worktree_identity.sql"),
+    },
+    Migration {
+        version: 229,
+        name: "product_creation_cleanup_evidence",
+        sql: include_str!("migrations/product_creation_cleanup_evidence.sql"),
+    },
+    Migration {
+        version: 230,
+        name: "product_creation_custody_epoch",
+        sql: include_str!("migrations/product_creation_custody_epoch.sql"),
+    },
+    Migration {
+        version: 231,
+        name: "legacy_creation_cleanup_admission",
+        sql: r"ALTER TABLE conversation_creation_resource_reservations ADD COLUMN cleanup_effect_token TEXT;
+        ALTER TABLE conversation_creation_resource_reservations ADD COLUMN cleanup_effect_diagnostic TEXT;
+        CREATE UNIQUE INDEX legacy_cleanup_effect_token_unique ON conversation_creation_resource_reservations(cleanup_effect_token) WHERE cleanup_effect_token IS NOT NULL;
+        CREATE TRIGGER legacy_cleanup_job_fence BEFORE UPDATE OF status, generation, cleanup_worker_id, cleanup_token ON conversation_creation_jobs
+        WHEN EXISTS (SELECT 1 FROM conversation_creation_resource_reservations WHERE job_id = OLD.id AND cleanup_effect_token IS NOT NULL)
+        BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;
+        CREATE TRIGGER legacy_cleanup_reservation_fence BEFORE UPDATE OF job_id, generation, repository_identity, resource_identity, status, cleanup_effect_token, cleanup_effect_diagnostic ON conversation_creation_resource_reservations
+        WHEN OLD.cleanup_effect_token IS NOT NULL AND NOT (NEW.status = 'released' AND NEW.cleanup_effect_token IS NULL AND NEW.job_id = OLD.job_id AND NEW.generation = OLD.generation AND NEW.repository_identity = OLD.repository_identity AND NEW.resource_identity = OLD.resource_identity)
+        BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;
+        CREATE TRIGGER legacy_cleanup_reservation_delete_fence BEFORE DELETE ON conversation_creation_resource_reservations
+        WHEN OLD.cleanup_effect_token IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -13029,7 +13065,7 @@ async fn run_migration_156(pool: &SqlitePool, migration: &Migration) -> DbResult
     result
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn run_through_for_test(pool: &SqlitePool, version: u32) -> DbResult<u32> {
     let end = MIGRATIONS.partition_point(|migration| migration.version <= version);
     run_migration_list(pool, &MIGRATIONS[..end]).await
@@ -13068,7 +13104,7 @@ pub async fn run_pending_migrations_observed(
     run_migration_list_observed(pool, MIGRATIONS, startup).await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn run_migration_list(pool: &SqlitePool, migrations: &[Migration]) -> DbResult<u32> {
     run_migration_list_observed(pool, migrations, &StartupObserver::disabled()).await
 }
@@ -17805,6 +17841,11 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (231, "legacy_creation_cleanup_admission"),
+        (230, "product_creation_custody_epoch"),
+        (229, "product_creation_cleanup_evidence"),
+        (228, "product_creation_worktree_identity"),
+        (227, "product_creation_source_identity"),
         (226, "gmail_desktop_grant_binding"),
         (225, "project_unowned_publication"),
         (224, "project_unowned_preparation"),

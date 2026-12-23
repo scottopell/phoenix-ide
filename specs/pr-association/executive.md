@@ -114,3 +114,7 @@ actions and PR-merge-state-as-cleanup-gate behavior.
 | REQ-PROJ-031 | REQ-PRA-002 | Agent-facing PR context baseline |
 | REQ-PROJ-032 | REQ-PRA-003 | Bounded PR feedback refresh |
 | REQ-PROJ-032 extension | REQ-PRA-004 | PR feedback coverage health |
+
+## PR auto-fix context retention
+
+Timestamped context bundles are retained in the worktree. Repeated captures accumulate files; automatic pruning is intentionally omitted to preserve existing artifacts, at the cost of disk retention until the worktree or files are removed.

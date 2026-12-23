@@ -365,7 +365,7 @@ page can render build, network, resource, and log facts without waiting for
 recursive disk sizing.
 
 THE SYSTEM SHALL display the on-disk locations the deployment uses, each with its
-semantic category, absolute path, and, where determinable, its current size:
+semantic category, absolute path where known, and, where determinable, its current size:
 
 - The SQLite database file
 - The data directory root (the parent that holds the database and other state)
@@ -375,7 +375,8 @@ semantic category, absolute path, and, where determinable, its current size:
 - The attachment store: the directory holding file-based attachments when that
   storage mode is active, or an explicit indication that attachments are stored
   inline in the database
-- Phoenix-managed git worktrees created under project `.phoenix/worktrees/`
+- Phoenix-managed git worktrees at their recorded placement, including legacy
+  project `.phoenix/worktrees/` paths and externally placed managed workspaces
 - Temporary and cache directories used for ephemeral work (e.g. browser caches
   and per-scope browser profiles)
 
@@ -397,6 +398,12 @@ state independent of the general deployment facts.
 THE SYSTEM SHALL make the Phoenix-managed worktree aggregate expandable into
 per-worktree rows sorted by measured size descending, with unmeasured or absent
 rows ordered predictably after measured rows.
+
+Managed-worktree and PR-context aggregate paths SHALL describe the known
+placement layout. WHEN managed workspaces include placements outside the legacy
+project `.phoenix/worktrees/` layout, no placement is known, or the placement inventory cannot be read,
+THE SYSTEM SHALL show the aggregate path as unknown rather than extrapolating
+the legacy layout.
 
 THE SYSTEM SHALL render managed-worktree row semantics from typed backend
 disposition, not by interpreting labels or path strings.

@@ -91,6 +91,24 @@ describe('DirectoryPicker validation', () => {
     expect(api.validateCwd).toHaveBeenCalledWith('/existing/missing/nested');
   });
 
+  it('validates the exact selected cwd including trailing spaces', async () => {
+    vi.mocked(api.validateCwd).mockResolvedValue({ valid: true, is_git: true });
+    render(
+      <DirectoryPicker
+        value="/project with trailing space "
+        onChange={vi.fn()}
+        onStatusChange={vi.fn()}
+        onGitStatusChange={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+
+    expect(api.validateCwd).toHaveBeenCalledWith('/project with trailing space ');
+  });
+
   it('describes invalid paths and clears the error after correction', async () => {
     vi.mocked(api.validateCwd)
       .mockResolvedValueOnce({ valid: false, error: 'Choose a directory below the filesystem root', is_git: false })

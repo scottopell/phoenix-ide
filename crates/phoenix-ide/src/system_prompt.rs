@@ -389,11 +389,6 @@ fn build_system_prompt_with_snapshot(
 
     prompt.push_str(&catalog.0);
 
-    // Worktree grounding when cwd is inside .phoenix/worktrees/. The Work and
-    // Branch mode blocks below already state the concrete worktree path, so
-    // only emit the generic note when no such block will — i.e. for Explore
-    // (REQ-PROJ-028 gives Explore conversations a worktree too) and the no-mode
-    // case.
     let mode_states_worktree_boundary = matches!(
         mode,
         Some(
@@ -410,6 +405,12 @@ fn build_system_prompt_with_snapshot(
             prompt,
             "\n\nYou are working in a git worktree. Your working directory is {}. \
              Stay grounded here for file operations.",
+            working_dir.display()
+        );
+    } else if matches!(mode, Some(ModeContext::Explore { .. })) {
+        let _ = write!(
+            prompt,
+            "\n\nYour working directory is {}. Stay grounded here for file operations.",
             working_dir.display()
         );
     }
@@ -1405,6 +1406,29 @@ mod tests {
 
         assert!(prompt.contains("Your working directory is /repo/.phoenix/worktrees/conv-123."));
         assert!(!prompt.contains("main checkout"));
+    }
+
+    #[test]
+    fn explore_prompt_grounds_external_checkout() {
+        let temp = TempDir::new().unwrap();
+        let working_dir = temp.path().join("Developer/Phoenix/conv-123/checkout");
+        let prompt = build_system_prompt_with_options(
+            &working_dir,
+            "tasks",
+            false,
+            Some(&ModeContext::Explore {
+                next_taskmd_id_hint: None,
+            }),
+            Some(temp.path()),
+            None,
+            crate::llm_language::LlmLanguage::default(),
+            None,
+            ExploreBashCapability::Unavailable,
+        );
+        assert!(prompt.contains(&format!(
+            "Your working directory is {}. Stay grounded here for file operations.",
+            working_dir.display()
+        )));
     }
 
     // -------------------------------------------------------------------------

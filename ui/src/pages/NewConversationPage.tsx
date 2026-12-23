@@ -448,6 +448,12 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
     ? null : conv.creationObservation;
   const exactRow = recoveryRows.find((row) => row.request_id === exactObservation?.request_id);
   const exactError = exactObservation && recoveryActionErrors[exactObservation.request_id];
+  const pendingExactError = !exactObservation && conv.activeCreationRequestId
+    && !recoveryRows.some((row) => row.request_id === conv.activeCreationRequestId)
+    ? recoveryActionErrors[conv.activeCreationRequestId] : undefined;
+  const pendingExactRecoveryError = pendingExactError && (
+    <div className="product-creation-recovery__error" role="alert">{pendingExactError.message}</div>
+  );
   const exactRecovery = exactObservation && (
     <section className="product-creation-recovery" aria-label="Current creation result">
       <strong>{exactObservation.kind === 'historical_published'
@@ -523,6 +529,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         {/* Desktop: workbench card */}
         <div className="new-conv-card desktop-only">
           {exactRecovery}
+          {pendingExactRecoveryError}
           <ProductCreationRecoveryList
             rows={visibleRecoveryRows}
             busyRequestId={recoveryBusyRequestId}
@@ -615,6 +622,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         {/* Mobile: keep existing layout */}
         <div className="new-conv-content mobile-only">
           {exactRecovery}
+          {pendingExactRecoveryError}
           <ProductCreationRecoveryList
             rows={visibleRecoveryRows}
             busyRequestId={recoveryBusyRequestId}

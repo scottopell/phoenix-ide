@@ -85,6 +85,8 @@ pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
             Ok(format!("{}:{}", m.dev(), m.ino()))
         }
         fn git_dir(path: &Path, flag: &str) -> Result<PathBuf, String> {
+            use std::os::unix::ffi::OsStringExt;
+
             let mut command = phoenix_core::git::command();
             for (key, _) in std::env::vars_os() {
                 if key.as_encoded_bytes().starts_with(b"GIT_") {
@@ -103,8 +105,11 @@ pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
             if !output.status.success() {
                 return Err("cannot inspect Git directory".into());
             }
-            let value = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
-            Ok(PathBuf::from(value.trim_end_matches(['\r', '\n'])))
+            let mut value = output.stdout;
+            if value.pop() != Some(b'\n') {
+                return Err("Git directory output is not newline terminated".into());
+            }
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(value)))
         }
         if std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
             return Err("captured checkout path changed".into());
@@ -172,6 +177,18 @@ pub struct ValidatedProjectCapture {
 impl ValidatedProjectCapture {
     pub(crate) fn roots(&self) -> &[CapturedRoot] {
         &self.roots
+    }
+
+    pub(crate) fn verify_current(&self) -> Result<(), String> {
+        for (kind, _, resolved, checkout, directory) in &self.roots {
+            let path = Path::new(resolved);
+            match (kind.as_str(), checkout, directory) {
+                ("git_checkout", Some(expected), None) => verify_checkout_identity(path, expected)?,
+                ("directory", None, Some(expected)) if directory_identity(path)? == *expected => {}
+                _ => return Err("Project root identity changed or is incomplete".into()),
+            }
+        }
+        Ok(())
     }
 }
 

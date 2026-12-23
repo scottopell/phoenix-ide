@@ -437,6 +437,8 @@ pub enum DbError {
     CoordinatorWorkScope(String),
     #[error("Database error: {0}")]
     Sqlx(#[from] sqlx::Error),
+    #[error("creation custody changed repeatedly during preflight; retry")]
+    CreationCustodyContended,
     #[error("Conversation not found: {0}")]
     ConversationNotFound(String),
     #[error("conversation title must be nonblank and at most 200 Unicode scalar values")]
@@ -3855,6 +3857,17 @@ impl Database {
         in_memory_template::open_migrated_for_test(path).await
     }
 
+    /// Opens a test database migrated through the schema preceding source identity.
+    ///
+    /// # Errors
+    /// Returns an error if opening the database or applying the migration prefix fails.
+    #[cfg(feature = "test-support")]
+    pub async fn open_creation_pre_source_identity_for_test(path: &str) -> DbResult<Self> {
+        let db = Self::open(path).await?;
+        migrations::run_through_for_test(db.pool(), 226).await?;
+        Ok(db)
+    }
+
     #[cfg(test)]
     pub(crate) async fn open_prefix_for_test(path: &str, through: u32) -> DbResult<Self> {
         in_memory_template::open_prefix_for_test(path, through).await
@@ -6568,12 +6581,13 @@ impl Database {
                             ELSE updated_at
                         END AS deadline
                  FROM conversation_creation_jobs
-                 WHERE status IN ('cancelling', 'deletion_pending')
+                 WHERE (status IN ('cancelling', 'deletion_pending')
                     OR (status = 'failed' AND EXISTS (
                         SELECT 1 FROM conversation_creation_resource_reservations r
                         WHERE r.job_id = conversation_creation_jobs.id
                           AND r.status != 'released'
-                    ))
+                    )))
+                   AND NOT EXISTS (SELECT 1 FROM conversation_creation_resource_reservations a WHERE a.job_id = conversation_creation_jobs.id AND a.cleanup_effect_token IS NOT NULL)
              )",
         )
         .fetch_one(&self.pool)
@@ -6847,6 +6861,7 @@ impl Database {
              FROM conversation_creation_jobs
              WHERE updated_at <= ?1
                AND (cleanup_lease_until IS NULL OR cleanup_lease_until <= ?1)
+               AND NOT EXISTS (SELECT 1 FROM conversation_creation_resource_reservations a WHERE a.job_id = conversation_creation_jobs.id AND a.cleanup_effect_token IS NOT NULL)
                AND (
                    status IN ('cancelling', 'deletion_pending')
                    OR (status = 'failed' AND EXISTS (
@@ -6869,6 +6884,7 @@ impl Database {
              SET cleanup_worker_id = ?1, cleanup_token = ?2,
                  cleanup_lease_until = ?3
              WHERE id = ?4 AND generation = ?5
+               AND NOT EXISTS (SELECT 1 FROM conversation_creation_resource_reservations a WHERE a.job_id = conversation_creation_jobs.id AND a.cleanup_effect_token IS NOT NULL)
                AND (cleanup_lease_until IS NULL OR cleanup_lease_until <= ?6)",
         )
         .bind(worker_id)
@@ -6917,7 +6933,8 @@ impl Database {
                  cleanup_lease_until = NULL
              WHERE id = ?2 AND generation = ?3
                AND status IN ('cancelling', 'deletion_pending', 'failed')
-               AND cleanup_worker_id = ?4 AND cleanup_token = ?5",
+               AND cleanup_worker_id = ?4 AND cleanup_token = ?5
+               AND NOT EXISTS (SELECT 1 FROM conversation_creation_resource_reservations a WHERE a.job_id = conversation_creation_jobs.id AND a.cleanup_effect_token IS NOT NULL)",
         )
         .bind(next_attempt_at.to_rfc3339())
         .bind(&cleanup.job_id)

@@ -462,6 +462,15 @@ describe('conversation message history clients', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/product-conversations/creation/req%2F1', { method: 'DELETE' });
   });
 
+  it('preserves the actionable product creation deletion blocker', async () => {
+    const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({ error: 'Deletion is blocked; retry after the effect completes.' }) } as Response);
+
+    await expect(api.deleteProductConversationCreation('req/1')).rejects.toMatchObject({
+      message: 'Deletion is blocked; retry after the effect completes.', status: 400,
+    });
+  });
+
   it('reads a product conversation snapshot with message_limit and before params', async () => {
     const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
     fetchMock.mockResolvedValueOnce({
