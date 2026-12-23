@@ -2367,7 +2367,7 @@ pub(crate) async fn prepare_project_root_start(
         .lock()
         .unwrap()
         .as_ref()
-        .filter(|config| config.request_id == request_id)
+        .filter(|config| &config.request_id == request_id)
         .map(|config| config.home.clone());
     #[cfg(all(test, unix))]
     let path = if let Some(home) = qualification_home {
