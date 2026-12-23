@@ -6981,7 +6981,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .unwrap()
         .unwrap();
     assert_eq!(rejected.job.request_id, rejected_request);
-    let foreign = parent.join(&rejected.job.product_conversation_id);
+    let foreign = parent.join(rejected.job.product_conversation_id.as_str());
     std::fs::create_dir(&foreign).unwrap();
     std::fs::write(foreign.join("sentinel"), "foreign").unwrap();
     assert!(db
@@ -7007,6 +7007,45 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .await
         .is_err());
     assert!(!foreign.exists());
+    assert_eq!(
+        std::fs::read_to_string(retained_foreign.join("sentinel")).unwrap(),
+        "foreign"
+    );
+
+    let now = phoenix_time::utc_now();
+    assert!(db
+        .cancel_product_creation(&rejected_request, now)
+        .await
+        .unwrap());
+    let cleanup = db
+        .claim_next_product_creation_cleanup(
+            "foreign-cleanup",
+            "foreign-cleanup-token",
+            now,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleanup.job.request_id, rejected_request);
+    assert!(!db
+        .finish_product_creation_cleanup(&cleanup, now)
+        .await
+        .unwrap());
+    crate::runtime::creation_worker::qualify_reconcile_product_creation_cleanup(
+        &state.runtime,
+        &cleanup,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.get_product_creation_job(&rejected_request)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "cleanup_ambiguous"
+    );
     assert_eq!(
         std::fs::read_to_string(retained_foreign.join("sentinel")).unwrap(),
         "foreign"
@@ -7257,7 +7296,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     std::fs::rename(&checkout, &displaced_checkout).unwrap();
     std::fs::create_dir(&checkout).unwrap();
     assert!(reopened_db
-        .verify_project_workspace_for_reopen(&request)
+        .verify_published_project_workspace_for_qualification(&request)
         .await
         .is_err());
     std::fs::remove_dir(&checkout).unwrap();
@@ -7266,13 +7305,13 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     std::fs::rename(&shared_exposure, &displaced_link).unwrap();
     std::os::unix::fs::symlink(&shared, &shared_exposure).unwrap();
     assert!(reopened_db
-        .verify_project_workspace_for_reopen(&request)
+        .verify_published_project_workspace_for_qualification(&request)
         .await
         .is_err());
     std::fs::remove_file(&shared_exposure).unwrap();
     std::fs::rename(&displaced_link, &shared_exposure).unwrap();
     reopened_db
-        .verify_project_workspace_for_reopen(&request)
+        .verify_published_project_workspace_for_qualification(&request)
         .await
         .unwrap();
     let reopen_gate = std::sync::Arc::new(QualificationGate::default());

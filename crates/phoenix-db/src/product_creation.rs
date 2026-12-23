@@ -4533,6 +4533,7 @@ impl Database {
                AND cleanup_worker_id = ?4 AND cleanup_token = ?5
                AND cleanup_lease_until_unix_micros > ?6
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )

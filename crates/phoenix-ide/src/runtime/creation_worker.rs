@@ -1805,10 +1805,33 @@ async fn reconcile_product_creation_reservation_with_hook(
     }).await.map_err(|error| error.to_string())?
 }
 
+#[cfg(test)]
+pub(crate) async fn qualify_reconcile_product_creation_cleanup(
+    manager: &Arc<RuntimeManager>,
+    cleanup: &crate::db::ProductCreationCleanupJob,
+) -> Result<(), String> {
+    reconcile_product_creation_cleanup(manager, cleanup).await
+}
+
 async fn reconcile_product_creation_cleanup(
     manager: &Arc<RuntimeManager>,
     cleanup: &crate::db::ProductCreationCleanupJob,
 ) -> Result<(), String> {
+    let parent_intent: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM project_parent_first_preparations WHERE request_id = ?1)",
+    )
+    .bind(&cleanup.job.request_id)
+    .fetch_one(manager.db().pool())
+    .await
+    .map_err(|error| error.to_string())?;
+    if parent_intent {
+        manager.db().mark_claimed_product_creation_cleanup_ambiguous(
+            cleanup,
+            "parent-first workspace creation may have an unsettled filesystem effect; manual recovery required",
+            phoenix_time::utc_now(),
+        ).await.map_err(|error| error.to_string())?;
+        return Ok(());
+    }
     for reservation in &cleanup.reservations {
         if reservation.status == "released" {
             continue;
