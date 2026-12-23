@@ -4376,7 +4376,7 @@ mod product_creation_delivery_replay_tests {
                 .await
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(30), admitted_rx)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), admitted_rx)
             .await
             .unwrap()
             .unwrap();
@@ -4436,7 +4436,7 @@ mod product_creation_delivery_replay_tests {
         );
         resume_tx.send(()).unwrap();
         assert!(
-            !tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            !phoenix_time::timer::timeout(std::time::Duration::from_secs(30), task)
                 .await
                 .unwrap()
                 .unwrap()
