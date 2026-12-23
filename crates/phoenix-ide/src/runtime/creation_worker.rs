@@ -181,14 +181,14 @@ async fn process_claimed_product_creation(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
+    use crate::db::ProductCreationProvisioningStage as Stage;
     #[cfg(all(test, unix))]
     if manager
         .db()
         .qualification_is_worker_project(&claimed.job.request_id)
     {
-        return stage_private_worker_project(manager, claimed).await;
+        return Box::pin(stage_private_worker_project(manager, claimed)).await;
     }
-    use crate::db::ProductCreationProvisioningStage as Stage;
 
     let job = &claimed.job;
     let mut current_stage = job.provisioning_stage;
@@ -2112,6 +2112,7 @@ fn read_product_creation_owner_marker(worktree_path: &Path) -> Result<Option<Str
 }
 
 #[cfg(all(test, unix))]
+#[allow(clippy::too_many_lines)]
 async fn stage_private_worker_project(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,

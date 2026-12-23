@@ -7029,7 +7029,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
     assert_eq!(receipt, 1);
     let tasks = EditTasks::default();
-    run_fixture_edit(
+    let exchange = run_fixture_edit(
         state.clone(),
         project,
         request.clone(),
@@ -7038,6 +7038,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     )
     .await
     .unwrap();
+    assert_eq!(exchange.0["runtimeId"], id);
     assert_eq!(
         std::fs::read_to_string(
             shared.join(FixtureEdit::Shared.path().trim_start_matches("1-shared/"))
