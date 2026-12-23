@@ -1221,6 +1221,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "product_creation_source_identity",
         sql: include_str!("migrations/product_creation_source_identity.sql"),
     },
+    Migration {
+        version: 228,
+        name: "product_creation_worktree_identity",
+        sql: include_str!("migrations/product_creation_worktree_identity.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -13034,7 +13039,7 @@ async fn run_migration_156(pool: &SqlitePool, migration: &Migration) -> DbResult
     result
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn run_through_for_test(pool: &SqlitePool, version: u32) -> DbResult<u32> {
     let end = MIGRATIONS.partition_point(|migration| migration.version <= version);
     run_migration_list(pool, &MIGRATIONS[..end]).await
@@ -13073,7 +13078,7 @@ pub async fn run_pending_migrations_observed(
     run_migration_list_observed(pool, MIGRATIONS, startup).await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn run_migration_list(pool: &SqlitePool, migrations: &[Migration]) -> DbResult<u32> {
     run_migration_list_observed(pool, migrations, &StartupObserver::disabled()).await
 }
@@ -17810,6 +17815,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (228, "product_creation_worktree_identity"),
         (227, "product_creation_source_identity"),
         (226, "gmail_desktop_grant_binding"),
         (225, "project_unowned_publication"),

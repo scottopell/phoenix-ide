@@ -305,6 +305,13 @@ AND SHALL enter an explicit non-destructive ambiguous cleanup outcome when owner
 
 ADR-043 records the private staging namespace and automatic-cleanup threat boundary for this requirement.
 
+WHEN cancellation or deletion reconciles an owned managed worktree
+THE SYSTEM SHALL atomically admit cleanup against the exact reservation and live claimant before the filesystem effect
+AND SHALL perform Git operations outside the admission transaction
+AND SHALL release the reservation only when the same durable admission establishes the completed effect
+AND SHALL prevent competing claims or transitions from repeating or releasing an admitted effect whose outcome is uncertain
+AND SHALL retain the evidence and an actionable diagnostic when ownership or effect completion cannot be established
+
 ### REQ-CCR-005A: Immutable Starting Pin Selection
 
 WHEN Git-backed creation resolves its starting commit under REQ-PROJ-022

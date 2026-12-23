@@ -3595,6 +3595,42 @@ impl Database {
         Ok(updated.rows_affected() == 1)
     }
 
+    pub async fn record_product_creation_worktree_identity(
+        &self,
+        reservation_id: &str,
+        claim: &ProductCreationClaim,
+        identity: &crate::project_root_observation::CheckoutIdentity,
+    ) -> DbResult<bool> {
+        let result = sqlx::query(
+            "INSERT INTO product_creation_worktree_identities (reservation_id, checkout_identity, git_dir_identity, common_dir_identity)
+             SELECT r.id, ?5, ?6, ?7 FROM product_creation_resource_reservations r
+             JOIN product_creation_jobs j ON j.request_id = r.request_id
+             WHERE r.id = ?1 AND r.generation = ?2 AND r.status = 'reserved'
+               AND j.status = 'claimed' AND j.claim_generation = ?2 AND j.claim_worker_id = ?3 AND j.claim_token = ?4
+               AND j.claim_lease_until_unix_micros > ?8
+             ON CONFLICT DO NOTHING",
+        ).bind(reservation_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
+         .bind(&identity.checkout).bind(&identity.git_dir).bind(&identity.common_dir)
+         .bind(self.product_creation_fence_now()).execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn product_creation_worktree_identity(
+        &self,
+        reservation_id: &str,
+    ) -> DbResult<Option<crate::project_root_observation::CheckoutIdentity>> {
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_worktree_identities WHERE reservation_id = ?1",
+        ).bind(reservation_id).fetch_optional(&self.pool).await?;
+        Ok(row.map(|(checkout, git_dir, common_dir)| {
+            crate::project_root_observation::CheckoutIdentity {
+                checkout,
+                git_dir,
+                common_dir,
+            }
+        }))
+    }
+
     pub async fn mark_product_creation_resource_present(
         &self,
         request_id: &str,
@@ -3765,6 +3801,7 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND published_product_id IS NULL AND published_conversation_id IS NULL",
         )
         .bind(request_id)
@@ -3786,6 +3823,7 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND published_product_id IS NULL AND published_conversation_id IS NULL",
         )
         .bind(request_id)
@@ -3916,7 +3954,8 @@ impl Database {
              WHERE request_id = ?3 AND claim_generation = ?4
                AND status IN ('cancelling', 'deletion_pending')
                AND cleanup_worker_id = ?5 AND cleanup_token = ?6
-               AND cleanup_lease_until_unix_micros > ?2",
+               AND cleanup_lease_until_unix_micros > ?2
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)",
         )
         .bind(cleanup_error)
         .bind(datetime_to_unix_micros(now))
@@ -3940,7 +3979,8 @@ impl Database {
                  cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL
              WHERE request_id = ?2 AND claim_generation = ?3
                AND status IN ('cancelling', 'deletion_pending')
-               AND cleanup_worker_id = ?4 AND cleanup_token = ?5",
+               AND cleanup_worker_id = ?4 AND cleanup_token = ?5
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)",
         )
         .bind(datetime_to_unix_micros(next_attempt_at))
         .bind(&cleanup.job.request_id)
@@ -3950,6 +3990,107 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn admit_product_creation_cleanup_effect(
+        &self,
+        cleanup: &ProductCreationCleanupJob,
+        reservation: &ProductCreationResourceReservation,
+        effect_token: &str,
+    ) -> DbResult<bool> {
+        if effect_token.is_empty() {
+            return Err(DbError::Serialization("empty cleanup effect token".into()));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = self.product_creation_fence_now();
+        let result = sqlx::query(
+            "INSERT INTO product_creation_project_effect_admissions
+                (reservation_id, request_id, generation, worker_id, claim_token, effect_token, resource_identity, admitted_at_unix_micros)
+             SELECT r.id, r.request_id, r.generation, ?4, ?5, ?6, r.resource_identity, ?7
+             FROM product_creation_resource_reservations r JOIN product_creation_jobs j ON j.request_id = r.request_id
+             WHERE r.id = ?1 AND r.request_id = ?2 AND r.generation = ?3
+               AND r.repository_identity = ?8 AND r.resource_identity = ?9
+               AND r.ownership_token IS ?10 AND r.status = ?11
+               AND r.status IN ('cleanup_required', 'conflict')
+               AND j.status IN ('cancelling', 'deletion_pending') AND j.claim_generation = ?3
+               AND j.cleanup_worker_id = ?4 AND j.cleanup_token = ?5 AND j.cleanup_lease_until_unix_micros > ?7
+               AND j.published_product_id IS NULL AND j.published_conversation_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2 OR a.resource_identity = r.resource_identity)
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = ?2 OR u.destination = r.resource_identity)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations other ON other.id = e.reservation_id WHERE other.request_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations other WHERE other.id <> r.id AND other.resource_identity = r.resource_identity AND other.status <> 'released')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&reservation.id).bind(&cleanup.job.request_id).bind(cleanup.claim.generation)
+        .bind(&cleanup.claim.worker_id).bind(&cleanup.claim.token).bind(effect_token).bind(now)
+        .bind(&reservation.repository_identity).bind(&reservation.resource_identity)
+        .bind(&reservation.ownership_token).bind(&reservation.status)
+        .execute(&mut *tx).await?;
+        if result.rows_affected() == 1 {
+            sqlx::query("UPDATE product_creation_jobs SET last_error = 'Cleanup effect admitted; if interrupted, inspect the reservation and filesystem before manual recovery' WHERE request_id = ?1")
+                .bind(&cleanup.job.request_id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn mark_admitted_product_creation_cleanup_ambiguous(
+        &self,
+        cleanup: &ProductCreationCleanupJob,
+        reservation: &ProductCreationResourceReservation,
+        effect_token: &str,
+        reason: &str,
+    ) -> DbResult<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE product_creation_jobs SET status = 'cleanup_ambiguous', last_error = ?1,
+                deletion_requested_at_unix_micros = NULL,
+                cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL,
+                updated_at_unix_micros = ?2
+             WHERE request_id = ?3 AND claim_generation = ?4 AND cleanup_worker_id = ?5 AND cleanup_token = ?6
+               AND status IN ('cancelling', 'deletion_pending')
+               AND EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a
+                   WHERE a.reservation_id = ?7 AND a.request_id = ?3 AND a.generation = ?4
+                     AND a.worker_id = ?5 AND a.claim_token = ?6 AND a.effect_token = ?8)",
+        ).bind(reason).bind(self.product_creation_fence_now()).bind(&cleanup.job.request_id)
+         .bind(cleanup.claim.generation).bind(&cleanup.claim.worker_id).bind(&cleanup.claim.token)
+         .bind(&reservation.id).bind(effect_token).execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn settle_product_creation_cleanup_effect(
+        &self,
+        cleanup: &ProductCreationCleanupJob,
+        reservation: &ProductCreationResourceReservation,
+        effect_token: &str,
+    ) -> DbResult<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE product_creation_resource_reservations SET status = 'released', updated_at_unix_micros = ?1
+             WHERE id = ?2 AND request_id = ?3 AND generation = ?4 AND status = ?5
+               AND repository_identity = ?6 AND resource_identity = ?7 AND ownership_token = ?8
+               AND EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a
+                   WHERE a.reservation_id = ?2 AND a.request_id = ?3 AND a.generation = ?4
+                     AND a.worker_id = ?9 AND a.claim_token = ?10 AND a.effect_token = ?11)",
+        )
+        .bind(self.product_creation_fence_now()).bind(&reservation.id).bind(&cleanup.job.request_id)
+        .bind(cleanup.claim.generation).bind(&reservation.status).bind(&reservation.repository_identity)
+        .bind(&reservation.resource_identity).bind(&reservation.ownership_token)
+        .bind(&cleanup.claim.worker_id).bind(&cleanup.claim.token).bind(effect_token)
+        .execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM product_creation_project_effect_admissions WHERE reservation_id = ?1 AND effect_token = ?2")
+            .bind(&reservation.id).bind(effect_token).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn reconcile_product_creation_resource_cleanup(
@@ -10912,6 +11053,38 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    async fn worktree_identity_migration_upgrades_source_identity_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("candidate.db");
+        let path = path.to_str().unwrap();
+        let db = Database::open_prefix_for_test(path, 227).await.unwrap();
+        db.accept_product_creation("candidate", &intent("/repo/a", "preserve"))
+            .await
+            .unwrap();
+        db.pool().close().await;
+        drop(db);
+
+        let db = Database::open(path).await.unwrap();
+        assert_eq!(
+            crate::migrations::run_pending_migrations(db.pool())
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(db
+            .get_product_creation_job("candidate")
+            .await
+            .unwrap()
+            .is_some());
+        let table: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM product_creation_worktree_identities")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(table.0, 0);
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn migration_227_preserves_interrupted_pin_and_published_conversation() {
         let directory = tempfile::tempdir().unwrap();
@@ -10973,6 +11146,12 @@ mod product_creation_tests {
         drop(db);
 
         let db = Database::open(path).await.unwrap();
+        assert_eq!(
+            crate::migrations::run_pending_migrations(db.pool())
+                .await
+                .unwrap(),
+            2
+        );
         let job = db
             .get_product_creation_job("legacy-interrupted")
             .await

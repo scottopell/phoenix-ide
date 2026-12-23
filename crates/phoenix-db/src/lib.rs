@@ -3855,6 +3855,13 @@ impl Database {
         in_memory_template::open_migrated_for_test(path).await
     }
 
+    #[cfg(feature = "test-support")]
+    pub async fn open_creation_pre_source_identity_for_test(path: &str) -> DbResult<Self> {
+        let db = Self::open(path).await?;
+        migrations::run_through_for_test(db.pool(), 226).await?;
+        Ok(db)
+    }
+
     #[cfg(test)]
     pub(crate) async fn open_prefix_for_test(path: &str, through: u32) -> DbResult<Self> {
         in_memory_template::open_prefix_for_test(path, through).await
