@@ -305,10 +305,6 @@ impl HttpTransport {
         (builder, session_id)
     }
 
-    fn post(&self, timeout: Duration) -> (reqwest::RequestBuilder, Option<String>) {
-        self.post_with_bearer(&self.client, timeout, self.bearer_header())
-    }
-
     /// Classify an HTTP status into a `TransportError`, or pass a success
     /// status through. `Ok` carries the response back for body handling.
     /// `sent_session_id` is the session id this particular request carried.
