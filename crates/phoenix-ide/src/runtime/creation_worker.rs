@@ -697,18 +697,27 @@ async fn process_claimed_product_creation(
             });
     checkpoint_product_creation_stage(manager, claimed, &mut current_stage, Stage::CommitMetadata)
         .await?;
-    let published = manager
-        .db()
-        .publish_product_creation_atomically(&crate::db::ProductCreationPublishInput {
-            request_id: job.request_id.clone(),
-            claim: claimed.claim.clone(),
-            conversation,
-            authority_kind,
-            environment,
-            git_publication,
-        })
-        .await
-        .map_err(|error| error.to_string())?;
+    let publication = crate::db::ProductCreationPublishInput {
+        request_id: job.request_id.clone(),
+        claim: claimed.claim.clone(),
+        conversation,
+        authority_kind,
+        environment,
+        git_publication,
+    };
+    let published = loop {
+        match manager
+            .db()
+            .publish_product_creation_atomically(&publication)
+            .await
+        {
+            Ok(published) => break published,
+            Err(crate::db::DbError::CreationCustodyContended) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
     if !published {
         return Err("product creation publication claim was lost".to_string());
     }
@@ -1397,7 +1406,9 @@ async fn cleanup_and_retry_unpublished_product_creation(
         .iter()
         .any(|reservation| reservation.status != "released")
     {
-        let diagnostic = format!("creation failed ({provisioning_error}) with a retained worktree reservation; inspect the recorded repository, path, registration and ownership evidence before recovery");
+        let diagnostic = format!(
+            "creation failed ({provisioning_error}) with a retained worktree reservation; inspect the recorded repository, path, registration and ownership evidence before recovery"
+        );
         if !manager
             .db()
             .mark_product_creation_cleanup_ambiguous(
@@ -1557,7 +1568,7 @@ async fn cleanup_unpublished_product_staging_path_with_source(
             Ok(false) => {
                 return Ok(StagingCleanupOutcome::OwnershipConflict(
                     StagingOwnershipConflict::MissingReservedResource,
-                ))
+                ));
             }
             Ok(true) => {}
             Err(error) => {
@@ -2268,7 +2279,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
                 )
                 .await
                 .map_err(|db_error| db_error.to_string())?;
-            tracing::warn!(request_id = %cleanup.job.request_id, error = %error, retry_scheduled, "product creation cleanup failed; a blocked retry requires manual inspection");
+            tracing::warn!(request_id = %cleanup.job.request_id, error = %error, retry_scheduled, "product creation cleanup failed; retry is blocked if an effect was admitted");
         }
     }
     loop {
@@ -4312,22 +4323,27 @@ mod product_creation_delivery_replay_tests {
         )
         .unwrap();
         write_product_creation_owner_marker(&path, "owner").unwrap();
-        db.accept_product_creation(
-            "shared-reference",
-            &ProductCreationIntent {
-                access_plan: None,
-                origin: phoenix_db::ProductCreationOrigin::UserApi,
-                cwd: path.to_string_lossy().into_owned(),
-                objective: "inspect".to_string(),
-                model: None,
-                effort: None,
-                llm_language: LlmLanguage::Caveman,
-                images: Vec::new(),
-                workspace: crate::db::ProductCreationWorkspace::UseThisCheckout,
-            },
-        )
-        .await
-        .unwrap();
+        let shared_outcome = db
+            .accept_product_creation(
+                "shared-reference",
+                &ProductCreationIntent {
+                    access_plan: None,
+                    origin: phoenix_db::ProductCreationOrigin::UserApi,
+                    cwd: path.to_string_lossy().into_owned(),
+                    objective: "inspect".to_string(),
+                    model: None,
+                    effort: None,
+                    llm_language: LlmLanguage::Caveman,
+                    images: Vec::new(),
+                    workspace: crate::db::ProductCreationWorkspace::UseThisCheckout,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            shared_outcome,
+            crate::db::ProductCreationAcceptOutcome::Accepted(_)
+        ));
         assert!(db
             .reserve_product_creation_resource(
                 "referenced-cleanup:worktree",
@@ -4386,6 +4402,17 @@ mod product_creation_delivery_replay_tests {
             .unwrap()
             .unwrap();
         assert_eq!(job.status, "cleanup_ambiguous");
+        let cleanup_effect_admissions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1",
+        )
+        .bind("referenced-cleanup")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            cleanup_effect_admissions, 0,
+            "cleanup must not admit an effect against a shared input"
+        );
     }
 
     #[cfg(unix)]
@@ -8562,7 +8589,7 @@ fn external_managed_worktree_path(
                 return Err(format!(
                     "cannot inspect workspace path {}: {error}",
                     path.display()
-                ))
+                ));
             }
         }
     }
@@ -8585,14 +8612,14 @@ fn external_managed_worktree_path(
     for ancestor in workspace.ancestors() {
         match std::fs::symlink_metadata(ancestor.join(".git")) {
             Ok(_) => {
-                return Err("external workspace is inside an existing Git checkout".to_string())
+                return Err("external workspace is inside an existing Git checkout".to_string());
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(format!(
                     "cannot inspect workspace ancestor {}: {error}",
                     ancestor.display()
-                ))
+                ));
             }
         }
     }

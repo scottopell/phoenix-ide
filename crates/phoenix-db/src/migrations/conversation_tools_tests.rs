@@ -189,7 +189,7 @@ async fn seed(pool: &SqlitePool, prefix: u32) {
         ] {
             sqlx::query("INSERT INTO product_creation_resource_reservations(id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros, ownership_token) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 5, 6, ?7)")
                 .bind(format!("{id}-{generation}")).bind(id).bind(generation).bind("repo東京\0identity")
-                .bind(format!("resource-{id}-{generation}")).bind(status).bind((generation > 1).then_some("token東京"))
+                .bind(format!("/fixture-reservations/{id}/{generation}")).bind(status).bind((generation > 1).then_some("token東京"))
                 .execute(pool).await.unwrap();
         }
     }

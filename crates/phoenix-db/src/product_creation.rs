@@ -1530,6 +1530,7 @@ impl Database {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn accept_project_member_inner(
         &self,
         request_id: &str,
@@ -2826,10 +2827,7 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         let (mut tx, custody) = input_custody::reservation_preflight(&self.pool, |reservations| {
-            let mut paths: Vec<&std::path::Path> = roots
-                .iter()
-                .map(|root| std::path::Path::new(root))
-                .collect();
+            let mut paths: Vec<&std::path::Path> = roots.iter().map(std::path::Path::new).collect();
             if let EnvironmentContext::UnownedCwd { cwd } = &input.environment {
                 paths.push(std::path::Path::new(cwd));
             }
@@ -8005,8 +8003,102 @@ mod product_creation_tests {
         task.await.unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrelated_reservation_during_preflight_refreshes_without_conflict() {
+        let db = Database::open_in_memory().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("unrelated-owner");
+        let input = root.path().join("shared-input");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&input).unwrap();
+        db.accept_product_creation("unrelated-owner", &intent("/owner", "owner"))
+            .await
+            .unwrap();
+        let now = phoenix_time::utc_now();
+        let claim = db
+            .claim_product_creation(
+                "unrelated-owner",
+                "worker",
+                "token",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let other = db.clone();
+        let resource = target.to_string_lossy().into_owned();
+        let task = tokio::spawn(async move {
+            started_rx.await.unwrap();
+            assert!(other
+                .reserve_product_creation_resource(
+                    "unrelated-resource",
+                    "unrelated-owner",
+                    &claim.claim,
+                    &resource,
+                    &resource,
+                    now
+                )
+                .await
+                .unwrap());
+            done_tx.send(()).unwrap();
+        });
+        let mut started = Some(started_tx);
+        let mut attempts = 0;
+        let (tx, result) = input_custody::reservation_preflight(db.pool(), |snapshot| {
+            attempts += 1;
+            if let Some(started) = started.take() {
+                started.send(()).unwrap();
+                done_rx.recv().unwrap();
+            }
+            snapshot.conflicts("another-request", &[input.as_path()])
+        })
+        .await
+        .unwrap();
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 2);
+        tx.rollback().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sustained_reservation_churn_returns_transient_without_effect() {
+        let db = Database::open_in_memory().await.unwrap();
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let other = db.clone();
+        let task = tokio::spawn(async move {
+            while request_rx.recv().await.is_some() {
+                sqlx::query("UPDATE product_creation_custody_epoch SET reservation_events = reservation_events + 1 WHERE singleton = 1")
+                    .execute(other.pool()).await.unwrap();
+                done_tx.send(()).unwrap();
+            }
+        });
+        let result = input_custody::reservation_preflight(db.pool(), |_| {
+            request_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+            Ok(false)
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(crate::DbError::CreationCustodyContended)
+        ));
+        drop(request_tx);
+        task.await.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM product_creation_project_effect_admissions")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn private_project_capture_rejects_reserved_and_replaced_roots_but_replays() {
         let db = Database::open_in_memory().await.unwrap();
         let temp = tempfile::tempdir().unwrap();
@@ -11539,15 +11631,33 @@ mod product_creation_tests {
         assert!(rows.iter().all(|row| row.request_id != "req-delete-hidden"));
     }
 
+    async fn install_seed_only_custody_epoch(db: &Database) {
+        sqlx::query("CREATE TABLE product_creation_custody_epoch (singleton INTEGER PRIMARY KEY, reservation_events INTEGER NOT NULL)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_custody_epoch VALUES (1, 0)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
+    async fn remove_seed_only_custody_epoch(db: &Database) {
+        sqlx::query("DROP TABLE product_creation_custody_epoch")
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn worktree_identity_migration_upgrades_source_identity_schema() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("candidate.db");
         let path = path.to_str().unwrap();
         let db = Database::open_prefix_for_test(path, 227).await.unwrap();
+        install_seed_only_custody_epoch(&db).await;
         db.accept_product_creation("candidate", &intent("/repo/a", "preserve"))
             .await
             .unwrap();
+        remove_seed_only_custody_epoch(&db).await;
         db.pool().close().await;
         drop(db);
 
@@ -11556,7 +11666,7 @@ mod product_creation_tests {
             crate::migrations::run_pending_migrations(db.pool())
                 .await
                 .unwrap(),
-            2
+            3
         );
         assert!(db
             .get_product_creation_job("candidate")
@@ -11578,6 +11688,7 @@ mod product_creation_tests {
         let path = directory.path().join("legacy.db");
         let path = path.to_str().unwrap();
         let db = Database::open_prefix_for_test(path, 226).await.unwrap();
+        install_seed_only_custody_epoch(&db).await;
         let delivery = staged_delivery(&db, "legacy-published").await;
         let product_id = delivery.job.product_conversation_id.clone();
         let fingerprint = "product-create:legacy-published".to_string();
@@ -11629,6 +11740,7 @@ mod product_creation_tests {
             )
             .await
             .unwrap());
+        remove_seed_only_custody_epoch(&db).await;
         db.pool().close().await;
         drop(db);
 
@@ -11637,7 +11749,7 @@ mod product_creation_tests {
             crate::migrations::run_pending_migrations(db.pool())
                 .await
                 .unwrap(),
-            3
+            4
         );
         let job = db
             .get_product_creation_job("legacy-interrupted")

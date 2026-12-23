@@ -10263,6 +10263,7 @@ impl From<DbError> for AppError {
     fn from(error: DbError) -> Self {
         match error {
             DbError::ConversationNotFound(_) => Self::NotFound(error.to_string()),
+            DbError::CreationCustodyContended => Self::Unavailable(error.to_string()),
             DbError::Sqlx(ref cause) if database_unavailable(cause) => {
                 Self::Unavailable(error.to_string())
             }

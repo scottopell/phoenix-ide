@@ -437,6 +437,8 @@ pub enum DbError {
     CoordinatorWorkScope(String),
     #[error("Database error: {0}")]
     Sqlx(#[from] sqlx::Error),
+    #[error("creation custody changed repeatedly during preflight; retry")]
+    CreationCustodyContended,
     #[error("Conversation not found: {0}")]
     ConversationNotFound(String),
     #[error("conversation title must be nonblank and at most 200 Unicode scalar values")]

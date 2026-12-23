@@ -33,7 +33,9 @@ fn resolved_path(path: &Path) -> Result<PathBuf, String> {
                     }
                 }
             }
-            _ => return Err(format!("invalid input path: {}", path.display())),
+            Component::Prefix(_) | Component::CurDir | Component::ParentDir => {
+                return Err(format!("invalid input path: {}", path.display()));
+            }
         }
     }
     Ok(resolved)
@@ -152,17 +154,19 @@ impl ReferenceSnapshot {
     }
 }
 
-pub(super) async fn reservation_preflight<'a, F>(
-    pool: &'a sqlx::SqlitePool,
+const PREFLIGHT_MAX_ATTEMPTS: usize = 8;
+
+pub(super) async fn reservation_preflight<F>(
+    pool: &sqlx::SqlitePool,
     mut validate: F,
-) -> Result<(sqlx::Transaction<'a, sqlx::Sqlite>, Result<bool, String>), sqlx::Error>
+) -> crate::DbResult<(sqlx::Transaction<'_, sqlx::Sqlite>, Result<bool, String>)>
 where
     F: FnMut(&ReservationSnapshot) -> Result<bool, String>,
 {
-    loop {
-        let mut connection = pool.acquire().await?;
-        let before = ReservationSnapshot::read(&mut connection).await?;
-        drop(connection);
+    for _ in 0..PREFLIGHT_MAX_ATTEMPTS {
+        let mut read_tx = pool.begin().await?;
+        let before = ReservationSnapshot::read(&mut read_tx).await?;
+        read_tx.rollback().await?;
         let result = validate(&before);
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         if ReservationSnapshot::read(&mut tx).await? == before {
@@ -170,19 +174,20 @@ where
         }
         tx.rollback().await?;
     }
+    Err(crate::DbError::CreationCustodyContended)
 }
 
-pub(super) async fn reference_preflight<'a, F>(
-    pool: &'a sqlx::SqlitePool,
+pub(super) async fn reference_preflight<F>(
+    pool: &sqlx::SqlitePool,
     mut validate: F,
-) -> Result<(sqlx::Transaction<'a, sqlx::Sqlite>, Result<bool, String>), sqlx::Error>
+) -> crate::DbResult<(sqlx::Transaction<'_, sqlx::Sqlite>, Result<bool, String>)>
 where
     F: FnMut(&ReferenceSnapshot) -> Result<bool, String>,
 {
-    loop {
-        let mut connection = pool.acquire().await?;
-        let before = ReferenceSnapshot::read(&mut connection).await?;
-        drop(connection);
+    for _ in 0..PREFLIGHT_MAX_ATTEMPTS {
+        let mut read_tx = pool.begin().await?;
+        let before = ReferenceSnapshot::read(&mut read_tx).await?;
+        read_tx.rollback().await?;
         let result = validate(&before);
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         if ReferenceSnapshot::read(&mut tx).await? == before {
@@ -190,6 +195,7 @@ where
         }
         tx.rollback().await?;
     }
+    Err(crate::DbError::CreationCustodyContended)
 }
 
 #[cfg(test)]
