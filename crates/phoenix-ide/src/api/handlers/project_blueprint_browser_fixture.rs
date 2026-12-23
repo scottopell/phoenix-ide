@@ -6962,6 +6962,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     assert_eq!(status, StatusCode::ACCEPTED);
     db.qualification_enable_worker_project(&request);
     let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel();
+    let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
     *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
         .lock()
         .unwrap() = Some(
@@ -6969,6 +6970,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             request_id: request.clone(),
             composition_parent: parent.clone(),
             interrupt_claim: Some(interrupt_tx),
+            delivery_wake: Some(wake_tx),
         },
     );
     state.runtime.start_creation_worker().await.unwrap();
@@ -7039,6 +7041,11 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join("1-shared")).unwrap(),
         shared
     );
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(120), wake_rx)
+        .await
+        .expect("worker delivery wake did not finish")
+        .expect("worker delivery wake signal dropped")
+        .expect("worker delivery wake failed");
     if phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
         .await
         .is_err()

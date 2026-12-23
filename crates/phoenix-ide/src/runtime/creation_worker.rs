@@ -6,6 +6,7 @@ pub(crate) struct PrivateWorkerQualification {
     pub request_id: String,
     pub composition_parent: PathBuf,
     pub interrupt_claim: Option<tokio::sync::oneshot::Sender<()>>,
+    pub delivery_wake: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
 #[cfg(all(test, unix))]
@@ -1250,16 +1251,29 @@ async fn deliver_product_creation_objective(
         .qualification_is_worker_project(&claimed.job.request_id)
     {
         return run_product_creation_until_closed(manager, claimed, async {
-            deliver_direct_project_objective(manager, claimed).await?;
-            let id = claimed
-                .job
-                .published_conversation_id
-                .as_deref()
-                .ok_or("missing staged conversation")?;
-            manager
-                .wake_private_direct_project(id, &claimed.job.request_id)
-                .await?;
-            Ok(())
+            let result = async {
+                deliver_direct_project_objective(manager, claimed).await?;
+                let id = claimed
+                    .job
+                    .published_conversation_id
+                    .as_deref()
+                    .ok_or("missing staged conversation")?;
+                manager
+                    .wake_private_direct_project(id, &claimed.job.request_id)
+                    .await?;
+                Ok(())
+            }
+            .await;
+            let signal = PRIVATE_WORKER_QUALIFICATION
+                .lock()
+                .unwrap()
+                .as_mut()
+                .filter(|config| config.request_id == claimed.job.request_id)
+                .and_then(|config| config.delivery_wake.take());
+            if let Some(signal) = signal {
+                let _ = signal.send(result.clone());
+            }
+            result
         })
         .await;
     }
