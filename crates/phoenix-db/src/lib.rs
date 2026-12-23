@@ -1991,6 +1991,8 @@ pub struct Database {
     product_creation_test_now:
         std::sync::Arc<std::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>>>,
     #[cfg(any(test, feature = "test-support"))]
+    private_worker_project_request: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) steering_capacity_test_control: SteeringCapacityTestControl,
 }
 
@@ -2021,6 +2023,8 @@ impl Clone for Database {
             native_settings_commit_test_pause: self.native_settings_commit_test_pause.clone(),
             #[cfg(any(test, feature = "test-support"))]
             product_creation_test_now: self.product_creation_test_now.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            private_worker_project_request: self.private_worker_project_request.clone(),
             #[cfg(any(test, feature = "test-support"))]
             steering_capacity_test_control: self.steering_capacity_test_control.clone(),
         }
@@ -2390,6 +2394,8 @@ impl Database {
             native_settings_commit_test_pause: std::sync::Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             product_creation_test_now: std::sync::Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            private_worker_project_request: std::sync::Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             steering_capacity_test_control: SteeringCapacityTestControl::default(),
         }
