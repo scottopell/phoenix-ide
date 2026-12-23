@@ -11,7 +11,7 @@ use phoenix_core::llm_language::LlmLanguage;
 use sqlx::SqliteConnection;
 
 mod initial_execution;
-mod input_custody;
+pub(crate) mod input_custody;
 #[cfg(unix)]
 pub(crate) mod workspace_preparation;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
@@ -4158,6 +4158,34 @@ impl Database {
         Ok(result.rows_affected() == 1)
     }
 
+    pub async fn guard_legacy_creation_cleanup<'a>(
+        &'a self,
+        job_id: &str,
+        reservation_id: &str,
+        generation: u64,
+        resource: &str,
+    ) -> DbResult<Option<sqlx::Transaction<'a, sqlx::Sqlite>>> {
+        let (mut tx, referenced) = input_custody::reference_preflight(&self.pool, |references| {
+            references.conflicts("", std::path::Path::new(resource))
+        })
+        .await?;
+        if referenced.map_err(DbError::Serialization)? {
+            return Err(DbError::Serialization(
+                "legacy creation cleanup target has active references".into(),
+            ));
+        }
+        let generation = i64::try_from(generation)
+            .map_err(|_| DbError::Serialization("invalid cleanup generation".into()))?;
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversation_creation_resource_reservations WHERE id = ?1 AND job_id = ?2 AND generation = ?3 AND resource_identity = ?4 AND status = 'cleanup_required')"
+        ).bind(reservation_id).bind(job_id).bind(generation).bind(resource).fetch_one(&mut *tx).await?;
+        if owned {
+            Ok(Some(tx))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub async fn admit_product_creation_cleanup_effect(
         &self,
         cleanup: &ProductCreationCleanupJob,
@@ -7960,6 +7988,38 @@ mod product_creation_tests {
         .await
         .unwrap();
         assert_eq!(project_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_cleanup_reservation_blocks_new_input_and_checks_old_reference() {
+        let db = Database::open_in_memory().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("checkout");
+        std::fs::create_dir(&target).unwrap();
+        let target = target.to_str().unwrap();
+        db.accept_product_creation("existing-input", &intent(target, "existing"))
+            .await
+            .unwrap();
+        db.create_conversation("legacy-conv", "legacy", "/tmp", true, None, Some("gpt-5"))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, intent_json, accepted_at, created_at, updated_at) VALUES ('legacy', 'legacy-conv', 'accepted', 'validate_intent', '{}', 't', 't', 't')")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES ('legacy-res', 'legacy', 1, '/tmp', ?1, 'cleanup_required', 't', 't')")
+            .bind(target).execute(db.pool()).await.unwrap();
+        assert!(db
+            .guard_legacy_creation_cleanup("legacy", "legacy-res", 1, target)
+            .await
+            .is_err());
+        assert!(db
+            .accept_product_creation("new-input", &intent(target, "new"))
+            .await
+            .is_err());
+        assert!(db
+            .load_product_creation_job("new-input")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     async fn assert_project_direct_retry_conflicts(db: &Database, direct: &ProductCreationIntent) {

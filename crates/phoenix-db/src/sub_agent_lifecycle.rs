@@ -1229,7 +1229,16 @@ impl Database {
             ));
         }
 
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let inputs: Vec<&std::path::Path> = batch
+            .children
+            .iter()
+            .filter_map(|child| child.environment.working_dir())
+            .collect();
+        let (mut tx, conflict) = crate::product_creation::input_custody::reservation_preflight(
+            &self.pool,
+            |reservations| reservations.conflicts("", &inputs),
+        )
+        .await?;
         if let Some(matches) = existing_batch_matches(&mut tx, &lifecycle).await? {
             return if matches {
                 Ok((tx, SubAgentBatchAdmissionOutcome::Replayed))
@@ -1241,6 +1250,11 @@ impl Database {
             };
         }
 
+        if conflict.map_err(DbError::Serialization)? {
+            return Err(lifecycle_conflict(
+                "sub-agent cwd conflicts with a creation reservation",
+            ));
+        }
         let parent = sqlx::query(
             "SELECT work_scope_id, product_conversation_id, runtime_role FROM conversations WHERE id = ?1",
         )
@@ -4559,6 +4573,100 @@ mod tests {
         assert!(db.sub_agent_terminal_is_accepted("child").await.unwrap());
         let child = db.get_conversation("child").await.unwrap();
         assert!(matches!(child.state, ConvState::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn native_child_admission_rejects_legacy_reserved_checkout() {
+        let db = Database::open_in_memory().await.unwrap();
+        let scope = atomic_parent(&db).await;
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("checkout");
+        std::fs::create_dir(&target).unwrap();
+        sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, intent_json, accepted_at, created_at, updated_at) VALUES ('legacy', 'parent', 'accepted', 'validate_intent', '{}', 't', 't', 't')")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES ('legacy-res', 'legacy', 1, '/tmp', ?1, 'cleanup_required', 't', 't')")
+            .bind(target.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        let mut admission = atomic_batch("blocked", scope);
+        admission.children[0].environment =
+            phoenix_core::domain::sm_state::ConversationExecutionEnvironment::Filesystem {
+                working_dir: target,
+            };
+        assert!(db
+            .admit_sub_agent_batch_atomically(&admission)
+            .await
+            .established()
+            .unwrap()
+            .is_err());
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM conversations WHERE id = 'child'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn native_child_admission_rejects_product_reserved_checkout() {
+        use crate::product_creation::{
+            ProductCreationIntent, ProductCreationOrigin, ProductCreationWorkspace,
+        };
+        let db = Database::open_in_memory().await.unwrap();
+        let scope = atomic_parent(&db).await;
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("checkout");
+        std::fs::create_dir(&target).unwrap();
+        let intent = ProductCreationIntent {
+            access_plan: None,
+            origin: ProductCreationOrigin::UserApi,
+            cwd: "/tmp".into(),
+            objective: "owner".into(),
+            model: Some("gpt-5".into()),
+            effort: None,
+            images: vec![],
+            llm_language: phoenix_core::llm_language::LlmLanguage::PhoenixNative,
+            workspace: ProductCreationWorkspace::default(),
+        };
+        db.accept_product_creation("owner", &intent).await.unwrap();
+        let now = phoenix_time::utc_now();
+        let claimed = db
+            .claim_product_creation(
+                "owner",
+                "worker",
+                "token",
+                now,
+                chrono::Duration::minutes(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "reservation",
+                "owner",
+                &claimed.claim,
+                "/tmp",
+                target.to_str().unwrap(),
+                now
+            )
+            .await
+            .unwrap());
+        let mut admission = atomic_batch("blocked", scope);
+        admission.children[0].environment =
+            phoenix_core::domain::sm_state::ConversationExecutionEnvironment::Filesystem {
+                working_dir: target,
+            };
+        assert!(db
+            .admit_sub_agent_batch_atomically(&admission)
+            .await
+            .established()
+            .unwrap()
+            .is_err());
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM conversations WHERE id = 'child'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]

@@ -42,20 +42,21 @@ fn resolved_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// Whether deleting `target` would remove `reference` on ordinary local layouts.
-pub(super) fn target_contains_reference(target: &Path, reference: &Path) -> Result<bool, String> {
+pub(crate) fn target_contains_reference(target: &Path, reference: &Path) -> Result<bool, String> {
     let target = resolved_path(target)?;
     let reference = resolved_path(reference)?;
     Ok(reference.starts_with(target))
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct ReservationSnapshot {
+pub(crate) struct ReservationSnapshot {
     reservations: Vec<(String, String, String, i64, String, i64)>,
     reservation_events: i64,
+    legacy_reservations: Vec<(String, String, i64, String, String, String)>,
 }
 
 impl ReservationSnapshot {
-    pub(super) async fn read(connection: &mut sqlx::SqliteConnection) -> Result<Self, sqlx::Error> {
+    pub(crate) async fn read(connection: &mut sqlx::SqliteConnection) -> Result<Self, sqlx::Error> {
         let rows = sqlx::query_as(
             "SELECT r.id, r.request_id, r.resource_identity, r.generation, r.status, r.updated_at_unix_micros \
              FROM product_creation_resource_reservations r \
@@ -65,6 +66,9 @@ impl ReservationSnapshot {
         )
         .fetch_all(&mut *connection)
         .await?;
+        let legacy_reservations = sqlx::query_as(
+            "SELECT id, job_id, generation, resource_identity, status, updated_at FROM conversation_creation_resource_reservations WHERE status <> 'released' ORDER BY id",
+        ).fetch_all(&mut *connection).await?;
         let reservation_events = sqlx::query_scalar(
             "SELECT reservation_events FROM product_creation_custody_epoch WHERE singleton = 1",
         )
@@ -73,10 +77,11 @@ impl ReservationSnapshot {
         Ok(Self {
             reservations: rows,
             reservation_events,
+            legacy_reservations,
         })
     }
 
-    pub(super) fn conflicts(&self, request_id: &str, inputs: &[&Path]) -> Result<bool, String> {
+    pub(crate) fn conflicts(&self, request_id: &str, inputs: &[&Path]) -> Result<bool, String> {
         for (_, owner, target, _, status, _) in &self.reservations {
             if owner == request_id || status == "released" {
                 continue;
@@ -87,11 +92,18 @@ impl ReservationSnapshot {
                 }
             }
         }
+        for (_, _, _, target, _, _) in &self.legacy_reservations {
+            for input in inputs {
+                if target_contains_reference(Path::new(target), input)? {
+                    return Ok(true);
+                }
+            }
+        }
         Ok(false)
     }
 }
 
-pub(super) fn project_input_conflict(
+pub(crate) fn project_input_conflict(
     reservations: &ReservationSnapshot,
     request_id: &str,
     capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
@@ -107,10 +119,10 @@ pub(super) fn project_input_conflict(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct ReferenceSnapshot(Vec<(String, String, i64, Option<String>, String)>);
+pub(crate) struct ReferenceSnapshot(Vec<(String, String, i64, Option<String>, String)>);
 
 impl ReferenceSnapshot {
-    pub(super) async fn read(connection: &mut sqlx::SqliteConnection) -> Result<Self, sqlx::Error> {
+    pub(crate) async fn read(connection: &mut sqlx::SqliteConnection) -> Result<Self, sqlx::Error> {
         let rows = sqlx::query_as(
             "SELECT 'job-cwd', j.request_id, -1, j.request_id, j.cwd \
              FROM product_creation_jobs j \
@@ -142,7 +154,7 @@ impl ReferenceSnapshot {
         Ok(Self(rows))
     }
 
-    pub(super) fn conflicts(&self, request_id: &str, target: &Path) -> Result<bool, String> {
+    pub(crate) fn conflicts(&self, request_id: &str, target: &Path) -> Result<bool, String> {
         for (kind, _, _, owner, reference) in &self.0 {
             let own_pending_input =
                 kind.starts_with("job-") && owner.as_deref() == Some(request_id);
@@ -156,7 +168,7 @@ impl ReferenceSnapshot {
 
 const PREFLIGHT_MAX_ATTEMPTS: usize = 8;
 
-pub(super) async fn reservation_preflight<F>(
+pub(crate) async fn reservation_preflight<F>(
     pool: &sqlx::SqlitePool,
     mut validate: F,
 ) -> crate::DbResult<(sqlx::Transaction<'_, sqlx::Sqlite>, Result<bool, String>)>
@@ -177,7 +189,7 @@ where
     Err(crate::DbError::CreationCustodyContended)
 }
 
-pub(super) async fn reference_preflight<F>(
+pub(crate) async fn reference_preflight<F>(
     pool: &sqlx::SqlitePool,
     mut validate: F,
 ) -> crate::DbResult<(sqlx::Transaction<'_, sqlx::Sqlite>, Result<bool, String>)>

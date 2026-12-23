@@ -1,3 +1,6 @@
+#[cfg(test)]
+static TEST_PUBLICATION_CONTENTION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 use crate::api::handlers::{generate_slug, slugify_label, title_from_text};
 use crate::db::{
     ConvMode, ConversationCreationMetadataUpdate, CreationClaimOutcome, ErrorKind, NonEmptyString,
@@ -705,11 +708,23 @@ async fn process_claimed_product_creation(
         environment,
         git_publication,
     };
-    let published = match manager
-        .db()
-        .publish_product_creation_atomically(&publication)
-        .await
-    {
+    #[cfg(test)]
+    let force_contention = TEST_PUBLICATION_CONTENTION
+        .lock()
+        .unwrap()
+        .take_if(|request| request == &job.request_id)
+        .is_some();
+    #[cfg(not(test))]
+    let force_contention = false;
+    let result = if force_contention {
+        Err(crate::db::DbError::CreationCustodyContended)
+    } else {
+        manager
+            .db()
+            .publish_product_creation_atomically(&publication)
+            .await
+    };
+    let published = match result {
         Ok(published) => published,
         Err(crate::db::DbError::CreationCustodyContended) => {
             match manager
@@ -2393,7 +2408,7 @@ async fn reconcile_creation_cleanup(
         let cleanup_admission = manager.acquire_local_authority_pass().map_err(|()| {
             "creation cleanup mutation rejected after fatal local authority closure".to_string()
         })?;
-        run_admitted_blocking(cleanup_admission, move || -> Result<(), String> {
+        let removed = run_admitted_blocking(cleanup_admission, move || -> Result<bool, String> {
             let _lock = match RepositoryMutationLock::acquire(Path::new(&repo)) {
                 Ok(lock) => Some(lock),
                 Err((_message, _))
@@ -2404,25 +2419,31 @@ async fn reconcile_creation_cleanup(
                 Err((message, _)) => return Err(message),
             };
             let runtime = tokio::runtime::Handle::current();
-            let reservations = runtime
-                .block_on(db.get_creation_resource_reservations(&cleanup_for_blocking.job_id))
-                .map_err(|error| error.to_string())?;
-            let owned = reservations.iter().any(|current| {
-                current.id == reservation_id
-                    && current.generation == cleanup_for_blocking.generation
-                    && current.status == "cleanup_required"
-            });
-            if !owned {
-                return Ok(());
-            }
+            let Some(guard) = runtime
+                .block_on(db.guard_legacy_creation_cleanup(
+                    &cleanup_for_blocking.job_id,
+                    &reservation_id,
+                    cleanup_for_blocking.generation,
+                    &resource,
+                ))
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(false);
+            };
             remove_owned_worktree_for_cleanup(&repo, Path::new(&resource))?;
             if let Some(branch) = temporary_creation_branch(&cleanup_for_blocking) {
                 delete_temporary_creation_branch(&repo, &branch)?;
             }
-            Ok(())
+            runtime
+                .block_on(guard.rollback())
+                .map_err(|error| error.to_string())?;
+            Ok(true)
         })
         .await
         .map_err(|error| error.to_string())??;
+        if !removed {
+            continue;
+        }
         let _admitted = manager.acquire_local_authority_pass().map_err(|()| {
             "creation resource release rejected after fatal local authority closure".to_string()
         })?;
@@ -6268,6 +6289,78 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         assert_eq!(conversation.conv_mode, ConvMode::Direct);
         assert!(job.stage_updated_at >= claimed.job.stage_updated_at);
+    }
+
+    #[tokio::test]
+    async fn forced_publication_deferral_wakes_and_serves_unrelated_work() {
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let intent = ProductCreationIntent {
+            access_plan: None,
+            origin: phoenix_db::ProductCreationOrigin::UserApi,
+            cwd,
+            objective: "inspect".into(),
+            model: None,
+            effort: None,
+            llm_language: LlmLanguage::Caveman,
+            images: Vec::new(),
+            workspace: crate::db::ProductCreationWorkspace::default(),
+        };
+        db.accept_product_creation("forced-contention-wakeup", &intent)
+            .await
+            .unwrap();
+        *TEST_PUBLICATION_CONTENTION.lock().unwrap() = Some("forced-contention-wakeup".into());
+        manager.start_creation_worker().await.unwrap();
+        let outcome = phoenix_time::timer::timeout(Duration::from_secs(120), async {
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                if product_creation_job(&db, "forced-contention-wakeup")
+                    .await
+                    .status
+                    == "retry_scheduled"
+                {
+                    break;
+                }
+            }
+            db.accept_product_creation("forced-contention-unrelated", &intent)
+                .await
+                .unwrap();
+            manager.kick_creation_worker();
+            loop {
+                interval.tick().await;
+                let first = product_creation_job(&db, "forced-contention-wakeup").await;
+                let other = product_creation_job(&db, "forced-contention-unrelated").await;
+                assert!(
+                    first.published_conversation_id.is_none(),
+                    "retry ran before unrelated work"
+                );
+                if other.published_conversation_id.is_some() {
+                    break;
+                }
+            }
+            loop {
+                interval.tick().await;
+                if product_creation_job(&db, "forced-contention-wakeup")
+                    .await
+                    .published_conversation_id
+                    .is_some()
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        stop_test_creation_worker(manager).await;
+        outcome.expect("deferred publication must wake and finish after serving unrelated work");
     }
 
     #[tokio::test]
