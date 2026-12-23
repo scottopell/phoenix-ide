@@ -4972,7 +4972,7 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn owned_creation_cleanup_completes_cancellation_and_deletion() {
-        for scenario in 0..7 {
+        for scenario in 0..10 {
             let deletion = scenario == 1 || scenario == 3;
             let (_directory, repo) = initialized_product_repository();
             let db = Database::open_in_memory().await.unwrap();
@@ -5079,6 +5079,34 @@ mod product_creation_delivery_replay_tests {
                 std::fs::create_dir(&repo).unwrap();
                 std::fs::write(repo.join("foreign-data"), "do not delete").unwrap();
             }
+            let damaged_reference = if scenario == 9 {
+                path.join("damaged-reference")
+            } else {
+                home.path().join("damaged-reference")
+            };
+            if scenario >= 7 {
+                std::fs::create_dir(&damaged_reference).unwrap();
+                db.create_conversation(
+                    "damaged-reference",
+                    "damaged",
+                    damaged_reference.to_str().unwrap(),
+                    true,
+                    None,
+                    Some("gpt-5"),
+                )
+                .await
+                .unwrap();
+                std::fs::remove_dir(&damaged_reference).unwrap();
+                if scenario == 7 || scenario == 9 {
+                    std::fs::write(&damaged_reference, "preserve reference").unwrap();
+                } else {
+                    std::os::unix::fs::symlink(
+                        home.path().join("missing-reference"),
+                        &damaged_reference,
+                    )
+                    .unwrap();
+                }
+            }
             let cleanup = db
                 .claim_next_product_creation_cleanup(
                     "cleaner",
@@ -5092,7 +5120,26 @@ mod product_creation_delivery_replay_tests {
             reconcile_product_creation_cleanup(&manager, &cleanup)
                 .await
                 .unwrap();
-            if scenario >= 2 {
+            if scenario == 9 {
+                assert_eq!(
+                    std::fs::read_to_string(&damaged_reference).unwrap(),
+                    "preserve reference"
+                );
+                assert_eq!(
+                    db.get_product_creation_job("owned-cleanup")
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    "cleanup_ambiguous"
+                );
+                let admitted: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id = 'owned-cleanup'")
+                    .fetch_one(db.pool()).await.unwrap();
+                assert_eq!(admitted, 0);
+                assert!(path.exists());
+                continue;
+            }
+            if (2..7).contains(&scenario) {
                 let foreign = if scenario == 4 { &repo } else { &path };
                 assert_eq!(
                     std::fs::read_to_string(foreign.join("foreign-data")).unwrap(),
@@ -5138,6 +5185,17 @@ mod product_creation_delivery_replay_tests {
                     .unwrap()
                     .is_none());
                 continue;
+            }
+            if scenario == 7 {
+                assert_eq!(
+                    std::fs::read_to_string(&damaged_reference).unwrap(),
+                    "preserve reference"
+                );
+            } else if scenario == 8 {
+                assert_eq!(
+                    std::fs::read_link(&damaged_reference).unwrap(),
+                    home.path().join("missing-reference")
+                );
             }
             assert!(!path.exists());
             assert!(db

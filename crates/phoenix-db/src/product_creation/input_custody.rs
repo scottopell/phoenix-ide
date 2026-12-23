@@ -44,7 +44,33 @@ fn resolved_path(path: &Path) -> Result<PathBuf, String> {
 /// Whether deleting `target` would remove `reference` on ordinary local layouts.
 pub(crate) fn target_contains_reference(target: &Path, reference: &Path) -> Result<bool, String> {
     let target = resolved_path(target)?;
-    let reference = resolved_path(reference)?;
+    let reference = match resolved_path(reference) {
+        Ok(reference) => reference,
+        Err(error) => {
+            let (Some(parent), Some(name)) = (reference.parent(), reference.file_name()) else {
+                return Err(error);
+            };
+            let candidate = resolved_path(parent)?.join(name);
+            let metadata = std::fs::symlink_metadata(&candidate).map_err(|_| error.clone())?;
+            if metadata.is_file() {
+                return Ok(candidate.starts_with(target));
+            }
+            if metadata.file_type().is_symlink() {
+                let destination = std::fs::read_link(&candidate).map_err(|_| error.clone())?;
+                let destination = if destination.is_absolute() {
+                    destination
+                } else {
+                    candidate
+                        .parent()
+                        .ok_or_else(|| error.clone())?
+                        .join(destination)
+                };
+                return Ok(candidate.starts_with(&target)
+                    || resolved_path(&destination)?.starts_with(target));
+            }
+            return Err(error);
+        }
+    };
     Ok(reference.starts_with(target))
 }
 
@@ -265,6 +291,28 @@ mod tests {
         std::os::unix::fs::symlink(root.path().join("missing"), &target).unwrap();
         assert!(!reservation_contains_reference(&target, &sibling).unwrap());
         assert!(reservation_contains_reference(&target, &target).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_references_isolate_damaged_disjoint_leaves_but_keep_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("checkout");
+        std::fs::create_dir(&target).unwrap();
+        let damaged = root.path().join("damaged");
+        std::fs::write(&damaged, "keep").unwrap();
+        assert!(!target_contains_reference(&target, &damaged).unwrap());
+        let inside = target.join("damaged");
+        std::fs::write(&inside, "keep").unwrap();
+        assert!(target_contains_reference(&target, &inside).unwrap());
+        std::fs::remove_file(&damaged).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), &damaged).unwrap();
+        assert!(!target_contains_reference(&target, &damaged).unwrap());
+        std::fs::remove_file(&damaged).unwrap();
+        std::os::unix::fs::symlink(target.join("missing"), &damaged).unwrap();
+        assert!(target_contains_reference(&target, &damaged).unwrap());
+        assert!(target_contains_reference(&damaged, &inside).is_err());
+        assert!(target_contains_reference(&target, &root.path().join("damaged/nested")).is_err());
     }
 
     #[cfg(unix)]
