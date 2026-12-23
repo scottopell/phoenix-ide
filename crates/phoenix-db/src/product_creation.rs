@@ -12047,6 +12047,8 @@ mod product_creation_tests {
     }
 
     async fn install_seed_only_custody_epoch(db: &Database) {
+        sqlx::query("CREATE TABLE project_parent_first_preparations (request_id TEXT NOT NULL, destination TEXT NOT NULL)")
+            .execute(db.pool()).await.unwrap();
         sqlx::query("CREATE TABLE product_creation_custody_epoch (singleton INTEGER PRIMARY KEY, reservation_events INTEGER NOT NULL)")
             .execute(db.pool()).await.unwrap();
         sqlx::query("INSERT INTO product_creation_custody_epoch VALUES (1, 0)")
@@ -12056,6 +12058,10 @@ mod product_creation_tests {
     }
 
     async fn remove_seed_only_custody_epoch(db: &Database) {
+        sqlx::query("DROP TABLE project_parent_first_preparations")
+            .execute(db.pool())
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE product_creation_custody_epoch")
             .execute(db.pool())
             .await
@@ -12081,7 +12087,7 @@ mod product_creation_tests {
             crate::migrations::run_pending_migrations(db.pool())
                 .await
                 .unwrap(),
-            4
+            5
         );
         assert!(db
             .get_product_creation_job("candidate")
@@ -12164,7 +12170,7 @@ mod product_creation_tests {
             crate::migrations::run_pending_migrations(db.pool())
                 .await
                 .unwrap(),
-            5
+            6
         );
         let job = db
             .get_product_creation_job("legacy-interrupted")

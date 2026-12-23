@@ -8,6 +8,7 @@ pub(crate) struct PrivateWorkerQualification {
     pub interrupt_claim: Option<tokio::sync::oneshot::Sender<()>>,
     pub delivery_wake: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     pub home: PathBuf,
+    pub swap_workspace_before_git: bool,
 }
 
 #[cfg(all(test, unix))]
@@ -2235,7 +2236,7 @@ fn owned_checkout_substitution_does_not_write_foreign_directory() {
 
 #[cfg(all(test, unix))]
 #[allow(clippy::too_many_lines)]
-async fn stage_private_worker_project(
+pub(crate) async fn stage_private_worker_project(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
@@ -2287,6 +2288,12 @@ async fn stage_private_worker_project(
             .parent_first_directory_identity(request, &claimed.claim)
             .await
             .map_err(|e| e.to_string())?;
+        let swap_workspace_before_git = PRIVATE_WORKER_QUALIFICATION
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|config| config.request_id == *request)
+            .is_some_and(|config| config.swap_workspace_before_git);
         let evidence = tokio::task::spawn_blocking(move || -> Result<_, String> {
             use std::io::Write;
             use std::os::fd::{AsRawFd, FromRawFd};
@@ -2348,7 +2355,14 @@ async fn stage_private_worker_project(
                 Duration::from_secs(30),
             )?;
             verify_child()?;
-            let output = run_owned_project_checkout(&child, &source_git_dir, &pin, || {})?;
+            let output = run_owned_project_checkout(&child, &source_git_dir, &pin, || {
+                if swap_workspace_before_git {
+                    let displaced = parent.with_extension("displaced");
+                    std::fs::rename(parent, displaced).unwrap();
+                    std::fs::create_dir(parent).unwrap();
+                    std::fs::write(parent.join("foreign-sentinel"), "foreign").unwrap();
+                }
+            })?;
             if !output.status.success() {
                 return Err(format!(
                     "git worktree add: {}",
@@ -5959,6 +5973,8 @@ mod product_creation_delivery_replay_tests {
         let db = Database::open_creation_pre_source_identity_for_test(db_path.to_str().unwrap())
             .await
             .unwrap();
+        sqlx::query("CREATE TABLE project_parent_first_preparations (request_id TEXT NOT NULL, destination TEXT NOT NULL)")
+            .execute(db.pool()).await.unwrap();
         sqlx::query("CREATE TABLE product_creation_custody_epoch (singleton INTEGER PRIMARY KEY, reservation_events INTEGER NOT NULL)")
             .execute(db.pool()).await.unwrap();
         sqlx::query("INSERT INTO product_creation_custody_epoch VALUES (1, 0)")
@@ -6100,6 +6116,10 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap());
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = 'legacy-pin'").execute(db.pool()).await.unwrap();
+        sqlx::query("DROP TABLE project_parent_first_preparations")
+            .execute(db.pool())
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE product_creation_custody_epoch")
             .execute(db.pool())
             .await
