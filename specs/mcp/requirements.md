@@ -466,6 +466,8 @@ neither case re-prompting the user, and **only when** its bound resource URI
 still matches the server's configured URI; a changed URL (or authorization
 server), or a fully dead token (expired with no refresh token), discards the
 stored token instead of sending it to the new endpoint
+AND preserve the saved expiry in the restored bearer for eligibility checks, without changing
+whether an optional OAuth connection waits for a 401 before attempting refresh
 AND, on expiry or a post-authorization 401, refresh using the refresh token,
 persisting any rotated refresh token the server returns; a successful grant
 whose local store write fails SHALL retain its response and retry persistence

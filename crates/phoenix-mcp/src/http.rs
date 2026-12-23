@@ -5492,6 +5492,7 @@ pub(crate) mod tests {
     async fn stored_unexpired_token_restores_onto_first_initialize() {
         let server = TestServer::start(handshake_responses("sess-1")).await;
         let manager = Arc::new(McpClientManager::new());
+        let expiry = far_future();
         manager
             .oauth
             .store()
@@ -5500,7 +5501,7 @@ pub(crate) mod tests {
                 "at-9",
                 Some("rt-9"),
                 &["mcp.read"],
-                far_future(),
+                expiry,
             ))
             .await
             .unwrap();
@@ -5509,6 +5510,8 @@ pub(crate) mod tests {
             .await
             .expect("silent restore connects with no 401 round trip");
         assert_eq!(mcp.tools().len(), 1);
+        let installed = mcp.oauth_bearer.read().unwrap();
+        assert_eq!(installed.as_ref().unwrap().expires_at, Some(expiry));
 
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);

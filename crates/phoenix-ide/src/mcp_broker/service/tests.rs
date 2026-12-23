@@ -534,6 +534,10 @@ impl Fixture {
     }
 
     async fn with_upstream(upstream: Upstream) -> Self {
+        Self::with_database(upstream, Database::open_in_memory().await.unwrap())
+    }
+
+    fn with_database(upstream: Upstream, db: Database) -> Self {
         let anchor = tempfile::tempdir_in("/tmp").unwrap();
         fs::set_permissions(anchor.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let socket_path = anchor.path().canonicalize().unwrap().join("broker.sock");
@@ -541,7 +545,7 @@ impl Fixture {
             anchor,
             socket_path,
             upstream,
-            db: Database::open_in_memory().await.unwrap(),
+            db,
             renewal_verification_events: None,
             before_renewal_events: None,
         }
@@ -1274,7 +1278,7 @@ mod renewal {
     use crate::{coordinator_extensions::PathTrust, mcp_oauth_store::DbOAuthStore};
     use phoenix_db::McpOAuthRefreshTarget;
     use phoenix_mcp::{
-        oauth::{OAuthRegistrationRecord, OAuthStore, OAuthTokenWrite},
+        oauth::{BrokerRotationSettlement, OAuthRegistrationRecord, OAuthStore, OAuthTokenWrite},
         McpConnState,
     };
     use std::os::unix::fs::MetadataExt as _;
@@ -1303,6 +1307,25 @@ mod renewal {
             first_idle_get: Option<LatePage>,
             before_renewal_events: Option<RenewalVerificationEvents>,
         ) -> Self {
+            Self::start_with_database(
+                home,
+                recorded_target,
+                renewal_verification_events,
+                first_idle_get,
+                before_renewal_events,
+                Database::open_in_memory().await.unwrap(),
+            )
+            .await
+        }
+
+        async fn start_with_database(
+            home: &Path,
+            recorded_target: bool,
+            renewal_verification_events: Option<RenewalVerificationEvents>,
+            first_idle_get: Option<LatePage>,
+            before_renewal_events: Option<RenewalVerificationEvents>,
+            db: Database,
+        ) -> Self {
             let upstream = Upstream::start_with_tls(
                 fs::read(home.join("root.pem")).unwrap(),
                 fs::read(home.join("leaf.der")).unwrap().into(),
@@ -1310,28 +1333,14 @@ mod renewal {
             )
             .await;
             *upstream.transcript.first_idle_get.lock().unwrap() = first_idle_get;
-            let mut fixture = Fixture::with_upstream(upstream).await;
+            let mut fixture = Fixture::with_database(upstream, db);
             fixture.renewal_verification_events = renewal_verification_events;
             fixture.before_renewal_events = before_renewal_events;
             let endpoint = &fixture.upstream.endpoint;
             let issuer = endpoint.strip_suffix(PATH).unwrap();
-            let native = home.join("phoenix-ide/config.toml");
-            let dir = native.parent().unwrap();
-            fs::create_dir_all(dir).unwrap();
-            fs::write(
-            &native,
-            format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{endpoint}'\noauth = true\n"),
-        )
-        .unwrap();
-            let trust = PathTrust::anchored(home, vec![home.metadata().unwrap().uid()]);
-            let manager = Arc::new(McpClientManager::new());
-            manager.set_native_oauth_config_reader(Arc::new(move || {
-                let dir = trust.resolve_dir(native.parent()?).ok()?;
-                let contents = trust.read_file(&dir, "config.toml", 1024 * 1024).ok()?;
-                McpClientManager::parse_native_mcp_config(&contents, &native).ok()
-            }));
+            write_native_config(home, endpoint);
             let store = Arc::new(DbOAuthStore::new(fixture.db.clone()));
-            manager.set_oauth_store(store.clone());
+            let manager = native_manager(home, &store);
             store
                 .upsert_registration(&OAuthRegistrationRecord {
                     auth_server: issuer.into(),
@@ -1360,22 +1369,7 @@ mod renewal {
                 })
                 .await
                 .unwrap();
-            assert_eq!(manager.reload().await.unwrap().added, [SLOT]);
-            manager.wait_for_servers_settled().await;
-            let status = manager.status().await;
-            assert_eq!(status.len(), 1, "{status:?}");
-            assert_eq!(status[0].state, McpConnState::Ready, "{status:?}");
-            assert!(status[0].pending_oauth_url.is_none(), "{status:?}");
-            timeout(
-                Duration::from_secs(5),
-                fixture.upstream.transcript.stream_seen.notified(),
-            )
-            .await
-            .expect("ordinary MCP connection did not try its initial GET stream");
-            let startup = fixture.upstream.take_requests();
-            assert!(startup.iter().all(|req| req.uri == PATH
-                && req.auth.as_deref() == Some("Bearer initial")
-                && req.rpc["method"] != "tools/call"));
+            assert_restored_connection(&manager, &fixture.upstream, "initial").await;
             let socket = fixture.start_socket_with_service(
                 grant,
                 SocketPolicy::default(),
@@ -1467,6 +1461,50 @@ mod renewal {
             self.socket.close().await;
             self.manager.shutdown().await;
         }
+    }
+
+    fn write_native_config(home: &Path, endpoint: &str) {
+        let native = home.join("phoenix-ide/config.toml");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::write(native, format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{endpoint}'\noauth = true\n")).unwrap();
+    }
+
+    fn native_manager(home: &Path, store: &Arc<DbOAuthStore>) -> Arc<McpClientManager> {
+        let native = home.join("phoenix-ide/config.toml");
+        let trust = PathTrust::anchored(home, vec![home.metadata().unwrap().uid()]);
+        let manager = Arc::new(McpClientManager::new());
+        manager.set_native_oauth_config_reader(Arc::new(move || {
+            let dir = trust.resolve_dir(native.parent()?).ok()?;
+            let contents = trust.read_file(&dir, "config.toml", 1024 * 1024).ok()?;
+            McpClientManager::parse_native_mcp_config(&contents, &native).ok()
+        }));
+        manager.set_oauth_store(store.clone());
+        manager
+    }
+
+    async fn assert_restored_connection(
+        manager: &McpClientManager,
+        upstream: &Upstream,
+        expected_bearer: &str,
+    ) {
+        assert_eq!(manager.reload().await.unwrap().added, [SLOT]);
+        manager.wait_for_servers_settled().await;
+        let status = manager.status().await;
+        assert_eq!(status.len(), 1, "{status:?}");
+        assert_eq!(status[0].state, McpConnState::Ready, "{status:?}");
+        assert!(status[0].pending_oauth_url.is_none(), "{status:?}");
+        timeout(
+            Duration::from_secs(5),
+            upstream.transcript.stream_seen.notified(),
+        )
+        .await
+        .expect("ordinary MCP connection did not try its initial GET stream");
+        let startup = upstream.take_requests();
+        assert!(startup.iter().any(|req| req.rpc["method"] == "initialize"));
+        let expected = format!("Bearer {expected_bearer}");
+        assert!(startup.iter().all(|req| req.uri == PATH
+            && req.auth.as_deref() == Some(expected.as_str())
+            && req.rpc["method"] != "tools/call"));
     }
 
     fn hold_response() -> (LatePage, oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -2331,6 +2369,116 @@ mod renewal {
         run.close().await;
     }
 
+    async fn restart_restores_accepted_rotation_but_keeps_staged_rotation_private(home: &Path) {
+        for leave_staged in [false, true] {
+            let temp = tempfile::tempdir_in(home).unwrap();
+            let path = temp.path().join("restart.sqlite");
+            let path = path.to_str().unwrap();
+            let db = Database::open_migrated_for_test(path).await.unwrap();
+            let run = RenewalFixture::start_with_database(home, true, None, None, None, db).await;
+            let discovery = run.fixture.discover_with("initial").await;
+            run.expire().await;
+            run.respond_to_refresh(&SCOPES.join(" "), None);
+            let args = calendar_args(None);
+            assert_data(
+                &run.fixture.call(&discovery, CALENDAR, &args).await,
+                &page(1),
+            );
+            run.assert_exchanges(1);
+
+            let RenewalFixture {
+                mut fixture,
+                manager,
+                store,
+                grant,
+                socket,
+            } = run;
+            socket.close().await;
+            manager.shutdown().await;
+            if leave_staged {
+                stage_rotation_without_publication(&store).await;
+            }
+            drop(manager);
+            drop(store);
+            fixture.db.pool().close().await;
+            fixture.db = Database::open_migrated_for_test(path).await.unwrap();
+            fixture.upstream.take_requests();
+            let store = Arc::new(DbOAuthStore::new(fixture.db.clone()));
+            let manager = native_manager(home, &store);
+            assert_restored_connection(
+                &manager,
+                &fixture.upstream,
+                if leave_staged {
+                    "replacement"
+                } else {
+                    "rotated"
+                },
+            )
+            .await;
+            let socket = fixture.start_socket_with_service(
+                grant,
+                SocketPolicy::default(),
+                None,
+                Some(manager.clone()),
+            );
+            if leave_staged {
+                fixture
+                    .assert_check_error(&discovery, CALENDAR, "unavailable")
+                    .await;
+                assert_error(&fixture.discover().await, "unavailable", "not_sent");
+                assert_error(
+                    &fixture.call(&discovery, CALENDAR, &args).await,
+                    "unavailable",
+                    "not_sent",
+                );
+                fixture.upstream.assert_no_requests();
+            } else {
+                assert_eligible(&fixture.check(&discovery, CALENDAR).await);
+                fixture.upstream.assert_no_requests();
+                assert_data(&fixture.call(&discovery, CALENDAR, &args).await, &page(1));
+                fixture
+                    .upstream
+                    .assert_session("rotated", Some(json!({"name":CALENDAR, "arguments":args})));
+            }
+            assert_eq!(
+                fixture
+                    .upstream
+                    .transcript
+                    .token_forms
+                    .lock()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(store.token(SLOT).await.unwrap().unwrap().grant_id, grant);
+            socket.close().await;
+            manager.shutdown().await;
+        }
+    }
+
+    async fn stage_rotation_without_publication(store: &DbOAuthStore) {
+        let previous = store.token(SLOT).await.unwrap().unwrap();
+        let target = previous.token.refresh_target.as_ref().unwrap();
+        let registration = store.registration(&target.issuer).await.unwrap().unwrap();
+        let raw_scopes = store
+            .broker_scope_predecessor(SLOT, previous.grant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut unpublished = previous.token.clone();
+        unpublished.access_token = "replacement".into();
+        assert!(store
+            .refresh_broker_grant(
+                &previous,
+                &raw_scopes,
+                &registration,
+                &unpublished,
+                BrokerRotationSettlement::BrokerHandoff
+            )
+            .await
+            .unwrap());
+    }
+
     #[tokio::test]
     async fn unix_broker_renews_only_the_approved_expired_native_grant() {
         const HOME: &str = "PHOENIX_TEST_BROKER_RENEWAL_HOME";
@@ -2349,6 +2497,7 @@ mod renewal {
             saved_rotation_is_invisible_while_its_acceptance_is_held(home).await;
             native_edit_during_publication_cannot_authorize_fresh_reads(home).await;
             fresh_broker_reads_cannot_repin_a_changed_registration(home).await;
+            restart_restores_accepted_rotation_but_keeps_staged_rotation_private(home).await;
             ordinary_same_grant_refresh_after_expiry_read_needs_no_broker_receipt(home).await;
             delayed_ordinary_401_cannot_refresh_or_replay_after_rotation(home).await;
             changed_scopes_and_legacy_refuse(home).await;

@@ -7014,8 +7014,11 @@ impl McpClientManager {
                     } else {
                         // Silent restore: the bearer and its saved grant ride
                         // the first initialize; refresh preserves this identity.
-                        *bearer.write().unwrap() =
-                            Some(OAuthBearer::new(token.token.access_token, token.grant_id));
+                        *bearer.write().unwrap() = Some(OAuthBearer::expiring(
+                            token.token.access_token,
+                            token.grant_id,
+                            token.token.expires_at,
+                        ));
                     }
                 }
                 Ok(None) => {}
