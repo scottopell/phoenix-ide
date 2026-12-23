@@ -6907,6 +6907,15 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .status()
         .unwrap()
         .success());
+    let sibling = home.path().join("sibling-checkout");
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["worktree", "add", "--detach"])
+        .arg(&sibling)
+        .arg("HEAD")
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
     let db = phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
         .await
         .unwrap()
@@ -7056,6 +7065,11 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     );
     assert!(!source.join("qualification-runtime-patch").exists());
     assert!(!checkout.join("qualification-runtime-patch").exists());
+    assert!(!sibling.join("qualification-runtime-patch").exists());
+    assert_eq!(
+        std::fs::read_to_string(sibling.join("keep")).unwrap(),
+        "git-content"
+    );
     let history_before_reopen = db.get_messages(&id).await.unwrap();
     assert!(history_before_reopen.len() >= 4);
     let reopened = db

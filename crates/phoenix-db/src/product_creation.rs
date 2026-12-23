@@ -968,7 +968,7 @@ impl Database {
     /// Panics if the test clock mutex is poisoned.
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_set_product_creation_now(&self, now: DateTime<Utc>) {
-        *self.product_creation_test_now.lock().unwrap() = Some(now);
+        self.product_creation_test_now.lock().unwrap().now = Some(now);
     }
 
     /// # Panics
@@ -976,15 +976,15 @@ impl Database {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn test_product_creation_now(&self) -> Option<DateTime<Utc>> {
-        *self.product_creation_test_now.lock().unwrap()
+        self.product_creation_test_now.lock().unwrap().now
     }
 
     #[cfg(feature = "test-support")]
     pub fn qualification_enable_worker_project(&self, request_id: &str) {
-        *self
-            .private_worker_project_request
+        self.product_creation_test_now
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request_id.to_owned());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .private_worker_request = Some(request_id.to_owned());
     }
 
     #[cfg(feature = "test-support")]
@@ -996,7 +996,12 @@ impl Database {
     #[cfg_attr(not(any(test, feature = "test-support")), allow(clippy::unused_self))]
     fn private_worker_project_request(&self) -> Option<String> {
         #[cfg(any(test, feature = "test-support"))]
-        return self.private_worker_project_request.lock().unwrap().clone();
+        return self
+            .product_creation_test_now
+            .lock()
+            .unwrap()
+            .private_worker_request
+            .clone();
         #[cfg(not(any(test, feature = "test-support")))]
         None
     }
