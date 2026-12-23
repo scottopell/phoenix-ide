@@ -3630,7 +3630,7 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap());
-        db.accept_product_creation("unrelated", &first.job.intent)
+        db.accept_product_creation("unrelated", &first.job.intent.live_intent().unwrap())
             .await
             .unwrap();
         assert!(db
@@ -5815,6 +5815,23 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap());
+        let now = phoenix_time::utc_now();
+        assert!(db
+            .defer_contended_product_creation("external-replay", &claimed.claim, now)
+            .await
+            .unwrap());
+        let retry = product_creation_job(&db, "external-replay").await;
+        let claimed = db
+            .claim_product_creation(
+                "external-replay",
+                "replay-worker",
+                "replay-token",
+                retry.retry_at.unwrap(),
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
         let _delivery_result = process_claimed_product_creation(&manager, &claimed).await;
         let job = db
             .get_product_creation_job("external-replay")
