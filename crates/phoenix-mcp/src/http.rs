@@ -482,6 +482,41 @@ fn required_bearer(
         })
 }
 
+fn checked_bearer_snapshot(
+    shared: Option<&SharedBearer>,
+) -> Result<Option<OAuthBearer>, TransportError> {
+    let snapshot = shared.and_then(|cell| cell.read().unwrap().clone());
+    if snapshot.as_ref().is_some_and(|bearer| bearer.suspended) {
+        return Err(TransportError::NotDispatched(
+            "MCP credential handoff in progress".into(),
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn check_request_bearer(
+    shared: Option<&SharedBearer>,
+    expected: Option<&OAuthBearer>,
+) -> Result<(), TransportError> {
+    let current = checked_bearer_snapshot(shared)?;
+    let same = match (current.as_ref(), expected) {
+        (None, None) => true,
+        (Some(now), Some(sent)) => {
+            now.grant_id == sent.grant_id
+                && now.access_token == sent.access_token
+                && now.expires_at == sent.expires_at
+                && now.generation == sent.generation
+        }
+        (Some(_), None) | (None, Some(_)) => false,
+    };
+    if !same {
+        return Err(TransportError::NotDispatched(
+            "MCP credential changed before dispatch".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn mark_rejected(shared: Option<&SharedBearer>, sent: Option<&OAuthBearer>) -> bool {
     if let (Some(shared), Some(sent)) = (shared, sent) {
         let mut installed = shared.write().unwrap();
@@ -506,6 +541,7 @@ async fn guarded_bearer(
             "Gmail Desktop is not eligible for pinned native MCP dispatch".into(),
         ));
     }
+    let selected = checked_bearer_snapshot(cell)?;
     match guard.check_current().await {
         Ok(true) => {}
         Ok(false) => {
@@ -517,8 +553,10 @@ async fn guarded_bearer(
             return Err(TransportError::NativeEligibilityStoreUnavailable);
         }
     }
-    let (bearer, header) = request_bearer(cell, policy)
-        .filter(|(bearer, _)| bearer.grant_id == guard.grant_id())
+    check_request_bearer(cell, selected.as_ref())?;
+    let (bearer, header) = selected
+        .filter(|bearer| bearer.grant_id == guard.grant_id())
+        .and_then(|bearer| token_header(&bearer, policy).map(|header| (bearer, header)))
         .ok_or_else(|| {
             TransportError::NotDispatched(
                 "native MCP bearer does not match the authorized grant".into(),
@@ -546,7 +584,7 @@ pub(super) fn valid_access_token(token: &str) -> bool {
 }
 
 fn token_header(token: &OAuthBearer, policy: BearerPolicy) -> Option<HeaderValue> {
-    if !policy.admits(token) {
+    if token.suspended || !policy.admits(token) {
         return None;
     }
     let mut header = HeaderValue::from_str(&format!("Bearer {}", token.access_token)).ok()?;
@@ -643,6 +681,34 @@ impl HttpTransport {
         }
     }
 
+    fn request_credentials(
+        &self,
+        bound: Option<(OAuthBearer, HeaderValue)>,
+    ) -> Result<(&reqwest::Client, Option<OAuthBearer>, Option<HeaderValue>), TransportError> {
+        if let Some((bearer, header)) = bound {
+            return Ok((&self.exact_endpoint_client, Some(bearer), Some(header)));
+        }
+        let snapshot = checked_bearer_snapshot(self.oauth_bearer.as_ref())?;
+        let header = snapshot
+            .as_ref()
+            .and_then(|bearer| token_header(bearer, self.bearer_policy));
+        let client = if self.bearer_policy.requires_bearer() {
+            if header.is_none()
+                || snapshot
+                    .as_ref()
+                    .is_none_or(|bearer| bearer.rejected || !bearer.is_unexpired())
+            {
+                return Err(TransportError::Unauthorized {
+                    www_authenticate: None,
+                });
+            }
+            &self.exact_endpoint_client
+        } else {
+            &self.client
+        };
+        Ok((client, snapshot, header))
+    }
+
     /// POST one JSON-RPC request. Requests are concurrent by design: HTTP
     /// correlates each POST with its own response, so no per-server
     /// round-trip lock exists here (unlike stdio).
@@ -656,30 +722,15 @@ impl HttpTransport {
     ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json_rpc_request(id, method, params);
-
-        let (client, sent) = if let Some(bound) = bound_bearer {
-            (&self.exact_endpoint_client, Some(bound))
-        } else if self.bearer_policy.requires_bearer() {
-            (
-                &self.exact_endpoint_client,
-                Some(required_bearer(
-                    self.oauth_bearer.as_ref(),
-                    self.bearer_policy,
-                )?),
-            )
-        } else {
-            (
-                &self.client,
-                request_bearer(self.oauth_bearer.as_ref(), self.bearer_policy),
-            )
-        };
-        let (sent_bearer, header) = sent.unzip();
+        let (client, sent_bearer, header) = self.request_credentials(bound_bearer)?;
+        let authenticated = header.is_some();
         let (builder, sent_session_id) = self.post_with_bearer(client, timeout, header);
         let request = builder
             .json(&body)
             .build()
             .map_err(|e| Self::classify_request_error(e, method))?;
         let endpoint = request.url().clone();
+        check_request_bearer(self.oauth_bearer.as_ref(), sent_bearer.as_ref())?;
         let response = client
             .execute(request)
             .await
@@ -696,7 +747,7 @@ impl HttpTransport {
             }
         }
 
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && response.url() == &endpoint {
+        if authenticated && response.status() == reqwest::StatusCode::UNAUTHORIZED && response.url() == &endpoint {
             mark_rejected(self.oauth_bearer.as_ref(), sent_bearer.as_ref());
         }
         let response = Self::classify_status(response, sent_session_id.as_deref())?;
@@ -773,6 +824,7 @@ impl HttpTransport {
         notification: &Value,
         guard: Option<&NativeDispatchGuard>,
     ) -> Result<(), TransportError> {
+        check_request_bearer(self.oauth_bearer.as_ref(), None)?;
         let (builder, sent_session_id) = if let Some(guard) = guard {
             let (_, header) =
                 guarded_bearer(self.oauth_bearer.as_ref(), guard, self.bearer_policy).await?;
@@ -791,6 +843,7 @@ impl HttpTransport {
         } else {
             self.post(crate::NOTIFY_TIMEOUT)
         };
+        check_request_bearer(self.oauth_bearer.as_ref(), None)?;
         let response = builder
             .json(notification)
             .send()
@@ -1129,16 +1182,25 @@ impl ServerStream {
             .get(&self.url)
             .headers(self.base_headers.clone())
             .header(ACCEPT, ACCEPT_EVENT_STREAM);
-        let (sent, header) = if self.bearer_policy.requires_bearer() {
-            let Ok(bearer) = required_bearer(self.oauth_bearer.as_ref(), self.bearer_policy) else {
+        let sent = checked_bearer_snapshot(self.oauth_bearer.as_ref())
+            .map_err(|error| error.to_string())?;
+        let header = sent
+            .as_ref()
+            .and_then(|bearer| token_header(bearer, self.bearer_policy));
+        if self.bearer_policy.requires_bearer()
+            && (header.is_none()
+                || sent
+                    .as_ref()
+                    .is_none_or(|bearer| bearer.rejected || !bearer.is_unexpired()))
+        {
+            if let Some(bearer) = &sent {
+                self.sink.on_oauth_session_reset(bearer.generation);
+            } else {
                 self.sink.on_session_reset();
-                return Err("required MCP OAuth bearer is unavailable".to_owned());
-            };
-            Some(bearer)
-        } else {
-            request_bearer(self.oauth_bearer.as_ref(), self.bearer_policy)
+            }
+            return Err("required MCP OAuth bearer is unavailable".to_owned());
         }
-        .unzip();
+        let authenticated = header.is_some();
         if let Some(header) = header {
             builder = builder.header(AUTHORIZATION, header);
         }
@@ -1159,15 +1221,19 @@ impl ServerStream {
             .build()
             .map_err(|e| format!("GET stream request failed: {}", e.without_url()))?;
         let endpoint = request.url().clone();
+        check_request_bearer(self.oauth_bearer.as_ref(), sent.as_ref())
+            .map_err(|error| error.to_string())?;
         let response = self
             .client
             .execute(request)
             .await
             .map_err(|e| format!("GET stream request failed: {}", e.without_url()))?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && response.url() == &endpoint {
+        if authenticated && response.status() == reqwest::StatusCode::UNAUTHORIZED && response.url() == &endpoint {
             let newly_rejected = mark_rejected(self.oauth_bearer.as_ref(), sent.as_ref());
             if newly_rejected && self.reset_on_bearer_rejection {
-                self.sink.on_session_reset();
+                if let Some(bearer) = &sent {
+                    self.sink.on_oauth_session_reset(bearer.generation);
+                }
             }
         }
         Ok(response)
@@ -2131,6 +2197,57 @@ pub(crate) mod tests {
             server.get_recorded().is_empty(),
             "SSE reconnect did not reach the server"
         );
+    }
+
+    #[tokio::test]
+    async fn bound_request_and_notification_reject_rotation_during_authorization() {
+        let server = TestServer::start(vec![]).await;
+        let grant = crate::McpOAuthGrantId::generate();
+        let shared: crate::SharedBearer = Arc::default();
+        let transport = HttpTransport::connect(
+            "remote",
+            &server.url,
+            &HashMap::new(),
+            &HttpAuth::None,
+            shared.clone(),
+            discard_sink(),
+        )
+        .unwrap();
+        let guard = NativeDispatchGuard {
+            grant,
+            verify: Arc::new({
+                let shared = shared.clone();
+                move || {
+                    let shared = shared.clone();
+                    Box::pin(async move {
+                        let mut current = shared.write().unwrap();
+                        let installed = current.as_mut().unwrap();
+                        installed.access_token = "synthetic-next".into();
+                        installed.generation += 1;
+                        Ok(true)
+                    })
+                }
+            }),
+        };
+        *shared.write().unwrap() = Some(OAuthBearer::new("synthetic-first".into(), grant));
+        let result = transport
+            .request_bound(
+                "tools/list",
+                serde_json::json!({}),
+                Duration::from_secs(2),
+                discard_sink().as_ref(),
+                &guard,
+            )
+            .await;
+        assert!(matches!(result, Err(TransportError::NotDispatched(_))));
+        let result = transport
+            .notify_bound(
+                &serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                &guard,
+            )
+            .await;
+        assert!(matches!(result, Err(TransportError::NotDispatched(_))));
+        assert!(server.recorded().is_empty());
     }
 
     #[tokio::test]
@@ -4299,7 +4416,7 @@ pub(crate) mod tests {
                 config: http_config(&server.url, HttpAuth::None),
                 tools: <_>::default(),
                 tools_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                session_reset: Arc::new(tokio::sync::Notify::new()),
+                session_reset: Arc::new(crate::SessionReset::default()),
                 pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
                 oauth_bearer: bearer,
             };
@@ -7584,7 +7701,7 @@ pub(crate) mod tests {
             config: http_config(&server.url, HttpAuth::None),
             tools: <_>::default(),
             tools_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            session_reset: Arc::new(tokio::sync::Notify::new()),
+            session_reset: Arc::new(crate::SessionReset::default()),
             pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
             oauth_bearer: bearer,
         };

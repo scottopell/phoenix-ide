@@ -260,7 +260,9 @@ following facts can be established before exchange:
 
 The manager SHALL recheck the binding under the existing slot mutation fence immediately before
 exchange. Concurrent eligible requests SHALL join an in-flight renewal or re-read a completed
-same-grant renewal instead of exchanging the same rotating refresh token twice. THE SYSTEM SHALL
+same-grant renewal instead of exchanging the same rotating refresh token twice. A later waiter
+SHALL NOT revive expired unsent work. It may join an already admitted exact renewal even after the
+original waiter expires. THE SYSTEM SHALL
 use the remaining monotonic request budget to wait; expiration or cancellation of a broker waiter
 SHALL NOT discard a consumed rotation response. Only the manager owns the retained-response and
 conditional predecessor persistence rules in REQ-MCP-012. A retained response SHALL compare the

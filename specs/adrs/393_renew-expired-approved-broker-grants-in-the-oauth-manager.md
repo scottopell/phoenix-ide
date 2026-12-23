@@ -39,6 +39,11 @@ metadata, or replay an operation. A valid changed scope set can be persisted by 
 credential state, but changed or unprovable scopes deny the broker read. Keep the v1 error envelope
 and `not_sent` evidence for pre-dispatch refusals. `check` and owner inspection stay passive.
 
+Reconcile the saved rotation and serving bearer within the ordinary supervisor. Pause new sends
+while the save is in progress. Install a valid same-grant rotation in place under a new epoch;
+otherwise retire the old bearer if the saved state changed or cannot be verified. A delayed failure
+from before reconciliation supplies no recovery or replay authority under the new epoch.
+
 ## Consequences
 
 - Renewal uses part of the existing request deadline and does not imply upstream access. A new

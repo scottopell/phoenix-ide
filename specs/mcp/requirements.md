@@ -500,9 +500,13 @@ ID and SHALL be discarded when that grant no longer occupies the slot.
 WHEN an approved broker acquisition needs an expired grant renewed
 THE SYSTEM SHALL route it to the existing OAuth manager as specified in
 [REQ-MCPB-009](../mcp-broker/requirements.md#req-mcpb-009-renew-only-the-expired-approved-grant-on-acquisition).
-Credential-only renewal does not replace the serving MCP session: the manager
-SHALL install the renewed bearer only on the same ready actor and epoch, after
-confirming the saved grant and approved scope set remain current.
+During the save-and-install handoff, the ready supervisor SHALL prevent new dispatch with the
+predecessor bearer. It SHALL install a validated rotation on the same actor and advance the serving
+epoch, or retire the predecessor without authenticated cleanup if the saved rotation cannot serve.
+A failed save may restore admission only when the saved predecessor still matches. A response or
+recovery claim from before the new epoch SHALL NOT refresh the new credential or replay its call.
+Idle session reset observation SHALL continue for the serving transport; a reset attributed to a
+superseded bearer SHALL NOT recover the newly installed bearer.
 
 WHEN a forward schema migration adds grant IDs to saved OAuth rows,
 THE SYSTEM SHALL assign a distinct ID to each existing row AND preserve its

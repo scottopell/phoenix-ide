@@ -52,6 +52,8 @@ pub struct OAuthBearer {
     grant_id: McpOAuthGrantId,
     expires_at: Option<i64>,
     rejected: bool,
+    suspended: bool,
+    generation: u64,
     desktop: Option<Arc<GmailDesktopDispatch>>,
 }
 
@@ -62,6 +64,8 @@ impl OAuthBearer {
             grant_id,
             expires_at: None,
             rejected: false,
+            suspended: false,
+            generation: 0,
             desktop: None,
         }
     }
@@ -306,6 +310,11 @@ pub trait ServerMessageSink: Send + Sync {
     /// transport itself; the sink flags stale tools and wakes the serving
     /// connection's recovery owner. Default no-op for sinks with no such state.
     fn on_session_reset(&self) {}
+
+    /// A reset caused by this exact installed OAuth bearer, not a transport failure.
+    fn on_oauth_session_reset(&self, _generation: u64) {
+        self.on_session_reset();
+    }
 }
 
 /// How a request's bytes leave and a response's bytes arrive. The JSON-RPC
@@ -930,11 +939,35 @@ enum ToolListing<'a> {
 /// on the long-lived server-initiated GET stream (REQ-MCP-006), so it owns its
 /// state (shared `tools_changed`) rather than borrowing the server: the GET
 /// stream runs in a detached task that outlives any one request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResetCause {
+    Session,
+    Bearer(u64),
+}
+
+#[derive(Default)]
+struct SessionReset {
+    notify: tokio::sync::Notify,
+    pending: std::sync::Mutex<Option<ResetCause>>,
+}
+
+impl SessionReset {
+    fn signal(&self, cause: ResetCause) {
+        let mut pending = self.pending.lock().unwrap();
+        if !matches!(*pending, Some(ResetCause::Session))
+            && !matches!((*pending, cause), (Some(ResetCause::Bearer(current)), ResetCause::Bearer(next)) if current > next)
+        {
+            *pending = Some(cause);
+        }
+        self.notify.notify_one();
+    }
+}
+
 struct NotificationSink {
     server: String,
     tools: SharedToolCatalog,
     tools_changed: Arc<AtomicBool>,
-    session_reset: Arc<tokio::sync::Notify>,
+    session_reset: Arc<SessionReset>,
 }
 
 impl NotificationSink {
@@ -970,7 +1003,34 @@ impl ServerMessageSink for NotificationSink {
             "GET stream observed a session reset -- waking connection recovery"
         );
         self.invalidate_tools();
-        self.session_reset.notify_one();
+        self.session_reset.signal(ResetCause::Session);
+    }
+
+    fn on_oauth_session_reset(&self, generation: u64) {
+        self.session_reset.signal(ResetCause::Bearer(generation));
+    }
+}
+
+fn ready_reset_transport(snapshot: &supervisor::Snapshot, reset: &Arc<SessionReset>) -> bool {
+    matches!(&snapshot.state, SupervisorState::Ready(server) if Arc::ptr_eq(&server.session_reset, reset))
+}
+
+fn current_reset_evidence(snapshot: &supervisor::Snapshot, cause: ResetCause) -> bool {
+    match (&snapshot.state, cause) {
+        (SupervisorState::Ready(_), ResetCause::Session) => true,
+        (SupervisorState::Ready(server), ResetCause::Bearer(generation)) => server
+            .oauth_bearer
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|bearer| bearer.generation == generation),
+        (
+            SupervisorState::Connecting
+            | SupervisorState::Recovering
+            | SupervisorState::Failed
+            | SupervisorState::Removed,
+            _,
+        ) => false,
     }
 }
 
@@ -980,7 +1040,7 @@ fn notification_sink(
     name: &str,
     tools: &SharedToolCatalog,
     tools_changed: &Arc<AtomicBool>,
-    session_reset: &Arc<tokio::sync::Notify>,
+    session_reset: &Arc<SessionReset>,
 ) -> Arc<dyn ServerMessageSink> {
     Arc::new(NotificationSink {
         server: name.to_string(),
@@ -1013,7 +1073,7 @@ pub struct McpServer {
     /// the HTTP transport's server-initiated GET stream sets it from a
     /// detached task (REQ-MCP-006), not only the per-request sink.
     tools_changed: Arc<AtomicBool>,
-    session_reset: Arc<tokio::sync::Notify>,
+    session_reset: Arc<SessionReset>,
     /// Shared map of server name → OAuth URL; written by the stdio stderr
     /// drain, read by `McpClientManager::status()`. Retained so a respawned
     /// transport keeps feeding the same map.
@@ -1055,7 +1115,7 @@ impl McpServer {
     ) -> Result<Self, String> {
         let tools = SharedToolCatalog::default();
         let tools_changed = Arc::new(AtomicBool::new(false));
-        let session_reset = Arc::new(tokio::sync::Notify::new());
+        let session_reset = Arc::new(SessionReset::default());
         let transport = connect_transport(
             name,
             &config,
@@ -1419,7 +1479,7 @@ pub(crate) struct CallContext {
     transport: Arc<dyn McpTransport>,
     config: McpServerConfig,
     tools_changed: Arc<AtomicBool>,
-    session_reset: Arc<tokio::sync::Notify>,
+    session_reset: Arc<SessionReset>,
     oauth_bearer: SharedBearer,
 }
 
@@ -4351,7 +4411,6 @@ impl McpClientManager {
                             self.observe_session_reset(
                                 name.to_owned(),
                                 handle,
-                                epoch,
                                 session_reset,
                                 match action {
                                     OAuthHandshakeAction::Pinned(grant, _) => Some(grant),
@@ -4674,68 +4733,66 @@ impl McpClientManager {
         &self,
         name: String,
         handle: &SupervisorHandle,
-        epoch: u64,
-        reset: Arc<tokio::sync::Notify>,
+        reset: Arc<SessionReset>,
         pin: Option<McpOAuthGrantId>,
     ) {
         let mut snapshots = handle.subscribe();
         // Idle observation must not keep the manager or supervisor mailbox alive.
-        let Self {
-            servers,
-            disabled_servers,
-            reload_serial,
-            pending_oauth_urls,
-            removal_errors,
-            #[cfg(test)]
-            background_tasks,
-            oauth,
-            native_oauth_config_reader,
-        } = self.clone();
-        let servers = Arc::downgrade(&servers);
+        let servers = Arc::downgrade(&self.servers);
+        let disabled_servers = Arc::clone(&self.disabled_servers);
+        let reload_serial = Arc::clone(&self.reload_serial);
+        let pending_oauth_urls = Arc::clone(&self.pending_oauth_urls);
+        let removal_errors = Arc::clone(&self.removal_errors);
+        let native_oauth_config_reader = Arc::clone(&self.native_oauth_config_reader);
+        let oauth = Arc::clone(&self.oauth);
+        #[cfg(test)]
+        let background_tasks = Arc::clone(&self.background_tasks);
         tokio::spawn(async move {
             loop {
-                let snapshot = snapshots.borrow().clone();
-                if snapshot.epoch != epoch || !snapshot.is_ready() {
+                if !ready_reset_transport(&snapshots.borrow(), &reset) {
                     return;
                 }
                 tokio::select! {
-                    () = reset.notified() => break,
-                    result = snapshots.changed() => { if result.is_err() { return; } }
+                    () = reset.notify.notified() => {},
+                    result = snapshots.changed() => {
+                        if result.is_err() { return; }
+                        continue;
+                    }
                 }
-            }
-            let Some(servers) = servers.upgrade() else {
-                return;
-            };
-            let Some(handle) = servers.read().await.get(&name).cloned() else {
-                return;
-            };
-            let current = handle.snapshot();
-            if current.epoch != epoch
-                || !matches!(&current.state,
-                SupervisorState::Ready(server) if Arc::ptr_eq(&server.session_reset, &reset))
-            {
-                return;
-            }
-            let manager = Self {
-                servers,
-                disabled_servers,
-                reload_serial,
-                pending_oauth_urls,
-                removal_errors,
-                native_oauth_config_reader,
-                #[cfg(test)]
-                background_tasks,
-                oauth,
-            };
-            let recovery = manager.clone();
-            manager.spawn_background(async move {
+                let Some(cause) = reset.pending.lock().unwrap().take() else {
+                    continue;
+                };
+                let Some(servers) = servers.upgrade() else {
+                    return;
+                };
+                let Some(handle) = servers.read().await.get(&name).cloned() else {
+                    return;
+                };
+                let current = handle.snapshot();
+                if !ready_reset_transport(&current, &reset) {
+                    return;
+                }
+                if !current_reset_evidence(&current, cause) {
+                    continue;
+                }
+                let manager = Self {
+                    servers,
+                    disabled_servers: disabled_servers.clone(),
+                    reload_serial: reload_serial.clone(),
+                    pending_oauth_urls: pending_oauth_urls.clone(),
+                    removal_errors: removal_errors.clone(),
+                    native_oauth_config_reader: native_oauth_config_reader.clone(),
+                    #[cfg(test)]
+                    background_tasks: background_tasks.clone(),
+                    oauth: oauth.clone(),
+                };
                 if let Some(grant) = pin {
-                    recovery
+                    manager
                         .recover_pinned_binding(
                             &McpConnectionBinding {
-                                server_name: name,
+                                server_name: name.clone(),
                                 handle,
-                                epoch,
+                                epoch: current.epoch,
                                 config: current.config,
                                 native_grant: Some(grant),
                             },
@@ -4743,9 +4800,11 @@ impl McpClientManager {
                         )
                         .await;
                 } else {
-                    let _ = recovery.recover_actor(&name, &handle, epoch, None).await;
+                    let _ = manager
+                        .recover_actor(&name, &handle, current.epoch, None)
+                        .await;
                 }
-            });
+            }
         });
     }
 
@@ -8825,7 +8884,7 @@ args = ["\u0000"]
                     tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
                 },
                 tools_changed: Arc::new(AtomicBool::new(false)),
-                session_reset: Arc::new(tokio::sync::Notify::new()),
+                session_reset: Arc::new(SessionReset::default()),
                 pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
                 oauth_bearer: Arc::default(),
             },
@@ -8933,7 +8992,7 @@ args = ["\u0000"]
             tools: SharedToolCatalog::default(),
             config,
             tools_changed: Arc::new(AtomicBool::new(false)),
-            session_reset: Arc::new(tokio::sync::Notify::new()),
+            session_reset: Arc::new(SessionReset::default()),
             pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
             oauth_bearer: Arc::default(),
         };

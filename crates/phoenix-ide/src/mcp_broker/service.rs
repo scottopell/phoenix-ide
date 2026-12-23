@@ -20,12 +20,18 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+type RenewalVerificationEvents =
+    tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
+
 pub(super) struct Service {
     policy: Policy,
     grants: SavedGrants,
     renewal: Option<(Arc<McpClientManager>, CancellationToken)>,
     #[cfg(test)]
     fixture_root: Option<Vec<u8>>,
+    #[cfg(test)]
+    renewal_verification_events: Option<RenewalVerificationEvents>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +201,8 @@ impl Service {
             renewal: None,
             #[cfg(test)]
             fixture_root: None,
+            #[cfg(test)]
+            renewal_verification_events: None,
         }
     }
 
@@ -324,7 +332,13 @@ impl Service {
             None
         };
         let grant = self.eligible(approved).await?;
-        self.verify_renewal(approved, renewal.as_ref()).await?;
+        let authority = ReadAuthority {
+            grant: &grant,
+            renewal: renewal.as_ref(),
+        };
+        if authority.renewal.is_some() {
+            self.verify_session_authority(approved, &authority).await?;
+        }
         let mut session = self
             .open(approved.endpoint.as_str(), &grant.access_token)
             .await?;
@@ -332,10 +346,7 @@ impl Service {
             .connected(
                 &mut session,
                 approved,
-                ReadAuthority {
-                    grant: &grant,
-                    renewal: renewal.as_ref(),
-                },
+                &authority,
                 source_revision,
                 selection,
                 dispatch,
@@ -343,11 +354,10 @@ impl Service {
             .await;
         // Cleanup is optional and does not turn a completed read into a timeout.
         let cleanup = async {
-            if self.check_bearer(approved, &grant).await.is_ok()
-                && self
-                    .verify_renewal(approved, renewal.as_ref())
-                    .await
-                    .is_ok()
+            if self
+                .verify_session_authority(approved, &authority)
+                .await
+                .is_ok()
             {
                 session.close().await;
             }
@@ -359,8 +369,8 @@ impl Service {
         // Even a valid old page cannot establish coverage after the slot changed.
         if result.is_ok() {
             let checked = async {
-                self.eligible(approved).await?;
-                self.verify_renewal(approved, renewal.as_ref()).await
+                self.verify_renewal(approved, authority.renewal).await?;
+                self.eligible(approved).await
             }
             .await;
             checked.map_err(|error| Failure(error.0, dispatch_state(dispatch)))?;
@@ -372,7 +382,7 @@ impl Service {
         &self,
         session: &mut ReadSession,
         approved: &AuthorizedGrant<'_>,
-        authority: ReadAuthority<'_>,
+        authority: &ReadAuthority<'_>,
         source_revision: String,
         call: Option<Selection>,
         dispatch: &Mutex<Dispatch>,
@@ -403,8 +413,7 @@ impl Service {
             .find(|tool| tool.name == call.binding.tool)
             .filter(|tool| schema_revision(tool) == call.schema_revision)
             .ok_or_else(|| Failure::before(Code::StaleCapability))?;
-        self.check_bearer(approved, authority.grant).await?;
-        self.verify_renewal(approved, authority.renewal).await?;
+        self.verify_session_authority(approved, authority).await?;
         // A cancelled future has no more evidence until the transport classifies it.
         *dispatch.lock().expect("dispatch evidence lock") = Dispatch::Unknown;
         let result = session.call(&tool.name, call.arguments).await;
@@ -419,13 +428,14 @@ impl Service {
         })
     }
 
-    async fn check_bearer(
+    async fn verify_session_authority(
         &self,
         approved: &AuthorizedGrant<'_>,
-        previous: &McpBrokerAccessGrant,
+        authority: &ReadAuthority<'_>,
     ) -> Result<(), Failure> {
+        self.verify_renewal(approved, authority.renewal).await?;
         let current = self.eligible(approved).await?;
-        if current.access_token != previous.access_token {
+        if current.access_token != authority.grant.access_token {
             return Err(Failure::before(Code::Unavailable));
         }
         Ok(())
@@ -482,8 +492,21 @@ impl Service {
             return Ok(());
         };
         let (manager, _) = self.renewal.as_ref().expect("renewed reads have a manager");
-        self.renewal_outcome(approved, manager.verify_broker_renewal(binding).await)
-            .await
+        let outcome = self
+            .renewal_outcome(approved, manager.verify_broker_renewal(binding).await)
+            .await;
+        #[cfg(test)]
+        if let Some(events) = self
+            .renewal_verification_events
+            .as_ref()
+            .filter(|_| outcome.is_ok())
+        {
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            if events.send(resume).is_ok() {
+                let _ = wait.await;
+            }
+        }
+        outcome
     }
 
     async fn renewal_outcome<T>(

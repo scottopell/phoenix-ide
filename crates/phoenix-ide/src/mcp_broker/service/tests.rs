@@ -1,5 +1,5 @@
 use super::super::local::Listener;
-use super::{Policy, Service};
+use super::{Policy, RenewalVerificationEvents, Service};
 use axum::{
     body::to_bytes,
     extract::{Form, Request, State},
@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -82,6 +82,10 @@ struct Transcript {
     connections: AtomicUsize,
     sessions: AtomicUsize,
     late_page: Mutex<Option<LatePage>>,
+    late_unauthorized: Mutex<Option<LatePage>>,
+    first_idle_get: Mutex<Option<LatePage>>,
+    rotated_idle_reset: AtomicBool,
+    reconnected: Notify,
     token_forms: Mutex<Vec<HashMap<String, String>>>,
     next_exchange: Mutex<Option<TokenExchange>>,
     next_call_error: Mutex<Option<StatusCode>>,
@@ -302,7 +306,7 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
         return StatusCode::NO_CONTENT.into_response();
     }
     if parts.method == Method::GET {
-        trace.stream_seen.notify_one();
+        return fixture_stream_response(&trace, auth.as_deref()).await;
     }
     if parts.method != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -310,6 +314,7 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
     let result = |value| json!({"jsonrpc":"2.0", "id":rpc["id"], "result":value});
     match rpc["method"].as_str() {
         Some("initialize") => {
+            trace.reconnected.notify_one();
             let session = trace.sessions.fetch_add(1, Ordering::SeqCst) + 1;
             (
                 [("mcp-session-id", format!("fixture-{session}"))],
@@ -333,7 +338,7 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
         )
             .into_response(),
         Some("tools/call") if rpc["params"]["name"] == CALENDAR => {
-            if let Some(status) = trace.next_call_error.lock().unwrap().take() {
+            if let Some(status) = fixture_call_error(&trace).await {
                 return status.into_response();
             }
             let args = &rpc["params"]["arguments"];
@@ -374,6 +379,36 @@ fn fixture_auth_challenge(host: &str) -> Response {
         )],
     )
         .into_response()
+}
+
+async fn fixture_stream_response(trace: &Transcript, auth: Option<&str>) -> Response {
+    trace.stream_seen.notify_one();
+    let hold = trace.first_idle_get.lock().unwrap().take();
+    if let Some(LatePage { requested, release }) = hold {
+        requested.send(()).unwrap();
+        timeout(Duration::from_secs(8), release)
+            .await
+            .unwrap()
+            .unwrap();
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if auth == Some("Bearer rotated") && trace.rotated_idle_reset.swap(false, Ordering::SeqCst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
+}
+
+async fn fixture_call_error(trace: &Transcript) -> Option<StatusCode> {
+    let hold = trace.late_unauthorized.lock().unwrap().take();
+    if let Some(LatePage { requested, release }) = hold {
+        requested.send(()).unwrap();
+        timeout(Duration::from_secs(8), release)
+            .await
+            .unwrap()
+            .unwrap();
+        return Some(StatusCode::UNAUTHORIZED);
+    }
+    trace.next_call_error.lock().unwrap().take()
 }
 
 async fn fixture_calendar_page(
@@ -470,6 +505,7 @@ struct Fixture {
     socket_path: PathBuf,
     upstream: Upstream,
     db: Database,
+    renewal_verification_events: Option<RenewalVerificationEvents>,
 }
 
 #[derive(Clone, Copy)]
@@ -505,6 +541,7 @@ impl Fixture {
             socket_path,
             upstream,
             db: Database::open_in_memory().await.unwrap(),
+            renewal_verification_events: None,
         }
     }
 
@@ -559,6 +596,7 @@ tools = {tools}
         let anchor = self.anchor.path().canonicalize().unwrap();
         let listener = Listener::bind_for_tests(policy.socket_path(), &anchor).unwrap();
         let mut service = Service::new(policy, super::SavedGrants::new(self.db.clone()));
+        service.renewal_verification_events = self.renewal_verification_events.clone();
         let stop = CancellationToken::new();
         if let Some(manager) = renewal {
             service = service.with_renewal(manager, stop.clone());
@@ -1252,13 +1290,24 @@ mod renewal {
 
     impl RenewalFixture {
         async fn start(home: &Path, recorded_target: bool) -> Self {
+            Self::start_with_options(home, recorded_target, None, None).await
+        }
+
+        async fn start_with_options(
+            home: &Path,
+            recorded_target: bool,
+            renewal_verification_events: Option<RenewalVerificationEvents>,
+            first_idle_get: Option<LatePage>,
+        ) -> Self {
             let upstream = Upstream::start_with_tls(
                 fs::read(home.join("root.pem")).unwrap(),
                 fs::read(home.join("leaf.der")).unwrap().into(),
                 fs::read(home.join("leaf-key.der")).unwrap().into(),
             )
             .await;
-            let fixture = Fixture::with_upstream(upstream).await;
+            *upstream.transcript.first_idle_get.lock().unwrap() = first_idle_get;
+            let mut fixture = Fixture::with_upstream(upstream).await;
+            fixture.renewal_verification_events = renewal_verification_events;
             let endpoint = &fixture.upstream.endpoint;
             let issuer = endpoint.strip_suffix(PATH).unwrap();
             let native = home.join("phoenix-ide/config.toml");
@@ -1561,6 +1610,7 @@ mod renewal {
             f.upstream.assert_no_requests();
             if recorded_target {
                 run.assert_rotation(&SCOPES[..1]).await;
+                assert_installed_predecessor_retired(&run).await;
                 f.assert_check_error(&discovery, CALENDAR, "denied").await;
             }
             run.close().await;
@@ -1585,6 +1635,7 @@ mod renewal {
         );
         run.assert_exchanges(1);
         run.assert_rotation(&[]).await;
+        assert_installed_predecessor_retired(&run).await;
         f.assert_check_error(&discovery, CALENDAR, "denied").await;
         f.upstream.assert_no_requests();
         run.close().await;
@@ -1612,6 +1663,9 @@ mod renewal {
             assert_error(&reply, code, "not_sent");
             run.assert_exchanges(1);
             f.upstream.assert_no_requests();
+            if error == "invalid_grant" {
+                assert_installed_predecessor_retired(&run).await;
+            }
             run.close().await;
         }
     }
@@ -1824,6 +1878,182 @@ mod renewal {
         run.close().await;
     }
 
+    async fn rotation_during_verification_refuses_stale_bearer(home: &Path) {
+        for after_open in [false, true] {
+            let (verified, mut verifications) = mpsc::unbounded_channel();
+            let run = RenewalFixture::start_with_options(home, true, Some(verified), None).await;
+            let f = &run.fixture;
+            let discovery = f.discover_with("initial").await;
+            run.expire().await;
+            run.respond_to_refresh(&SCOPES.join(" "), None);
+
+            let reply = {
+                let args = calendar_args(None);
+                let call = f.call(&discovery, CALENDAR, &args);
+                tokio::pin!(call);
+                let mut skip = usize::from(after_open);
+                let resume = loop {
+                    let event = phoenix_time::timer::timeout(Duration::from_secs(5), async {
+                        verifications.recv().await
+                    });
+                    let resume = tokio::select! {
+                        resume = event => resume.unwrap().unwrap(),
+                        reply = &mut call => panic!("read returned before gated verification: {reply}"),
+                    };
+                    if skip == 0 {
+                        break resume;
+                    }
+                    skip -= 1;
+                    resume.send(()).unwrap();
+                };
+                let mut row = run.store.token(SLOT).await.unwrap().unwrap();
+                assert_eq!(row.grant_id, run.grant);
+                assert_eq!(row.token.access_token, "rotated");
+                row.token.access_token = "replacement".into();
+                assert!(run
+                    .store
+                    .refresh_token(run.grant, &row.token)
+                    .await
+                    .unwrap());
+                drop(verifications);
+                resume.send(()).unwrap();
+                call.await
+            };
+
+            assert_error(&reply, "unavailable", "not_sent");
+            if after_open {
+                let requests = f.upstream.take_requests();
+                assert_eq!(
+                    requests
+                        .iter()
+                        .map(|req| req.rpc["method"].as_str().unwrap_or(req.verb.as_str()))
+                        .collect::<Vec<_>>(),
+                    [
+                        "initialize",
+                        "notifications/initialized",
+                        "tools/list",
+                        "tools/list"
+                    ],
+                );
+                assert!(requests
+                    .iter()
+                    .all(|req| req.auth.as_deref() == Some("Bearer rotated")));
+            } else {
+                f.upstream.assert_no_requests();
+            }
+            run.assert_exchanges(1);
+            run.close().await;
+        }
+    }
+
+    async fn assert_installed_predecessor_retired(run: &RenewalFixture) {
+        assert_eq!(run.manager.status().await[0].state, McpConnState::Failed);
+        assert!(run.manager.bind_connection(SLOT).await.is_err());
+        run.fixture.upstream.assert_no_requests();
+    }
+
+    async fn saved_rotation_with_failed_revalidation_retires_session(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        // Fire after the exact conditional write has applied, before manager revalidation.
+        sqlx::query("CREATE TRIGGER fixture_change_registration AFTER UPDATE OF access_token ON mcp_oauth_tokens
+                    WHEN NEW.access_token = 'rotated' BEGIN
+                      UPDATE mcp_oauth_registrations SET redirect_uri = 'https://127.0.0.1/changed'
+                        WHERE auth_server = NEW.refresh_issuer;
+                    END").execute(f.db.pool()).await.unwrap();
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        assert_error(
+            &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
+            "denied",
+            "not_sent",
+        );
+        run.assert_exchanges(1);
+        run.assert_rotation(&SCOPES).await;
+        assert_installed_predecessor_retired(&run).await;
+        run.close().await;
+    }
+
+    async fn delayed_ordinary_401_cannot_refresh_or_replay_after_rotation(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        let (hold, old_posted, release_old) = hold_response();
+        *f.upstream.transcript.late_unauthorized.lock().unwrap() = Some(hold);
+        let older = tokio::spawn({
+            let manager = run.manager.clone();
+            async move { manager.call_tool(SLOT, CALENDAR, calendar_args(None)).await }
+        });
+        exchange_started(old_posted).await;
+        run.expire().await;
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        assert_data(
+            &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
+            &page(1),
+        );
+        release_old.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(5), older)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        run.assert_exchanges(1);
+        let calls: Vec<_> = f
+            .upstream
+            .take_requests()
+            .into_iter()
+            .filter(|request| request.rpc["method"] == "tools/call")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].auth.as_deref(), Some("Bearer initial"));
+        assert_eq!(calls[1].auth.as_deref(), Some("Bearer rotated"));
+        // The ordinary call after reconciliation still uses its own (unchanged) MCP session.
+        run.manager
+            .call_tool(SLOT, CALENDAR, calendar_args(None))
+            .await
+            .unwrap();
+        let after = f.upstream.take_requests();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].session, calls[0].session);
+        assert_eq!(after[0].auth.as_deref(), Some("Bearer rotated"));
+        run.assert_exchanges(1);
+        run.close().await;
+    }
+
+    async fn rotated_idle_stream_still_reports_session_reset(home: &Path) {
+        let (hold, old_get, release) = hold_response();
+        let run = RenewalFixture::start_with_options(home, true, None, Some(hold)).await;
+        let f = &run.fixture;
+        exchange_started(old_get).await;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        assert_data(
+            &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
+            &page(1),
+        );
+        f.upstream.take_requests();
+        let trace = &f.upstream.transcript;
+        assert!(futures::poll!(Box::pin(trace.reconnected.notified())).is_ready());
+        trace.rotated_idle_reset.store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+        phoenix_time::timer::timeout(Duration::from_secs(6), trace.reconnected.notified())
+            .await
+            .unwrap();
+        run.manager.wait_for_servers_settled().await;
+        assert_eq!(run.manager.status().await[0].state, McpConnState::Ready);
+        let requests = f.upstream.take_requests();
+        assert!(requests
+            .iter()
+            .any(|req| req.verb == Method::GET && req.auth.as_deref() == Some("Bearer rotated")));
+        assert!(requests.iter().any(|req| req.rpc["method"] == "initialize"
+            && req.auth.as_deref() == Some("Bearer rotated")));
+        assert!(!requests.iter().any(|req| req.rpc["method"] == "tools/call"));
+        run.assert_exchanges(1);
+        run.close().await;
+    }
+
     async fn rejected_call_is_not_replayed(home: &Path) {
         let run = RenewalFixture::start(home, true).await;
         let f = &run.fixture;
@@ -1853,6 +2083,9 @@ mod renewal {
             let home = Path::new(&home);
             passive_then_concurrent_reads(home).await;
             expired_discovery_renews_only_the_current_native_endpoint(home).await;
+            rotation_during_verification_refuses_stale_bearer(home).await;
+            saved_rotation_with_failed_revalidation_retires_session(home).await;
+            delayed_ordinary_401_cannot_refresh_or_replay_after_rotation(home).await;
             changed_scopes_and_legacy_refuse(home).await;
             malformed_returned_scopes_fail_closed(home).await;
             refresh_failure_does_not_fall_back(home).await;
@@ -1862,6 +2095,7 @@ mod renewal {
             persistence_failure_keeps_the_single_rotation(home).await;
             retained_rotation_cannot_overwrite_same_id_predecessor_change(home).await;
             departed_waiter_does_not_abandon_rotation(home).await;
+            rotated_idle_stream_still_reports_session_reset(home).await;
             rejected_call_is_not_replayed(home).await;
             println!("{COMPLETE}");
             return;
