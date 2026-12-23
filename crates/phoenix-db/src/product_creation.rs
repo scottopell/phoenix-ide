@@ -2213,14 +2213,12 @@ impl Database {
             &expected,
         )
         .map_err(DbError::Serialization)?;
-        let (mut tx, custody) =
-            input_custody::reservation_preflight(&self.pool, |snapshot| match candidate {
-                Some((_, _, path)) => {
-                    snapshot.parent_first_target_conflicts(request_id, std::path::Path::new(path))
-                }
-                None => Ok(false),
+        let (mut tx, custody) = input_custody::reservation_preflight(&self.pool, |snapshot| {
+            candidate.map_or(Ok(false), |(_, _, path)| {
+                snapshot.parent_first_target_conflicts(request_id, std::path::Path::new(path))
             })
-            .await?;
+        })
+        .await?;
         let now = self.product_creation_fence_now();
         let root: Option<(String,)> = sqlx::query_as(
             "SELECT r.resolved_path FROM product_creation_project_roots r
