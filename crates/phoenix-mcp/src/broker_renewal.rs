@@ -138,9 +138,8 @@ impl McpClientManager {
         deadline: Instant,
         stop: CancellationToken,
     ) -> RenewalResult {
-        let binding = match self.bind_connection(&pin.slot).await {
-            Ok(binding) => binding,
-            Err(_) => return Err(self.unready_broker_renewal(&pin).await),
+        let Ok(binding) = self.bind_connection(&pin.slot).await else {
+            return Err(self.unready_broker_renewal(&pin).await);
         };
         if !https_target(pin.endpoint.as_str())
             || !matches!(&binding.config, McpServerConfig::Http { url, .. } if url == pin.endpoint.as_str())
