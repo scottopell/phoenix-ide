@@ -2421,9 +2421,8 @@ async fn reconcile_creation_cleanup(
             let runtime = tokio::runtime::Handle::current();
             let Some(guard) = runtime
                 .block_on(db.guard_legacy_creation_cleanup(
-                    &cleanup_for_blocking.job_id,
+                    &cleanup_for_blocking,
                     &reservation_id,
-                    cleanup_for_blocking.generation,
                     &resource,
                 ))
                 .map_err(|error| error.to_string())?
@@ -5200,6 +5199,12 @@ mod product_creation_delivery_replay_tests {
         let db = Database::open_creation_pre_source_identity_for_test(db_path.to_str().unwrap())
             .await
             .unwrap();
+        sqlx::query("CREATE TABLE product_creation_custody_epoch (singleton INTEGER PRIMARY KEY, reservation_events INTEGER NOT NULL)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_custody_epoch VALUES (1, 0)")
+            .execute(db.pool())
+            .await
+            .unwrap();
         let home = tempfile::tempdir().unwrap();
         let mut claimed = accept_and_claim_product_at(&db, "legacy-pin", &repo).await;
         let (oid, base) = strict_product_creation_pin(&repo).unwrap();
@@ -5335,6 +5340,10 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap());
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = 'legacy-pin'").execute(db.pool()).await.unwrap();
+        sqlx::query("DROP TABLE product_creation_custody_epoch")
+            .execute(db.pool())
+            .await
+            .unwrap();
         db.pool().close().await;
         drop(db);
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
@@ -6320,7 +6329,7 @@ mod product_creation_delivery_replay_tests {
         *TEST_PUBLICATION_CONTENTION.lock().unwrap() = Some("forced-contention-wakeup".into());
         manager.start_creation_worker().await.unwrap();
         let outcome = phoenix_time::timer::timeout(Duration::from_secs(120), async {
-            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            let mut interval = phoenix_time::timer::interval(Duration::from_millis(100));
             loop {
                 interval.tick().await;
                 if product_creation_job(&db, "forced-contention-wakeup")

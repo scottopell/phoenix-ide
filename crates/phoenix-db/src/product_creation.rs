@@ -4160,9 +4160,8 @@ impl Database {
 
     pub async fn guard_legacy_creation_cleanup<'a>(
         &'a self,
-        job_id: &str,
+        cleanup: &crate::CreationCleanupJob,
         reservation_id: &str,
-        generation: u64,
         resource: &str,
     ) -> DbResult<Option<sqlx::Transaction<'a, sqlx::Sqlite>>> {
         let (mut tx, referenced) = input_custody::reference_preflight(&self.pool, |references| {
@@ -4174,11 +4173,13 @@ impl Database {
                 "legacy creation cleanup target has active references".into(),
             ));
         }
-        let generation = i64::try_from(generation)
+        let generation = i64::try_from(cleanup.generation)
             .map_err(|_| DbError::Serialization("invalid cleanup generation".into()))?;
         let owned: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM conversation_creation_resource_reservations WHERE id = ?1 AND job_id = ?2 AND generation = ?3 AND resource_identity = ?4 AND status = 'cleanup_required')"
-        ).bind(reservation_id).bind(job_id).bind(generation).bind(resource).fetch_one(&mut *tx).await?;
+            "SELECT EXISTS(SELECT 1 FROM conversation_creation_resource_reservations r JOIN conversation_creation_jobs j ON j.id = r.job_id WHERE r.id = ?1 AND r.job_id = ?2 AND r.generation = ?3 AND r.resource_identity = ?4 AND r.status = 'cleanup_required' AND j.generation = ?3 AND j.status = ?5 AND j.cleanup_worker_id = ?6 AND j.cleanup_token = ?7 AND j.cleanup_lease_until > ?8)"
+        ).bind(reservation_id).bind(&cleanup.job_id).bind(generation).bind(resource)
+            .bind(&cleanup.status).bind(&cleanup.worker_id).bind(&cleanup.token)
+            .bind(phoenix_time::utc_now().to_rfc3339()).fetch_one(&mut *tx).await?;
         if owned {
             Ok(Some(tx))
         } else {
@@ -8003,12 +8004,42 @@ mod product_creation_tests {
         db.create_conversation("legacy-conv", "legacy", "/tmp", true, None, Some("gpt-5"))
             .await
             .unwrap();
-        sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, intent_json, accepted_at, created_at, updated_at) VALUES ('legacy', 'legacy-conv', 'accepted', 'validate_intent', '{}', 't', 't', 't')")
-            .execute(db.pool()).await.unwrap();
+        let lease_until = phoenix_time::utc_now() + chrono::Duration::minutes(5);
+        sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, generation, intent_json, accepted_at, created_at, updated_at, cleanup_worker_id, cleanup_token, cleanup_lease_until) VALUES ('legacy', 'legacy-conv', 'cancelling', 'validate_intent', 1, '{}', 't', 't', 't', 'worker', 'token', ?1)")
+            .bind(lease_until.to_rfc3339()).execute(db.pool()).await.unwrap();
         sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES ('legacy-res', 'legacy', 1, '/tmp', ?1, 'cleanup_required', 't', 't')")
             .bind(target).execute(db.pool()).await.unwrap();
+        let cleanup = crate::CreationCleanupJob {
+            job_id: "legacy".into(),
+            conversation_id: "legacy-conv".into(),
+            intent: crate::ConversationCreationIntent {
+                access_plan: None,
+                cwd: "/tmp".into(),
+                model: None,
+                effort: None,
+                text: "test".into(),
+                expansion_preflighted: false,
+                llm_text: None,
+                skill_invocation: None,
+                message_id: "message".into(),
+                images: vec![],
+                files: vec![],
+                mode: None,
+                base_branch: None,
+                checkout_ref: None,
+                seed_parent_id: None,
+                seed_label: None,
+                approved_task: None,
+            },
+            status: "cancelling".into(),
+            generation: 1,
+            worker_id: "worker".into(),
+            token: "token".into(),
+            lease_until,
+            reservations: vec![],
+        };
         assert!(db
-            .guard_legacy_creation_cleanup("legacy", "legacy-res", 1, target)
+            .guard_legacy_creation_cleanup(&cleanup, "legacy-res", target)
             .await
             .is_err());
         assert!(db
@@ -8017,6 +8048,33 @@ mod product_creation_tests {
             .is_err());
         assert!(db
             .load_product_creation_job("new-input")
+            .await
+            .unwrap()
+            .is_none());
+        sqlx::query("UPDATE product_creation_jobs SET status = 'failed' WHERE request_id = 'existing-input'")
+            .execute(db.pool()).await.unwrap();
+        let mut stale = cleanup.clone();
+        stale.token = "old-token".into();
+        assert!(db
+            .guard_legacy_creation_cleanup(&stale, "legacy-res", target)
+            .await
+            .unwrap()
+            .is_none());
+        let guard = db
+            .guard_legacy_creation_cleanup(&cleanup, "legacy-res", target)
+            .await
+            .unwrap()
+            .expect("current claim");
+        guard.rollback().await.unwrap();
+        sqlx::query(
+            "UPDATE conversation_creation_jobs SET cleanup_lease_until = ?1 WHERE id = 'legacy'",
+        )
+        .bind((phoenix_time::utc_now() - chrono::Duration::seconds(1)).to_rfc3339())
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(db
+            .guard_legacy_creation_cleanup(&cleanup, "legacy-res", target)
             .await
             .unwrap()
             .is_none());
