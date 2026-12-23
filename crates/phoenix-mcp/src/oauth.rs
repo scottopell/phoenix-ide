@@ -1810,31 +1810,61 @@ pub(super) async fn refresh_grant_with_policy(
             .bytes()
             .await
             .map_err(|_| OAuthRequestError::Transport("token response unreadable".into()))?;
-        let mut token = decode_token_grant(&body, TokenResponsePolicy::Ordinary)
-            .map_err(|detail| OAuthRequestError::Permanent(detail.into()))?;
-        // A duplicate scope member must not become an apparently valid set
-        // via the general-purpose JSON object's last-value-wins behavior.
-        #[derive(serde::Deserialize)]
-        struct ScopeMember {
-            #[serde(rename = "scope")]
-            _scope: Option<serde::de::IgnoredAny>,
-        }
-        token.exact_scope_encoding &= serde_json::from_slice::<ScopeMember>(&body).is_ok()
-            && token.scopes.as_ref().is_none_or(|scopes| {
-                scopes
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    == scopes.len()
-            });
-        return Ok(token);
+        return decode_broker_token_grant(&body)
+            .map_err(|detail| OAuthRequestError::Permanent(detail.into()));
     }
     refresh_token_response(response, TokenResponsePolicy::Ordinary).await
+}
+
+fn decode_broker_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str> {
+    // Detect duplicate scope fields before trusting the normalized JSON value.
+    #[derive(serde::Deserialize)]
+    struct ScopeMember {
+        #[serde(rename = "scope")]
+        _scope: Option<serde::de::IgnoredAny>,
+    }
+    let mut token = decode_token_grant(body, TokenResponsePolicy::Ordinary)?;
+    token.exact_scope_encoding &= serde_json::from_slice::<ScopeMember>(body).is_ok()
+        && token.scopes.as_ref().is_none_or(|scopes| {
+            scopes
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == scopes.len()
+        });
+    Ok(token)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_token_scope_evidence_is_unambiguous() {
+        for (raw, exact) in [
+            (r#"{"access_token":"next","refresh_token":"rotated"}"#, true),
+            (
+                r#"{"access_token":"next","refresh_token":"rotated","scope":"read write"}"#,
+                true,
+            ),
+            (
+                r#"{"access_token":"next","refresh_token":"rotated","scope":null}"#,
+                false,
+            ),
+            (
+                r#"{"access_token":"next","refresh_token":"rotated","scope":"read","scope":"write"}"#,
+                false,
+            ),
+            (
+                r#"{"access_token":"next","refresh_token":"rotated","scope":"read read"}"#,
+                false,
+            ),
+        ] {
+            let token = decode_broker_token_grant(raw.as_bytes()).unwrap();
+            assert_eq!(token.exact_scope_encoding, exact);
+            assert_eq!(token.refresh_token.as_deref(), Some("rotated"));
+        }
+    }
 
     #[test]
     fn ordinary_token_grants_keep_the_missing_expiry_fallback() {

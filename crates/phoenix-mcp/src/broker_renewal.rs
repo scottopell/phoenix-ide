@@ -86,15 +86,27 @@ impl McpClientManager {
         {
             return Err(Denied);
         }
-        let mut receive =
-            self.start_or_join_broker_renewal(pin, binding, deadline, stop.clone())?;
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => Err(Unavailable),
-            () = sleep_until(deadline) => Err(Deadline),
-            result = receive.wait_for(Option::is_some) => {
-                result.map_err(|_| Unavailable)?.as_ref().ok_or(Unavailable)?.clone()
+        loop {
+            let mut receive = self.start_or_join_broker_renewal(
+                pin.clone(),
+                binding.clone(),
+                deadline,
+                stop.clone(),
+            )?;
+            let outcome = tokio::select! {
+                biased;
+                () = stop.cancelled() => return Err(Unavailable),
+                () = sleep_until(deadline) => return Err(Deadline),
+                result = receive.wait_for(Option::is_some) => {
+                    result.map_err(|_| Unavailable)?.as_ref().ok_or(Unavailable)?.clone()
+                }
+            };
+            // A flight can close admission just as this later waiter joins it.
+            // A flight-level deadline precedes exchange; only that outcome can re-enroll.
+            if matches!(outcome, Err(Deadline)) && Instant::now() < deadline {
+                continue;
             }
+            return outcome;
         }
     }
 
@@ -166,9 +178,6 @@ impl McpClientManager {
         let verified = self.broker_renewal_binding(pin, binding, &saved).await?;
         if !saved.is_expired() {
             return Ok(verified);
-        }
-        if saved.token.refresh_token.is_none() {
-            return Err(ReauthRequired);
         }
         let pin = &verified.pin;
         let binding = &verified.connection;
@@ -455,7 +464,13 @@ impl McpClientManager {
         {
             return Err(Denied);
         }
-        if saved.is_expired() && saved.token.refresh_token.is_none() {
+        if saved.is_expired()
+            && saved
+                .token
+                .refresh_token
+                .as_deref()
+                .is_none_or(|token| token.trim().is_empty())
+        {
             return Err(ReauthRequired);
         }
         let target = saved.token.refresh_target.as_ref().ok_or(ReauthRequired)?;

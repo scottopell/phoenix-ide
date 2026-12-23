@@ -352,11 +352,10 @@ impl Service {
                 session.close().await;
             }
         };
-        let _ = timeout_at(
-            deadline.min(Instant::now() + Duration::from_millis(100)),
-            cleanup,
-        )
-        .await;
+        let now = Instant::now();
+        if deadline.saturating_duration_since(now) > Duration::from_millis(200) {
+            let _ = timeout_at(now + Duration::from_millis(100), cleanup).await;
+        }
         // Even a valid old page cannot establish coverage after the slot changed.
         if result.is_ok() {
             let checked = async {
