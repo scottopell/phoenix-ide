@@ -705,18 +705,17 @@ async fn process_claimed_product_creation(
         environment,
         git_publication,
     };
-    let published = loop {
-        match manager
-            .db()
-            .publish_product_creation_atomically(&publication)
-            .await
-        {
-            Ok(published) => break published,
-            Err(crate::db::DbError::CreationCustodyContended) => {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
-            Err(error) => return Err(error.to_string()),
+    let published = match manager
+        .db()
+        .publish_product_creation_atomically(&publication)
+        .await
+    {
+        Ok(published) => published,
+        Err(crate::db::DbError::CreationCustodyContended) => {
+            tracing::debug!(request_id = %job.request_id, "publication preflight contended; allowing the claim to expire for retry");
+            return Ok(());
         }
+        Err(error) => return Err(error.to_string()),
     };
     if !published {
         return Err("product creation publication claim was lost".to_string());
@@ -1675,11 +1674,17 @@ async fn reconcile_product_creation_reservation_with_hook(
             "product creation cleanup rejected after local authority closure".to_string()
         })?;
         let effect = uuid::Uuid::new_v4().to_string();
-        if !manager.db().admit_product_creation_cleanup_effect(&cleanup, &reservation, &effect)
-            .await.map_err(|error| error.to_string())? {
+        let admission = manager.db().admit_product_creation_cleanup_effect(&cleanup, &reservation, &effect).await;
+        let ambiguity = match admission {
+            Ok(true) => None,
+            Ok(false) => Some("cleanup admission rejected; inspect competing reservations and ownership evidence before manual recovery".to_string()),
+            Err(crate::db::DbError::Serialization(error)) => Some(format!("cleanup reference could not be verified: {error}")),
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(ambiguity) = ambiguity {
             manager.db().mark_claimed_product_creation_cleanup_ambiguous(
                 &cleanup,
-                "cleanup admission rejected; inspect competing reservations and ownership evidence before manual recovery",
+                &ambiguity,
                 phoenix_time::utc_now(),
             ).await.map_err(|error| error.to_string())?;
             return Ok(false);
