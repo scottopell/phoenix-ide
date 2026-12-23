@@ -700,6 +700,9 @@ rule CancelledHiddenAggregateRemoved {
 --   checkout, Git-directory, and common-directory identities, or null.
 -- deletion_origin_and_preparation_eligible(job) -> Boolean: the objective is not
 --   federated and no unowned project preparation exists for the job.
+-- deletion_has_no_project_effect_or_physical_evidence(job) -> Boolean:
+--   no provisioning or cleanup effect is admitted and no settled private Project
+--   physical evidence exists for any reservation of the job.
 
 rule CleanupEffectAdmitted {
     when: CleanupClaimAdmitsEffect(job, reservation, worker_id, claim_token, effect_token)
@@ -750,6 +753,7 @@ rule CreationDeletionHidesImmediately {
 
     requires: job.status in { accepted, claimed, retry_scheduled, cancelling, cancelled, failed, cleanup_ambiguous }
     requires: not CleanupAdmission.exists(job: job, unresolved: true)
+    requires: deletion_has_no_project_effect_or_physical_evidence(job)
     requires: deletion_origin_and_preparation_eligible(job)
     requires: job.published_product_id = null
     requires: job.published_conversation_id = null
@@ -804,8 +808,12 @@ contract CleanupCustody {
         -- source_identity_evidence and target_identity_evidence represent the exact
         -- recorded physical identities, including absence; settlement requires
         -- these and the admitted repository, resource, and nullable owner unchanged.
+        -- The external effect uses the identities captured at admission, rather
+        -- than a later read of the current reservation's physical identities.
         -- deletion_origin_and_preparation_eligible excludes federated objectives and
         -- requests with an unowned project preparation. Published jobs are excluded.
+        -- deletion_has_no_project_effect_or_physical_evidence excludes in-flight
+        -- provisioning or cleanup effects and settled private Project physical evidence.
 }
 
 contract CreationReceiptRetention {

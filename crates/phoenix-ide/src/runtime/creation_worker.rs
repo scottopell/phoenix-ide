@@ -1647,6 +1647,15 @@ async fn reconcile_product_creation_reservation(
     cleanup: &crate::db::ProductCreationCleanupJob,
     reservation: &crate::db::ProductCreationResourceReservation,
 ) -> Result<bool, String> {
+    reconcile_product_creation_reservation_with_hook(manager, cleanup, reservation, async {}).await
+}
+
+async fn reconcile_product_creation_reservation_with_hook(
+    manager: &Arc<RuntimeManager>,
+    cleanup: &crate::db::ProductCreationCleanupJob,
+    reservation: &crate::db::ProductCreationResourceReservation,
+    after_admission: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<bool, String> {
     let manager = Arc::clone(manager);
     let cleanup = cleanup.clone();
     let reservation = reservation.clone();
@@ -1664,11 +1673,13 @@ async fn reconcile_product_creation_reservation(
             ).await.map_err(|error| error.to_string())?;
             return Ok(false);
         }
+        after_admission.await;
         let result: Result<StagingCleanupOutcome, String> = async {
-        let source = manager.db().product_creation_source_identity(&cleanup.job.request_id)
-            .await.map_err(|error| error.to_string())?;
-        let target_identity = manager.db().product_creation_worktree_identity(&reservation.id)
-            .await.map_err(|error| error.to_string())?;
+        let admitted = manager.db().admitted_product_creation_cleanup_evidence(&cleanup, &reservation, &effect)
+            .await.map_err(|error| error.to_string())?
+            .ok_or_else(|| "admitted cleanup evidence unavailable; manual recovery required".to_string())?;
+        let source = admitted.source;
+        let target_identity = admitted.target;
         let path = Path::new(&reservation.resource_identity);
         let legacy = deterministic_worktree_path(&reservation.repository_identity, cleanup.job.product_conversation_id.as_str());
         let external = external_managed_worktree_path(manager.runtime_home(), Path::new(&reservation.repository_identity), cleanup.job.product_conversation_id.as_str());
@@ -4268,6 +4279,205 @@ mod product_creation_delivery_replay_tests {
         assert!(error.contains(expected), "{error}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cleanup_uses_admitted_identity_before_removing_replacement() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let claimed = accept_and_claim_product_at(&db, "snapshot-cleanup", &repo).await;
+        let path = deterministic_worktree_path(
+            repo.to_str().unwrap(),
+            claimed.job.product_conversation_id.as_str(),
+        );
+        let (oid, base) = strict_product_creation_pin(&repo).unwrap();
+        let source = phoenix_db::project_root_observation::checkout_identity(&repo).unwrap();
+        assert!(db
+            .pin_product_creation_with_source(
+                "snapshot-cleanup",
+                &claimed.claim,
+                &oid,
+                &base,
+                repo.to_str().unwrap(),
+                &source
+            )
+            .await
+            .unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::git_ops::run_git(
+            &repo,
+            &["worktree", "add", "--detach", path.to_str().unwrap(), &oid],
+        )
+        .unwrap();
+        write_product_creation_owner_marker(&path, "owner").unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "snapshot-cleanup:worktree",
+                "snapshot-cleanup",
+                &claimed.claim,
+                repo.to_str().unwrap(),
+                path.to_str().unwrap(),
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .record_product_creation_resource_ownership(
+                "snapshot-cleanup",
+                &claimed.claim,
+                path.to_str().unwrap(),
+                "owner",
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap());
+        let original = phoenix_db::project_root_observation::checkout_identity(&path).unwrap();
+        assert!(db
+            .record_product_creation_worktree_identity(
+                "snapshot-cleanup:worktree",
+                &claimed.claim,
+                &original
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .cancel_product_creation("snapshot-cleanup", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "cleaner",
+                "token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let reservation = cleanup.reservations[0].clone();
+        let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            let cleanup = cleanup.clone();
+            let reservation = reservation.clone();
+            async move {
+                reconcile_product_creation_reservation_with_hook(
+                    &manager,
+                    &cleanup,
+                    &reservation,
+                    async move {
+                        admitted_tx.send(()).unwrap();
+                        resume_rx.await.unwrap();
+                    },
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), admitted_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot: (String, String, String) = sqlx::query_as("SELECT target_checkout, target_git_dir, target_common_dir FROM product_creation_cleanup_evidence WHERE reservation_id = ?1")
+            .bind(&reservation.id).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            snapshot,
+            (
+                original.checkout.clone(),
+                original.git_dir.clone(),
+                original.common_dir.clone()
+            )
+        );
+        let moved = path.with_extension("original");
+        crate::git_ops::run_git(
+            &repo,
+            &[
+                "worktree",
+                "move",
+                path.to_str().unwrap(),
+                moved.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        crate::git_ops::run_git(
+            &repo,
+            &["worktree", "add", "--detach", path.to_str().unwrap(), &oid],
+        )
+        .unwrap();
+        write_product_creation_owner_marker(&path, "owner").unwrap();
+        let replacement = phoenix_db::project_root_observation::checkout_identity(&path).unwrap();
+        assert_ne!(replacement.checkout, original.checkout);
+        validate_worktree_belongs_to_repository(repo.to_str().unwrap(), &path).unwrap();
+        assert!(crate::git_ops::run_git(
+            &path,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--ignored",
+                "--untracked-files=all"
+            ]
+        )
+        .unwrap()
+        .is_empty());
+        let changed = sqlx::query("INSERT OR REPLACE INTO product_creation_worktree_identities (reservation_id, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, ?2, ?3, ?4)")
+            .bind(&reservation.id).bind(&replacement.checkout).bind(&replacement.git_dir).bind(&replacement.common_dir).execute(db.pool()).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let live: (String, String, String) = sqlx::query_as("SELECT checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_worktree_identities WHERE reservation_id = ?1")
+            .bind(&reservation.id).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            live,
+            (
+                replacement.checkout.clone(),
+                replacement.git_dir.clone(),
+                replacement.common_dir.clone()
+            )
+        );
+        resume_tx.send(()).unwrap();
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        );
+        assert!(path.exists());
+        assert!(moved.exists());
+        assert_eq!(
+            phoenix_db::project_root_observation::checkout_identity(&path)
+                .unwrap()
+                .checkout,
+            replacement.checkout
+        );
+        let job = db
+            .get_product_creation_job("snapshot-cleanup")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "cleanup_ambiguous");
+        assert!(job
+            .last_error
+            .unwrap()
+            .contains("worktree identity requires manual recovery"));
+        assert_eq!(
+            read_product_creation_owner_marker(&path)
+                .unwrap()
+                .as_deref(),
+            Some("owner")
+        );
+        assert_eq!(
+            db.get_product_creation_resource_reservations("snapshot-cleanup")
+                .await
+                .unwrap()[0]
+                .status,
+            "cleanup_required"
+        );
+        let retained: (String, String, String) = sqlx::query_as("SELECT target_checkout, target_git_dir, target_common_dir FROM product_creation_cleanup_evidence WHERE reservation_id = ?1")
+            .bind(&reservation.id).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(retained, snapshot);
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn owned_creation_cleanup_completes_cancellation_and_deletion() {
@@ -4512,6 +4722,25 @@ mod product_creation_delivery_replay_tests {
             .request_product_creation_deletion("cleanup-admission", phoenix_time::utc_now())
             .await
             .unwrap());
+        let retained = db
+            .get_product_creation_job("cleanup-admission")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.status, cleanup.job.status);
+        assert_eq!(retained.claim_generation, cleanup.claim.generation);
+        let reservations = db
+            .get_product_creation_resource_reservations("cleanup-admission")
+            .await
+            .unwrap();
+        assert_eq!(reservations[0].generation, reservation.generation);
+        assert_eq!(reservations[0].status, reservation.status);
+        assert_eq!(reservations[0].ownership_token, reservation.ownership_token);
+        assert!(db
+            .admitted_product_creation_cleanup_evidence(&cleanup, reservation, "effect")
+            .await
+            .unwrap()
+            .is_some());
         assert!(!db
             .schedule_product_creation_cleanup_retry(&cleanup, phoenix_time::utc_now())
             .await
@@ -4540,6 +4769,13 @@ mod product_creation_delivery_replay_tests {
             .bind(&reservation.id).execute(db.pool()).await.unwrap();
         sqlx::query("INSERT OR REPLACE INTO product_creation_source_identities (request_id, source_root, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, 'original', 'new', 'original', 'original')")
             .bind(&cleanup.job.request_id).execute(db.pool()).await.unwrap();
+        let admitted = db
+            .admitted_product_creation_cleanup_evidence(&cleanup, reservation, "effect")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.source.unwrap().1.checkout, "original");
+        assert_eq!(admitted.target.unwrap().checkout, "original");
         assert!(!db
             .settle_product_creation_cleanup_effect(&cleanup, reservation, "effect")
             .await
@@ -4548,6 +4784,12 @@ mod product_creation_delivery_replay_tests {
             .bind(&cleanup.job.request_id).execute(db.pool()).await.unwrap();
         sqlx::query("INSERT OR REPLACE INTO product_creation_worktree_identities (reservation_id, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, 'new', 'original', 'original')")
             .bind(&reservation.id).execute(db.pool()).await.unwrap();
+        let admitted = db
+            .admitted_product_creation_cleanup_evidence(&cleanup, reservation, "effect")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.target.unwrap().checkout, "original");
         assert!(!db
             .settle_product_creation_cleanup_effect(&cleanup, reservation, "effect")
             .await

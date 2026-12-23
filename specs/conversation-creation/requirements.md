@@ -379,13 +379,13 @@ THE SYSTEM SHALL offer Start over and Delete for the cancelled record
 
 ### REQ-CCR-008: Deletion During Creation
 
-WHEN a user deletes an eligible creation record without an unresolved admitted cleanup effect
+WHEN a user deletes an eligible creation record without an unresolved admitted provisioning or cleanup effect and without settled private Project physical evidence
 THE SYSTEM SHALL immediately omit it from normal user-facing conversation surfaces
 AND SHALL retain an internal deletion-pending record until owned resources are safely reconciled or explicit ambiguity is recorded
 AND SHALL physically delete the record only after reconciliation succeeds
 
-WHILE an admitted cleanup effect remains unresolved
-THE SYSTEM SHALL reject deletion without changing the record or releasing its custody
+WHILE an admitted provisioning or cleanup effect remains unresolved, or settled private Project physical evidence exists
+THE SYSTEM SHALL reject deletion with an actionable blocker without changing the record, its visibility or generation, or releasing its custody
 
 A record is eligible when its status is accepted, claimed, retry-scheduled,
 cancelling, cancelled, failed, or cleanup-ambiguous, it has no published product

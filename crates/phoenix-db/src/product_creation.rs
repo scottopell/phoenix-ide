@@ -59,6 +59,11 @@ fn unix_micros_to_datetime(value: i64) -> Result<DateTime<Utc>, sqlx::Error> {
     })
 }
 
+pub struct ProductCreationAdmittedCleanupEvidence {
+    pub source: Option<(String, crate::project_root_observation::CheckoutIdentity)>,
+    pub target: Option<crate::project_root_observation::CheckoutIdentity>,
+}
+
 pub struct ProjectCreationPhysicalEvidence<'a> {
     pub ownership_token: &'a str,
     pub exact_checkout_oid: &'a str,
@@ -3802,6 +3807,7 @@ impl Database {
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
                AND published_product_id IS NULL AND published_conversation_id IS NULL",
         )
         .bind(request_id)
@@ -3824,6 +3830,7 @@ impl Database {
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
                AND published_product_id IS NULL AND published_conversation_id IS NULL",
         )
         .bind(request_id)
@@ -4044,6 +4051,77 @@ impl Database {
         }
         tx.commit().await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn admitted_product_creation_cleanup_evidence(
+        &self,
+        cleanup: &ProductCreationCleanupJob,
+        reservation: &ProductCreationResourceReservation,
+        effect_token: &str,
+    ) -> DbResult<Option<ProductCreationAdmittedCleanupEvidence>> {
+        let row = sqlx::query(
+            "SELECT e.source_root, e.source_checkout, e.source_git_dir, e.source_common_dir,
+                    e.target_checkout, e.target_git_dir, e.target_common_dir
+             FROM product_creation_project_effect_admissions a
+             JOIN product_creation_cleanup_evidence e ON e.reservation_id = a.reservation_id
+             WHERE a.reservation_id = ?1 AND a.request_id = ?2 AND a.generation = ?3
+               AND a.worker_id = ?4 AND a.claim_token = ?5 AND a.effect_token = ?6",
+        )
+        .bind(&reservation.id)
+        .bind(&cleanup.job.request_id)
+        .bind(cleanup.claim.generation)
+        .bind(&cleanup.claim.worker_id)
+        .bind(&cleanup.claim.token)
+        .bind(effect_token)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let source = match (
+            row.try_get::<Option<String>, _>(0)?,
+            row.try_get::<Option<String>, _>(1)?,
+            row.try_get::<Option<String>, _>(2)?,
+            row.try_get::<Option<String>, _>(3)?,
+        ) {
+            (Some(root), Some(checkout), Some(git_dir), Some(common_dir)) => Some((
+                root,
+                crate::project_root_observation::CheckoutIdentity {
+                    checkout,
+                    git_dir,
+                    common_dir,
+                },
+            )),
+            (None, None, None, None) => None,
+            _ => {
+                return Err(DbError::Serialization(
+                    "incomplete admitted source identity".into(),
+                ))
+            }
+        };
+        let target = match (
+            row.try_get::<Option<String>, _>(4)?,
+            row.try_get::<Option<String>, _>(5)?,
+            row.try_get::<Option<String>, _>(6)?,
+        ) {
+            (Some(checkout), Some(git_dir), Some(common_dir)) => {
+                Some(crate::project_root_observation::CheckoutIdentity {
+                    checkout,
+                    git_dir,
+                    common_dir,
+                })
+            }
+            (None, None, None) => None,
+            _ => {
+                return Err(DbError::Serialization(
+                    "incomplete admitted target identity".into(),
+                ))
+            }
+        };
+        Ok(Some(ProductCreationAdmittedCleanupEvidence {
+            source,
+            target,
+        }))
     }
 
     pub async fn mark_admitted_product_creation_cleanup_ambiguous(
@@ -7929,6 +8007,39 @@ mod product_creation_tests {
         let (a, b) = (a.unwrap(), b.unwrap());
         assert_ne!(a, b);
         let winner = if a { "a" } else { "b" };
+        let before = db
+            .get_product_creation_job("accepted")
+            .await
+            .unwrap()
+            .unwrap();
+        let reservations_before = db
+            .get_product_creation_resource_reservations("accepted")
+            .await
+            .unwrap();
+        assert!(!db
+            .request_product_creation_deletion("accepted", now + chrono::Duration::seconds(603))
+            .await
+            .unwrap());
+        let after = db
+            .get_product_creation_job("accepted")
+            .await
+            .unwrap()
+            .unwrap();
+        let reservations_after = db
+            .get_product_creation_resource_reservations("accepted")
+            .await
+            .unwrap();
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.claim_generation, before.claim_generation);
+        assert_eq!(
+            reservations_after[0].generation,
+            reservations_before[0].generation
+        );
+        assert_eq!(reservations_after[0].status, reservations_before[0].status);
+        assert_eq!(
+            reservations_after[0].ownership_token,
+            reservations_before[0].ownership_token
+        );
         assert!(db
             .claim_project_product_creation(
                 "accepted",
@@ -7982,6 +8093,41 @@ mod product_creation_tests {
                 )
                 .await
                 .unwrap());
+            let before = db
+                .get_product_creation_job("accepted")
+                .await
+                .unwrap()
+                .unwrap();
+            let reservations_before = db
+                .get_product_creation_resource_reservations("accepted")
+                .await
+                .unwrap();
+            assert!(!db
+                .request_product_creation_deletion("accepted", now + chrono::Duration::seconds(603))
+                .await
+                .unwrap());
+            let after = db
+                .get_product_creation_job("accepted")
+                .await
+                .unwrap()
+                .unwrap();
+            let reservations_after = db
+                .get_product_creation_resource_reservations("accepted")
+                .await
+                .unwrap();
+            assert_eq!(after.status, before.status);
+            assert_eq!(after.claim_generation, before.claim_generation);
+            assert_eq!(
+                reservations_after[0].generation,
+                reservations_before[0].generation
+            );
+            assert_eq!(reservations_after[0].status, reservations_before[0].status);
+            assert_eq!(
+                reservations_after[0].ownership_token,
+                reservations_before[0].ownership_token
+            );
+            let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_physical_evidence WHERE reservation_id = ?1").bind(&reservations_before[0].id).fetch_one(db.pool()).await.unwrap();
+            assert_eq!(retained, 1);
             assert!(!db
                 .test_admit_workspace_preparation("accepted", &claim.claim, "/composition")
                 .await
@@ -11092,7 +11238,7 @@ mod product_creation_tests {
             crate::migrations::run_pending_migrations(db.pool())
                 .await
                 .unwrap(),
-            1
+            2
         );
         assert!(db
             .get_product_creation_job("candidate")
@@ -11173,7 +11319,7 @@ mod product_creation_tests {
             crate::migrations::run_pending_migrations(db.pool())
                 .await
                 .unwrap(),
-            2
+            3
         );
         let job = db
             .get_product_creation_job("legacy-interrupted")

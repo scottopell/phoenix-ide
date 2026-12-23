@@ -2672,6 +2672,19 @@ async fn delete_product_conversation_creation(
         .await
         .map_err(|error| AppError::Internal(error.to_string()))?
     {
+        if let Some(job) = state
+            .db
+            .get_product_creation_job(&request_id)
+            .await
+            .map_err(|error| AppError::Internal(error.to_string()))?
+        {
+            let message = if job.deletion_requested_at.is_some() {
+                "Deletion is already in progress or requires manual recovery."
+            } else {
+                "Deletion is blocked for this creation. Check its current status and recovery details. If a creation or cleanup effect is in progress, retry after it completes; retained Project physical evidence requires manual investigation."
+            };
+            return Err(AppError::BadRequest(message.to_string()));
+        }
         return Err(AppError::NotFound(
             "pending product creation not found".to_string(),
         ));
@@ -2775,6 +2788,151 @@ mod product_creation_acceptance_tests {
             post_creation(&app, &conflict).await.status(),
             StatusCode::CONFLICT
         );
+    }
+
+    #[tokio::test]
+    async fn refused_creation_delete_is_not_reported_as_missing() {
+        let state = hard_delete_cascade_tests::make_test_state().await;
+        let directory = tempfile::tempdir().unwrap();
+        let app = create_router(state.clone());
+        let request_id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            post_creation(
+                &app,
+                &request_body(&request_id, directory.path().to_str().unwrap())
+            )
+            .await
+            .status(),
+            StatusCode::ACCEPTED
+        );
+        assert!(state
+            .db
+            .request_product_creation_deletion(&request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/product-conversations/creation/{request_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(json_body(response)
+            .await
+            .to_string()
+            .contains("Deletion is already in progress"));
+        assert!(state
+            .db
+            .get_product_creation_job(&request_id)
+            .await
+            .unwrap()
+            .is_some());
+        let missing = app
+            .oneshot(
+                Request::delete("/api/product-conversations/creation/missing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admitted_cleanup_delete_reports_blocker_without_hiding_creation() {
+        let state = hard_delete_cascade_tests::make_test_state().await;
+        let directory = tempfile::tempdir().unwrap();
+        let app = create_router(state.clone());
+        let request_id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            post_creation(
+                &app,
+                &request_body(&request_id, directory.path().to_str().unwrap())
+            )
+            .await
+            .status(),
+            StatusCode::ACCEPTED
+        );
+        let now = phoenix_time::utc_now();
+        let claimed = state
+            .db
+            .claim_product_creation(
+                &request_id,
+                "worker",
+                "claim",
+                now,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state
+            .db
+            .reserve_product_creation_resource(
+                "admitted-api-reservation",
+                &request_id,
+                &claimed.claim,
+                "/repo",
+                "/resource",
+                now
+            )
+            .await
+            .unwrap());
+        assert!(state
+            .db
+            .cancel_product_creation(&request_id, now)
+            .await
+            .unwrap());
+        let cleanup = state
+            .db
+            .claim_next_product_creation_cleanup(
+                "cleaner",
+                "cleanup",
+                now,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state
+            .db
+            .admit_product_creation_cleanup_effect(&cleanup, &cleanup.reservations[0], "effect")
+            .await
+            .unwrap());
+        let response = app
+            .oneshot(
+                Request::delete(format!("/api/product-conversations/creation/{request_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(json_body(response)
+            .await
+            .to_string()
+            .contains("Deletion is blocked"));
+        let retained = state
+            .db
+            .get_product_creation_job(&request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.status, "cancelling");
+        assert_eq!(retained.claim_generation, cleanup.claim.generation);
+        assert!(state
+            .db
+            .admitted_product_creation_cleanup_evidence(
+                &cleanup,
+                &cleanup.reservations[0],
+                "effect"
+            )
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

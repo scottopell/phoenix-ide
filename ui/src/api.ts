@@ -2051,7 +2051,10 @@ export const api = {
     const resp = await fetch(`/api/product-conversations/creation/${encodeURIComponent(requestId)}`, {
       method: 'DELETE',
     });
-    if (!resp.ok) throw new Error('Failed to delete product creation');
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({})) as { error?: string };
+      throw new ApiResponseError(err.error || 'Failed to delete product creation', resp.status);
+    }
   },
 
   async reportProductConversationOpen(report: {
