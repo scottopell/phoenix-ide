@@ -3855,6 +3855,10 @@ impl Database {
         in_memory_template::open_migrated_for_test(path).await
     }
 
+    /// Opens a test database migrated through the schema preceding source identity.
+    ///
+    /// # Errors
+    /// Returns an error if opening the database or applying the migration prefix fails.
     #[cfg(feature = "test-support")]
     pub async fn open_creation_pre_source_identity_for_test(path: &str) -> DbResult<Self> {
         let db = Self::open(path).await?;

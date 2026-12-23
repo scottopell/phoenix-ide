@@ -1503,6 +1503,7 @@ async fn cleanup_unpublished_product_staging_path_with_hook(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cleanup_unpublished_product_staging_path_with_source(
     staging_path: Option<&str>,
     staging_repo_root: Option<&str>,
@@ -4234,6 +4235,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn owned_creation_cleanup_completes_cancellation_and_deletion() {
         for scenario in 0..7 {
             let deletion = scenario == 1 || scenario == 3;
@@ -4605,6 +4607,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn legacy_identityless_pin_is_not_adopted_after_upgrade() {
         let (_directory, repo) = initialized_product_repository();
         let directory = tempfile::tempdir().unwrap();
@@ -4643,6 +4646,7 @@ mod product_creation_delivery_replay_tests {
             &published.job.product_conversation_id,
             &published_path_str,
         );
+        conversation.model = Some("gpt-6.2-sol".to_string());
         conversation.conv_mode = ConvMode::DetachedProductCreation {
             worktree_path: NonEmptyString::new(published_path_str.clone()).unwrap(),
             base_branch: NonEmptyString::new(base.clone()).unwrap(),
@@ -4705,6 +4709,10 @@ mod product_creation_delivery_replay_tests {
             .resolve_ordinary_product_conversation(delivery.job.product_conversation_id.as_str())
             .await
             .is_ok());
+        assert!(db
+            .remove_steering_entry("legacy-published-conversation", "legacy-published-worker")
+            .await
+            .unwrap());
         sqlx::query("UPDATE product_creation_jobs SET pin_exact_checkout_oid = ?2, pin_logical_base = ?3, pin_freshness = 'fresh' WHERE request_id = ?1")
             .bind("legacy-pin").bind(&oid).bind(&base).execute(db.pool()).await.unwrap();
         let path = deterministic_worktree_path(
@@ -4748,12 +4756,33 @@ mod product_creation_delivery_replay_tests {
             phoenix_db::run_pending_migrations(db.pool()).await.unwrap(),
             2
         );
-        let manager = test_runtime_manager(db.clone(), home.path());
-        let reopened = manager
+        let environment =
+            phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(home.path());
+        let manager = Arc::new(RuntimeManager::new_with_message_retriever_and_runtime_env(
+            db.clone(),
+            Arc::new(ModelRegistry::new(&phoenix_llm::LlmConfig {
+                openai_api_key: Some("test-key".into()),
+                ..Default::default()
+            })),
+            Arc::new(db.fts_retriever()),
+            PlatformCapability::None {
+                details: "test".into(),
+            },
+            Arc::new(McpClientManager::new()),
+            None,
+            &environment,
+        ));
+        let _reopened = manager
             .get_or_create("legacy-published-conversation")
             .await
             .unwrap();
-        assert_eq!(reopened.state_rx.borrow().phase, ConvState::Idle);
+        let (_, _, scope_environment) = db
+            .get_conversation_work_scope_context("legacy-published-conversation")
+            .await
+            .unwrap();
+        assert!(
+            matches!(scope_environment, EnvironmentContext::AllocatedWorktree { cwd, worktree_path, .. } if cwd == published_path_str && worktree_path == published_path_str)
+        );
         let restored = db
             .get_conversation("legacy-published-conversation")
             .await
