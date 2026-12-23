@@ -3871,6 +3871,13 @@ mod product_creation_delivery_replay_tests {
                     status: "cleanup_required".into(),
                 }],
             };
+            sqlx::query(
+                "UPDATE conversation_creation_jobs SET intent_json = ?1 WHERE id = 'legacy'",
+            )
+            .bind(serde_json::to_string(&cleanup.intent).unwrap())
+            .execute(db.pool())
+            .await
+            .unwrap();
             assert_eq!(
                 db.schedule_conversation_creation_cleanup_retry(&cleanup, phoenix_time::utc_now())
                     .await
@@ -3964,9 +3971,32 @@ mod product_creation_delivery_replay_tests {
                     .unwrap()
                     .is_none());
             } else {
-                result.unwrap();
+                assert!(result
+                    .unwrap_err()
+                    .contains("creation cleanup claim was lost"));
                 assert!(!target.exists());
                 assert_eq!(row, ("released".to_string(), None, None));
+                let reclaimed = db
+                    .claim_next_conversation_creation_cleanup(
+                        "other",
+                        "again",
+                        phoenix_time::utc_now(),
+                        chrono::Duration::minutes(1),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                reconcile_creation_cleanup(&manager, &reclaimed)
+                    .await
+                    .unwrap();
+                let status: String = sqlx::query_scalar(
+                    "SELECT status FROM conversation_creation_jobs WHERE id = 'legacy'",
+                )
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+                assert_eq!(status, "cancelled");
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             }
         }
     }
