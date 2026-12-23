@@ -6907,7 +6907,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .status()
         .unwrap()
         .success());
-    let sibling = home.path().join("sibling-checkout");
+    let sibling = root.join("sibling-checkout");
     assert!(phoenix_core::git::test_command(&[])
         .args(["worktree", "add", "--detach"])
         .arg(&sibling)
