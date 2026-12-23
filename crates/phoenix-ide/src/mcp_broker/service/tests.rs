@@ -1695,6 +1695,64 @@ mod renewal {
         run.close().await;
     }
 
+    async fn unusable_returned_bearer_preserves_rotation(home: &Path) {
+        for (case, access_token, token_type) in [
+            ("empty access token", Some(json!("")), "Bearer"),
+            ("invalid access token", Some(json!("has a space")), "Bearer"),
+            ("missing access token", None, "Bearer"),
+            ("nonstring access token", Some(json!(42)), "Bearer"),
+            ("unsupported token type", Some(json!("rotated")), "DPoP"),
+        ] {
+            let run = RenewalFixture::start(home, true).await;
+            let f = &run.fixture;
+            let discovery = f.discover_with("initial").await;
+            run.expire().await;
+            let mut response = json!({
+                "refresh_token": ROTATED_REFRESH,
+                "token_type": token_type,
+                "scope": SCOPES.join(" "),
+                "expires_in": 3600,
+            });
+            if let Some(access_token) = access_token {
+                response["access_token"] = access_token;
+            }
+            run.arm_exchange(TokenExchange {
+                status: StatusCode::OK,
+                response,
+                hold: None,
+            });
+            let args = calendar_args(None);
+            assert_error(
+                &f.call(&discovery, CALENDAR, &args).await,
+                "denied",
+                "not_sent",
+            );
+            run.assert_exchanges(1);
+            let row = run.store.token(SLOT).await.unwrap().unwrap();
+            assert_eq!(row.grant_id, run.grant, "{case}");
+            assert_eq!(
+                row.token.refresh_token.as_deref(),
+                Some(ROTATED_REFRESH),
+                "{case}"
+            );
+            assert!(row.is_expired(), "{case} must not extend bearer validity");
+            assert!(
+                row.token.scopes.is_empty(),
+                "{case} must not carry approval scopes"
+            );
+            assert_installed_predecessor_retired(&run).await;
+
+            assert_error(
+                &f.call(&discovery, CALENDAR, &args).await,
+                "denied",
+                "not_sent",
+            );
+            run.assert_exchanges(1);
+            f.upstream.assert_no_requests();
+            run.close().await;
+        }
+    }
+
     async fn refresh_failure_does_not_fall_back(home: &Path) {
         for (status, error, code) in [
             (StatusCode::BAD_REQUEST, "invalid_grant", "reauth_required"),
@@ -1852,6 +1910,36 @@ mod renewal {
         );
         run.assert_exchanges(1);
         f.upstream.assert_no_requests();
+        run.close().await;
+    }
+
+    async fn disable_before_exchange_admission_sends_nothing(home: &Path) {
+        let (hook, mut before_renewal) = mpsc::unbounded_channel();
+        let run = RenewalFixture::start_with_options(home, true, None, None, Some(hook)).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let predecessor = run.store.token(SLOT).await.unwrap().unwrap();
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+
+        let args = calendar_args(None);
+        let disable = async {
+            let resume = timeout(Duration::from_secs(4), before_renewal.recv())
+                .await
+                .expect("broker never requested renewal")
+                .unwrap();
+            run.manager
+                .set_server_enabled(SLOT, false, f.db.disable_mcp_server(SLOT))
+                .await
+                .unwrap();
+            resume.send(()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), disable);
+
+        assert_error(&reply, "denied", "not_sent");
+        run.assert_exchanges(0);
+        f.upstream.assert_no_requests();
+        assert!(run.store.token(SLOT).await.unwrap().unwrap() == predecessor);
         run.close().await;
     }
 
@@ -2502,9 +2590,11 @@ mod renewal {
             delayed_ordinary_401_cannot_refresh_or_replay_after_rotation(home).await;
             changed_scopes_and_legacy_refuse(home).await;
             malformed_returned_scopes_fail_closed(home).await;
+            unusable_returned_bearer_preserves_rotation(home).await;
             refresh_failure_does_not_fall_back(home).await;
             replacement_during_refresh_refuses(home).await;
             registration_change_during_exchange_refuses(home).await;
+            disable_before_exchange_admission_sends_nothing(home).await;
             disable_during_exchange_does_not_publish(home).await;
             persistence_failure_keeps_the_single_rotation(home).await;
             retained_rotation_cannot_overwrite_same_id_predecessor_change(home).await;

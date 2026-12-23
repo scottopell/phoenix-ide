@@ -80,9 +80,11 @@ An ineligible candidate SHALL receive `{"status":"not_eligible","reason":"<code>
 reason. Use `metadata_unavailable` for a failed local lookup or non-scope row decode,
 `scope_metadata_too_large` when the complete scope text exceeds the bound in REQ-MCPB-004, and
 `scope_metadata_invalid` when the scope text cannot be decoded or its exact tokens cannot be
-verified. Other reasons are `unknown_slot`, `stdio`, `static_auth`, `non_https`, `disabled`,
-`removal_pending`, `grant_missing`, `grant_expired`, `resource_mismatch`, `scopes_missing`, and
-`unavailable` on an unsupported host.
+verified. Use `rotation_pending` when an otherwise eligible saved rotation has not been accepted
+for broker use under REQ-MCPB-009. Inspection SHALL report this state without publishing the
+rotation or waiting for publication. Other reasons are `unknown_slot`, `stdio`, `static_auth`,
+`non_https`, `disabled`, `removal_pending`, `grant_missing`, `grant_expired`, `resource_mismatch`,
+`scopes_missing`, and `unavailable` on an unsupported host.
 Only the eligible owner projection SHALL contain the complete scope list. Neither diagnostics nor
 refusals SHALL include raw errors, endpoints, credentials, scope contents, or an authentication URL.
 
@@ -259,7 +261,10 @@ following facts can be established before exchange:
   expanded scopes, or start ordinary challenge recovery. Gmail Desktop OAuth is outside this path.
 
 The manager SHALL recheck the binding under the existing slot mutation fence immediately before
-exchange. Concurrent eligible requests SHALL join an in-flight renewal or re-read a completed
+exchange, serializing admission with disablement under the slot's availability fence. A successful
+exchange with a definite replacement refresh token but an unusable access bearer SHALL settle the
+rotation without making it broker-readable. If a successful reply cannot prove refresh credential
+continuity, THE SYSTEM SHALL NOT re-exchange the possibly consumed predecessor. Concurrent eligible requests SHALL join an in-flight renewal or re-read a completed
 same-grant renewal instead of exchanging the same rotating refresh token twice. A later waiter
 SHALL NOT revive expired unsent work. It may join an already admitted exact renewal even after the
 original waiter expires. THE SYSTEM SHALL

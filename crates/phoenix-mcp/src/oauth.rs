@@ -1836,24 +1836,60 @@ pub(super) async fn refresh_grant_with_policy(
         ));
     }
     if broker {
-        let body = response
-            .bytes()
-            .await
-            .map_err(|_| OAuthRequestError::Transport("token response unreadable".into()))?;
+        let body = response.bytes().await.map_err(|_| {
+            OAuthRequestError::Rejected("successful broker rotation could not be read".into())
+        })?;
         return decode_broker_token_grant(&body)
-            .map_err(|detail| OAuthRequestError::Permanent(detail.into()));
+            .map_err(|detail| OAuthRequestError::Rejected(detail.into()));
     }
     refresh_token_response(response, TokenResponsePolicy::Ordinary).await
 }
 
 fn decode_broker_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str> {
-    // Detect duplicate scope fields before trusting the normalized JSON value.
     #[derive(serde::Deserialize)]
     struct ScopeMember {
         #[serde(rename = "scope")]
         _scope: Option<serde::de::IgnoredAny>,
     }
-    let mut token = decode_token_grant(body, TokenResponsePolicy::Ordinary)?;
+    #[derive(serde::Deserialize)]
+    struct RefreshMember {
+        #[serde(rename = "refresh_token")]
+        _refresh: Option<serde::de::IgnoredAny>,
+    }
+    // A 2xx can spend a refresh token even when the returned bearer is unusable.
+    // Decode a uniquely provided rotation independently; ambiguous refresh evidence
+    // retires the predecessor rather than replaying a possibly consumed token.
+    serde_json::from_slice::<RefreshMember>(body)
+        .map_err(|_| "broker rotation credential is ambiguous")?;
+    let doc: Value =
+        serde_json::from_slice(body).map_err(|_| "broker rotation could not be decoded")?;
+    let refresh_token = doc
+        .get("refresh_token")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|token| !token.trim().is_empty())
+                .ok_or("broker rotation credential is invalid")
+                .map(str::to_owned)
+        })
+        .transpose()?;
+    let bearer_type_valid = doc.get("token_type").is_none_or(|value| {
+        value
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("bearer"))
+    });
+    let mut token = match decode_token_grant(body, TokenResponsePolicy::Ordinary) {
+        Ok(token) if bearer_type_valid => token,
+        Ok(_) | Err(_) => {
+            return Ok(TokenResponse {
+                access_token: String::new(),
+                refresh_token,
+                expires_at: now_unix(),
+                exact_scope_encoding: false,
+                scopes: None,
+            })
+        }
+    };
     token.exact_scope_encoding &= serde_json::from_slice::<ScopeMember>(body).is_ok()
         && token.scopes.as_ref().is_none_or(|scopes| {
             scopes
@@ -1893,6 +1929,27 @@ mod tests {
             let token = decode_broker_token_grant(raw.as_bytes()).unwrap();
             assert_eq!(token.exact_scope_encoding, exact);
             assert_eq!(token.refresh_token.as_deref(), Some("rotated"));
+        }
+    }
+
+    #[test]
+    fn broker_retains_a_certain_rotation_even_without_a_usable_bearer() {
+        for raw in [
+            br#"{"refresh_token":"rotated"}"#.as_slice(),
+            br#"{"access_token":7,"refresh_token":"rotated"}"#,
+            br#"{"access_token":"new","token_type":"DPoP","refresh_token":"rotated"}"#,
+            br#"{"access_token":"new","token_type":null,"refresh_token":"rotated"}"#,
+        ] {
+            let response = decode_broker_token_grant(raw).unwrap();
+            assert!(response.access_token.is_empty());
+            assert!(!response.exact_scope_encoding);
+            assert_eq!(response.refresh_token.as_deref(), Some("rotated"));
+        }
+        for raw in [
+            br#"{"access_token":"new","refresh_token":null}"#.as_slice(),
+            br#"{"refresh_token":"one","refresh_token":"two"}"#,
+        ] {
+            assert!(decode_broker_token_grant(raw).is_err());
         }
     }
 

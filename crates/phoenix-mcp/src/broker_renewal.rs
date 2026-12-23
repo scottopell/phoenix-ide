@@ -333,6 +333,14 @@ impl McpClientManager {
                     if current != expected.saved || stop.is_cancelled() {
                         return Ok(false);
                     }
+                    // The final admission and disablement share the same per-slot fence.
+                    // It ends before the network exchange: later disablement can still block publication.
+                    let availability = manager.oauth.ready_availability_gate(&approved.pin.slot);
+                    let _available = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return Ok(false),
+                        owner = availability.lock() => owner,
+                    };
                     let still_exact = manager
                         .oauth
                         .store()
