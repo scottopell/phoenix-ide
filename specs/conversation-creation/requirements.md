@@ -311,8 +311,17 @@ WHEN Git-backed creation resolves its starting commit under REQ-PROJ-022
 THE SYSTEM SHALL persist exactly one immutable starting pin for that accepted creation job
 AND SHALL use the exact OID produced by either the freshly fetched authoritative `origin` default branch or local `refs/heads/main` when no `origin` exists
 AND SHALL treat any inability to produce that exact OID as explicit retryable creation-job failure rather than as an unresolved success outcome or fallback selection
+AND SHALL persist the source checkout, per-worktree Git directory, and common Git directory identities atomically with each newly selected managed-worktree pin
+AND SHALL verify that source identity before replay can create directories, rediscover the repository, or resume provisioning against it
+AND SHALL retain a non-destructive cleanup-ambiguous outcome with an actionable diagnostic when the durable source identity is unavailable or does not match
 AND SHALL treat that pin as immutable across retries, claim replacement, runtime bootstrap, publication, and later conversation lifecycle operations
 AND SHALL allow later repository operations to move the worktree independently without rewriting the recorded creation pin
+
+WHEN an upgrade encounters an unfinished pinned creation without source identity evidence
+THE SYSTEM SHALL preserve its existing pin and other durable records without inferring source identity from the present path
+AND SHALL retain it for manual investigation when the durable evidence cannot establish the source
+
+The identity check protects against observed replacement and stale Phoenix operations under the same-user threat boundary of REQ-CCR-005. Published workspaces retain their existing reopening behavior; this requirement does not migrate them.
 
 **Rationale:** Creation needs one truthful starting-point fact. The pin records where the conversation began; it is not a branch-ownership claim and it does not get recomputed after acceptance.
 

@@ -1180,10 +1180,8 @@ fn aggregate_pattern_path(roots: &[PathBuf], pattern: &str) -> String {
 /// project's `{repo_root}/.phoenix/worktrees/`, so there is no single
 /// startup-known path to size — the set is resolved per request from the DB.
 ///
-/// Each `.phoenix/pr-context` directory is small and owned (capacity-bounded by
-/// the capture-site retention), so summing them is a cheap bounded walk, not an
-/// open-ended recursion. A failed DB query yields a `NotMeasured` row rather
-/// than failing the whole snapshot.
+/// A failed DB query yields a `NotMeasured` row rather than failing the whole
+/// snapshot.
 async fn pr_context_aggregate(db: &crate::db::Database) -> DiskEntry {
     const LABEL: &str = "PR auto-fix context";
     const PATTERN: &str = ".phoenix/worktrees/*/.phoenix/pr-context";

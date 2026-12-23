@@ -103,8 +103,12 @@ pub fn checkout_identity(path: &Path) -> Result<CheckoutIdentity, String> {
             if !output.status.success() {
                 return Err("cannot inspect Git directory".into());
             }
-            let value = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
-            Ok(PathBuf::from(value.trim_end_matches(['\r', '\n'])))
+            use std::os::unix::ffi::OsStringExt;
+            let mut value = output.stdout;
+            if value.pop() != Some(b'\n') {
+                return Err("Git directory output is not newline terminated".into());
+            }
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(value)))
         }
         if std::fs::canonicalize(path).map_err(|e| e.to_string())? != path {
             return Err("captured checkout path changed".into());

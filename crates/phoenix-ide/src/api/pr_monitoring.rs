@@ -1158,11 +1158,22 @@ fn create_pr_context_artifact_secure(
     relative_path: &str,
     body: &[u8],
 ) -> Result<(), PrMonitorError> {
+    create_pr_context_artifact_with_hook(worktree, relative_path, body, |_, _| {})
+}
+
+#[cfg(unix)]
+fn create_pr_context_artifact_with_hook(
+    worktree: &Path,
+    relative_path: &str,
+    body: &[u8],
+    before_link: impl FnOnce(&Path, &str),
+) -> Result<(), PrMonitorError> {
     use nix::fcntl::{open, openat, AtFlags, OFlag};
-    use nix::sys::stat::{mkdirat, Mode};
+    use nix::sys::stat::{fstatat, mkdirat, Mode};
     use nix::unistd::{linkat, unlinkat, UnlinkatFlags};
     use std::fs::File;
     use std::io::Write as _;
+    use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -1222,13 +1233,42 @@ fn create_pr_context_artifact_secure(
         )
     })?;
     let mut file = File::from(descriptor);
-    let write_result = file.write_all(body).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(error) = write_result {
-        let cleanup = unlinkat(&directory, temp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+    let metadata = file.metadata().map_err(|error| {
+        pr_context_path_error(
+            relative_path,
+            &format!("cannot inspect temporary artifact: {error}"),
+        )
+    })?;
+    #[allow(clippy::unnecessary_cast)] // dev_t and ino_t differ by platform.
+    let matches_file = |name: &std::ffi::OsStr| {
+        fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map(|stat| {
+                (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && stat.st_dev as u64 == metadata.dev()
+                    && stat.st_ino as u64 == metadata.ino()
+            })
+            .unwrap_or(false)
+    };
+    let remove_our_temporary = || {
+        if matches_file(std::ffi::OsStr::new(&temp_name)) {
+            if let Err(error) = unlinkat(&directory, temp_name.as_str(), UnlinkatFlags::NoRemoveDir)
+            {
+                tracing::warn!(temporary = %temp_name, error = %error, "could not remove temporary artifact link");
+            }
+        }
+    };
+    if let Err(error) = file.write_all(body).and_then(|()| file.sync_all()) {
+        remove_our_temporary();
         return Err(pr_context_path_error(
             relative_path,
-            &format!("cannot write temporary artifact: {error}; temporary cleanup: {cleanup:?}"),
+            &format!("cannot write temporary artifact: {error}"),
+        ));
+    }
+    before_link(&worktree.join(".phoenix/pr-context"), &temp_name);
+    if !matches_file(std::ffi::OsStr::new(&temp_name)) {
+        return Err(pr_context_path_error(
+            relative_path,
+            "temporary artifact identity changed; entry retained",
         ));
     }
 
@@ -1239,25 +1279,24 @@ fn create_pr_context_artifact_secure(
         components[2],
         AtFlags::empty(),
     ) {
-        let _ = unlinkat(&directory, temp_name.as_str(), UnlinkatFlags::NoRemoveDir);
         let explanation = if error == nix::errno::Errno::EEXIST {
             "that timestamped destination already exists; it was left unchanged".to_string()
         } else {
             error.to_string()
         };
+        remove_our_temporary();
         return Err(pr_context_path_error(
             relative_path,
             &format!("cannot safely publish artifact: {explanation}"),
         ));
     }
-
-    if let Err(error) = unlinkat(&directory, temp_name.as_str(), UnlinkatFlags::NoRemoveDir) {
-        tracing::warn!(
-            temporary = %temp_name,
-            error = %error,
-            "published PR context artifact but could not remove its owned temporary link"
-        );
+    if !matches_file(components[2]) {
+        return Err(pr_context_path_error(
+            relative_path,
+            "published artifact identity changed; entries retained",
+        ));
     }
+    remove_our_temporary();
     Ok(())
 }
 
@@ -3617,6 +3656,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn concurrent_publishers_leave_one_complete_artifact() {
+        let temp = fixture_repo();
+        let relative = ".phoenix/pr-context/pr-concurrent.json";
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = [b"first".as_slice(), b"second".as_slice()]
+                .into_iter()
+                .map(|body| {
+                    let barrier = &barrier;
+                    let root = temp.path();
+                    scope.spawn(move || {
+                        create_pr_context_artifact_with_hook(root, relative, body, |_, _| {
+                            barrier.wait();
+                        })
+                    })
+                })
+                .collect();
+            let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+        });
+        let dir = temp.path().join(".phoenix/pr-context");
+        let content = std::fs::read(temp.path().join(relative)).unwrap();
+        assert!(content == b"first" || content == b"second");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn substituted_temporary_artifact_is_not_accepted_or_removed() {
+        let temp = fixture_repo();
+        let relative = ".phoenix/pr-context/pr-substitution.json";
+        let result = create_pr_context_artifact_with_hook(
+            temp.path(),
+            relative,
+            b"expected",
+            |dir, name| {
+                std::fs::rename(dir.join(name), dir.join("original.json")).unwrap();
+                std::fs::write(dir.join(name), b"foreign").unwrap();
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("identity changed"));
+        let dir = temp.path().join(".phoenix/pr-context");
+        assert_eq!(
+            std::fs::read(dir.join("original.json")).unwrap(),
+            b"expected"
+        );
+        assert!(!dir.join("pr-substitution.json").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().any(|entry| {
+            let entry = entry.unwrap();
+            entry.file_name().to_string_lossy().contains("temporary-")
+                && std::fs::read(entry.path()).unwrap() == b"foreign"
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn temporary_json_path_is_guarded_by_narrow_ignore_rule_before_publication() {
         let temp = fixture_repo_ignoring_json_files();
         let relative = ".phoenix/pr-context/pr-owner--repo-7-2026-01-01.json";
@@ -3722,7 +3817,7 @@ mod tests {
                 .unwrap()
                 .count(),
             1,
-            "failed no-replace publication must clean only its own temporary file"
+            "failed publication removes its own temporary entry"
         );
     }
 

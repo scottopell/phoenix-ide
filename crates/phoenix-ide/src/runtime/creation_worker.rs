@@ -174,10 +174,42 @@ async fn process_claimed_product_creation(
         .await?;
     let shared_checkout =
         job.intent.workspace == crate::db::ProductCreationWorkspace::UseThisCheckout;
+    let current = manager
+        .db()
+        .get_product_creation_job(&job.request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "product creation job disappeared".to_string())?;
+    let pinned = current.pin_exact_checkout_oid.is_some();
+    if pinned {
+        let (root, identity) = manager
+            .db()
+            .product_creation_source_identity(&job.request_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                "pinned product creation has no source identity; manual recovery required"
+                    .to_string()
+            })?;
+        tokio::task::spawn_blocking(move || {
+            phoenix_db::project_root_observation::verify_checkout_identity(
+                Path::new(&root),
+                &identity,
+            )
+        })
+        .await
+        .map_err(|error| format!("source identity check join failed: {error}"))?
+        .map_err(|error| format!("pinned source identity requires manual recovery: {error}"))?;
+    }
     let cwd = tokio::task::spawn_blocking({
         let cwd = job.intent.cwd.clone();
         let home = manager.runtime_home().to_path_buf();
         move || {
+            if pinned && !Path::new(&cwd).is_dir() {
+                return Err(format!(
+                    "pinned product creation directory is missing; manual recovery required: {cwd}"
+                ));
+            }
             if shared_checkout {
                 if !Path::new(&cwd).is_dir() {
                     return Err(format!(
@@ -216,6 +248,9 @@ async fn process_claimed_product_creation(
         .map_err(|error| format!("repository discovery join failed: {error}"))??
     };
 
+    if pinned && repo_root.is_none() {
+        return Err("Pinned source repository is no longer available".to_string());
+    }
     if shared_checkout && repo_root.is_none() {
         return Err(format!(
             "Use this checkout requires a Git checkout, but {cwd} is not inside one"
@@ -238,42 +273,73 @@ async fn process_claimed_product_creation(
             Stage::ResolveStartingPin,
         )
         .await?;
-        let (oid, logical_base) = if let (Some(oid), Some(base)) = (
-            job.pin_exact_checkout_oid.clone(),
-            job.pin_logical_base.clone(),
-        ) {
-            (oid, base)
-        } else {
-            let resolved = tokio::task::spawn_blocking({
+        let current = manager
+            .db()
+            .get_product_creation_job(&job.request_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "product creation job disappeared".to_string())?;
+        if current.pin_exact_checkout_oid.is_none() {
+            let (oid, base, identity) = tokio::task::spawn_blocking({
                 let repo_root = repo_root.clone();
-                move || strict_product_creation_pin(Path::new(&repo_root))
+                move || {
+                    let path = Path::new(&repo_root);
+                    let _lock = RepositoryMutationLock::acquire(path).map_err(|error| error.0)?;
+                    let identity = phoenix_db::project_root_observation::checkout_identity(path)?;
+                    let (oid, base) = strict_product_creation_pin_locked(path)?;
+                    phoenix_db::project_root_observation::verify_checkout_identity(
+                        path, &identity,
+                    )?;
+                    Ok::<_, String>((oid, base, identity))
+                }
             })
             .await
             .map_err(|error| format!("starting-pin join failed: {error}"))??;
-            match manager
+            if !manager
                 .db()
-                .pin_product_creation_once(
+                .pin_product_creation_with_source(
                     &job.request_id,
                     &claimed.claim,
-                    &resolved.0,
-                    &resolved.1,
-                    "fresh",
+                    &oid,
+                    &base,
+                    &repo_root,
+                    &identity,
                 )
                 .await
                 .map_err(|error| error.to_string())?
             {
-                crate::db::ProductCreationPinOutcome::Pinned(_)
-                | crate::db::ProductCreationPinOutcome::Same(_) => resolved,
-                crate::db::ProductCreationPinOutcome::Conflict(existing) => (
-                    existing
-                        .pin_exact_checkout_oid
-                        .ok_or_else(|| "conflicting pin lacked OID".to_string())?,
-                    existing
-                        .pin_logical_base
-                        .ok_or_else(|| "conflicting pin lacked logical base".to_string())?,
-                ),
+                return Err("product creation pin claim was lost or already pinned".to_string());
             }
-        };
+        }
+        let persisted = manager
+            .db()
+            .get_product_creation_job(&job.request_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "product creation job disappeared".to_string())?;
+        let (source_root, source_identity) = manager
+            .db()
+            .product_creation_source_identity(&job.request_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                "pinned product creation has no source identity; manual recovery required"
+                    .to_string()
+            })?;
+        if source_root != repo_root {
+            return Err("pinned source repository path changed".to_string());
+        }
+        phoenix_db::project_root_observation::verify_checkout_identity(
+            Path::new(&repo_root),
+            &source_identity,
+        )
+        .map_err(|error| format!("pinned source identity requires manual recovery: {error}"))?;
+        let oid = persisted
+            .pin_exact_checkout_oid
+            .ok_or_else(|| "persisted pin lacked OID".to_string())?;
+        let logical_base = persisted
+            .pin_logical_base
+            .ok_or_else(|| "persisted pin lacked logical base".to_string())?;
         checkpoint_product_creation_stage(
             manager,
             claimed,
@@ -372,6 +438,11 @@ async fn process_claimed_product_creation(
         })
         .await
         .map_err(|error| format!("repository lock acquisition join failed: {error}"))??;
+        phoenix_db::project_root_observation::verify_checkout_identity(
+            Path::new(&repo_root),
+            &source_identity,
+        )
+        .map_err(|error| format!("pinned source identity requires manual recovery: {error}"))?;
         let had_durable_ownership =
             reservation.ownership_token.is_some() || reservation.status == "present";
         let persisted_ownership_token = reservation.ownership_token.clone();
@@ -1227,6 +1298,47 @@ async fn cleanup_and_retry_unpublished_product_creation(
     {
         return Ok(());
     }
+    let current = manager
+        .db()
+        .get_product_creation_job(request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "product creation job disappeared".to_string())?;
+    if current.pin_exact_checkout_oid.is_some() {
+        let source = manager
+            .db()
+            .product_creation_source_identity(request_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let source_is_valid = source.as_ref().is_some_and(|(root, identity)| {
+            phoenix_db::project_root_observation::verify_checkout_identity(
+                Path::new(root),
+                identity,
+            )
+            .is_ok()
+        });
+        if !source_is_valid {
+            let reason = format!(
+                "{provisioning_error}; pinned source identity unavailable or changed; inspect the recorded source, Git directories, reservation and ownership evidence before manual recovery"
+            );
+            if !manager
+                .db()
+                .mark_product_creation_cleanup_ambiguous(
+                    request_id,
+                    claim,
+                    &reason,
+                    phoenix_time::utc_now(),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Err(
+                    "could not fence ambiguous source identity after creation failure".into(),
+                );
+            }
+            return Ok(());
+        }
+    }
     let reservations = manager
         .db()
         .get_product_creation_resource_reservations(request_id)
@@ -1850,6 +1962,7 @@ pub(crate) async fn prepare_project_root_start(
     .ok_or_else(|| "Project root reservation was not established".to_string())
 }
 
+#[cfg(test)]
 fn strict_product_creation_pin(repo_root: &Path) -> Result<(String, String), String> {
     let _lock = RepositoryMutationLock::acquire(repo_root).map_err(|e| e.0)?;
     strict_product_creation_pin_locked(repo_root)
@@ -3848,9 +3961,17 @@ mod product_creation_delivery_replay_tests {
         let manager = test_runtime_manager(db.clone(), home.path());
         let claimed = accept_and_claim_product_at(&db, "replaced-input", &linked).await;
         let (oid, base) = strict_product_creation_pin(&linked).unwrap();
-        db.pin_product_creation_once("replaced-input", &claimed.claim, &oid, &base, "fresh")
+        assert!(db
+            .pin_product_creation_with_source(
+                "replaced-input",
+                &claimed.claim,
+                &oid,
+                &base,
+                linked.to_str().unwrap(),
+                &phoenix_db::project_root_observation::checkout_identity(&linked).unwrap()
+            )
             .await
-            .unwrap();
+            .unwrap());
         let path = external_managed_worktree_path(
             manager.runtime_home(),
             &linked,
@@ -3909,7 +4030,7 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap_err();
         assert!(
-            error.contains("belongs to a different repository"),
+            error.contains("source identity requires manual recovery"),
             "{error}"
         );
         assert!(path.exists());
@@ -4019,6 +4140,204 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    async fn legacy_identityless_pin_is_not_adopted_after_upgrade() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let mut claimed = accept_and_claim_product_at(&db, "legacy-pin", &repo).await;
+        let (oid, base) = strict_product_creation_pin(&repo).unwrap();
+        sqlx::query("UPDATE product_creation_jobs SET pin_exact_checkout_oid = ?2, pin_logical_base = ?3, pin_freshness = 'fresh' WHERE request_id = ?1")
+            .bind("legacy-pin").bind(&oid).bind(&base).execute(db.pool()).await.unwrap();
+        sqlx::query("DROP TABLE product_creation_source_identities")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../phoenix-db/src/migrations/product_creation_source_identity.sql"
+        ))
+        .execute(db.pool())
+        .await
+        .unwrap();
+        claimed.job = db
+            .get_product_creation_job("legacy-pin")
+            .await
+            .unwrap()
+            .unwrap();
+        let before = crate::git_ops::run_git(&repo, &["status", "--porcelain=v1"]).unwrap();
+        let error = process_claimed_product_creation(&manager, &claimed)
+            .await
+            .unwrap_err();
+        assert!(error.contains("no source identity"), "{error}");
+        cleanup_and_retry_unpublished_product_creation(
+            &manager,
+            "legacy-pin",
+            &claimed.claim,
+            &claimed.job,
+            &error,
+        )
+        .await
+        .unwrap();
+        let job = db
+            .get_product_creation_job("legacy-pin")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "cleanup_ambiguous");
+        assert_eq!(job.pin_exact_checkout_oid.as_deref(), Some(oid.as_str()));
+        assert!(job.published_conversation_id.is_none());
+        assert!(db
+            .product_creation_source_identity("legacy-pin")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_product_creation_resource_reservations("legacy-pin")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            crate::git_ops::run_git(&repo, &["status", "--porcelain=v1"]).unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_source_missing_on_retry_is_not_recreated() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let mut claimed = accept_and_claim_product_at(&db, "pin-source-missing", &repo).await;
+        let (oid, base) = strict_product_creation_pin(&repo).unwrap();
+        let identity = phoenix_db::project_root_observation::checkout_identity(&repo).unwrap();
+        assert!(db
+            .pin_product_creation_with_source(
+                "pin-source-missing",
+                &claimed.claim,
+                &oid,
+                &base,
+                repo.to_str().unwrap(),
+                &identity,
+            )
+            .await
+            .unwrap());
+        claimed.job = db
+            .get_product_creation_job("pin-source-missing")
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::rename(&repo, repo.with_extension("old")).unwrap();
+
+        let error = process_claimed_product_creation(&manager, &claimed)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("source identity requires manual recovery"),
+            "{error}"
+        );
+        assert!(!repo.exists());
+        cleanup_and_retry_unpublished_product_creation(
+            &manager,
+            "pin-source-missing",
+            &claimed.claim,
+            &claimed.job,
+            &error,
+        )
+        .await
+        .unwrap();
+        let job = db
+            .get_product_creation_job("pin-source-missing")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "cleanup_ambiguous");
+        assert!(!repo.exists());
+    }
+
+    #[tokio::test]
+    async fn pinned_source_replaced_before_reservation_is_not_adopted() {
+        let (_directory, repo) = initialized_product_repository();
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let mut claimed = accept_and_claim_product_at(&db, "pin-source-replaced", &repo).await;
+        let (oid, base) = strict_product_creation_pin(&repo).unwrap();
+        let identity = phoenix_db::project_root_observation::checkout_identity(&repo).unwrap();
+        assert!(db
+            .pin_product_creation_with_source(
+                "pin-source-replaced",
+                &claimed.claim,
+                &oid,
+                &base,
+                repo.to_str().unwrap(),
+                &identity
+            )
+            .await
+            .unwrap());
+        claimed.job = db
+            .get_product_creation_job("pin-source-replaced")
+            .await
+            .unwrap()
+            .unwrap();
+        let old = repo.with_extension("old");
+        std::fs::rename(&repo, &old).unwrap();
+        crate::git_ops::run_git(
+            old.parent().unwrap(),
+            &[
+                "clone",
+                "--no-local",
+                old.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::git_ops::run_git(&repo, &["rev-parse", &oid])
+                .unwrap()
+                .trim(),
+            oid
+        );
+        let error = process_claimed_product_creation(&manager, &claimed)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("source identity requires manual recovery"),
+            "{error}"
+        );
+        cleanup_and_retry_unpublished_product_creation(
+            &manager,
+            "pin-source-replaced",
+            &claimed.claim,
+            &claimed.job,
+            &error,
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .get_product_creation_resource_reservations("pin-source-replaced")
+            .await
+            .unwrap()
+            .is_empty());
+        let job = db
+            .get_product_creation_job("pin-source-replaced")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(job.published_conversation_id.is_none());
+        assert_eq!(job.pin_exact_checkout_oid.as_deref(), Some(oid.as_str()));
+        assert_eq!(job.status, "cleanup_ambiguous");
+        assert_eq!(
+            db.product_creation_source_identity("pin-source-replaced")
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            identity
+        );
+    }
+
+    #[tokio::test]
     async fn missing_unowned_reservation_does_not_adopt_replaced_source() {
         let (_directory, repo) = initialized_product_repository();
         let db = Database::open_in_memory().await.unwrap();
@@ -4027,15 +4346,17 @@ mod product_creation_delivery_replay_tests {
         let mut claimed =
             accept_and_claim_product_at(&db, "replaced-before-ownership", &repo).await;
         let (oid, base) = strict_product_creation_pin(&repo).unwrap();
-        db.pin_product_creation_once(
-            "replaced-before-ownership",
-            &claimed.claim,
-            &oid,
-            &base,
-            "fresh",
-        )
-        .await
-        .unwrap();
+        assert!(db
+            .pin_product_creation_with_source(
+                "replaced-before-ownership",
+                &claimed.claim,
+                &oid,
+                &base,
+                repo.to_str().unwrap(),
+                &phoenix_db::project_root_observation::checkout_identity(&repo).unwrap(),
+            )
+            .await
+            .unwrap());
         claimed.job = db
             .get_product_creation_job("replaced-before-ownership")
             .await
@@ -4369,12 +4690,17 @@ mod product_creation_delivery_replay_tests {
                 .trim(),
             oid
         );
-        assert!(matches!(
-            db.pin_product_creation_once("git-pin", &claimed.claim, &oid, &base, "fresh")
-                .await
-                .unwrap(),
-            crate::db::ProductCreationPinOutcome::Pinned(_)
-        ));
+        assert!(db
+            .pin_product_creation_with_source(
+                "git-pin",
+                &claimed.claim,
+                &oid,
+                &base,
+                repo.to_str().unwrap(),
+                &phoenix_db::project_root_observation::checkout_identity(&repo).unwrap(),
+            )
+            .await
+            .unwrap());
         claimed.job = db
             .get_product_creation_job("git-pin")
             .await

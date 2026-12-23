@@ -60,7 +60,8 @@ jobs:
           TOML
           cargo nextest --config-file "$RUNNER_TEMP/nextest.toml" run \
             -p phoenix-core -p phoenix-db -p phoenix-tools -p phoenix_ide --lib -j 1 --success-output final -E '
-              (package(phoenix-db) and (test(product_creation::workspace_preparation::tests::extended_acl_is_rejected)
+              (package(phoenix-db) and (test(product_creation::product_creation_tests::product_creation_source_pin_is_atomic_and_claim_fenced)
+                or test(product_creation::workspace_preparation::tests::extended_acl_is_rejected)
                 or test(product_creation::workspace_preparation::tests::external_parent_admission_and_revalidation_fail_closed)
                 or test(product_creation::workspace_preparation::mac_fixture_authority::controlled_apfs_external_parent_revalidates_and_rejects_substitution)
                 or test(product_creation::workspace_preparation::mac_fixture_authority::controlled_apfs_direct_composition_revalidates_under_custody)
@@ -70,6 +71,7 @@ jobs:
                 or test(bash::ring::tests) or test(bash::registry::tests) or test(bash::reaper::tests)
                 or test(bash::handle::native_retirement::tests)))
               or (package(phoenix_ide) and (test(api::handlers::project_blueprint_browser_fixture::unowned_project_member_publishes_exchange_and_reopens)
+                or test(api::handlers::project_blueprint_browser_fixture::private_direct_handler_mac_exchange_and_reopen)
                 or test(browser_retirement)
                 or test(coordinator_bash_executes_owned_home_with_zero_ordinary_conversations)
                 or test(real_bash_wait_zero_and_normal_bounds_preserve_child_without_replay)
@@ -85,6 +87,8 @@ jobs:
                 or test(expired_macos_process_inventory_stops_before_listing)
                 or test(macos_process_inventory_retries_full_buffer_and_accepts_complete_list)
                 or test(macos_disposable_detached_worktree_retires_with_real_writer_scans)
+                or test(api::pr_monitoring::tests::concurrent_publishers_leave_one_complete_artifact)
+                or test(api::pr_monitoring::tests::substituted_temporary_artifact_is_not_accepted_or_removed)
                 or test(runtime::creation_worker::product_creation_delivery_replay_tests)
                 or test(runtime::creation_worker::product_creation_staging_ownership_tests)
                 or test(runtime::creation_worker::product_creation_path_classification_tests)

@@ -149,6 +149,13 @@ entity ObjectiveAcceptance {
     fingerprint: String
 }
 
+entity StartingPinSourceIdentity {
+    pin: StartingPin
+    checkout: String
+    git_dir: String
+    common_dir: String
+}
+
 entity StartingPin {
     job: CreationJob
     commit_id: String
@@ -265,7 +272,7 @@ rule CurrentClaimAdvancesStage {
 }
 
 rule OriginDefaultStartingPinSelected {
-    when: StartingPinResolvedFromAuthoritativeOrigin(job, branch_name, commit_id)
+    when: StartingPinResolvedFromAuthoritativeOrigin(job, branch_name, commit_id, checkout, git_dir, common_dir)
 
     requires: job.status = claimed
     requires: job.stage = resolve_starting_pin
@@ -278,10 +285,11 @@ rule OriginDefaultStartingPinSelected {
         branch_name: branch_name,
         source: authoritative_origin_default
     )
+    ensures: StartingPinSourceIdentity.created(pin: StartingPin{job: job}, checkout: checkout, git_dir: git_dir, common_dir: common_dir)
 }
 
 rule LocalMainStartingPinSelectedWithoutOrigin {
-    when: StartingPinResolvedFromLocalMain(job, commit_id)
+    when: StartingPinResolvedFromLocalMain(job, commit_id, checkout, git_dir, common_dir)
 
     requires: job.status = claimed
     requires: job.stage = resolve_starting_pin
@@ -295,6 +303,25 @@ rule LocalMainStartingPinSelectedWithoutOrigin {
         branch_name: "main",
         source: local_main_without_origin
     )
+    ensures: StartingPinSourceIdentity.created(pin: StartingPin{job: job}, checkout: checkout, git_dir: git_dir, common_dir: common_dir)
+}
+
+-- REQ-CCR-005A
+rule UnprovenStartingPinSourceRequiresInvestigation {
+    when: StartingPinSourceUnproven(job, worker, token, generation, error_message)
+    requires: job.status = claimed
+    requires: job.claim_owner = worker
+    requires: job.claim_token = token
+    requires: job.generation = generation
+    requires: job.lease_until != null
+    requires: job.lease_until > now()
+    requires: StartingPin.exists(job: job)
+    ensures: job.status = cleanup_ambiguous
+    ensures: job.claim_owner = null
+    ensures: job.claim_token = null
+    ensures: job.lease_until = null
+    ensures: job.error_message = error_message
+    ensures: CleanupLeftForManualResolution(job.request_id)
 }
 
 -- REQ-CCR-003, REQ-CCR-004

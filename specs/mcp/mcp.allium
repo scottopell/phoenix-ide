@@ -916,7 +916,10 @@ rule StartReadyReauthorization {
         -- PKCE, nonce, issuer and loopback handling. Return the URL in the
         -- requesting owner's no-store response. Owner status shows only
         -- the non-secret ID of the pending ready attempt, never its link.
-        -- Settings discards a link when fresh status shows a different attempt.
+        -- Settings confirms the receipt with a status read started after the
+        -- start response and discards the link when fresh status no longer
+        -- matches. A pending receipt without a link gives wait/original-tab
+        -- guidance; checking status never starts another attempt.
         -- Request the explicit saved scope set without provider defaults or
         -- challenge scopes. Refuse to publish a consent link if a query key on
         -- the endpoint already decodes to scope (ASCII case-insensitive).

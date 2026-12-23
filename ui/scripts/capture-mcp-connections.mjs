@@ -103,7 +103,7 @@ try {
           label === 'mobile' ? 'http://localhost:9876/callback' : 'https://phoenix.example.invalid/api/mcp/oauth/callback');
         if (label === 'mobile') await loopbackHint.waitFor();
         else assert.equal(await loopbackHint.count(), 0);
-        await page.getByText(/or grant Ember access/).waitFor();
+        await page.getByText(/doesn.t grant access that requires separate approval/).waitFor();
         await page.getByText('Server disabled').waitFor();
         const hasOverflow = await page.locator('#main-area').evaluate(main =>
           document.documentElement.scrollWidth > window.innerWidth || main.scrollWidth > main.clientWidth);

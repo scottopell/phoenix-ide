@@ -622,3 +622,5 @@ Global Ember earns one reconciliation opportunity after successful genuine work,
 Gmail Desktop OAuth uses an explicit native MCP opt-in, a protected fixed sibling client file, exact Google endpoints and a config/file-revision-bound grant excluded from broker and Ember eligibility: [389](389_opt-in-gmail-desktop-oauth-for-native-mcp.md), under REQ-MCP-023; live activation is separate.
 
 Standalone managed workspaces use external, identity-bound locations without changing Close recovery: [391](391_external-standalone-workspace-placement.md), affecting REQ-PROJ-005 and REQ-CCR-005.
+
+Managed creation binds new pins to durable source identity and preserves unresolved legacy pins for manual investigation: [392](392_bind-creation-pins-to-source-identity.md), affecting REQ-CCR-005A.

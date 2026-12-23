@@ -1248,6 +1248,12 @@ try {
     const { messages: directHistoryBeforeReopen } = await readRuntimeState(afterRetry, directRuntimeId);
 
     const privateObjective = 'Project member: explain this saved workspace.';
+    const privateMemberPath = `/api/private/projects/${liveProjectId}/members`;
+    const privateMemberURL = new URL(privateMemberPath, origin).toString();
+    const privatePosts = [];
+    context.on('request', request => {
+      if (new URL(request.url()).pathname === privateMemberPath && request.method() === 'POST') privatePosts.push(request.postDataJSON());
+    });
     const privateView = await openRetainedProject([livePublished, directPublished]);
     const privateRegion = memberRegion(privateView);
     await privateRegion.getByRole('radio', { name: 'Use this checkout', exact: true }).check();
@@ -1265,10 +1271,10 @@ try {
         await route.abort('failed');
       }
     };
-    await privateView.route(memberURL, losePrivateResponse);
+    await privateView.route(privateMemberURL, losePrivateResponse);
     await privateRegion.getByRole('button', { name: 'Request Project member', exact: true }).click();
     await privateRegion.getByRole('alert').filter({ hasText: /uncertain/i }).waitFor({ timeout: 210000 });
-    await privateView.unroute(memberURL, losePrivateResponse);
+    await privateView.unroute(privateMemberURL, losePrivateResponse);
     assert.equal(privateInterceptionError, undefined, 'the private acceptance interception succeeded');
     assert.equal(privateLostAcceptance?.status, 'published', 'the manager completed before its response was lost');
     await privateView.goto('/new');
@@ -1278,13 +1284,13 @@ try {
     assert.equal(await restoredObjective.inputValue(), privateObjective, 'same-tab reentry restores the uncertain objective');
     assert.ok(await restoredObjective.isDisabled(), 'the uncertain objective cannot be changed');
     const [privateResponse] = await Promise.all([
-      privateView.waitForResponse(response => matches(response, 'POST', liveMemberPath), { timeout: 180000 }),
+      privateView.waitForResponse(response => matches(response, 'POST', privateMemberPath), { timeout: 180000 }),
       privateRegion.getByRole('button', { name: 'Request Project member', exact: true }).click(),
     ]);
     assert.equal(privateResponse.status(), 202, 'the saved Project objective is retried through the private manager');
     const privatePublished = await privateResponse.json();
     assert.deepEqual(privatePublished, privateLostAcceptance, 'the UI retry retains the accepted identity');
-    assert.deepEqual(retainedPosts.slice(-2), [privateResponse.request().postDataJSON(), privateResponse.request().postDataJSON()],
+    assert.deepEqual(privatePosts.slice(-2), [privateResponse.request().postDataJSON(), privateResponse.request().postDataJSON()],
       'lost response and UI retry use the same request, workspace, and objective');
     assert.equal(privatePublished.status, 'published');
     assert.deepEqual(privateResponse.request().postDataJSON(), {
@@ -1300,8 +1306,19 @@ try {
     assert.equal(privateSnapshot.product_conversation_id, privatePublished.id);
     const privateRuntimeId = privateSnapshot.writable_transcript_row_id;
     assert.ok(privateRuntimeId && ![liveRuntimeId, directRuntimeId].includes(privateRuntimeId));
+    await privateView.waitForFunction(async ({ runtimeId, requestId }) => {
+      const response = await fetch(`/api/test/projects/blueprints/runtime-state/${encodeURIComponent(runtimeId)}`);
+      if (!response.ok) return false;
+      const state = await response.json();
+      return state.privateManagerIdle && state.steeringQueue.length === 0
+        && state.messages.length === 2
+        && state.messages.some(row => row[0] === requestId && row[2] === 'user')
+        && state.messages.some(row => row[2] === 'agent');
+    }, { runtimeId: privateRuntimeId, requestId: privatePublished.requestId }, { timeout: 180000 });
     const privateExchange = await readInitialExchange(privateView, privatePublished.requestId, { objective: privateObjective });
     const privateBeforeReopen = await readRuntimeState(privateView, privateRuntimeId);
+    assert.ok(privateBeforeReopen.messages.some(row => row[0] === privateExchange.assistantMessageId && row[2] === 'agent'),
+      'the rendered assistant reply is the persisted agent message');
     assert.equal(privateBeforeReopen.privateManagerHandle, true, 'the server manager owns the private runtime');
     async function replayPrivateMember(tab) {
       return tab.evaluate(async ({ path, requestId, objective }) => {
@@ -1310,7 +1327,7 @@ try {
           body: JSON.stringify({ requestId, workspace: 'use_this_checkout', objective }),
         });
         return { status: response.status, body: await response.json() };
-      }, { path: liveMemberPath, requestId: privatePublished.requestId, objective: privateObjective });
+      }, { path: privateMemberPath, requestId: privatePublished.requestId, objective: privateObjective });
     }
     const replayBeforeReopen = await replayPrivateMember(privateView);
     assert.equal(replayBeforeReopen.status, 202);
@@ -1390,7 +1407,10 @@ try {
     await freshDirect.close();
     assert.ok(isDeepStrictEqual(memberCreationPosts, directCreationPostsAtCut),
       'server reopen, shared patch, and readback did not resubmit creation');
-    assert.equal(retainedPosts.length, 11, 'only the UI retry and two explicit private replays resubmitted creation');
+    assert.equal(retainedPosts.length, 7, 'private submissions do not use the fixture creation route');
+    assert.equal(privatePosts.length, 4, 'only the UI retry and two explicit private replays resubmitted creation');
+    assert.deepEqual(privatePosts, Array(4).fill({ requestId: privatePublished.requestId, workspace: 'use_this_checkout', objective: privateObjective }),
+      'every private submission retains the exact same identity and intent across reopen');
     directReceipt = { directRequestId: direct.requestId, directMemberId: direct.id, directRuntimeId };
   }
   assert.deepEqual(ordinaryCreationPosts, [], 'the Project journey never fell back to ordinary conversation creation');

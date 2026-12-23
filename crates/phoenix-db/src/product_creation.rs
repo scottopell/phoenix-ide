@@ -1627,6 +1627,99 @@ impl Database {
         Ok(ProductCreationAcceptOutcome::Accepted(job))
     }
 
+    #[cfg(unix)]
+    pub async fn accept_private_direct_project_classified<F>(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
+        resolve: F,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
+    where
+        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+    {
+        use crate::workflow::LocalAuthorityResult::{
+            DurableFactEstablished, DurableFactUnclassified,
+        };
+        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => return DurableFactEstablished(Err(error.into())),
+        };
+        let decision: DbResult<Option<ProductCreationAcceptOutcome>> = async {
+            if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
+                let owner: Option<(String, String)> = sqlx::query_as(
+                    "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1",
+                ).bind(request_id).fetch_optional(&mut *tx).await?;
+                let intent = resolve(ProductCreationResolution::Existing(&job))?;
+                return Ok(Some(if owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == "direct")
+                    && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
+                    && job.intent.matches_retry(&intent)
+                { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
+            }
+            let language: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'default_llm_language'")
+                .fetch_optional(&mut *tx).await?;
+            let intent = resolve(ProductCreationResolution::New {
+                default_llm_language: language.as_deref().map(LlmLanguage::parse_or_default).unwrap_or_default(),
+            })?;
+            normalize_product_creation_intent(&intent)?;
+            if intent.workspace != ProductCreationWorkspace::UseThisCheckout || !matches!(intent.origin, ProductCreationOrigin::UserApi) {
+                return Err(DbError::ProductCreationIntentInvalid("private direct checkout required".into()));
+            }
+            let roots = capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?.roots();
+            let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM named_projects WHERE id = ?1 AND archived = 0)")
+                .bind(project_id).fetch_one(&mut *tx).await?;
+            let saved: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal")
+                .bind(project_id).fetch_all(&mut *tx).await?;
+            if roots.len() != 2 || roots[0].0 != "git_checkout" || roots[1].0 != "directory" {
+                return Err(DbError::ProductCreationIntentInvalid("private direct roots must be checkout then directory".into()));
+            }
+            if !active || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
+                return Err(DbError::Serialization("Project missing, archived, or changed during validation".into()));
+            }
+            let product_id = ProductConversationId::new();
+            if Self::insert_product_creation_job_on(&mut tx, request_id, &product_id, &intent, unix_micros_now()).await? != 1 {
+                return Err(DbError::Serialization("Project request identity conflict".into()));
+            }
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, 'direct')")
+                .bind(request_id).bind(project_id).execute(&mut *tx).await?;
+            for (ordinal, (kind, location, resolved, identity, directory_identity)) in roots.iter().enumerate() {
+                let ordinal = i64::try_from(ordinal).map_err(|_| DbError::Serialization("too many roots".into()))?;
+                sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+                    .bind(request_id).bind(ordinal).bind(kind).bind(location).bind(resolved)
+                    .bind(identity.as_ref().map(|i| &i.checkout)).bind(identity.as_ref().map(|i| &i.git_dir))
+                    .bind(identity.as_ref().map(|i| &i.common_dir)).bind(directory_identity).execute(&mut *tx).await?;
+            }
+            Ok(None)
+        }.await;
+        match decision {
+            Ok(None) => {
+                if tx.commit().await.is_err() {
+                    return DurableFactUnclassified;
+                }
+                DurableFactEstablished(
+                    self.get_product_creation_job(request_id)
+                        .await
+                        .and_then(|job| {
+                            job.ok_or_else(|| {
+                                DbError::Serialization("accepted Project job missing".into())
+                            })
+                        })
+                        .map(ProductCreationAcceptOutcome::Accepted),
+                )
+            }
+            other => {
+                if tx.rollback().await.is_err() {
+                    return DurableFactUnclassified;
+                }
+                DurableFactEstablished(other.and_then(|outcome| {
+                    outcome.ok_or_else(|| {
+                        DbError::Serialization("accepted Project branch missing".into())
+                    })
+                }))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn accept_product_creation_authorized<F>(
         &self,
@@ -2127,6 +2220,59 @@ impl Database {
         }))
     }
 
+    pub async fn product_creation_source_identity(
+        &self,
+        request_id: &str,
+    ) -> DbResult<Option<(String, crate::project_root_observation::CheckoutIdentity)>> {
+        let row: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT source_root, checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_source_identities WHERE request_id = ?1",
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(root, checkout, git_dir, common_dir)| {
+            (
+                root,
+                crate::project_root_observation::CheckoutIdentity {
+                    checkout,
+                    git_dir,
+                    common_dir,
+                },
+            )
+        }))
+    }
+
+    pub async fn pin_product_creation_with_source(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        oid: &str,
+        base: &str,
+        source_root: &str,
+        identity: &crate::project_root_observation::CheckoutIdentity,
+    ) -> DbResult<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = unix_micros_now();
+        let result = crate::list_write::query(
+            "UPDATE product_creation_jobs SET pin_exact_checkout_oid = ?2, pin_logical_base = ?3, pin_freshness = 'fresh', updated_at_unix_micros = ?4
+             WHERE request_id = ?1 AND status = 'claimed' AND claim_generation = ?5 AND claim_worker_id = ?6 AND claim_token = ?7 AND claim_lease_until_unix_micros > ?4
+               AND pin_exact_checkout_oid IS NULL AND pin_logical_base IS NULL AND pin_freshness IS NULL
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)",
+        )
+        .bind(request_id).bind(oid).bind(base).bind(now).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
+        .execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO product_creation_source_identities (request_id, source_root, checkout_identity, git_dir_identity, common_dir_identity) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(request_id).bind(source_root).bind(&identity.checkout).bind(&identity.git_dir).bind(&identity.common_dir)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
     pub async fn pin_product_creation_once(
         &self,
         request_id: &str,
@@ -10763,6 +10909,91 @@ mod product_creation_tests {
             .unwrap();
         assert_eq!(accepted.published_product_conversation_id, None);
         assert!(rows.iter().all(|row| row.request_id != "req-delete-hidden"));
+    }
+
+    #[tokio::test]
+    async fn product_creation_source_pin_is_atomic_and_claim_fenced() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.accept_product_creation("source-pin", &intent("/repo/a", "pin"))
+            .await
+            .unwrap();
+        let claim = db
+            .claim_next_product_creation(
+                "worker",
+                "token",
+                phoenix_time::utc_now(),
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let identity = crate::project_root_observation::CheckoutIdentity {
+            checkout: "1:2".into(),
+            git_dir: "1:3".into(),
+            common_dir: "1:4".into(),
+        };
+        let mut stale = claim.claim.clone();
+        stale.token = "wrong".into();
+        assert!(!db
+            .pin_product_creation_with_source(
+                "source-pin",
+                &stale,
+                "oid",
+                "main",
+                "/repo/a",
+                &identity
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .product_creation_source_identity("source-pin")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_product_creation_job("source-pin")
+            .await
+            .unwrap()
+            .unwrap()
+            .pin_exact_checkout_oid
+            .is_none());
+        assert!(db
+            .pin_product_creation_with_source(
+                "source-pin",
+                &claim.claim,
+                "oid",
+                "main",
+                "/repo/a",
+                &identity
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .pin_product_creation_with_source(
+                "source-pin",
+                &claim.claim,
+                "other",
+                "main",
+                "/repo/a",
+                &identity
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            db.product_creation_source_identity("source-pin")
+                .await
+                .unwrap(),
+            Some(("/repo/a".into(), identity))
+        );
+        assert_eq!(
+            db.get_product_creation_job("source-pin")
+                .await
+                .unwrap()
+                .unwrap()
+                .pin_exact_checkout_oid
+                .as_deref(),
+            Some("oid")
+        );
     }
 
     #[tokio::test]

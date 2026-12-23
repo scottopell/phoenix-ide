@@ -879,6 +879,13 @@ with status requested after the start response. It SHALL stop offering the link
 if later status no longer reports that ID. A ready loopback attempt SHALL use
 the existing listener acceptance and completion grace in REQ-MCP-020.
 
+Settings SHALL show the sign-in step separately from connection health. If
+status confirms a pending attempt but this page lacks its link, Settings SHALL
+direct the owner to finish in the original tab or wait for expiry and recheck.
+A status check SHALL NOT retrieve a link or start another attempt. When the
+receipt disappears, Settings SHALL NOT infer success from a ready connection
+alone.
+
 If protected-resource metadata cannot be discovered directly, the ready start
 MAY request only an `initialize` challenge from the exact configured endpoint,
 without credentials, session ID, redirects, or follow-up MCP operations. The

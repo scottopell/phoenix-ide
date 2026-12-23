@@ -104,7 +104,8 @@ export async function listProjectMembers(projectId: string, signal?: AbortSignal
 }
 
 export async function requestProjectMember(projectId: string, requestId: string, workspace: ProjectWorkspace, objective?: string): Promise<ProjectMember> {
-  const response = await fetch(membersPath(projectId), {
+  const path = objective ? `/api/private/projects/${encodeURIComponent(projectId)}/members` : membersPath(projectId);
+  const response = await fetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(workspace === 'use_this_checkout' ? { requestId, workspace, ...(objective ? { objective } : {}) } : { requestId }),
