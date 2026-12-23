@@ -2125,34 +2125,38 @@ mod renewal {
     }
 
     async fn ordinary_same_grant_refresh_after_expiry_read_needs_no_broker_receipt(home: &Path) {
-        let (hook, mut events) = mpsc::unbounded_channel();
-        let run = RenewalFixture::start_with_options(home, true, None, None, Some(hook)).await;
-        let f = &run.fixture;
-        let discovery = f.discover_with("initial").await;
-        run.expire().await;
-        let args = calendar_args(None);
-        let ordinary = async {
-            let resume =
-                phoenix_time::timer::timeout(Duration::from_secs(4), async { events.recv().await })
-                    .await
-                    .unwrap()
-                    .unwrap();
-            let mut row = run.store.token(SLOT).await.unwrap().unwrap();
-            row.token.expires_at = phoenix_time::utc_now().timestamp() + 3600;
-            row.token.access_token = "rotated".into();
-            assert!(run
-                .store
-                .refresh_token(run.grant, &row.token)
+        for target in [true, false] {
+            let (hook, mut events) = mpsc::unbounded_channel();
+            let run =
+                RenewalFixture::start_with_options(home, target, None, None, Some(hook)).await;
+            let f = &run.fixture;
+            let discovery = f.discover_with("initial").await;
+            run.expire().await;
+            let args = calendar_args(None);
+            let ordinary = async {
+                let resume = phoenix_time::timer::timeout(Duration::from_secs(4), async {
+                    events.recv().await
+                })
                 .await
-                .unwrap());
-            resume.send(()).unwrap();
-        };
-        let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), ordinary);
-        assert_data(&reply, &page(1));
-        f.upstream
-            .assert_session("rotated", Some(json!({"name":CALENDAR, "arguments":args})));
-        run.assert_exchanges(0);
-        run.close().await;
+                .unwrap()
+                .unwrap();
+                let mut row = run.store.token(SLOT).await.unwrap().unwrap();
+                row.token.expires_at = phoenix_time::utc_now().timestamp() + 3600;
+                row.token.access_token = "rotated".into();
+                assert!(run
+                    .store
+                    .refresh_token(run.grant, &row.token)
+                    .await
+                    .unwrap());
+                resume.send(()).unwrap();
+            };
+            let (reply, ()) = tokio::join!(f.call(&discovery, CALENDAR, &args), ordinary);
+            assert_data(&reply, &page(1));
+            f.upstream
+                .assert_session("rotated", Some(json!({"name":CALENDAR, "arguments":args})));
+            run.assert_exchanges(0);
+            run.close().await;
+        }
     }
 
     async fn fresh_broker_reads_cannot_repin_a_changed_registration(home: &Path) {

@@ -333,14 +333,25 @@ impl Service {
             call.binding.require_revision(&source_revision)?;
         }
         let renewal = if expired(&metadata) {
-            Some(self.renew_for_read(approved, deadline).await?)
+            Some(self.renew_for_read(approved, deadline).await)
         } else {
             None
         };
-        let grant = self.eligible(approved).await?;
+        let grant = self.eligible(approved).await.map_err(|error| {
+            if matches!(error.0, Code::Unavailable | Code::ReauthRequired) {
+                if let Some(Err(renewal_error)) = &renewal {
+                    return *renewal_error;
+                }
+            }
+            error
+        })?;
         let renewal = if grant.kind == McpBrokerBearerKind::Saved {
+            // The separate read may see a same-grant refresh the ordinary lifecycle completed
+            // while our earlier metadata was expired, even if broker renewal was refused.
             None
-        } else if renewal.is_none() {
+        } else if let Some(binding) = renewal.transpose()? {
+            Some(binding)
+        } else {
             let (manager, _) = self
                 .renewal
                 .as_ref()
@@ -352,8 +363,6 @@ impl Service {
                 )
                 .await?,
             )
-        } else {
-            renewal
         };
         let authority = ReadAuthority {
             grant: &grant,
