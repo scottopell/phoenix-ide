@@ -6587,7 +6587,7 @@ impl Database {
                         WHERE r.job_id = conversation_creation_jobs.id
                           AND r.status != 'released'
                     )))
-                   AND NOT EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions a WHERE a.job_id = conversation_creation_jobs.id)
+                   AND NOT EXISTS (SELECT 1 FROM conversation_creation_resource_reservations a WHERE a.job_id = conversation_creation_jobs.id AND a.cleanup_effect_token IS NOT NULL)
              )",
         )
         .fetch_one(&self.pool)
@@ -6861,7 +6861,7 @@ impl Database {
              FROM conversation_creation_jobs
              WHERE updated_at <= ?1
                AND (cleanup_lease_until IS NULL OR cleanup_lease_until <= ?1)
-               AND NOT EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions a WHERE a.job_id = conversation_creation_jobs.id)
+               AND NOT EXISTS (SELECT 1 FROM conversation_creation_resource_reservations a WHERE a.job_id = conversation_creation_jobs.id AND a.cleanup_effect_token IS NOT NULL)
                AND (
                    status IN ('cancelling', 'deletion_pending')
                    OR (status = 'failed' AND EXISTS (
@@ -6884,7 +6884,7 @@ impl Database {
              SET cleanup_worker_id = ?1, cleanup_token = ?2,
                  cleanup_lease_until = ?3
              WHERE id = ?4 AND generation = ?5
-               AND NOT EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions a WHERE a.job_id = conversation_creation_jobs.id)
+               AND NOT EXISTS (SELECT 1 FROM conversation_creation_resource_reservations a WHERE a.job_id = conversation_creation_jobs.id AND a.cleanup_effect_token IS NOT NULL)
                AND (cleanup_lease_until IS NULL OR cleanup_lease_until <= ?6)",
         )
         .bind(worker_id)
@@ -6933,7 +6933,8 @@ impl Database {
                  cleanup_lease_until = NULL
              WHERE id = ?2 AND generation = ?3
                AND status IN ('cancelling', 'deletion_pending', 'failed')
-               AND cleanup_worker_id = ?4 AND cleanup_token = ?5",
+               AND cleanup_worker_id = ?4 AND cleanup_token = ?5
+               AND NOT EXISTS (SELECT 1 FROM conversation_creation_resource_reservations a WHERE a.job_id = conversation_creation_jobs.id AND a.cleanup_effect_token IS NOT NULL)",
         )
         .bind(next_attempt_at.to_rfc3339())
         .bind(&cleanup.job_id)

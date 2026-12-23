@@ -4605,6 +4605,42 @@ mod tests {
         assert_eq!(count, 0);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_child_admission_allows_unrelated_damaged_legacy_reservation() {
+        for dangling in [false, true] {
+            let db = Database::open_in_memory().await.unwrap();
+            let scope = atomic_parent(&db).await;
+            let root = tempfile::tempdir().unwrap();
+            let target = root.path().join("checkout");
+            let unrelated = root.path().join("unrelated");
+            std::fs::create_dir(&unrelated).unwrap();
+            if dangling {
+                std::os::unix::fs::symlink(root.path().join("missing"), &target).unwrap();
+            } else {
+                std::fs::write(&target, b"evidence").unwrap();
+            }
+            sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, intent_json, accepted_at, created_at, updated_at) VALUES ('legacy', 'parent', 'accepted', 'validate_intent', '{}', 't', 't', 't')")
+                .execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES ('legacy-res', 'legacy', 1, '/tmp', ?1, 'cleanup_required', 't', 't')")
+                .bind(target.to_str().unwrap()).execute(db.pool()).await.unwrap();
+            let mut admission = atomic_batch("unrelated", scope);
+            admission.children[0].environment =
+                phoenix_core::domain::sm_state::ConversationExecutionEnvironment::Filesystem {
+                    working_dir: unrelated,
+                };
+            db.admit_sub_agent_batch_atomically(&admission)
+                .await
+                .established()
+                .unwrap()
+                .unwrap();
+            assert!(std::fs::symlink_metadata(&target).is_ok());
+            let status: String = sqlx::query_scalar("SELECT status FROM conversation_creation_resource_reservations WHERE id = 'legacy-res'")
+                .fetch_one(db.pool()).await.unwrap();
+            assert_eq!(status, "cleanup_required");
+        }
+    }
+
     #[tokio::test]
     async fn native_child_admission_rejects_product_reserved_checkout() {
         use crate::product_creation::{

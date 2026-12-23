@@ -1239,22 +1239,17 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 231,
         name: "legacy_creation_cleanup_admission",
-        sql: r"CREATE TABLE legacy_creation_cleanup_admissions (
-            reservation_id TEXT PRIMARY KEY REFERENCES conversation_creation_resource_reservations(id) ON DELETE RESTRICT,
-            job_id TEXT NOT NULL REFERENCES conversation_creation_jobs(id) ON DELETE RESTRICT,
-            generation INTEGER NOT NULL,
-            worker_id TEXT NOT NULL,
-            claim_token TEXT NOT NULL,
-            effect_token TEXT NOT NULL UNIQUE,
-            diagnostic TEXT NOT NULL DEFAULT 'Cleanup effect admitted; if interrupted or failed, inspect ownership and effect outcome before manual recovery',
-            repository_identity TEXT NOT NULL,
-            resource_identity TEXT NOT NULL
-        );
-        CREATE TRIGGER legacy_cleanup_job_fence BEFORE UPDATE OF status, generation ON conversation_creation_jobs
-        WHEN EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions WHERE job_id = OLD.id)
+        sql: r"ALTER TABLE conversation_creation_resource_reservations ADD COLUMN cleanup_effect_token TEXT;
+        ALTER TABLE conversation_creation_resource_reservations ADD COLUMN cleanup_effect_diagnostic TEXT;
+        CREATE UNIQUE INDEX legacy_cleanup_effect_token_unique ON conversation_creation_resource_reservations(cleanup_effect_token) WHERE cleanup_effect_token IS NOT NULL;
+        CREATE TRIGGER legacy_cleanup_job_fence BEFORE UPDATE OF status, generation, cleanup_worker_id, cleanup_token ON conversation_creation_jobs
+        WHEN EXISTS (SELECT 1 FROM conversation_creation_resource_reservations WHERE job_id = OLD.id AND cleanup_effect_token IS NOT NULL)
         BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;
-        CREATE TRIGGER legacy_cleanup_reservation_fence BEFORE UPDATE ON conversation_creation_resource_reservations
-        WHEN EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions WHERE reservation_id = OLD.id)
+        CREATE TRIGGER legacy_cleanup_reservation_fence BEFORE UPDATE OF job_id, generation, repository_identity, resource_identity, status, cleanup_effect_token, cleanup_effect_diagnostic ON conversation_creation_resource_reservations
+        WHEN OLD.cleanup_effect_token IS NOT NULL AND NOT (NEW.status = 'released' AND NEW.cleanup_effect_token IS NULL AND NEW.job_id = OLD.job_id AND NEW.generation = OLD.generation AND NEW.repository_identity = OLD.repository_identity AND NEW.resource_identity = OLD.resource_identity)
+        BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;
+        CREATE TRIGGER legacy_cleanup_reservation_delete_fence BEFORE DELETE ON conversation_creation_resource_reservations
+        WHEN OLD.cleanup_effect_token IS NOT NULL
         BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;",
     },
 ];

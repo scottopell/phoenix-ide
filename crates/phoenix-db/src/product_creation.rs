@@ -4184,13 +4184,12 @@ impl Database {
         let generation = i64::try_from(cleanup.generation)
             .map_err(|_| DbError::Serialization("invalid cleanup generation".into()))?;
         let inserted = sqlx::query(
-            "INSERT INTO legacy_creation_cleanup_admissions (reservation_id, job_id, generation, worker_id, claim_token, effect_token, repository_identity, resource_identity)
-             SELECT r.id, r.job_id, r.generation, ?6, ?7, ?9, r.repository_identity, r.resource_identity
-             FROM conversation_creation_resource_reservations r JOIN conversation_creation_jobs j ON j.id = r.job_id
+            "UPDATE conversation_creation_resource_reservations AS r
+             SET cleanup_effect_token = ?9, cleanup_effect_diagnostic = 'Cleanup effect admitted; if interrupted or failed, inspect ownership and effect outcome before manual recovery'
              WHERE r.id = ?1 AND r.job_id = ?2 AND r.generation = ?3 AND r.resource_identity = ?4
-               AND r.status = 'cleanup_required' AND r.repository_identity = ?10 AND j.generation = ?3 AND j.status = ?5
-               AND j.cleanup_worker_id = ?6 AND j.cleanup_token = ?7 AND j.cleanup_lease_until > ?8
-               AND NOT EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions a WHERE a.job_id = r.job_id OR a.resource_identity = r.resource_identity)"
+               AND r.status = 'cleanup_required' AND r.repository_identity = ?10 AND r.cleanup_effect_token IS NULL
+               AND EXISTS (SELECT 1 FROM conversation_creation_jobs j WHERE j.id = r.job_id AND j.generation = ?3 AND j.status = ?5 AND j.cleanup_worker_id = ?6 AND j.cleanup_token = ?7 AND j.cleanup_lease_until > ?8)
+               AND NOT EXISTS (SELECT 1 FROM conversation_creation_resource_reservations a WHERE a.cleanup_effect_token IS NOT NULL AND (a.job_id = r.job_id OR a.resource_identity = r.resource_identity))"
         ).bind(reservation_id).bind(&cleanup.job_id).bind(generation).bind(resource)
             .bind(&cleanup.status).bind(&cleanup.worker_id).bind(&cleanup.token)
             .bind(phoenix_time::utc_now().to_rfc3339()).bind(effect_token).bind(repository).execute(&mut *tx).await?;
@@ -4208,22 +4207,14 @@ impl Database {
         let generation = i64::try_from(cleanup.generation)
             .map_err(|_| DbError::Serialization("invalid cleanup generation".into()))?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let removed = sqlx::query(
-            "DELETE FROM legacy_creation_cleanup_admissions WHERE reservation_id = ?1 AND job_id = ?2
-             AND generation = ?3 AND worker_id = ?4 AND claim_token = ?5 AND effect_token = ?6
-             AND EXISTS (SELECT 1 FROM conversation_creation_resource_reservations r WHERE r.id = ?1
-               AND r.job_id = ?2 AND r.generation = ?3 AND r.status = 'cleanup_required'
-               AND r.repository_identity = legacy_creation_cleanup_admissions.repository_identity
-               AND r.resource_identity = legacy_creation_cleanup_admissions.resource_identity)"
+        let released = sqlx::query(
+            "UPDATE conversation_creation_resource_reservations AS r
+             SET status = 'released', updated_at = ?7, cleanup_effect_token = NULL, cleanup_effect_diagnostic = NULL
+             WHERE r.id = ?1 AND r.job_id = ?2 AND r.generation = ?3 AND r.status = 'cleanup_required' AND r.cleanup_effect_token = ?6
+               AND EXISTS (SELECT 1 FROM conversation_creation_jobs j WHERE j.id = r.job_id AND j.generation = ?3 AND j.cleanup_worker_id = ?4 AND j.cleanup_token = ?5)"
         ).bind(reservation_id).bind(&cleanup.job_id).bind(generation).bind(&cleanup.worker_id)
-            .bind(&cleanup.token).bind(effect_token).execute(&mut *tx).await?;
-        if removed.rows_affected() != 1 {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        let released = sqlx::query("UPDATE conversation_creation_resource_reservations SET status = 'released', updated_at = ?1 WHERE id = ?2 AND job_id = ?3 AND generation = ?4 AND status = 'cleanup_required'")
-            .bind(phoenix_time::utc_now().to_rfc3339()).bind(reservation_id).bind(&cleanup.job_id)
-            .bind(generation).execute(&mut *tx).await?;
+            .bind(&cleanup.token).bind(effect_token).bind(phoenix_time::utc_now().to_rfc3339())
+            .execute(&mut *tx).await?;
         if released.rows_affected() != 1 {
             tx.rollback().await?;
             return Ok(false);
@@ -4340,7 +4331,7 @@ impl Database {
             _ => {
                 return Err(DbError::Serialization(
                     "incomplete admitted source identity".into(),
-                ))
+                ));
             }
         };
         let target = match (
@@ -4359,7 +4350,7 @@ impl Database {
             _ => {
                 return Err(DbError::Serialization(
                     "incomplete admitted target identity".into(),
-                ))
+                ));
             }
         };
         Ok(Some(ProductCreationAdmittedCleanupEvidence {
@@ -8164,6 +8155,7 @@ mod product_creation_tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn legacy_cleanup_reservation_blocks_new_input_and_checks_old_reference() {
         let db = Database::open_in_memory().await.unwrap();
@@ -9028,7 +9020,12 @@ mod product_creation_tests {
             "UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL, status = 'delivery_failed' WHERE request_id = 'project-cancel-guard'",
         ] {
             let error = sqlx::query(sql).execute(db.pool()).await.unwrap_err();
-            assert!(error.to_string().contains("project member job identity is immutable"), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("project member job identity is immutable"),
+                "{error}"
+            );
         }
 
         let conversation = delivery.job.published_conversation_id.as_deref().unwrap();

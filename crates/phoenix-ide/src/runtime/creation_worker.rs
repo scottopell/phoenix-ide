@@ -2335,11 +2335,10 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
             break;
         };
         if let Err(error) = reconcile_creation_cleanup(manager, &cleanup).await {
-            tracing::warn!(job_id = %cleanup.job_id, error = %error, "conversation creation cleanup will retry");
             let _admitted = manager.acquire_local_authority_pass().map_err(|()| {
                 "creation cleanup retry rejected after fatal local authority closure".to_string()
             })?;
-            manager
+            let outcome = manager
                 .db()
                 .schedule_conversation_creation_cleanup_retry(
                     &cleanup,
@@ -2347,6 +2346,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
                 )
                 .await
                 .map_err(|db_error| db_error.to_string())?;
+            tracing::warn!(job_id = %cleanup.job_id, error = %error, ?outcome, "conversation creation cleanup failed; retry requires a current claim and no admitted effect");
         }
     }
     drain_claimed_jobs(
@@ -2396,6 +2396,14 @@ async fn reconcile_creation_cleanup(
     manager: &Arc<RuntimeManager>,
     cleanup: &crate::db::CreationCleanupJob,
 ) -> Result<(), String> {
+    reconcile_creation_cleanup_with_hook(manager, cleanup, Arc::new(|| Ok(()))).await
+}
+
+async fn reconcile_creation_cleanup_with_hook(
+    manager: &Arc<RuntimeManager>,
+    cleanup: &crate::db::CreationCleanupJob,
+    after_admission: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+) -> Result<(), String> {
     for reservation in &cleanup.reservations {
         if reservation.status == "released" {
             continue;
@@ -2405,6 +2413,7 @@ async fn reconcile_creation_cleanup(
         let reservation_id = reservation.id.clone();
         let cleanup_for_blocking = cleanup.clone();
         let db = manager.db().clone();
+        let after_admission = Arc::clone(&after_admission);
         let cleanup_admission = manager.acquire_local_authority_pass().map_err(|()| {
             "creation cleanup mutation rejected after fatal local authority closure".to_string()
         })?;
@@ -2432,6 +2441,7 @@ async fn reconcile_creation_cleanup(
             {
                 return Ok(false);
             }
+            after_admission()?;
             remove_owned_worktree_for_cleanup(&repo, Path::new(&resource))?;
             if let Some(branch) = temporary_creation_branch(&cleanup_for_blocking) {
                 delete_temporary_creation_branch(&repo, &branch)?;
@@ -3797,6 +3807,168 @@ mod product_creation_delivery_replay_tests {
             crate::git_ops::run_git(repo.as_path(), &args).unwrap();
         }
         (directory, repo)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn legacy_worker_fences_paused_and_interrupted_cleanup_effects() {
+        for interrupted in [false, true] {
+            let (_directory, repo) = initialized_product_repository();
+            let target = repo.join("partial-checkout");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("evidence"), b"owned").unwrap();
+            let db = Database::open_in_memory().await.unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let manager = test_runtime_manager(db.clone(), home.path());
+            db.create_conversation(
+                "legacy-conv",
+                "legacy",
+                repo.to_str().unwrap(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let lease = phoenix_time::utc_now() + chrono::Duration::minutes(5);
+            sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, generation, intent_json, accepted_at, created_at, updated_at, cleanup_worker_id, cleanup_token, cleanup_lease_until) VALUES ('legacy', 'legacy-conv', 'cancelling', 'validate_intent', 1, '{}', 't', 't', 't', 'worker', 'token', ?1)")
+                .bind(lease.to_rfc3339()).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES ('legacy-res', 'legacy', 1, ?1, ?2, 'cleanup_required', 't', 't')")
+                .bind(repo.to_str().unwrap()).bind(target.to_str().unwrap()).execute(db.pool()).await.unwrap();
+            let cleanup = crate::db::CreationCleanupJob {
+                job_id: "legacy".into(),
+                conversation_id: "legacy-conv".into(),
+                intent: phoenix_core::domain::db_schema::ConversationCreationIntent {
+                    access_plan: None,
+                    cwd: repo.to_string_lossy().into_owned(),
+                    model: None,
+                    effort: None,
+                    text: String::new(),
+                    expansion_preflighted: false,
+                    llm_text: None,
+                    skill_invocation: None,
+                    message_id: "message".into(),
+                    images: vec![],
+                    files: vec![],
+                    mode: None,
+                    base_branch: None,
+                    checkout_ref: None,
+                    seed_parent_id: None,
+                    seed_label: None,
+                    approved_task: None,
+                },
+                status: "cancelling".into(),
+                generation: 1,
+                worker_id: "worker".into(),
+                token: "token".into(),
+                lease_until: lease,
+                reservations: vec![crate::db::CreationResourceReservation {
+                    id: "legacy-res".into(),
+                    job_id: "legacy".into(),
+                    generation: 1,
+                    repository_identity: repo.to_string_lossy().into_owned(),
+                    resource_identity: target.to_string_lossy().into_owned(),
+                    status: "cleanup_required".into(),
+                }],
+            };
+            assert_eq!(
+                db.schedule_conversation_creation_cleanup_retry(&cleanup, phoenix_time::utc_now())
+                    .await
+                    .unwrap(),
+                crate::db::CreationCasOutcome::Applied
+            );
+            sqlx::query("UPDATE conversation_creation_jobs SET cleanup_worker_id = 'worker', cleanup_token = 'token', cleanup_lease_until = ?1 WHERE id = 'legacy'")
+                .bind(lease.to_rfc3339()).execute(db.pool()).await.unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let entered = std::sync::Mutex::new(Some(entered_tx));
+            let release = std::sync::Mutex::new(release_rx);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_hook = Arc::clone(&calls);
+            let hook = Arc::new(move || {
+                calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                entered.lock().unwrap().take().unwrap().send(()).unwrap();
+                release.lock().unwrap().recv().unwrap();
+                if interrupted {
+                    Err("simulated interrupted effect".into())
+                } else {
+                    Ok(())
+                }
+            });
+            let worker_manager = Arc::clone(&manager);
+            let worker_cleanup = cleanup.clone();
+            let worker = tokio::spawn(async move {
+                reconcile_creation_cleanup_with_hook(&worker_manager, &worker_cleanup, hook).await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(60), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                sqlx::query("INSERT INTO app_settings (key, value) VALUES ('unrelated', 'ok')")
+                    .execute(db.pool()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let conflict = ProductCreationIntent {
+                access_plan: None,
+                origin: phoenix_db::ProductCreationOrigin::UserApi,
+                cwd: target.to_string_lossy().into_owned(),
+                objective: "conflict".into(),
+                model: None,
+                effort: None,
+                llm_language: LlmLanguage::Caveman,
+                images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::default(),
+            };
+            assert!(db
+                .accept_product_creation("conflict", &conflict)
+                .await
+                .is_err());
+            sqlx::query("UPDATE conversation_creation_jobs SET cleanup_lease_until = '2000-01-01T00:00:00Z' WHERE id = 'legacy'").execute(db.pool()).await.unwrap();
+            assert!(db
+                .claim_next_conversation_creation_cleanup(
+                    "other",
+                    "other-token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(1)
+                )
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                db.schedule_conversation_creation_cleanup_retry(&cleanup, phoenix_time::utc_now())
+                    .await
+                    .unwrap(),
+                crate::db::CreationCasOutcome::ClaimLost
+            );
+            release_tx.send(()).unwrap();
+            let result = worker.await.unwrap();
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let row: (String, Option<String>, Option<String>) = sqlx::query_as("SELECT status, cleanup_effect_token, cleanup_effect_diagnostic FROM conversation_creation_resource_reservations WHERE id = 'legacy-res'").fetch_one(db.pool()).await.unwrap();
+            if interrupted {
+                assert!(result.is_err());
+                assert!(target.join("evidence").exists());
+                assert_eq!(row.0, "cleanup_required");
+                assert!(row.1.is_some() && row.2.is_some());
+                assert!(db
+                    .claim_next_conversation_creation_cleanup(
+                        "other",
+                        "again",
+                        phoenix_time::utc_now(),
+                        chrono::Duration::minutes(1)
+                    )
+                    .await
+                    .unwrap()
+                    .is_none());
+            } else {
+                result.unwrap();
+                assert!(!target.exists());
+                assert_eq!(row, ("released".to_string(), None, None));
+            }
+        }
     }
 
     fn product_repository_refs(repo: &Path) -> String {
