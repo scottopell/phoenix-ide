@@ -1042,7 +1042,11 @@ async fn publish_by_stable_id(
         )
         .await?
     } else {
-        publish_exchange_member(State(state), Path((project_id, request_id.clone()))).await?
+        Box::pin(publish_exchange_member(
+            State(state),
+            Path((project_id, request_id.clone())),
+        ))
+        .await?
     };
     completed.insert(request_id);
     Ok(result)
