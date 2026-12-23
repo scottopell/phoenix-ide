@@ -1753,6 +1753,33 @@ mod renewal {
         }
     }
 
+    async fn malformed_success_without_replacement_retires_the_predecessor(home: &Path) {
+        let run = RenewalFixture::start(home, true).await;
+        let fixture = &run.fixture;
+        let discovery = fixture.discover_with("initial").await;
+        run.expire().await;
+        run.arm_exchange(TokenExchange {
+            status: StatusCode::OK,
+            response: json!({"access_token": 42}),
+            hold: None,
+        });
+        for _ in 0..2 {
+            assert_error(
+                &fixture
+                    .call(&discovery, CALENDAR, &calendar_args(None))
+                    .await,
+                "reauth_required",
+                "not_sent",
+            );
+        }
+        let row = run.store.token(SLOT).await.unwrap().unwrap();
+        assert_eq!(row.grant_id, run.grant);
+        assert!(row.is_expired() && row.token.refresh_token.is_none());
+        assert_installed_predecessor_retired(&run).await;
+        run.assert_exchanges(1);
+        run.close().await;
+    }
+
     async fn refresh_failure_does_not_fall_back(home: &Path) {
         for (status, error, code) in [
             (StatusCode::BAD_REQUEST, "invalid_grant", "reauth_required"),
@@ -2628,6 +2655,7 @@ mod renewal {
             changed_scopes_and_legacy_refuse(home).await;
             malformed_returned_scopes_fail_closed(home).await;
             unusable_returned_bearer_preserves_rotation(home).await;
+            malformed_success_without_replacement_retires_the_predecessor(home).await;
             refresh_failure_does_not_fall_back(home).await;
             replacement_during_refresh_refuses(home).await;
             registration_change_during_exchange_refuses(home).await;

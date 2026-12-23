@@ -1847,7 +1847,13 @@ pub(super) async fn refresh_grant_with_policy(
 
 fn decode_broker_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str> {
     #[derive(serde::Deserialize)]
-    struct ScopeMember {
+    struct BearerMembers {
+        #[serde(rename = "access_token")]
+        _access: Option<serde::de::IgnoredAny>,
+        #[serde(rename = "token_type")]
+        _kind: Option<serde::de::IgnoredAny>,
+        #[serde(rename = "expires_in")]
+        _expiry: Option<serde::de::IgnoredAny>,
         #[serde(rename = "scope")]
         _scope: Option<serde::de::IgnoredAny>,
     }
@@ -1873,24 +1879,25 @@ fn decode_broker_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str>
                 .map(str::to_owned)
         })
         .transpose()?;
-    let bearer_type_valid = doc.get("token_type").is_none_or(|value| {
+    let unique_bearer_members = serde_json::from_slice::<BearerMembers>(body).is_ok();
+    let bearer_fields_valid = doc.get("token_type").is_none_or(|value| {
         value
             .as_str()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("bearer"))
-    });
+    }) && doc
+        .get("expires_in")
+        .is_none_or(|value| value.as_i64().is_some_and(|expiry| expiry > 0));
     let mut token = match decode_token_grant(body, TokenResponsePolicy::Ordinary) {
-        Ok(token) if bearer_type_valid => token,
-        Ok(_) | Err(_) => {
-            return Ok(TokenResponse {
-                access_token: String::new(),
-                refresh_token,
-                expires_at: now_unix(),
-                exact_scope_encoding: false,
-                scopes: None,
-            })
-        }
+        Ok(token) if bearer_fields_valid => token,
+        Ok(_) | Err(_) => TokenResponse {
+            access_token: String::new(),
+            refresh_token: refresh_token.clone(),
+            expires_at: now_unix(),
+            exact_scope_encoding: false,
+            scopes: None,
+        },
     };
-    token.exact_scope_encoding &= serde_json::from_slice::<ScopeMember>(body).is_ok()
+    token.exact_scope_encoding &= unique_bearer_members
         && token.scopes.as_ref().is_none_or(|scopes| {
             scopes
                 .iter()
@@ -1898,6 +1905,14 @@ fn decode_broker_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str>
                 .len()
                 == scopes.len()
         });
+    if !unique_bearer_members {
+        token.access_token.clear();
+    }
+    if refresh_token.is_none()
+        && (!usable_broker_bearer(&token.access_token) || !token.exact_scope_encoding)
+    {
+        return Err("malformed broker rotation has no verified replacement credential");
+    }
     Ok(token)
 }
 
@@ -1947,6 +1962,9 @@ mod tests {
         }
         for raw in [
             br#"{"access_token":"new","refresh_token":null}"#.as_slice(),
+            br#"{"access_token":7}"#,
+            br#"{"access_token":"new","scope":null}"#,
+            br#"{"access_token":"new","token_type":"DPoP"}"#,
             br#"{"refresh_token":"one","refresh_token":"two"}"#,
         ] {
             assert!(decode_broker_token_grant(raw).is_err());
