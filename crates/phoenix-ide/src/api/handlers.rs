@@ -122,6 +122,18 @@ const MAX_REMOTE_QUERY_REQUEST_BODY_BYTES: usize = 100 * 1024;
 
 const MCP_STATUS_PATH: &str = "/api/mcp/status";
 
+async fn peer_fallback_auth(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if request.uri().path().starts_with("/api/private/projects/") {
+        next.run(request).await
+    } else {
+        super::auth::peer_auth_middleware(State(state), request, next).await
+    }
+}
+
 /// Create the API router
 #[allow(clippy::too_many_lines)] // one flat route table
 pub fn create_router(state: AppState) -> Router {
@@ -888,10 +900,18 @@ pub(crate) fn create_router_with_inventory(
             )),
         );
     let (peer_router, peer_layer) = peer_router.into_parts();
-    let peer_router = peer_router.layer(middleware::from_fn_with_state(
-        state.clone(),
-        super::auth::peer_auth_middleware,
-    ));
+    let peer_router = peer_router
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            super::auth::peer_auth_middleware,
+        ))
+        .fallback({
+            use axum::handler::Handler as _;
+            (|| async { StatusCode::NOT_FOUND }).layer(middleware::from_fn_with_state(
+                state.clone(),
+                peer_fallback_auth,
+            ))
+        });
 
     let (router, owner_layer) = super::spa_routes::SPA_ROUTES
         .iter()
@@ -20184,6 +20204,115 @@ mod lifecycle_handler_tests {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "router authentication matrix")]
+    #[tokio::test]
+    async fn peer_and_owner_fallbacks_keep_their_auth_boundaries() {
+        let mut state = make_test_state().await;
+        state.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse(
+                "owner-password".to_string(),
+            )
+            .unwrap(),
+        );
+        let request = |method: &str, path: &str, bearer: Option<&str>| {
+            let mut builder = Request::builder().method(method).uri(path);
+            if let Some(token) = bearer {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        let disabled = create_router(state.clone())
+            .oneshot(request("POST", "/api/federation/peer/missing", None))
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::FORBIDDEN);
+        let disabled_share = create_router(state.clone())
+            .oneshot(request("GET", "/api/share/missing/unknown", None))
+            .await
+            .unwrap();
+        assert_eq!(disabled_share.status(), StatusCode::FORBIDDEN);
+
+        state
+            .runtime
+            .enable_federation(crate::api::federation::gate::test_federation());
+        let token = format!("phx_peer_{}", "a".repeat(43));
+        state
+            .db
+            .replace_federation_enrollment(
+                phoenix_core::domain::instance_identity::InstanceId::new(),
+                &"peer".parse().unwrap(),
+                &phoenix_core::domain::instance_identity::FederationCredentialVerifier::from_bearer(
+                    token.as_bytes(),
+                ),
+            )
+            .await
+            .unwrap();
+        let router = create_router(state);
+        for (method, path, credential, expected) in [
+            (
+                "POST",
+                "/api/private/projects/missing",
+                Some("owner-password"),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/api/private/projects/missing",
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "GET",
+                "/api/share/missing/unknown",
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "POST",
+                "/api/federation/peer/missing",
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "POST",
+                "/api/federation/peer/missing",
+                Some("phx_peer_invalid"),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "POST",
+                "/api/federation/peer/missing",
+                Some(token.as_str()),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "GET",
+                "/api/federation/peer/query-database",
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "GET",
+                "/api/federation/peer/query-database",
+                Some(token.as_str()),
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "POST",
+                "/api/federation/peer",
+                Some("owner-password"),
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(request(method, path, credential))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{method} {path}");
+        }
+    }
+
     #[tokio::test]
     async fn peer_query_database_requires_peer_auth_and_destination_identity() {
         use axum::body::to_bytes;
@@ -22607,5 +22736,8 @@ mod retired_disk_cleanup_tests {
 
 #[cfg(all(test, unix))]
 mod mcp_first_sign_in_browser;
+#[allow(dead_code, reason = "private router is not registered by default")]
+mod private_project_member;
+
 #[cfg(test)]
 mod project_blueprint_browser_fixture;

@@ -398,50 +398,13 @@ async fn archive(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct MemberInput {
-    request_id: String,
-    #[serde(default)]
-    workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace,
-    objective: Option<String>,
-}
+use super::private_project_member::{
+    archived_request_not_accepted, member_not_accepted, MemberInput,
+};
 
 type FixtureError = (StatusCode, Json<serde_json::Value>);
 fn fixture_error(status: StatusCode, message: &(impl ToString + ?Sized)) -> FixtureError {
     (status, Json(json!({"error": message.to_string()})))
-}
-
-fn member_not_accepted(status: StatusCode, message: &(impl ToString + ?Sized)) -> FixtureError {
-    (
-        status,
-        Json(json!({"error": message.to_string(), "notAccepted": true})),
-    )
-}
-
-async fn archived_request_not_accepted(
-    db: &phoenix_db::Database,
-    project_id: &str,
-    request_id: &str,
-) -> Result<bool, FixtureError> {
-    let mut tx = db
-        .pool()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let (archived, accepted): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM named_projects WHERE id = ?1 AND archived = 1), \
-         EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id = ?2)",
-    )
-    .bind(project_id)
-    .bind(request_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    tx.rollback()
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    Ok(archived && !accepted)
 }
 
 #[cfg(unix)]
@@ -464,46 +427,7 @@ async fn finish_qualification_check(
     }
 }
 
-async fn member_receipt(
-    state: &AppState,
-    request_id: &str,
-) -> Result<serde_json::Value, FixtureError> {
-    let product_id: String = sqlx::query_scalar(
-        "SELECT product_conversation_id FROM product_creation_jobs WHERE request_id = ?1",
-    )
-    .bind(request_id)
-    .fetch_optional(state.db.pool())
-    .await
-    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-    .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
-    let roots: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal")
-        .bind(request_id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let job = state
-        .db
-        .get_product_creation_job(request_id)
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
-    let workspace = job.intent.workspace;
-    let roots: Vec<_> = roots.into_iter().map(|(kind, location)| json!({"kind": if kind == "git_checkout" { if workspace == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout { "direct_git" } else { "managed_git" } } else { "shared_folder" }, "location": location})).collect();
-    let published_slug: Option<String> = sqlx::query_scalar(
-        "SELECT c.slug FROM product_creation_jobs j JOIN conversations c ON c.id = j.published_conversation_id JOIN valid_project_workspace_bindings b ON b.request_id = j.request_id WHERE j.request_id = ?1 AND j.status = 'published'",
-    )
-    .bind(request_id)
-    .fetch_optional(state.db.pool())
-    .await
-    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-    .flatten();
-    if let Some(slug) = published_slug {
-        Ok(
-            json!({"id": product_id, "requestId": request_id, "status": "published", "slug": slug, "workspace": workspace, "roots": roots}),
-        )
-    } else {
-        Ok(
-            json!({"id": product_id, "requestId": request_id, "status": "pending", "workspace": workspace, "roots": roots}),
-        )
-    }
-}
+use super::private_project_member::member_receipt;
 
 async fn list_members(
     State(state): State<AppState>,
@@ -1546,10 +1470,19 @@ async fn run_fixture_edit(
 
 #[cfg(unix)]
 #[derive(Clone, Default)]
-struct EditTasks {
-    handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    uncertain: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    edit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+pub(super) struct EditTasks {
+    pub(super) handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    pub(super) uncertain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drain_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) edit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(super) submit_gate: std::sync::Arc<std::sync::Mutex<Option<SubmitGate>>>,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub(super) struct SubmitGate {
+    pub(super) entered: std::sync::Arc<tokio::sync::Notify>,
+    pub(super) release: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(unix)]
@@ -1560,7 +1493,10 @@ impl EditTasks {
         for task in tasks {
             failed |= task.await.is_err();
         }
-        if failed || self.uncertain.load(std::sync::atomic::Ordering::SeqCst) {
+        if failed
+            || self.uncertain.load(std::sync::atomic::Ordering::SeqCst)
+            || self.drain_failed.load(std::sync::atomic::Ordering::SeqCst)
+        {
             Err("edit task failed or panicked; runtime quiescence uncertain")
         } else {
             Ok(())
@@ -1582,9 +1518,13 @@ async fn finish_edit_fixture(
             Err("fixture server shutdown timed out".to_string())
         }
     };
-    let tasks_result = match phoenix_time::timer::timeout(limit, tasks.join()).await {
-        Ok(result) => result.map_err(str::to_string),
-        Err(_) => Err("fixture edit task drain timed out".to_string()),
+    let tasks_result = if let Ok(result) = phoenix_time::timer::timeout(limit, tasks.join()).await {
+        result.map_err(str::to_string)
+    } else {
+        tasks
+            .drain_failed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Err("fixture edit task drain timed out".to_string())
     };
     match (server_result, tasks_result) {
         (Ok(()), Ok(())) => Ok(()),
@@ -1638,6 +1578,10 @@ async fn qualification_cleanup_bounds_failure_and_preserves_workspace() {
         .await
         .expect_err("stalled edit must fail cleanup");
     assert!(error.contains("edit task drain timed out"));
+    assert!(
+        tasks.join().await.is_err(),
+        "a timed-out drain cannot prove quiescence"
+    );
     drop(fixture);
     assert!(path.exists());
     std::fs::remove_dir_all(path).unwrap();
@@ -2122,6 +2066,7 @@ async fn edit_published_member_owned(
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn exchange_member_runtime_state(
     State(state): State<AppState>,
     Path(conversation_id): Path<String>,
@@ -2200,13 +2145,20 @@ async fn exchange_member_runtime_state(
         .await
         .is_some();
     #[cfg(unix)]
-    let private_manager_handle = state
+    let private_handle = state
         .runtime
         .private_project_test_handle(&conversation_id)
-        .await
-        .is_some();
+        .await;
+    #[cfg(unix)]
+    let private_manager_idle = private_handle.as_ref().is_some_and(|handle| {
+        handle.state_rx.borrow().phase == crate::state_machine::ConvState::Idle
+    });
+    #[cfg(unix)]
+    let private_manager_handle = private_handle.is_some();
     #[cfg(not(unix))]
     let private_manager_handle = false;
+    #[cfg(not(unix))]
+    let private_manager_idle = false;
     Ok(Json(json!({
         "messages": messages,
         "durableTurns": turns,
@@ -2216,6 +2168,7 @@ async fn exchange_member_runtime_state(
         "steeringExecutions": steering_executions,
         "activeRuntimeHandle": active_runtime_handle,
         "privateManagerHandle": private_manager_handle,
+        "privateManagerIdle": private_manager_idle,
     })))
 }
 
@@ -2441,6 +2394,8 @@ fn project_fixture_router(
 ) -> axum::Router {
     let production = super::create_router(state.clone());
     let test_routes = axum::Router::new();
+    #[cfg(unix)]
+    let test_routes = test_routes.merge(super::private_project_member::router());
     #[cfg(target_os = "linux")]
     let test_routes = test_routes.route(
         "/api/test/projects/blueprints/{id}/members/{request_id}/edit-shared",
@@ -3478,6 +3433,305 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn private_direct_handler_mac_exchange_and_reopen() {
+    use std::os::unix::fs::DirBuilderExt;
+    use tower::ServiceExt;
+
+    let mut temp = QualificationTemp {
+        dir: Some(tempfile::tempdir().unwrap()),
+        safe_to_remove: false,
+    };
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let checkout = root.join("checkout");
+    let shared = root.join("shared");
+    let parent = root.join("composition");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["init", "-q"])
+        .arg(&checkout)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(checkout.join("keep"), b"checkout").unwrap();
+    std::fs::write(shared.join("keep"), b"shared").unwrap();
+    let dbpath = root.join("private.db");
+    let db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
+    let project = uuid::Uuid::new_v4().to_string();
+    let request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(
+        &project,
+        "private",
+        &[
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: checkout.to_str().unwrap().into(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared.to_str().unwrap().into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let provider = std::sync::Arc::new(PrivateBrowserLlm::default());
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    let reversed_project = uuid::Uuid::new_v4().to_string();
+    let reversed_request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(
+        &reversed_project,
+        "reversed",
+        &[
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: shared.to_str().unwrap().into(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: checkout.to_str().unwrap().into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let tasks = EditTasks::default();
+    let reversed_app = super::private_project_member::router()
+        .layer(axum::Extension(tasks.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::auth::auth_middleware,
+        ))
+        .with_state(state.clone());
+    let reversed_body = json!({"requestId": reversed_request, "workspace": "use_this_checkout", "objective": "test"}).to_string();
+    let reversed_post = || {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/private/projects/{reversed_project}/members"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(reversed_body.clone()))
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let response = reversed_app.clone().oneshot(reversed_post()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("private direct roots must be checkout then directory"));
+        assert!(db
+            .get_product_creation_job(&reversed_request)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    drop(reversed_app);
+    tasks.join().await.unwrap();
+    let gate = SubmitGate {
+        entered: std::sync::Arc::new(tokio::sync::Notify::new()),
+        release: std::sync::Arc::new(tokio::sync::Notify::new()),
+    };
+    *tasks.submit_gate.lock().unwrap() = Some(gate.clone());
+    let app = super::private_project_member::router()
+        .layer(axum::Extension(tasks.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::auth::auth_middleware,
+        ))
+        .with_state(state.clone());
+    let path = format!("/api/private/projects/{project}/members");
+    let objective = "Project member: explain this saved workspace.";
+    let body =
+        json!({"requestId": request, "workspace": "use_this_checkout", "objective": objective})
+            .to_string();
+    let send = || {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap()
+    };
+    let request_task = tokio::spawn(app.clone().oneshot(send()));
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), gate.entered.notified())
+        .await
+        .expect("owned submission did not start");
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    assert!(tasks.uncertain.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(tasks.handles.lock().unwrap().len(), 1);
+    gate.release.notify_one();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(180), tasks.join())
+        .await
+        .expect("owned submission did not drain")
+        .expect("owned submission must settle after disconnect");
+    let job = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime_id = job.published_conversation_id.unwrap();
+    let handle = state
+        .runtime
+        .private_project_test_handle(&runtime_id)
+        .await
+        .unwrap();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(180), async {
+        loop {
+            let messages = db.get_messages(&runtime_id).await.unwrap();
+            if handle.state_rx.borrow().phase == crate::state_machine::ConvState::Idle
+                && messages.len() == 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("private exchange did not settle");
+    let messages = db.get_messages(&runtime_id).await.unwrap();
+    assert_eq!(messages[0].message_id, request);
+    assert!(
+        matches!(&messages[0].content, phoenix_core::domain::db_schema::MessageContent::User(user) if user.text == objective)
+    );
+    assert!(matches!(&messages[1].content,
+        phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+        if blocks.iter().any(|block| matches!(block, phoenix_core::domain::llm_types::ContentBlock::Text { text } if text == "I've analyzed the situation and here's what I found."))));
+    let exchange: Vec<_> = messages
+        .iter()
+        .map(|message| (message.message_id.clone(), message.content.clone()))
+        .collect();
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        *provider.objectives.lock().unwrap(),
+        vec![objective.to_string()]
+    );
+    let conflict_body = json!({"requestId": request, "workspace": "use_this_checkout", "objective": "different objective"}).to_string();
+    let conflict = axum::http::Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(conflict_body))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(conflict).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    tasks
+        .join()
+        .await
+        .expect("classified conflict must not retain custody");
+    assert_eq!(
+        app.clone().oneshot(send()).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    tasks.join().await.unwrap();
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let destination = db
+        .verify_published_project_workspace_for_qualification(&request)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&destination).join("0-direct/keep")).unwrap(),
+        b"checkout"
+    );
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&destination).join("1-shared/keep")).unwrap(),
+        b"shared"
+    );
+    state
+        .runtime
+        .evict_runtime(
+            &runtime_id,
+            crate::runtime::EvictionReason::SteeringReconciliation,
+        )
+        .await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        .await
+        .unwrap();
+    drop(handle);
+    tasks.join().await.unwrap();
+    drop(app);
+    let weak = std::sync::Arc::downgrade(&state.runtime);
+    drop(state);
+    db.pool().close().await;
+    drop(db);
+    assert!(weak.upgrade().is_none());
+    let db = phoenix_db::Database::open(dbpath.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
+    assert_eq!(
+        db.verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap(),
+        destination
+    );
+    let reopened_messages = db.get_messages(&runtime_id).await.unwrap();
+    let reopened_exchange: Vec<_> = reopened_messages
+        .iter()
+        .map(|message| (message.message_id.clone(), message.content.clone()))
+        .collect();
+    assert_eq!(reopened_exchange, exchange);
+    let reopened = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    let app = super::private_project_member::router()
+        .layer(axum::middleware::from_fn_with_state(
+            reopened.clone(),
+            crate::api::auth::auth_middleware,
+        ))
+        .with_state(reopened.clone());
+    assert_eq!(
+        app.oneshot(send()).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(db.get_messages(&runtime_id).await.unwrap().len(), 2);
+    if let Some(handle) = reopened
+        .runtime
+        .private_project_test_handle(&runtime_id)
+        .await
+    {
+        reopened
+            .runtime
+            .evict_runtime(
+                &runtime_id,
+                crate::runtime::EvictionReason::SteeringReconciliation,
+            )
+            .await;
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+            .await
+            .unwrap();
+    }
+    let weak = std::sync::Arc::downgrade(&reopened.runtime);
+    drop(reopened);
+    db.pool().close().await;
+    drop(db);
+    assert!(weak.upgrade().is_none());
+    temp.safe_to_remove = true;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -3910,13 +4164,57 @@ async fn project_blueprint_real_browser() {
         std::sync::Arc::new(PrivateBrowserLlm::default()),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
-    let mut ungated_state = state.clone();
-    ungated_state.password = None;
-    let (production_router, inventory) = super::create_router_with_inventory(ungated_state);
+    let (production_router, inventory) = super::create_router_with_inventory(state.clone());
     for path in inventory.owner_layer.iter().chain(&inventory.peer_layer) {
         assert!(!path.starts_with("/api/test/projects"));
+        assert!(!path.starts_with("/api/private/projects"));
         assert!(!(path.starts_with("/api/") && path.contains("{*")));
     }
+    let private_path = format!("/api/private/projects/{}/members", uuid::Uuid::new_v4());
+    let absent_private = production_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(&private_path)
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        crate::api::federation::gate::TEST_OWNER_PASSWORD
+                    ),
+                )
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(absent_private.status(), StatusCode::NOT_FOUND);
+    let anonymous_private = production_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(&private_path)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anonymous_private.status(), StatusCode::UNAUTHORIZED);
+    let unauthenticated_peer = production_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/federation/peer/query-database")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated_peer.status(), StatusCode::UNAUTHORIZED);
     let absent = production_router
         .oneshot(
             axum::http::Request::builder()
@@ -3952,6 +4250,30 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let private_request_id = uuid::Uuid::new_v4().to_string();
+    let private_url = format!("{base}{private_path}");
+    let private_body = json!({"requestId": private_request_id, "workspace": "use_this_checkout", "objective": "test"});
+    let anonymous = reqwest::Client::new()
+        .post(&private_url)
+        .json(&private_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let rejected_origin = reqwest::Client::new()
+        .post(&private_url)
+        .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+        .header("origin", "https://untrusted.example")
+        .json(&private_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected_origin.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(db
+        .get_product_creation_job(&private_request_id)
+        .await
+        .unwrap()
+        .is_none());
     let missing = reqwest::Client::new()
         .put(format!(
             "{base}/api/test/projects/blueprints/{}",
