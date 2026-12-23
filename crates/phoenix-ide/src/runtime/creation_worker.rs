@@ -3088,6 +3088,27 @@ mod temporary_creation_branch_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+fn create_non_utf8_fixture_dir(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    match std::fs::create_dir(path) {
+        Ok(()) => {
+            let actual = path.canonicalize().expect("canonicalize non-UTF-8 fixture");
+            assert_eq!(
+                actual.file_name().unwrap().as_bytes(),
+                path.file_name().unwrap().as_bytes()
+            );
+            true
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!("non-UTF-8 fixture unsupported on this filesystem: {error}");
+            false
+        }
+        Err(error) => panic!("create non-UTF-8 fixture {}: {error}", path.display()),
+    }
+}
+
 #[cfg(test)]
 mod product_creation_delivery_replay_tests {
     use super::*;
@@ -3580,7 +3601,9 @@ mod product_creation_delivery_replay_tests {
         let home = root
             .path()
             .join(std::ffi::OsString::from_vec(b"home-\xff".to_vec()));
-        std::fs::create_dir(&home).unwrap();
+        if !create_non_utf8_fixture_dir(&home) {
+            return;
+        }
         let error = external_managed_worktree_path(&home, &repo, "id").unwrap_err();
         assert!(error.contains("UTF-8"), "{error}");
         assert!(!home.join("Developer").exists());
@@ -3640,14 +3663,26 @@ mod product_creation_delivery_replay_tests {
         let db = Database::open_in_memory().await.unwrap();
         let home = tempfile::tempdir().unwrap();
         let manager = test_runtime_manager(db.clone(), home.path());
-        let claimed = accept_and_claim_product_at(&db, "trailing-space", &selected).await;
-        let _delivery_result = process_claimed_product_creation(&manager, &claimed).await;
+        let accepted = crate::conversation_cwd::normalize_product_creation_cwd_intent(
+            selected.to_str().unwrap(),
+            home.path(),
+        )
+        .unwrap();
+        let accepted_selected = Path::new(&accepted);
+        assert_eq!(accepted_selected, selected.canonicalize().unwrap());
+        assert_eq!(accepted_selected.file_name().unwrap(), "repo ");
+        let claimed = accept_and_claim_product_at(&db, "trailing-space", accepted_selected).await;
+        let delivery_result = process_claimed_product_creation(&manager, &claimed).await;
         let job = db
             .get_product_creation_job("trailing-space")
             .await
             .unwrap()
             .unwrap();
-        assert!(job.published_conversation_id.is_some());
+        assert!(
+            delivery_result.is_ok(),
+            "delivery={delivery_result:?}; job={job:?}"
+        );
+        assert!(job.published_conversation_id.is_some(), "job={job:?}");
         assert_eq!(
             job.pin_exact_checkout_oid.as_deref(),
             Some(expected_oid.as_str())
@@ -3670,7 +3705,22 @@ mod product_creation_delivery_replay_tests {
         let main = roots
             .path()
             .join(std::ffi::OsString::from_vec(b"main-\xff".to_vec()));
+        if !create_non_utf8_fixture_dir(&main) {
+            return;
+        }
+        assert_external_workspace_separate_git_dir(home.path(), roots.path(), &main).await;
+    }
+
+    #[tokio::test]
+    async fn external_workspace_accepts_utf8_main_with_separate_git_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let main = roots.path().join("main");
         std::fs::create_dir(&main).unwrap();
+        assert_external_workspace_separate_git_dir(home.path(), roots.path(), &main).await;
+    }
+
+    async fn assert_external_workspace_separate_git_dir(home: &Path, roots: &Path, main: &Path) {
         for args in [
             vec![
                 "init",
@@ -3689,11 +3739,11 @@ mod product_creation_delivery_replay_tests {
                 "base",
             ],
         ] {
-            crate::git_ops::run_git(&main, &args).unwrap();
+            crate::git_ops::run_git(main, &args).unwrap();
         }
-        let linked = roots.path().join("linked");
+        let linked = roots.join("linked");
         crate::git_ops::run_git(
-            &main,
+            main,
             &[
                 "worktree",
                 "add",
@@ -3703,18 +3753,23 @@ mod product_creation_delivery_replay_tests {
             ],
         )
         .unwrap();
-        assert!(external_managed_worktree_path(home.path(), &linked, "id").is_ok());
+        assert!(external_managed_worktree_path(home, &linked, "id").is_ok());
         let db = Database::open_in_memory().await.unwrap();
-        let manager = test_runtime_manager(db.clone(), home.path());
-        let claimed = accept_and_claim_product_at(&db, "non-utf8-main", &linked).await;
-        let _delivery_result = process_claimed_product_creation(&manager, &claimed).await;
-        assert!(db
-            .get_product_creation_job("non-utf8-main")
+        let manager = test_runtime_manager(db.clone(), home);
+        let accepted_linked = linked.canonicalize().unwrap();
+        let claimed =
+            accept_and_claim_product_at(&db, "separate-git-dir-main", &accepted_linked).await;
+        let delivery_result = process_claimed_product_creation(&manager, &claimed).await;
+        let job = db
+            .get_product_creation_job("separate-git-dir-main")
             .await
             .unwrap()
-            .unwrap()
-            .published_conversation_id
-            .is_some());
+            .unwrap();
+        assert!(
+            delivery_result.is_ok(),
+            "delivery={delivery_result:?}; job={job:?}"
+        );
+        assert!(job.published_conversation_id.is_some(), "job={job:?}");
     }
 
     #[tokio::test]
@@ -5962,7 +6017,9 @@ mod product_creation_path_classification_tests {
         let repo = root
             .path()
             .join(std::ffi::OsString::from_vec(b"repository-\xff".to_vec()));
-        std::fs::create_dir(&repo).unwrap();
+        if !create_non_utf8_fixture_dir(&repo) {
+            return;
+        }
         crate::git_ops::run_git(&repo, &["init"]).unwrap();
         assert!(discover_product_repository(&repo)
             .unwrap_err()
