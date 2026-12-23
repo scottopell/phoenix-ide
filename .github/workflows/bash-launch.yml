@@ -61,6 +61,7 @@ jobs:
           cargo nextest --config-file "$RUNNER_TEMP/nextest.toml" run \
             -p phoenix-core -p phoenix-db -p phoenix-tools -p phoenix_ide --lib -j 1 --success-output final -E '
               (package(phoenix-db) and (test(product_creation::product_creation_tests::product_creation_source_pin_is_atomic_and_claim_fenced)
+                or test(product_creation::product_creation_tests::migration_227_preserves_interrupted_pin_and_published_conversation)
                 or test(product_creation::workspace_preparation::tests::extended_acl_is_rejected)
                 or test(product_creation::workspace_preparation::tests::external_parent_admission_and_revalidation_fail_closed)
                 or test(product_creation::workspace_preparation::mac_fixture_authority::controlled_apfs_external_parent_revalidates_and_rejects_substitution)
@@ -72,6 +73,7 @@ jobs:
                 or test(bash::handle::native_retirement::tests)))
               or (package(phoenix_ide) and (test(api::handlers::project_blueprint_browser_fixture::unowned_project_member_publishes_exchange_and_reopens)
                 or test(api::handlers::project_blueprint_browser_fixture::private_direct_handler_mac_exchange_and_reopen)
+                or test(runtime::creation_worker::product_creation_delivery_replay_tests::cleanup_fences_stale_claim_and_missing_source_without_releasing_owned_worktree)
                 or test(browser_retirement)
                 or test(coordinator_bash_executes_owned_home_with_zero_ordinary_conversations)
                 or test(real_bash_wait_zero_and_normal_bounds_preserve_child_without_replay)

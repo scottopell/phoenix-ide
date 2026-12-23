@@ -10912,6 +10912,98 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn migration_227_preserves_interrupted_pin_and_published_conversation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy.db");
+        let path = path.to_str().unwrap();
+        let db = Database::open_prefix_for_test(path, 226).await.unwrap();
+        let delivery = staged_delivery(&db, "legacy-published").await;
+        let product_id = delivery.job.product_conversation_id.clone();
+        let fingerprint = "product-create:legacy-published".to_string();
+        db.append_product_creation_steering_entry(
+            &delivery,
+            &delivery_entry(&delivery),
+            &fingerprint,
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .complete_product_creation_delivery(
+                &delivery.job.request_id,
+                &delivery.claim,
+                &SteeringAcceptanceFingerprint::Exact(fingerprint),
+                &delivery.job.intent.live_intent().unwrap(),
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .resolve_ordinary_product_conversation(product_id.as_str())
+            .await
+            .is_ok());
+
+        db.accept_product_creation("legacy-interrupted", &intent("/repo/old", "interrupted"))
+            .await
+            .unwrap();
+        let claimed = db
+            .claim_product_creation(
+                "legacy-interrupted",
+                "worker",
+                "token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE product_creation_jobs SET pin_exact_checkout_oid = 'abc123', pin_logical_base = 'main', pin_freshness = 'fresh' WHERE request_id = 'legacy-interrupted'")
+            .execute(db.pool()).await.unwrap();
+        assert!(db
+            .reserve_product_creation_resource(
+                "legacy-reservation",
+                "legacy-interrupted",
+                &claimed.claim,
+                "/repo/old",
+                "/worktree/old",
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap());
+        db.pool().close().await;
+        drop(db);
+
+        let db = Database::open(path).await.unwrap();
+        let job = db
+            .get_product_creation_job("legacy-interrupted")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.pin_exact_checkout_oid.as_deref(), Some("abc123"));
+        assert_eq!(job.pin_logical_base.as_deref(), Some("main"));
+        assert!(db
+            .product_creation_source_identity("legacy-interrupted")
+            .await
+            .unwrap()
+            .is_none());
+        let reservations = db
+            .get_product_creation_resource_reservations("legacy-interrupted")
+            .await
+            .unwrap();
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(reservations[0].resource_identity, "/worktree/old");
+        assert_ne!(reservations[0].status, "released");
+        assert!(db
+            .resolve_ordinary_product_conversation(product_id.as_str())
+            .await
+            .is_ok());
+        assert!(db
+            .read_ordinary_product_conversation_snapshot(product_id.as_str(), None, 10)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn product_creation_source_pin_is_atomic_and_claim_fenced() {
         let db = Database::open_in_memory().await.unwrap();
         db.accept_product_creation("source-pin", &intent("/repo/a", "pin"))
