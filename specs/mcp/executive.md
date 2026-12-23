@@ -143,6 +143,18 @@ cancel or if the replacement fails before saving, but the provider can revoke,
 rotate, or supersede the old authorization or session during sign-in. Phoenix
 cannot restore provider-revoked access.
 
+If the provider returns an error before issuing a code, the callback page shows
+what it can safely tell you: sign-in was refused, the permissions or app settings
+were rejected, browser interaction is required, or the provider reported a
+service problem. An unrecognized code stays generic. No code exchange or local
+grant replacement ran. Report the displayed message, not the callback URL.
+
+An ordinary 401-driven connection can restore or refresh its saved login after
+you add `oauth = true` to the same native slot. Reconnect can contact the provider;
+refresh preserves the grant ID but cannot add missing authorization-code exchange
+details. Use **Sign in again** only when the owner inspection says reauthorization
+is required. If it returns a grant to review, use that existing grant instead.
+
 Phoenix tests the new login privately, then saves it with a **new grant ID**.
 Once the connection is ready, ordinary chats use the new login. If the callback
 reports **Authorization saved; connection not ready**, use **Reload

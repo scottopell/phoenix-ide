@@ -58,6 +58,8 @@ struct Provider {
     challenge_only: AtomicBool,
     unauthenticated_probes: AtomicUsize,
     exchanges: AtomicUsize,
+    refreshes: AtomicUsize,
+    reject_old_initialize: AtomicBool,
     posts: AtomicUsize,
     calls: Mutex<Vec<(String, String)>>,
     hold_initialize: AtomicBool,
@@ -91,6 +93,8 @@ async fn synthetic_provider(
         deletions: AtomicUsize::new(0),
         reuse_old_session: AtomicBool::new(false),
         exchanges: AtomicUsize::new(0),
+        refreshes: AtomicUsize::new(0),
+        reject_old_initialize: AtomicBool::new(false),
         posts: AtomicUsize::new(0),
         calls: Mutex::default(),
         hold_initialize: AtomicBool::new(false),
@@ -126,6 +130,10 @@ async fn synthetic_provider(
                 }
             }),
         )
+        .route("/refresh-resource", get({
+            let metadata = json!({"resource": provider.endpoint, "authorization_servers": [provider.issuer]});
+            move || std::future::ready(Json(metadata.clone()))
+        }))
         .route(
             "/challenge-resource",
             get(move || std::future::ready(Json(resource_metadata.clone()))),
@@ -198,6 +206,16 @@ async fn authorize(
 
 async fn token(State(provider): State<Arc<Provider>>, Form(form): Form<Params>) -> Response {
     assert_eq!(form["client_id"], CLIENT);
+    if form["grant_type"] == "refresh_token" {
+        assert_eq!(form["refresh_token"], "synthetic-legacy-refresh");
+        assert_eq!(form["resource"], provider.endpoint);
+        assert!(!form.contains_key("scope"));
+        provider.refreshes.fetch_add(1, Ordering::Relaxed);
+        return Json(
+            json!({"access_token": OLD_ACCESS, "token_type": "Bearer", "expires_in": 3600}),
+        )
+        .into_response();
+    }
     assert_eq!(form["grant_type"], "authorization_code");
     assert!(!form["code_verifier"].is_empty());
     provider.exchanges.fetch_add(1, Ordering::Relaxed);
@@ -264,6 +282,20 @@ async fn mcp(
         }
     };
     provider.posts.fetch_add(1, Ordering::Relaxed);
+    if bearer == OLD_ACCESS
+        && message["method"] == "initialize"
+        && provider.reject_old_initialize.swap(false, Ordering::SeqCst)
+    {
+        let base = provider.issuer.strip_suffix("/issuer").unwrap();
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                header::WWW_AUTHENTICATE,
+                format!("Bearer resource_metadata=\"{base}/refresh-resource\""),
+            )],
+        )
+            .into_response();
+    }
     if bearer == OLD_ACCESS && provider.old_revoked.load(Ordering::SeqCst) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -292,7 +324,7 @@ async fn mcp(
     if message["method"] == "initialize" {
         let id = if bearer == NEW_ACCESS && provider.reuse_old_session.swap(false, Ordering::SeqCst)
         {
-            "fixture-session-1".into()
+            provider.calls.lock().unwrap().last().unwrap().1.clone()
         } else {
             format!("fixture-session-{}", sessions.len() + 1)
         };
@@ -442,17 +474,16 @@ async fn run_callback(app: &Router, path: &str) -> Response {
     send(app, Request::get(path).body(Body::empty()).unwrap()).await
 }
 
-fn configure_trusted_slot(home: &Path, manager: &McpClientManager, endpoint: &str) {
+fn write_slot(home: &Path, endpoint: &str, explicit_oauth: bool) {
     let native = home.join("phoenix-ide/config.toml");
     std::fs::create_dir_all(native.parent().unwrap()).unwrap();
-    std::fs::write(
-        &native,
-        format!(
-            "version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{endpoint}'\n\
-         timeoutSeconds = 20\noauth = {{clientId = '{CLIENT}'}}\n"
-        ),
-    )
-    .unwrap();
+    let oauth = if explicit_oauth { "oauth = true\n" } else { "" };
+    std::fs::write(native, format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{endpoint}'\ntimeoutSeconds = 20\n{oauth}")).unwrap();
+}
+
+fn configure_trusted_slot(home: &Path, manager: &McpClientManager, endpoint: &str) {
+    let native = home.join("phoenix-ide/config.toml");
+    write_slot(home, endpoint, true);
     let trust = PathTrust::anchored(home, vec![home.metadata().unwrap().uid()]);
     manager.set_native_oauth_config_reader(Arc::new(move || {
         let dir = trust.resolve_dir(native.parent()?).ok()?;
@@ -603,11 +634,47 @@ async fn journey(home: &Path, interrupt: bool) {
         })
         .await
         .unwrap();
-    let old_row = saved_grant(&db).await;
     let app = create_router(state);
     let cookie = owner_session(&app).await;
-    json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
-    manager.wait_for_servers_settled().await;
+    if !interrupt {
+        // A historical row has no exchange provenance; a new ordinary callback would populate it.
+        write_slot(home, &provider.endpoint, false);
+        json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
+        manager.wait_for_servers_settled().await;
+        let status = json_body(settings(&app, &cookie, "GET", INSPECT).await).await;
+        assert_eq!(
+            status,
+            json!({"status":"not_eligible", "reason":"native_oauth_grant_unavailable"})
+        );
+        assert!(manager
+            .bind_native_oauth(SLOT, &provider.endpoint, legacy)
+            .await
+            .is_none());
+        assert_eq!(
+            settings(&app, &cookie, "POST", START).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_broker_grant(&db, legacy, &provider.scope).await;
+        ordinary_call(&provider, &manager, OLD_ACCESS).await;
+
+        write_slot(home, &provider.endpoint, true);
+        provider.reject_old_initialize.store(true, Ordering::SeqCst);
+        json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
+        manager.wait_for_servers_settled().await;
+        assert_eq!(provider.refreshes.load(Ordering::Relaxed), 1);
+        assert_eq!(provider.consents.load(Ordering::Relaxed), 0);
+    } else {
+        json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
+        manager.wait_for_servers_settled().await;
+    }
+    let old_row = saved_grant(&db).await;
+    assert_eq!(old_row.grant_id, legacy);
+    assert!(old_row.token.refresh_target.is_none());
+    assert_eq!(old_row.token.scopes, provider.scope);
+    assert!(manager
+        .bind_native_oauth(SLOT, &provider.endpoint, legacy)
+        .await
+        .is_none());
     expect_ready(&app, &cookie, ReadyState::Eligible).await;
     assert_eq!(
         json_body(settings(&app, &cookie, "GET", INSPECT).await).await,
@@ -654,6 +721,74 @@ async fn journey(home: &Path, interrupt: bool) {
                 .to_string()
         }
     };
+    if !interrupt {
+        for (error, expected_message) in [
+            ("access_denied", "Check that you used the intended account"),
+            (
+                "invalid_scope",
+                "The provider rejected the requested permissions",
+            ),
+            ("unauthorized_client", "check its OAuth client registration"),
+            ("invalid_request", "check the app’s sign-in settings"),
+            (
+                "consent_required",
+                "requires sign-in or consent in its browser tab",
+            ),
+            ("temporarily_unavailable", "Check the provider’s status"),
+            (
+                "<synthetic-private-error>",
+                "The authorization server denied sign-in or reported an error",
+            ),
+        ] {
+            let callback = callback_for("deny").await;
+            let mut url = reqwest::Url::parse(&format!("{base}{callback}")).unwrap();
+            let nonce = url
+                .query_pairs()
+                .find(|(key, _)| key == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            url.query_pairs_mut()
+                .clear()
+                .append_pair("state", &nonce)
+                .append_pair("iss", &provider.issuer)
+                .append_pair("error", error)
+                .append_pair("error_description", PRIVATE_TOKEN_ERROR)
+                .append_pair(
+                    "error_uri",
+                    "https://provider.example.invalid/private-diagnostic",
+                );
+            let path = url.as_str().strip_prefix(&base).unwrap();
+            if error == "invalid_scope" {
+                let bad = path.replace(&nonce, "unmatched-fixture-nonce");
+                let response = run_callback(&app, &bad).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+                assert!(String::from_utf8_lossy(&body).contains("state mismatch"));
+                assert!(!String::from_utf8_lossy(&body).contains(expected_message));
+                assert!(
+                    !json_body(settings(&app, &cookie, "GET", "/api/mcp/status").await).await[0]
+                        ["ready_reauthorization_attempt_id"]
+                        .is_null()
+                );
+            }
+            let response = run_callback(&app, path).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(body.contains(expected_message), "{body}");
+            assert!(!body.contains(PRIVATE_TOKEN_ERROR));
+            assert!(!body.contains("private-diagnostic"));
+            assert!(!body.contains("synthetic-private-error"));
+            assert!(!body.contains(&nonce));
+            assert_eq!(provider.exchanges.load(Ordering::Relaxed), 0);
+            assert!(saved_grant(&db).await == old_row);
+            expect_ready(&app, &cookie, ReadyState::Eligible).await;
+        }
+        provider.consents.store(0, Ordering::Relaxed);
+    }
     if interrupt {
         provider.hold_old_call.store(true, Ordering::SeqCst);
         let caller = Arc::clone(&manager);
