@@ -6939,7 +6939,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         Path(project.clone()),
         Json(MemberInput {
             request_id: request.clone(),
-            workspace: ProductCreationWorkspace::default(),
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
             objective: None,
         }),
     )

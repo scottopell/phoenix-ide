@@ -2117,6 +2117,7 @@ async fn stage_private_worker_project(
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
     use crate::db::ProductCreationProvisioningStage as Stage;
+    use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole, WorkScopeId};
     let db = manager.db();
     let job = &claimed.job;
     let request = &job.request_id;
@@ -2142,14 +2143,8 @@ async fn stage_private_worker_project(
             .map_err(|error| error.to_string())?;
         let owner = format!("project:{request}:0");
         let effect = format!("project-effect:{request}:0");
-        let resource = phoenix_db::ProjectCreationEffectResource::ManagedWorktree {
-            destination: &checkout,
-            repository: &repository,
-            ownership_token: &owner,
-            exact_checkout_oid: &oid,
-        };
         if !db
-            .admit_project_creation_effect(request, 0, &claimed.claim, &effect, &resource)
+            .admit_project_creation_effect(request, 0, &claimed.claim, &effect)
             .await
             .map_err(|error| error.to_string())?
         {
