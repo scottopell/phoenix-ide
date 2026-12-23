@@ -48,6 +48,34 @@ pub(crate) fn target_contains_reference(target: &Path, reference: &Path) -> Resu
     Ok(reference.starts_with(target))
 }
 
+fn reservation_contains_reference(target: &Path, reference: &Path) -> Result<bool, String> {
+    let target = match resolved_path(target) {
+        Ok(path) => path,
+        Err(error) => {
+            let Some(parent) = target.parent() else {
+                return Err(error);
+            };
+            let Some(name) = target.file_name() else {
+                return Err(error);
+            };
+            let parent = resolved_path(parent)?;
+            let candidate = parent.join(name);
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    match std::fs::canonicalize(&candidate) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => candidate,
+                        _ => return Err(error),
+                    }
+                }
+                Ok(metadata) if metadata.is_file() => candidate,
+                _ => return Err(error),
+            }
+        }
+    };
+    let reference = resolved_path(reference)?;
+    Ok(reference.starts_with(target))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ReservationSnapshot {
     reservations: Vec<(String, String, String, i64, String, i64)>,
@@ -87,14 +115,14 @@ impl ReservationSnapshot {
                 continue;
             }
             for input in inputs {
-                if target_contains_reference(Path::new(target), input)? {
+                if reservation_contains_reference(Path::new(target), input)? {
                     return Ok(true);
                 }
             }
         }
         for (_, _, _, target, _, _) in &self.legacy_reservations {
             for input in inputs {
-                if target_contains_reference(Path::new(target), input)? {
+                if reservation_contains_reference(Path::new(target), input)? {
                     return Ok(true);
                 }
             }
@@ -221,6 +249,22 @@ mod tests {
         assert!(target_contains_reference(&target, &target.join("nested")).unwrap());
         assert!(!target_contains_reference(&target, &root.path().join("checkout-other")).unwrap());
         assert!(!target_contains_reference(&target, root.path()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn damaged_leaf_does_not_block_unrelated_references() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("checkout");
+        let sibling = root.path().join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(&target, "replacement").unwrap();
+        assert!(!reservation_contains_reference(&target, &sibling).unwrap());
+        assert!(reservation_contains_reference(&target, &target).is_err());
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), &target).unwrap();
+        assert!(!reservation_contains_reference(&target, &sibling).unwrap());
+        assert!(reservation_contains_reference(&target, &target).is_err());
     }
 
     #[cfg(unix)]

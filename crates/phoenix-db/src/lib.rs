@@ -6581,12 +6581,13 @@ impl Database {
                             ELSE updated_at
                         END AS deadline
                  FROM conversation_creation_jobs
-                 WHERE status IN ('cancelling', 'deletion_pending')
+                 WHERE (status IN ('cancelling', 'deletion_pending')
                     OR (status = 'failed' AND EXISTS (
                         SELECT 1 FROM conversation_creation_resource_reservations r
                         WHERE r.job_id = conversation_creation_jobs.id
                           AND r.status != 'released'
-                    ))
+                    )))
+                   AND NOT EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions a WHERE a.job_id = conversation_creation_jobs.id)
              )",
         )
         .fetch_one(&self.pool)
@@ -6860,6 +6861,7 @@ impl Database {
              FROM conversation_creation_jobs
              WHERE updated_at <= ?1
                AND (cleanup_lease_until IS NULL OR cleanup_lease_until <= ?1)
+               AND NOT EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions a WHERE a.job_id = conversation_creation_jobs.id)
                AND (
                    status IN ('cancelling', 'deletion_pending')
                    OR (status = 'failed' AND EXISTS (
@@ -6882,6 +6884,7 @@ impl Database {
              SET cleanup_worker_id = ?1, cleanup_token = ?2,
                  cleanup_lease_until = ?3
              WHERE id = ?4 AND generation = ?5
+               AND NOT EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions a WHERE a.job_id = conversation_creation_jobs.id)
                AND (cleanup_lease_until IS NULL OR cleanup_lease_until <= ?6)",
         )
         .bind(worker_id)

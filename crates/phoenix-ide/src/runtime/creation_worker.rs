@@ -2419,39 +2419,34 @@ async fn reconcile_creation_cleanup(
                 Err((message, _)) => return Err(message),
             };
             let runtime = tokio::runtime::Handle::current();
-            let Some(guard) = runtime
-                .block_on(db.guard_legacy_creation_cleanup(
+            let effect = uuid::Uuid::new_v4().to_string();
+            if !runtime
+                .block_on(db.admit_legacy_creation_cleanup(
                     &cleanup_for_blocking,
                     &reservation_id,
+                    &repo,
                     &resource,
+                    &effect,
                 ))
                 .map_err(|error| error.to_string())?
-            else {
+            {
                 return Ok(false);
-            };
+            }
             remove_owned_worktree_for_cleanup(&repo, Path::new(&resource))?;
             if let Some(branch) = temporary_creation_branch(&cleanup_for_blocking) {
                 delete_temporary_creation_branch(&repo, &branch)?;
             }
             runtime
-                .block_on(guard.rollback())
-                .map_err(|error| error.to_string())?;
-            Ok(true)
+                .block_on(db.settle_legacy_creation_cleanup(
+                    &cleanup_for_blocking,
+                    &reservation_id,
+                    &effect,
+                ))
+                .map_err(|error| error.to_string())
         })
         .await
         .map_err(|error| error.to_string())??;
         if !removed {
-            continue;
-        }
-        let _admitted = manager.acquire_local_authority_pass().map_err(|()| {
-            "creation resource release rejected after fatal local authority closure".to_string()
-        })?;
-        let outcome = manager
-            .db()
-            .release_creation_resource(cleanup, &reservation.id, phoenix_time::utc_now())
-            .await
-            .map_err(|error| error.to_string())?;
-        if matches!(outcome, crate::db::CreationCasOutcome::ClaimLost) {
             return Ok(());
         }
     }
@@ -8613,6 +8608,21 @@ fn delete_temporary_creation_branch(repo_root: &str, branch: &str) -> Result<(),
 }
 
 fn remove_owned_worktree_for_cleanup(repo_root: &str, path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "Cleanup target is not an owned directory: {}",
+                path.display()
+            ));
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "Cannot inspect cleanup target {}: {error}",
+                path.display()
+            ));
+        }
+        _ => {}
+    }
     if !path.exists() {
         return Ok(());
     }

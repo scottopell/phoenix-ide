@@ -1236,6 +1236,27 @@ const MIGRATIONS: &[Migration] = &[
         name: "product_creation_custody_epoch",
         sql: include_str!("migrations/product_creation_custody_epoch.sql"),
     },
+    Migration {
+        version: 231,
+        name: "legacy_creation_cleanup_admission",
+        sql: r"CREATE TABLE legacy_creation_cleanup_admissions (
+            reservation_id TEXT PRIMARY KEY REFERENCES conversation_creation_resource_reservations(id) ON DELETE RESTRICT,
+            job_id TEXT NOT NULL REFERENCES conversation_creation_jobs(id) ON DELETE RESTRICT,
+            generation INTEGER NOT NULL,
+            worker_id TEXT NOT NULL,
+            claim_token TEXT NOT NULL,
+            effect_token TEXT NOT NULL UNIQUE,
+            diagnostic TEXT NOT NULL DEFAULT 'Cleanup effect admitted; if interrupted or failed, inspect ownership and effect outcome before manual recovery',
+            repository_identity TEXT NOT NULL,
+            resource_identity TEXT NOT NULL
+        );
+        CREATE TRIGGER legacy_cleanup_job_fence BEFORE UPDATE OF status, generation ON conversation_creation_jobs
+        WHEN EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions WHERE job_id = OLD.id)
+        BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;
+        CREATE TRIGGER legacy_cleanup_reservation_fence BEFORE UPDATE ON conversation_creation_resource_reservations
+        WHEN EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions WHERE reservation_id = OLD.id)
+        BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17825,6 +17846,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (231, "legacy_creation_cleanup_admission"),
         (230, "product_creation_custody_epoch"),
         (229, "product_creation_cleanup_evidence"),
         (228, "product_creation_worktree_identity"),

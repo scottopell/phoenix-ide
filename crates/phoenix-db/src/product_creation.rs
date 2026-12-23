@@ -1337,7 +1337,7 @@ impl Database {
         resolve: F,
     ) -> DbResult<ProductCreationAcceptOutcome>
     where
-        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+        F: FnMut(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
     {
         match self
             .accept_product_creation_resolved_classified(
@@ -1361,7 +1361,7 @@ impl Database {
         resolve: F,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
     where
-        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+        F: FnMut(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
     {
         self.accept_product_creation_authorized(
             request_id,
@@ -1380,7 +1380,7 @@ impl Database {
         resolve: F,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
     where
-        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+        F: FnMut(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
     {
         self.accept_product_creation_authorized(
             request_id,
@@ -1749,11 +1749,11 @@ impl Database {
         request_id: &str,
         current_gc_transcript_id: Option<&str>,
         authority: Option<&FederationConversationAuthority>,
-        resolve: F,
+        mut resolve: F,
         commit: ProductCreationCommit,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
     where
-        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+        F: FnMut(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
     {
         use crate::workflow::LocalAuthorityResult;
         macro_rules! established_try {
@@ -1931,11 +1931,13 @@ impl Database {
                     authority,
                 )
             );
+            let candidate =
+                rollback_try!(tx, resolve(ProductCreationResolution::Existing(&existing)));
             if tx.rollback().await.is_err() {
                 return LocalAuthorityResult::DurableFactUnclassified;
             }
             return LocalAuthorityResult::DurableFactEstablished(Ok(
-                if existing.intent.matches_retry(&intent) {
+                if existing.intent.matches_retry(&candidate) {
                     ProductCreationAcceptOutcome::Replayed(existing)
                 } else {
                     ProductCreationAcceptOutcome::Conflict
@@ -2005,11 +2007,15 @@ impl Database {
                     authority,
                 )
             );
+            let candidate = rollback_try!(
+                race_tx,
+                resolve(ProductCreationResolution::Existing(&existing))
+            );
             if race_tx.rollback().await.is_err() {
                 return LocalAuthorityResult::DurableFactUnclassified;
             }
             return LocalAuthorityResult::DurableFactEstablished(Ok(
-                if existing.intent.matches_retry(&intent) {
+                if existing.intent.matches_retry(&candidate) {
                     ProductCreationAcceptOutcome::Replayed(existing)
                 } else {
                     ProductCreationAcceptOutcome::Conflict
@@ -4158,12 +4164,14 @@ impl Database {
         Ok(result.rows_affected() == 1)
     }
 
-    pub async fn guard_legacy_creation_cleanup<'a>(
-        &'a self,
+    pub async fn admit_legacy_creation_cleanup(
+        &self,
         cleanup: &crate::CreationCleanupJob,
         reservation_id: &str,
+        repository: &str,
         resource: &str,
-    ) -> DbResult<Option<sqlx::Transaction<'a, sqlx::Sqlite>>> {
+        effect_token: &str,
+    ) -> DbResult<bool> {
         let (mut tx, referenced) = input_custody::reference_preflight(&self.pool, |references| {
             references.conflicts("", std::path::Path::new(resource))
         })
@@ -4175,16 +4183,53 @@ impl Database {
         }
         let generation = i64::try_from(cleanup.generation)
             .map_err(|_| DbError::Serialization("invalid cleanup generation".into()))?;
-        let owned: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM conversation_creation_resource_reservations r JOIN conversation_creation_jobs j ON j.id = r.job_id WHERE r.id = ?1 AND r.job_id = ?2 AND r.generation = ?3 AND r.resource_identity = ?4 AND r.status = 'cleanup_required' AND j.generation = ?3 AND j.status = ?5 AND j.cleanup_worker_id = ?6 AND j.cleanup_token = ?7 AND j.cleanup_lease_until > ?8)"
+        let inserted = sqlx::query(
+            "INSERT INTO legacy_creation_cleanup_admissions (reservation_id, job_id, generation, worker_id, claim_token, effect_token, repository_identity, resource_identity)
+             SELECT r.id, r.job_id, r.generation, ?6, ?7, ?9, r.repository_identity, r.resource_identity
+             FROM conversation_creation_resource_reservations r JOIN conversation_creation_jobs j ON j.id = r.job_id
+             WHERE r.id = ?1 AND r.job_id = ?2 AND r.generation = ?3 AND r.resource_identity = ?4
+               AND r.status = 'cleanup_required' AND r.repository_identity = ?10 AND j.generation = ?3 AND j.status = ?5
+               AND j.cleanup_worker_id = ?6 AND j.cleanup_token = ?7 AND j.cleanup_lease_until > ?8
+               AND NOT EXISTS (SELECT 1 FROM legacy_creation_cleanup_admissions a WHERE a.job_id = r.job_id OR a.resource_identity = r.resource_identity)"
         ).bind(reservation_id).bind(&cleanup.job_id).bind(generation).bind(resource)
             .bind(&cleanup.status).bind(&cleanup.worker_id).bind(&cleanup.token)
-            .bind(phoenix_time::utc_now().to_rfc3339()).fetch_one(&mut *tx).await?;
-        if owned {
-            Ok(Some(tx))
-        } else {
-            Ok(None)
+            .bind(phoenix_time::utc_now().to_rfc3339()).bind(effect_token).bind(repository).execute(&mut *tx).await?;
+        let admitted = inserted.rows_affected() == 1;
+        tx.commit().await?;
+        Ok(admitted)
+    }
+
+    pub async fn settle_legacy_creation_cleanup(
+        &self,
+        cleanup: &crate::CreationCleanupJob,
+        reservation_id: &str,
+        effect_token: &str,
+    ) -> DbResult<bool> {
+        let generation = i64::try_from(cleanup.generation)
+            .map_err(|_| DbError::Serialization("invalid cleanup generation".into()))?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let removed = sqlx::query(
+            "DELETE FROM legacy_creation_cleanup_admissions WHERE reservation_id = ?1 AND job_id = ?2
+             AND generation = ?3 AND worker_id = ?4 AND claim_token = ?5 AND effect_token = ?6
+             AND EXISTS (SELECT 1 FROM conversation_creation_resource_reservations r WHERE r.id = ?1
+               AND r.job_id = ?2 AND r.generation = ?3 AND r.status = 'cleanup_required'
+               AND r.repository_identity = legacy_creation_cleanup_admissions.repository_identity
+               AND r.resource_identity = legacy_creation_cleanup_admissions.resource_identity)"
+        ).bind(reservation_id).bind(&cleanup.job_id).bind(generation).bind(&cleanup.worker_id)
+            .bind(&cleanup.token).bind(effect_token).execute(&mut *tx).await?;
+        if removed.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
         }
+        let released = sqlx::query("UPDATE conversation_creation_resource_reservations SET status = 'released', updated_at = ?1 WHERE id = ?2 AND job_id = ?3 AND generation = ?4 AND status = 'cleanup_required'")
+            .bind(phoenix_time::utc_now().to_rfc3339()).bind(reservation_id).bind(&cleanup.job_id)
+            .bind(generation).execute(&mut *tx).await?;
+        if released.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn admit_product_creation_cleanup_effect(
@@ -4809,7 +4854,7 @@ mod product_creation_tests {
                 &request_id,
                 None,
                 Some(&authority),
-                |_| Ok(candidate),
+                |_| Ok(candidate.clone()),
                 ProductCreationCommit::LoseAcknowledgement,
             )
             .await;
@@ -4909,7 +4954,7 @@ mod product_creation_tests {
             source_call.tool_use_id = "retry-tool".into();
         }
         let ProductCreationAcceptOutcome::Replayed(replayed) = db
-            .accept_product_creation_as_federation(&authority, &request, |_| Ok(changed))
+            .accept_product_creation_as_federation(&authority, &request, |_| Ok(changed.clone()))
             .await
             .established()
             .expect("creation outcome classified")
@@ -4946,7 +4991,7 @@ mod product_creation_tests {
             assert!(
                 matches!(
                     db.accept_product_creation_as_federation(&authority, &request, |_| Ok(
-                        changed_owner
+                        changed_owner.clone()
                     ))
                     .await
                     .established()
@@ -4960,11 +5005,13 @@ mod product_creation_tests {
         let mut changed_intent = native.clone();
         changed_intent.objective = "different objective".into();
         assert!(matches!(
-            db.accept_product_creation_as_federation(&authority, &request, |_| Ok(changed_intent))
-                .await
-                .established()
-                .expect("creation outcome classified")
-                .unwrap(),
+            db.accept_product_creation_as_federation(&authority, &request, |_| Ok(
+                changed_intent.clone()
+            ))
+            .await
+            .established()
+            .expect("creation outcome classified")
+            .unwrap(),
             ProductCreationAcceptOutcome::Conflict
         ));
         assert!(db
@@ -5053,8 +5100,10 @@ mod product_creation_tests {
             },
         };
         assert!(matches!(
-            db.accept_product_creation_resolved("wrong-instance", Some(&gc.id), |_| Ok(local))
-                .await,
+            db.accept_product_creation_resolved("wrong-instance", Some(&gc.id), |_| Ok(
+                local.clone()
+            ))
+            .await,
             Err(DbError::CurrentCoordinatorRequired)
         ));
     }
@@ -7991,6 +8040,57 @@ mod product_creation_tests {
         assert_eq!(project_rows, 0);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_winner_resolves_omitted_choice_and_rejects_explicit_conflict() {
+        for explicit in [false, true] {
+            let db = std::sync::Arc::new(Database::open_in_memory().await.unwrap());
+            let root = tempfile::tempdir().unwrap();
+            let cwd = root.path().to_str().unwrap().to_string();
+            let winner_db = db.clone();
+            let winner_cwd = cwd.clone();
+            let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let winner = tokio::spawn(async move {
+                start_rx.await.unwrap();
+                let mut winning = intent(&winner_cwd, "winner");
+                winning.llm_language = phoenix_core::llm_language::LlmLanguage::Caveman;
+                winner_db
+                    .accept_product_creation("race-choice", &winning)
+                    .await
+                    .unwrap();
+                done_tx.send(()).unwrap();
+            });
+            let mut start = Some(start_tx);
+            let result = db
+                .accept_product_creation_resolved("race-choice", None, |resolution| {
+                    let language = match resolution {
+                        ProductCreationResolution::New { llm_language } => {
+                            start.take().unwrap().send(()).unwrap();
+                            done_rx.recv().unwrap();
+                            llm_language
+                        }
+                        ProductCreationResolution::Existing(existing) if !explicit => {
+                            existing.intent.llm_language
+                        }
+                        ProductCreationResolution::Existing(_) => {
+                            phoenix_core::llm_language::LlmLanguage::PhoenixNative
+                        }
+                    };
+                    let mut candidate = intent(&cwd, "winner");
+                    candidate.llm_language = language;
+                    Ok(candidate)
+                })
+                .await
+                .unwrap();
+            winner.await.unwrap();
+            if explicit {
+                assert!(matches!(result, ProductCreationAcceptOutcome::Conflict));
+            } else {
+                assert!(matches!(result, ProductCreationAcceptOutcome::Replayed(_)));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn legacy_cleanup_reservation_blocks_new_input_and_checks_old_reference() {
         let db = Database::open_in_memory().await.unwrap();
@@ -8039,7 +8139,7 @@ mod product_creation_tests {
             reservations: vec![],
         };
         assert!(db
-            .guard_legacy_creation_cleanup(&cleanup, "legacy-res", target)
+            .admit_legacy_creation_cleanup(&cleanup, "legacy-res", "/tmp", target, "effect")
             .await
             .is_err());
         assert!(db
@@ -8055,17 +8155,22 @@ mod product_creation_tests {
             .execute(db.pool()).await.unwrap();
         let mut stale = cleanup.clone();
         stale.token = "old-token".into();
+        assert!(!db
+            .admit_legacy_creation_cleanup(&stale, "legacy-res", "/tmp", target, "effect")
+            .await
+            .unwrap());
         assert!(db
-            .guard_legacy_creation_cleanup(&stale, "legacy-res", target)
+            .admit_legacy_creation_cleanup(&cleanup, "legacy-res", "/tmp", target, "effect")
             .await
-            .unwrap()
-            .is_none());
-        let guard = db
-            .guard_legacy_creation_cleanup(&cleanup, "legacy-res", target)
+            .unwrap());
+        sqlx::query("INSERT INTO app_settings (key, value) VALUES ('cleanup-progress', 'ok')")
+            .execute(db.pool())
             .await
-            .unwrap()
-            .expect("current claim");
-        guard.rollback().await.unwrap();
+            .unwrap();
+        assert!(db
+            .accept_product_creation("blocked-during-effect", &intent(target, "new"))
+            .await
+            .is_err());
         sqlx::query(
             "UPDATE conversation_creation_jobs SET cleanup_lease_until = ?1 WHERE id = 'legacy'",
         )
@@ -8074,10 +8179,35 @@ mod product_creation_tests {
         .await
         .unwrap();
         assert!(db
-            .guard_legacy_creation_cleanup(&cleanup, "legacy-res", target)
+            .claim_next_conversation_creation_cleanup(
+                "replacement",
+                "replacement-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(1)
+            )
             .await
             .unwrap()
             .is_none());
+        assert!(!db
+            .admit_legacy_creation_cleanup(&cleanup, "legacy-res", "/tmp", target, "other-effect")
+            .await
+            .unwrap());
+        assert!(!db
+            .settle_legacy_creation_cleanup(&stale, "legacy-res", "effect")
+            .await
+            .unwrap());
+        assert!(!db
+            .settle_legacy_creation_cleanup(&cleanup, "legacy-res", "wrong-effect")
+            .await
+            .unwrap());
+        assert!(db
+            .settle_legacy_creation_cleanup(&cleanup, "legacy-res", "effect")
+            .await
+            .unwrap());
+        assert!(!db
+            .settle_legacy_creation_cleanup(&cleanup, "legacy-res", "effect")
+            .await
+            .unwrap());
     }
 
     async fn assert_project_direct_retry_conflicts(db: &Database, direct: &ProductCreationIntent) {
@@ -9661,7 +9791,7 @@ mod product_creation_tests {
                     db.accept_product_creation_resolved(
                         "internal-origin",
                         Some(&coordinator.id),
-                        |_| { Ok(changed_owner) }
+                        |_| { Ok(changed_owner.clone()) }
                     )
                     .await
                     .unwrap(),
@@ -11301,7 +11431,7 @@ mod product_creation_tests {
             ("federated-delivery", "delivery"),
         ] {
             let value = federated_intent(suffix);
-            db.accept_product_creation_as_federation(&authority, request_id, |_| Ok(value))
+            db.accept_product_creation_as_federation(&authority, request_id, |_| Ok(value.clone()))
                 .await
                 .established()
                 .expect("creation outcome classified")
@@ -11449,7 +11579,7 @@ mod product_creation_tests {
                 },
             };
             db.accept_product_creation_as_federation(&authority, &remote_request, |_| {
-                Ok(remote_intent)
+                Ok(remote_intent.clone())
             })
             .await
             .established()
