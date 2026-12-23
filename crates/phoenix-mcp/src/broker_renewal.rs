@@ -10,7 +10,10 @@ use super::{
 use phoenix_time::timer::{sleep_until, Instant};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -186,7 +189,8 @@ impl McpClientManager {
             saved,
             registration: verified.registration.clone(),
         };
-        let guard = self.broker_exchange_guard(&verified, &original, deadline, stop.clone());
+        let (guard, admission_expired) =
+            self.broker_exchange_guard(&verified, &original, deadline, stop.clone());
         let retained = self
             .oauth
             .unpersisted_refresh_tokens
@@ -234,8 +238,11 @@ impl McpClientManager {
                         broker: None,
                     }
                 }
+                Err(RefreshFailure::Permanent(_)) if admission_expired.load(Ordering::Relaxed) => {
+                    return Err(Deadline);
+                }
                 Err(RefreshFailure::Transient(..) | RefreshFailure::Permanent(_)) => {
-                    return Err(Unavailable)
+                    return Err(Unavailable);
                 }
             };
             rotation.broker = Some(original.clone());
@@ -259,19 +266,22 @@ impl McpClientManager {
         saved: &BrokerRefreshPredecessor,
         deadline: Arc<Mutex<Instant>>,
         stop: CancellationToken,
-    ) -> NativeDispatchGuard {
+    ) -> (NativeDispatchGuard, Arc<AtomicBool>) {
         let manager = Arc::clone(self);
         let approved = Arc::new(verified.clone());
         let expected = Arc::new(saved.clone());
-        NativeDispatchGuard {
+        let admission_expired = Arc::new(AtomicBool::new(false));
+        let guard_expiry = admission_expired.clone();
+        let guard = NativeDispatchGuard {
             grant: verified.pin.grant_id,
             verify: Arc::new(move || {
-                let (manager, approved, expected, stop, deadline) = (
+                let (manager, approved, expected, stop, deadline, expired) = (
                     manager.clone(),
                     approved.clone(),
                     expected.clone(),
                     stop.clone(),
                     deadline.clone(),
+                    guard_expiry.clone(),
                 );
                 Box::pin(async move {
                     let current = match manager
@@ -282,10 +292,7 @@ impl McpClientManager {
                         Err(Unavailable) => return Err(NativeEligibilityStoreUnavailable),
                         Err(Denied | ReauthRequired | Deadline) => return Ok(false),
                     };
-                    if current != expected.saved
-                        || stop.is_cancelled()
-                        || Instant::now() >= *deadline.lock().unwrap()
-                    {
+                    if current != expected.saved || stop.is_cancelled() {
                         return Ok(false);
                     }
                     let current = manager
@@ -296,13 +303,15 @@ impl McpClientManager {
                         .broker_predecessor_scope_text(&approved.pin)
                         .await
                         .map_err(|_| NativeEligibilityStoreUnavailable)?;
-                    Ok(current
-                        && scopes == expected.scope_text
-                        && !stop.is_cancelled()
-                        && Instant::now() < *deadline.lock().unwrap())
+                    if Instant::now() >= *deadline.lock().unwrap() {
+                        expired.store(true, Ordering::Relaxed);
+                        return Ok(false);
+                    }
+                    Ok(current && scopes == expected.scope_text && !stop.is_cancelled())
                 })
             }),
-        }
+        };
+        (guard, admission_expired)
     }
 
     async fn publish_broker_renewal(
