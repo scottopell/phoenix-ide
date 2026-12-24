@@ -865,6 +865,10 @@ use crate::tools::ToolContext;
 /// Executor for tools
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
+    fn permits_self_goal_tools(&self) -> bool {
+        true
+    }
+
     fn foreground_execution(&self, _name: &str) -> crate::tools::ForegroundExecution {
         crate::tools::ForegroundExecution::Serial
     }
@@ -3929,6 +3933,14 @@ impl ToolRegistryExecutor {
 
 #[async_trait]
 impl ToolExecutor for ToolRegistryExecutor {
+    fn permits_self_goal_tools(&self) -> bool {
+        #[cfg(unix)]
+        if matches!(&self.policy, ToolExecutionPolicy::PrivateProject(_)) {
+            return false;
+        }
+        true
+    }
+
     fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.foreground_execution(name),
