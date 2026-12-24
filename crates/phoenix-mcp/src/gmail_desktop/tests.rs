@@ -1266,6 +1266,154 @@ async fn ember_gmail_desktop_pin_lists_and_calls_only_current_synthetic_grant() 
     );
 }
 
+#[tokio::test]
+async fn ready_desktop_replacement_keeps_the_guard_and_retires_the_old_ember_pin() {
+    exercise_ready_desktop_replacement(false).await;
+}
+
+#[tokio::test]
+async fn ready_desktop_replacement_refuses_a_changed_sidecar_before_dispatch() {
+    exercise_ready_desktop_replacement(true).await;
+}
+
+async fn exercise_ready_desktop_replacement(remove_sidecar: bool) {
+    let (_dir, config_path, _) = fixture();
+    let callback = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = callback.local_addr().unwrap().port();
+    std::fs::write(
+        &config_path,
+        CONFIG_TEXT.replace(":43123/", &format!(":{port}/")),
+    )
+    .unwrap();
+    let manager = Arc::new(McpClientManager::new());
+    manager.set_oauth_redirect_base("http://127.0.0.1:8031".into());
+    manager.set_gmail_desktop_config_path(config_path.clone());
+    manager.set_native_oauth_config_reader(Arc::new({
+        let path = config_path.clone();
+        move || {
+            McpClientManager::parse_native_mcp_config(&std::fs::read_to_string(&path).ok()?, &path)
+                .ok()
+        }
+    }));
+    let config = manager
+        .read_trusted_native_config()
+        .unwrap()
+        .remove("gmail")
+        .unwrap();
+    let GmailDesktopMode::Bound(binding) = crate::gmail_desktop_mode(&config) else {
+        panic!("synthetic Desktop credential was not bound");
+    };
+    let store = manager.oauth.store();
+    let predecessor = store
+        .replace_token(&OAuthTokenWrite {
+            expires_at: i64::MAX,
+            ..token(binding)
+        })
+        .await
+        .unwrap();
+    let (provider, stop, requests) = fake_desktop_mcp_provider().await;
+    let sidecar = config_path.with_file_name("gmail-desktop-client.json");
+    crate::http::DESKTOP_TEST_RESOURCE
+        .scope(provider, async {
+            let server = McpClientManager::connect_one(
+                "gmail",
+                &config,
+                Arc::clone(&manager.pending_oauth_urls),
+                Arc::clone(&manager.oauth),
+                OAuthHandshakeAction::Refresh,
+                None,
+            )
+            .await
+            .expect("synthetic predecessor connects");
+            manager.servers.write().await.insert(
+                "gmail".into(),
+                SupervisorHandle::connected_from_source(server, true),
+            );
+            let pin = manager
+                .bind_ember_native_oauth("gmail", RESOURCE, predecessor)
+                .await
+                .unwrap();
+            assert!(manager
+                .begin_ready_reauthorization("gmail", None)
+                .await
+                .is_err());
+            let (origin, discovery) = fake_discovery().await;
+            drop(callback);
+            let start = crate::oauth::GMAIL_DESKTOP_TEST_DISCOVERY_ORIGIN
+                .scope(
+                    origin,
+                    manager.begin_ready_reauthorization("gmail", Some(predecessor)),
+                )
+                .await
+                .expect("exact predecessor permits consent");
+            await_discovery(discovery).await;
+            assert!(manager.bound_tool_definitions(&pin).await.is_ok());
+            let state = reqwest::Url::parse(&start.authorization_url)
+                .unwrap()
+                .query_pairs()
+                .find(|(key, _)| key == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            let (endpoint, request) = fake_endpoint(token_reply(), {
+                let sidecar = sidecar.clone();
+                move || {
+                    if remove_sidecar {
+                        std::fs::remove_file(sidecar).unwrap();
+                    }
+                }
+            })
+            .await;
+            let completed = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+                .scope(
+                    endpoint,
+                    manager.complete_oauth_authorization_with_grant(
+                        &state,
+                        "fixture-code",
+                        Some(ISSUER),
+                    ),
+                )
+                .await;
+            assert!(await_request(request)
+                .await
+                .contains("grant_type=authorization_code"));
+            let saved = store.token("gmail").await.unwrap().unwrap();
+            if remove_sidecar {
+                assert!(completed.is_err());
+                assert_eq!(saved.grant_id, predecessor);
+                return;
+            }
+            let completed = completed.unwrap();
+            assert_eq!(completed.native_grant_id, Some(saved.grant_id));
+            assert_ne!(saved.grant_id, predecessor);
+            assert_eq!(saved.token.gmail_desktop_binding, Some(binding));
+            assert!(saved.token.refresh_token.as_deref() == Some("new-refresh"));
+            assert!(manager.bound_tool_definitions(&pin).await.is_err());
+            let installed = manager
+                .bind_ember_native_oauth("gmail", RESOURCE, saved.grant_id)
+                .await
+                .unwrap();
+            assert!(manager.bound_tool_definitions(&installed).await.is_ok());
+            let servers = manager.servers.read().await;
+            let SupervisorState::Ready(server) = servers["gmail"].snapshot().state else {
+                panic!("validated replacement was not installed");
+            };
+            let bearer = server.oauth_bearer.read().unwrap().clone().unwrap();
+            assert!(bearer.can_dispatch());
+            std::fs::remove_file(&sidecar).unwrap();
+            assert!(!bearer.can_dispatch());
+        })
+        .await;
+    stop.send(()).unwrap();
+    let requests = await_http(requests).await;
+    assert_eq!(
+        requests
+            .iter()
+            .any(|wire| has_authorization_header(wire, "Bearer new-access")),
+        !remove_sidecar
+    );
+}
+
 fn has_authorization_header(wire: &str, expected: &str) -> bool {
     let (headers, _) = wire.split_once("\r\n\r\n").unwrap_or((wire, ""));
     headers.lines().any(|line| {

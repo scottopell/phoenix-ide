@@ -139,19 +139,21 @@ pub trait OAuthStore: Send + Sync {
         self.native_grant_candidate(server_name, resource).await
     }
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
-    /// Identify an exact legacy row for owner replacement only, regardless of expiry.
-    async fn legacy_replacement_grant(
+    /// Identify the exact row for owner replacement only, regardless of expiry.
+    async fn ready_replacement_grant(
         &self,
         _server_name: &str,
         _resource: &str,
+        _refresh_bound: bool,
     ) -> Result<Option<McpOAuthGrantId>, String> {
         Ok(None)
     }
 
-    async fn replace_legacy_token(
+    async fn replace_ready_token(
         &self,
         _predecessor: McpOAuthGrantId,
         _expected_scopes: &[String],
+        _expected_target: Option<&McpOAuthRefreshTarget>,
         _registration: &OAuthRegistrationRecord,
         _replacement: McpOAuthGrantId,
         _token: &OAuthTokenWrite,
@@ -357,10 +359,11 @@ impl OAuthStore for MemoryOAuthStore {
         Ok(grant_id)
     }
 
-    async fn legacy_replacement_grant(
+    async fn ready_replacement_grant(
         &self,
         server_name: &str,
         resource: &str,
+        refresh_bound: bool,
     ) -> Result<Option<McpOAuthGrantId>, String> {
         let removals = self.removals.lock().unwrap();
         let tokens = self.tokens.lock().unwrap();
@@ -370,33 +373,40 @@ impl OAuthStore for MemoryOAuthStore {
                 !removals.contains(server_name)
                     && record.token.resource == resource
                     && record.token.gmail_desktop_binding.is_none()
-                    && record.token.refresh_target.is_none()
+                    && record.token.refresh_target.is_some() == refresh_bound
             })
             .map(|record| record.grant_id))
     }
 
-    async fn replace_legacy_token(
+    async fn replace_ready_token(
         &self,
         predecessor: McpOAuthGrantId,
         expected_scopes: &[String],
+        expected_target: Option<&McpOAuthRefreshTarget>,
         registration: &OAuthRegistrationRecord,
         replacement: McpOAuthGrantId,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String> {
         let shared = self.registrations.lock().unwrap();
         let loopback = self.loopback.lock().unwrap();
-        let registration_current = match token.loopback_registration_id {
-            None => shared.get(&registration.auth_server) == Some(registration),
-            Some(id) => loopback
-                .values()
-                .any(|row| row.id == id && row.credentials == *registration),
-        };
+        let registration_current = token.gmail_desktop_binding.is_some()
+            || match token.loopback_registration_id {
+                None => shared.get(&registration.auth_server) == Some(registration),
+                Some(id) => loopback
+                    .values()
+                    .any(|row| row.id == id && row.credentials == *registration),
+            };
         let removals = self.removals.lock().unwrap();
         let mut tokens = self.tokens.lock().unwrap();
         let Some(old) = tokens.get_mut(&token.server_name) else {
             return Ok(false);
         };
+        let Some(target) = &token.refresh_target else {
+            return Ok(false);
+        };
         if !registration_current
+            || target.issuer != registration.auth_server
+            || target.client_id != registration.client_id
             || removals.contains(&token.server_name)
             || predecessor == replacement
             || old.grant_id != predecessor
@@ -408,10 +418,14 @@ impl OAuthStore for MemoryOAuthStore {
                 .scopes
                 .iter()
                 .all(|scope| expected_scopes.contains(scope))
-            || old.token.refresh_target.is_some()
-            || token.refresh_target.is_none()
-            || old.token.gmail_desktop_binding.is_some()
-            || token.gmail_desktop_binding.is_some()
+            || old.token.refresh_target.as_ref() != expected_target
+            || expected_target.is_some_and(|expected| {
+                token.refresh_target.as_ref() != Some(expected)
+                    || token.refresh_token.as_ref().is_none_or(String::is_empty)
+            })
+            || old.token.gmail_desktop_binding != token.gmail_desktop_binding
+            || (token.gmail_desktop_binding.is_some()
+                && (expected_target.is_none() || token.loopback_registration_id.is_some()))
             || old.token.scopes != expected_scopes
             || expected_scopes.is_empty()
         {

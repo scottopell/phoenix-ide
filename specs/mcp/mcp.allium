@@ -202,7 +202,7 @@ surface McpControl {
             when not srv.enabled
         OperatorCompletedAuthorization(srv, code)
             when srv.state = unauthorized and srv.oauth_phase = awaiting_user
-        OwnerStartsReadyReauthorization(srv)
+        OwnerStartsReadyReauthorization(srv, confirmed_predecessor)
             when can_reauthorize(srv)
 }
 
@@ -270,8 +270,9 @@ rule ServerDiscovered {
         -- An initial grant without a refresh token needs explicit sign-in after
         -- expiry; omission during refresh retains the prior refresh token.
         -- A stored nonsecret grant binding includes current slot config and
-        -- sidecar revision. Gmail Desktop grants are excluded from broker and
-        -- ready legacy OAuth replacement. Ember's generic exact reference may
+        -- sidecar revision. Gmail Desktop grants are excluded from the broker.
+        -- Explicit ready replacement preserves the file binding and scope set.
+        -- Ember's generic exact reference may
         -- pin only the exact Gmail messages/labels readonly scope set (REQ-CEXT-010).
         -- The opt-in itself does not qualify or activate tools.
 }
@@ -904,10 +905,11 @@ rule InsufficientScopeStepUp {
 ------------------------------------------------------------
 
 rule StartReadyReauthorization {
-    when: OwnerStartsReadyReauthorization(srv)
+    when: OwnerStartsReadyReauthorization(srv, confirmed_predecessor)
 
     requires: can_reauthorize(srv)
     requires: ready_consent_prepared(srv)
+    requires: owner_confirmed_ready_predecessor(srv, confirmed_predecessor)
 
     ensures: ReadyReauthorization.created(
         server: srv,
@@ -926,8 +928,11 @@ rule StartReadyReauthorization {
         -- removed, absent or mismatched predecessors do not qualify.
         -- Reuse native consent, PKCE, nonce, issuer and loopback handling.
         -- Return the URL in the
-        -- requesting owner's no-store response. Owner status shows only
-        -- the non-secret ID of the pending ready attempt, never its link.
+        -- requesting owner's no-store response. Status never shows the link.
+        -- Only a credential-verified direct local owner sees the bound grant
+        -- selector in no-store status. Before sending it back for that exact
+        -- slot, Settings warns about replacing the ordinary login, unverified
+        -- account identity, provider revocation and nontransfer of approvals.
         -- Settings confirms the receipt with a status read started after the
         -- start response and discards the link when fresh status no longer
         -- matches. A pending receipt without a link gives wait/original-tab
@@ -1365,16 +1370,21 @@ invariant OneReadyReauthorizationPerSlot {
 --   Enabled and Ready in a trusted native-user HTTP OAuth slot; no other
 --   pending authorization. The live installed bearer and saved grant pass the
 --   same source, resource and matching-grant checks as owner grant inspection.
---   The saved grant has no exchange target and a valid nonempty scope set
---   covering configured requirements. This is an advisory, read-only projection.
+--   The saved grant has a valid nonempty scope set covering configured
+--   requirements. A bound predecessor must be installed and usable. This is
+--   an advisory, read-only projection.
+-- owner_confirmed_ready_predecessor(srv, confirmed_predecessor): Bool
+--   For a bound grant, credential-verified direct local ingress and explicit
+--   confirmation of that exact grant ID; for legacy, the bodyless owner action.
 -- ready_owner_key(srv): String
 --   The current exact source, configuration, supervisor incarnation and epoch.
 -- ready_consent_prepared(srv): Bool
 --   Consent and its callback are set up for that exact eligible owner and grant.
 -- current_ready_reauthorization(attempt): Bool
 --   The attempt still owns the pending flow, its owner key is unchanged, and
---   its enabled Ready slot still serves the same eligible saved legacy grant
---   and scope set. Invalidation cannot be undone by an old completion.
+--   its enabled Ready slot still owns the same eligible saved grant, scope
+--   set, exchange target and source binding. Invalidation cannot be undone
+--   by an old completion.
 -- ready_callback_valid(attempt, code): Bool
 --   The existing callback protections accept this intent's nonce and issuer.
 -- ready_replacement_prepared(attempt, code): Bool
@@ -1383,6 +1393,9 @@ invariant OneReadyReauthorizationPerSlot {
 --   scope set is valid, nonempty, no wider than the explicit request and covers
 --   configured scopes. Omitted scope means the explicit request. Scope tokens
 --   use OAuth syntax, not broker limits; a comma remains part of the token.
+--   Replacement never inherits either old credential. A bound predecessor
+--   requires a new refresh credential for the exact same exchange target;
+--   a Desktop candidate retains its protected-file dispatch guard.
 -- ready_replacement_scopes(attempt, code): List<String>
 -- ready_candidate_tools(attempt): List<String>
 -- ready_candidate_session_id(attempt): String?
@@ -1598,8 +1611,9 @@ invariant GmailDesktopGrantStaysBoundToOptedInNativeConfig {
     -- REQ-MCP-023. Eligibility is per native slot and exact opt-in. A stored
     -- nonsecret binding must match the current config and sidecar file revision
     -- observed for the attempt. This states no detection guarantee while the
-    -- Phoenix process is stopped. Such grants are ineligible for broker and
-    -- ready legacy OAuth replacement. Ember may reference one only through its
+    -- Phoenix process is stopped. Such grants are ineligible for the broker.
+    -- Explicit replacement uses the same bound native OAuth path.
+    -- Ember may reference one only through its
     -- normal exact grant pin and only with the exact Gmail readonly scope set.
     -- The option alone does not qualify or activate any live tool. Removing the
     -- source takes effect through ordinary MCP reconciliation; removing the

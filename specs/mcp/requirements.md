@@ -855,12 +855,26 @@ qualify for this path. Retained expired grants SHALL NOT be sent on reconnect,
 influence ordinary startup challenge scopes, or become eligible for native
 references or broker dispatch because of retention.
 
+The system SHALL also offer replacement for an eligible ready grant with a
+recorded exchange target. In this case the exact predecessor must be installed,
+usable, and not rejected or suspended. The attempt SHALL preserve the exact
+exchange target and source binding and require a fresh refresh credential.
+Neither the predecessor's access token nor its refresh token SHALL be inherited.
+Gmail Desktop replacement SHALL use the same protected-file checks and exact
+scope set as REQ-MCP-023, including through validation, save and dispatch.
+
 Ordinary owner status SHALL expose `can_reauthorize: true` when available and
 `reauthorization_login_expired: true` if that eligible saved login is expired.
 `ready_reauthorization_attempt_id` SHALL be present only while the current ready
 slot has a pending attempt, differ from the OAuth state, and authorize no action.
 Status SHALL NOT expose the consent URL or the legacy grant ID.
 `native_oauth_grant_unavailable` SHALL NOT itself be treated as eligibility.
+
+Only a credential-verified direct local owner SHALL see the eligible bound
+`replacement_predecessor` in a no-store status response and initiate that
+replacement, with `{"replace_predecessor":"…"}` naming that exact saved grant
+in a JSON POST for its exact slot. A bodyless request SHALL NOT initiate a
+bound replacement. Status never confers dispatch authority.
 
 Only the owner's explicit `POST /api/mcp/servers/{name}/reauthorize` for the
 exact slot SHALL start this flow, under the existing owner authentication and
@@ -873,8 +887,11 @@ working login. When a provider advertises multiple issuers, the ready flow
 SHALL skip cached registrations that do not match the configured client and
 redirect. The conditional write SHALL reject a superseded client registration.
 Status, reload, ordinary calls and grant inspection SHALL NOT start this flow. Settings SHALL present
-**Sign in again** on the eligible row and warn before consent: use the intended
-account; Phoenix cannot verify that it is the same account. The provider may
+**Sign in again** on the eligible row. Before the owner prepares a replacement
+link, Settings SHALL state that this replaces the login used by ordinary
+conversations, Phoenix cannot compare provider accounts, the owner must choose
+the intended account, and existing grant-pinned approvals do not follow.
+The provider may
 independently revoke, rotate or supersede the old authorization or session
 before Phoenix saves a replacement, even if consent is canceled. Phoenix cannot
 restore provider-revoked credentials. The owner must review and explicitly
@@ -928,7 +945,9 @@ serving supervisor SHALL recheck the attempt, Ready epoch, and exact installed
 or retained predecessor under the slot mutation fence, and serialize the conditional save, retirement
 and installation against recovery. **The replacement commits at the successful
 conditional saved-grant write**, which SHALL atomically match the eligible
-legacy predecessor and save the new grant ID and original exchange target.
+predecessor, including its scope set, exchange target, and applicable source
+binding, and save the new grant ID and actual exchange target. A receipt
+SHALL identify only that exact confirmed save and SHALL NOT grant access.
 A refresh of the old grant SHALL NOT overwrite the replacement.
 
 Before that commit, THE SYSTEM SHALL leave the saved grant and serving
@@ -1006,8 +1025,8 @@ native slot's current config and the sidecar file revision used for authorizatio
 A grant is eligible for this path only while that recorded binding matches the
 configuration and file revision observed for the attempt. This requirement does
 not specify detection while Phoenix is stopped. Gmail Desktop grants SHALL NOT
-be eligible for the local MCP broker or ready legacy OAuth replacement
-(REQ-MCP-022). They MAY be eligible for the Coordinator reference in
+be eligible for the local MCP broker. They MAY use explicit ready replacement
+under REQ-MCP-022 and MAY be eligible for the Coordinator reference in
 REQ-CEXT-010 only when the exact Gmail readonly scope set is granted:
 `https://www.googleapis.com/auth/gmail.messages.readonly` and
 `https://www.googleapis.com/auth/gmail.labels.readonly`. No other Gmail scope

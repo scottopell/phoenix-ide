@@ -76,12 +76,13 @@ interface McpStatusPanelProps {
 const REAUTHORIZATION_WINDOW_MS = 25 * 60 * 1000;
 
 type Reauthorization =
-  | { kind: 'idle' | 'confirming' | 'starting' | 'ended' }
+  | { kind: 'idle' | 'starting' | 'ended' }
+  | { kind: 'confirming'; predecessor: string | undefined }
   | { kind: 'failed'; message: string }
   | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number; opened: boolean };
 
 type SignInStatus =
-  | { kind: 'current'; canStart: boolean; loginExpired: boolean; attemptId: string | undefined; requestedAt: number }
+  | { kind: 'current'; canStart: boolean; loginExpired: boolean; predecessor: string | undefined; attemptId: string | undefined; requestedAt: number }
   | { kind: 'checking' | 'stale'; attemptId: string | undefined };
 
 function McpReauthorization({ name, status, refreshStatus, showError }: {
@@ -133,7 +134,9 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       if (!pending && (state.kind === 'idle' || state.kind === 'failed')) setState({ kind: 'ended' });
     }
   }
-  if (asking && current && !canStart) setState({ kind: 'idle' });
+  if (state.kind === 'confirming' && current && (!canStart || current.predecessor !== state.predecessor)) {
+    setState({ kind: 'idle' });
+  }
 
   // Only reads started after the POST response can confirm or rule out its attempt.
   if (state.kind === 'link' && status.kind === 'current' && status.attemptId !== state.attemptId
@@ -142,12 +145,15 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   }
 
   async function start(event: React.MouseEvent<HTMLButtonElement>) {
-    if (!canStart || !asking) return;
+    if (!canStart || state.kind !== 'confirming' || current?.predecessor !== state.predecessor) return;
+    const predecessor = state.predecessor;
 
     focusStep.current = document.activeElement === event.currentTarget;
     setState({ kind: 'starting' });
     try {
-      const result = await api.reauthorizeMcpServer(name);
+      const result = predecessor === undefined
+        ? await api.reauthorizeMcpServer(name)
+        : await api.reauthorizeMcpServer(name, predecessor);
       if ('error' in result) {
         setState({ kind: 'failed', message: 'The provider’s sign-in link already specifies access scopes. Phoenix didn’t replace your login.' });
         showError(`Couldn’t start sign-in for ${name}: the provider’s link already specifies access scopes.`, 8000);
@@ -172,9 +178,15 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
           This only prepares a link. You’ll sign in on the provider’s site.
         </div>
         <p className="mcp-reauthorize-details" id={`${confirmationDetails}-risks`}>
-          Use the intended account; Phoenix can’t verify it’s the same one. The provider may revoke your current login even
-          if you cancel, and Phoenix can’t restore it. If you finish signing in, existing approvals for the old login stop
-          working. Review and approve access again.
+          {state.predecessor !== undefined ? (
+            <>This replaces the login ordinary conversations use for {name}. Choose the intended account at the provider;
+              Phoenix can’t compare the old and new accounts. The provider may revoke the old login during consent, even
+              if you cancel. Existing approvals will not follow the new login. Review and approve access again.</>
+          ) : (
+            <>Use the intended account; Phoenix can’t verify it’s the same one. The provider may revoke your current login even
+              if you cancel, and Phoenix can’t restore it. If you finish signing in, existing approvals for the old login stop
+              working. Review and approve access again.</>
+          )}
         </p>
         <div className="mcp-reauthorize-actions">
           {status.kind === 'stale' ? (
@@ -186,7 +198,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
               refreshStatus();
             }}>Check sign-in status</button>
           ) : (
-            <button type="button" className="btn-primary" disabled={!canStart} onClick={start}>Prepare sign-in link</button>
+            <button type="button" className="btn-primary" disabled={!canStart} onClick={start}>{state.predecessor === undefined ? 'Prepare sign-in link' : 'Prepare replacement link'}</button>
           )}
           <button type="button" className="btn-secondary" onClick={() => {
             focusStep.current = false;
@@ -228,7 +240,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       message = status.kind === 'checking' ? 'Checking sign-in status…' : 'Couldn’t check this sign-in. Check status again.';
       action = status.kind === 'stale' ? 'check' : undefined;
     } else {
-      message = canStart ? 'Sign-in ended without replacing the current login.' : 'Sign-in is no longer pending. Check the provider tab for the result.';
+      message = canStart && current.predecessor === undefined ? 'Sign-in ended without replacing the current login.' : 'Sign-in is no longer pending. Check the provider tab for the result.';
       action = canStart ? 'start' : undefined;
     }
   } else if (canStart) {
@@ -255,7 +267,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
         if (state.kind === 'failed' && canStart) setState({ kind: 'ended' });
         refreshStatus();
       }}>Check sign-in status</button>}
-      {action === 'start' && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => setState({ kind: 'confirming' })}
+      {action === 'start' && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => setState({ kind: 'confirming', predecessor: current?.predecessor })}
         aria-label={`Sign in again to ${name}`}>Sign in again</button>}
     </div>
   );
@@ -495,7 +507,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
               {management && !readOnly && server.enabled && server.state === 'ready' && (
                 <McpReauthorization name={server.name} refreshStatus={checkReauthorization} showError={showError}
                   status={!reloading && status.kind === 'current'
-                    ? { kind: 'current', canStart: server.can_reauthorize === true, loginExpired: server.reauthorization_login_expired === true, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
+                    ? { kind: 'current', canStart: server.can_reauthorize === true, loginExpired: server.reauthorization_login_expired === true, predecessor: server.replacement_predecessor, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
                     : { kind: status.kind === 'stale' ? 'stale' : 'checking', attemptId: server.ready_reauthorization_attempt_id }} />
               )}
               {expandedServers.has(server.name) && (

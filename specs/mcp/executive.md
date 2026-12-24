@@ -124,12 +124,14 @@ the grant ID; ordinary access does not require this provenance. See the [operato
 The existing ordinary and broker status projections remain distinct. This is
 not a live provider account or interoperability check.
 
-### Replace a working legacy login from Settings
+### Replace a working login from Settings
 
 In **Settings → MCP Connections**, find the connected server and select
-**Sign in again**. It appears only for an enabled native-user HTTP OAuth
-connection with a matching legacy grant and enough saved scope to sign in
-again. **Connected** can describe a session that does not have a usable login.
+**Sign in again**. On a ready bound login, this is a direct local owner action
+for that exact slot and saved grant. **Prepare replacement link** confirms
+that a successful sign-in replaces the login ordinary conversations use,
+without moving any grant-pinned approvals. Phoenix cannot compare accounts.
+The existing legacy path also requires an eligible matching saved grant. **Connected** can describe a session that does not have a usable login.
 If the row says **The saved login expired**, choose **Sign in again**; do not
 delete the connection. On reconnect, Phoenix can retain that exact expired
 legacy row for replacement without sending its bearer. The expired grant is
@@ -166,12 +168,14 @@ grant replacement ran. Report the displayed message, not the callback URL.
 An ordinary 401-driven connection can restore or refresh its saved login after
 you add `oauth = true` to the same native slot. Reconnect can contact the provider;
 refresh preserves the grant ID but cannot add missing authorization-code exchange
-details. Use **Sign in again** only when the owner inspection says reauthorization
-is required. If it returns a grant to review, use that existing grant instead.
+details or provide a fresh exact-save receipt. An inspection saying
+`review_required` is not proof of a particular consent. If you need a fresh
+receipt for a working slot, do not remove or disconnect it. Use explicit
+replacement if the local owner is offered that action.
 
 Phoenix tests the new login privately, then saves it with a **new grant ID**.
-An eligible grant does not promise renewal: without a provider-issued refresh
-token, it lasts only until access expires. Once the connection is ready,
+Replacing a bound grant requires a fresh refresh token from the provider;
+legacy replacement can instead yield an access-only grant that expires. Once the connection is ready,
 ordinary chats use the new login. If the callback
 reports **Authorization saved; connection not ready**, use **Reload
 configuration** to reconnect with the saved login; it is not a failed save.

@@ -92,10 +92,11 @@ async fn token(
                 )
                     .into_response();
             }
-            if traffic.code_requests == 2 {
-                ("initial-access", "initial-refresh")
-            } else {
-                ("renewed-access", "renewed-refresh")
+            match traffic.code_requests {
+                2 => ("initial-access", "initial-refresh"),
+                3 => ("renewed-access", "renewed-refresh"),
+                4 => ("replacement-access", "replacement-refresh"),
+                _ => panic!("unexpected fixture code exchange"),
             }
         }
         "refresh_token" => {
@@ -132,7 +133,12 @@ async fn mcp(
         .and_then(|v| v.to_str().ok());
     match bearer {
         None => traffic.anonymous += 1,
-        Some("Bearer initial-access" | "Bearer rotated-access" | "Bearer renewed-access") => {}
+        Some(
+            "Bearer initial-access"
+            | "Bearer rotated-access"
+            | "Bearer renewed-access"
+            | "Bearer replacement-access",
+        ) => {}
         Some(_) => return StatusCode::UNAUTHORIZED.into_response(),
     }
     let result = match body["method"].as_str() {
@@ -155,7 +161,8 @@ async fn mcp(
             let expected = match traffic.calls {
                 1 => Some("Bearer initial-access"),
                 3 => Some("Bearer rotated-access"),
-                5 => Some("Bearer renewed-access"),
+                5 | 6 => Some("Bearer renewed-access"),
+                7 => Some("Bearer replacement-access"),
                 _ => None,
             };
             if bearer.is_none() || bearer != expected {
@@ -389,6 +396,8 @@ async fn qualify() {
         panic!("expected ready native OAuth grant to remain review_required");
     };
     assert_eq!(reviewed_grant, saved.grant_id);
+    assert!(saved.token.access_token == "replacement-access");
+    assert!(saved.token.refresh_token.as_deref() == Some("replacement-refresh"));
     let trace = std::fs::read_to_string(trace_file.path()).unwrap();
     assert!(trace.lines().any(|line| {
         line.contains("MCP OAuth callback rejected") && line.contains("state mismatch")
@@ -410,6 +419,8 @@ async fn qualify() {
         "rotated-refresh",
         "renewed-access",
         "renewed-refresh",
+        "replacement-access",
+        "replacement-refresh",
         OWNER,
     ] {
         assert!(!trace.contains(private), "synthetic OAuth value in trace");
@@ -417,11 +428,11 @@ async fn qualify() {
     {
         let t = traffic.lock().unwrap();
         assert_eq!(
-            t.code_requests, 3,
+            t.code_requests, 4,
             "only state-valid callbacks exchanged codes"
         );
         assert_eq!(t.refresh_requests, 2, "rotation and definitive rejection");
-        assert_eq!(t.calls, 5, "no failed tool call was replayed");
+        assert_eq!(t.calls, 7, "no failed tool call was replayed");
         assert!(
             t.lists >= 2,
             "authenticated catalog before and after refresh"

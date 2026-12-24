@@ -534,6 +534,8 @@ pub struct McpServerStatus {
     pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_reauthorize: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement_predecessor: Option<McpOAuthGrantId>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reauthorization_login_expired: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1856,6 +1858,38 @@ enum OAuthCancellation<'a> {
 }
 
 impl FlowSnapshot {
+    fn refresh_target(&self) -> McpOAuthRefreshTarget {
+        McpOAuthRefreshTarget {
+            issuer: self.issuer.clone(),
+            token_endpoint: self.token_endpoint.clone(),
+            client_id: self.registration.credentials().client_id.clone(),
+        }
+    }
+
+    async fn exchange_for_slot(
+        &self,
+        oauth: &OAuthRuntime,
+        name: &str,
+        code: &str,
+    ) -> Result<(oauth::TokenResponse, Option<Arc<GmailDesktopDispatch>>), OAuthCallbackError> {
+        if !self.registration.is_gmail_desktop() {
+            return Ok((self.exchange_ordinary(code).await?, None));
+        }
+        let desktop = oauth
+            .gmail_desktop_dispatch(name, &self.config)
+            .ok_or(OAuthCallbackError::Superseded)?;
+        let credential = desktop.credential().ok_or(OAuthCallbackError::Superseded)?;
+        let response = oauth::exchange_gmail_desktop_code(
+            &self.registration.credentials().client_id,
+            credential.secret(),
+            &self.redirect_uri,
+            code,
+            &self.pkce_verifier,
+        )
+        .await?;
+        Ok((response, Some(desktop)))
+    }
+
     async fn exchange_ordinary(
         &self,
         code: &str,
@@ -2972,11 +3006,6 @@ async fn prepare_oauth_flow(
         .unwrap_or_default();
 
     let (metadata, registration, scopes) = if desktop {
-        if retained.is_some() {
-            return Err(oauth::OAuthRequestError::Permanent(
-                "Gmail Desktop is not eligible for legacy OAuth replacement".into(),
-            ));
-        }
         let unavailable = || {
             oauth::OAuthRequestError::Permanent("Gmail Desktop client is unavailable; check the protected user configuration and reload".into())
         };
@@ -2996,7 +3025,13 @@ async fn prepare_oauth_flow(
             token_endpoint_auth_method: "client_secret_post".into(),
             redirect_uri: None,
         });
-        (metadata, registration, scopes.to_vec())
+        (
+            metadata,
+            registration,
+            retained
+                .as_ref()
+                .map_or_else(|| scopes.to_vec(), |request| request.scopes.clone()),
+        )
     } else {
         let prm = match oauth::fetch_protected_resource_metadata(&client, url, &challenge).await {
             Err(error) if retained.is_some() => {
@@ -3063,7 +3098,7 @@ async fn prepare_oauth_flow(
             .await
             .map_err(oauth::OAuthRequestError::Permanent)?
         };
-        let scopes = retained.map_or_else(
+        let scopes = retained.as_ref().map_or_else(
             || {
                 ordinary_oauth_scopes(
                     configured_oauth,
@@ -3072,7 +3107,7 @@ async fn prepare_oauth_flow(
                     &extra_scopes,
                 )
             },
-            |request| request.scopes,
+            |request| request.scopes.clone(),
         );
         (metadata, registration, scopes)
     };
@@ -3080,7 +3115,7 @@ async fn prepare_oauth_flow(
     let pkce = oauth::generate_pkce();
     let state_nonce = oauth::generate_state_nonce();
     let resource = oauth::canonical_resource(url);
-    let auth_url = oauth::build_authorization_url(
+    let mut auth_url = oauth::build_authorization_url(
         &metadata,
         registration.credentials(),
         &redirect_uri,
@@ -3091,6 +3126,15 @@ async fn prepare_oauth_flow(
     )
     .map_err(oauth::OAuthRequestError::Permanent)?;
 
+    if desktop && retained.is_some() {
+        let mut url = reqwest::Url::parse(&auth_url).map_err(|_| {
+            oauth::OAuthRequestError::Permanent("Invalid Desktop authorization URL".into())
+        })?;
+        url.query_pairs_mut()
+            .append_pair("access_type", "offline")
+            .append_pair("prompt", "consent select_account");
+        auth_url = url.to_string();
+    }
     let flow = PendingAuthFlow {
         www_authenticate: www_authenticate.map(str::to_owned),
         owner: None,
@@ -3311,6 +3355,7 @@ struct NativeSlotAccess {
 enum NativeGrantAudience {
     Ember,
     Named,
+    OwnerReplacement,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3395,11 +3440,16 @@ impl NativeSlotAccess {
                     store.native_maintenance_candidate(name, &resource).await
                 }
             },
-            (GmailDesktopMode::Bound(binding), NativeGrantAudience::Ember) => {
+            (
+                GmailDesktopMode::Bound(binding),
+                NativeGrantAudience::Ember | NativeGrantAudience::OwnerReplacement,
+            ) => {
                 let Some((client_id, _, scopes)) = configured_gmail_desktop(config) else {
                     return Ok(None);
                 };
-                if !ember_desktop_read_only_scopes(scopes) {
+                if matches!(audience, NativeGrantAudience::Ember)
+                    && !ember_desktop_read_only_scopes(scopes)
+                {
                     return Ok(None);
                 }
                 let target = McpOAuthRefreshTarget {
@@ -3817,28 +3867,7 @@ impl McpClientManager {
             (name.clone(), flow.snapshot())
         };
 
-        let desktop = if flow.registration.is_gmail_desktop() {
-            Some(
-                self.oauth
-                    .gmail_desktop_dispatch(&name, &flow.config)
-                    .ok_or(OAuthCallbackError::Superseded)?,
-            )
-        } else {
-            None
-        };
-        let response = if let Some(guard) = &desktop {
-            let credential = guard.credential().ok_or(OAuthCallbackError::Superseded)?;
-            oauth::exchange_gmail_desktop_code(
-                &flow.registration.credentials().client_id,
-                credential.secret(),
-                &flow.redirect_uri,
-                code,
-                &flow.pkce_verifier,
-            )
-            .await?
-        } else {
-            flow.exchange_ordinary(code).await?
-        };
+        let (response, desktop) = flow.exchange_for_slot(&self.oauth, &name, code).await?;
 
         // Resolve the flow BEFORE persisting -- and only if it is still the
         // one this callback authorized. A reload may have cancelled/replaced
@@ -5387,6 +5416,11 @@ impl McpClientManager {
 
     #[allow(clippy::too_many_lines)]
     pub async fn status(&self) -> Vec<McpServerStatus> {
+        self.status_with_owner_replacement(false).await
+    }
+
+    /// Include refresh-bound confirmation data only for a verified direct local owner.
+    pub async fn status_with_owner_replacement(&self, direct_owner: bool) -> Vec<McpServerStatus> {
         self.expire_finished_oauth_listeners().await;
         let handles: Vec<(String, SupervisorHandle)> = self
             .servers
@@ -5441,7 +5475,7 @@ impl McpClientManager {
                 .flatten();
             let repair =
                 if state == McpConnState::Ready && ready_reauthorization_attempt_id.is_none() {
-                    self.ready_reauthorization_target(&name).await
+                    self.ready_reauthorization_target(&name, direct_owner).await
                 } else {
                     None
                 };
@@ -5458,6 +5492,9 @@ impl McpClientManager {
                 tools: tools.iter().map(|tool| tool.name.clone()).collect(),
                 enabled: !disabled.contains(&name),
                 can_reauthorize: repair.is_some(),
+                replacement_predecessor: repair
+                    .as_ref()
+                    .and_then(|attempt| attempt.replacement_predecessor()),
                 reauthorization_login_expired: repair.is_some_and(|attempt| attempt.login_expired),
                 ready_reauthorization_attempt_id,
                 pending_oauth_url: pending_url,
@@ -5478,6 +5515,7 @@ impl McpClientManager {
                 tools: vec![],
                 enabled: !disabled.contains(name),
                 can_reauthorize: false,
+                replacement_predecessor: None,
                 reauthorization_login_expired: false,
                 ready_reauthorization_attempt_id: None,
                 pending_oauth_url: None,

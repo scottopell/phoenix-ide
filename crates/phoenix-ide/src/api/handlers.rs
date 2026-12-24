@@ -9408,6 +9408,7 @@ fn mcp_direct_owner_local(
 async fn mcp_status(
     State(state): State<AppState>,
     _owner: super::auth::OwnerAuthenticated,
+    axum::Extension(ingress): axum::Extension<super::auth::OwnerIngress>,
     Query(query): Query<McpStatusQuery>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
@@ -9416,7 +9417,22 @@ async fn mcp_status(
     use phoenix_mcp::NativeOAuthGrantReview;
 
     let inspection = match (query.broker_grant, query.ember_grant) {
-        (None, None) => return Json(state.mcp_manager.status().await).into_response(),
+        (None, None) => {
+            let direct_owner = matches!(ingress, super::auth::OwnerIngress::CredentialVerified)
+                && mcp_direct_owner_local(&state, peer.as_ref(), &headers, true);
+            let response = Json(
+                state
+                    .mcp_manager
+                    .status_with_owner_replacement(direct_owner)
+                    .await,
+            )
+            .into_response();
+            return if direct_owner {
+                mcp_inspection_response(response)
+            } else {
+                response
+            };
+        }
         (Some(_), Some(_)) => return StatusCode::BAD_REQUEST.into_response(),
         (Some(slot), None) => McpGrantInspection::Broker(slot),
         (None, Some(slot)) => McpGrantInspection::Ember(slot),
@@ -9500,13 +9516,45 @@ async fn reload_mcp(State(state): State<AppState>) -> impl IntoResponse {
     Json(result).into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmMcpReplacement {
+    replace_predecessor: phoenix_core::mcp_oauth_grant::McpOAuthGrantId,
+}
+
 async fn reauthorize_mcp_server(
     State(state): State<AppState>,
     _owner: super::auth::OwnerAuthenticated,
+    axum::Extension(ingress): axum::Extension<super::auth::OwnerIngress>,
     Path(name): Path<String>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+    request: axum::extract::Request,
 ) -> Response {
-    let response = if phoenix_skills::external::is_valid_extension_name(&name) {
-        match state.mcp_manager.begin_ready_reauthorization(&name).await {
+    use axum::extract::FromRequest as _;
+
+    let confirmed = if headers.contains_key(axum::http::header::CONTENT_TYPE) {
+        match Json::<ConfirmMcpReplacement>::from_request(request, &state).await {
+            Ok(Json(body)) => Some(body.replace_predecessor),
+            Err(_) => return mcp_inspection_response(StatusCode::BAD_REQUEST.into_response()),
+        }
+    } else {
+        match axum::body::Bytes::from_request(request, &state).await {
+            Ok(bytes) if bytes.is_empty() => None,
+            _ => return mcp_inspection_response(StatusCode::BAD_REQUEST.into_response()),
+        }
+    };
+    let response = if confirmed.is_some()
+        && (!matches!(ingress, super::auth::OwnerIngress::CredentialVerified)
+            || !mcp_direct_owner_local(&state, peer.as_ref(), &headers, true))
+    {
+        StatusCode::FORBIDDEN.into_response()
+    } else if phoenix_skills::external::is_valid_extension_name(&name) {
+        match state
+            .mcp_manager
+            .begin_ready_reauthorization(&name, confirmed)
+            .await
+        {
             Ok(started) => Json(started).into_response(),
             Err(error) => (
                 StatusCode::CONFLICT,

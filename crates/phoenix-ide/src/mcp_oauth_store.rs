@@ -277,29 +277,32 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())
     }
 
-    async fn legacy_replacement_grant(
+    async fn ready_replacement_grant(
         &self,
         server_name: &str,
         resource: &str,
+        refresh_bound: bool,
     ) -> Result<Option<McpOAuthGrantId>, String> {
         self.db
-            .native_mcp_legacy_replacement_grant(server_name, resource)
+            .native_mcp_ready_replacement_grant(server_name, resource, refresh_bound)
             .await
             .map_err(|e| e.to_string())
     }
 
-    async fn replace_legacy_token(
+    async fn replace_ready_token(
         &self,
         predecessor: McpOAuthGrantId,
         expected_scopes: &[String],
+        expected_target: Option<&McpOAuthRefreshTarget>,
         registration: &OAuthRegistrationRecord,
         replacement: McpOAuthGrantId,
         record: &OAuthTokenWrite,
     ) -> Result<bool, String> {
         self.db
-            .replace_legacy_mcp_oauth_token(
+            .replace_ready_mcp_oauth_token(
                 predecessor,
                 expected_scopes,
+                expected_target,
                 &registration_row(registration),
                 replacement,
                 &token_write(record),

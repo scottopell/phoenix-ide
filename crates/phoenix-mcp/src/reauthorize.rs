@@ -2,8 +2,8 @@ use super::{
     configured_oauth_scopes, matches_required_grant, oauth, prepare_oauth_flow, publish_oauth_flow,
     required_sign_in, supervisor::ReadyReplacement, FlowSnapshot, HttpRouting, McpClientManager,
     McpConnectionBinding, McpOAuthGrantId, McpOAuthRefreshTarget, McpServer, NativeDispatchGuard,
-    NativeOAuthGrantCandidate, NativeSlotPurpose, OAuthBearer, OAuthTokenWrite,
-    RetainedOAuthRequest, SupervisorState,
+    NativeGrantAudience, NativeSlotPurpose, OAuthBearer, OAuthTokenWrite, RetainedOAuthRequest,
+    SupervisorState,
 };
 use crate::oauth::OAuthCallbackError;
 use std::{sync::Arc, time::Duration};
@@ -50,6 +50,7 @@ pub(super) struct ReadyReauthorization {
     binding: McpConnectionBinding,
     attempt_id: uuid::Uuid,
     predecessor: McpOAuthGrantId,
+    refresh_target: Option<McpOAuthRefreshTarget>,
     scopes: Vec<String>,
     loopback_registration_id: Option<i64>,
     claimed: bool,
@@ -63,6 +64,36 @@ fn allowed_scopes(granted: &[String], ceiling: &[String], configured: &[String])
             .iter()
             .all(|s| oauth::is_exact_scope_token(s) && ceiling.contains(s))
         && configured.iter().all(|s| granted.contains(s))
+}
+
+#[cfg(not(test))]
+use tokio::spawn as spawn_owned_attempt;
+
+#[cfg(test)]
+fn spawn_owned_attempt<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    use crate::http::DESKTOP_TEST_RESOURCE;
+    use crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT;
+
+    let resource = DESKTOP_TEST_RESOURCE.try_with(Clone::clone).ok();
+    let token = GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .try_with(Clone::clone)
+        .ok();
+    tokio::spawn(async move {
+        let future = async move {
+            match token {
+                Some(url) => GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT.scope(url, future).await,
+                None => future.await,
+            }
+        };
+        match resource {
+            Some(url) => DESKTOP_TEST_RESOURCE.scope(url, future).await,
+            None => future.await,
+        }
+    })
 }
 
 impl McpClientManager {
@@ -85,17 +116,20 @@ impl McpClientManager {
     pub(super) async fn ready_reauthorization_target(
         &self,
         name: &str,
+        allow_refresh_bound: bool,
     ) -> Option<ReadyReauthorization> {
         if self.oauth.pending.lock().unwrap().contains_key(name) {
             return None;
         }
         let binding = self.bind_connection(name).await.ok()?;
-        let predecessor = self.current_replacement_predecessor(&binding).await?;
         let saved = self.oauth.store().token(name).await.ok()??;
         let login_expired = saved.is_expired();
+        let refresh_target = saved.token.refresh_target;
         let scopes = saved.token.scopes;
-        if saved.grant_id != predecessor
-            || saved.token.refresh_target.is_some()
+        if (refresh_target.is_some() && !allow_refresh_bound)
+            || !self
+                .current_replacement_predecessor(&binding, saved.grant_id, refresh_target.is_some())
+                .await
             || !allowed_scopes(&scopes, &scopes, configured_oauth_scopes(&binding.config))
         {
             return None;
@@ -108,7 +142,8 @@ impl McpClientManager {
             login_expired,
             binding,
             attempt_id: uuid::Uuid::new_v4(),
-            predecessor,
+            predecessor: saved.grant_id,
+            refresh_target,
             scopes,
             loopback_registration_id: saved.token.loopback_registration_id,
             claimed: false,
@@ -127,11 +162,13 @@ impl McpClientManager {
     pub async fn begin_ready_reauthorization(
         self: &Arc<Self>,
         name: &str,
+        confirmed_predecessor: Option<McpOAuthGrantId>,
     ) -> Result<ReadyReauthorizationStart, ReadyReauthorizationStartError> {
         use ReadyReauthorizationStartError::{ConnectionUnavailable, StartFailed};
         let target = self
-            .ready_reauthorization_target(name)
+            .ready_reauthorization_target(name, confirmed_predecessor.is_some())
             .await
+            .filter(|target| target.replacement_predecessor() == confirmed_predecessor)
             .ok_or(ConnectionUnavailable)?;
         let (mut flow, url) = phoenix_time::timer::timeout(
             super::CONNECT_TIMEOUT,
@@ -151,12 +188,19 @@ impl McpClientManager {
         .map_err(|_| StartFailed)?
         .map_err(|_| StartFailed)?;
         check_consent_scope(&url, &target.scopes)?;
+        if target
+            .refresh_target
+            .as_ref()
+            .is_some_and(|expected| *expected != flow.snapshot().refresh_target())
+        {
+            return Err(ConnectionUnavailable);
+        }
         let gate = self.oauth.mutation_gate(name);
         let _serial = gate.lock().await;
         let availability = self.oauth.ready_availability_gate(name);
         let _availability = availability.lock().await;
         let current = self
-            .ready_reauthorization_target(name)
+            .ready_reauthorization_target(name, confirmed_predecessor.is_some())
             .await
             .ok_or(ConnectionUnavailable)?;
         if !target.same_target(&current) {
@@ -237,7 +281,7 @@ impl McpClientManager {
         let manager = Arc::clone(self);
         let nonce = nonce.to_string();
         let code = code.to_string();
-        let result = tokio::spawn(async move {
+        let result = spawn_owned_attempt(async move {
             let result = manager
                 .finish_ready_reauthorization(&name, &nonce, &code, flow, target)
                 .await;
@@ -271,31 +315,34 @@ impl McpClientManager {
         if !self.ready_attempt_current(name, nonce, &target).await {
             return Err(OAuthCallbackError::Superseded);
         }
-        let response = flow.exchange_ordinary(code).await?;
+        let (response, desktop) = flow.exchange_for_slot(&self.oauth, name, code).await?;
+        let refresh_target = flow.refresh_target();
         if !response.exact_scope_encoding {
             return Err(OAuthCallbackError::GrantValidation);
         }
         let registration = flow.registration.credentials().clone();
         let record = OAuthTokenWrite {
             server_name: name.to_owned(),
-            refresh_target: Some(McpOAuthRefreshTarget {
-                issuer: flow.issuer,
-                token_endpoint: flow.token_endpoint,
-                client_id: registration.client_id.clone(),
-            }),
+            refresh_target: Some(refresh_target),
             resource: flow.resource,
             loopback_registration_id: flow.registration.loopback_id(),
-            gmail_desktop_binding: None,
+            gmail_desktop_binding: desktop.as_ref().map(|guard| guard.binding),
             scopes: response.scopes.unwrap_or(flow.scopes),
             access_token: response.access_token,
             refresh_token: response.refresh_token,
             expires_at: response.expires_at,
         };
-        if !allowed_scopes(
-            &record.scopes,
-            &target.scopes,
-            configured_oauth_scopes(&binding.config),
-        ) || record.expires_at <= oauth::now_unix()
+        if !super::http::valid_access_token(&record.access_token)
+            || !allowed_scopes(
+                &record.scopes,
+                &target.scopes,
+                configured_oauth_scopes(&binding.config),
+            )
+            || target.refresh_target.as_ref().is_some_and(|expected| {
+                record.refresh_target.as_ref() != Some(expected)
+                    || record.refresh_token.as_ref().is_none_or(String::is_empty)
+            })
+            || record.expires_at <= oauth::now_unix()
             || required_sign_in(&binding.config).is_some_and(|config| {
                 super::oauth_resource_url(&binding.config)
                     .is_none_or(|url| !matches_required_grant(config, url, &record))
@@ -309,11 +356,10 @@ impl McpClientManager {
             name,
             binding.config.clone(),
             Arc::clone(&self.pending_oauth_urls),
-            Arc::new(std::sync::RwLock::new(Some(OAuthBearer::expiring(
-                record.access_token.clone(),
-                replacement,
-                record.expires_at,
-            )))),
+            Arc::new(std::sync::RwLock::new(Some(OAuthBearer {
+                desktop: desktop.clone(),
+                ..OAuthBearer::expiring(record.access_token.clone(), replacement, record.expires_at)
+            }))),
             HttpRouting::Prepare,
         )
         .await
@@ -357,6 +403,7 @@ impl McpClientManager {
                 replacement,
                 record,
                 registration,
+                desktop,
                 candidate,
             )
             .await?;
@@ -387,40 +434,93 @@ impl McpClientManager {
         {
             return false;
         }
-        self.current_replacement_predecessor(binding).await == Some(target.predecessor)
+        let Some(saved) = self.oauth.store().token(name).await.ok().flatten() else {
+            return false;
+        };
+        saved.grant_id == target.predecessor
+            && saved.token.scopes == target.scopes
+            && saved.token.refresh_target == target.refresh_target
+            && saved.token.loopback_registration_id == target.loopback_registration_id
+            && self
+                .current_replacement_predecessor(
+                    binding,
+                    target.predecessor,
+                    target.refresh_target.is_some(),
+                )
+                .await
     }
 
     async fn current_replacement_predecessor(
         &self,
         binding: &McpConnectionBinding,
-    ) -> Option<McpOAuthGrantId> {
+        id: McpOAuthGrantId,
+        refresh_bound: bool,
+    ) -> bool {
         let name = &binding.server_name;
         let config = &binding.config;
-        super::oauth_config(config)?;
-        if super::gmail_desktop_mode(config) != super::GmailDesktopMode::Off {
-            return None;
+        if super::oauth_config(config).is_none() {
+            return false;
         }
-        let resource = oauth::canonical_resource(super::oauth_resource_url(config)?);
-        let id = self
-            .oauth
-            .store()
-            .legacy_replacement_grant(name, &resource)
-            .await
-            .ok()??;
-        let snapshot = self
-            .native_slot_access()
-            .current_native_snapshot(
-                &self.oauth,
-                name,
-                config,
-                binding.handle.incarnation,
-                binding.epoch,
-            )
-            .await?;
-        let SupervisorState::Ready(old) = snapshot.state else {
-            return None;
+        let Some(url) = super::oauth_resource_url(config) else {
+            return false;
         };
-        old.matches_replacement_predecessor(id).then_some(id)
+        let slots = self.native_slot_access();
+        let snapshot = match super::gmail_desktop_mode(config) {
+            super::GmailDesktopMode::Off => {
+                let resource = oauth::canonical_resource(url);
+                if self
+                    .oauth
+                    .store()
+                    .ready_replacement_grant(name, &resource, refresh_bound)
+                    .await
+                    .ok()
+                    .flatten()
+                    != Some(id)
+                {
+                    return false;
+                }
+                slots
+                    .current_native_snapshot(
+                        &self.oauth,
+                        name,
+                        config,
+                        binding.handle.incarnation,
+                        binding.epoch,
+                    )
+                    .await
+            }
+            super::GmailDesktopMode::Bound(_) if refresh_bound => {
+                slots
+                    .current_slot(
+                        name,
+                        config,
+                        super::NativeGrantPin {
+                            id,
+                            audience: NativeGrantAudience::OwnerReplacement,
+                        },
+                        binding.handle.incarnation,
+                        binding.epoch,
+                        NativeSlotPurpose::Maintenance,
+                    )
+                    .await
+            }
+            _ => return false,
+        };
+        let Some(SupervisorState::Ready(old)) = snapshot.map(|snapshot| snapshot.state) else {
+            return false;
+        };
+        if !refresh_bound {
+            return old.matches_replacement_predecessor(id);
+        }
+        let bearer = old.oauth_bearer.read().unwrap();
+        old.is_alive()
+            && bearer.as_ref().is_some_and(|bearer| {
+                bearer.grant_id == id
+                    && !bearer.rejected
+                    && !bearer.suspended
+                    && bearer.is_unexpired()
+                    && bearer.can_dispatch()
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -432,6 +532,7 @@ impl McpClientManager {
         replacement: McpOAuthGrantId,
         record: OAuthTokenWrite,
         registration: oauth::OAuthRegistrationRecord,
+        desktop: Option<Arc<super::GmailDesktopDispatch>>,
         candidate: McpServer,
     ) -> Result<super::OAuthCompletionConnection, OAuthCallbackError> {
         let gate = self.oauth.mutation_gate(name);
@@ -442,7 +543,6 @@ impl McpClientManager {
         let epoch = target.binding.epoch;
         let predecessor = target.predecessor;
         let reset = Arc::clone(&candidate.session_reset);
-        let resource = record.resource.clone();
         let commit = {
             let manager = Arc::clone(self);
             let name = name.to_owned();
@@ -450,15 +550,17 @@ impl McpClientManager {
             Box::pin(async move {
                 if !manager.ready_attempt_current(&name, &nonce, &target).await
                     || record.expires_at <= oauth::now_unix()
+                    || desktop.as_ref().is_some_and(|guard| !guard.is_current())
                 {
                     return Ok(false);
                 }
                 let saved = manager
                     .oauth
                     .store()
-                    .replace_legacy_token(
+                    .replace_ready_token(
                         predecessor,
                         &target.scopes,
+                        target.refresh_target.as_ref(),
                         &registration,
                         replacement,
                         &record,
@@ -503,19 +605,7 @@ impl McpClientManager {
                 self.recover_committed_reauthorization(name, handle, failed_epoch, replacement);
                 Ok(super::OAuthCompletionConnection::ReadyReconnect)
             }
-            Err(_) => {
-                match self
-                    .oauth
-                    .store()
-                    .native_maintenance_candidate(name, &resource)
-                    .await
-                {
-                    Ok(Some(NativeOAuthGrantCandidate::RefreshBound(id))) if id == replacement => {
-                        Ok(super::OAuthCompletionConnection::ReadyReconnect)
-                    }
-                    _ => Err(OAuthCallbackError::ReadyOutcomeUnknown),
-                }
-            }
+            Err(_) => Err(OAuthCallbackError::ReadyOutcomeUnknown),
         }
     }
 
@@ -528,24 +618,48 @@ impl McpClientManager {
     ) {
         let manager = Arc::clone(self);
         let name = name.to_owned();
-        self.track_background_task(tokio::spawn(async move {
+        self.track_background_task(spawn_owned_attempt(async move {
             let gate = manager.oauth.mutation_gate(&name);
             let serial = gate.lock().await;
             let snapshot = handle.snapshot();
-            if snapshot.epoch != failed_epoch || !matches!(snapshot.state, SupervisorState::Failed)
-                || !matches!(manager.native_slot_access().current_candidate(
-                    &name, &snapshot.config, handle.incarnation, failed_epoch, NativeSlotPurpose::Maintenance,
-                ).await, Some((NativeOAuthGrantCandidate::RefreshBound(id), _)) if id == replacement)
-            { return; }
-            let Ok(epoch) = handle.reconfigure_from_source(snapshot.config.clone(), Some(true)).await else { return; };
+            let pin = super::NativeGrantPin {
+                id: replacement,
+                audience: NativeGrantAudience::OwnerReplacement,
+            };
+            if snapshot.epoch != failed_epoch
+                || !matches!(snapshot.state, SupervisorState::Failed)
+                || manager
+                    .native_slot_access()
+                    .current_slot(
+                        &name,
+                        &snapshot.config,
+                        pin,
+                        handle.incarnation,
+                        failed_epoch,
+                        NativeSlotPurpose::Maintenance,
+                    )
+                    .await
+                    .is_none()
+            {
+                return;
+            }
+            let Ok(epoch) = handle
+                .reconfigure_from_source(snapshot.config.clone(), Some(true))
+                .await
+            else {
+                return;
+            };
             drop(serial);
-            let _ = manager.connect_actor_owned(
-                &name, &snapshot.config, &handle, epoch,
-                super::OAuthHandshakeAction::Pinned(
-                    super::NativeGrantPin { id: replacement, audience: super::NativeGrantAudience::Named },
-                    super::PinnedRecoveryStep::Reconnect,
-                ), None,
-            ).await;
+            let _ = manager
+                .connect_actor_owned(
+                    &name,
+                    &snapshot.config,
+                    &handle,
+                    epoch,
+                    super::OAuthHandshakeAction::Pinned(pin, super::PinnedRecoveryStep::Reconnect),
+                    None,
+                )
+                .await;
         }));
     }
 
@@ -557,6 +671,10 @@ impl McpClientManager {
 }
 
 impl ReadyReauthorization {
+    pub(super) fn replacement_predecessor(&self) -> Option<McpOAuthGrantId> {
+        self.refresh_target.as_ref().map(|_| self.predecessor)
+    }
+
     pub(super) fn pending_id_on(
         &self,
         handle: &super::SupervisorHandle,
@@ -584,6 +702,7 @@ impl ReadyReauthorization {
             && self.binding.epoch == other.binding.epoch
             && self.binding.config == other.binding.config
             && self.predecessor == other.predecessor
+            && self.refresh_target == other.refresh_target
             && self.scopes == other.scopes
             && self.loopback_registration_id == other.loopback_registration_id
     }
@@ -625,6 +744,7 @@ mod tests {
                     binding,
                     attempt_id: uuid::Uuid::new_v4(),
                     predecessor: McpOAuthGrantId::generate(),
+                    refresh_target: None,
                     scopes: vec!["read".into()],
                     loopback_registration_id: None,
                     claimed: true,

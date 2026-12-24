@@ -1174,6 +1174,7 @@ export interface McpServerStatus {
   pending_oauth_url?: string;
   /** The owner can explicitly replace the ready server's legacy OAuth login. */
   can_reauthorize?: boolean;
+  replacement_predecessor?: string;
   reauthorization_login_expired?: boolean;
   ready_reauthorization_attempt_id?: string;
   /** Failure cause when state = failed; cleared on a successful reconnect. */
@@ -2931,9 +2932,12 @@ export const api = {
     return resp.json();
   },
 
-  async reauthorizeMcpServer(name: string): Promise<{ authorization_url: string; attempt_id: string } | { error: 'provider_scope_conflict' }> {
+  async reauthorizeMcpServer(name: string, replacePredecessor?: string): Promise<{ authorization_url: string; attempt_id: string } | { error: 'provider_scope_conflict' }> {
     const resp = await fetch(`/api/mcp/servers/${encodeURIComponent(name)}/reauthorize`, {
       method: 'POST', cache: 'no-store',
+      ...(replacePredecessor === undefined ? {} : {
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ replace_predecessor: replacePredecessor }),
+      }),
     });
     if (resp.status === 409) {
       const body: unknown = await resp.json().catch(() => null);

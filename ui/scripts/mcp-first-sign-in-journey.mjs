@@ -27,7 +27,7 @@ try {
   assert.notEqual(providerOrigin, fixtureOrigin);
   const fixturePath = (url, path) => url.origin === fixtureOrigin && url.pathname === path;
   const assertNoPrivateText = text => {
-    assert.ok(!/fixture-private|fixture-code|client_secret is missing\.|initial-access|initial-refresh|rotated-access|rotated-refresh|renewed-access|renewed-refresh/.test(text));
+    assert.ok(!/fixture-private|fixture-code|client_secret is missing\.|initial-access|initial-refresh|rotated-access|rotated-refresh|renewed-access|renewed-refresh|replacement-access|replacement-refresh/.test(text));
     assert.ok(!text.includes(password));
   };
 
@@ -383,6 +383,62 @@ try {
   } finally {
     await receiptAuditTab.close();
   }
+
+  phase = 'ready replacement requires the exact predecessor';
+  const startPath = '/api/mcp/servers/public-catalog/reauthorize';
+  assert.equal((await context.request.post(startPath, { headers })).status(), 409);
+  assert.equal((await context.request.post(startPath, {
+    headers, data: { replace_predecessor: firstReceipt.grantId },
+  })).status(), 409);
+  const confirmationBody = { replace_predecessor: secondReceipt.grantId };
+  for (const invalid of [
+    { headers: { ...headers, 'content-type': 'application/json' }, data: '{' },
+    { headers: { ...headers, 'content-type': 'text/plain' }, data: JSON.stringify(confirmationBody) },
+  ]) {
+    const refusal = await context.request.post(startPath, invalid);
+    assert.equal(refusal.status(), 400);
+    assert.equal(refusal.headers()['cache-control'], 'no-store');
+  }
+  const forwarded = { ...headers, 'x-real-ip': '127.0.0.1' };
+  assert.equal((await context.request.post(startPath, { headers: forwarded, data: confirmationBody })).status(), 403);
+  const hidden = await readStatus(await context.request.get('/api/mcp/status', { headers: forwarded }));
+  assert.equal(hidden.replacement_predecessor, undefined);
+  assert.equal(hidden.can_reauthorize ?? false, false);
+  const visible = await context.request.get('/api/mcp/status', { headers });
+  assert.equal(visible.headers()['cache-control'], 'no-store');
+  assert.equal((await readStatus(visible)).replacement_predecessor, secondReceipt.grantId);
+  assert.deepEqual(await inspectGrant(), { status: 'review_required', grant_id: secondReceipt.grantId });
+  const openConfirmation = page.getByRole('button', { name: 'Sign in again to public-catalog' });
+  await openConfirmation.click();
+  const confirmation = page.getByRole('group', { name: 'Prepare sign-in for public-catalog' });
+  await confirmation.getByText(/replaces the login ordinary conversations use/).waitFor();
+  await confirmation.getByText(/can’t compare the old and new accounts.*may revoke.*approvals will not follow/).waitFor();
+  await confirmation.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal((await loadStatus()).ready_reauthorization_attempt_id ?? null, null);
+
+  phase = 'explicit ready replacement keeps serving the predecessor during consent';
+  await openConfirmation.click();
+  const [start] = await Promise.all([
+    page.waitForResponse(response => fixturePath(new URL(response.url()), startPath)
+      && response.request().method() === 'POST'),
+    confirmation.getByRole('button', { name: 'Prepare replacement link' }).click(),
+  ]);
+  assert.equal(start.status(), 200);
+  assert.deepEqual(start.request().postDataJSON(), { replace_predecessor: secondReceipt.grantId });
+  assert.equal(start.headers()['cache-control'], 'no-store');
+  const ready = await loadStatus();
+  assert.equal(ready.state, 'ready');
+  assert.equal(ready.ready_reauthorization_attempt_id, (await start.json()).attempt_id);
+  assert.equal((await inspectGrant()).grant_id, secondReceipt.grantId);
+  assert.equal(await invoke(), 200);
+
+  phase = 'explicit ready replacement yields a new exact receipt, not approval';
+  const replacementLink = page.getByRole('link', { name: /^Continue to .* for public-catalog/ });
+  const replacement = await callback('Authorization complete', undefined, replacementLink, true);
+  assert.ok(replacement);
+  assert.notEqual(replacement.grantId, secondReceipt.grantId);
+  assert.deepEqual(await inspectGrant(), { status: 'review_required', grant_id: replacement.grantId });
+  assert.equal(await invoke(), 200);
 } catch {
   // Playwright errors can contain full OAuth URLs. Report only a fixed phase name.
   console.error(`MCP first-sign-in journey failed at ${phase}`);
