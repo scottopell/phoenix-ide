@@ -299,6 +299,78 @@ fn nested_request_union_is_preserved_in_hosted_and_codex_discovery_declarations(
 }
 
 #[test]
+fn byte_format_is_omitted_only_from_current_and_replayed_wire_schemas() {
+    let schema = json!({
+        "type":"object", "required":["format"], "additionalProperties":false,
+        "properties": {
+            "format":{"type":"string", "format":"byte", "default":"byte"},
+            "created":{"type":"string", "format":"date-time"},
+            "parts":{"type":"array", "items":{"anyOf":[
+                {"type":"string", "format":"byte"}, {"type":"null"}
+            ]}}
+        },
+        "$defs":{"entry":{"type":"string", "format":"byte"}},
+        "examples":[{"format":"byte"}]
+    });
+    let mut expected = schema.clone();
+    for location in [
+        "/properties/format",
+        "/properties/parts/items/anyOf/0",
+        "/$defs/entry",
+    ] {
+        expected
+            .pointer_mut(location)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("format");
+    }
+    let tool = ToolDefinition {
+        input_schema: schema.clone(),
+        ..deferred()
+    };
+    for mode in [ToolDiscoveryMode::Eager, ToolDiscoveryMode::OpenAiHosted] {
+        let mut current = request(mode);
+        current.tool_availability = ToolAvailability::all(vec![tool.clone()])
+            .with_discovery(mode, vec![])
+            .unwrap();
+        let tools = serde_json::to_value(request_tools(&current).unwrap()).unwrap();
+        assert_eq!(tools[0]["parameters"], expected);
+        assert_eq!(
+            current.tool_availability.declarations()[0].input_schema,
+            schema
+        );
+    }
+
+    let mut historical = discovered_request();
+    let mut result = historical.tool_availability.discovery_results()[0].clone();
+    result.tools = vec![tool];
+    historical.tool_availability = historical
+        .tool_availability
+        .with_discovery(ToolDiscoveryMode::OpenAiClient, vec![result])
+        .unwrap();
+    validate_results(&historical).unwrap();
+    let wire = serde_json::to_value(super::super::translate_to_backend_request(
+        "gpt-6.2-sol",
+        &historical,
+        true,
+        true,
+    ))
+    .unwrap();
+    let output = wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "tool_search_output")
+        .unwrap();
+    assert_eq!(output["tools"][0]["parameters"], expected);
+    assert_eq!(
+        historical.tool_availability.discovery_results()[0].tools[0].input_schema,
+        schema
+    );
+}
+
+#[test]
 fn native_client_result_uses_authenticated_schema_after_private_settlement() {
     let mut request = discovered_request();
     validate_results(&request).unwrap();
