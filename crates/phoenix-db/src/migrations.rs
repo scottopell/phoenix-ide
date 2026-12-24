@@ -1263,6 +1263,11 @@ const MIGRATIONS: &[Migration] = &[
                   OR (broker_rotation_state != 2 AND broker_accepted_registration IS NULL)
               );",
     },
+    Migration {
+        version: 233,
+        name: "project_parent_first",
+        sql: include_str!("migrations/project_parent_first.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17852,6 +17857,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (233, "project_parent_first"),
         (232, "mcp_broker_rotation_state"),
         (231, "legacy_creation_cleanup_admission"),
         (230, "product_creation_custody_epoch"),

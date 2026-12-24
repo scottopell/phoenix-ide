@@ -2213,7 +2213,12 @@ impl Database {
             &expected,
         )
         .map_err(DbError::Serialization)?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (mut tx, custody) = input_custody::reservation_preflight(&self.pool, |snapshot| {
+            candidate.map_or(Ok(false), |(_, _, path)| {
+                snapshot.parent_first_target_conflicts(request_id, std::path::Path::new(path))
+            })
+        })
+        .await?;
         let now = self.product_creation_fence_now();
         let root: Option<(String,)> = sqlx::query_as(
             "SELECT r.resolved_path FROM product_creation_project_roots r
@@ -2275,6 +2280,11 @@ impl Database {
         {
             return Err(DbError::ProductCreationIntentInvalid(
                 "invalid Project root start".into(),
+            ));
+        }
+        if custody.map_err(DbError::Serialization)? {
+            return Err(DbError::Serialization(
+                "Project destination conflicts with parent-first workspace custody".into(),
             ));
         }
         let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_project_effect_admissions WHERE resource_identity = ?1) OR EXISTS(SELECT 1 FROM project_unowned_preparations WHERE destination = ?1 OR request_id = ?2)")
@@ -3078,6 +3088,9 @@ impl Database {
                    AND ((?7 = 0 AND EXISTS (SELECT 1 FROM project_workspace_preparations p
                        WHERE p.request_id = ?1 AND p.destination = ?3
                          AND p.generation = ?4 AND p.worker_id = ?5 AND p.claim_token = ?6))
+                     OR (?7 = 0 AND EXISTS (SELECT 1 FROM project_parent_first_preparations p
+                       WHERE p.request_id=?1 AND p.destination=?3 AND p.generation=?4 AND p.worker_id=?5 AND p.claim_token=?6
+                         AND p.directory_identity IS NOT NULL AND p.shared_link_identity IS NOT NULL))
                      OR (?7 = 1 AND EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id=?1 AND u.destination=?3
                        AND u.generation=?4 AND u.worker_id=?5 AND u.claim_token=?6
                        AND u.directory_identity IS NOT NULL AND u.checkout_link_identity IS NOT NULL AND u.shared_link_identity IS NOT NULL)))",
@@ -3716,6 +3729,16 @@ impl Database {
         resource_identity: &str,
         now: DateTime<Utc>,
     ) -> DbResult<bool> {
+        let (mut tx, custody) = input_custody::reservation_preflight(&self.pool, |snapshot| {
+            snapshot
+                .parent_first_target_conflicts(request_id, std::path::Path::new(resource_identity))
+        })
+        .await?;
+        if custody.map_err(DbError::Serialization)? {
+            return Err(DbError::Serialization(
+                "resource destination conflicts with parent-first workspace custody".into(),
+            ));
+        }
         let inserted = sqlx::query(
             "INSERT INTO product_creation_resource_reservations (
                 id, request_id, generation, repository_identity, resource_identity,
@@ -3728,7 +3751,7 @@ impl Database {
                      AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2 OR a.resource_identity = ?5)
                      AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?2 OR r.resource_identity = ?5)
                      AND j.claim_generation = ?3 AND j.claim_worker_id = ?7 AND j.claim_token = ?8
-                     AND j.claim_lease_until_unix_micros > ?6
+                     AND j.claim_lease_until_unix_micros > ?9
                      AND j.published_product_id IS NULL AND j.published_conversation_id IS NULL
                )
              ON CONFLICT(request_id, resource_identity) DO UPDATE SET
@@ -3749,8 +3772,10 @@ impl Database {
         .bind(datetime_to_unix_micros(now))
         .bind(&claim.worker_id)
         .bind(&claim.token)
-        .execute(&self.pool)
+        .bind(self.product_creation_fence_now().max(datetime_to_unix_micros(now)))
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(inserted.rows_affected() == 1)
     }
 
@@ -4510,6 +4535,7 @@ impl Database {
                AND cleanup_worker_id = ?4 AND cleanup_token = ?5
                AND cleanup_lease_until_unix_micros > ?6
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)",
         )
@@ -8321,6 +8347,85 @@ mod product_creation_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custody_preflight_rechecks_competing_reference_and_reservation_without_writer_lock() {
+        for change_reference in [true, false] {
+            let db = Database::open_in_memory().await.unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let target = root.path().join("workspace");
+            let target_text = target.to_str().unwrap().to_string();
+            let owner_path = root.path().join("owner");
+            db.accept_product_creation(
+                "custody-owner",
+                &intent(owner_path.to_str().unwrap(), "owner"),
+            )
+            .await
+            .unwrap();
+            let now = phoenix_time::utc_now();
+            let claim = db
+                .claim_product_creation(
+                    "custody-owner",
+                    "worker",
+                    "token",
+                    now,
+                    chrono::Duration::minutes(10),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .claim;
+            let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let other = db.clone();
+            let competing_target = target_text.clone();
+            let writer = tokio::spawn(async move {
+                start_rx.await.unwrap();
+                if change_reference {
+                    other
+                        .accept_product_creation(
+                            "competing-reference",
+                            &intent(&competing_target, "other"),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(other
+                        .reserve_product_creation_resource(
+                            "competing-reservation",
+                            "custody-owner",
+                            &claim,
+                            "/repo",
+                            &competing_target,
+                            now,
+                        )
+                        .await
+                        .unwrap());
+                }
+                done_tx.send(()).unwrap();
+            });
+            let mut start = Some(start_tx);
+            let mut attempts = 0;
+            let (tx, conflict) =
+                input_custody::custody_preflight(db.pool(), |references, reservations| {
+                    attempts += 1;
+                    if let Some(start) = start.take() {
+                        start.send(()).unwrap();
+                        done_rx
+                            .recv_timeout(std::time::Duration::from_secs(60))
+                            .expect("independent writer must complete while validation is paused");
+                    }
+                    Ok(references.conflicts("new-request", &target)?
+                        || reservations.target_conflicts("new-request", &target)?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(attempts, 2);
+            assert!(conflict.unwrap());
+            tx.rollback().await.unwrap();
+            writer.await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reservation_preflight_refreshes_after_full_reserve_release_delete() {
         let db = Database::open_in_memory().await.unwrap();
         let owner = intent("/custody-aba", "owner");
@@ -12023,6 +12128,8 @@ mod product_creation_tests {
     }
 
     async fn install_seed_only_custody_epoch(db: &Database) {
+        sqlx::query("CREATE TABLE project_parent_first_preparations (request_id TEXT NOT NULL, destination TEXT NOT NULL)")
+            .execute(db.pool()).await.unwrap();
         sqlx::query("CREATE TABLE product_creation_custody_epoch (singleton INTEGER PRIMARY KEY, reservation_events INTEGER NOT NULL)")
             .execute(db.pool()).await.unwrap();
         sqlx::query("INSERT INTO product_creation_custody_epoch VALUES (1, 0)")
@@ -12032,6 +12139,10 @@ mod product_creation_tests {
     }
 
     async fn remove_seed_only_custody_epoch(db: &Database) {
+        sqlx::query("DROP TABLE project_parent_first_preparations")
+            .execute(db.pool())
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE product_creation_custody_epoch")
             .execute(db.pool())
             .await

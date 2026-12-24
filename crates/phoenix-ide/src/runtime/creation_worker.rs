@@ -8,6 +8,7 @@ pub(crate) struct PrivateWorkerQualification {
     pub interrupt_claim: Option<tokio::sync::oneshot::Sender<()>>,
     pub delivery_wake: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     pub home: PathBuf,
+    pub swap_workspace_before_git: bool,
 }
 
 #[cfg(all(test, unix))]
@@ -1809,10 +1810,33 @@ async fn reconcile_product_creation_reservation_with_hook(
     }).await.map_err(|error| error.to_string())?
 }
 
+#[cfg(test)]
+pub(crate) async fn qualify_reconcile_product_creation_cleanup(
+    manager: &Arc<RuntimeManager>,
+    cleanup: &crate::db::ProductCreationCleanupJob,
+) -> Result<(), String> {
+    reconcile_product_creation_cleanup(manager, cleanup).await
+}
+
 async fn reconcile_product_creation_cleanup(
     manager: &Arc<RuntimeManager>,
     cleanup: &crate::db::ProductCreationCleanupJob,
 ) -> Result<(), String> {
+    let parent_intent: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM project_parent_first_preparations WHERE request_id = ?1)",
+    )
+    .bind(&cleanup.job.request_id)
+    .fetch_one(manager.db().pool())
+    .await
+    .map_err(|error| error.to_string())?;
+    if parent_intent {
+        manager.db().mark_claimed_product_creation_cleanup_ambiguous(
+            cleanup,
+            "parent-first workspace creation may have an unsettled filesystem effect; manual recovery required",
+            phoenix_time::utc_now(),
+        ).await.map_err(|error| error.to_string())?;
+        return Ok(());
+    }
     for reservation in &cleanup.reservations {
         if reservation.status == "released" {
             continue;
@@ -2131,8 +2155,92 @@ fn read_product_creation_owner_marker(worktree_path: &Path) -> Result<Option<Str
 }
 
 #[cfg(all(test, unix))]
+fn run_owned_project_checkout(
+    child: &std::fs::File,
+    source_git_dir: &Path,
+    pin: &str,
+    before_spawn: impl FnOnce(),
+) -> Result<std::process::Output, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let mut command = phoenix_core::git::test_command(&[]);
+    command
+        .arg("--git-dir")
+        .arg(source_git_dir)
+        .args(["worktree", "add", "--detach", "."])
+        .arg(pin);
+    let child_fd = child.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fchdir(child_fd) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    before_spawn();
+    command.output().map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn owned_checkout_substitution_does_not_write_foreign_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let workspace = temp.path().join("workspace");
+    let checkout = workspace.join("0-managed");
+    let displaced = workspace.join("displaced");
+    std::fs::create_dir(&workspace).unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["init", "-q", "-b", "main"])
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(source.join("tracked"), "owned content").unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["add", "tracked"])
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
+    assert!(phoenix_core::git::test_command(&[])
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "initial"
+        ])
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir(&checkout).unwrap();
+    let child = std::fs::File::open(&checkout).unwrap();
+    let result = run_owned_project_checkout(&child, &source.join(".git"), "HEAD", || {
+        std::fs::rename(&checkout, &displaced).unwrap();
+        std::fs::create_dir(&checkout).unwrap();
+    })
+    .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(displaced.join("tracked")).unwrap(),
+        "owned content"
+    );
+    assert_eq!(std::fs::read_dir(&checkout).unwrap().count(), 0);
+}
+
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_lines)]
-async fn stage_private_worker_project(
+pub(crate) async fn stage_private_worker_project(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
@@ -2148,6 +2256,11 @@ async fn stage_private_worker_project(
         .filter(|config| config.request_id == *request)
         .map(|config| config.composition_parent.clone())
         .ok_or("missing private worker qualification")?;
+    let workspace = db
+        .prepare_parent_first_project_directory(request, &claimed.claim)
+        .await
+        .map_err(|e| e.to_string())?;
+    let managed_destination = workspace.join("0-managed");
     let reservations = db
         .get_product_creation_resource_reservations(request)
         .await
@@ -2156,7 +2269,8 @@ async fn stage_private_worker_project(
         .iter()
         .any(|reservation| reservation.status == "present")
     {
-        let (oid, _, checkout) = prepare_project_root_start(db, claimed, 0).await?;
+        let (oid, _, checkout) =
+            prepare_project_root_start_at(db, claimed, 0, Some(&managed_destination)).await?;
         let (repository, expected) = db
             .claimed_project_git_root(request, 0, &claimed.claim)
             .await
@@ -2174,29 +2288,92 @@ async fn stage_private_worker_project(
         let destination = PathBuf::from(&checkout);
         let pin = oid.clone();
         let token = owner.clone();
+        let expected_parent = db
+            .parent_first_directory_identity(request, &claimed.claim)
+            .await
+            .map_err(|e| e.to_string())?;
+        let swap_workspace_before_git = PRIVATE_WORKER_QUALIFICATION
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|config| config.request_id == *request)
+            .is_some_and(|config| config.swap_workspace_before_git);
         let evidence = tokio::task::spawn_blocking(move || -> Result<_, String> {
             use std::io::Write;
+            use std::os::fd::{AsRawFd, FromRawFd};
             use std::os::unix::fs::MetadataExt;
             let _lock = RepositoryMutationLock::acquire(&source).map_err(|error| error.0)?;
             crate::project_root_observation::verify_checkout_identity(&source, &expected)?;
-            if destination.exists() {
-                return Err("unsettled destination already exists".into());
+            let parent = destination.parent().ok_or("missing checkout parent")?;
+            let parent_fd = std::fs::File::open(parent).map_err(|e| e.to_string())?;
+            let parent_identity = parent_fd.metadata().map_err(|e| e.to_string())?;
+            if format!("{}:{}", parent_identity.dev(), parent_identity.ino()) != expected_parent {
+                return Err("workspace parent no longer matches custody".into());
             }
-            std::fs::create_dir_all(destination.parent().ok_or("missing checkout parent")?)
-                .map_err(|error| error.to_string())?;
-            let output = phoenix_core::git::test_command(&[])
-                .args(["worktree", "add", "--detach"])
-                .arg(&destination)
-                .arg(&pin)
-                .current_dir(&source)
-                .output()
-                .map_err(|e| e.to_string())?;
+            let verify_parent = || -> Result<(), String> {
+                let current = std::fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
+                if !current.file_type().is_dir()
+                    || current.dev() != parent_identity.dev()
+                    || current.ino() != parent_identity.ino()
+                {
+                    return Err("workspace parent replaced".into());
+                }
+                Ok(())
+            };
+            verify_parent()?;
+            if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c"0-managed".as_ptr(), 0o700) } != 0 {
+                return Err(format!(
+                    "cannot exclusively create checkout: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let raw = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    c"0-managed".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(format!(
+                    "cannot open owned checkout: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let child = unsafe { std::fs::File::from_raw_fd(raw) };
+            let child_identity = child.metadata().map_err(|e| e.to_string())?;
+            let verify_child = || -> Result<(), String> {
+                verify_parent()?;
+                let current = std::fs::symlink_metadata(&destination).map_err(|e| e.to_string())?;
+                if !current.file_type().is_dir()
+                    || current.dev() != child_identity.dev()
+                    || current.ino() != child_identity.ino()
+                {
+                    return Err("owned checkout replaced".into());
+                }
+                Ok(())
+            };
+            let source_git_dir = git_path_output(
+                &source,
+                &["rev-parse", "--absolute-git-dir"],
+                Duration::from_secs(30),
+            )?;
+            verify_child()?;
+            let output = run_owned_project_checkout(&child, &source_git_dir, &pin, || {
+                if swap_workspace_before_git {
+                    let displaced = parent.with_extension("displaced");
+                    std::fs::rename(parent, displaced).unwrap();
+                    std::fs::create_dir(parent).unwrap();
+                    std::fs::write(parent.join("foreign-sentinel"), "foreign").unwrap();
+                }
+            })?;
             if !output.status.success() {
                 return Err(format!(
                     "git worktree add: {}",
                     String::from_utf8_lossy(&output.stderr)
                 ));
             }
+            verify_child()?;
             crate::project_root_observation::verify_checkout_identity(&source, &expected)?;
             let identity = crate::project_root_observation::checkout_identity(&destination)?;
             if identity.common_dir != expected.common_dir {
@@ -2222,6 +2399,7 @@ async fn stage_private_worker_project(
             if identity.checkout != format!("{}:{}", metadata.dev(), metadata.ino()) {
                 return Err("checkout identity changed".into());
             }
+            verify_child()?;
             Ok((
                 identity.checkout,
                 format!("{}:{registration}", identity.git_dir),
@@ -2255,8 +2433,10 @@ async fn stage_private_worker_project(
             return Ok(());
         }
     }
-    let destination = parent.join(job.product_conversation_id.as_str());
-    db.prepare_project_workspace(request, &claimed.claim, &destination)
+    if workspace.parent() != Some(parent.as_path()) {
+        return Err("workspace authority changed".into());
+    }
+    db.prepare_parent_first_shared_link(request, &claimed.claim)
         .await
         .map_err(|e| e.to_string())?;
     let destination = db
@@ -2333,12 +2513,24 @@ pub(crate) async fn prepare_project_root_start(
     claimed: &phoenix_db::ClaimedProductCreationJob,
     ordinal: i64,
 ) -> Result<(String, String, String), String> {
+    prepare_project_root_start_at(db, claimed, ordinal, None).await
+}
+
+async fn prepare_project_root_start_at(
+    db: &phoenix_db::Database,
+    claimed: &phoenix_db::ClaimedProductCreationJob,
+    ordinal: i64,
+    destination: Option<&Path>,
+) -> Result<(String, String, String), String> {
     let request_id = &claimed.job.request_id;
     if let Some(start) = db
         .project_root_start(request_id, ordinal, &claimed.claim, None)
         .await
         .map_err(|error| error.to_string())?
     {
+        if destination.is_some_and(|path| path != Path::new(&start.2)) {
+            return Err("existing Project reservation has a different destination".into());
+        }
         return Ok(start);
     }
     let (repository, identity) = db
@@ -2381,7 +2573,8 @@ pub(crate) async fn prepare_project_root_start(
     };
     #[cfg(not(all(test, unix)))]
     let path = deterministic_worktree_path(&repository, &key);
-    let path = path
+    let path = destination
+        .unwrap_or(&path)
         .to_str()
         .ok_or("Project reservation path is not UTF-8")?;
     db.project_root_start(
@@ -5784,6 +5977,8 @@ mod product_creation_delivery_replay_tests {
         let db = Database::open_creation_pre_source_identity_for_test(db_path.to_str().unwrap())
             .await
             .unwrap();
+        sqlx::query("CREATE TABLE project_parent_first_preparations (request_id TEXT NOT NULL, destination TEXT NOT NULL)")
+            .execute(db.pool()).await.unwrap();
         sqlx::query("CREATE TABLE product_creation_custody_epoch (singleton INTEGER PRIMARY KEY, reservation_events INTEGER NOT NULL)")
             .execute(db.pool()).await.unwrap();
         sqlx::query("INSERT INTO product_creation_custody_epoch VALUES (1, 0)")
@@ -5925,6 +6120,10 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap());
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = 'legacy-pin'").execute(db.pool()).await.unwrap();
+        sqlx::query("DROP TABLE project_parent_first_preparations")
+            .execute(db.pool())
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE product_creation_custody_epoch")
             .execute(db.pool())
             .await
