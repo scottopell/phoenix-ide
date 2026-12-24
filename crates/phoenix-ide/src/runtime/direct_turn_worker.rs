@@ -619,6 +619,7 @@ struct ProductionDirectTurnDispatcher {
 
 #[async_trait]
 impl DirectTurnDispatcher for ProductionDirectTurnDispatcher {
+    #[allow(clippy::too_many_lines)]
     async fn dispatch(&self, conversation_id: &str, event: Event) -> Result<(), String> {
         #[cfg(unix)]
         let _acceptance_guard = self

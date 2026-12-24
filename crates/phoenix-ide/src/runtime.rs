@@ -6658,6 +6658,7 @@ impl RuntimeManager {
     }
 
     #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
     async fn dispatch_private_followup(
         &self,
         conversation_id: &str,

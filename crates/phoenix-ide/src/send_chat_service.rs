@@ -1151,7 +1151,13 @@ impl SendChatApplicationService {
                                 private_runtime.kick_direct_turn_worker();
                             }
                         }
-                        _ => {
+                        TurnOutcome::ExactReplay { .. }
+                        | TurnOutcome::Materialized { .. }
+                        | TurnOutcome::MaterializationReplay { .. }
+                        | TurnOutcome::Terminal { .. }
+                        | TurnOutcome::TerminalReplay { .. }
+                        | TurnOutcome::Rearmed { .. }
+                        | TurnOutcome::RearmReplay { .. } => {
                             binding_error =
                                 Some("private Project follow-up is not a new turn".into());
                         }
