@@ -1851,6 +1851,10 @@ impl<T: LlmClient + ?Sized> LlmClient for Arc<T> {
 
 #[async_trait]
 impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
+    fn permits_self_goal_tools(&self) -> bool {
+        (**self).permits_self_goal_tools()
+    }
+
     fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
         (**self).foreground_execution(name)
     }
@@ -4799,5 +4803,33 @@ impl SvgArtifactRepository for DatabaseStorage {
                 LocalAuthorityResult::DurableFactUnclassified
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod self_goal_policy_tests {
+    use super::*;
+
+    struct NoSelfGoal;
+
+    #[async_trait]
+    impl ToolExecutor for NoSelfGoal {
+        fn permits_self_goal_tools(&self) -> bool {
+            false
+        }
+
+        async fn execute(&self, _call: CheckedToolCall, _ctx: ToolContext) -> Option<ToolOutput> {
+            None
+        }
+
+        async fn definitions(&self) -> Vec<phoenix_llm::ToolDefinition> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn arc_preserves_self_goal_denial() {
+        let executor = Arc::new(Arc::new(NoSelfGoal));
+        assert!(!executor.permits_self_goal_tools());
     }
 }
