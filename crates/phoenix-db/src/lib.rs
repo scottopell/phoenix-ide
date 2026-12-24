@@ -4927,6 +4927,55 @@ impl Database {
             .await
     }
 
+    /// Inspect an exact, protected native grant for Ember. No credential columns
+    /// are selected, and disabled slots are ineligible even during recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn ember_desktop_oauth_candidate(
+        &self,
+        server_name: &str,
+        resource_uri: &str,
+        binding: GmailDesktopBinding,
+        target: &McpOAuthRefreshTarget,
+        scopes: &[String],
+        now: i64,
+    ) -> DbResult<Option<NativeOAuthGrantCandidate>> {
+        let candidate: Option<(Vec<u8>, String)> = sqlx::query_as(
+            "SELECT grant_id, scopes FROM mcp_oauth_tokens
+             WHERE server_name = ?1 AND resource_uri = ?2 AND gmail_desktop_binding = ?3
+                 AND refresh_issuer = ?4 AND refresh_endpoint = ?5 AND refresh_client_id = ?6
+                 AND loopback_registration_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)
+                 AND (expires_at > ?7 OR refresh_token IS NOT NULL)",
+        )
+        .bind(server_name)
+        .bind(resource_uri)
+        .bind(binding.as_bytes().as_slice())
+        .bind(&target.issuer)
+        .bind(&target.token_endpoint)
+        .bind(&target.client_id)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((id, actual_scopes)) = candidate else {
+            return Ok(None);
+        };
+        let actual: std::collections::BTreeSet<_> = actual_scopes.split_whitespace().collect();
+        let expected = scopes
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        if actual != expected {
+            return Ok(None);
+        }
+        Ok(Some(NativeOAuthGrantCandidate::RefreshBound(
+            decode_mcp_oauth_grant_id(&id)?,
+        )))
+    }
+
     async fn native_mcp_oauth_candidate(
         &self,
         server_name: &str,
@@ -20895,6 +20944,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "eligibility and rotation of one migrated grant"
+    )]
     async fn gmail_desktop_binding_persists_but_excludes_broker_and_native_candidates() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("gmail-desktop.db");
@@ -20945,6 +20998,35 @@ mod tests {
             db.mcp_broker_grant("gmail-desktop").await.unwrap(),
             McpBrokerGrantState::Missing
         ));
+
+        let candidate = |binding, scopes| {
+            db.ember_desktop_oauth_candidate(
+                "gmail-desktop",
+                &token.resource_uri,
+                binding,
+                &target,
+                scopes,
+                0,
+            )
+        };
+        let scopes = ["mail.read".into()];
+        let broader_scopes = ["mail.read".into(), "mail.write".into()];
+        assert_eq!(
+            candidate(binding, &scopes).await.unwrap(),
+            Some(NativeOAuthGrantCandidate::RefreshBound(grant_id))
+        );
+        assert!(candidate(binding, &broader_scopes).await.unwrap().is_none());
+        assert!(candidate(binding, &[]).await.unwrap().is_none());
+        assert!(candidate(GmailDesktopBinding::from_bytes([0; 32]), &scopes)
+            .await
+            .unwrap()
+            .is_none());
+        db.disable_mcp_server("gmail-desktop").await.unwrap();
+        assert!(candidate(binding, &scopes).await.unwrap().is_none());
+        db.enable_mcp_server("gmail-desktop").await.unwrap();
+        db.record_mcp_oauth_removal("gmail-desktop").await.unwrap();
+        assert!(candidate(binding, &scopes).await.unwrap().is_none());
+        db.cancel_mcp_oauth_removal("gmail-desktop").await.unwrap();
 
         let rotated = McpOAuthTokenWrite {
             access_token: "rotated-access".into(),

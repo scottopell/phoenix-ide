@@ -75,7 +75,10 @@ trusted native user OAuth server. First define the HTTP OAuth server under
 `[mcp_servers]` in the native user `config.toml` and complete normal Phoenix
 sign-in. Verify the intended account through that ordinary sign-in experience;
 `grant_id` is opaque lineage metadata, not an account identifier or proof of the
-account.
+account. For a Gmail Desktop slot, Ember eligibility is limited to a saved grant
+with exactly `https://www.googleapis.com/auth/gmail.messages.readonly` and
+`https://www.googleapis.com/auth/gmail.labels.readonly`; the generic
+reference and tool allowlist do not add a Gmail-specific permission or UI.
 
 On the Phoenix host, make a direct owner-authenticated request to the exact
 native server slot. For example, in a trusted local shell, substitute the
@@ -101,20 +104,31 @@ loopback-bound passwordless owner listener can omit the authorization header. Th
 host, not through a forwarded or remote request path. The inspection query is
 not available through an MCP UI or broker configuration, and does not require
 the broker to be configured or running. A successful eligible response is
-`{"status":"review_required","grant_id":"…"}`; copy only that opaque
-`grant_id` after verifying the intended sign-in account.
-`not_eligible` means that exact slot is missing or ineligible. If the reason is
+`{"status":"review_required","grant_id":"…"}`. `not_eligible` means that exact
+slot is missing or ineligible. If the reason is
 `native_oauth_reauthorization_required`, the grant still works for ordinary MCP
-but lacks a recorded refresh target. Complete one new ordinary sign-in, then
-inspect and pin the new grant ID for Ember. This inspection does
-not attest an account, approve tools or expose authorization
+but lacks a recorded refresh target. Complete a fresh reviewed native sign-in
+before approving a pin.
+
+Open Phoenix Settings directly on the server machine using Phoenix's canonical
+external origin, without a proxy. Log in there if the listener requires a
+password. For Gmail Desktop, the loopback listener returns the browser to that
+canonical origin, whose host may differ from the listener or a Settings alias.
+Complete native sign-in for the intended account. On the completion page,
+follow **Review this sign-in's saved grant** while the receipt is available.
+Compare its ID with `grant_id` from a fresh eligible inspection of the intended
+slot. Copy the ID into the pin only if they match. If the receipt is absent,
+expired, or does not match, do not adopt the inspected grant. Use the existing
+native connection removal/disconnect/sign-in workflow for a fresh review.
+Inspection does not attest an account, approve tools, or expose authorization
 URLs or credentials. Do not share the full request URL, which contains the
 server name, in diagnostics or logs; redact `ember_grant` values from captured
 URLs. The response is marked `Cache-Control: no-store`.
 
 Put the exact server name, endpoint string from native `config.toml`, copied
 `grant_id`, and a nonempty exact tool-name list in the trusted **user**
-`coordinator-extensions.toml` for Ember's persisted product conversation ID:
+`coordinator-extensions.toml` for Ember's persisted product conversation ID.
+Include only tools you have individually reviewed and want Ember to use:
 
 ```toml
 [extensions."<ember product conversation id>".native_http_oauth."<server-name>"]
@@ -128,9 +142,11 @@ separate roles: native config defines the source connection; the policy records
 the operator's exact reference and allowlist. Only that trusted user policy can
 activate this reference. Activation-policy edits take effect at Phoenix restart;
 native MCP config changes follow ordinary MCP reconciliation and any changed or
-removed source fails the pin closed. A new authorization/account replacement
-changes the grant ID and requires the operator to review and repin; token refresh
-preserves the ID. After a tool or catalog request is rejected, pinned recovery
+removed source fails the pin closed. Disabling a native source takes effect via
+ordinary reconciliation; removing its pin requires Phoenix restart to replace
+the activation snapshot. Neither recalls a tool call already dispatched. A new
+authorization/account replacement changes the grant ID and requires the operator
+to review and repin; token refresh preserves the ID. After a tool or catalog request is rejected, pinned recovery
 uses the saved refresh target and initializes a fresh session. The failed
 request is not replayed, and Ember must select from the new catalog. Neither a
 ready connection nor a tool list grants Ember access by itself.
@@ -185,7 +201,9 @@ exercised by trusting a different uid set rather than by creating files owned by
 another user. The native reference tests use a loopback OAuth and MCP server:
 the owner signs in, pins the saved grant, and uses the named chat and continuation
 routes. The grant lifecycle fixture exercises refresh, rejection without replay,
-and replaced credentials without contacting a real provider.
+and replaced credentials without contacting a real provider. The Gmail Desktop
+Ember eligibility and conditional callback receipt are specified separately; no
+live-provider behavior or completed validation is implied here.
 
 ## Scope Boundaries
 
