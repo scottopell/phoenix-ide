@@ -3681,11 +3681,12 @@ impl Database {
              WHERE s.request_id = ?1 AND s.ordinal = ?2 AND s.exact_checkout_oid = ?3
                AND a.generation = ?4 AND a.worker_id = ?5 AND a.claim_token = ?6 AND a.effect_token = ?7
                AND ((r.status = 'reserved' AND j.status = 'claimed' AND j.claim_generation = ?4
-                     AND j.claim_worker_id = ?5 AND j.claim_token = ?6)
+                     AND j.claim_worker_id = ?5 AND j.claim_token = ?6 AND j.claim_lease_until_unix_micros > ?8)
                     OR (r.status = 'cleanup_required' AND j.status IN ('cancelling', 'deletion_pending')))"
         )
         .bind(request_id).bind(ordinal).bind(evidence.exact_checkout_oid)
         .bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(effect_token)
+        .bind(self.product_creation_fence_now())
         .fetch_optional(&mut *tx).await?;
         let Some((reservation_id, status)) = row else {
             tx.rollback().await?;

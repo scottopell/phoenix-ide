@@ -173,13 +173,57 @@ pub(crate) fn run_git_bytes_bounded(
     })
 }
 
+pub(crate) fn project_git_command() -> std::process::Command {
+    let mut command = phoenix_core::git::isolated_command(&[]);
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "maintenance.auto=false",
+        ])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
 pub(crate) fn run_isolated_git_bytes_bounded(
     cwd: &Path,
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>, String> {
-    let mut command = phoenix_core::git::isolated_command(&[]);
+    let mut command = project_git_command();
     command.args(args).current_dir(cwd).env("LC_ALL", "C");
+    run_git_command_bounded_bytes_with(command, args, timeout, |child, started, timeout| {
+        wait_for_child_with(
+            || child.try_wait(),
+            || started.elapsed() >= timeout,
+            || phoenix_time::sleep_blocking(std::time::Duration::from_millis(20)),
+        )
+    })
+}
+
+pub(crate) fn run_project_git_command_bounded(
+    command: std::process::Command,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
     run_git_command_bounded_bytes_with(command, args, timeout, |child, started, timeout| {
         wait_for_child_with(
             || child.try_wait(),

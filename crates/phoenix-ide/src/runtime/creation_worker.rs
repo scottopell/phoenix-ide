@@ -9,6 +9,10 @@ pub(crate) struct PrivateWorkerQualification {
     pub delivery_wake: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     pub home: PathBuf,
     pub swap_workspace_before_git: bool,
+    pub pause_before_git: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
 }
 
 #[cfg(all(test, unix))]
@@ -2175,14 +2179,14 @@ fn run_owned_project_checkout(
     source_git_dir: &Path,
     pin: &str,
     before_spawn: impl FnOnce(),
-) -> Result<std::process::Output, String> {
+) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
-    let mut command = phoenix_core::git::isolated_command(&[]);
+    let mut command = crate::git_ops::project_git_command();
     command
         .arg("--git-dir")
         .arg(source_git_dir)
-        .args(["worktree", "add", "--detach", "."])
+        .args(["worktree", "add", "--detach", "--no-checkout", "."])
         .arg(pin);
     let child_fd = child.as_raw_fd();
     unsafe {
@@ -2195,7 +2199,68 @@ fn run_owned_project_checkout(
         });
     }
     before_spawn();
-    command.output().map_err(|e| e.to_string())
+    crate::git_ops::run_project_git_command_bounded(
+        command,
+        &["worktree", "add"],
+        Duration::from_secs(120),
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn populate_owned_project_checkout(
+    child: &std::fs::File,
+    git_dir: &Path,
+    source_objects: &Path,
+    pin: &str,
+) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let objects = source_objects
+        .to_str()
+        .ok_or("non-UTF-8 object directory is unsupported")?;
+    if objects.contains([':', '\n', '\r', '"']) {
+        return Err("object directory cannot be safely used as a Git alternate".into());
+    }
+    let private = git_dir.join("phoenix-populate.git");
+    std::fs::create_dir(&private)
+        .map_err(|error| format!("cannot create private Git context: {error}"))?;
+    let mut init = crate::git_ops::project_git_command();
+    init.args(["init", "--bare", "--template=/dev/null"])
+        .arg(&private);
+    crate::git_ops::run_project_git_command_bounded(
+        init,
+        &["init", "--bare"],
+        Duration::from_secs(30),
+    )?;
+    let index = git_dir.join("index");
+    if index.exists() || git_dir.join("index.lock").exists() {
+        return Err("new Project checkout index already exists".into());
+    }
+    let mut command = crate::git_ops::project_git_command();
+    command
+        .args(["-c", "core.bare=false"])
+        .arg("--git-dir")
+        .arg(&private)
+        .args(["--work-tree", ".", "read-tree", "--reset", "-u", pin])
+        .env("GIT_INDEX_FILE", index)
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
+    let child_fd = child.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fchdir(child_fd) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    crate::git_ops::run_project_git_command_bounded(
+        command,
+        &["read-tree"],
+        Duration::from_secs(120),
+    )?;
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -2236,27 +2301,21 @@ fn owned_checkout_substitution_does_not_write_foreign_directory() {
         .success());
     std::fs::create_dir(&checkout).unwrap();
     let child = std::fs::File::open(&checkout).unwrap();
-    let result = run_owned_project_checkout(&child, &source.join(".git"), "HEAD", || {
+    run_owned_project_checkout(&child, &source.join(".git"), "HEAD", || {
         std::fs::rename(&checkout, &displaced).unwrap();
         std::fs::create_dir(&checkout).unwrap();
     })
     .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert_eq!(
-        std::fs::read_to_string(displaced.join("tracked")).unwrap(),
-        "owned content"
-    );
+    assert!(displaced.join(".git").is_file());
+    assert!(!displaced.join("tracked").exists());
     assert_eq!(std::fs::read_dir(&checkout).unwrap().count(), 0);
 }
 
 #[cfg(all(test, unix))]
 #[test]
 fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_isolation() {
-    use std::os::unix::fs::MetadataExt;
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     const CHILD: &str = "PHOENIX_ISOLATED_CHECKOUT_CHILD";
     if let Some(root) = std::env::var_os(CHILD) {
@@ -2269,6 +2328,11 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
         let parent = format!("{}:{}", metadata.dev(), metadata.ino());
         let (pin, branch) = strict_isolated_project_pin(&source).unwrap();
         assert_eq!(branch, "main");
+        assert_eq!(pin.len(), 40);
+        validate_local_project_source(&source, &pin).unwrap();
+        std::fs::write(source.join(".git/info/attributes"), "* filter=hostile\n").unwrap();
+        assert!(validate_local_project_source(&source, &pin).is_err());
+        std::fs::remove_file(source.join(".git/info/attributes")).unwrap();
         create_owned_project_checkout(
             &source,
             &checkout,
@@ -2276,9 +2340,52 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
             "owner",
             &parent,
             &identity,
-            |_| {},
+            |_| {
+                std::fs::write(source.join(".git/info/attributes"), "* filter=hostile\n").unwrap();
+                let mut config = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(source.join(".git/config"))
+                    .unwrap();
+                writeln!(
+                    config,
+                    "[filter \"hostile\"]\n\tsmudge = touch '{}'\n\trequired = true",
+                    root.join("filter-ran").display()
+                )
+                .unwrap();
+            },
         )
         .unwrap();
+        assert!(!root.join("filter-ran").exists());
+        assert_eq!(
+            std::fs::read_link(checkout.join("link")).unwrap(),
+            PathBuf::from("tracked")
+        );
+        assert_ne!(
+            std::fs::metadata(checkout.join("executable"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        let head = crate::git_ops::run_isolated_git_bytes_bounded(
+            &checkout,
+            &["rev-parse", "HEAD"],
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(std::str::from_utf8(&head).unwrap().trim(), pin);
+        let index = crate::git_ops::run_isolated_git_bytes_bounded(
+            &checkout,
+            &["ls-files", "--stage"],
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let index = std::str::from_utf8(&index).unwrap();
+        assert!(
+            index.contains("100755 ") && index.contains("120000 ") && index.contains("\ttracked")
+        );
+        assert!(phoenix_core::git::observe_linked_worktree_fingerprint(&checkout).is_some());
         assert_eq!(
             std::fs::read_to_string(checkout.join("tracked")).unwrap(),
             "owned content"
@@ -2288,6 +2395,7 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
             "foreign"
         );
         assert!(!root.join("foreign-index").exists());
+        assert!(!root.join("hook-ran").exists());
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -2324,6 +2432,56 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
         .status()
         .unwrap()
         .success());
+    std::fs::write(source.join("executable"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        source.join("executable"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("tracked", source.join("link")).unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["add", "executable", "link"])
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
+    assert!(phoenix_core::git::test_command(&[])
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "file modes"
+        ])
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
+    let hook = source.join(".git/hooks/post-checkout");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\n", root.join("hook-ran").display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for args in [
+        vec!["remote", "add", "origin", "invalid://unreachable"],
+        vec!["update-ref", "refs/remotes/origin/main", "refs/heads/main"],
+        vec![
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    ] {
+        assert!(phoenix_core::git::test_command(&[])
+            .args(args)
+            .current_dir(&source)
+            .status()
+            .unwrap()
+            .success());
+    }
     let config = root.join("hostile-config");
     std::fs::write(&config, "[core]\n\tbare = true\n").unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2369,6 +2527,7 @@ fn create_owned_project_checkout(
     use std::os::unix::fs::MetadataExt;
     let _lock = RepositoryMutationLock::acquire(source).map_err(|error| error.0)?;
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
+    validate_local_project_source(source, pin)?;
     let parent = destination.parent().ok_or("missing checkout parent")?;
     let parent_fd = std::fs::File::open(parent).map_err(|e| e.to_string())?;
     let parent_identity = parent_fd.metadata().map_err(|e| e.to_string())?;
@@ -2424,13 +2583,29 @@ fn create_owned_project_checkout(
         Duration::from_secs(30),
     )?;
     verify_child()?;
-    let output = run_owned_project_checkout(&child, &source_git_dir, pin, || before_git(parent))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git worktree add: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    run_owned_project_checkout(&child, &source_git_dir, pin, || before_git(parent))?;
+    verify_child()?;
+    crate::project_root_observation::verify_checkout_identity(source, expected)?;
+    let git_dir = isolated_git_path_output(
+        destination,
+        &["rev-parse", "--absolute-git-dir"],
+        Duration::from_secs(30),
+    )?;
+    let common_dir = isolated_git_path_output(
+        source,
+        &["rev-parse", "--git-common-dir"],
+        Duration::from_secs(30),
+    )?;
+    let common_dir =
+        std::fs::canonicalize(source.join(common_dir)).map_err(|error| error.to_string())?;
+    let identity = crate::project_root_observation::checkout_identity(destination)?;
+    if identity.common_dir != expected.common_dir {
+        return Err("checkout repository changed".into());
     }
+    if phoenix_core::git::observe_linked_worktree_fingerprint(destination).is_none() {
+        return Err("linked checkout registration missing".into());
+    }
+    populate_owned_project_checkout(&child, &git_dir, &common_dir.join("objects"), pin)?;
     verify_child()?;
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
     let identity = crate::project_root_observation::checkout_identity(destination)?;
@@ -2476,13 +2651,18 @@ struct ProjectStageHooks {
 fn project_stage_hooks(request: &str) -> ProjectStageHooks {
     #[cfg(test)]
     {
-        let guard = PRIVATE_WORKER_QUALIFICATION.lock().unwrap();
-        if let Some(config) = guard.as_ref().filter(|config| config.request_id == request) {
+        let mut guard = PRIVATE_WORKER_QUALIFICATION.lock().unwrap();
+        if let Some(config) = guard.as_mut().filter(|config| config.request_id == request) {
             let swap = config.swap_workspace_before_git;
+            let pause = config.pause_before_git.take();
             let request_id = request.to_owned();
             return ProjectStageHooks {
                 workspace_parent: Some(config.composition_parent.clone()),
                 before_git: Box::new(move |parent| {
+                    if let Some((started, resume)) = pause {
+                        let _ = started.send(());
+                        let _ = resume.recv_timeout(Duration::from_secs(120));
+                    }
                     if swap {
                         let displaced = parent.with_extension("displaced");
                         std::fs::rename(parent, displaced).unwrap();
@@ -2540,6 +2720,37 @@ async fn stage_parent_first_project(
     let db = manager.db();
     let job = &claimed.job;
     let request = &job.request_id;
+    let reservations = db
+        .get_product_creation_resource_reservations(request)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !reservations
+        .iter()
+        .any(|reservation| reservation.status == "present")
+    {
+        let persisted_pin = db
+            .project_root_start(request, 0, &claimed.claim, None)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|start| start.0);
+        let (source, identity) = db
+            .claimed_project_git_root(request, 0, &claimed.claim)
+            .await
+            .map_err(|error| error.to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let source = Path::new(&source);
+            crate::project_root_observation::verify_checkout_identity(source, &identity)?;
+            let _lock = RepositoryMutationLock::acquire(source).map_err(|error| error.0)?;
+            crate::project_root_observation::verify_checkout_identity(source, &identity)?;
+            let pin = match persisted_pin {
+                Some(pin) => pin,
+                None => strict_isolated_project_pin(source)?.0,
+            };
+            validate_local_project_source(source, &pin)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    }
     let workspace = db
         .prepare_parent_first_project_directory(request, &claimed.claim)
         .await
@@ -2557,10 +2768,6 @@ async fn stage_parent_first_project(
         ..
     } = hooks;
     let managed_destination = workspace.join("0-managed");
-    let reservations = db
-        .get_product_creation_resource_reservations(request)
-        .await
-        .map_err(|e| e.to_string())?;
     if !reservations
         .iter()
         .any(|reservation| reservation.status == "present")
@@ -2626,6 +2833,7 @@ async fn stage_parent_first_project(
         .read_prepared_project_workspace(request, &claimed.claim)
         .await
         .map_err(|e| e.to_string())?;
+    let mut current_stage = job.provisioning_stage;
     for stage in [
         Stage::ResolveRepository,
         Stage::ResolveStartingPin,
@@ -2633,13 +2841,7 @@ async fn stage_parent_first_project(
         Stage::FinalizeAttachments,
         Stage::CommitMetadata,
     ] {
-        if !db
-            .advance_product_creation_provisioning_stage(request, &claimed.claim, stage)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            return Err("Project preparation claim lost".into());
-        }
+        checkpoint_product_creation_stage(manager, claimed, &mut current_stage, stage).await?;
     }
     let now = phoenix_time::utc_now();
     let conversation = crate::db::Conversation {
@@ -2732,6 +2934,7 @@ async fn prepare_project_root_start_at(
         let _lock = RepositoryMutationLock::acquire(path).map_err(|e| e.0)?;
         phoenix_db::project_root_observation::verify_checkout_identity(path, &identity)?;
         let pin = strict_isolated_project_pin(path)?;
+        validate_local_project_source(path, &pin.0)?;
         phoenix_db::project_root_observation::verify_checkout_identity(path, &identity)?;
         Ok::<_, String>(pin)
     })
@@ -2777,7 +2980,64 @@ fn strict_product_creation_pin(repo_root: &Path) -> Result<(String, String), Str
     strict_product_creation_pin_locked(repo_root)
 }
 
+fn validate_local_project_config(repo_root: &Path) -> Result<(), String> {
+    let format = crate::git_ops::run_isolated_git_bytes_bounded(
+        repo_root,
+        &["rev-parse", "--show-object-format"],
+        Duration::from_secs(30),
+    )?;
+    if format != b"sha1\n" {
+        return Err("only SHA-1 Project repositories are supported".into());
+    }
+    let config = crate::git_ops::run_isolated_git_bytes_bounded(
+        repo_root,
+        &["config", "--null", "--list"],
+        Duration::from_secs(30),
+    )?;
+    for entry in config.split(|byte| *byte == 0) {
+        let key = entry
+            .split(|byte| *byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
+        if key == "extensions.partialclone"
+            || (key.starts_with("remote.") && key.ends_with(".promisor"))
+        {
+            return Err("partial-clone Project sources are unsupported".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_local_project_source(repo_root: &Path, oid: &str) -> Result<(), String> {
+    validate_local_project_config(repo_root)?;
+    let run = |args: &[&str]| {
+        crate::git_ops::run_isolated_git_bytes_bounded(repo_root, args, Duration::from_secs(30))
+    };
+    let attributes = run(&["rev-parse", "--git-path", "info/attributes"])?;
+    let attributes = std::str::from_utf8(&attributes)
+        .map_err(|_| "invalid Git attributes path")?
+        .trim();
+    let attributes = repo_root.join(attributes);
+    match std::fs::symlink_metadata(attributes) {
+        Ok(_) => return Err("Project sources with info/attributes are unsupported".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not inspect Project attributes: {error}")),
+    }
+    let paths = run(&["ls-tree", "-r", "--name-only", "-z", oid])?;
+    if paths.split(|byte| *byte == 0).any(|path| {
+        path.split(|byte| *byte == b'/')
+            .any(|component| component == b".gitattributes")
+    }) {
+        return Err("Project sources with .gitattributes are unsupported".into());
+    }
+    run(&["archive", "--format=tar", "--output=/dev/null", oid])
+        .map_err(|_| "Project commit contents are not completely available locally".to_string())?;
+    Ok(())
+}
+
 fn strict_isolated_project_pin(repo_root: &Path) -> Result<(String, String), String> {
+    validate_local_project_config(repo_root)?;
     let run = |args: &[&str]| -> Result<String, String> {
         let output = crate::git_ops::run_isolated_git_bytes_bounded(
             repo_root,
@@ -2787,28 +3047,21 @@ fn strict_isolated_project_pin(repo_root: &Path) -> Result<(String, String), Str
         Ok(String::from_utf8_lossy(&output).trim().to_owned())
     };
     let remotes = run(&["remote"])?;
-    if remotes.lines().any(|remote| remote.trim() == "origin") {
-        let stdout = run(&["ls-remote", "--symref", "origin", "HEAD"])?;
-        let branch = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("ref: refs/heads/"))
-            .and_then(|line| line.split_whitespace().next())
-            .ok_or("origin did not advertise an authoritative default branch")?;
-        run(&[
-            "fetch",
-            "origin",
-            "--no-tags",
-            &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
-        ])?;
-        let oid = run(&[
-            "rev-parse",
-            &format!("refs/remotes/origin/{branch}^{{commit}}"),
-        ])?;
-        return Ok((oid, branch.to_string()));
-    }
-    let oid = run(&["rev-parse", "refs/heads/main^{commit}"])
-        .map_err(|_| "repository has no origin and no local refs/heads/main".to_string())?;
-    Ok((oid, "main".to_string()))
+    let (reference, branch) = if remotes.lines().any(|remote| remote.trim() == "origin") {
+        let reference = run(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+            .map_err(|_| "origin has no locally recorded default branch".to_string())?;
+        let branch = reference
+            .strip_prefix("refs/remotes/origin/")
+            .filter(|branch| !branch.is_empty())
+            .ok_or("origin default is not a local remote-tracking branch")?
+            .to_owned();
+        (reference, branch)
+    } else {
+        ("refs/heads/main".to_string(), "main".to_string())
+    };
+    let oid = run(&["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
+        .map_err(|_| "Project starting commit is not available locally".to_string())?;
+    Ok((oid, branch))
 }
 
 fn strict_product_creation_pin_locked(repo_root: &Path) -> Result<(String, String), String> {

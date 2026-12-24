@@ -7077,6 +7077,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             delivery_wake: Some(wake_tx),
             home: root.clone(),
             swap_workspace_before_git: false,
+            pause_before_git: None,
         },
     );
     state.runtime.start_creation_worker().await.unwrap();
@@ -7114,13 +7115,20 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .status()
         .unwrap()
         .success());
-    sqlx::query(
-        "UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1",
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["remote", "add", "origin", "invalid://unavailable"])
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
+    let changed = sqlx::query(
+        "UPDATE product_creation_jobs SET provisioning_stage = 'finalize_attachments', claim_lease_until_unix_micros = 1 WHERE request_id = ?1 AND status = 'claimed'",
     )
     .bind(&request)
     .execute(db.pool())
     .await
     .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
     state.runtime.kick_creation_worker();
     let job = phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
         loop {
@@ -7149,6 +7157,12 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
                 .await,
         ),
     };
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["remote", "remove", "origin"])
+        .current_dir(&source)
+        .status()
+        .unwrap()
+        .success());
     assert!(job.claim_generation > first.claim_generation);
     let id = job.published_conversation_id.unwrap();
     let conversation = db.get_conversation(&id).await.unwrap();
@@ -7389,7 +7403,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         history_before_reopen
     );
     private.retire().await.unwrap();
-    {
+    for swap in [true, false] {
         let db = reopened_db.clone();
         let state = reopened_state.clone();
         let swapped_request = uuid::Uuid::new_v4().to_string();
@@ -7418,6 +7432,8 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .unwrap()
             .unwrap();
         assert_eq!(swapped.job.request_id, swapped_request);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
             .lock()
             .unwrap() = Some(
@@ -7427,20 +7443,49 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
                 interrupt_claim: None,
                 delivery_wake: None,
                 home: root.clone(),
-                swap_workspace_before_git: true,
+                swap_workspace_before_git: swap,
+                pause_before_git: Some((started_tx, resume_rx)),
             },
         );
-        let swap_result = Box::pin(
-            crate::runtime::creation_worker::stage_private_worker_project(&state.runtime, &swapped),
-        )
-        .await;
-        assert!(swap_result.is_err(), "substituted workspace was accepted");
-        let replacement = parent.join(swapped.job.product_conversation_id.as_str());
-        assert_eq!(
-            std::fs::read_to_string(replacement.join("foreign-sentinel")).unwrap(),
-            "foreign"
+        let staging =
+            crate::runtime::creation_worker::stage_private_worker_project(&state.runtime, &swapped);
+        tokio::pin!(staging);
+        tokio::select! {
+            result = &mut staging => panic!("checkout completed before claim-loss fixture: {result:?}"),
+            started = started_rx => started.unwrap(),
+        }
+        sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1")
+            .bind(&swapped_request).execute(db.pool()).await.unwrap();
+        let competing = db
+            .claim_project_product_creation(
+                &swapped_request,
+                "competing-fixture",
+                "competing-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap();
+        assert!(
+            competing.is_none(),
+            "unsettled checkout admitted a competing claim"
         );
-        assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 1);
+        resume_tx.send(()).unwrap();
+        let swap_result = staging.await;
+        assert!(swap_result.is_err(), "stale claim published a checkout");
+        let replacement = parent.join(swapped.job.product_conversation_id.as_str());
+        if swap {
+            assert_eq!(
+                std::fs::read_to_string(replacement.join("foreign-sentinel")).unwrap(),
+                "foreign"
+            );
+            assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 1);
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(replacement.join("0-managed/keep")).unwrap(),
+                "git-content"
+            );
+        }
         let swapped_job = db
             .get_product_creation_job(&swapped_request)
             .await
