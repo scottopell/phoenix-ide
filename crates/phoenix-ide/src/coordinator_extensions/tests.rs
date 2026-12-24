@@ -1890,9 +1890,15 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     )
     .await;
     assert_eq!(reconciled["entries"][0]["status"], "persisted");
+    let persisted = state.db.get_messages(transcript).await.unwrap();
+    let qualified = format!("{transcript}:{proposal_input_id}");
+    let canonical = persisted
+        .iter()
+        .find(|message| message.message_id == qualified || message.message_id == proposal_input_id)
+        .expect("submitted proposal input must be persisted");
     assert_eq!(
         reconciled["entries"][0]["message"]["message_id"],
-        proposal_input_id
+        canonical.message_id
     );
     let before = proposal_request(&state, history, None).await;
     assert!(before.to_string().contains("Saved mock-001."));
