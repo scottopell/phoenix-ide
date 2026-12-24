@@ -3761,7 +3761,8 @@ impl Database {
                AND a.generation = ?4 AND a.worker_id = ?5 AND a.claim_token = ?6 AND a.effect_token = ?7
                AND ((r.status = 'reserved' AND j.status = 'claimed' AND j.claim_generation = ?4
                      AND j.claim_worker_id = ?5 AND j.claim_token = ?6 AND j.claim_lease_until_unix_micros > ?8)
-                    OR (r.status = 'cleanup_required' AND j.status IN ('cancelling', 'deletion_pending')))"
+                    OR (r.status = 'cleanup_required' AND j.status IN ('cancelling', 'deletion_pending')
+                        AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = s.request_id)))"
         )
         .bind(request_id).bind(ordinal).bind(evidence.exact_checkout_oid)
         .bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(effect_token)

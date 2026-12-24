@@ -7050,7 +7050,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     };
     for legacy_first in [true, false] {
         let id = uuid::Uuid::new_v4().to_string();
-        accept_member(
+        let (status, _) = accept_member(
             State(state.clone()),
             Path(project.clone()),
             Json(MemberInput {
@@ -7062,6 +7062,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         )
         .await
         .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
         db.qualification_enable_worker_project(&id);
         let job = db
             .claim_next_product_creation(
@@ -7301,6 +7302,22 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         }
         resume.send(()).unwrap();
         assert!(operation.await.unwrap().is_err());
+        let after_resume = db
+            .get_product_creation_job(&race_request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_resume.status,
+            if point == phoenix_db::ParentFirstTestPoint::BeforeDirectoryAdmission {
+                "cancelled"
+            } else {
+                "cleanup_ambiguous"
+            }
+        );
+        assert!(after_resume.claim_generation > race.claim.generation);
+        assert!(after_resume.published_product_id.is_none());
+        assert!(after_resume.published_conversation_id.is_none());
         let identity: Option<Option<String>> = sqlx::query_scalar(
             "SELECT directory_identity FROM project_parent_first_preparations WHERE request_id=?1",
         )
@@ -7442,6 +7459,26 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         );
         resume.send(()).unwrap();
         assert!(operation.await.unwrap().is_err());
+        let after_resume = db
+            .get_product_creation_job(&race_request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_resume.status, "cleanup_ambiguous");
+        assert!(after_resume.claim_generation > race.claim.generation);
+        assert!(after_resume.published_product_id.is_none());
+        assert!(after_resume.published_conversation_id.is_none());
+        let after_reservations = db
+            .get_product_creation_resource_reservations(&race_request)
+            .await
+            .unwrap();
+        assert_eq!(after_reservations.len(), 1);
+        assert_eq!(after_reservations[0].status, "cleanup_required");
+        assert!(destination.join("0-managed").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(shared.join("keep")).unwrap(),
+            "shared-content"
+        );
         let evidence: (i64, Option<String>) = sqlx::query_as("SELECT shared_link_attempted, shared_link_identity FROM project_parent_first_preparations WHERE request_id=?1")
             .bind(&race_request).fetch_one(db.pool()).await.unwrap();
         assert_eq!(evidence.1, None);
@@ -7928,7 +7965,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     sqlx::query("COMMIT").execute(&mut *legacy).await.unwrap();
     drop(legacy);
     let mut previous_swap_request: Option<String> = None;
-    for swap in [true, false] {
+    for (swap, cancel) in [(true, false), (false, false), (false, true)] {
         let db = reopened_db.clone();
         let state = reopened_state.clone();
         let swapped_request = uuid::Uuid::new_v4().to_string();
@@ -7992,8 +8029,15 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             result = &mut staging => panic!("checkout completed before claim-loss fixture (swap={swap}): {result:?}"),
             started = started_rx => started.unwrap(),
         }
-        sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1")
-            .bind(&swapped_request).execute(db.pool()).await.unwrap();
+        if cancel {
+            assert!(db
+                .cancel_product_creation(&swapped_request, phoenix_time::utc_now())
+                .await
+                .unwrap());
+        } else {
+            sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1")
+                .bind(&swapped_request).execute(db.pool()).await.unwrap();
+        }
         let competing = db
             .claim_project_product_creation(
                 &swapped_request,
@@ -8044,6 +8088,21 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .unwrap();
         assert!(swapped_job.published_conversation_id.is_none());
         assert!(swapped_job.published_product_id.is_none());
+        if cancel {
+            assert_eq!(swapped_job.status, "cancelling");
+            assert!(swapped_job.claim_generation > swapped.claim.generation);
+            let reservations = db
+                .get_product_creation_resource_reservations(&swapped_request)
+                .await
+                .unwrap();
+            assert_eq!(reservations.len(), 1);
+            assert_eq!(reservations[0].status, "cleanup_required");
+            assert!(reservations[0].ownership_token.is_none());
+            let evidence: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?1")
+                .bind(&swapped_request).fetch_one(db.pool()).await.unwrap();
+            assert_eq!(evidence, 0);
+            assert!(!replacement.join("1-shared").exists());
+        }
         let unresolved: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id=?1",
         )
