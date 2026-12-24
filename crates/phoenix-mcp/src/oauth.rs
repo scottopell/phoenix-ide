@@ -121,6 +121,16 @@ pub trait OAuthStore: Send + Sync {
         server_name: &str,
         resource: &str,
     ) -> Result<Option<NativeOAuthGrantCandidate>, String>;
+    async fn ember_desktop_candidate(
+        &self,
+        _server: &str,
+        _resource: &str,
+        _binding: GmailDesktopBinding,
+        _target: &McpOAuthRefreshTarget,
+        _scopes: &[String],
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
+        Ok(None)
+    }
     async fn native_maintenance_candidate(
         &self,
         server_name: &str,
@@ -210,6 +220,8 @@ pub struct MemoryOAuthStore {
     loopback: std::sync::Mutex<HashMap<(String, String), LoopbackRegistration>>,
     tokens: std::sync::Mutex<HashMap<String, OAuthTokenRecord>>,
     removals: std::sync::Mutex<std::collections::HashSet<String>>,
+    #[cfg(test)]
+    pub(crate) fail_next_refresh_write: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -300,6 +312,30 @@ impl OAuthStore for MemoryOAuthStore {
         }))
     }
 
+    async fn ember_desktop_candidate(
+        &self,
+        server: &str,
+        resource: &str,
+        binding: GmailDesktopBinding,
+        target: &McpOAuthRefreshTarget,
+        scopes: &[String],
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
+        if self.removals.lock().unwrap().contains(server) {
+            return Ok(None);
+        }
+        Ok(self.tokens.lock().unwrap().get(server).and_then(|record| {
+            let token = &record.token;
+            (token.resource == resource
+                && token.gmail_desktop_binding == Some(binding)
+                && token.refresh_target.as_ref() == Some(target)
+                && token.loopback_registration_id.is_none()
+                && (!record.is_expired() || token.refresh_token.is_some())
+                && scopes.iter().all(|scope| token.scopes.contains(scope))
+                && token.scopes.iter().all(|scope| scopes.contains(scope)))
+            .then_some(NativeOAuthGrantCandidate::RefreshBound(record.grant_id))
+        }))
+    }
+
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
         let grant_id = McpOAuthGrantId::generate();
         self.tokens.lock().unwrap().insert(
@@ -367,6 +403,13 @@ impl OAuthStore for MemoryOAuthStore {
         predecessor: McpOAuthGrantId,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String> {
+        #[cfg(test)]
+        if self
+            .fail_next_refresh_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("synthetic refresh write failure".into());
+        }
         let mut tokens = self.tokens.lock().unwrap();
         let Some(current) = tokens.get_mut(&token.server_name) else {
             return Ok(false);

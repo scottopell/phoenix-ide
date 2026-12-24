@@ -271,7 +271,9 @@ rule ServerDiscovered {
         -- expiry; omission during refresh retains the prior refresh token.
         -- A stored nonsecret grant binding includes current slot config and
         -- sidecar revision. Gmail Desktop grants are excluded from broker and
-        -- Ember eligibility and do not qualify or activate tools.
+        -- ready legacy OAuth replacement. Ember's generic exact reference may
+        -- pin only the exact Gmail messages/labels readonly scope set (REQ-CEXT-010).
+        -- The opt-in itself does not qualify or activate tools.
 }
 
 -- Discovery of an HTTP server that has no config credential but DOES have a
@@ -761,6 +763,12 @@ rule OAuthAuthorized {
         -- Scope/resource binding and the recovery epoch fence every completion.
         -- Atomically replace the saved slot with a fresh grant ID even for the
         -- same resource and scopes. Discard any retained refresh for the slot.
+        -- A successful native callback returning directly on the same host may
+        -- link to a short-lived receipt for this exact save, not a slot lookup.
+        -- The nonsecret selector confers no authority. Only the normal owner
+        -- browser-origin and direct same-host inspection gates admit the grant
+        -- ID on that page. Neither page is cacheable. Never infer or
+        -- retrospectively accept an absent receipt.
         -- Bind grants received by a dynamically registered loopback client to
         -- that persisted registration.
         -- Local retirement precedes replacement; remote DELETE cannot block it.
@@ -1568,7 +1576,12 @@ invariant NativeOAuthInvocationKeepsItsGrantAndServingConnection {
     -- substitution or grant removal/replacement makes the reference unavailable.
     -- Eligibility requires the original authorization-code exchange target
     -- (issuer, token endpoint, client ID). A legacy grant without that target
-    -- still serves ordinary MCP but cannot be pinned by a Coordinator.
+    -- still serves ordinary MCP but cannot be pinned by a Coordinator. A Gmail
+    -- Desktop grant additionally requires exactly the
+    -- https://www.googleapis.com/auth/gmail.messages.readonly and
+    -- https://www.googleapis.com/auth/gmail.labels.readonly scopes; no other
+    -- Gmail scope set is admitted. This is
+    -- generic native OAuth eligibility, not a Gmail-specific extension catalog.
     -- Recovery from an observed rejection can refresh only the same grant at
     -- its saved target, without challenge rediscovery or browser sign-in.
     -- It retires the serving epoch. A later selection requires a fresh
@@ -1581,9 +1594,13 @@ invariant GmailDesktopGrantStaysBoundToOptedInNativeConfig {
     -- REQ-MCP-023. Eligibility is per native slot and exact opt-in. A stored
     -- nonsecret binding must match the current config and sidecar file revision
     -- observed for the attempt. This states no detection guarantee while the
-    -- Phoenix process is stopped. Such grants are ineligible for broker, Ember,
-    -- and ready legacy OAuth replacement. The option alone does not qualify or
-    -- activate any live tool.
+    -- Phoenix process is stopped. Such grants are ineligible for broker and
+    -- ready legacy OAuth replacement. Ember may reference one only through its
+    -- normal exact grant pin and only with the exact Gmail readonly scope set.
+    -- The option alone does not qualify or activate any live tool. Removing the
+    -- source takes effect through ordinary MCP reconciliation; removing the
+    -- Ember pin also requires activation snapshot restart. No dispatched call
+    -- is recalled.
 }
 
 ------------------------------------------------------------

@@ -230,6 +230,11 @@ async fn mcp_first_sign_in_real_browser() {
     println!("{COMPLETE}");
 }
 
+// Synthetic real-browser native loopback OAuth fixture: exercises the shared
+// Desktop loopback listener (`callbackUrl`) -> canonical Phoenix origin ->
+// owner-admitted sign-in receipt -> `ember_grant` inspection and replacement
+// lineage path against a local synthetic provider (not a Gmail Desktop
+// endpoint/sidecar exchange or live provider call).
 #[allow(clippy::too_many_lines)]
 async fn qualify() {
     let trace_file = tempfile::NamedTempFile::new().unwrap();
@@ -266,7 +271,7 @@ async fn qualify() {
                 "token_endpoint": format!("{}/token", p.base), "code_challenge_methods_supported": ["S256"],
                 "authorization_response_iss_parameter_supported": true}))
         }))
-        .with_state(Provider { base: provider_base, redirect: redirect.clone(), resource: resource.clone(), traffic: traffic.clone() });
+        .with_state(Provider { base: provider_base.clone(), redirect: redirect.clone(), resource: resource.clone(), traffic: traffic.clone() });
     let synthetic = tokio::spawn(serve(mcp_listener, provider));
 
     let mut state = make_test_state().await;
@@ -360,6 +365,8 @@ async fn qualify() {
         .arg("scripts/mcp-first-sign-in-journey.mjs")
         .current_dir(workspace.join("ui"))
         .env("PHOENIX_MCP_FIXTURE_BASE", base)
+        .env("PHOENIX_MCP_FIXTURE_CALLBACK", redirect)
+        .env("PHOENIX_MCP_FIXTURE_PROVIDER", provider_base)
         .env("PHOENIX_MCP_FIXTURE_PASSWORD", OWNER)
         .kill_on_drop(true);
     let output = phoenix_time::timer::timeout(Duration::from_secs(75), command.output())
@@ -371,7 +378,17 @@ async fn qualify() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(db.get_mcp_oauth_token(SLOT).await.unwrap().is_some());
+    let saved = db
+        .get_mcp_oauth_token(SLOT)
+        .await
+        .unwrap()
+        .expect("replacement native OAuth grant saved");
+    let phoenix_mcp::NativeOAuthGrantReview::ReviewRequired(reviewed_grant) =
+        manager.review_native_oauth_grant(SLOT).await
+    else {
+        panic!("expected ready native OAuth grant to remain review_required");
+    };
+    assert_eq!(reviewed_grant, saved.grant_id);
     let trace = std::fs::read_to_string(trace_file.path()).unwrap();
     assert!(trace.lines().any(|line| {
         line.contains("MCP OAuth callback rejected") && line.contains("state mismatch")
@@ -389,6 +406,11 @@ async fn qualify() {
         "code_verifier=",
         "initial-access",
         "initial-refresh",
+        "rotated-access",
+        "rotated-refresh",
+        "renewed-access",
+        "renewed-refresh",
+        OWNER,
     ] {
         assert!(!trace.contains(private), "synthetic OAuth value in trace");
     }

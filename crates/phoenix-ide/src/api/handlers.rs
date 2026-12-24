@@ -121,6 +121,7 @@ const STREAMING_ROUTES: &[&str] = &[
 const MAX_REMOTE_QUERY_REQUEST_BODY_BYTES: usize = 100 * 1024;
 
 const MCP_STATUS_PATH: &str = "/api/mcp/status";
+const MCP_OAUTH_RECEIPT_PATH: &str = "/api/mcp/oauth/receipt/{id}";
 
 async fn peer_fallback_auth(
     State(state): State<AppState>,
@@ -566,6 +567,7 @@ pub(crate) fn create_router_with_inventory(
             post(reauthorize_mcp_server),
         )
         .route("/api/mcp/oauth/callback", get(mcp_oauth_callback))
+        .route(MCP_OAUTH_RECEIPT_PATH, get(mcp_oauth_receipt))
         .route(
             "/api/conversations/{id}/reminders",
             get(super::reminders::list),
@@ -931,7 +933,10 @@ pub(crate) fn create_router_with_inventory(
             state.clone(),
             super::auth::auth_middleware,
         ))
-        .route_layer(middleware::from_fn(mcp_ember_inspection_no_store))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            mcp_review_response,
+        ))
         .route_layer(middleware::from_fn(
             |request: axum::extract::Request, next: middleware::Next| {
                 phoenix_db::operation("http_request", next.run(request))
@@ -9344,19 +9349,58 @@ enum McpGrantInspection {
     Ember(String),
 }
 
-async fn mcp_ember_inspection_no_store(
+async fn mcp_review_response(
+    State(state): State<AppState>,
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
+    let receipt = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|path| path.as_str() == MCP_OAUTH_RECEIPT_PATH);
     let inspection = request.uri().path() == MCP_STATUS_PATH
         && Query::<McpStatusQuery>::try_from_uri(request.uri())
             .map_or(true, |Query(query)| query.ember_grant.is_some());
-    let response = next.run(request).await;
-    if inspection {
+    let denied = if (receipt || inspection) && state.password.is_none() {
+        super::auth::reject_disallowed_passwordless_review_origin(
+            &request,
+            state.deployment.tls.enabled,
+        )
+    } else {
+        None
+    };
+    let response = match denied {
+        Some(response) => response,
+        None => next.run(request).await,
+    };
+    if receipt {
+        mcp_oauth_response(response)
+    } else if inspection {
         mcp_inspection_response(response)
     } else {
         response
     }
+}
+
+fn mcp_direct_owner_local(
+    state: &AppState,
+    peer: Option<&axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: &axum::http::HeaderMap,
+    ember_inspection: bool,
+) -> bool {
+    peer.is_some_and(|axum::Extension(axum::extract::ConnectInfo(peer))| {
+        let direct_loopback =
+            peer.ip().is_loopback() && state.deployment.bind_address.ip().is_loopback();
+        let forwarded = headers.keys().any(|name| {
+            let name = name.as_str();
+            name == "forwarded"
+                || name.starts_with("x-forwarded-")
+                || (name == "x-real-ip" && ember_inspection)
+        });
+        !forwarded
+            && super::local_reveal::client_is_local(peer.ip(), headers)
+            && (direct_loopback || (state.deployment.tls.enabled && state.password.is_some()))
+    })
 }
 
 /// Return ordinary status, or a local owner's exact-slot grant projection.
@@ -9379,19 +9423,12 @@ async fn mcp_status(
     let slot = match &inspection {
         McpGrantInspection::Broker(slot) | McpGrantInspection::Ember(slot) => slot,
     };
-    let direct_local = peer.is_some_and(|axum::Extension(axum::extract::ConnectInfo(peer))| {
-        let direct_loopback =
-            peer.ip().is_loopback() && state.deployment.bind_address.ip().is_loopback();
-        let forwarded = headers.keys().any(|name| {
-            let name = name.as_str();
-            name == "forwarded"
-                || name.starts_with("x-forwarded-")
-                || (name == "x-real-ip" && matches!(&inspection, McpGrantInspection::Ember(_)))
-        });
-        !forwarded
-            && super::local_reveal::client_is_local(peer.ip(), &headers)
-            && (direct_loopback || (state.deployment.tls.enabled && state.password.is_some()))
-    });
+    let direct_local = mcp_direct_owner_local(
+        &state,
+        peer.as_ref(),
+        &headers,
+        matches!(&inspection, McpGrantInspection::Ember(_)),
+    );
     let response = if !direct_local {
         StatusCode::FORBIDDEN.into_response()
     } else if slot.is_empty() || slot.len() > 256 || slot.chars().any(char::is_control) {
@@ -9406,7 +9443,7 @@ async fn mcp_status(
                 if raw_query.is_none_or(|raw| raw.contains('&'))
                     || !phoenix_skills::external::is_valid_extension_name(&slot)
                 {
-                    return StatusCode::BAD_REQUEST.into_response();
+                    return mcp_inspection_response(StatusCode::BAD_REQUEST.into_response());
                 }
                 let projection = match state.mcp_manager.review_native_oauth_grant(&slot).await {
                     NativeOAuthGrantReview::ReviewRequired(grant_id) => serde_json::json!({
@@ -9422,7 +9459,7 @@ async fn mcp_status(
                         "reason": "native_oauth_grant_unavailable",
                     }),
                 };
-                return Json(projection).into_response();
+                Json(projection).into_response()
             }
         }
     };
@@ -9539,12 +9576,25 @@ struct McpOAuthCallbackParams {
 /// authorization server redirects. No app chrome: the tab's only job is to
 /// report the outcome and be closed.
 fn mcp_oauth_callback_page(title: &str, detail: &str) -> Html<String> {
+    mcp_oauth_callback_page_with_receipt(title, detail, None)
+}
+
+fn mcp_oauth_callback_page_with_receipt(
+    title: &str,
+    detail: &str,
+    receipt: Option<uuid::Uuid>,
+) -> Html<String> {
     let title = html_escape(title);
     let detail = html_escape(detail);
+    let receipt = receipt.map_or_else(String::new, |id| {
+        format!(
+            "<p><a href=\"/api/mcp/oauth/receipt/{id}\">Review this sign-in's saved grant</a></p>"
+        )
+    });
     Html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
          <body style=\"font-family: system-ui, sans-serif; margin: 4rem auto; max-width: 32rem;\">\
-         <h1 style=\"font-size: 1.2rem;\">{title}</h1><p>{detail}</p>\
+         <h1 style=\"font-size: 1.2rem;\">{title}</h1><p>{detail}</p>{receipt}\
          <p>You can close this tab and return to Phoenix.</p></body></html>"
     ))
 }
@@ -9568,10 +9618,43 @@ fn html_escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+async fn mcp_oauth_receipt(
+    State(state): State<AppState>,
+    _owner: super::auth::OwnerAuthenticated,
+    Path(id): Path<uuid::Uuid>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let response = if !mcp_direct_owner_local(&state, peer.as_ref(), &headers, true) {
+        StatusCode::FORBIDDEN.into_response()
+    } else if let Some(grant_id) = state.mcp_manager.native_oauth_completion(id) {
+        mcp_oauth_callback_page(
+            "Sign-in receipt",
+            &format!("Saved OAuth grant ID: {grant_id}"),
+        )
+        .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            mcp_oauth_callback_page(
+                "Receipt unavailable",
+                "Start a fresh owner sign-in to obtain a new receipt.",
+            ),
+        )
+            .into_response()
+    };
+    mcp_oauth_response(response)
+}
+
 /// The local OAuth redirect endpoint for MCP servers (REQ-MCP-011): validates
 /// the callback against the pending flow (state nonce + iss), exchanges the
 /// code, and reconnects the server in the background.
-async fn mcp_oauth_callback(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
+async fn mcp_oauth_callback(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let Ok(Query(params)) = Query::<McpOAuthCallbackParams>::try_from_uri(&uri) else {
         return malformed_mcp_oauth_callback();
     };
@@ -9582,22 +9665,35 @@ async fn mcp_oauth_callback(State(state): State<AppState>, uri: axum::http::Uri)
         (Some(code), None) if !code.is_empty() => {
             match state
                 .mcp_manager
-                .complete_oauth_authorization(state_nonce, code, params.iss.as_deref())
+                .complete_oauth_authorization_with_grant(state_nonce, code, params.iss.as_deref())
                 .await
             {
-                Ok(server_name) => {
-                    return mcp_oauth_callback_page(
-                        "Authorization complete",
-                        &format!("Phoenix is connecting to MCP server '{server_name}'."),
-                    )
-                    .into_response();
-                }
-                Err(error @ phoenix_mcp::oauth::OAuthCallbackError::ReadyReconnect) => {
-                    return mcp_oauth_callback_page(
-                        "Authorization saved; connection not ready",
-                        &error.to_string(),
-                    )
-                    .into_response();
+                Ok(completed) => {
+                    let receipt = mcp_direct_owner_local(&state, peer.as_ref(), &headers, true)
+                        .then(|| {
+                            state
+                                .mcp_manager
+                                .remember_native_oauth_completion(&completed)
+                        })
+                        .flatten();
+                    let (title, detail) = if completed.needs_ready_reconnect() {
+                        (
+                            "Authorization saved; connection not ready",
+                            phoenix_mcp::oauth::OAuthCallbackError::ReadyReconnect.to_string(),
+                        )
+                    } else {
+                        (
+                            "Authorization complete",
+                            format!(
+                                "Phoenix is connecting to MCP server '{}'.",
+                                completed.server_name
+                            ),
+                        )
+                    };
+                    return mcp_oauth_response(
+                        mcp_oauth_callback_page_with_receipt(title, &detail, receipt)
+                            .into_response(),
+                    );
                 }
                 Err(error) => error,
             }
@@ -9609,18 +9705,20 @@ async fn mcp_oauth_callback(State(state): State<AppState>, uri: axum::http::Uri)
                 .await
             {
                 Ok(()) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        [
-                            (axum::http::header::CACHE_CONTROL, "no-store"),
-                            (axum::http::header::REFERRER_POLICY, "no-referrer"),
-                        ],
-                        mcp_oauth_callback_page(
-                            "Authorization failed",
-                            mcp_oauth_authorization_error(error),
-                        ),
-                    )
-                        .into_response();
+                    return mcp_oauth_response(
+                        (
+                            StatusCode::BAD_REQUEST,
+                            [
+                                (axum::http::header::CACHE_CONTROL, "no-store"),
+                                (axum::http::header::REFERRER_POLICY, "no-referrer"),
+                            ],
+                            mcp_oauth_callback_page(
+                                "Authorization failed",
+                                mcp_oauth_authorization_error(error),
+                            ),
+                        )
+                            .into_response(),
+                    );
                 }
                 Err(error) => error,
             }
@@ -9628,23 +9726,39 @@ async fn mcp_oauth_callback(State(state): State<AppState>, uri: axum::http::Uri)
         _ => return malformed_mcp_oauth_callback(),
     };
     tracing::warn!(diagnostic = %failure, "MCP OAuth callback rejected");
-    (
-        StatusCode::BAD_REQUEST,
-        mcp_oauth_callback_page("Authorization failed", &failure.to_string()),
+    mcp_oauth_response(
+        (
+            StatusCode::BAD_REQUEST,
+            mcp_oauth_callback_page("Authorization failed", &failure.to_string()),
+        )
+            .into_response(),
     )
-        .into_response()
+}
+
+fn mcp_oauth_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 fn malformed_mcp_oauth_callback() -> Response {
     tracing::warn!("Malformed MCP OAuth callback");
-    (
-        StatusCode::BAD_REQUEST,
-        mcp_oauth_callback_page(
-            "Invalid callback",
-            "The redirect must contain a state and exactly one authorization code or error.",
-        ),
+    mcp_oauth_response(
+        (
+            StatusCode::BAD_REQUEST,
+            mcp_oauth_callback_page(
+                "Invalid callback",
+                "The redirect must contain a state and exactly one authorization code or error.",
+            ),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 /// Re-enable a previously disabled MCP server.
@@ -13797,7 +13911,13 @@ pub(crate) mod hard_delete_cascade_tests {
             ),
         ] {
             let uri = format!("/api/mcp/oauth/callback?{query}").parse().unwrap();
-            let response = super::mcp_oauth_callback(State(state.clone()), uri).await;
+            let response = super::mcp_oauth_callback(
+                State(state.clone()),
+                uri,
+                None,
+                axum::http::HeaderMap::new(),
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
