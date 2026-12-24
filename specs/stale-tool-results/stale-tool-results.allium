@@ -139,9 +139,9 @@ value ToolResultRendering {
 -- (REQ-STR-001).
 --
 -- `clear_trigger_tokens` is the high-water mark above which a sweep is
--- considered (REQ-STR-001), derived upstream from the model's context
--- window and deployment config (REQ-STR-010), so only the resulting integer
--- threshold appears here.
+-- considered (REQ-STR-001), derived upstream from the lower of the model's
+-- input room and any configured continuation token limit, and from deployment
+-- config (REQ-STR-010), so only the resulting integer threshold appears here.
 --
 -- `floor_sequence_id` is the highest round_sequence_id the watermark may
 -- reach: the boundary just before the most recent keep_recent_rounds

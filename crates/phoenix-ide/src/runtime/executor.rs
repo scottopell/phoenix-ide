@@ -11422,6 +11422,11 @@ where
             ));
         let mut counting = CountingBudget::new();
         let clearing_room = input_limit.saturating_sub(trusted_token_reserve);
+        // A configured continuation limit must not preempt clearing (REQ-STR-001).
+        let sweep_room = self
+            .context
+            .continuation_token_limit()
+            .map_or(clearing_room, |limit| clearing_room.min(limit));
         let reported_pressure = self.storage.get_last_turn_prompt_tokens(&conv_id).await.unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to read last-turn usage; holding proactive clearing watermark");
             None
@@ -11436,7 +11441,7 @@ where
             &self.clearable_names,
             prior_watermark,
             reported_pressure,
-            clearing_room,
+            sweep_room,
         )
         .new_watermark
             > prior_watermark;
@@ -11472,7 +11477,7 @@ where
         let should_sweep = proposed_sweep
             && sweep_pressure.is_some_and(|pressure| {
                 pressure
-                    > i64::try_from(clearing_room * CLEAR_TRIGGER_NUM / CLEAR_TRIGGER_DEN)
+                    > i64::try_from(sweep_room * CLEAR_TRIGGER_NUM / CLEAR_TRIGGER_DEN)
                         .unwrap_or(i64::MAX)
             });
         let initial_local = accounting.local_prediction;
@@ -11493,7 +11498,7 @@ where
                     .raw_budget(clearing_room)
                     .saturating_sub(fixed_tokens)
             } else {
-                clearing_room
+                sweep_room
             };
             let pressure = if exceeds_capacity {
                 Some(i64::try_from(estimate_messages_tokens(&frozen_messages)).unwrap_or(i64::MAX))
@@ -13074,11 +13079,16 @@ where
             cache_key: PromptCacheKey::stable(&self.context.conversation_id),
         };
         let mut counting = CountingBudget::new();
+        let planning_window = capacity::planning_context_window(
+            client.as_ref(),
+            self.context.context_window,
+            self.context.output_budget,
+        );
         let capacity = SuccessorCapacity {
-            context_window: capacity::planning_context_window(
-                client.as_ref(),
-                self.context.context_window,
+            context_window: capacity::successor_context_window(
+                planning_window,
                 self.context.output_budget,
+                self.context.continuation_token_limit(),
             ),
             ordinary_overhead_tokens: estimate_fixed_request_tokens(&system, &tool_availability)
                 .saturating_add(MESSAGE_OVERHEAD_TOKENS),
@@ -13126,7 +13136,7 @@ where
                 &self.context.conversation_id,
                 &self.context.root_conversation_id,
                 client.as_ref(),
-                capacity.context_window,
+                planning_window,
                 review.source.fits(),
                 projection_started,
             ))
@@ -13475,7 +13485,11 @@ where
         };
         let mut counting = CountingBudget::new();
         let mut successor_capacity = SuccessorCapacity {
-            context_window,
+            context_window: capacity::successor_context_window(
+                context_window,
+                self.context.output_budget,
+                self.context.continuation_token_limit(),
+            ),
             ordinary_overhead_tokens: estimate_fixed_request_tokens(
                 &ordinary_system,
                 &tool_availability,
@@ -13500,7 +13514,8 @@ where
                     successor_capacity
                         .ordinary_overhead_tokens
                         .saturating_add(estimate_successor_handoff_tokens("")),
-                    context_window
+                    successor_capacity
+                        .context_window
                         .saturating_sub(continuation_output_reserve)
                         .saturating_sub(capacity::SUCCESSOR_WORKING_ROOM_TOKENS),
                 )
@@ -13569,11 +13584,6 @@ where
             fallback_raw_input_limit.saturating_sub(next_compaction_overhead);
         let handoff_target = handoff_target
             .min(next_compaction_input_budget)
-            .min(
-                self.context
-                    .continuation_token_limit()
-                    .map_or(usize::MAX, |limit| limit / 4),
-            )
             .saturating_sub(
                 approved_task_pointer
                     .as_deref()
@@ -14030,7 +14040,7 @@ where
                     let projected_handoff_tokens = estimate_successor_handoff_tokens(&summary);
                     let mut successor_review = super::HandoffCapacityReview {
                         counting_method: super::CapacityCountingMethod::ConservativeLocalEstimate,
-                        context_window_tokens: context_window,
+                        context_window_tokens: successor_capacity.context_window,
                         required_overhead_tokens: successor_capacity.ordinary_overhead_tokens,
                         output_reservation_tokens: successor_capacity.output_tokens,
                         successor_working_room_tokens: successor_capacity.working_room_tokens(),
@@ -14077,7 +14087,8 @@ where
                     let successor_validation = if successor_review.fits() {
                         Ok(())
                     } else if let Some(provider_tokens) = successor_review.provider_input_tokens {
-                        let input_limit = context_window
+                        let input_limit = successor_capacity
+                            .context_window
                             .saturating_sub(successor_review.output_reservation_tokens)
                             .saturating_sub(successor_review.successor_working_room_tokens);
                         Err(format!("The provider counted {provider_tokens} input tokens for the successor, exceeding its {input_limit}-token input budget after the output reservation and successor working room. Review a shorter handoff or select a model with more input capacity."))
@@ -19338,10 +19349,14 @@ mod authoritative_user_message_effect_tests {
         rt.llm_task_handle.take().unwrap().await.unwrap();
         let requests = rt.llm_client.recorded_requests();
         let prompt = format!("{:?}", requests[0].messages.last().unwrap().content);
-        assert!(
-            prompt.contains("must be at most 100000 estimated"),
-            "{prompt}"
-        );
+        let target: usize = prompt
+            .split("must be at most ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((200_000..=300_000).contains(&target), "{target}");
     }
 
     #[tokio::test]
@@ -37737,10 +37752,12 @@ mod stale_tool_result_clearing_tests {
                     .map(|tokens| ProviderInputCount::OpenAiCompleteInput { tokens }))
             }
         }
-        for (pressure, tokens, swept, counts) in [
-            (180_000, None, true, 1),
-            (180_000, Some(10_000), false, 1),
-            (1_000, None, false, 0),
+        for (pressure, tokens, limit, swept, counts) in [
+            (180_000, None, None, true, 1),
+            (180_000, Some(10_000), None, false, 1),
+            (1_000, None, None, false, 0),
+            (90_000, None, None, false, 0),
+            (90_000, None, Some(100_000), true, 1),
         ] {
             let cwd = tempfile::TempDir::new().unwrap();
             let conv = "ordinary-proactive-clearing";
@@ -37784,6 +37801,7 @@ mod stale_tool_result_clearing_tests {
                 event_tx,
                 SseBroadcaster::new(16, 0),
             );
+            runtime.context.set_continuation_token_limit(limit);
             assert!(runtime
                 .execute_effect(Effect::RequestLlm)
                 .await

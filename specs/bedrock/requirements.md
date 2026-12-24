@@ -853,10 +853,11 @@ AND compare against model-specific context window size
 THE SYSTEM SHALL set the continuation threshold to 90% of the effective route's context window
 AND, WHERE the operator configures a continuation token limit for that route (REQ-LLM-020), SHALL use the lower of that limit and 90%
 
-WHEN generating a continuation summary under a configured continuation token limit
-THE SYSTEM SHALL request a handoff of at most one quarter of that limit
+WHEN planning, generating, or reviewing a successor's handoff under a configured continuation token limit
+THE SYSTEM SHALL bound the successor's input space by that limit as well as by the model's input capacity
+AND SHALL apply the same instruction, tool, and working-room reservations within the lower bound
 
-**Rationale:** Users need graceful handling when conversations grow long. Triggering at 90% leaves room (~20k tokens on 200k models) for the continuation summary while avoiding hard failures. Rejecting tools at the threshold boundary prevents context overflow. A configured lower limit lets operators bound cost and quality drift on very large windows; a quarter-sized handoff leaves the successor room to work before it reaches the same limit.
+**Rationale:** Users need graceful handling when conversations grow long. Triggering at 90% leaves room (~20k tokens on 200k models) for the continuation summary while avoiding hard failures. Rejecting tools at the threshold boundary prevents context overflow. A configured lower limit lets operators bound cost and quality drift on very large windows; bounding the handoff by the same limit leaves the successor room to work before it compacts again.
 
 ---
 

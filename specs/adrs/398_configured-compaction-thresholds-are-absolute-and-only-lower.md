@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-24
-- **Affects:** REQ-LLM-020, REQ-BED-019, REQ-BED-023, REQ-BED-024
+- **Affects:** REQ-LLM-020, REQ-BED-019, REQ-BED-023, REQ-BED-024, REQ-STR-001
 
 ## Context
 
@@ -20,7 +20,9 @@ For sub-agents, applying the limit would bound their cost, but they have no cont
 
 Adopt option 3, as chosen by the operator. The limit is the lower of the configured count and 90% of the effective route's window, so configuration cannot remove the room reserved for the continuation summary. Sub-agents keep 90%. The context indicator keeps its full-window scale and marks the configured point.
 
-Values below 50,000 tokens are rejected because standing instructions and tool schemas alone would make such a conversation compact continuously. Under a configured limit the summary is asked to stay within a quarter of it, so a successor does not start near its own threshold.
+Values below 50,000 tokens are rejected because standing instructions and tool schemas alone would make such a conversation compact continuously. The limit also bounds the successor's input space when a handoff is planned, generated or reviewed. When instructions and tools leave no useful room below it, continuation stops with a capacity conflict instead of producing successors that compact at once.
+
+Stale tool-result clearing takes its high-water mark from the lower of the model's input room and the configured limit. Otherwise a lower limit would summarize a conversation that clearing could have kept at full fidelity.
 
 ## Consequences
 
