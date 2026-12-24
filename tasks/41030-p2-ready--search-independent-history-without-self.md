@@ -1,0 +1,5 @@
+# Search history without crowding out independent evidence
+
+Global `search_conversations` indexes assistant tool calls and tool results as well as conversation prose, including the requesting research child's own queries and previous search results. In a production context-compiler investigation, repeated hits from the requester's own task and research exhausted the child's budget without recovering the primary design. The search description warns about this, but cannot prevent self-hits from occupying the ten-result limit.
+
+Evaluate an opt-in filter excluding the exact current transcript, bound from trusted tool context and applied inside the retrieval query before ranking and limit. Preserve the default and Coordinator exclusion, distinguish the current transcript from predecessors/siblings, and do not widen authority. Test more than ten matching self-hits alongside external evidence, plus normal omitted/false behavior and named-Coordinator exclusion. Cite and read original evidence rather than treating copied snippets as independent sources.
