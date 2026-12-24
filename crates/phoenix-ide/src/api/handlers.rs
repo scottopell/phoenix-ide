@@ -933,7 +933,10 @@ pub(crate) fn create_router_with_inventory(
             state.clone(),
             super::auth::auth_middleware,
         ))
-        .route_layer(middleware::from_fn(mcp_review_no_store))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            mcp_review_response,
+        ))
         .route_layer(middleware::from_fn(
             |request: axum::extract::Request, next: middleware::Next| {
                 phoenix_db::operation("http_request", next.run(request))
@@ -9346,7 +9349,11 @@ enum McpGrantInspection {
     Ember(String),
 }
 
-async fn mcp_review_no_store(request: axum::extract::Request, next: middleware::Next) -> Response {
+async fn mcp_review_response(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
     let receipt = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
@@ -9354,7 +9361,15 @@ async fn mcp_review_no_store(request: axum::extract::Request, next: middleware::
     let inspection = request.uri().path() == MCP_STATUS_PATH
         && Query::<McpStatusQuery>::try_from_uri(request.uri())
             .map_or(true, |Query(query)| query.ember_grant.is_some());
-    let response = next.run(request).await;
+    let denied = if (receipt || inspection) && state.password.is_none() {
+        super::auth::reject_disallowed_browser_origin(&request, state.deployment.tls.enabled)
+    } else {
+        None
+    };
+    let response = match denied {
+        Some(response) => response,
+        None => next.run(request).await,
+    };
     if receipt {
         mcp_oauth_response(response)
     } else if inspection {

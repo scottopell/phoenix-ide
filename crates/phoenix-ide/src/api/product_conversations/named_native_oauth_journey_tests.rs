@@ -476,6 +476,39 @@ fn owner_named_chat_journey_through_pinned_native_oauth() {
     println!("\n{COMPLETE}");
 }
 
+async fn check_passwordless_review_origin(mut state: AppState, receipt_path: &str) {
+    state.password = None;
+    let app = crate::api::handlers::create_router(state);
+    let inspection_path = format!("/api/mcp/status?ember_grant={SLOT}");
+    for path in [receipt_path, inspection_path.as_str()] {
+        for site in ["cross-site", "same-site"] {
+            let denied = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(path)
+                        .header("sec-fetch-site", site)
+                        .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+        }
+    }
+    let receipt = app
+        .oneshot(
+            axum::http::Request::get(receipt_path)
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.status(), StatusCode::OK);
+}
+
 #[allow(clippy::too_many_lines)]
 async fn check_named_chat_journey(anchor: &Path) {
     use crate::coordinator_extensions::{
@@ -627,6 +660,7 @@ async fn check_named_chat_journey(anchor: &Path) {
         .unwrap();
     let (selector, _) = link.split_once('"').unwrap();
     let receipt_path = format!("/api/mcp/oauth/receipt/{selector}");
+    check_passwordless_review_origin(state.clone(), &receipt_path).await;
     for (cookie, origin, forwarded, expected) in [
         (None, "same-origin", false, StatusCode::UNAUTHORIZED),
         (Some(cookie), "cross-site", false, StatusCode::FORBIDDEN),

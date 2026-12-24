@@ -550,6 +550,13 @@ fn browser_origin(req: &Request<Body>, native_tls: bool) -> BrowserOrigin {
     )
 }
 
+pub(super) fn reject_disallowed_browser_origin(
+    req: &Request<Body>,
+    native_tls: bool,
+) -> Option<Response> {
+    (browser_origin(req, native_tls) == BrowserOrigin::Denied).then(browser_origin_denied)
+}
+
 fn browser_origin_denied() -> Response {
     (
         StatusCode::FORBIDDEN,

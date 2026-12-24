@@ -4,6 +4,7 @@ use crate::runtime::{ToolExecutor, ToolRegistryExecutor};
 use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use phoenix_core::domain::product_conversation::ProductConversationId;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -284,7 +285,7 @@ tools = ["read"]
     // A pin is not a live native binding. Discovery and dispatch both stay
     // closed when the runtime has no native manager, including for an allowed
     // tool; an unselected tool is rejected before attempting resolution.
-    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert!(ember.definitions(&HashSet::new()).await.is_empty());
     assert!(ember
         .resolve("mail__read", Some(&json!({"type": "object"})))
         .await
@@ -387,6 +388,10 @@ fn assert_ember_model_declaration(definitions: &[phoenix_llm::ToolDefinition], s
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one synthetic grant from discovery through dispatch and replacement"
+)]
 async fn ember_native_oauth_pin_discovers_and_dispatches_only_current_allowlisted_tools() {
     use axum::{
         extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,

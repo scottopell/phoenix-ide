@@ -212,13 +212,14 @@ impl HttpTransport {
             format!("MCP server '{name}': failed to build exact-endpoint HTTP client: {e}")
         })?;
         #[cfg(test)]
-        let test_url = DESKTOP_TEST_RESOURCE
-            .try_with(|fixture| {
-                assert_eq!(url, crate::gmail_desktop::RESOURCE);
-                assert!(matches!(bearer_policy, BearerPolicy::GmailDesktop(_)));
-                fixture.clone()
-            })
-            .ok();
+        let test_url = DESKTOP_TEST_RESOURCE.try_with(Clone::clone).ok();
+        #[cfg(test)]
+        if test_url.is_some()
+            && (url != crate::gmail_desktop::RESOURCE
+                || !matches!(bearer_policy, BearerPolicy::GmailDesktop(_)))
+        {
+            return Err("Desktop test resource requires the canonical Desktop route".to_owned());
+        }
         Ok(Self {
             name: name.to_string(),
             client,

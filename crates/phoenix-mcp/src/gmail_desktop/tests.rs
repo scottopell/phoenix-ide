@@ -1003,13 +1003,13 @@ async fn fake_desktop_mcp_provider_with_faults(
                 }
             };
             let wire = String::from_utf8_lossy(&request[..body_end]).into_owned();
-            let body_offset = wire.find("\r\n\r\n").unwrap() + 4;
             if !wire.starts_with("POST ") {
                 requests.push(wire);
                 stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                 continue;
             }
-            let message: Value = serde_json::from_str(&wire[body_offset..]).unwrap();
+            let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+            let message: Value = serde_json::from_str(body).unwrap();
             let method = message.get("method").and_then(Value::as_str).unwrap_or("");
             requests.push(wire);
             if method == "tools/call" && faults.drop_tool_calls.load(Ordering::SeqCst) {
@@ -1060,6 +1060,10 @@ async fn fake_desktop_mcp_provider_with_faults(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pin exercised across successive invalidations"
+)]
 async fn ember_gmail_desktop_pin_lists_and_calls_only_current_synthetic_grant() {
     use crate::McpOneShotError;
 
@@ -1199,8 +1203,8 @@ async fn ember_gmail_desktop_pin_lists_and_calls_only_current_synthetic_grant() 
 }
 
 fn has_authorization_header(wire: &str, expected: &str) -> bool {
-    let headers_end = wire.find("\r\n\r\n").unwrap_or(wire.len());
-    wire[..headers_end].lines().any(|line| {
+    let (headers, _) = wire.split_once("\r\n\r\n").unwrap_or((wire, ""));
+    headers.lines().any(|line| {
         line.split_once(':').is_some_and(|(name, value)| {
             name.eq_ignore_ascii_case("authorization") && value.trim() == expected
         })
