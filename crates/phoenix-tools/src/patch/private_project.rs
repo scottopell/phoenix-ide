@@ -111,12 +111,7 @@ fn apply(
         return Err("clipboard operations are unavailable for private Project patches".into());
     }
     let parts: Vec<_> = input.path.split('/').collect();
-    if parts.len() != 2
-        || parts[0] != "0-managed"
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || *p == "." || *p == ".." || *p == ".git")
-    {
+    if parts.as_slice() != ["0-managed", "keep"] {
         return Err("only existing managed files with safe relative paths are allowed".into());
     }
     let mut dir = OpenOptions::new()
@@ -256,10 +251,11 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("managed");
         std::fs::create_dir(&root).unwrap();
-        let managed = root.join("file");
+        let managed = root.join("keep");
         let outside = fixture.path().join("outside");
         std::fs::write(&managed, "before").unwrap();
         std::fs::write(&outside, "before").unwrap();
+        std::fs::write(root.join(".git"), "gitdir: protected").unwrap();
         symlink(&outside, root.join("link")).unwrap();
         symlink(fixture.path(), root.join("dirlink")).unwrap();
         std::fs::hard_link(&outside, root.join("hardlink")).unwrap();
@@ -273,6 +269,7 @@ mod tests {
             "0-managed/../outside",
             "1-shared/outside",
             "0-managed/.git/config",
+            "0-managed/.GIT",
             "0-managed/link",
             "0-managed/dirlink/outside",
             "0-managed/hardlink",
@@ -285,6 +282,10 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&managed).unwrap(), "before");
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "before");
+            assert_eq!(
+                std::fs::read_to_string(root.join(".git")).unwrap(),
+                "gitdir: protected"
+            );
         }
         for path in ["0-managed/subdir/file", "0-managed/subdir/../file"] {
             assert!(
@@ -293,14 +294,14 @@ mod tests {
             );
         }
         let replacement: PatchInput = serde_json::from_value(serde_json::json!({
-            "path": "0-managed/file",
+            "path": "0-managed/keep",
             "patches": [{"operation":"overwrite", "newText":"replacement"}]
         }))
         .unwrap();
         assert!(apply(&root, &identity, &replacement, &planner).is_err());
         assert_eq!(std::fs::read_to_string(&managed).unwrap(), "before");
-        assert!(apply(&root, "wrong-identity", &input("0-managed/file"), &planner).is_err());
-        apply(&root, &identity, &input("0-managed/file"), &planner).unwrap();
+        assert!(apply(&root, "wrong-identity", &input("0-managed/keep"), &planner).is_err());
+        apply(&root, &identity, &input("0-managed/keep"), &planner).unwrap();
         assert_eq!(std::fs::read_to_string(&managed).unwrap(), "after");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "before");
     }

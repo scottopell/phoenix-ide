@@ -6667,11 +6667,12 @@ impl RuntimeManager {
         let mut registrations = self.private_followup_dispatch.lock().await;
         let registration = registrations.get(conversation_id)?;
         if let Event::AuthoritativeUserMessage { authority, payload } = event {
-            if authority.turn_id.0 != registration.turn_id
-                || payload.message_id() != registration.message_id
-            {
+            if authority.turn_id.0 != registration.turn_id {
+                return None;
+            }
+            if payload.message_id() != registration.message_id {
                 return Some(Err(
-                    "private Project turn is already bound to a different admission".into(),
+                    "private Project registered message identity changed".into()
                 ));
             }
             let event_authority = phoenix_db::LocalAttemptAuthority {
