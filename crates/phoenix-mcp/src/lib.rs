@@ -10117,6 +10117,41 @@ args = ["\u0000"]
         }
     }
 
+    #[test]
+    fn native_completion_receipt_keeps_exact_reconnect_grant_until_expiry() {
+        let manager = McpClientManager::new();
+        let saved = McpOAuthGrantId::from_bytes([1; 16]);
+        let replacement = McpOAuthGrantId::from_bytes([2; 16]);
+        let completed = CompletedOAuthAuthorization {
+            server_name: "native".into(),
+            native_grant_id: Some(saved),
+            connection: OAuthCompletionConnection::ReadyReconnect,
+        };
+        assert!(completed.needs_ready_reconnect());
+        let original = manager
+            .remember_native_oauth_completion(&completed)
+            .unwrap();
+        let next = manager
+            .remember_native_oauth_completion(&CompletedOAuthAuthorization {
+                server_name: completed.server_name,
+                native_grant_id: Some(replacement),
+                connection: OAuthCompletionConnection::Normal,
+            })
+            .unwrap();
+        assert_eq!(manager.native_oauth_completion(original), Some(saved));
+        assert_eq!(manager.native_oauth_completion(next), Some(replacement));
+        manager
+            .oauth
+            .completed_native_grants
+            .lock()
+            .unwrap()
+            .get_mut(&original)
+            .unwrap()
+            .1 = oauth::now_unix();
+        assert_eq!(manager.native_oauth_completion(original), None);
+        assert_eq!(manager.native_oauth_completion(next), Some(replacement));
+    }
+
     #[tokio::test]
     async fn native_oauth_grant_requires_native_provenance_and_oauth_config() {
         let manager = McpClientManager::new();
