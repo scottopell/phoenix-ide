@@ -263,10 +263,16 @@ impl CoordinatorExtensions {
         }
         if let Some(manager) = &self.native {
             for (server, pin) in self.policy.native_oauth_servers() {
-                let Some(binding) = manager
-                    .bind_native_oauth(server, &pin.endpoint, pin.grant_id)
-                    .await
-                else {
+                let binding = if self.policy.is_ember() {
+                    manager
+                        .bind_ember_native_oauth(server, &pin.endpoint, pin.grant_id)
+                        .await
+                } else {
+                    manager
+                        .bind_native_oauth(server, &pin.endpoint, pin.grant_id)
+                        .await
+                };
+                let Some(binding) = binding else {
                     continue;
                 };
                 let Ok(tools) = manager.bound_tool_definitions(&binding).await else {

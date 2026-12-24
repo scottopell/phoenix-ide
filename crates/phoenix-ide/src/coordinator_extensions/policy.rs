@@ -63,6 +63,7 @@ struct ScopedServer {
 
 #[derive(Debug, Clone, Default)]
 struct IdentityActivation {
+    is_ember: bool,
     servers: BTreeMap<String, Option<BTreeSet<String>>>,
     native_oauth: BTreeMap<String, NativeOAuthServer>,
     named_native_oauth: BTreeMap<String, NativeOAuthServer>,
@@ -253,7 +254,8 @@ impl ExtensionSnapshot {
     ) {
         self.identities.retain(|id, activation| {
             let named_pins = std::mem::take(&mut activation.named_native_oauth);
-            if ember == Some(id) {
+            activation.is_ember = ember == Some(id);
+            if activation.is_ember {
                 return true;
             }
             if !enabled_named.contains(id) {
@@ -301,6 +303,7 @@ impl ExtensionSnapshot {
         (!servers.is_empty() || !native_oauth.is_empty() || skills.is_some()).then(|| {
             Arc::new(EffectiveExtensionPolicy {
                 identity: identity.clone(),
+                is_ember: activation.is_ember,
                 servers,
                 native_oauth,
                 skills,
@@ -390,6 +393,7 @@ struct ActivatedServer {
 #[derive(Debug)]
 pub struct EffectiveExtensionPolicy {
     identity: ProductConversationId,
+    is_ember: bool,
     servers: BTreeMap<String, ActivatedServer>,
     native_oauth: BTreeMap<String, NativeOAuthServer>,
     skills: Option<ExternalSkillCatalog>,
@@ -399,6 +403,11 @@ impl EffectiveExtensionPolicy {
     #[must_use]
     pub fn identity(&self) -> &ProductConversationId {
         &self.identity
+    }
+
+    #[must_use]
+    pub(super) fn is_ember(&self) -> bool {
+        self.is_ember
     }
 
     /// True when `server` is activated and `tool` passes its optional allowlist.

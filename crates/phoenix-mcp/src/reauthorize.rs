@@ -233,7 +233,7 @@ impl McpClientManager {
         nonce: &str,
         code: &str,
         iss: Option<&str>,
-    ) -> Option<Result<String, OAuthCallbackError>> {
+    ) -> Option<Result<super::CompletedOAuthAuthorization, OAuthCallbackError>> {
         let (name, flow, target) = {
             let mut flows = self.oauth.pending.lock().unwrap();
             let (name, pending) = flows
@@ -264,7 +264,13 @@ impl McpClientManager {
                     .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
                     .await;
             }
-            result.map(|()| name)
+            result.map(
+                |(grant_id, connection)| super::CompletedOAuthAuthorization {
+                    server_name: name,
+                    native_grant_id: Some(grant_id),
+                    connection,
+                },
+            )
         })
         .await
         .unwrap_or(Err(OAuthCallbackError::ReadyOutcomeUnknown));
@@ -278,7 +284,7 @@ impl McpClientManager {
         code: &str,
         flow: FlowSnapshot,
         target: ReadyReauthorization,
-    ) -> Result<(), OAuthCallbackError> {
+    ) -> Result<(McpOAuthGrantId, super::OAuthCompletionConnection), OAuthCallbackError> {
         let binding = &target.binding;
         if !self.ready_attempt_current(name, nonce, &target).await {
             return Err(OAuthCallbackError::Superseded);
@@ -361,16 +367,18 @@ impl McpClientManager {
             Self::discard_ready_candidate(candidate).await;
             return Err(OAuthCallbackError::ReadyHandshake);
         }
-        self.cut_over_ready_reauthorization(
-            name,
-            nonce,
-            target,
-            replacement,
-            record,
-            registration,
-            candidate,
-        )
-        .await
+        let connection = self
+            .cut_over_ready_reauthorization(
+                name,
+                nonce,
+                target,
+                replacement,
+                record,
+                registration,
+                candidate,
+            )
+            .await?;
+        Ok((replacement, connection))
     }
 
     async fn ready_attempt_current(
@@ -414,7 +422,7 @@ impl McpClientManager {
         record: OAuthTokenWrite,
         registration: oauth::OAuthRegistrationRecord,
         candidate: McpServer,
-    ) -> Result<(), OAuthCallbackError> {
+    ) -> Result<super::OAuthCompletionConnection, OAuthCallbackError> {
         let gate = self.oauth.mutation_gate(name);
         let serial = gate.lock_owned().await;
         let availability = self.oauth.ready_availability_gate(name);
@@ -465,7 +473,7 @@ impl McpClientManager {
         match outcome {
             Ok(ReadyReplacement::Published(_epoch)) => {
                 self.observe_session_reset(name.to_owned(), &handle, reset, None);
-                Ok(())
+                Ok(super::OAuthCompletionConnection::Normal)
             }
             Ok(ReadyReplacement::Refused(candidate)) => {
                 Self::discard_ready_candidate(candidate).await;
@@ -482,7 +490,7 @@ impl McpClientManager {
             Ok(ReadyReplacement::CommittedButUnavailable(candidate, failed_epoch)) => {
                 Self::discard_ready_candidate(candidate).await;
                 self.recover_committed_reauthorization(name, handle, failed_epoch, replacement);
-                Err(OAuthCallbackError::ReadyReconnect)
+                Ok(super::OAuthCompletionConnection::ReadyReconnect)
             }
             Err(_) => {
                 match self
@@ -492,7 +500,7 @@ impl McpClientManager {
                     .await
                 {
                     Ok(Some(NativeOAuthGrantCandidate::RefreshBound(id))) if id == replacement => {
-                        Err(OAuthCallbackError::ReadyReconnect)
+                        Ok(super::OAuthCompletionConnection::ReadyReconnect)
                     }
                     _ => Err(OAuthCallbackError::ReadyOutcomeUnknown),
                 }
@@ -522,7 +530,10 @@ impl McpClientManager {
             drop(serial);
             let _ = manager.connect_actor_owned(
                 &name, &snapshot.config, &handle, epoch,
-                super::OAuthHandshakeAction::Pinned(replacement, super::PinnedRecoveryStep::Reconnect), None,
+                super::OAuthHandshakeAction::Pinned(
+                    super::NativeGrantPin { id: replacement, audience: super::NativeGrantAudience::Named },
+                    super::PinnedRecoveryStep::Reconnect,
+                ), None,
             ).await;
         }));
     }

@@ -139,21 +139,30 @@ impl SupervisorHandle {
     }
 
     pub(crate) fn connecting(config: McpServerConfig) -> Self {
-        Self::spawn(config, SupervisorState::Connecting)
+        Self::spawn(config, SupervisorState::Connecting, false)
     }
 
     #[cfg(test)]
     pub(crate) fn connected(server: McpServer) -> Self {
-        let config = server.config();
-        Self::spawn(config, SupervisorState::Ready(Arc::new(server)))
+        Self::connected_from_source(server, false)
     }
 
-    fn spawn(config: McpServerConfig, state: SupervisorState) -> Self {
+    #[cfg(test)]
+    pub(crate) fn connected_from_source(server: McpServer, native_user_source: bool) -> Self {
+        let config = server.config();
+        Self::spawn(
+            config,
+            SupervisorState::Ready(Arc::new(server)),
+            native_user_source,
+        )
+    }
+
+    fn spawn(config: McpServerConfig, state: SupervisorState, native_user_source: bool) -> Self {
         let initial = Snapshot {
             recovery_target: RecoveryTarget::Configured,
             epoch: 0,
             owner_reauthorization_epoch: None,
-            native_user_source: false,
+            native_user_source,
             state: state.clone(),
             config,
             last_error: None,

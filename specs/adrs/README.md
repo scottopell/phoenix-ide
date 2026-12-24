@@ -619,7 +619,9 @@ Local MCP broker operators may approve reviewed read tools on a mixed-scope save
 Global Ember earns one reconciliation opportunity after successful genuine work, retains it while ordinary inputs or viable sources cover it, and spends it only with a direct system input commit: [384](384_bound-global-ember-reconciliation-to-one-opportunity.md), implementing REQ-GR-025–028 and affecting REQ-GR-007.
 
 
-Gmail Desktop OAuth uses an explicit native MCP opt-in, a protected fixed sibling client file, exact Google endpoints and a config/file-revision-bound grant excluded from broker and Ember eligibility: [389](389_opt-in-gmail-desktop-oauth-for-native-mcp.md), under REQ-MCP-023; live activation is separate.
+Gmail Desktop OAuth uses an explicit native MCP opt-in, a protected fixed sibling client file, exact Google endpoints and a config/file-revision-bound grant excluded from broker eligibility; ADR-394 qualifies its exact-scope Ember eligibility: [389](389_opt-in-gmail-desktop-oauth-for-native-mcp.md), under REQ-MCP-023; live activation is separate.
+
+Ember may reference a Gmail Desktop native grant only through its generic exact pin and only for the exact Gmail messages/labels readonly scope set; the owner callback receipt is gated, nonsecret and non-retroactive: [394](394_ember-can-pin-a-gmail-desktop-native-oauth-grant.md), qualifying ADR-389 under REQ-CEXT-010 and REQ-MCP-023.
 
 Standalone managed workspaces use external, identity-bound locations without changing Close recovery: [391](391_external-standalone-workspace-placement.md), affecting REQ-PROJ-005 and REQ-CCR-005.
 

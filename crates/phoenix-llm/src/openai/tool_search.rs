@@ -70,11 +70,58 @@ pub(super) fn validate_mode(
 }
 
 fn function(tool: &ToolDefinition, defer: bool) -> ResponsesApiTool {
+    let mut parameters = tool.input_schema.clone();
+    omit_byte_format(&mut parameters);
     ResponsesApiTool::Function {
         name: tool.name.clone(),
         description: tool.description.clone(),
-        parameters: tool.input_schema.clone(),
+        parameters,
         defer_loading: (defer && tool.defer_loading).then_some(true),
+    }
+}
+
+// Responses rejects the OpenAPI `byte` annotation, including in replayed
+// tool search results. Only visit schema positions on the wire copy: a field
+// named `format`, a default, or an enum value is application data.
+fn omit_byte_format(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    if object.get("format").and_then(Value::as_str) == Some("byte") {
+        object.remove("format");
+        tracing::debug!("omitting unsupported byte format from OpenAI Responses tool schema");
+    }
+    for (key, value) in object {
+        match key.as_str() {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
+            | "dependencies" => {
+                if let Some(schemas) = value.as_object_mut() {
+                    for child in schemas.values_mut() {
+                        omit_byte_format(child);
+                    }
+                }
+            }
+            "items" if value.is_object() => omit_byte_format(value),
+            "items" | "prefixItems" | "allOf" | "anyOf" | "oneOf" => {
+                if let Some(schemas) = value.as_array_mut() {
+                    for child in schemas {
+                        omit_byte_format(child);
+                    }
+                }
+            }
+            "additionalItems"
+            | "additionalProperties"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "propertyNames"
+            | "contains"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contentSchema" => omit_byte_format(value),
+            _ => {}
+        }
     }
 }
 

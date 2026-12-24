@@ -211,6 +211,15 @@ impl HttpTransport {
         let exact_endpoint_client = exact_endpoint_client.build().map_err(|e| {
             format!("MCP server '{name}': failed to build exact-endpoint HTTP client: {e}")
         })?;
+        #[cfg(test)]
+        let test_url = DESKTOP_TEST_RESOURCE.try_with(Clone::clone).ok();
+        #[cfg(test)]
+        if test_url.is_some()
+            && (url != crate::gmail_desktop::RESOURCE
+                || !matches!(bearer_policy, BearerPolicy::GmailDesktop(_)))
+        {
+            return Err("Desktop test resource requires the canonical Desktop route".to_owned());
+        }
         Ok(Self {
             name: name.to_string(),
             client,
@@ -218,7 +227,10 @@ impl HttpTransport {
             bearer_policy,
             pinned_handshake: None,
             defer_stream: false,
+            #[cfg(not(test))]
             url: url.to_string(),
+            #[cfg(test)]
+            url: test_url.unwrap_or_else(|| url.to_string()),
             base_headers,
             session_id: std::sync::Mutex::new(None),
             protocol_version: std::sync::Mutex::new(None),
@@ -564,11 +576,6 @@ async fn guarded_bearer(
     guard: &NativeDispatchGuard,
     policy: BearerPolicy,
 ) -> Result<(OAuthBearer, HeaderValue), TransportError> {
-    if matches!(policy, BearerPolicy::GmailDesktop(_)) {
-        return Err(TransportError::NotDispatched(
-            "Gmail Desktop is not eligible for pinned native MCP dispatch".into(),
-        ));
-    }
     let selected = checked_bearer_snapshot(cell)?;
     match guard.check_current().await {
         Ok(true) => {}
@@ -1649,6 +1656,11 @@ impl SseFramer {
     fn push_ok(&mut self, chunk: &[u8]) -> Vec<String> {
         self.push(chunk).expect("limits not exceeded")
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static DESKTOP_TEST_RESOURCE: String;
 }
 
 #[cfg(test)]

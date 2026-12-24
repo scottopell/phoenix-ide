@@ -755,6 +755,70 @@ async fn exercise_callback(reply: CallbackReply) {
 }
 
 #[tokio::test]
+async fn required_desktop_reconnect_persists_expired_retained_rotation_before_refreshing() {
+    use crate::oauth::OAuthStore;
+    use std::sync::atomic::Ordering;
+
+    let (_dir, config_path, config, binding) = bound_fixture();
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path);
+    let store = Arc::new(crate::oauth::MemoryOAuthStore::default());
+    manager.set_oauth_store(store.clone());
+    let grant_id = store.replace_token(&token(binding)).await.unwrap();
+    let reconnect = || {
+        McpClientManager::required_bearer(
+            &manager.oauth,
+            "gmail",
+            &config,
+            OAuthHandshakeAction::Refresh,
+            None,
+        )
+    };
+
+    let (endpoint, request) = fake_endpoint(token_reply(), || {}).await;
+    store.fail_next_refresh_write.store(true, Ordering::SeqCst);
+    let result = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .scope(endpoint.clone(), reconnect())
+        .await;
+    assert!(matches!(result, Err(failure) if failure.retry.is_some()));
+    assert!(await_request(request)
+        .await
+        .contains("refresh_token=old-refresh"));
+    manager
+        .oauth
+        .unpersisted_refresh_tokens
+        .lock()
+        .unwrap()
+        .get_mut("gmail")
+        .unwrap()
+        .token
+        .expires_at = 0;
+
+    let result = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .scope(endpoint, reconnect())
+        .await;
+    assert!(matches!(result, Err(failure) if failure.retry.is_some()));
+    let saved = store.token("gmail").await.unwrap().unwrap();
+    assert_eq!(saved.grant_id, grant_id);
+    assert_eq!(saved.token.refresh_token.as_deref(), Some("new-refresh"));
+    assert!(saved.is_expired());
+
+    let (endpoint, request) = fake_endpoint(token_reply(), || {}).await;
+    let bearer = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .scope(endpoint, restore_bearer(&manager.oauth, &config))
+        .await
+        .expect("reconnect uses the saved rotation");
+    assert!(bearer.is_unexpired());
+    assert!(await_request(request)
+        .await
+        .contains("refresh_token=new-refresh"));
+    assert_eq!(
+        store.token("gmail").await.unwrap().unwrap().grant_id,
+        grant_id
+    );
+}
+
+#[tokio::test]
 async fn sidecar_removal_during_refresh_discards_the_reply() {
     let (dir, config_path, mut config) = fixture();
     let (binding, _) = crate::read_gmail_desktop(&config_path, "gmail", &config)
@@ -944,4 +1008,768 @@ async fn fake_http<const N: usize>(
         requests
     });
     (format!("http://{address}"), handle)
+}
+
+#[derive(Default)]
+struct DesktopProviderFaults {
+    reject_tool_calls: std::sync::atomic::AtomicBool,
+    drop_tool_calls: std::sync::atomic::AtomicBool,
+}
+
+async fn fake_desktop_mcp_provider() -> (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Vec<String>>,
+) {
+    fake_desktop_mcp_provider_with_faults(Arc::new(DesktopProviderFaults::default())).await
+}
+
+async fn fake_desktop_mcp_provider_with_faults(
+    faults: Arc<DesktopProviderFaults>,
+) -> (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Vec<String>>,
+) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        loop {
+            let (mut stream, _) = tokio::select! {
+                biased;
+                incoming = listener.accept() => incoming.unwrap(),
+                _ = &mut stopped => break,
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0; 2048];
+            let body_end = loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0, "provider client closed before sending request");
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    let end = header_end + 4 + content_length;
+                    if request.len() >= end {
+                        break end;
+                    }
+                }
+            };
+            let wire = String::from_utf8_lossy(&request[..body_end]).into_owned();
+            if !wire.starts_with("POST ") {
+                requests.push(wire);
+                stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                continue;
+            }
+            let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+            let message: Value = serde_json::from_str(body).unwrap();
+            let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+            requests.push(wire);
+            if method == "tools/call" && faults.drop_tool_calls.load(Ordering::SeqCst) {
+                drop(stream);
+                continue;
+            }
+            if method == "tools/call" && faults.reject_tool_calls.load(Ordering::SeqCst) {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                continue;
+            }
+            let Some(id) = message.get("id") else {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                continue;
+            };
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "synthetic-gmail", "version": "1"}
+                }),
+                "tools/list" => json!({"tools": [
+                    {"name": "messages.list", "description": "List messages", "inputSchema": {"type": "object"}},
+                    {"name": "messages.modify", "description": "Modify messages", "inputSchema": {"type": "object"}}
+                ]}),
+                "tools/call" => json!({"content": [{"type": "text", "text": "synthetic result"}]}),
+                other => panic!("unexpected synthetic provider method: {other}"),
+            };
+            let response = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nMCP-Protocol-Version: 2025-03-26\r\n\r\n{}",
+                response.len(), response
+            );
+            stream.write_all(http.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    (format!("http://{address}"), stop, task)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pin exercised across successive invalidations"
+)]
+async fn ember_gmail_desktop_pin_lists_and_calls_only_current_synthetic_grant() {
+    use crate::McpOneShotError;
+
+    let (_dir, config_path, _) = fixture();
+    let manager = Arc::new(McpClientManager::new());
+    manager.set_gmail_desktop_config_path(config_path.clone());
+    manager.set_native_oauth_config_reader(Arc::new({
+        let path = config_path.clone();
+        move || {
+            McpClientManager::parse_native_mcp_config(&std::fs::read_to_string(&path).ok()?, &path)
+                .ok()
+        }
+    }));
+    let config = manager
+        .read_trusted_native_config()
+        .unwrap()
+        .remove("gmail")
+        .unwrap();
+    let GmailDesktopMode::Bound(binding_id) = crate::gmail_desktop_mode(&config) else {
+        panic!("trusted-source loading binds the synthetic credential");
+    };
+    let stored = OAuthTokenWrite {
+        expires_at: i64::MAX,
+        ..token(binding_id)
+    };
+    let grant_id = manager.oauth.store().replace_token(&stored).await.unwrap();
+
+    let (provider, stop, requests) = fake_desktop_mcp_provider().await;
+    crate::http::DESKTOP_TEST_RESOURCE
+        .scope(provider, async {
+            let server = McpClientManager::connect_one(
+                "gmail",
+                &config,
+                Arc::clone(&manager.pending_oauth_urls),
+                Arc::clone(&manager.oauth),
+                OAuthHandshakeAction::Refresh,
+                None,
+            )
+            .await
+            .expect("synthetic provider connects");
+            manager.servers.write().await.insert(
+                "gmail".into(),
+                SupervisorHandle::connected_from_source(server, true),
+            );
+
+            let pinned = manager
+                .bind_ember_native_oauth("gmail", RESOURCE, grant_id)
+                .await
+                .expect("exact Ember candidate binds");
+            let tools = manager
+                .bound_tool_definitions(&pinned)
+                .await
+                .expect("bound list uses the pin");
+            let list_schema = tools
+                .iter()
+                .find(|tool| tool.name == "messages.list")
+                .expect("synthetic list tool")
+                .input_schema
+                .clone();
+            let result = manager
+                .call_tool_once_bound(&pinned, "messages.list", json!({}), list_schema)
+                .await
+                .expect("bound list tool call succeeds");
+            assert!(result.contains("synthetic result"));
+
+            assert!(
+                manager
+                    .bind_native_oauth("gmail", RESOURCE, grant_id)
+                    .await
+                    .is_none(),
+                "a Desktop-bound grant is not admitted to named-server dispatch"
+            );
+
+            let broader =
+                CONFIG_TEXT.replace(SCOPES[0], &format!("{} {}", SCOPES[0], BROADER_SCOPE));
+            std::fs::write(&config_path, broader).unwrap();
+            assert!(
+                matches!(
+                    manager.bound_tool_definitions(&pinned).await,
+                    Err(McpOneShotError::NotDispatched(_))
+                ),
+                "changed scope set invalidates the existing pin before provider I/O"
+            );
+            std::fs::write(&config_path, CONFIG_TEXT).unwrap();
+
+            std::fs::write(
+                config_path
+                    .parent()
+                    .unwrap()
+                    .join("gmail-desktop-client.json"),
+                r#"{"installed":{"client_id":"desktop-client","client_secret":"rotated-secret"}}"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                config_path
+                    .parent()
+                    .unwrap()
+                    .join("gmail-desktop-client.json"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    manager.bound_tool_definitions(&pinned).await,
+                    Err(McpOneShotError::NotDispatched(_))
+                ),
+                "credential replacement invalidates the pin before provider I/O"
+            );
+
+            manager.disable_server("gmail").await;
+            assert!(matches!(
+                manager.bound_tool_definitions(&pinned).await,
+                Err(McpOneShotError::NotDispatched(_))
+            ));
+        })
+        .await;
+
+    stop.send(()).unwrap();
+    let requests = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), requests)
+        .await
+        .expect("synthetic provider observed the expected script")
+        .unwrap();
+    assert!(
+        requests.iter().all(|request| {
+            request.contains("Host: 127.0.0.1:") || request.contains("host: 127.0.0.1:")
+        }),
+        "all traffic stays on the synthetic loopback provider"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.contains("\"method\":\"tools/call\""))
+            .count(),
+        1,
+        "denied named/disabled dispatches do not reach the provider"
+    );
+}
+
+fn has_authorization_header(wire: &str, expected: &str) -> bool {
+    let (headers, _) = wire.split_once("\r\n\r\n").unwrap_or((wire, ""));
+    headers.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("authorization") && value.trim() == expected
+        })
+    })
+}
+
+async fn fail_bound_call_and_claim_pinned_recovery(
+    manager: &Arc<McpClientManager>,
+    handle: &SupervisorHandle,
+    binding: &crate::McpConnectionBinding,
+    arguments: Value,
+    schema: Value,
+) -> (crate::NativeGrantPin, crate::supervisor::RecoveryPermit) {
+    let gate = manager.oauth.mutation_gate("gmail");
+    let serial = gate.lock().await;
+    let attempt = manager
+        .call_tool_once_bound(binding, "messages.list", arguments, schema)
+        .await;
+    assert!(
+        matches!(attempt, Err(crate::McpOneShotError::Uncertain(_))),
+        "dispatched bound failure must surface as uncertain without replaying"
+    );
+    let pin = binding
+        .native_grant
+        .expect("Ember pin carries native grant");
+    let crate::supervisor::RecoveryClaim::Leader(permit) =
+        handle.claim_pinned_recovery(binding.epoch).await
+    else {
+        panic!("claim in-task pinned recovery");
+    };
+    drop(serial);
+    phoenix_time::timer::timeout(
+        phoenix_time::Duration::from_secs(5),
+        manager.await_background_tasks(),
+    )
+    .await
+    .expect("parked background recovery follower settles cleanly");
+    (pin, permit)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject_broader_scopes() {
+    use crate::{oauth::MemoryOAuthStore, ConnectionFence, McpOneShotError, PinnedRecoveryStep};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_dir, config_path, _) = fixture();
+    let manager = Arc::new(McpClientManager::new());
+    manager.set_gmail_desktop_config_path(config_path.clone());
+    let source_hidden = Arc::new(AtomicBool::new(false));
+    manager.set_native_oauth_config_reader(Arc::new({
+        let hidden = Arc::clone(&source_hidden);
+        let path = config_path.clone();
+        move || {
+            if hidden.load(Ordering::SeqCst) {
+                return None;
+            }
+            McpClientManager::parse_native_mcp_config(&std::fs::read_to_string(&path).ok()?, &path)
+                .ok()
+        }
+    }));
+    let config = manager
+        .read_trusted_native_config()
+        .unwrap()
+        .remove("gmail")
+        .unwrap();
+    let GmailDesktopMode::Bound(binding_id) = crate::gmail_desktop_mode(&config) else {
+        panic!("trusted-source loading binds the synthetic credential");
+    };
+    let stored = OAuthTokenWrite {
+        expires_at: i64::MAX,
+        ..token(binding_id)
+    };
+    let store = Arc::new(MemoryOAuthStore::default());
+    manager.set_oauth_store(store.clone());
+    let grant_id = manager.oauth.store().replace_token(&stored).await.unwrap();
+
+    let faults = Arc::new(DesktopProviderFaults::default());
+    let (provider, stop, requests) =
+        fake_desktop_mcp_provider_with_faults(Arc::clone(&faults)).await;
+    crate::http::DESKTOP_TEST_RESOURCE
+        .scope(provider, async {
+            let server = McpClientManager::connect_one(
+                "gmail",
+                &config,
+                Arc::clone(&manager.pending_oauth_urls),
+                Arc::clone(&manager.oauth),
+                OAuthHandshakeAction::Refresh,
+                None,
+            )
+            .await
+            .expect("synthetic provider connects");
+            let handle = SupervisorHandle::connected_from_source(server, true);
+            manager
+                .servers
+                .write()
+                .await
+                .insert("gmail".into(), handle.clone());
+
+            let initial_pin = manager
+                .bind_ember_native_oauth("gmail", RESOURCE, grant_id)
+                .await
+                .expect("exact Ember candidate binds");
+            let list_schema = manager
+                .bound_tool_definitions(&initial_pin)
+                .await
+                .expect("bound list uses the pin")
+                .into_iter()
+                .find(|tool| tool.name == "messages.list")
+                .expect("synthetic list tool")
+                .input_schema;
+
+            // 1. Bound call rejection triggers pinned Desktop refresh + reconnect,
+            //    preserving grant_id and rotating the refresh token without replay.
+            faults.reject_tool_calls.store(true, Ordering::SeqCst);
+            let (pin, permit) = fail_bound_call_and_claim_pinned_recovery(
+                &manager,
+                &handle,
+                &initial_pin,
+                json!({"phase": "stale-bearer"}),
+                list_schema.clone(),
+            )
+            .await;
+            faults.reject_tool_calls.store(false, Ordering::SeqCst);
+
+            let rotated_reply = json!({
+                "access_token": "retained-expired-access",
+                "refresh_token": "retained-refresh",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            });
+            // Lose provenance only after the one-shot endpoint consumes the predecessor.
+            let hidden = Arc::clone(&source_hidden);
+            let (refresh_endpoint, refresh_request) = fake_endpoint(rotated_reply, move || {
+                hidden.store(true, Ordering::SeqCst);
+            })
+            .await;
+            store.fail_next_refresh_write.store(true, Ordering::SeqCst);
+            for hide_during_exchange in [true, false] {
+                let mut fence = ConnectionFence::new(
+                    manager.oauth.mutation_gate("gmail"),
+                    Some((handle.clone(), permit.epoch)),
+                )
+                .await;
+                let failed = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+                    .scope(
+                        refresh_endpoint.clone(),
+                        manager.connect_pinned(
+                            "gmail",
+                            &permit.config,
+                            pin,
+                            PinnedRecoveryStep::Refresh,
+                            &mut fence,
+                        ),
+                    )
+                    .await;
+                let Err(failure) = failed else {
+                    panic!("failed persistence must not publish the refresh");
+                };
+                if hide_during_exchange {
+                    assert!(failure.retry.is_none());
+                    assert!(store.fail_next_refresh_write.load(Ordering::SeqCst));
+                    assert!(source_hidden.swap(false, Ordering::SeqCst));
+                    let retained = manager.oauth.unpersisted_refresh_tokens.lock().unwrap();
+                    let pending = retained.get("gmail").expect("retain before rechecking");
+                    assert_eq!(pending.predecessor, grant_id);
+                    assert_eq!(
+                        pending.token.refresh_token.as_deref(),
+                        Some("retained-refresh")
+                    );
+                    continue;
+                }
+                assert!(!store.fail_next_refresh_write.load(Ordering::SeqCst));
+                assert!(matches!(
+                    failure.retry.unwrap().action,
+                    OAuthHandshakeAction::Pinned(_, PinnedRecoveryStep::Refresh)
+                ));
+            }
+            let saved_before_retry = manager.oauth.store().token("gmail").await.unwrap().unwrap();
+            assert_eq!(saved_before_retry.grant_id, grant_id);
+            assert_eq!(
+                saved_before_retry.token.refresh_token.as_deref(),
+                Some("old-refresh")
+            );
+            let refresh_wire = await_request(refresh_request).await;
+            // Model a store outage that outlasts the retained access token.
+            manager
+                .oauth
+                .unpersisted_refresh_tokens
+                .lock()
+                .unwrap()
+                .get_mut("gmail")
+                .expect("successful rotation is retained after a store error")
+                .token
+                .expires_at = 0;
+            {
+                let mut fence = ConnectionFence::new(
+                    manager.oauth.mutation_gate("gmail"),
+                    Some((handle.clone(), permit.epoch)),
+                )
+                .await;
+                // The one-shot endpoint has closed. Do not exchange the spent token.
+                let result = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+                    .scope(
+                        refresh_endpoint,
+                        manager.connect_pinned(
+                            "gmail",
+                            &permit.config,
+                            pin,
+                            PinnedRecoveryStep::Refresh,
+                            &mut fence,
+                        ),
+                    )
+                    .await;
+                let Err(failure) = result else {
+                    panic!("an expired access token must not connect");
+                };
+                assert!(matches!(
+                    failure.retry.unwrap().action,
+                    OAuthHandshakeAction::Pinned(_, PinnedRecoveryStep::Refresh)
+                ));
+            }
+            let saved_rotation = manager.oauth.store().token("gmail").await.unwrap().unwrap();
+            assert_eq!(saved_rotation.grant_id, grant_id);
+            assert!(saved_rotation.is_expired());
+            assert_eq!(
+                saved_rotation.token.refresh_token.as_deref(),
+                Some("retained-refresh")
+            );
+            let (next_endpoint, next_request) = fake_endpoint(
+                json!({
+                    "access_token": "rotated-access",
+                    "refresh_token": "rotated-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }),
+                || {},
+            )
+            .await;
+            crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+                .scope(next_endpoint, async {
+                    manager
+                        .connect_actor_owned(
+                            "gmail",
+                            &permit.config,
+                            &handle,
+                            permit.epoch,
+                            OAuthHandshakeAction::Pinned(pin, PinnedRecoveryStep::Refresh),
+                            None,
+                        )
+                        .await
+                        .expect("pinned Desktop refreshes the saved rotation and reconnects");
+                })
+                .await;
+            assert!(await_request(next_request)
+                .await
+                .contains("refresh_token=retained-refresh"));
+            for expected in [
+                "grant_type=refresh_token",
+                "refresh_token=old-refresh",
+                "client_id=desktop-client",
+                "client_secret=fixture-secret",
+            ] {
+                assert!(refresh_wire.contains(expected), "missing {expected}");
+            }
+
+            let saved = manager
+                .oauth
+                .store()
+                .token("gmail")
+                .await
+                .unwrap()
+                .expect("refreshed grant remains persisted");
+            assert_eq!(saved.grant_id, grant_id);
+            assert_eq!(saved.token.gmail_desktop_binding, Some(binding_id));
+            assert_eq!(saved.token.access_token, "rotated-access");
+            assert_eq!(
+                saved.token.refresh_token.as_deref(),
+                Some("rotated-refresh")
+            );
+            assert_eq!(saved.token.scopes, SCOPES);
+            assert!(manager
+                .oauth
+                .unpersisted_refresh_tokens
+                .lock()
+                .unwrap()
+                .is_empty());
+
+            assert!(
+                matches!(
+                    manager
+                        .call_tool_once_bound(
+                            &initial_pin,
+                            "messages.list",
+                            json!({"phase": "stale-pin"}),
+                            list_schema.clone(),
+                        )
+                        .await,
+                    Err(McpOneShotError::NotDispatched(_))
+                ),
+                "pre-refresh epoch binding must not dispatch after reconnect"
+            );
+
+            let refreshed_pin = manager
+                .bind_ember_native_oauth("gmail", RESOURCE, grant_id)
+                .await
+                .expect("preserved grant ID re-binds after refresh");
+            assert!(refreshed_pin.epoch > initial_pin.epoch);
+            let after_refresh = manager
+                .call_tool_once_bound(
+                    &refreshed_pin,
+                    "messages.list",
+                    json!({"phase": "after-refresh"}),
+                    list_schema.clone(),
+                )
+                .await
+                .expect("bound call succeeds with rotated access token");
+            assert!(after_refresh.contains("synthetic result"));
+
+            // 2. Transport disconnect on a bound call reconnects the pinned Desktop
+            //    session without exchanging tokens or replaying, preserving grant_id
+            //    and the rotated refresh token.
+            faults.drop_tool_calls.store(true, Ordering::SeqCst);
+            let (pin, permit) = fail_bound_call_and_claim_pinned_recovery(
+                &manager,
+                &handle,
+                &refreshed_pin,
+                json!({"phase": "dropped-transport"}),
+                list_schema.clone(),
+            )
+            .await;
+            faults.drop_tool_calls.store(false, Ordering::SeqCst);
+
+            manager
+                .connect_actor_owned(
+                    "gmail",
+                    &permit.config,
+                    &handle,
+                    permit.epoch,
+                    OAuthHandshakeAction::Pinned(pin, PinnedRecoveryStep::Reconnect),
+                    None,
+                )
+                .await
+                .expect("pinned Desktop session reconnects with existing rotated bearer");
+
+            let saved_after_reconnect = manager
+                .oauth
+                .store()
+                .token("gmail")
+                .await
+                .unwrap()
+                .expect("grant preserved across reconnect");
+            assert_eq!(saved_after_reconnect.grant_id, grant_id);
+            assert_eq!(saved_after_reconnect.token.access_token, "rotated-access");
+            assert_eq!(
+                saved_after_reconnect.token.refresh_token.as_deref(),
+                Some("rotated-refresh")
+            );
+
+            let reconnected_pin = manager
+                .bind_ember_native_oauth("gmail", RESOURCE, grant_id)
+                .await
+                .expect("preserved grant ID re-binds after reconnect");
+            assert!(reconnected_pin.epoch > refreshed_pin.epoch);
+            let after_reconnect = manager
+                .call_tool_once_bound(
+                    &reconnected_pin,
+                    "messages.list",
+                    json!({"phase": "after-reconnect"}),
+                    list_schema.clone(),
+                )
+                .await
+                .expect("bound call succeeds after pinned reconnect");
+            assert!(after_reconnect.contains("synthetic result"));
+
+            // 3. Refresh reply with increased scopes is rejected without persistence,
+            //    installation, handshake, or tool call replay.
+            faults.reject_tool_calls.store(true, Ordering::SeqCst);
+            let (pin, permit) = fail_bound_call_and_claim_pinned_recovery(
+                &manager,
+                &handle,
+                &reconnected_pin,
+                json!({"phase": "before-broader-refresh"}),
+                list_schema.clone(),
+            )
+            .await;
+            faults.reject_tool_calls.store(false, Ordering::SeqCst);
+
+            let broader_reply = json!({
+                "access_token": "broader-access",
+                "refresh_token": "broader-refresh",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+                "scope": broader_scope(),
+            });
+            let (broader_endpoint, broader_request) = fake_endpoint(broader_reply, || {}).await;
+            let broader_outcome = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+                .scope(broader_endpoint, async {
+                    manager
+                        .connect_actor_owned(
+                            "gmail",
+                            &permit.config,
+                            &handle,
+                            permit.epoch,
+                            OAuthHandshakeAction::Pinned(pin, PinnedRecoveryStep::Refresh),
+                            None,
+                        )
+                        .await
+                })
+                .await;
+            assert!(
+                broader_outcome.is_err(),
+                "increased refresh scopes must fail pinned Desktop recovery"
+            );
+            let broader_wire = await_request(broader_request).await;
+            assert!(
+                broader_wire.contains("refresh_token=rotated-refresh"),
+                "second refresh must present the rotated refresh token"
+            );
+
+            assert!(
+                manager
+                    .oauth
+                    .store()
+                    .token("gmail")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "rejected broader refresh retires the grant without persisting increased scopes"
+            );
+            assert!(manager
+                .oauth
+                .unpersisted_refresh_tokens
+                .lock()
+                .unwrap()
+                .is_empty());
+            assert!(matches!(handle.snapshot().state, SupervisorState::Failed));
+            assert!(manager
+                .bind_ember_native_oauth("gmail", RESOURCE, grant_id)
+                .await
+                .is_none());
+            assert!(matches!(
+                manager
+                    .call_tool_once_bound(
+                        &reconnected_pin,
+                        "messages.list",
+                        json!({"phase": "after-broader-rejection"}),
+                        list_schema,
+                    )
+                    .await,
+                Err(McpOneShotError::NotDispatched(_))
+            ));
+
+            manager.shutdown().await;
+        })
+        .await;
+
+    stop.send(()).unwrap();
+    let requests = await_http(requests).await;
+    assert!(
+        requests.iter().all(|request| {
+            request.contains("Host: 127.0.0.1:") || request.contains("host: 127.0.0.1:")
+        }),
+        "all traffic stays on the synthetic loopback provider"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("retained-expired-access")),
+        "expired access token is never sent to the MCP provider"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("broader-access")),
+        "rejected broader token is never installed or sent to the provider"
+    );
+    for unsent in ["stale-pin", "after-broader-rejection"] {
+        assert!(
+            requests.iter().all(|request| !request.contains(unsent)),
+            "denied bound call '{unsent}' must not reach the provider"
+        );
+    }
+    let tool_calls: Vec<_> = requests
+        .iter()
+        .filter(|request| request.contains("\"method\":\"tools/call\""))
+        .collect();
+    assert_eq!(
+        tool_calls.len(),
+        5,
+        "failed bound calls must never be replayed during refresh or reconnect"
+    );
+    assert!(tool_calls[0].contains("stale-bearer"));
+    assert!(has_authorization_header(tool_calls[0], "Bearer old-access"));
+    for (call, phase) in [
+        (tool_calls[1], "after-refresh"),
+        (tool_calls[2], "dropped-transport"),
+        (tool_calls[3], "after-reconnect"),
+        (tool_calls[4], "before-broader-refresh"),
+    ] {
+        assert!(call.contains(phase), "expected phase {phase}");
+        assert!(has_authorization_header(call, "Bearer rotated-access"));
+    }
 }

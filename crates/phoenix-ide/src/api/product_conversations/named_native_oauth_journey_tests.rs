@@ -476,6 +476,44 @@ fn owner_named_chat_journey_through_pinned_native_oauth() {
     println!("\n{COMPLETE}");
 }
 
+async fn check_passwordless_review_origin(mut state: AppState, receipt_path: &str) {
+    state.password = None;
+    let app = crate::api::handlers::create_router(state);
+    let inspection_path = format!("/api/mcp/status?ember_grant={SLOT}");
+    for path in [receipt_path, inspection_path.as_str()] {
+        let direct = || {
+            axum::http::Request::get(path)
+                .header(header::HOST, "127.0.0.1:32100")
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+        };
+        for request in [
+            direct().header("sec-fetch-site", "cross-site"),
+            direct().header("sec-fetch-site", "same-site"),
+            direct().header(header::ORIGIN, "http://127.0.0.1:32101"),
+            axum::http::Request::get(path)
+                .header(header::HOST, "non-local.example.test:32100")
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap())),
+        ] {
+            let denied = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+            if path == receipt_path {
+                assert_eq!(denied.headers()[header::REFERRER_POLICY], "no-referrer");
+            }
+        }
+        let admitted = app
+            .clone()
+            .oneshot(direct().body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(admitted.status(), StatusCode::OK);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn check_named_chat_journey(anchor: &Path) {
     use crate::coordinator_extensions::{
@@ -583,8 +621,103 @@ async fn check_named_chat_journey(anchor: &Path) {
         .strip_prefix(&base)
         .expect("callback stays on the trusted loopback origin")
         .to_owned();
-    let (callback, saved) = send(&state, "GET", &callback_target, None, None).await;
-    assert_eq!(callback, StatusCode::OK, "{saved}");
+    let app = crate::api::handlers::create_router(state.clone());
+    let login = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+                .body(Body::from(json!({ "password": OWNER }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let callback_request = || {
+        axum::http::Request::get(&callback_target)
+            .header(header::COOKIE, cookie)
+            .header("sec-fetch-site", "cross-site")
+            .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let callback = app.clone().oneshot(callback_request()).await.unwrap();
+    assert_eq!(callback.status(), StatusCode::OK);
+    assert_eq!(callback.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(callback.headers()[header::REFERRER_POLICY], "no-referrer");
+    let callback = String::from_utf8(
+        to_bytes(callback.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!callback.contains("Saved OAuth grant ID"));
+    let (_, link) = callback
+        .split_once("href=\"/api/mcp/oauth/receipt/")
+        .unwrap();
+    let (selector, _) = link.split_once('"').unwrap();
+    let receipt_path = format!("/api/mcp/oauth/receipt/{selector}");
+    check_passwordless_review_origin(state.clone(), &receipt_path).await;
+    for (cookie, origin, forwarded, expected) in [
+        (None, "same-origin", false, StatusCode::UNAUTHORIZED),
+        (Some(cookie), "cross-site", false, StatusCode::FORBIDDEN),
+        (Some(cookie), "same-origin", true, StatusCode::FORBIDDEN),
+    ] {
+        let mut request = axum::http::Request::get(&receipt_path)
+            .header("sec-fetch-site", origin)
+            .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()));
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        if forwarded {
+            request = request.header("x-forwarded-for", "127.0.0.1");
+        }
+        let denied = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), expected);
+        assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(denied.into_body(), 4096).await.unwrap();
+        assert!(!std::str::from_utf8(&body)
+            .unwrap()
+            .contains("Saved OAuth grant ID"));
+    }
+    let receipt = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get(&receipt_path)
+                .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.status(), StatusCode::OK);
+    assert_eq!(receipt.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(receipt.headers()[header::REFERRER_POLICY], "no-referrer");
+    let receipt = to_bytes(receipt.into_body(), 4096).await.unwrap();
+    let receipt = std::str::from_utf8(&receipt).unwrap();
+    for private in [CODE, ACCESS, REFRESH, OWNER, selector] {
+        assert!(!receipt.contains(private));
+    }
+    let replay = app.oneshot(callback_request()).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    let replay = to_bytes(replay.into_body(), 4096).await.unwrap();
+    assert!(!std::str::from_utf8(&replay)
+        .unwrap()
+        .contains("/api/mcp/oauth/receipt/"));
     manager.wait_for_servers_settled().await;
     assert!(manager
         .tool_definitions()
@@ -607,7 +740,10 @@ async fn check_named_chat_journey(anchor: &Path) {
         .as_str()
         .expect("opaque grant id")
         .to_owned();
-    assert!(!grant.is_empty());
+    assert!(receipt.contains(&format!("Saved OAuth grant ID: {grant}</p>")));
+    assert!(!callback.contains(&grant));
+    assert_ne!(selector, grant);
+    assert_eq!(inspection.as_object().unwrap().len(), 2);
     let anonymous_after_sign_in = traffic.lock().unwrap().anonymous;
     {
         let traffic = traffic.lock().unwrap();
