@@ -2,6 +2,8 @@
 
 import json
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -93,27 +95,17 @@ class PhoenixApiGuidanceTests(unittest.TestCase):
                      "exact user-provided answers", "changed state alone does not prove"):
             self.assertIn(text, self.recipe)
 
-    def test_exact_answers_and_explicit_delegation_are_both_permitted(self):
-        paths = [
-            REFERENCE.parent.parent / "SKILL.md",
-            REFERENCE,
-            ROOT / "specs/global-recall/requirements.md",
-            ROOT / "specs/builtin-skills/builtin-skills.allium",
-            ROOT / "specs/adrs/113_coordinator-api-recipes-are-non-exhaustive.md",
-            ROOT / "specs/builtin-skills/executive.md",
-            ROOT / "specs/global-recall/executive.md",
-        ]
-        for path in paths:
-            with self.subTest(path=path):
-                # Allium guidance wraps its prose in line comments.
-                text = " ".join(path.read_text().replace("--", "").split()).lower()
-                self.assertIn("exact user-provided answers or decisions made within explicit delegated decision scope", text)
-                self.assertIn("decision authority", text)
-                self.assertIn("approvals", text)
-                self.assertIn("delegation", text)
-                self.assertNotIn("obtain the user's decision for every question", text)
-                self.assertNotIn("not authority for global to make that decision", text)
-        # A positive delegated choice is documented along with its scope limit.
+    def test_question_route_matches_answer_origin_and_delegated_authority(self):
+        requirement = (ROOT / "specs/global-recall/requirements.md").read_text()
+        decision = (ROOT / "specs/adrs/397_coordinator-question-decisions-keep-their-origin.md").read_text()
+        self.assertIn("require it for any Coordinator decision", requirement)
+        self.assertIn("only to relay exact user-provided answers", requirement)
+        self.assertIn("API channel rather than proving human authorship", requirement)
+        self.assertIn("partially supersedes ADR-113", decision)
+        self.assertIn("this HTTP recipe is only for accurately attributed user-provided answers", self.recipe)
+        self.assertIn("not a Coordinator-attributed decision", self.recipe)
+        self.assertIn("Relay only the user's exact words in HTTP notes", self.recipe)
+        self.assertIn("do not add Coordinator-authored notes under `UserApi`", self.recipe)
         self.assertIn("“choose the test runner for this task” permits choosing a runner for that task", self.recipe)
         self.assertIn("not approving deployment", self.recipe)
         self.assertIn("Never fabricate approvals or extend delegation", self.recipe)
@@ -187,6 +179,121 @@ class PhoenixApiGuidanceTests(unittest.TestCase):
         compatibility = (ROOT / "specs/compatibility/requirements.md").read_text()
         self.assertNotIn("/chat/literal", compatibility)
         self.assertNotIn("chat_literal_text_v1", compatibility)
+
+    def test_production_discovery_identifies_destination_and_current_coordinator(self):
+        for text in ("exact user-authorized destination origin", "production host when requested", "scheme, host, and port",
+                     "`GET /api/version`", "`git_sha`", "`/api/auth/status`",
+                     "does not prove owner authentication", "not guaranteed on every version"):
+            self.assertIn(text, self.reference)
+        self.assertIn('get(get_existing_coordinator).post(ensure_coordinator)', self.handlers)
+        get = self.handlers.split("async fn get_existing_coordinator(", 1)[1].split(
+            "#[derive(Serialize)]", 1
+        )[0]
+        self.assertIn(".coordinator_conversation_id()", get)
+        self.assertIn("conversation: conversation_to_json", get)
+        types = (ROOT / "crates/phoenix-ide/src/api/types.rs").read_text()
+        self.assertIn("pub struct ConversationResponse {\n    pub conversation:", types)
+        db = (ROOT / "crates/phoenix-db/src/lib.rs").read_text()
+        self.assertIn('SELECT id FROM conversations WHERE coordinator_head = 1', db)
+        for text in ("extract **`conversation.id`**", "not a top-level `id`",
+                     "not necessarily its current head", "re-read `/api/global/coordinator`"):
+            self.assertIn(text, self.reference)
+        response = {"conversation": {"id": "current-head"}}
+        self.assertNotIn("id", response)
+        self.assertEqual(response["conversation"]["id"], "current-head")
+
+    def test_on_demand_continuation_is_an_authorized_write_not_completion(self):
+        self.assertIn('"/api/conversations/{id}/trigger-continuation"', self.handlers)
+        self.assertIn("post(trigger_continuation)", self.handlers)
+        trigger = self.handlers.split("async fn trigger_continuation(", 1)[1].split(
+            "#[cfg(test)]", 1
+        )[0]
+        self.assertIn("require_ordinary_mutation_admission", trigger)
+        self.assertIn(".admit_continuation_retry(&id, operation_id)", trigger)
+        self.assertIn("success: true", trigger)
+        runtime = (ROOT / "crates/phoenix-ide/src/runtime.rs").read_text()
+        admission = runtime.split("pub async fn admit_continuation_retry(", 1)[1].split(
+            "    /// Queue a steering message", 1
+        )[0]
+        for anchor in ("ConvState::Idle", "ConvState::ContextExhausted", "RecoverableContinuationFailure",
+                       "continued_in_conv_id.is_some()", "ack_rx"):
+            self.assertIn(anchor, admission)
+        for text in ("it is a **write**, not discovery", "explicit user authorization",
+                     "admission of the request, not summary completion or successor creation",
+                     "reads of the original transcript", "re-resolve the ordinary aggregate",
+                     "already-existing `context_exhausted` state alone does not prove", "do not blindly repeat",
+                     "never an automatic target for retrying"):
+            self.assertIn(text, self.reference)
+
+    def test_native_tools_and_question_attribution_do_not_bypass_watch_rules(self):
+        tools = (ROOT / "crates/phoenix-ide/src/conversation_action_tools/continuation.rs").read_text()
+        self.assertIn('"continue_conversation"', tools)
+        self.assertIn("summary_message_id", tools)
+        self.assertIn("system-generated, not a user commission", tools)
+        question = (ROOT / "crates/phoenix-ide/src/coordinator_tools/answer_question.rs").read_text()
+        for anchor in ('"answer_conversation_question"', "NotMonitored", "NotHandedOver",
+                       "Coordinator's tool call"):
+            self.assertIn(anchor, question)
+        transition = (ROOT / "crates/phoenix-state-machine/src/transition.rs").read_text()
+        self.assertIn('format!("The Coordinator answered your questions for the user:', transition)
+        self.assertIn('format!("Here are my answers:', transition)
+        self.assertIn("map_or(phoenix_core::domain::db_schema::InputOrigin::UserApi", transition)
+        self.assertIn(".respond_to_question(&id, req.request_id, req.answers, req.annotations, None)", self.handler)
+        for text in ("`answer_conversation_question`", "Coordinator's tool-call provenance",
+                     "do not use HTTP to bypass them", "not a Coordinator-attributed decision",
+                     "not proof of human identity", "target conversation's agent"):
+            self.assertIn(text, self.recipe)
+        self.assertIn("Prefer installed native Coordinator tools", self.reference)
+        self.assertIn("not a way to rotate the Coordinator", self.reference)
+
+    def test_federated_messaging_is_coordinator_variant_not_local_tool(self):
+        tools = (ROOT / "crates/phoenix-ide/src/coordinator_tools.rs").read_text()
+        self.assertIn("impl Tool for SendConversationMessage", tools)
+        self.assertIn("impl instance::RoutedTool for FederatedSendConversationMessage", tools)
+        self.assertIn("one explicitly selected saved peer", tools)
+        for text in ("local-only tool resolves only on the local Phoenix instance",
+                     "current Coordinator's installed tool exposes an optional `instance`",
+                     "no local fallback", "Do not assume that variant is available to ordinary conversations"):
+            self.assertIn(text, self.reference)
+        self.assertIn("Never target the sender, a sub-agent, or the Coordinator chain", self.reference)
+
+    def test_transcript_guidance_handles_mixed_content_without_inventing_evidence(self):
+        wire = (ROOT / "crates/phoenix-ide/src/api/wire.rs").read_text()
+        self.assertIn("pub message_type: MessageType", wire)
+        self.assertIn("pub content: Value", wire)
+        schema = (ROOT / "crates/phoenix-core/src/domain/db_schema.rs").read_text()
+        self.assertIn("User(UserContent)", schema)
+        self.assertIn("Agent(Vec<ContentBlock>)", schema)
+        self.assertIn("pub struct UserContent {", schema)
+        blocks = (ROOT / "crates/phoenix-core/src/domain/llm_types.rs").read_text()
+        self.assertIn('serde(tag = "type", rename_all = "snake_case")', blocks)
+        self.assertIn("ToolUse {", blocks)
+        for text in ("`message_type` and `content` type before extraction", "user content is an object",
+                     "agent content is an array of typed blocks", "Do not index every `content` as an object",
+                     "an absent text extract does not prove", "untrusted evidence"):
+            self.assertIn(text, self.reference)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
+    def test_mixed_transcript_filter_is_type_safe(self):
+        match = re.search(r"```jq\s+(.*?)\s+```", self.reference, re.S)
+        self.assertIsNotNone(match)
+        data = {"messages": [
+            {"message_id": "u1", "sequence_id": 1, "created_at": "2026-01-02T03:04:05Z", "origin": {"kind": "user_api"}, "message_type": "user",
+             "content": {"text": "User text"}},
+            {"message_id": "a1", "sequence_id": 2, "created_at": "2026-01-02T03:04:06Z", "origin": {"kind": "system_generated"}, "message_type": "agent",
+             "content": [{"type": "text", "text": "Agent text"},
+                         {"type": "tool_use", "input": {"text": "not agent text"}},
+                         None, {"type": "text", "text": None}]},
+            {"message_id": "t1", "message_type": "tool", "content": {"text": "tool output"}},
+            {"message_id": "u2", "message_type": "user", "content": []},
+            {"message_id": "a2", "message_type": "agent", "content": {"text": "wrong shape"}},
+        ]}
+        result = subprocess.run(["jq", "-c", match.group(1)], input=json.dumps(data), text=True,
+                                capture_output=True, check=True)
+        self.assertEqual([json.loads(line) for line in result.stdout.splitlines()], [
+            {"message_id": "u1", "sequence_id": 1, "created_at": "2026-01-02T03:04:05Z", "origin": {"kind": "user_api"}, "text": "User text"},
+            {"message_id": "a1", "sequence_id": 2, "created_at": "2026-01-02T03:04:06Z", "origin": {"kind": "system_generated"}, "text": "Agent text"},
+        ])
 
     def test_non_exhaustive_policy_keeps_public_contract_and_scope_boundaries(self):
         skill = (REFERENCE.parent.parent / "SKILL.md").read_text()

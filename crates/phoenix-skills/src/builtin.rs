@@ -441,8 +441,15 @@ mod tests {
         assert!(reference.contains("This creation recipe is local-only"));
         assert!(reference.contains("never send the local executor's `$PWD` as a remote cwd"));
         assert!(reference.contains("base64-of-the-local-workscope-origin"));
-        assert!(reference.contains("It resolves only on the local Phoenix instance"));
+        assert!(
+            reference.contains("The local-only tool resolves only on the local Phoenix instance")
+        );
         assert!(reference.contains("never substitute it for remote steering"));
+        assert!(reference
+            .contains("current Coordinator's installed tool exposes an optional `instance`"));
+        assert!(
+            reference.contains("Do not assume that variant is available to ordinary conversations")
+        );
         assert!(reference.contains(
             "Remote Continue executes that existing API in the selected destination's context and is independent of federated message steering"
         ));
@@ -454,6 +461,25 @@ mod tests {
         assert!(reference.contains(
             "operation-specific lifecycle, target-resolution, retry, and outcome rules unchanged"
         ));
+    }
+
+    #[test]
+    fn phoenix_api_discovery_keeps_identity_attribution_and_admission_distinct() {
+        let reference = embedded_asset("phoenix-api/references/api-reference.md").unwrap();
+        for guidance in [
+            "exact user-authorized destination origin",
+            "production host when requested",
+            "`conversation.id`",
+            "not a top-level `id`",
+            "trigger-continuation` requests summary generation; it is a **write**",
+            "admission of the request, not summary completion or successor creation",
+            "re-resolve the ordinary aggregate or `GET /api/global/coordinator` head",
+            "`message_type` and `content` type before extraction",
+            "not a Coordinator-attributed decision",
+            "do not use HTTP to bypass them",
+        ] {
+            assert!(reference.contains(guidance), "missing guidance: {guidance}");
+        }
     }
 
     #[test]
