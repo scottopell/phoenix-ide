@@ -13189,15 +13189,13 @@ where
                 client.as_ref(),
                 request,
                 input,
-                capacity
-                    .context_window
-                    .saturating_sub(capacity.output_tokens),
+                planning_window.saturating_sub(capacity.output_tokens),
             )
             .await;
         let plan_outcome = if accounting
             .occupancy()
             .saturating_add(capacity.output_tokens)
-            > capacity.context_window
+            > planning_window
         {
             RequestPlanOutcome::CapacityConflict
         } else {
@@ -13213,7 +13211,7 @@ where
                         .expect("shortening identity"),
                     client.as_ref(),
                     RequestPlanKind::HandoffShortening,
-                    capacity.context_window,
+                    planning_window,
                     input,
                     InputReductionAction::None,
                     plan_outcome,
@@ -13224,9 +13222,9 @@ where
         if accounting
             .occupancy()
             .saturating_add(capacity.output_tokens)
-            > capacity.context_window
+            > planning_window
         {
-            review.shortening = super::HandoffShorteningResult::Failed { error: format!("The complete shortening request needs an estimated {input} input tokens plus {} output tokens in a {}-token context. The protected source was not clipped. Manually edit it or explicitly change model.", capacity.output_tokens, capacity.context_window) };
+            review.shortening = super::HandoffShorteningResult::Failed { error: format!("The complete shortening request needs an estimated {input} input tokens plus {} output tokens in a {}-token context. The protected source was not clipped. Manually edit it or explicitly change model.", capacity.output_tokens, planning_window) };
             return Ok(review);
         }
         let request = accounting.into_request();
@@ -19641,6 +19639,47 @@ mod authoritative_user_message_effect_tests {
             MessageContent::continuation(original)
         );
         assert_eq!(storage.handoff_candidates.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn configured_limit_does_not_block_shortening_an_oversized_handoff() {
+        let (mut rt, storage, _rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        rt.context.context_window = 1_000_000;
+        rt.context.output_budget = 128_000;
+        rt.context.set_continuation_token_limit(Some(50_000));
+        let original = "retained context ".repeat(20_000);
+        rt.state = ConvState::ContextExhausted {
+            summary: original.clone(),
+        };
+        storage
+            .add_message(
+                "original",
+                &rt.context.conversation_id,
+                &MessageContent::continuation(&original),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        rt.llm_client
+            .queue_response(phoenix_llm::LlmResponse::non_streaming(
+                vec![ContentBlock::text("short candidate")],
+                true,
+                phoenix_llm::Usage::default(),
+            ));
+        let review = rt.review_handoff(original, true, None).await.unwrap();
+        assert!(!review.source.fits());
+        assert!(review
+            .source
+            .handoff_target_tokens()
+            .is_some_and(|target| target < 50_000));
+        assert!(matches!(
+            review.shortening,
+            super::super::HandoffShorteningResult::Generated { capacity, .. } if capacity.fits()
+        ));
     }
 
     #[tokio::test]

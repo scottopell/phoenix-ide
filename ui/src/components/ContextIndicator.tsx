@@ -1,8 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
 import { api } from '../api';
 import type { ConversationUsage, UsageTotals } from '../api';
+import { compactionThreshold, defaultCompactionThreshold } from '../utils/compactionThreshold';
 
-const DEFAULT_COMPACTION_FRACTION = 0.90;
 // Warn at 8/9 of the compaction point: 80% of the window by default.
 const WARNING_FRACTION_OF_COMPACTION = 8 / 9;
 
@@ -36,8 +36,8 @@ interface ContextLevel {
 
 function contextLevel(used: number, max: number, compactsAt: number | undefined): ContextLevel {
   const percent = Math.min((used / max) * 100, 100);
-  const defaultThreshold = Math.floor(max * DEFAULT_COMPACTION_FRACTION);
-  const threshold = Math.min(compactsAt ?? defaultThreshold, defaultThreshold);
+  const defaultThreshold = defaultCompactionThreshold(max);
+  const threshold = compactionThreshold(max, compactsAt);
   const levelClass = used >= threshold ? ' critical'
     : used >= threshold * WARNING_FRACTION_OF_COMPACTION ? ' warning'
       : '';

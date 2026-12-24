@@ -13,6 +13,7 @@
  */
 
 import { Children, cloneElement, isValidElement, useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { compactionPressureScale } from '../utils/compactionThreshold';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -79,6 +80,8 @@ export interface TaskApprovalReaderProps {
   plan: string;
   contextWindowUsed?: number | undefined;
   modelContextWindow?: number | undefined;
+  /** Used tokens at which this conversation compacts; defaults to 90% of the window. */
+  continuationThreshold?: number | undefined;
   approvalError?: string | null | undefined;
   mutationEnabled?: boolean;
   onApprove: (handoff: TaskApprovalHandoff) => void;
@@ -315,6 +318,7 @@ export function TaskApprovalReader({
   plan,
   contextWindowUsed,
   modelContextWindow,
+  continuationThreshold,
   approvalError,
   onApprove,
   mutationEnabled = true,
@@ -344,7 +348,9 @@ export function TaskApprovalReader({
     ? formatTaskApprovalContextPercent(contextWindowUsed ?? 0, modelContextWindow ?? 0)
     : null;
   const contextRecommendation = contextUsage !== null
-    ? getTaskApprovalContextRecommendation(contextUsage)
+    ? getTaskApprovalContextRecommendation(
+      contextUsage * compactionPressureScale(modelContextWindow ?? 0, continuationThreshold),
+    )
     : null;
 
   const markdownDisplayBlocks = useMemo(() => buildMarkdownDisplayBlocks(plan, 'standard'), [plan]);

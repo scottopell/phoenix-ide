@@ -202,6 +202,17 @@ describe('TaskApprovalReader feedback action emphasis', () => {
       .toHaveClass('task-approval-btn--recommended-decision');
   });
 
+  it('bases the recommendation on a configured compaction threshold', () => {
+    renderTaskApprovalReader('# Plan', vi.fn(), {
+      contextWindowUsed: 390_000,
+      modelContextWindow: 1_000_000,
+      continuationThreshold: 400_000,
+    });
+
+    expect(screen.getByText('39% used')).toBeInTheDocument();
+    expect(screen.getByText('Compact and continue recommended')).toBeInTheDocument();
+  });
+
   it('calls onApprove with the selected handoff', () => {
     const onApprove = vi.fn();
     renderTaskApprovalReader(undefined, onApprove);

@@ -2769,6 +2769,7 @@ function ConversationPageContent({
             plan={atom.phase.plan}
             contextWindowUsed={approvalContextWindowUsed ?? undefined}
             modelContextWindow={actualModelContextWindow ?? undefined}
+            continuationThreshold={continuationThreshold}
             approvalError={taskApprovalError}
             onApprove={handleApproveTask}
             onReject={handleRejectTask}
