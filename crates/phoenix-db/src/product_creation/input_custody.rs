@@ -256,7 +256,7 @@ impl ReferenceSnapshot {
                  LEFT JOIN product_creation_project_roots r ON r.request_id = p.request_id \
                  WHERE j.request_id IS NULL OR n.id IS NULL \
                     OR j.status IN ('accepted', 'claimed', 'retry_scheduled') \
-                    OR (j.status IN ('cancelling', 'deletion_pending', 'cleanup_ambiguous') AND ( \
+                    OR (j.status IN ('cancelling', 'deletion_pending', 'cleanup_ambiguous', 'failed') AND ( \
                         EXISTS (SELECT 1 FROM product_creation_resource_reservations q WHERE q.request_id = j.request_id AND q.status <> 'released') \
                         OR EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id) \
                         OR EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id) \
@@ -288,7 +288,7 @@ impl ReferenceSnapshot {
                              JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id AND e.common_identity = source.common_dir_identity \
                              WHERE s.lifecycle = 'active' AND s.project_mapping_request_id = p.request_id)) \
                         OR (p.git_policy = 'managed' AND count(r.ordinal) = 2 \
-                         AND j.status IN ('claimed', 'retry_scheduled', 'cancelling', 'deletion_pending', 'cleanup_ambiguous') \
+                         AND j.status IN ('claimed', 'retry_scheduled', 'cancelling', 'deletion_pending', 'cleanup_ambiguous', 'failed') \
                          AND j.published_product_id IS NULL AND j.published_conversation_id IS NULL \
                          AND EXISTS (SELECT 1 FROM product_creation_project_roots g WHERE g.request_id = p.request_id AND g.ordinal = 0 AND g.kind = 'git_checkout' AND length(trim(g.checkout_identity)) > 0 AND length(trim(g.git_dir_identity)) > 0 AND length(trim(g.common_dir_identity)) > 0) \
                          AND EXISTS (SELECT 1 FROM product_creation_project_roots d WHERE d.request_id = p.request_id AND d.ordinal = 1 AND d.kind = 'directory' AND length(trim(d.directory_identity)) > 0) \
@@ -338,7 +338,7 @@ impl ReferenceSnapshot {
              FROM product_creation_project_roots r JOIN product_creation_jobs j ON j.request_id = r.request_id \
              JOIN product_creation_projects p ON p.request_id = r.request_id \
              WHERE j.status IN ('accepted', 'claimed', 'retry_scheduled') \
-                OR (j.status IN ('cancelling', 'deletion_pending', 'cleanup_ambiguous') AND ( \
+                OR (j.status IN ('cancelling', 'deletion_pending', 'cleanup_ambiguous', 'failed') AND ( \
                     EXISTS (SELECT 1 FROM product_creation_resource_reservations q WHERE q.request_id = j.request_id AND q.status <> 'released') \
                     OR EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id) \
                     OR EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id) \
@@ -431,27 +431,6 @@ where
         if ReferenceSnapshot::read(&mut tx).await? == references
             && ReservationSnapshot::read(&mut tx).await? == reservations
         {
-            return Ok((tx, result));
-        }
-        tx.rollback().await?;
-    }
-    Err(crate::DbError::CreationCustodyContended)
-}
-
-pub(crate) async fn reference_preflight<F>(
-    pool: &sqlx::SqlitePool,
-    mut validate: F,
-) -> crate::DbResult<(sqlx::Transaction<'_, sqlx::Sqlite>, Result<bool, String>)>
-where
-    F: FnMut(&ReferenceSnapshot) -> Result<bool, String>,
-{
-    for _ in 0..PREFLIGHT_MAX_ATTEMPTS {
-        let mut read_tx = pool.begin().await?;
-        let before = ReferenceSnapshot::read(&mut read_tx).await?;
-        read_tx.rollback().await?;
-        let result = validate(&before);
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        if ReferenceSnapshot::read(&mut tx).await? == before {
             return Ok((tx, result));
         }
         tx.rollback().await?;

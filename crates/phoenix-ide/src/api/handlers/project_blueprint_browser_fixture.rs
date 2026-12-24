@@ -5347,6 +5347,8 @@ async fn project_blueprint_real_browser() {
         .is_none());
     let identities: (String, String, String) = sqlx::query_as("SELECT checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id = ?1 AND ordinal = 0")
         .bind(request_id).fetch_one(db.pool()).await.unwrap();
+    let root_update_trigger: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='project_capture_roots_immutable_update'")
+        .fetch_one(db.pool()).await.unwrap();
     sqlx::query("DROP TRIGGER project_capture_roots_immutable_update")
         .execute(db.pool())
         .await
@@ -5365,8 +5367,17 @@ async fn project_blueprint_real_browser() {
         .is_empty());
     sqlx::query("UPDATE product_creation_project_roots SET checkout_identity = ?2 WHERE request_id = ?1 AND ordinal = 0")
         .bind(request_id).bind(&identities.0).execute(db.pool()).await.unwrap();
-    sqlx::query("CREATE TRIGGER project_capture_roots_immutable_update BEFORE UPDATE ON product_creation_project_roots WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id IN (OLD.request_id, NEW.request_id) AND p.expected_root_count IS NOT NULL) BEGIN SELECT RAISE(ABORT, 'Project capture root is immutable'); END")
-        .execute(db.pool()).await.unwrap();
+    sqlx::query(&root_update_trigger.replacen(
+        "CREATE TRIGGER ",
+        "CREATE TRIGGER IF NOT EXISTS ",
+        1,
+    ))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let restored_trigger: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='project_capture_roots_immutable_update'")
+        .fetch_one(db.pool()).await.unwrap();
+    assert_eq!(restored_trigger, root_update_trigger);
     assert_replaced_checkout_refused(&db, &claimed, &git).await;
     let start = crate::runtime::creation_worker::prepare_project_root_start(&db, &claimed, 0)
         .await
@@ -5693,6 +5704,8 @@ async fn project_blueprint_real_browser() {
     std::fs::rename(&displaced_source_before, &git).unwrap();
     let shared_identity: String = sqlx::query_scalar("SELECT directory_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=1")
         .bind(request_id).fetch_one(db.pool()).await.unwrap();
+    let root_update_trigger: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='project_capture_roots_immutable_update'")
+        .fetch_one(db.pool()).await.unwrap();
     sqlx::query("DROP TRIGGER project_capture_roots_immutable_update")
         .execute(db.pool())
         .await
@@ -5706,8 +5719,17 @@ async fn project_blueprint_real_browser() {
     assert!(!composed.exists());
     sqlx::query("UPDATE product_creation_project_roots SET directory_identity=?2 WHERE request_id=?1 AND ordinal=1")
         .bind(request_id).bind(&shared_identity).execute(db.pool()).await.unwrap();
-    sqlx::query("CREATE TRIGGER project_capture_roots_immutable_update BEFORE UPDATE ON product_creation_project_roots WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id IN (OLD.request_id, NEW.request_id) AND p.expected_root_count IS NOT NULL) BEGIN SELECT RAISE(ABORT, 'Project capture root is immutable'); END")
-        .execute(db.pool()).await.unwrap();
+    sqlx::query(&root_update_trigger.replacen(
+        "CREATE TRIGGER ",
+        "CREATE TRIGGER IF NOT EXISTS ",
+        1,
+    ))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let restored_trigger: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='project_capture_roots_immutable_update'")
+        .fetch_one(db.pool()).await.unwrap();
+    assert_eq!(restored_trigger, root_update_trigger);
     let displaced_shared = replacement.with_file_name("saved-shared-before-preparation");
     std::fs::rename(&replacement, &displaced_shared).unwrap();
     std::fs::create_dir(&replacement).unwrap();
@@ -6969,6 +6991,255 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     )
     .await
     .unwrap();
+    for point in [
+        phoenix_db::ParentFirstTestPoint::BeforeDirectoryAdmission,
+        phoenix_db::ParentFirstTestPoint::AfterDirectoryAdmission,
+    ] {
+        let race_request = uuid::Uuid::new_v4().to_string();
+        let (status, _) = accept_member(
+            State(state.clone()),
+            Path(project.clone()),
+            Json(MemberInput {
+                request_id: race_request.clone(),
+                workspace:
+                    phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+                objective: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        db.qualification_enable_worker_project(&race_request);
+        let race = db
+            .claim_next_product_creation(
+                "race-worker",
+                "race-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(race.job.request_id, race_request);
+        let destination = parent.join(race.job.product_conversation_id.as_str());
+        let (reached, resume) = db.qualification_pause_parent_first(&race_request, point);
+        let worker_db = db.clone();
+        let worker_request = race_request.clone();
+        let worker_claim = race.claim.clone();
+        let operation = tokio::spawn(async move {
+            worker_db
+                .prepare_parent_first_project_directory(&worker_request, &worker_claim)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), reached)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = phoenix_time::utc_now();
+        assert!(db
+            .cancel_product_creation(&race_request, now)
+            .await
+            .unwrap());
+        let cancelled = db
+            .get_product_creation_job(&race_request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelling");
+        assert!(cancelled.claim_generation > race.claim.generation);
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "race-cleanup",
+                "race-cleanup-token",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.job.request_id, race_request);
+        if point == phoenix_db::ParentFirstTestPoint::BeforeDirectoryAdmission {
+            assert!(db
+                .finish_product_creation_cleanup(&cleanup, now)
+                .await
+                .unwrap());
+        } else {
+            assert!(!db
+                .finish_product_creation_cleanup(&cleanup, now)
+                .await
+                .unwrap());
+            crate::runtime::creation_worker::qualify_reconcile_product_creation_cleanup(
+                &state.runtime,
+                &cleanup,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                db.get_product_creation_job(&race_request)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "cleanup_ambiguous"
+            );
+        }
+        resume.send(()).unwrap();
+        assert!(operation.await.unwrap().is_err());
+        let identity: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT directory_identity FROM project_parent_first_preparations WHERE request_id=?1",
+        )
+        .bind(&race_request)
+        .fetch_optional(db.pool())
+        .await
+        .unwrap();
+        if point == phoenix_db::ParentFirstTestPoint::BeforeDirectoryAdmission {
+            assert!(identity.is_none());
+            assert!(!destination.exists());
+        } else {
+            assert_eq!(identity, Some(None));
+            assert!(destination.is_dir());
+            assert!(!destination.join("0-managed").exists());
+            assert!(!destination.join("1-shared").exists());
+        }
+    }
+    for point in [
+        phoenix_db::ParentFirstTestPoint::BeforeLinkAdmission,
+        phoenix_db::ParentFirstTestPoint::AfterLinkAdmission,
+    ] {
+        let race_request = uuid::Uuid::new_v4().to_string();
+        let (status, _) = accept_member(
+            State(state.clone()),
+            Path(project.clone()),
+            Json(MemberInput {
+                request_id: race_request.clone(),
+                workspace:
+                    phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+                objective: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        db.qualification_enable_worker_project(&race_request);
+        let race = db
+            .claim_next_product_creation(
+                "link-race-worker",
+                "link-race-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(race.job.request_id, race_request);
+        let (interrupt, interrupted) = tokio::sync::oneshot::channel();
+        *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
+            .lock()
+            .unwrap() = Some(
+            crate::runtime::creation_worker::PrivateWorkerQualification {
+                request_id: race_request.clone(),
+                composition_parent: parent.clone(),
+                interrupt_claim: Some(interrupt),
+                delivery_wake: None,
+                home: root.clone(),
+                swap_workspace_before_git: false,
+                pause_before_git: None,
+            },
+        );
+        crate::runtime::creation_worker::stage_private_worker_project(&state.runtime, &race)
+            .await
+            .unwrap();
+        interrupted.await.unwrap();
+        let destination = parent.join(race.job.product_conversation_id.as_str());
+        assert!(destination.join("0-managed").is_dir());
+        let (reached, resume) = db.qualification_pause_parent_first(&race_request, point);
+        let worker_db = db.clone();
+        let worker_request = race_request.clone();
+        let worker_claim = race.claim.clone();
+        let operation = tokio::spawn(async move {
+            worker_db
+                .prepare_parent_first_shared_link(&worker_request, &worker_claim)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), reached)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = phoenix_time::utc_now();
+        assert!(db
+            .cancel_product_creation(&race_request, now)
+            .await
+            .unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "link-race-cleanup",
+                "link-race-cleanup-token",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.job.request_id, race_request);
+        let reservations = db
+            .get_product_creation_resource_reservations(&race_request)
+            .await
+            .unwrap();
+        assert_eq!(reservations.len(), 1);
+        assert!(!db
+            .release_product_creation_resource(&cleanup, &reservations[0].id, now)
+            .await
+            .unwrap());
+        assert!(!db
+            .admit_product_creation_cleanup_effect(&cleanup, &reservations[0], "late-cleanup")
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_product_creation_resource_reservations(&race_request)
+                .await
+                .unwrap()[0]
+                .status,
+            "cleanup_required"
+        );
+        assert!(!db
+            .finish_product_creation_cleanup(&cleanup, now)
+            .await
+            .unwrap());
+        crate::runtime::creation_worker::qualify_reconcile_product_creation_cleanup(
+            &state.runtime,
+            &cleanup,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_product_creation_job(&race_request)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "cleanup_ambiguous"
+        );
+        assert!(destination.join("0-managed").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(shared.join("keep")).unwrap(),
+            "shared-content"
+        );
+        resume.send(()).unwrap();
+        assert!(operation.await.unwrap().is_err());
+        let evidence: (i64, Option<String>) = sqlx::query_as("SELECT shared_link_attempted, shared_link_identity FROM project_parent_first_preparations WHERE request_id=?1")
+            .bind(&race_request).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(evidence.1, None);
+        if point == phoenix_db::ParentFirstTestPoint::BeforeLinkAdmission {
+            assert_eq!(evidence.0, 0);
+            assert!(!destination.join("1-shared").exists());
+        } else {
+            assert_eq!(evidence.0, 1);
+            assert_eq!(
+                std::fs::read_link(destination.join("1-shared")).unwrap(),
+                shared
+            );
+        }
+    }
     let rejected_request = uuid::Uuid::new_v4().to_string();
     let (status, _) = accept_member(
         State(state.clone()),

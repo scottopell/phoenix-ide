@@ -2049,6 +2049,8 @@ pub const TOOL_PREPARATION_READS: usize = 4;
 struct ProductCreationTestControl {
     now: Option<chrono::DateTime<chrono::Utc>>,
     private_worker_request: Option<String>,
+    #[cfg(feature = "test-support")]
+    parent_first_pause: Option<product_creation::ParentFirstTestPause>,
 }
 
 pub struct Database {
@@ -7283,7 +7285,7 @@ impl Database {
             "UPDATE conversation_creation_resource_reservations
              SET status = 'released', updated_at = ?1
              WHERE id = ?2 AND job_id = ?3 AND generation = ?4
-               AND status = 'cleanup_required'
+               AND status = 'cleanup_required' AND cleanup_effect_token IS NULL
                AND EXISTS (
                    SELECT 1 FROM conversation_creation_jobs j
                    WHERE j.id = ?3 AND j.generation = ?4

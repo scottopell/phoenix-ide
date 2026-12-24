@@ -963,6 +963,78 @@ fn parse_product_creation_job_row(row: SqliteRow) -> Result<ProductCreationJobRe
     })
 }
 
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParentFirstTestPoint {
+    BeforeDirectoryAdmission,
+    AfterDirectoryAdmission,
+    BeforeLinkAdmission,
+    AfterLinkAdmission,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub(crate) struct ParentFirstTestPause {
+    request_id: String,
+    point: ParentFirstTestPoint,
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl Database {
+    pub fn qualification_pause_parent_first(
+        &self,
+        request_id: &str,
+        point: ParentFirstTestPoint,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let previous = self
+            .product_creation_test_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .parent_first_pause
+            .replace(ParentFirstTestPause {
+                request_id: request_id.to_owned(),
+                point,
+                reached: reached_tx,
+                resume: resume_rx,
+            });
+        assert!(previous.is_none());
+        (reached_rx, resume_tx)
+    }
+
+    async fn qualification_reach_parent_first(
+        &self,
+        request_id: &str,
+        point: ParentFirstTestPoint,
+    ) {
+        let pause = {
+            let mut control = self
+                .product_creation_test_now
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if control
+                .parent_first_pause
+                .as_ref()
+                .is_some_and(|pause| pause.request_id == request_id && pause.point == point)
+            {
+                control.parent_first_pause.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.await;
+        }
+    }
+}
+
 impl Database {
     /// # Panics
     /// Panics if the test clock mutex is poisoned.
@@ -3986,7 +4058,6 @@ impl Database {
                  deletion_requested_at_unix_micros = NULL, updated_at_unix_micros = ?2
              WHERE request_id = ?1
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
-               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND (status IN ('accepted', 'claimed', 'retry_scheduled')
                     OR (status = 'delivery_pending' AND EXISTS (
@@ -4122,7 +4193,9 @@ impl Database {
                AND (cleanup_lease_until_unix_micros IS NULL OR cleanup_lease_until_unix_micros <= ?1)
                AND status IN ('cancelling', 'deletion_pending')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id)
-               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = j.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id)
+               AND (EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = j.request_id)
+                    OR NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = j.request_id))
              ORDER BY updated_at_unix_micros, request_id
              LIMIT 1",
         )
@@ -4241,13 +4314,17 @@ impl Database {
         resource: &str,
         effect_token: &str,
     ) -> DbResult<bool> {
-        let (mut tx, referenced) = input_custody::reference_preflight(&self.pool, |references| {
-            references.conflicts("", std::path::Path::new(resource))
-        })
-        .await?;
+        let (mut tx, referenced) =
+            input_custody::custody_preflight(&self.pool, |references, reservations| {
+                let target = std::path::Path::new(resource);
+                Ok(references.conflicts("", target)?
+                    || reservations.parent_first_target_conflicts("", target)?)
+            })
+            .await?;
         if referenced.map_err(DbError::Serialization)? {
             return Err(DbError::Serialization(
-                "legacy creation cleanup target has active references".into(),
+                "legacy creation cleanup target has active references or parent-first custody"
+                    .into(),
             ));
         }
         let generation = i64::try_from(cleanup.generation)
@@ -4301,13 +4378,14 @@ impl Database {
         if effect_token.is_empty() {
             return Err(DbError::Serialization("empty cleanup effect token".into()));
         }
-        let (mut tx, referenced) = input_custody::reference_preflight(&self.pool, |references| {
-            references.conflicts(
-                &cleanup.job.request_id,
-                std::path::Path::new(&reservation.resource_identity),
-            )
-        })
-        .await?;
+        let (mut tx, referenced) =
+            input_custody::custody_preflight(&self.pool, |references, reservations| {
+                let target = std::path::Path::new(&reservation.resource_identity);
+                Ok(references.conflicts(&cleanup.job.request_id, target)?
+                    || reservations
+                        .parent_first_target_conflicts(&cleanup.job.request_id, target)?)
+            })
+            .await?;
         let referenced = referenced.map_err(DbError::Serialization)?;
         if referenced {
             tx.rollback().await?;
@@ -4329,6 +4407,7 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2 OR a.resource_identity = r.resource_identity)
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = ?2 OR u.destination = r.resource_identity)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations other ON other.id = e.reservation_id WHERE other.request_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations other WHERE other.id <> r.id AND other.resource_identity = r.resource_identity AND other.status <> 'released')
              ON CONFLICT DO NOTHING",
         )
@@ -4515,6 +4594,9 @@ impl Database {
              WHERE id = ?2 AND request_id = ?3 AND generation = ?4
                AND (status = 'cleanup_required' OR status = 'conflict')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?3)
+               AND (?7 <> 'released' OR (
+                   NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = ?3)
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e WHERE e.reservation_id = ?2)))
                AND EXISTS (
                    SELECT 1 FROM product_creation_jobs j
                    WHERE j.request_id = ?3 AND j.claim_generation = ?4
@@ -4741,7 +4823,8 @@ impl Database {
                  WHERE status IN ('cancelling', 'deletion_pending')
                    AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
-                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
+                   AND (EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
+                        OR NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id))
              )",
         )
         .bind(self.private_worker_project_request())
@@ -8303,6 +8386,12 @@ mod product_creation_tests {
             .admit_legacy_creation_cleanup(&cleanup, "legacy-res", "/tmp", target, "effect")
             .await
             .unwrap());
+        assert!(matches!(
+            db.release_creation_resource(&cleanup, "legacy-res", phoenix_time::utc_now())
+                .await
+                .unwrap(),
+            crate::CreationCasOutcome::ClaimLost
+        ));
         sqlx::query("INSERT INTO app_settings (key, value) VALUES ('cleanup-progress', 'ok')")
             .execute(db.pool())
             .await
@@ -8753,6 +8842,154 @@ mod product_creation_tests {
         .unwrap();
         assert!(result.unwrap());
         tx.rollback().await.unwrap();
+
+        let now = phoenix_time::utc_now();
+        let lease_until = now + chrono::Duration::minutes(5);
+        sqlx::query("UPDATE product_creation_jobs SET attempt_count = 4, claim_lease_until_unix_micros = ?1 WHERE request_id = 'legacy-parent-job'")
+            .bind(datetime_to_unix_micros(lease_until))
+            .execute(db.pool()).await.unwrap();
+        let claim = ProductCreationClaim {
+            worker_id: "worker".into(),
+            token: "token".into(),
+            generation: 1,
+            lease_until,
+        };
+        assert!(db
+            .schedule_product_creation_retry("legacy-parent-job", &claim, "exhausted", now)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_product_creation_job("legacy-parent-job")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        let mut connection = db.pool().acquire().await.unwrap();
+        let failed = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(failed.conflicts("other", &git).unwrap());
+        assert!(failed.conflicts("other", &shared).unwrap());
+        assert!(!failed.conflicts("other", &disjoint).unwrap());
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_roots_immutable_delete")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'legacy-parent-job' AND ordinal = 1").execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        drop(connection);
+        db.create_conversation(
+            "failed-cleanup-conv",
+            "cleanup",
+            "/tmp",
+            true,
+            None,
+            Some("gpt-5"),
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, generation, intent_json, accepted_at, created_at, updated_at, cleanup_worker_id, cleanup_token, cleanup_lease_until) VALUES ('failed-cleanup', 'failed-cleanup-conv', 'cancelling', 'validate_intent', 1, '{}', 't', 't', 't', 'worker', 'token', ?1)")
+            .bind(lease_until.to_rfc3339()).execute(db.pool()).await.unwrap();
+        for (id, target) in [
+            ("failed-git", &git),
+            ("failed-shared", &shared),
+            ("failed-workspace", &destination),
+            ("failed-workspace-child", &destination.join("nested")),
+            ("failed-disjoint", &disjoint),
+        ] {
+            sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES (?1, 'failed-cleanup', 1, '/tmp', ?2, 'cleanup_required', 't', 't')")
+                .bind(id).bind(target.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        }
+        let cleanup = crate::CreationCleanupJob {
+            job_id: "failed-cleanup".into(),
+            conversation_id: "failed-cleanup-conv".into(),
+            intent: crate::ConversationCreationIntent {
+                access_plan: None,
+                cwd: "/tmp".into(),
+                model: None,
+                effort: None,
+                text: "test".into(),
+                expansion_preflighted: false,
+                llm_text: None,
+                skill_invocation: None,
+                message_id: "message".into(),
+                images: vec![],
+                files: vec![],
+                mode: None,
+                base_branch: None,
+                checkout_ref: None,
+                seed_parent_id: None,
+                seed_label: None,
+                approved_task: None,
+            },
+            status: "cancelling".into(),
+            generation: 1,
+            worker_id: "worker".into(),
+            token: "token".into(),
+            lease_until,
+            reservations: vec![],
+        };
+        for (id, target) in [("failed-git", &git), ("failed-shared", &shared)] {
+            let error = db
+                .admit_legacy_creation_cleanup(
+                    &cleanup,
+                    id,
+                    "/tmp",
+                    target.to_str().unwrap(),
+                    "blocked-effect",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, DbError::Serialization(ref message) if message.contains("active references"))
+            );
+            let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = ?1").bind(id).fetch_one(db.pool()).await.unwrap();
+            assert!(token.is_none());
+        }
+        for (id, target) in [
+            ("failed-workspace", destination.clone()),
+            ("failed-workspace-child", destination.join("nested")),
+        ] {
+            let error = db
+                .admit_legacy_creation_cleanup(
+                    &cleanup,
+                    id,
+                    "/tmp",
+                    target.to_str().unwrap(),
+                    "blocked-effect",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, DbError::Serialization(ref message) if message.contains("parent-first custody"))
+            );
+            let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = ?1").bind(id).fetch_one(db.pool()).await.unwrap();
+            assert!(token.is_none());
+        }
+        assert!(db
+            .admit_legacy_creation_cleanup(
+                &cleanup,
+                "failed-disjoint",
+                "/tmp",
+                disjoint.to_str().unwrap(),
+                "disjoint-effect"
+            )
+            .await
+            .unwrap());
+        let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = 'failed-disjoint'").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(token.as_deref(), Some("disjoint-effect"));
     }
 
     #[cfg(unix)]

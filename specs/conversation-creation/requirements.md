@@ -341,7 +341,7 @@ The identity check protects against observed replacement and stale Phoenix opera
 WHEN a private Project creation request is accepted with validated captured roots
 THE SYSTEM SHALL persist the positive number of those roots atomically with the ordered capture
 AND SHALL preserve the accepted capture's identity and root records against replacement or alteration while the job exists
-AND SHALL retain every captured root as a custody reference while its job is pending or its mapped scope is active
+AND SHALL retain every captured root as a custody reference while its job is pending, its mapped scope is active, or its job retains unresolved preparation, reservation, or effect evidence
 AND SHALL derive Project input references from the validated capture rather than interpreting the Project job's intent cwd as an ordinary job's filesystem working directory
 
 WHEN custody of a destination or cleanup target is evaluated
