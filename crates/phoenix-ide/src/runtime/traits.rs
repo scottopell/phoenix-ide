@@ -3658,7 +3658,7 @@ impl PrivateProjectToolExecutor {
         &self,
         turn_id: Option<u64>,
         cwd: Option<&std::path::Path>,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let manager = self
             .manager
             .upgrade()
@@ -3708,6 +3708,20 @@ impl PrivateProjectToolExecutor {
         manager
             .verify_private_project(&self.conversation_id, &registration.request_id)
             .await?;
+        #[cfg(test)]
+        {
+            let verified_workspace = manager
+                .db()
+                .verify_published_project_workspace_for_qualification(&registration.request_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let managed_root = std::path::Path::new(&verified_workspace).join("0-managed");
+            if !registration.fixture_authority.authorizes(&managed_root) {
+                return Err(
+                    "fixture authority no longer matches the verified managed checkout".into(),
+                );
+            }
+        }
         if let Some(cwd) = cwd {
             let conversation = manager
                 .db()
@@ -3730,7 +3744,7 @@ impl PrivateProjectToolExecutor {
             return Err("private Project runtime changed".into());
         }
         super::require_reusable_project_gate(handle.private_project_gate.as_ref())?;
-        Ok(())
+        Ok(registration.request_id)
     }
 }
 
@@ -3842,7 +3856,7 @@ impl ToolRegistryExecutor {
                 conversation_id,
                 identity,
                 patch: RegistryToolExecutor::builtin_only(
-                    ToolRegistry::private_project_patch(),
+                    ToolRegistry::private_project_patch(std::path::PathBuf::new(), String::new()),
                     agent_catalog,
                 ),
             })),
@@ -3965,15 +3979,29 @@ impl ToolExecutor for ToolRegistryExecutor {
                 let Some(turn) = ctx.direct_turn_id() else {
                     return None;
                 };
-                if ctx.conversation_id != executor.conversation_id
-                    || executor
-                        .current(Some(turn.0), Some(ctx.working_dir()))
-                        .await
-                        .is_err()
-                {
+                if ctx.conversation_id != executor.conversation_id {
                     return None;
                 }
-                executor.patch.execute(call, ctx).await
+                let manager = executor.manager.upgrade()?;
+                let _acceptance_guard = manager
+                    .lock_message_acceptance(&executor.conversation_id)
+                    .await;
+                let request_id = executor
+                    .current(Some(turn.0), Some(ctx.working_dir()))
+                    .await
+                    .ok()?;
+                let (root, identity): (String, String) = sqlx::query_as(
+                    "SELECT r.resource_identity, e.checkout_identity FROM project_parent_first_preparations p JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE p.request_id=?1"
+                ).bind(request_id).fetch_one(manager.db().pool()).await.ok()?;
+                let root = std::path::PathBuf::from(root);
+                if root != ctx.working_dir().join("0-managed") {
+                    return None;
+                }
+                let patch = RegistryToolExecutor::builtin_only(
+                    ToolRegistry::private_project_patch(root, identity),
+                    executor.patch.agent_catalog.clone(),
+                );
+                patch.execute(call, ctx).await
             }
             ToolExecutionPolicy::Registry(executor) => executor.execute(call, ctx).await,
             ToolExecutionPolicy::Named(executor) => executor.execute(call, ctx).await,

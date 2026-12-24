@@ -241,6 +241,21 @@ pub struct PersistedConversationProjection {
     pub state_updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelUnboundPrivateFollowupInput {
+    pub turn_id: TurnAuthorityId,
+    pub authority: super::LocalAttemptAuthority,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelUnboundPrivateFollowupOutcome {
+    Cancelled,
+    StaleAuthority,
+    Materialized,
+    Terminal,
+    NotPrivate,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerminalizeAuthoritativeTurnInput {
     pub command: TurnCommand,
@@ -2174,6 +2189,114 @@ impl WorkflowRepository {
             });
         finish_workflow_transaction_at_cut(tx, cut).await?;
         Ok(outcome)
+    }
+
+    pub async fn cancel_unbound_private_followup(
+        &self,
+        input: &CancelUnboundPrivateFollowupInput,
+    ) -> DbResult<CancelUnboundPrivateFollowupOutcome> {
+        let mut tx = self.begin_immediate_tx().await?;
+        let now = terminal_commit_timestamp();
+        let turn_id = to_i64(input.turn_id.0, "turn_id")?;
+        let authority = &input.authority;
+        let row = sqlx::query(
+            "SELECT dt.generation, dt.terminal_kind, dt.canonical_message_id,
+                    dt.disposition, dt.owns_conversation, dt.materialized,
+                    EXISTS (SELECT 1 FROM private_project_followup_turns p
+                            WHERE p.turn_id = dt.turn_id) AS private_marker,
+                    EXISTS (
+                        SELECT 1 FROM workflow_effects e
+                        JOIN workflows w ON w.workflow_id = e.workflow_id
+                        JOIN workflow_attempts a
+                          ON a.workflow_id = e.workflow_id AND a.attempt_id = ?5
+                        JOIN workflow_reclaimable_leases l
+                          ON l.workflow_id = a.workflow_id AND l.attempt_id = a.attempt_id
+                        WHERE e.workflow_id = ?2 AND e.effect_id = ?4
+                          AND e.declared_workflow_version = ?3 AND e.generation = ?6
+                          AND e.status = 'Executing'
+                          AND w.version = ?3 AND w.generation = ?6 AND w.status = 'Active'
+                          AND a.effect_id = ?4 AND a.declared_workflow_version = ?3
+                          AND a.generation = ?6 AND a.process_incarnation = ?7
+                          AND a.status IN ('Begun', 'ObservationRecorded')
+                          AND l.lease_until > ?8
+                    ) AS authority_live
+             FROM durable_turns dt
+             WHERE dt.turn_id = ?1 AND dt.workflow_id = ?2",
+        )
+        .bind(turn_id)
+        .bind(to_i64(authority.workflow_id.0, "workflow_id")?)
+        .bind(to_i64(
+            authority.declared_workflow_version.0,
+            "declared_workflow_version",
+        )?)
+        .bind(to_i64(authority.effect_id.0, "effect_id")?)
+        .bind(to_i64(authority.attempt_id.0, "attempt_id")?)
+        .bind(to_i64(authority.generation.0, "generation")?)
+        .bind(to_i64(
+            authority.process_incarnation.0,
+            "process_incarnation",
+        )?)
+        .bind(to_i64(now.0, "now")?)
+        .fetch_optional(&mut *tx.tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::StaleAuthority);
+        };
+        if row.get::<i64, _>("private_marker") == 0 {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::NotPrivate);
+        }
+        if row.get::<Option<String>, _>("terminal_kind").is_some() {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::Terminal);
+        }
+        if row
+            .get::<Option<String>, _>("canonical_message_id")
+            .is_some()
+            || row.get::<i64, _>("materialized") != 0
+        {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::Materialized);
+        }
+        if row.get::<i64, _>("generation") != to_i64(authority.generation.0, "generation")?
+            || row.get::<String, _>("disposition") != "Runtime"
+            || row.get::<i64, _>("owns_conversation") == 0
+            || row.get::<i64, _>("authority_live") == 0
+        {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::StaleAuthority);
+        }
+        let command = TurnCommand::Cancel {
+            turn_id: input.turn_id,
+            expected_generation: authority.generation.0,
+        };
+        let terminal_input = TerminalizeAuthoritativeTurnInput {
+            command,
+            projection: None,
+            provider_replay_settlement:
+                phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
+        };
+        let step = self
+            .terminalize_authoritative_turn_in_tx(&mut tx, &terminal_input)
+            .await?;
+        let cancelled = matches!(
+            step.outcome,
+            TurnOutcome::Terminal {
+                terminal: TurnTerminal::Cancelled | TurnTerminal::CancelledWithSource { .. },
+                ..
+            } | TurnOutcome::TerminalReplay {
+                terminal: TurnTerminal::Cancelled | TurnTerminal::CancelledWithSource { .. },
+                ..
+            }
+        );
+        if !cancelled {
+            return Err(DbError::Serialization(
+                "private follow-up cancellation produced a non-cancelled terminal outcome".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(CancelUnboundPrivateFollowupOutcome::Cancelled)
     }
 
     pub async fn terminate_authoritative_turn(&self, command: TurnCommand) -> DbResult<TurnStep> {

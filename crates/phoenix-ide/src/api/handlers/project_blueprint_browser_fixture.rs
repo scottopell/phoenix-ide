@@ -1561,7 +1561,7 @@ async fn finish_edit_fixture(
 #[cfg(unix)]
 struct QualificationTemp {
     dir: Option<tempfile::TempDir>,
-    safe_to_remove: bool,
+    safe_to_remove: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(unix)]
@@ -1574,12 +1574,17 @@ impl QualificationTemp {
 #[cfg(unix)]
 impl Drop for QualificationTemp {
     fn drop(&mut self) {
-        if !self.safe_to_remove {
-            let path = self.dir.take().unwrap().keep();
-            eprintln!(
-                "qualification workspace preserved at {}: runtime quiescence uncertain",
-                path.display()
-            );
+        if !self
+            .safe_to_remove
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(dir) = self.dir.take() {
+                let path = dir.keep();
+                eprintln!(
+                    "qualification workspace preserved at {}: runtime quiescence uncertain",
+                    path.display()
+                );
+            }
         }
     }
 }
@@ -1591,7 +1596,7 @@ async fn qualification_cleanup_bounds_failure_and_preserves_workspace() {
     let path = dir.path().to_path_buf();
     let fixture = QualificationTemp {
         dir: Some(dir),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let tasks = EditTasks::default();
     tasks
@@ -3472,7 +3477,7 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
 
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let checkout = root.join("checkout");
@@ -3759,7 +3764,8 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
     db.pool().close().await;
     drop(db);
     assert!(weak.upgrade().is_none());
-    temp.safe_to_remove = true;
+    temp.safe_to_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(target_os = "linux")]
@@ -3770,7 +3776,7 @@ async fn external_parent_linked_checkout_full_lifecycle() {
 
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let owner = root.join("owner");
@@ -3939,7 +3945,8 @@ async fn external_parent_linked_checkout_full_lifecycle() {
     );
     reopened.pool().close().await;
     drop(reopened);
-    temp.safe_to_remove = true;
+    temp.safe_to_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(target_os = "linux")]
@@ -4069,7 +4076,7 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let git = temp.path().join("git");
     let shared = temp.path().join("shared");
@@ -6916,7 +6923,8 @@ async fn project_blueprint_real_browser() {
         .unwrap()
         .expect("no-effect completion unblocks cancellation cleanup");
     assert_eq!(cleanup.job.request_id, request_id);
-    temp.safe_to_remove = true;
+    temp.safe_to_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -7148,7 +7156,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     use std::os::unix::fs::DirBuilderExt;
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let source = root.join("source");
@@ -8102,12 +8110,12 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
             .unwrap();
     }
-    let edit_provider = std::sync::Arc::new(ProjectEditLlm(
+    let mut edit_provider = std::sync::Arc::new(ProjectEditLlm(
         std::sync::atomic::AtomicUsize::new(0),
         FixtureEdit::Managed,
         std::sync::OnceLock::new(),
     ));
-    let followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+    let mut followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),
         edit_provider.clone(),
     );
@@ -8144,8 +8152,26 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             ..
         }
     ));
+    let fixture_managed_root = std::fs::canonicalize(&checkout).unwrap();
+    let fixture_managed_identity =
+        crate::project_root_observation::checkout_identity(&fixture_managed_root).unwrap();
+    let fixture_root = temp
+        .dir
+        .take()
+        .expect("fixture temp directory remains owned until authority creation");
+    let fixture_authority = crate::runtime::PrivateProjectFixtureAuthority::for_fixture_root(
+        fixture_root,
+        temp.safe_to_remove.clone(),
+        &fixture_managed_root,
+        fixture_managed_identity,
+    )
+    .unwrap();
     assert!(followup_service
-        .send_private_project_followup(followup.clone(), &uuid::Uuid::new_v4().to_string())
+        .send_private_project_followup(
+            followup.clone(),
+            &uuid::Uuid::new_v4().to_string(),
+            &fixture_authority,
+        )
         .await
         .is_err());
     sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
@@ -8154,7 +8180,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .await
         .unwrap();
     assert!(followup_service
-        .send_private_project_followup(followup.clone(), &request)
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
         .await
         .is_err());
     sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
@@ -8172,7 +8198,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .await
         .is_err());
     assert!(followup_service
-        .send_private_project_followup(followup.clone(), &request)
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
         .await
         .is_err());
     std::fs::remove_dir(&checkout).unwrap();
@@ -8185,7 +8211,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .await
         .is_err());
     assert!(followup_service
-        .send_private_project_followup(followup.clone(), &request)
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
         .await
         .is_err());
     std::fs::remove_file(&shared_exposure).unwrap();
@@ -8200,8 +8226,133 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .probe_private_followup_tool(&id, Some(u64::MAX))
             .await
     );
+    let mut failed_followup = followup.clone();
+    failed_followup.message_id = uuid::Uuid::new_v4().to_string();
+    let provider_calls_before_failure = edit_provider.0.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(provider_calls_before_failure, 0);
+    let history_before_failure =
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
+    followup_state
+        .runtime
+        .inject_private_followup_binding_failure(&id)
+        .await;
+    sqlx::query("CREATE TRIGGER fail_private_followup_cancel BEFORE UPDATE OF terminal_kind ON durable_turns WHEN NEW.terminal_kind IS NOT OLD.terminal_kind BEGIN SELECT RAISE(ABORT, 'injected cancellation persistence failure'); END")
+        .execute(reopened_db.pool()).await.unwrap();
+    let failure = followup_service
+        .send_private_project_followup(failed_followup.clone(), &request, &fixture_authority)
+        .await;
+    assert!(failure.is_err(), "binding failure must be returned");
+    assert_eq!(
+        edit_provider.0.load(std::sync::atomic::Ordering::SeqCst),
+        provider_calls_before_failure,
+        "a failed private binding must not invoke the provider"
+    );
+    let still_active: (i64, Option<String>, i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
+    ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
+    assert_eq!((&still_active.1, still_active.2), (&None, 0));
+    followup_state
+        .runtime
+        .signal_fatal_local_authority("follow-up binding-failure restart");
+    let prior_runtime = std::sync::Arc::downgrade(&followup_state.runtime);
+    drop(followup_service);
+    drop(followup_state);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+        while prior_runtime.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("prior follow-up runtime did not shut down before restart");
+    sqlx::query("DROP TRIGGER fail_private_followup_cancel")
+        .execute(reopened_db.pool())
+        .await
+        .unwrap();
+    edit_provider = std::sync::Arc::new(ProjectEditLlm(
+        std::sync::atomic::AtomicUsize::new(0),
+        FixtureEdit::Managed,
+        std::sync::OnceLock::new(),
+    ));
+    followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        reopened_db.clone(),
+        edit_provider.clone(),
+    );
+    assert!(prior_runtime.upgrade().is_none());
+    assert!(edit_provider
+        .2
+        .set((
+            std::sync::Arc::downgrade(&followup_state.runtime),
+            id.clone(),
+        ))
+        .is_ok());
+    followup_state
+        .runtime
+        .start_direct_turn_worker()
+        .await
+        .unwrap();
+    let followup_service = crate::send_chat_service::SendChatApplicationService::new(
+        reopened_db.clone(),
+        followup_state.runtime.clone(),
+    );
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let settled: Option<(Option<String>, i64)> = sqlx::query_as(
+                "SELECT terminal_kind, generation FROM durable_turns WHERE turn_id=?1",
+            )
+            .bind(still_active.0)
+            .fetch_optional(reopened_db.pool())
+            .await
+            .unwrap();
+            if settled == Some((Some("Cancelled".to_string()), 1)) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unbound private turn was not cancelled by recovery");
+    let failed: (i64, String, i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
+    ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
+    assert_eq!(
+        (&failed.1, failed.2, failed.3, &failed.4),
+        (&"Cancelled".to_string(), 1, 0, &None)
+    );
+    assert_eq!(
+        edit_provider.0.load(std::sync::atomic::Ordering::SeqCst),
+        provider_calls_before_failure
+    );
+    assert_eq!(
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
+        history_before_failure
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("keep")).unwrap(),
+        "git-content"
+    );
+    assert_eq!(std::fs::read(shared.join("keep")).unwrap(), shared_before);
+    assert!(matches!(
+        followup_service
+            .send_private_project_followup(failed_followup.clone(), &request, &fixture_authority)
+            .await
+            .unwrap(),
+        crate::send_chat_service::SendChatOutcome::Rejected {
+            code: "turn_terminal",
+            ..
+        }
+    ));
+    let failed_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM durable_turns WHERE conversation_id=?1 AND client_turn_key=?2",
+    )
+    .bind(&id)
+    .bind(&failed_followup.message_id)
+    .fetch_one(reopened_db.pool())
+    .await
+    .unwrap();
+    assert_eq!(failed_count, 1);
+
     let outcome = followup_service
-        .send_private_project_followup(followup.clone(), &request)
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
         .await
         .unwrap();
     assert!(matches!(
@@ -8258,7 +8409,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
     assert!(matches!(
         followup_service
-            .send_private_project_followup(followup.clone(), &request)
+            .send_private_project_followup(followup.clone(), &request, &fixture_authority)
             .await
             .unwrap(),
         crate::send_chat_service::SendChatOutcome::AlreadyPersisted
@@ -8597,7 +8748,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         reopened_state.runtime.clone(),
     );
     assert!(followup_service
-        .send_private_project_followup(followup.clone(), &request)
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
         .await
         .is_err());
     drop(followup_service);
@@ -8631,5 +8782,6 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     }
     cold.pool().close().await;
     drop(cold);
-    temp.safe_to_remove = true;
+    temp.safe_to_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }

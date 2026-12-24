@@ -508,14 +508,12 @@ impl SendChatApplicationService {
     }
 
     #[cfg(unix)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "private follow-up is not publicly activated")
-    )]
+    #[cfg(all(test, unix))]
     pub(crate) async fn send_private_project_followup(
         &self,
         req: SendChatRequest,
         request_id: &str,
+        fixture_authority: &crate::runtime::PrivateProjectFixtureAuthority,
     ) -> Result<SendChatOutcome, SendChatServiceError> {
         if req.origin != InputOrigin::UserApi
             || req.expansion_policy != MessageExpansionPolicy::LiteralText
@@ -530,7 +528,12 @@ impl SendChatApplicationService {
             .await;
         let private = self
             .runtime
-            .prepare_private_followup(&req.conversation_id, request_id, &req.message_id)
+            .prepare_private_followup(
+                &req.conversation_id,
+                request_id,
+                &req.message_id,
+                fixture_authority,
+            )
             .await
             .map_err(SendChatServiceError::Internal)?;
         self.send_with_admission_guard(
@@ -1111,15 +1114,54 @@ impl SendChatApplicationService {
         let pass = DirectTurnAcceptancePass::new(&self.runtime)?;
         let acceptance_repo = self.db.workflow_repository();
         #[cfg(unix)]
-        let private_binding = private.as_ref().map(|p| p.binding.clone());
+        let private_admission = private.clone();
+        #[cfg(unix)]
+        let private_runtime = Arc::clone(&self.runtime);
+        #[cfg(unix)]
+        let private_conversation_id = conversation.id.clone();
         let authority = authority.cloned();
         let acceptance = tokio::spawn(async move {
             #[cfg(unix)]
-            if let Some(binding) = private_binding.as_ref() {
+            if let Some(private) = private_admission.as_ref() {
                 let result = acceptance_repo
-                    .accept_private_project_followup(&input, binding)
+                    .accept_private_project_followup(&input, &private.binding)
                     .await;
+                let mut binding_error = None;
+                if let phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Ok(
+                    step,
+                )) = &result
+                {
+                    match &step.outcome {
+                        TurnOutcome::Created { turn_id, .. } => {
+                            if let Err(error) = private_runtime
+                                .register_private_followup(
+                                    &private_conversation_id,
+                                    private,
+                                    turn_id.0,
+                                )
+                                .await
+                            {
+                                tracing::warn!(turn_id = turn_id.0, %error,
+                                    "private Project binding failed; leaving durable turn for fenced worker recovery");
+                                // The worker owns any claim now, so only its fenced recovery may
+                                // cancel or otherwise settle this accepted turn.
+                                private_runtime.kick_direct_turn_worker();
+                                binding_error = Some(error);
+                            } else {
+                                private_runtime.kick_direct_turn_worker();
+                            }
+                        }
+                        _ => {
+                            binding_error =
+                                Some("private Project follow-up is not a new turn".into());
+                        }
+                    }
+                }
                 let result = pass.complete(result);
+                let result = match binding_error {
+                    Some(error) => Err(SendChatServiceError::Internal(error)),
+                    None => result,
+                };
                 return (result, acceptance_guard);
             }
             let result = match authority.as_ref() {
@@ -1222,18 +1264,6 @@ impl SendChatApplicationService {
             }
             Err(error) => return Err(map_direct_turn_accept_error(error)),
         };
-        #[cfg(unix)]
-        if let Some(private) = private.as_ref() {
-            let TurnOutcome::Created { turn_id, .. } = &step.outcome else {
-                return Err(SendChatServiceError::Internal(
-                    "private Project follow-up is not a new turn".into(),
-                ));
-            };
-            self.runtime
-                .register_private_followup(&conversation.id, private, turn_id.0)
-                .await
-                .map_err(SendChatServiceError::Internal)?;
-        }
         drop(acceptance_guard);
         match step.outcome {
             TurnOutcome::Created { .. } => self.runtime.kick_direct_turn_worker(),
@@ -1602,8 +1632,12 @@ fn submitted_identity_from_request(req: &SendChatRequest) -> SubmittedDirectTurn
 }
 
 fn now_timestamp() -> Timestamp {
-    let now = phoenix_time::utc_now().timestamp();
-    Timestamp(u64::try_from(now).unwrap_or_default())
+    Timestamp(
+        phoenix_time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
 }
 
 fn map_steering_admission_error(
@@ -2111,7 +2145,7 @@ mod tests {
         accepts_user_message_direct_or_steering, active_turn_fences_direct_acceptance,
         expand_message, generated_predecessor_context_projection, lookup_durable_replay,
         lookup_durable_steering_replay, map_conversation_load_error, map_direct_turn_accept_error,
-        map_steering_admission_error, pending_queue_fences_direct_acceptance,
+        map_steering_admission_error, now_timestamp, pending_queue_fences_direct_acceptance,
         persisted_skill_matches, queued_retry_matches, should_enqueue_steering,
         submitted_identity_from_request, DurableReplayOutcome, MessageExpansionPolicy,
         SendChatOutcome, SendChatReplay, SendChatRequest, SendChatServiceError,
@@ -2132,6 +2166,20 @@ mod tests {
         ProcessIncarnation, Timestamp, TurnAuthorityId, TurnConflict, TurnOutcome,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn direct_turn_timestamp_uses_unix_seconds() {
+        let before = phoenix_time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let actual = now_timestamp().0;
+        let after = phoenix_time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!((before..=after).contains(&actual));
+    }
 
     async fn acceptance_pass_runtime() -> Arc<RuntimeManager> {
         let db = crate::db::Database::open_in_memory().await.unwrap();

@@ -485,12 +485,89 @@ mod conversation_mutex_gate_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+struct PrivateProjectFixtureRoot {
+    dir: Option<tempfile::TempDir>,
+    safe_to_remove: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(test, unix))]
+impl Drop for PrivateProjectFixtureRoot {
+    fn drop(&mut self) {
+        if !self
+            .safe_to_remove
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(dir) = self.dir.take() {
+                let path = dir.keep();
+                eprintln!(
+                    "qualification workspace preserved at {}: runtime quiescence uncertain",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone)]
+pub(crate) struct PrivateProjectFixtureAuthority {
+    _fixture_root: Arc<PrivateProjectFixtureRoot>,
+    fixture_root_path: std::path::PathBuf,
+    managed_root: std::path::PathBuf,
+    managed_identity: Arc<crate::project_root_observation::CheckoutIdentity>,
+}
+
+#[cfg(all(test, unix))]
+impl PrivateProjectFixtureAuthority {
+    pub(crate) fn for_fixture_root(
+        fixture_root: tempfile::TempDir,
+        safe_to_remove: Arc<std::sync::atomic::AtomicBool>,
+        managed_root: &std::path::Path,
+        managed_identity: crate::project_root_observation::CheckoutIdentity,
+    ) -> Result<Self, String> {
+        let fixture_root = PrivateProjectFixtureRoot {
+            dir: Some(fixture_root),
+            safe_to_remove,
+        };
+        let fixture_root_path = std::fs::canonicalize(fixture_root.dir.as_ref().unwrap().path())
+            .map_err(|error| error.to_string())?;
+        let managed_root =
+            std::fs::canonicalize(managed_root).map_err(|error| error.to_string())?;
+        if !managed_root.is_dir() || !managed_root.starts_with(&fixture_root_path) {
+            return Err("fixture managed root is not a directory beneath its owned root".into());
+        }
+        let observed = crate::project_root_observation::checkout_identity(&managed_root)?;
+        if observed != managed_identity {
+            return Err("fixture identity does not match its managed checkout".into());
+        }
+        Ok(Self {
+            _fixture_root: Arc::new(fixture_root),
+            fixture_root_path,
+            managed_root,
+            managed_identity: Arc::new(managed_identity),
+        })
+    }
+
+    fn authorizes(&self, managed_root: &std::path::Path) -> bool {
+        std::fs::canonicalize(managed_root).is_ok_and(|root| {
+            root == self.managed_root
+                && root.starts_with(&self.fixture_root_path)
+                && crate::project_root_observation::checkout_identity(&root)
+                    .is_ok_and(|identity| identity == *self.managed_identity)
+        })
+    }
+}
+
 #[cfg(unix)]
+#[derive(Clone)]
 pub(crate) struct PrivateFollowupAdmission {
     request_id: String,
     message_id: String,
     handle: ConversationHandle,
     pub(crate) binding: phoenix_db::workflow::PrivateProjectFollowup,
+    #[cfg(test)]
+    fixture_authority: PrivateProjectFixtureAuthority,
 }
 
 #[cfg(unix)]
@@ -501,6 +578,8 @@ struct PrivateFollowupDispatch {
     identity: Arc<()>,
     turn_id: u64,
     dispatched: bool,
+    #[cfg(test)]
+    fixture_authority: PrivateProjectFixtureAuthority,
 }
 
 type RuntimeMaterializationResult = Result<ConversationHandle, String>;
@@ -854,6 +933,8 @@ pub struct RuntimeManager {
     runtime_creations: AsyncMutex<HashMap<String, Arc<RuntimeMaterializationSlot>>>,
     #[cfg(unix)]
     private_followup_dispatch: AsyncMutex<HashMap<String, PrivateFollowupDispatch>>,
+    #[cfg(all(test, unix))]
+    private_followup_binding_failures: AsyncMutex<HashSet<String>>,
     conversation_admissions: AsyncMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
     subagent_dispatch: ConversationMutexGates,
     #[cfg(test)]
@@ -3070,6 +3151,8 @@ impl RuntimeManager {
             runtime_creations: AsyncMutex::new(HashMap::new()),
             #[cfg(unix)]
             private_followup_dispatch: AsyncMutex::new(HashMap::new()),
+            #[cfg(all(test, unix))]
+            private_followup_binding_failures: AsyncMutex::new(HashSet::new()),
             conversation_admissions: AsyncMutex::new(HashMap::new()),
             subagent_dispatch: ConversationMutexGates::default(),
             #[cfg(test)]
@@ -6337,15 +6420,25 @@ impl RuntimeManager {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn prepare_private_followup(
         self: &Arc<Self>,
         conversation_id: &str,
         request_id: &str,
         message_id: &str,
+        fixture_authority: &PrivateProjectFixtureAuthority,
     ) -> Result<PrivateFollowupAdmission, String> {
         self.require_no_private_project_recovery(conversation_id)
             .await?;
+        let verified_workspace = self
+            .db
+            .verify_published_managed_project_workspace(request_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let managed_root = std::path::Path::new(&verified_workspace).join("0-managed");
+        if !fixture_authority.authorizes(&managed_root) {
+            return Err("fixture authority does not match the verified managed checkout".into());
+        }
         if self
             .db
             .has_steering_entries(conversation_id)
@@ -6395,6 +6488,8 @@ impl RuntimeManager {
             message_id: message_id.to_owned(),
             handle,
             binding,
+            #[cfg(test)]
+            fixture_authority: fixture_authority.clone(),
         })
     }
 
@@ -6475,6 +6570,14 @@ impl RuntimeManager {
         Ok(())
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) async fn inject_private_followup_binding_failure(&self, conversation_id: &str) {
+        self.private_followup_binding_failures
+            .lock()
+            .await
+            .insert(conversation_id.to_owned());
+    }
+
     #[cfg(unix)]
     pub(crate) async fn register_private_followup(
         &self,
@@ -6492,6 +6595,15 @@ impl RuntimeManager {
         .await?;
         self.require_private_followup_turn(conversation_id, turn_id, &admission.message_id)
             .await?;
+        #[cfg(all(test, unix))]
+        if self
+            .private_followup_binding_failures
+            .lock()
+            .await
+            .remove(conversation_id)
+        {
+            return Err("injected private Project binding failure".into());
+        }
         let mut registrations = self.private_followup_dispatch.lock().await;
         if registrations
             .get(conversation_id)
@@ -6507,6 +6619,8 @@ impl RuntimeManager {
                 identity: admission.handle.identity.clone(),
                 turn_id,
                 dispatched: false,
+                #[cfg(test)]
+                fixture_authority: admission.fixture_authority.clone(),
             },
         );
         Ok(())
@@ -6520,18 +6634,24 @@ impl RuntimeManager {
     ) -> Option<Result<(), String>> {
         let mut registrations = self.private_followup_dispatch.lock().await;
         let registration = registrations.get(conversation_id)?;
-        let result = async {
-            if registration.dispatched {
-                return Err("private Project follow-up already dispatched".into());
-            }
-            let Event::AuthoritativeUserMessage { authority, payload } = event else {
-                return Err("private Project follow-up requires an authoritative turn".into());
-            };
+        if registration.dispatched {
+            return None;
+        }
+        if let Event::AuthoritativeUserMessage { authority, payload } = event {
             if authority.turn_id.0 != registration.turn_id
                 || payload.message_id() != registration.message_id
             {
-                return Err("private Project follow-up turn mismatch".into());
+                return None;
             }
+        }
+        let result = async {
+            let Event::AuthoritativeUserMessage {
+                authority: _,
+                payload,
+            } = event
+            else {
+                return Err("private Project follow-up requires an authoritative turn".into());
+            };
             self.db
                 .prepare_private_project_followup(
                     conversation_id,
@@ -6542,6 +6662,20 @@ impl RuntimeManager {
                 .map_err(|e| e.to_string())?;
             self.verify_private_project(conversation_id, &registration.request_id)
                 .await?;
+            #[cfg(test)]
+            {
+                let verified_workspace = self
+                    .db
+                    .verify_published_managed_project_workspace(&registration.request_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let managed_root = std::path::Path::new(&verified_workspace).join("0-managed");
+                if !registration.fixture_authority.authorizes(&managed_root) {
+                    return Err(
+                        "fixture authority no longer matches the verified managed checkout".into(),
+                    );
+                }
+            }
             self.require_private_followup_turn(
                 conversation_id,
                 registration.turn_id,
@@ -7769,7 +7903,7 @@ impl RuntimeManager {
             Arc::from(agent_config.agents.clone());
         let identity = Arc::new(());
         let tool_executor = if private_project_request.is_some() {
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             {
                 ToolRegistryExecutor::private_project(
                     self,
@@ -7778,7 +7912,7 @@ impl RuntimeManager {
                     agent_catalog.clone(),
                 )
             }
-            #[cfg(not(unix))]
+            #[cfg(any(not(test), not(unix)))]
             {
                 ToolRegistryExecutor::no_tools()
             }

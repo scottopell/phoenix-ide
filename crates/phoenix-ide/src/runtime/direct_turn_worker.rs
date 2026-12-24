@@ -488,11 +488,12 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
                 return Ok(());
             }
             DirectTurnMaterializationEligibility::StaleAuthority => {
-                tracing::debug!(
-                    turn_id = candidate.turn_id.0,
-                    "direct-turn authority stale before dispatch; skipping"
-                );
-                return Ok(());
+                return Err(crate::runtime::DatabaseTerminalRecoveryError::Retryable(
+                    format!(
+                        "direct-turn authority for turn {} became stale before dispatch",
+                        candidate.turn_id.0
+                    ),
+                ));
             }
         }
         let event = Event::AuthoritativeUserMessage {
@@ -644,12 +645,103 @@ impl DirectTurnDispatcher for ProductionDirectTurnDispatcher {
         #[cfg(unix)]
         {
             if private {
-                return self
+                let dispatched = self
                     .addressed
                     .manager
                     .dispatch_private_followup(conversation_id, &event)
-                    .await
-                    .unwrap_or_else(|| Err("private Project turn lost its live admission".into()));
+                    .await;
+                if let Some(result) = dispatched {
+                    return result;
+                }
+                let authority_turn_id = authority.turn_id.0;
+                let authority_generation = authority.generation.0;
+                // The durable marker survives a process crash, while private runtime
+                // admission is in-memory. Retire only under the claim that admitted it.
+                let repository = self.addressed.manager.db().workflow_repository();
+                let authority = phoenix_db::LocalAttemptAuthority {
+                    workflow_id: phoenix_workflow::WorkflowId(authority.workflow_id.0),
+                    declared_workflow_version: phoenix_workflow::Version(
+                        authority.declared_workflow_version.0,
+                    ),
+                    generation: phoenix_workflow::Generation(authority.generation.0),
+                    effect_id: phoenix_workflow::EffectId(authority.effect_id.0),
+                    attempt_id: phoenix_workflow::AttemptId(authority.attempt_id.0),
+                    process_incarnation: phoenix_workflow::ProcessIncarnation(
+                        authority.process_incarnation.0,
+                    ),
+                };
+                let result = repository
+                    .cancel_unbound_private_followup(
+                        &phoenix_db::workflow::CancelUnboundPrivateFollowupInput {
+                            turn_id: phoenix_workflow::TurnAuthorityId(authority_turn_id),
+                            authority,
+                        },
+                    )
+                    .await;
+                match result {
+                    Ok(
+                        phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::Cancelled
+                        | phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::Materialized
+                        | phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::Terminal,
+                    ) => return Ok(()),
+                    Ok(
+                        phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::StaleAuthority,
+                    ) => {
+                        return Err("unbound private Project cancellation lost its authority; retrying recovery".into());
+                    }
+                    Ok(phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::NotPrivate) => {
+                        self.addressed.manager.signal_fatal_local_authority(
+                            "unbound_private_followup_marker_disappeared",
+                        );
+                        return Err(
+                            "private Project turn marker disappeared during recovery".into()
+                        );
+                    }
+                    Err(error) => {
+                        let probe = repository
+                            .load_authoritative_turn(phoenix_workflow::TurnAuthorityId(
+                                authority_turn_id,
+                            ))
+                            .await;
+                        match probe {
+                            Ok(Some(phoenix_workflow::DurableTurn {
+                                generation,
+                                lifecycle:
+                                    phoenix_workflow::TurnLifecycle::Terminal {
+                                        terminal:
+                                            phoenix_workflow::TurnTerminal::Cancelled
+                                            | phoenix_workflow::TurnTerminal::CancelledWithSource {
+                                                ..
+                                            },
+                                        ..
+                                    },
+                                ..
+                            })) if generation == authority_generation.saturating_add(1) => {
+                                return Ok(());
+                            }
+                            Ok(Some(phoenix_workflow::DurableTurn {
+                                generation,
+                                lifecycle:
+                                    phoenix_workflow::TurnLifecycle::Accepted {
+                                        disposition: phoenix_workflow::AcceptedDisposition::Runtime,
+                                    },
+                                ..
+                            })) if generation == authority_generation => {
+                                tracing::warn!(turn_id = authority_turn_id, %error,
+                                    "unbound private Project cancellation remains retryable");
+                                return Err(error.to_string());
+                            }
+                            other => {
+                                self.addressed.manager.signal_fatal_local_authority(
+                                    "unbound_private_followup_cancellation_unclassified",
+                                );
+                                return Err(format!(
+                                    "unbound private Project cancellation could not be classified ({error}); probe: {other:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             if self
                 .addressed

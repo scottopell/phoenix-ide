@@ -19,6 +19,8 @@ pub(crate) mod executor;
 pub(crate) mod interpreter;
 pub(crate) mod matching;
 pub(crate) mod planner;
+#[cfg(unix)]
+mod private_project;
 
 #[cfg(test)]
 mod proptests;
@@ -90,7 +92,14 @@ fn bounded_diff(diff: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PatchScope {
     Unrestricted,
-    TaskProposalDraft { tasks_dir_name: String },
+    #[cfg(unix)]
+    PrivateProject {
+        root: PathBuf,
+        identity: String,
+    },
+    TaskProposalDraft {
+        tasks_dir_name: String,
+    },
 }
 
 /// Patch tool for file editing
@@ -110,6 +119,15 @@ impl PatchTool {
         Self {
             planner: Mutex::new(PatchPlanner::new()),
             scope: PatchScope::Unrestricted,
+        }
+    }
+
+    #[cfg(unix)]
+    #[must_use]
+    pub fn for_private_project(root: PathBuf, identity: String) -> Self {
+        Self {
+            planner: Mutex::new(PatchPlanner::new()),
+            scope: PatchScope::PrivateProject { root, identity },
         }
     }
 
@@ -183,6 +201,8 @@ impl PatchTool {
     fn proposal_next_step(&self, raw_path: &str) -> Option<String> {
         match &self.scope {
             PatchScope::Unrestricted => None,
+            #[cfg(unix)]
+            PatchScope::PrivateProject { .. } => None,
             PatchScope::TaskProposalDraft { .. } => Some(format!(
                 "\n<next_step>Call propose_task with task_file=\"{}\" if this is the task you want the user to approve.</next_step>",
                 escape_xml_attribute(raw_path)
@@ -216,6 +236,10 @@ impl Tool for PatchTool {
     }
 
     fn description(&self) -> String {
+        #[cfg(unix)]
+        if matches!(&self.scope, PatchScope::PrivateProject { .. }) {
+            return "Edit one existing regular file inside 0-managed using a safe relative path. Shared paths, Git metadata, symlinks, hard links, creation and clipboard operations are unavailable. Patch operations use the normal patch schema.".to_string();
+        }
         r"File modification tool for precise text edits.
 
 Operations:
@@ -338,6 +362,11 @@ Size limit: each patch call must be less than 60 KB of input.".to_string()
 
         if patch_input.patches.is_empty() {
             return ToolOutput::error("No patches provided");
+        }
+
+        #[cfg(unix)]
+        if let PatchScope::PrivateProject { root, identity } = &self.scope {
+            return private_project::run(root, identity, &patch_input, &self.planner);
         }
 
         // Resolve path
