@@ -21,7 +21,7 @@ use sqlx::{Connection, Row};
 
 use super::{
     CommitTransitionPlanCas, CreateWorkflowWithExternalAcceptance, DeliveryResolutionDecision,
-    DeliveryResolutionPlan, LocalCodec, LocalEffectDecl,
+    DeliveryResolutionPlan, LocalAttemptAuthority, LocalCodec, LocalEffectDecl,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
