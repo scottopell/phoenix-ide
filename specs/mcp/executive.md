@@ -71,7 +71,7 @@ A grant from this path is only eligible while its stored nonsecret binding match
 | REQ-MCP-008 | Static Token / Header Authentication | Complete | `HttpAuth::Static` (bearer or designated auth headers) attached to every request; generic `headers` ride every request without classifying the server. The 401-versus-OAuth routing distinction becomes observable when the OAuth flow exists (M3). |
 | REQ-MCP-009 | OAuth 2.1 Authorization Discovery | Complete | `mcp/oauth.rs`: 401 challenge parsing → PRM (`resource_metadata` or the path-aware/root well-knowns, RFC 9728) → AS metadata via both RFC 8414 and OIDC discovery forms. A resource-advertised authorization server's self-declared issuer is accepted even when it differs from the fetch URL (`IssuerTrust::ResourceAdvertised`); a directly-named issuer is held to exact equality. |
 | REQ-MCP-010 | Client Identity Acquisition | Complete | Cached registrations keyed by authorization server are reused; a pre-configured public client (Claude Code's top-level `oauth.clientId`, no secret — PKCE only) seeds the registration once discovery resolves the issuer; RFC 7591 DCR is the fallback. Phoenix hosts no Client ID Metadata Document, so that step resolves to nothing (logged at `debug`) and falls through to DCR. |
-| REQ-MCP-011 | Authorization Code Flow with PKCE | Complete | Native flow in `phoenix-mcp` (`begin_oauth_flow` / `complete_oauth_authorization`): S256 PKCE (refused when not advertised), unguessable `state` bound to the pending flow, `iss` validation, RFC 8707 `resource` on both requests, and callback at `GET /api/mcp/oauth/callback`. `OAuthConfig` preserves Claude Code-compatible `oauth.scopes`; configured and challenge-required scopes are unioned, Protected Resource Metadata is the fallback when neither is present, and ordinary recovery retains prior scopes. Ready legacy replacement uses the saved scope ceiling in REQ-MCP-022. Fixed callback diagnostics distinguish stage and allowlisted token errors without echoing provider fields. |
+| REQ-MCP-011 | Authorization Code Flow with PKCE | Complete | Native flow in `phoenix-mcp` (`begin_oauth_flow` / `complete_oauth_authorization`): S256 PKCE (refused when not advertised), unguessable `state` bound to the pending flow, `iss` validation, RFC 8707 `resource` on both requests, and callback at `GET /api/mcp/oauth/callback`. `OAuthConfig` preserves Claude Code-compatible `oauth.scopes`; configured and challenge-required scopes are unioned, Protected Resource Metadata is the fallback when neither is present, and ordinary recovery retains prior scopes. Ready legacy replacement uses the saved scope ceiling in REQ-MCP-022. Fixed callback diagnostics distinguish the stage and recognized authorization or token errors without echoing provider fields. |
 | REQ-MCP-012 | Token Storage, Refresh, Invalidation, and Step-Up | Partial | Stored grants, rotation and owned authorization retained. Remote cleanup no longer requests credentials. Scope plans survive retired transports; transient lifecycle failures resume automatically. |
 | REQ-MCP-013 | Authorization Status Surfaced to the UI | Partial | Connecting/recovering, last error, next retry and owned sign-in URL exposed; diagnostics polling covers background recovery. Settings → MCP connections uses the same owner APIs, identifies loopback callbacks, and distinguishes server enablement from connection status. It presents Phoenix-authored failure guidance rather than raw provider diagnostics; it does not revoke provider credentials or manage Coordinator permissions. |
 | REQ-MCP-014 | Tool Exposure and Live Resolution | Complete | `tool_definitions` / `create_mcp_tool_by_name`; live resolution via `ToolRegistryExecutor`. Schema-bound calls retain the selected supervisor and recheck its serving catalog before dispatch and recovery retry. Queued-call and respawn regressions verify rejection without replacement I/O. |
@@ -143,8 +143,22 @@ cancel or if the replacement fails before saving, but the provider can revoke,
 rotate, or supersede the old authorization or session during sign-in. Phoenix
 cannot restore provider-revoked access.
 
+If the provider returns an error before issuing a code, the callback page shows
+what it can safely tell you: sign-in was refused, the permissions or app settings
+were rejected, browser interaction is required, or the provider reported a
+service problem. An unrecognized code stays generic. No code exchange or local
+grant replacement ran. Report the displayed message, not the callback URL.
+
+An ordinary 401-driven connection can restore or refresh its saved login after
+you add `oauth = true` to the same native slot. Reconnect can contact the provider;
+refresh preserves the grant ID but cannot add missing authorization-code exchange
+details. Use **Sign in again** only when the owner inspection says reauthorization
+is required. If it returns a grant to review, use that existing grant instead.
+
 Phoenix tests the new login privately, then saves it with a **new grant ID**.
-Once the connection is ready, ordinary chats use the new login. If the callback
+An eligible grant does not promise renewal: without a provider-issued refresh
+token, it lasts only until access expires. Once the connection is ready,
+ordinary chats use the new login. If the callback
 reports **Authorization saved; connection not ready**, use **Reload
 configuration** to reconnect with the saved login; it is not a failed save.
 Old pins and retained selections do not carry over, and no earlier call is

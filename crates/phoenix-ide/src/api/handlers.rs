@@ -9549,6 +9549,18 @@ fn mcp_oauth_callback_page(title: &str, detail: &str) -> Html<String> {
     ))
 }
 
+fn mcp_oauth_authorization_error(code: &str) -> &'static str {
+    match code {
+        "access_denied" => "The provider denied sign-in. Check that you used the intended account and that your organization allows this app.",
+        "invalid_scope" => "The provider rejected the requested permissions. Ask your administrator or the provider to check which permissions this connection can request.",
+        "invalid_client" | "unauthorized_client" => "The provider did not accept this app for sign-in. Ask your administrator or the provider to check its OAuth client registration.",
+        "invalid_request" | "unsupported_response_type" => "The provider rejected the sign-in request. Ask your administrator or the provider to check the app’s sign-in settings.",
+        "login_required" | "interaction_required" | "consent_required" => "The provider requires sign-in or consent in its browser tab. Use the intended account and follow the provider’s instructions.",
+        "server_error" | "temporarily_unavailable" => "The provider reported a problem with its sign-in service. Check the provider’s status before trying again.",
+        _ => "The authorization server denied sign-in or reported an error.",
+    }
+}
+
 fn html_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -9599,9 +9611,13 @@ async fn mcp_oauth_callback(State(state): State<AppState>, uri: axum::http::Uri)
                 Ok(()) => {
                     return (
                         StatusCode::BAD_REQUEST,
+                        [
+                            (axum::http::header::CACHE_CONTROL, "no-store"),
+                            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+                        ],
                         mcp_oauth_callback_page(
                             "Authorization failed",
-                            "The authorization server denied sign-in or reported an error.",
+                            mcp_oauth_authorization_error(error),
                         ),
                     )
                         .into_response();
