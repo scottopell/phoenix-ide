@@ -1006,12 +1006,14 @@ REQ-CEXT-010 only when the exact Gmail readonly scope set is granted:
 set is eligible. This is generic native OAuth grant eligibility; it SHALL NOT add
 Gmail-specific Coordinator permissions, catalog entries, or UI. The existing
 owner-only direct same-host `ember_grant` inspection remains unchanged and
-reports the same response shape. A successful native owner sign-in callback MAY
-display the exact nonsecret saved grant ID in its success HTML only when the
-existing direct owner-authenticated/local callback gate is satisfied; otherwise
-the receipt is absent. The receipt SHALL NOT add URL parameters or expose a
-secret. A missing historical receipt or grant ID SHALL NOT be inferred or
-accepted retrospectively; a fresh native sign-in must establish it.
+reports the same response shape. A successful native sign-in returning directly
+on the same host MAY link to a short-lived receipt for that exact save. The
+callback page SHALL NOT show the grant ID, add callback URL parameters or
+expose credentials. The receipt selector confers no authority. The receipt
+SHALL show only the exact saved grant ID, not a current slot lookup, and SHALL
+require the same browser-origin, owner and locality admission as inspection.
+Neither page is cacheable. A missing historical receipt or grant ID SHALL NOT
+be inferred or accepted retrospectively; a fresh native sign-in must establish it.
 
 This opt-in SHALL NOT qualify or activate live tools by itself. Configurations
 without this opt-in retain the existing public-client and dynamic-registration

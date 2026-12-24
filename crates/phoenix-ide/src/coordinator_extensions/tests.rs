@@ -295,6 +295,97 @@ tools = ["read"]
         .is_none());
 }
 
+fn assert_ember_model_declaration(definitions: &[phoenix_llm::ToolDefinition], schema: &Value) {
+    use phoenix_core::domain::{
+        tool_availability::ToolAvailability,
+        tool_discovery::{
+            search_tools, tool_search_definition, ToolDiscoveryMode, ToolDiscoveryProtocol,
+            ToolDiscoveryResult, ToolSearchQuery, TOOL_SEARCH_NAME,
+        },
+    };
+    use phoenix_llm::{
+        ContentBlock, EffectiveEffort, EffectiveServiceTier, LlmMessage, LlmRequest, MessageRole,
+        PromptCacheKey,
+    };
+
+    let catalog: Vec<_> = definitions
+        .iter()
+        .filter(|tool| tool.name.starts_with("ember-mail__"))
+        .cloned()
+        .collect();
+    let input = json!({"query":"ember-mail"});
+    let found = search_tools(&catalog, &ToolSearchQuery::parse_input(&input).unwrap());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "ember-mail__read");
+    let request = LlmRequest {
+        messages: vec![
+            LlmMessage {
+                source_message_id: Some("owner".into()),
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "search-call".into(),
+                    name: TOOL_SEARCH_NAME.into(),
+                    input,
+                }],
+            },
+            LlmMessage {
+                source_message_id: Some("result".into()),
+                role: MessageRole::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "search-call".into(),
+                    content: "Loaded ember-mail__read".into(),
+                    images: vec![],
+                    is_error: false,
+                }],
+            },
+        ],
+        system: vec![],
+        tool_availability: ToolAvailability::all(
+            catalog
+                .into_iter()
+                .chain([tool_search_definition()])
+                .collect(),
+        )
+        .with_discovery(
+            ToolDiscoveryMode::OpenAiClient,
+            vec![ToolDiscoveryResult {
+                owner_message_id: "owner".into(),
+                tool_call_id: "search-call".into(),
+                result_message_id: "result".into(),
+                protocol: ToolDiscoveryProtocol::OpenAiClient,
+                tools: found,
+            }],
+        )
+        .unwrap(),
+        provider_replay: None,
+        output_replay: vec![],
+        max_tokens: 1024,
+        effective_effort: EffectiveEffort::native_unknown(),
+        service_tier: EffectiveServiceTier::Standard,
+        telemetry: None,
+        cache_key: PromptCacheKey::ephemeral(),
+    };
+    let model = phoenix_llm::all_models()
+        .into_iter()
+        .find(|model| model.id == "gpt-6.2-sol")
+        .unwrap();
+    let wire =
+        phoenix_llm::render_responses_request_for_test(&model, &request, true, None).unwrap();
+    let tools = wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "tool_search_output")
+        .unwrap()["tools"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "ember-mail__read");
+    assert_eq!(&tools[0]["parameters"], schema);
+    assert!(!wire.to_string().contains("ember-mail__write"));
+    assert!(!wire.to_string().contains("\"format\":\"byte\""));
+}
+
 #[tokio::test]
 async fn ember_native_oauth_pin_discovers_and_dispatches_only_current_allowlisted_tools() {
     use axum::{
@@ -313,8 +404,8 @@ async fn ember_native_oauth_pin_discovers_and_dispatches_only_current_allowliste
                 "initialize" => json!({"protocolVersion":"2025-03-26", "capabilities":{"tools":{}}, "serverInfo":{"name":"local", "version":"1"}}),
                 "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
                 "tools/list" => json!({"tools":[
-                    {"name":"read", "description":"Synthetic read", "inputSchema":{"type":"object", "properties":{"query":{"type":"string"}}}},
-                    {"name":"write", "description":"Synthetic write", "inputSchema":{"type":"object"}}
+                    {"name":"read", "description":"Synthetic read", "inputSchema":{"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"], "additionalProperties":false}},
+                    {"name":"write", "description":"Synthetic write", "inputSchema":{"type":"object", "properties":{"payload":{"type":"string", "format":"byte"}}, "required":["payload"], "additionalProperties":false}}
                 ]}),
                 "tools/call" => {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -390,6 +481,7 @@ async fn ember_native_oauth_pin_discovers_and_dispatches_only_current_allowliste
     assert!(!defs
         .iter()
         .any(|definition| definition.name == "ember-mail__write"));
+    assert_ember_model_declaration(&defs, &read.input_schema);
     let output = call(
         &executor,
         "ember-mail__read",

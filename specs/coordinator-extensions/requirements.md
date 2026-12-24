@@ -206,14 +206,13 @@ connection or tool list alone SHALL NOT authorize a Coordinator. A grant is elig
 only if its authorization-code exchange recorded the issuer, token endpoint,
 and client identity. A Gmail Desktop grant additionally requires exactly the
 `https://www.googleapis.com/auth/gmail.messages.readonly` and
-`https://www.googleapis.com/auth/gmail.labels.readonly` scopes. The grant ID may be
-obtained from the unchanged owner-only direct same-host `ember_grant` inspection
-or, for a successful owner-authenticated native sign-in, its conditional callback
-success receipt. A callback receipt is displayed only under the existing direct
-owner-authenticated/local gate, is absent otherwise, and adds no URL parameter or
-secret. An unverified or historical grant ID SHALL NOT be retrospectively
-accepted; the operator must establish a fresh native sign-in through the existing
-native connection removal/disconnect/sign-in workflow. Ordinary refresh preserves
+`https://www.googleapis.com/auth/gmail.labels.readonly` scopes. Before enabling a
+Gmail Desktop pin, the operator SHALL compare the exact grant ID from the
+successful native sign-in receipt with the eligible grant ID returned by the
+owner-only direct same-host `ember_grant` inspection. A slot inspection alone
+SHALL NOT stand in for a reviewed sign-in. For an absent receipt or a mismatch,
+the operator must establish a fresh native sign-in through the existing native
+connection removal/disconnect/sign-in workflow. Ordinary refresh preserves
 the existing grant lineage and does not require a new sign-in or pin. This
 requirement does not affect ordinary use of the grant.
 A pinned refresh SHALL use that recorded target without redirects or discovery

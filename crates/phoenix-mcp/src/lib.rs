@@ -1910,6 +1910,7 @@ struct OAuthRuntime {
     #[cfg(test)]
     pending_publications: tokio::sync::watch::Sender<u64>,
     pending: std::sync::Mutex<HashMap<String, PendingAuthFlow>>,
+    completed_native_grants: std::sync::Mutex<HashMap<uuid::Uuid, (McpOAuthGrantId, i64)>>,
     unpersisted_refresh_tokens: std::sync::Mutex<HashMap<String, PendingTokenRefresh>>,
     /// Loopback callback listeners, keyed by server name. A server whose
     /// pre-registered OAuth app only allows a fixed `http://localhost:<port>/callback`
@@ -1938,6 +1939,7 @@ impl Default for OAuthRuntime {
             #[cfg(test)]
             pending_publications: tokio::sync::watch::channel(0).0,
             pending: std::sync::Mutex::new(HashMap::new()),
+            completed_native_grants: std::sync::Mutex::new(HashMap::new()),
             unpersisted_refresh_tokens: std::sync::Mutex::new(HashMap::new()),
             broker_renewals: broker_renewal::BrokerRenewals::default(),
             loopback_listeners: std::sync::Mutex::new(HashMap::new()),
@@ -3209,7 +3211,7 @@ pub enum NativeOAuthGrantReview {
 /// Outcome of a completed OAuth callback, without credentials.
 pub struct CompletedOAuthAuthorization {
     pub server_name: String,
-    pub grant_id: McpOAuthGrantId,
+    native_grant_id: Option<McpOAuthGrantId>,
 }
 
 #[derive(Clone)]
@@ -3343,15 +3345,6 @@ impl NativeSlotAccess {
                 if !ember_desktop_read_only_scopes(scopes) {
                     return Ok(None);
                 }
-                let Some(desktop) = oauth.gmail_desktop_dispatch(name, config) else {
-                    return Ok(None);
-                };
-                if !tokio::task::spawn_blocking(move || desktop.is_current())
-                    .await
-                    .unwrap_or(false)
-                {
-                    return Ok(None);
-                }
                 let target = McpOAuthRefreshTarget {
                     issuer: gmail_desktop::ISSUER.to_owned(),
                     token_endpoint: gmail_desktop::TOKEN_ENDPOINT.to_owned(),
@@ -3366,10 +3359,29 @@ impl NativeSlotAccess {
         let Some(reader) = self.config_reader.read().unwrap().clone() else {
             return Ok(None);
         };
-        let Ok(Some(configs)) = tokio::task::spawn_blocking(move || reader()).await else {
-            return Ok(None);
+        let desktop_path = if matches!(gmail_desktop_mode(config), GmailDesktopMode::Bound(_)) {
+            let Some(path) = oauth.gmail_desktop_config_path.get().cloned() else {
+                return Ok(None);
+            };
+            Some(path)
+        } else {
+            None
         };
-        if configs.get(name) != Some(config) {
+        let current = {
+            let name = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let mut current = reader()?.remove(&name)?;
+                if let Some(path) = desktop_path {
+                    if gmail_desktop_mode(&current) != GmailDesktopMode::Unavailable {
+                        return None;
+                    }
+                    bind_native_gmail_desktop_slot(&path, &name, &mut current);
+                }
+                Some(current)
+            })
+            .await
+        };
+        if !current.is_ok_and(|current| current.as_ref() == Some(config)) {
             return Ok(None);
         }
         if self.pending_urls.read().await.contains_key(name)
@@ -3659,8 +3671,35 @@ impl McpClientManager {
             .map(|completed| completed.server_name)
     }
 
-    /// Complete the callback and identify the grant saved by this attempt, when
-    /// it used the native sign-in path. This is metadata, not a credential.
+    /// Keep an exact native completion result briefly for the owner to review.
+    ///
+    /// # Panics
+    /// Panics if an internal lock is poisoned.
+    pub fn remember_native_oauth_completion(
+        &self,
+        completed: &CompletedOAuthAuthorization,
+    ) -> Option<uuid::Uuid> {
+        let grant_id = completed.native_grant_id?;
+        let now = oauth::now_unix();
+        let mut receipts = self.oauth.completed_native_grants.lock().unwrap();
+        receipts.retain(|_, (_, expires_at)| *expires_at > now);
+        if receipts.len() >= 128 {
+            return None;
+        }
+        let receipt_id = uuid::Uuid::new_v4();
+        receipts.insert(receipt_id, (grant_id, now + 600));
+        Some(receipt_id)
+    }
+
+    /// # Panics
+    /// Panics if an internal lock is poisoned.
+    pub fn native_oauth_completion(&self, receipt_id: uuid::Uuid) -> Option<McpOAuthGrantId> {
+        let receipts = self.oauth.completed_native_grants.lock().unwrap();
+        let &(grant_id, expires_at) = receipts.get(&receipt_id)?;
+        (expires_at > oauth::now_unix()).then_some(grant_id)
+    }
+
+    /// Complete the callback and retain the identity of the exact saved native grant.
     ///
     /// # Errors
     /// Returns the same redacted diagnostic as [`Self::complete_oauth_authorization`].
@@ -3761,6 +3800,10 @@ impl McpClientManager {
             refresh_token: response.refresh_token,
             expires_at: response.expires_at,
         };
+        let native_user_source = resolved
+            .owner
+            .as_ref()
+            .is_some_and(|(handle, _)| handle.snapshot().native_user_source);
         let reconnect_owner = resolved.owner;
         let stored = if desktop.as_ref().is_some_and(|guard| !guard.is_current()) {
             Err(OAuthCallbackError::Superseded)
@@ -3848,7 +3891,7 @@ impl McpClientManager {
 
         Ok(CompletedOAuthAuthorization {
             server_name: name,
-            grant_id,
+            native_grant_id: native_user_source.then_some(grant_id),
         })
     }
 
@@ -4739,7 +4782,10 @@ impl McpClientManager {
                             match guard.check_current().await {
                                 Ok(true) => {}
                                 Ok(false) => return Err(unavailable().into()),
-                                Err(_) => return Err(retry(Duration::ZERO, step)),
+                                Err(_) => {
+                                    self.oauth.retain_refresh(name, &refresh);
+                                    return Err(retry(Duration::ZERO, step));
+                                }
                             }
                         }
                         self.oauth.retain_refresh(name, &refresh);
@@ -6660,24 +6706,7 @@ impl McpClientManager {
             return;
         };
         for (name, config) in native {
-            if gmail_desktop_mode(config) != GmailDesktopMode::Unavailable {
-                continue;
-            }
-            match read_gmail_desktop(path, name, config) {
-                Ok(Some((binding, _))) => {
-                    if let McpServerConfig::Http {
-                        auth: HttpAuth::OAuth(oauth),
-                        ..
-                    } = config
-                    {
-                        oauth.gmail_desktop = GmailDesktopMode::Bound(binding);
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(server = %name, %error, "Gmail Desktop client unavailable");
-                }
-            }
+            bind_native_gmail_desktop_slot(path, name, config);
         }
     }
 
@@ -8214,6 +8243,27 @@ fn gmail_desktop_binding(
         hash.update(field.as_bytes());
     }
     Some(GmailDesktopBinding::from_bytes(hash.finalize().into()))
+}
+
+fn bind_native_gmail_desktop_slot(path: &Path, name: &str, config: &mut McpServerConfig) {
+    if gmail_desktop_mode(config) != GmailDesktopMode::Unavailable {
+        return;
+    }
+    match read_gmail_desktop(path, name, config) {
+        Ok(Some((binding, _))) => {
+            if let McpServerConfig::Http {
+                auth: HttpAuth::OAuth(oauth),
+                ..
+            } = config
+            {
+                oauth.gmail_desktop = GmailDesktopMode::Bound(binding);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(server = %name, %error, "Gmail Desktop client unavailable");
+        }
+    }
 }
 
 fn read_gmail_desktop(

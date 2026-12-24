@@ -763,10 +763,12 @@ rule OAuthAuthorized {
         -- Scope/resource binding and the recovery epoch fence every completion.
         -- Atomically replace the saved slot with a fresh grant ID even for the
         -- same resource and scopes. Discard any retained refresh for the slot.
-        -- A successful callback may display that nonsecret grant ID in callback
-        -- success HTML only under the existing direct owner-authenticated/local
-        -- gate. Otherwise no receipt is displayed; no URL parameter or secret
-        -- is added. Never infer or retrospectively accept an absent receipt.
+        -- A successful native callback returning directly on the same host may
+        -- link to a short-lived receipt for this exact save, not a slot lookup.
+        -- The nonsecret selector confers no authority. Only the normal owner
+        -- browser-origin and direct same-host inspection gates admit the grant
+        -- ID on that page. Neither page is cacheable. Never infer or
+        -- retrospectively accept an absent receipt.
         -- Bind grants received by a dynamically registered loopback client to
         -- that persisted registration.
         -- Local retirement precedes replacement; remote DELETE cannot block it.

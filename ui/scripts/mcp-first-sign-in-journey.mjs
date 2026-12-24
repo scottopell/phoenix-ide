@@ -1,5 +1,13 @@
+// Synthetic real-browser native loopback OAuth journey: verifies the shared
+// Desktop loopback listener (`callbackUrl`) -> canonical Phoenix origin ->
+// owner-admitted sign-in receipt -> `ember_grant` inspection and replacement
+// lineage behavior (not a Gmail Desktop exchange or live provider call).
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
+
+const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const RECEIPT_HREF_RE = new RegExp(`^/api/mcp/oauth/receipt/(${UUID_PATTERN})$`);
+const SAVED_GRANT_RE = new RegExp(`^Saved OAuth grant ID: (${UUID_PATTERN})$`, 'm');
 
 let browser;
 let phase = 'launch';
@@ -10,14 +18,26 @@ try {
     timeout: 15000,
   });
   const baseURL = process.env.PHOENIX_MCP_FIXTURE_BASE;
+  const callbackUrl = new URL(process.env.PHOENIX_MCP_FIXTURE_CALLBACK);
+  const providerOrigin = new URL(process.env.PHOENIX_MCP_FIXTURE_PROVIDER).origin;
+  const password = process.env.PHOENIX_MCP_FIXTURE_PASSWORD;
   const fixtureOrigin = new URL(baseURL).origin;
+  assert.notEqual(providerOrigin, callbackUrl.origin);
+  assert.notEqual(callbackUrl.origin, fixtureOrigin);
+  assert.notEqual(providerOrigin, fixtureOrigin);
   const fixturePath = (url, path) => url.origin === fixtureOrigin && url.pathname === path;
+  const assertNoPrivateText = text => {
+    assert.ok(!/fixture-private|fixture-code|client_secret is missing\.|initial-access|initial-refresh|rotated-access|rotated-refresh|renewed-access|renewed-refresh/.test(text));
+    assert.ok(!text.includes(password));
+  };
+
   const context = await browser.newContext({ baseURL });
+  context.setDefaultTimeout(10000);
   const headers = { origin: baseURL };
   phase = 'owner login';
   const login = await context.request.post('/api/auth/login', {
     headers,
-    data: { password: process.env.PHOENIX_MCP_FIXTURE_PASSWORD },
+    data: { password },
   });
   assert.equal(login.status(), 200);
   const page = await context.newPage();
@@ -25,6 +45,7 @@ try {
   phase = 'MCP connections';
   await page.goto('/settings/mcp');
   await page.getByRole('heading', { name: 'MCP connections' }).waitFor();
+  await page.getByText(/browser on the computer running Phoenix/).waitFor();
   const signIn = page.getByRole('link', { name: /^Sign in to public-catalog/ });
   const readStatus = async response => {
     assert.equal(response.status(), 200);
@@ -33,25 +54,143 @@ try {
     return servers[0];
   };
   const loadStatus = async () => readStatus(await context.request.get('/api/mcp/status', { headers, timeout: 10000 }));
+  const inspectPath = '/api/mcp/status?ember_grant=public-catalog';
+  const inspectGrant = async () => {
+    const response = await context.request.get(inspectPath, { headers, timeout: 10000 });
+    assert.equal(response.status(), 200);
+    assert.equal(response.headers()['cache-control'], 'no-store');
+    return response.json();
+  };
   const checkPending = async () => {
     await signIn.waitFor();
     const slot = await loadStatus();
     assert.equal(slot.state, 'unauthorized');
     assert.equal(slot.tool_count, 0);
     assert.ok(typeof slot.pending_oauth_url === 'string' && slot.pending_oauth_url.length > 0);
-    return new URL(slot.pending_oauth_url);
+    const flow = new URL(slot.pending_oauth_url);
+    assert.equal(flow.origin, providerOrigin);
+    assert.equal(flow.searchParams.get('redirect_uri'), callbackUrl.href);
+    return flow;
   };
   const initialFlow = await checkPending();
   const invoke = async () => (await context.request.post('/api/test/mcp/invoke', {
     headers, timeout: 10000,
   })).status();
-  phase = 'pre-auth invocation refused';
+  phase = 'pre-auth invocation and inspection';
   assert.equal(await invoke(), 409);
+  assert.deepEqual(await inspectGrant(), {
+    status: 'not_eligible',
+    reason: 'native_oauth_grant_unavailable',
+  });
+
+  async function checkReceiptAdmissionGates(receiptPath) {
+    phase = 'receipt unauthenticated browser gate';
+    const unauthenticated = await browser.newContext({ baseURL });
+    unauthenticated.setDefaultTimeout(10000);
+    try {
+      const anonTab = await unauthenticated.newPage();
+      const denied = await anonTab.goto(receiptPath);
+      assert.ok(denied);
+      assert.equal(denied.status(), 401);
+      assert.ok(!(await anonTab.locator('body').innerText()).includes('Saved OAuth grant ID'));
+      const anonInspect = await unauthenticated.request.get(inspectPath, { timeout: 10000 });
+      assert.equal(anonInspect.status(), 401);
+      assert.ok(!(await anonInspect.text()).includes('grant_id'));
+    } finally {
+      await unauthenticated.close();
+    }
+
+    phase = 'receipt non-canonical origin browser gate';
+    const crossOriginTab = await context.newPage();
+    try {
+      const metadata = await crossOriginTab.goto(`${providerOrigin}/.well-known/oauth-authorization-server`);
+      assert.ok(metadata && metadata.status() === 200);
+      const target = `${fixtureOrigin}${receiptPath}`;
+      const [denied] = await Promise.all([
+        crossOriginTab.waitForResponse(res => res.url() === target),
+        crossOriginTab.waitForURL(target, { timeout: 10000 }),
+        crossOriginTab.evaluate(href => {
+          const anchor = document.createElement('a');
+          anchor.href = href;
+          document.body.appendChild(anchor);
+          anchor.click();
+        }, target),
+      ]);
+      assert.equal(denied.status(), 403);
+      assert.ok(!(await crossOriginTab.locator('body').innerText()).includes('Saved OAuth grant ID'));
+    } finally {
+      await crossOriginTab.close();
+    }
+
+    phase = 'receipt and inspection direct-local gates';
+    const forwardedReceipt = await context.request.get(receiptPath, {
+      headers: { ...headers, 'x-forwarded-for': '127.0.0.1' },
+      timeout: 10000,
+    });
+    assert.equal(forwardedReceipt.status(), 403);
+    assert.ok(!(await forwardedReceipt.text()).includes('Saved OAuth grant ID'));
+    for (const badHeaders of [
+      { origin: providerOrigin },
+      { ...headers, 'x-forwarded-for': '127.0.0.1' },
+    ]) {
+      const deniedInspect = await context.request.get(inspectPath, {
+        headers: badHeaders,
+        timeout: 10000,
+      });
+      assert.equal(deniedInspect.status(), 403);
+      if ('x-forwarded-for' in badHeaders) {
+        assert.equal(deniedInspect.headers()['cache-control'], 'no-store');
+      }
+      assert.ok(!(await deniedInspect.text()).includes('grant_id'));
+    }
+  }
 
   async function callback(title, diagnostic, link = signIn, reSignIn = false) {
-    const [tab] = await Promise.all([context.waitForEvent('page', { timeout: 10000 }), link.click()]);
-    if (reSignIn) phase = 're-sign-in callback navigation';
-    await tab.waitForURL(url => fixturePath(url, '/api/mcp/oauth/callback'), { timeout: 10000 });
+    const hops = [];
+    const onResponse = response => {
+      const url = new URL(response.url());
+      if ((url.origin === providerOrigin && url.pathname === '/authorize')
+        || (url.origin === callbackUrl.origin && url.pathname === callbackUrl.pathname)
+        || fixturePath(url, '/api/mcp/oauth/callback')) {
+        hops.push({
+          origin: url.origin,
+          pathname: url.pathname,
+          status: response.status(),
+          headers: response.headers(),
+        });
+      }
+    };
+    context.on('response', onResponse);
+    let tab;
+    try {
+      [tab] = await Promise.all([context.waitForEvent('page', { timeout: 10000 }), link.click()]);
+      if (reSignIn) phase = 're-sign-in callback navigation';
+      await tab.waitForURL(url => fixturePath(url, '/api/mcp/oauth/callback'), { timeout: 10000 });
+    } finally {
+      context.off('response', onResponse);
+    }
+    assert.equal(hops.length, 3);
+    assert.equal(hops[0].origin, providerOrigin);
+    assert.equal(hops[0].pathname, '/authorize');
+    assert.equal(hops[0].status, 303);
+    const bounceTarget = new URL(hops[0].headers.location, providerOrigin);
+    assert.equal(bounceTarget.origin, callbackUrl.origin);
+    assert.equal(bounceTarget.pathname, callbackUrl.pathname);
+    assert.equal(hops[1].origin, callbackUrl.origin);
+    assert.equal(hops[1].pathname, callbackUrl.pathname);
+    assert.equal(hops[1].status, 302);
+    const canonicalTarget = new URL(hops[1].headers.location, callbackUrl.origin);
+    assert.equal(canonicalTarget.origin, fixtureOrigin);
+    assert.equal(canonicalTarget.pathname, '/api/mcp/oauth/callback');
+    assert.equal(hops[2].origin, fixtureOrigin);
+    assert.equal(hops[2].pathname, '/api/mcp/oauth/callback');
+    assert.equal(hops[2].status, diagnostic ? 400 : 200);
+    assert.equal(hops[2].headers['cache-control'], 'no-store');
+    assert.equal(hops[2].headers['referrer-policy'], 'no-referrer');
+    const landedUrl = new URL(tab.url());
+    assert.equal(landedUrl.origin, fixtureOrigin);
+    assert.deepEqual([...landedUrl.searchParams.keys()].sort(), ['code', 'iss', 'state']);
+
     if (reSignIn) {
       phase = 're-sign-in callback result';
       if (await tab.getByRole('heading', { name: 'Authorization failed', exact: true }).isVisible()) {
@@ -65,9 +204,61 @@ try {
       await tab.getByText(diagnostic).waitFor();
     }
     const content = await tab.locator('body').innerText();
-    assert.ok(!/fixture-private|fixture-code|client_secret is missing\./.test(content));
+    assertNoPrivateText(content);
+    assert.ok(!content.includes('Saved OAuth grant ID'));
+    const receiptLink = tab.getByRole('link', { name: "Review this sign-in's saved grant", exact: true });
+    if (diagnostic) {
+      assert.equal(await receiptLink.count(), 0);
+      await tab.close();
+      return null;
+    }
+
+    await receiptLink.waitFor();
+    const receiptPath = await receiptLink.getAttribute('href');
+    const hrefMatch = RECEIPT_HREF_RE.exec(receiptPath ?? '');
+    assert.ok(hrefMatch);
+    const selector = hrefMatch[1];
+    if (!reSignIn) {
+      await checkReceiptAdmissionGates(receiptPath);
+      phase = 'admitted owner sign-in receipt';
+    } else {
+      phase = 're-sign-in admitted owner receipt';
+    }
+    const completedCallbackUrl = tab.url();
+    const receiptTarget = `${fixtureOrigin}${receiptPath}`;
+    const [receiptResponse] = await Promise.all([
+      tab.waitForResponse(res => res.url() === receiptTarget),
+      tab.waitForURL(receiptTarget, { timeout: 10000 }),
+      receiptLink.click(),
+    ]);
+    assert.equal(receiptResponse.status(), 200);
+    assert.equal(receiptResponse.headers()['cache-control'], 'no-store');
+    assert.equal(receiptResponse.headers()['referrer-policy'], 'no-referrer');
+    assert.equal(receiptResponse.request().headers()['referer'], undefined);
+    await tab.getByRole('heading', { name: 'Sign-in receipt', exact: true }).waitFor({ timeout: 10000 });
+    const receiptContent = await tab.locator('body').innerText();
+    assertNoPrivateText(receiptContent);
+    assert.ok(!receiptContent.includes(selector));
+    const grantMatch = SAVED_GRANT_RE.exec(receiptContent);
+    assert.ok(grantMatch);
+    const grantId = grantMatch[1];
+    assert.notEqual(grantId, selector);
+    assert.ok(!content.includes(grantId));
+
+    if (!reSignIn) {
+      phase = 'callback replay rejected without receipt link';
+      const replay = await tab.goto(completedCallbackUrl);
+      assert.ok(replay);
+      assert.equal(replay.status(), 400);
+      assert.equal(replay.headers()['cache-control'], 'no-store');
+      assert.equal(replay.headers()['referrer-policy'], 'no-referrer');
+      assert.equal(await receiptLink.count(), 0);
+      assert.ok(!(await tab.locator('body').innerText()).includes('Saved OAuth grant ID'));
+    }
     await tab.close();
+    return { selector, receiptPath, grantId };
   }
+
   phase = 'wrong state';
   await callback('Authorization failed', /state mismatch/);
   await checkPending();
@@ -92,15 +283,26 @@ try {
     assert.deepEqual((await loadStatus()).tools, ['fixture_read']);
   };
   phase = 'valid OAuth callback';
-  await callback('Authorization complete');
+  const firstReceipt = await callback('Authorization complete');
+  assert.ok(firstReceipt);
   phase = 'initial authenticated catalog';
   await checkAuthenticated();
+  phase = 'initial ember_grant inspection matches receipt';
+  assert.deepEqual(await inspectGrant(), {
+    status: 'review_required',
+    grant_id: firstReceipt.grantId,
+  });
   phase = 'authenticated invocation';
   assert.equal(await invoke(), 200);
   phase = 'failed call returns original rejection';
   assert.equal(await invoke(), 401);
   phase = 'next call uses refreshed grant';
   assert.equal(await invoke(), 200);
+  phase = 'refresh rotation preserves grant lineage';
+  assert.deepEqual(await inspectGrant(), {
+    status: 'review_required',
+    grant_id: firstReceipt.grantId,
+  });
   phase = 'definitive refresh rejection';
   assert.equal(await invoke(), 401);
   phase = 'reload preserves pending sign-in';
@@ -112,8 +314,12 @@ try {
   assert.equal(reload.status(), 200);
   assert.deepEqual((await reload.json()).failed, []);
   const renewedFlow = await checkPending();
-  phase = 'revoked grant no longer serves';
+  phase = 'revoked grant no longer serves or inspects as eligible';
   assert.equal(await invoke(), 409);
+  assert.deepEqual(await inspectGrant(), {
+    status: 'not_eligible',
+    reason: 'native_oauth_grant_unavailable',
+  });
   phase = 're-sign-in current rendered link';
   const renewedState = renewedFlow.searchParams.get('state');
   assert.ok(renewedState && renewedState !== initialFlow.searchParams.get('state'));
@@ -123,11 +329,55 @@ try {
   }, renewedFlow.href, { timeout: 10000 })).asElement();
   assert.ok(link);
   phase = 're-sign-in popup';
-  await callback('Authorization complete', undefined, link, true);
+  const secondReceipt = await callback('Authorization complete', undefined, link, true);
+  assert.ok(secondReceipt);
+  assert.notEqual(secondReceipt.selector, firstReceipt.selector);
+  assert.notEqual(secondReceipt.grantId, firstReceipt.grantId);
   phase = 're-sign-in ready catalog';
   await checkAuthenticated(true);
   phase = 're-sign-in authenticated invocation';
   assert.equal(await invoke(), 200);
+  phase = 'replacement inspection and exact prior receipt retention';
+  assert.deepEqual(await inspectGrant(), {
+    status: 'review_required',
+    grant_id: secondReceipt.grantId,
+  });
+  const receiptAuditTab = await context.newPage();
+  try {
+    const firstAgain = await receiptAuditTab.goto(firstReceipt.receiptPath);
+    assert.ok(firstAgain);
+    assert.equal(firstAgain.status(), 200);
+    assert.equal(firstAgain.headers()['cache-control'], 'no-store');
+    assert.equal(firstAgain.headers()['referrer-policy'], 'no-referrer');
+    await receiptAuditTab.getByRole('heading', { name: 'Sign-in receipt', exact: true }).waitFor();
+    const firstBody = await receiptAuditTab.locator('body').innerText();
+    assertNoPrivateText(firstBody);
+    assert.ok(firstBody.includes(`Saved OAuth grant ID: ${firstReceipt.grantId}`));
+    assert.ok(!firstBody.includes(secondReceipt.grantId));
+    assert.ok(!firstBody.includes(firstReceipt.selector));
+
+    const secondAgain = await receiptAuditTab.goto(secondReceipt.receiptPath);
+    assert.ok(secondAgain);
+    assert.equal(secondAgain.status(), 200);
+    assert.equal(secondAgain.headers()['cache-control'], 'no-store');
+    assert.equal(secondAgain.headers()['referrer-policy'], 'no-referrer');
+    await receiptAuditTab.getByRole('heading', { name: 'Sign-in receipt', exact: true }).waitFor();
+    const secondBody = await receiptAuditTab.locator('body').innerText();
+    assertNoPrivateText(secondBody);
+    assert.ok(secondBody.includes(`Saved OAuth grant ID: ${secondReceipt.grantId}`));
+    assert.ok(!secondBody.includes(firstReceipt.grantId));
+    assert.ok(!secondBody.includes(secondReceipt.selector));
+
+    const missing = await receiptAuditTab.goto('/api/mcp/oauth/receipt/00000000-0000-4000-8000-000000000000');
+    assert.ok(missing);
+    assert.equal(missing.status(), 404);
+    assert.equal(missing.headers()['cache-control'], 'no-store');
+    assert.equal(missing.headers()['referrer-policy'], 'no-referrer');
+    await receiptAuditTab.getByRole('heading', { name: 'Receipt unavailable', exact: true }).waitFor();
+    assert.ok(!(await receiptAuditTab.locator('body').innerText()).includes('Saved OAuth grant ID'));
+  } finally {
+    await receiptAuditTab.close();
+  }
 } catch {
   // Playwright errors can contain full OAuth URLs. Report only a fixed phase name.
   console.error(`MCP first-sign-in journey failed at ${phase}`);

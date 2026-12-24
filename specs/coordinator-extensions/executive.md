@@ -109,14 +109,20 @@ the broker to be configured or running. A successful eligible response is
 `not_eligible` means that exact slot is missing or ineligible. If the reason is
 `native_oauth_reauthorization_required`, the grant still works for ordinary MCP
 but lacks a recorded refresh target. Complete one new ordinary sign-in, then
-inspect and pin the new grant ID for Ember. A successful native owner sign-in
-may also show its exact nonsecret grant ID in callback success HTML, but only
-when the existing direct owner-authenticated/local callback gate is satisfied;
-otherwise no receipt is shown. This does not change the callback URL or expose
-credentials. Do not infer a missing or historical ID. For Gmail Desktop, use the
-existing native connection removal/disconnect/sign-in workflow to establish a
-fresh sign-in when the grant is unverified or replaced, then inspect or use the
-conditional callback receipt and update the pin. This inspection does
+inspect and pin the new grant ID for Ember.
+
+For Gmail Desktop, open Phoenix Settings directly on the server machine using
+Phoenix's canonical external origin, without a proxy. Log in there if the
+listener requires a password. The Desktop loopback listener returns the browser
+to that canonical origin, whose host may differ from the loopback listener or
+from an alias used for Settings. Complete the native sign-in for the intended
+account. On the completion page, follow **Review this sign-in's saved grant**
+while the receipt is available. Compare the ID shown there with `grant_id` from
+a fresh eligible `ember_grant` inspection of the intended slot. Only if these
+match, copy the ID into the pin. If the receipt is absent, expired, or differs
+from inspection, do not adopt the inspected grant. Use the existing native
+connection removal/disconnect/sign-in workflow for a fresh reviewed sign-in.
+This inspection does
 not attest an account, approve tools or expose authorization
 URLs or credentials. Do not share the full request URL, which contains the
 server name, in diagnostics or logs; redact `ember_grant` values from captured

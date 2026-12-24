@@ -21006,16 +21006,12 @@ mod tests {
             )
         };
         let scopes = ["mail.read".into()];
+        let broader_scopes = ["mail.read".into(), "mail.write".into()];
         assert_eq!(
             candidate(binding, &scopes).await.unwrap(),
             Some(NativeOAuthGrantCandidate::RefreshBound(grant_id))
         );
-        assert!(
-            candidate(binding, &["mail.read".into(), "mail.write".into()])
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(candidate(binding, &broader_scopes).await.unwrap().is_none());
         assert!(candidate(binding, &[]).await.unwrap().is_none());
         assert!(candidate(GmailDesktopBinding::from_bytes([0; 32]), &scopes)
             .await

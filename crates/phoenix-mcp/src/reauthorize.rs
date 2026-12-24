@@ -266,7 +266,7 @@ impl McpClientManager {
             }
             result.map(|grant_id| super::CompletedOAuthAuthorization {
                 server_name: name,
-                grant_id,
+                native_grant_id: Some(grant_id),
             })
         })
         .await

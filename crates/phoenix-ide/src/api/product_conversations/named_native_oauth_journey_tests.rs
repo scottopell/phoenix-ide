@@ -602,29 +602,82 @@ async fn check_named_chat_journey(anchor: &Path) {
         .split(';')
         .next()
         .unwrap();
-    let callback = app
-        .oneshot(
-            axum::http::Request::get(&callback_target)
-                .header(header::COOKIE, cookie)
-                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let callback_request = || {
+        axum::http::Request::get(&callback_target)
+            .header(header::COOKIE, cookie)
+            .header("sec-fetch-site", "cross-site")
+            .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let callback = app.clone().oneshot(callback_request()).await.unwrap();
     assert_eq!(callback.status(), StatusCode::OK);
     assert_eq!(callback.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(callback.headers()[header::REFERRER_POLICY], "no-referrer");
-    let receipt = String::from_utf8(
+    let callback = String::from_utf8(
         to_bytes(callback.into_body(), 1024 * 1024)
             .await
             .unwrap()
             .to_vec(),
     )
     .unwrap();
-    for private in [CODE, ACCESS, REFRESH, OWNER] {
+    assert!(!callback.contains("Saved OAuth grant ID"));
+    let (_, link) = callback
+        .split_once("href=\"/api/mcp/oauth/receipt/")
+        .unwrap();
+    let (selector, _) = link.split_once('"').unwrap();
+    let receipt_path = format!("/api/mcp/oauth/receipt/{selector}");
+    for (cookie, origin, forwarded, expected) in [
+        (None, "same-origin", false, StatusCode::UNAUTHORIZED),
+        (Some(cookie), "cross-site", false, StatusCode::FORBIDDEN),
+        (Some(cookie), "same-origin", true, StatusCode::FORBIDDEN),
+    ] {
+        let mut request = axum::http::Request::get(&receipt_path)
+            .header("sec-fetch-site", origin)
+            .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()));
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        if forwarded {
+            request = request.header("x-forwarded-for", "127.0.0.1");
+        }
+        let denied = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), expected);
+        let body = to_bytes(denied.into_body(), 4096).await.unwrap();
+        assert!(!std::str::from_utf8(&body)
+            .unwrap()
+            .contains("Saved OAuth grant ID"));
+    }
+    let receipt = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get(&receipt_path)
+                .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.status(), StatusCode::OK);
+    assert_eq!(receipt.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(receipt.headers()[header::REFERRER_POLICY], "no-referrer");
+    let receipt = to_bytes(receipt.into_body(), 4096).await.unwrap();
+    let receipt = std::str::from_utf8(&receipt).unwrap();
+    for private in [CODE, ACCESS, REFRESH, OWNER, selector] {
         assert!(!receipt.contains(private));
     }
+    let replay = app.oneshot(callback_request()).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    let replay = to_bytes(replay.into_body(), 4096).await.unwrap();
+    assert!(!std::str::from_utf8(&replay)
+        .unwrap()
+        .contains("/api/mcp/oauth/receipt/"));
     manager.wait_for_servers_settled().await;
     assert!(manager
         .tool_definitions()
@@ -648,6 +701,8 @@ async fn check_named_chat_journey(anchor: &Path) {
         .expect("opaque grant id")
         .to_owned();
     assert!(receipt.contains(&format!("Saved OAuth grant ID: {grant}</p>")));
+    assert!(!callback.contains(&grant));
+    assert_ne!(selector, grant);
     assert_eq!(inspection.as_object().unwrap().len(), 2);
     let anonymous_after_sign_in = traffic.lock().unwrap().anonymous;
     {

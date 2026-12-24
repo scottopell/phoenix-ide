@@ -566,6 +566,7 @@ pub(crate) fn create_router_with_inventory(
             post(reauthorize_mcp_server),
         )
         .route("/api/mcp/oauth/callback", get(mcp_oauth_callback))
+        .route("/api/mcp/oauth/receipt/{id}", get(mcp_oauth_receipt))
         .route(
             "/api/conversations/{id}/reminders",
             get(super::reminders::list),
@@ -9420,7 +9421,7 @@ async fn mcp_status(
                 if raw_query.is_none_or(|raw| raw.contains('&'))
                     || !phoenix_skills::external::is_valid_extension_name(&slot)
                 {
-                    return StatusCode::BAD_REQUEST.into_response();
+                    return mcp_inspection_response(StatusCode::BAD_REQUEST.into_response());
                 }
                 let projection = match state.mcp_manager.review_native_oauth_grant(&slot).await {
                     NativeOAuthGrantReview::ReviewRequired(grant_id) => serde_json::json!({
@@ -9436,7 +9437,7 @@ async fn mcp_status(
                         "reason": "native_oauth_grant_unavailable",
                     }),
                 };
-                return Json(projection).into_response();
+                Json(projection).into_response()
             }
         }
     };
@@ -9553,18 +9554,20 @@ struct McpOAuthCallbackParams {
 /// authorization server redirects. No app chrome: the tab's only job is to
 /// report the outcome and be closed.
 fn mcp_oauth_callback_page(title: &str, detail: &str) -> Html<String> {
-    mcp_oauth_callback_page_with_grant(title, detail, None)
+    mcp_oauth_callback_page_with_receipt(title, detail, None)
 }
 
-fn mcp_oauth_callback_page_with_grant(
+fn mcp_oauth_callback_page_with_receipt(
     title: &str,
     detail: &str,
-    grant_id: Option<&str>,
+    receipt: Option<uuid::Uuid>,
 ) -> Html<String> {
     let title = html_escape(title);
     let detail = html_escape(detail);
-    let receipt = grant_id.map_or_else(String::new, |grant_id| {
-        format!("<p>Saved OAuth grant ID: {}</p>", html_escape(grant_id))
+    let receipt = receipt.map_or_else(String::new, |id| {
+        format!(
+            "<p><a href=\"/api/mcp/oauth/receipt/{id}\">Review this sign-in's saved grant</a></p>"
+        )
     });
     Html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
@@ -9593,13 +9596,32 @@ fn html_escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn mcp_oauth_receipt_is_direct_local(
-    state: &AppState,
-    owner_authenticated: bool,
-    peer: Option<&axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
-    headers: &axum::http::HeaderMap,
-) -> bool {
-    owner_authenticated && mcp_direct_owner_local(state, peer, headers, true)
+async fn mcp_oauth_receipt(
+    State(state): State<AppState>,
+    _owner: super::auth::OwnerAuthenticated,
+    Path(id): Path<uuid::Uuid>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let response = if !mcp_direct_owner_local(&state, peer.as_ref(), &headers, true) {
+        StatusCode::FORBIDDEN.into_response()
+    } else if let Some(grant_id) = state.mcp_manager.native_oauth_completion(id) {
+        mcp_oauth_callback_page(
+            "Sign-in receipt",
+            &format!("Saved OAuth grant ID: {grant_id}"),
+        )
+        .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            mcp_oauth_callback_page(
+                "Receipt unavailable",
+                "Start a fresh owner sign-in to obtain a new receipt.",
+            ),
+        )
+            .into_response()
+    };
+    mcp_oauth_response(response)
 }
 
 /// The local OAuth redirect endpoint for MCP servers (REQ-MCP-011): validates
@@ -9608,7 +9630,6 @@ fn mcp_oauth_receipt_is_direct_local(
 async fn mcp_oauth_callback(
     State(state): State<AppState>,
     uri: axum::http::Uri,
-    owner: Option<axum::Extension<super::auth::OwnerAuthenticated>>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
@@ -9626,24 +9647,21 @@ async fn mcp_oauth_callback(
                 .await
             {
                 Ok(completed) => {
-                    let grant_id = completed.grant_id.to_string();
-                    let owner_authenticated = owner.is_some()
-                        || (state.password.is_some()
-                            && super::auth::cookie_is_valid(&headers, &state.sessions).await);
-                    let receipt = mcp_oauth_receipt_is_direct_local(
-                        &state,
-                        owner_authenticated,
-                        peer.as_ref(),
-                        &headers,
-                    );
+                    let receipt = mcp_direct_owner_local(&state, peer.as_ref(), &headers, true)
+                        .then(|| {
+                            state
+                                .mcp_manager
+                                .remember_native_oauth_completion(&completed)
+                        })
+                        .flatten();
                     return mcp_oauth_response(
-                        mcp_oauth_callback_page_with_grant(
+                        mcp_oauth_callback_page_with_receipt(
                             "Authorization complete",
                             &format!(
                                 "Phoenix is connecting to MCP server '{}'.",
                                 completed.server_name
                             ),
-                            receipt.then_some(grant_id.as_str()),
+                            receipt,
                         )
                         .into_response(),
                     );
@@ -13877,7 +13895,6 @@ pub(crate) mod hard_delete_cascade_tests {
                 State(state.clone()),
                 uri,
                 None,
-                None,
                 axum::http::HeaderMap::new(),
             )
             .await;
@@ -13889,68 +13906,6 @@ pub(crate) mod hard_delete_cascade_tests {
             assert!(body.contains(expected));
             assert!(!body.contains("private-"));
         }
-    }
-
-    #[tokio::test]
-    async fn mcp_oauth_receipt_is_owner_only_direct_local_and_html_escaped() {
-        let state = make_test_state().await;
-        let local_peer = axum::Extension(axum::extract::ConnectInfo(
-            "127.0.0.1:4312".parse().unwrap(),
-        ));
-        let headers = axum::http::HeaderMap::new();
-        assert!(super::mcp_oauth_receipt_is_direct_local(
-            &state,
-            true,
-            Some(&local_peer),
-            &headers,
-        ));
-        assert!(!super::mcp_oauth_receipt_is_direct_local(
-            &state,
-            false,
-            Some(&local_peer),
-            &headers,
-        ));
-        assert!(!super::mcp_oauth_receipt_is_direct_local(
-            &state, true, None, &headers,
-        ));
-
-        let mut forwarded = axum::http::HeaderMap::new();
-        forwarded.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
-        assert!(!super::mcp_oauth_receipt_is_direct_local(
-            &state,
-            true,
-            Some(&local_peer),
-            &forwarded,
-        ));
-        let remote_peer = axum::Extension(axum::extract::ConnectInfo(
-            "192.0.2.10:4312".parse().unwrap(),
-        ));
-        assert!(!super::mcp_oauth_receipt_is_direct_local(
-            &state,
-            true,
-            Some(&remote_peer),
-            &headers,
-        ));
-
-        let html = super::mcp_oauth_callback_page_with_grant(
-            "Authorization complete",
-            "Phoenix is connecting.",
-            Some("grant<&\"id>"),
-        )
-        .0;
-        assert!(html.contains("grant&lt;&amp;&quot;id&gt;"));
-        assert!(!html.contains("grant<&\"id>"));
-        for sensitive in [
-            "authorization_code",
-            "access_token",
-            "refresh_token",
-            "client_secret",
-        ] {
-            assert!(!html.contains(sensitive));
-        }
-        let ordinary =
-            super::mcp_oauth_callback_page("Authorization complete", "Phoenix is connecting.").0;
-        assert!(!ordinary.contains("grant"));
     }
 
     #[tokio::test]

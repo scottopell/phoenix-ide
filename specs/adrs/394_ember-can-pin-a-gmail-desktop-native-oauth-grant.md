@@ -14,14 +14,12 @@ create a Gmail-specific Ember capability, permission catalog or UI, and must
 retain the source, grant-lineage, serving-session, and tool allowlist checks of
 ADR-385.
 
-The owner already has two ways to learn the exact saved grant reference: the
-owner-only direct same-host `ember_grant` inspection and the successful native
-sign-in attempt. An inspection-only workflow can make a fresh Desktop sign-in
-hard to associate with its saved reference. A callback receipt is safe only
-under the existing direct owner-authenticated/local callback gate; it must not
-be put in callback URL parameters or expose credentials. Historical or
-unverified grant IDs cannot be accepted as if they came from that verified
-owner flow.
+The owner-only direct same-host `ember_grant` inspection describes the grant
+that occupies a slot when queried. It cannot identify which grant was saved by
+an earlier Desktop sign-in if the slot has since been replaced. The OAuth
+callback is exempt from normal browser-origin admission so the provider can
+return the browser to Phoenix; the exact save reference must not be returned
+through that exemption or added to callback URL parameters.
 
 ## Options considered
 
@@ -49,12 +47,15 @@ from ADR-389 remains in force. Other excluded audiences and uses are unchanged.
 
 The existing owner-only direct same-host `ember_grant` inspection remains
 unchanged in request shape, response shape and local authorization gates. A
-successful native owner sign-in may show the exact nonsecret saved grant ID in
-callback success HTML only when the existing direct owner-authenticated/local
-gate is satisfied. Otherwise the receipt is absent. No callback URL parameter
-or secret is added. A missing or unverified historical grant ID is not
-retrospectively accepted. A fresh native sign-in through the existing native
-connection removal/disconnect/sign-in workflow establishes the new lineage;
+successful native sign-in can link to a short-lived receipt from its direct
+same-host callback. The callback does not show the grant ID. Opening the link
+from the Phoenix page allows normal owner and browser-origin checks without
+exempting a new endpoint. The receipt selector is not a credential and gives
+no authority. No callback URL parameter or secret is added. The operator
+compares the receipt's exact saved ID with current inspection; a missing or
+unverified historical ID is not retrospectively accepted. A fresh sign-in
+through the existing native connection removal/disconnect/sign-in workflow
+establishes the new lineage;
 ordinary refresh remains in that lineage and does not require a new sign-in.
 
 Activation remains the existing restart snapshot: source disable/removal takes
