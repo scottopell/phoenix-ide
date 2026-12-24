@@ -2256,10 +2256,11 @@ fn owned_checkout_substitution_does_not_write_foreign_directory() {
 #[cfg(all(test, unix))]
 #[test]
 fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_isolation() {
+    use std::os::unix::fs::MetadataExt;
+
     const CHILD: &str = "PHOENIX_ISOLATED_CHECKOUT_CHILD";
     if let Some(root) = std::env::var_os(CHILD) {
         let root = PathBuf::from(root);
-        use std::os::unix::fs::MetadataExt;
         let source = root.join("source");
         let workspace = root.join("workspace");
         let checkout = workspace.join("0-managed");
