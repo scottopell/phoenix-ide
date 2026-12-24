@@ -1313,14 +1313,19 @@ async fn fail_bound_call_and_claim_pinned_recovery(
 #[allow(clippy::too_many_lines)]
 async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject_broader_scopes() {
     use crate::{oauth::MemoryOAuthStore, ConnectionFence, McpOneShotError, PinnedRecoveryStep};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let (_dir, config_path, _) = fixture();
     let manager = Arc::new(McpClientManager::new());
     manager.set_gmail_desktop_config_path(config_path.clone());
+    let source_hidden = Arc::new(AtomicBool::new(false));
     manager.set_native_oauth_config_reader(Arc::new({
+        let hidden = Arc::clone(&source_hidden);
         let path = config_path.clone();
         move || {
+            if hidden.load(Ordering::SeqCst) {
+                return None;
+            }
             McpClientManager::parse_native_mcp_config(&std::fs::read_to_string(&path).ok()?, &path)
                 .ok()
         }
@@ -1395,9 +1400,14 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
                 "expires_in": 3600,
                 "token_type": "Bearer",
             });
-            let (refresh_endpoint, refresh_request) = fake_endpoint(rotated_reply, || {}).await;
+            // Lose provenance only after the one-shot endpoint consumes the predecessor.
+            let hidden = Arc::clone(&source_hidden);
+            let (refresh_endpoint, refresh_request) = fake_endpoint(rotated_reply, move || {
+                hidden.store(true, Ordering::SeqCst);
+            })
+            .await;
             store.fail_next_refresh_write.store(true, Ordering::SeqCst);
-            {
+            for hide_during_exchange in [true, false] {
                 let mut fence = ConnectionFence::new(
                     manager.oauth.mutation_gate("gmail"),
                     Some((handle.clone(), permit.epoch)),
@@ -1418,6 +1428,20 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
                 let Err(failure) = failed else {
                     panic!("failed persistence must not publish the refresh");
                 };
+                if hide_during_exchange {
+                    assert!(failure.retry.is_none());
+                    assert!(store.fail_next_refresh_write.load(Ordering::SeqCst));
+                    assert!(source_hidden.swap(false, Ordering::SeqCst));
+                    let retained = manager.oauth.unpersisted_refresh_tokens.lock().unwrap();
+                    let pending = retained.get("gmail").expect("retain before rechecking");
+                    assert_eq!(pending.predecessor, grant_id);
+                    assert_eq!(
+                        pending.token.refresh_token.as_deref(),
+                        Some("retained-refresh")
+                    );
+                    continue;
+                }
+                assert!(!store.fail_next_refresh_write.load(Ordering::SeqCst));
                 assert!(matches!(
                     failure.retry.unwrap().action,
                     OAuthHandshakeAction::Pinned(_, PinnedRecoveryStep::Refresh)

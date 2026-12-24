@@ -4822,17 +4822,17 @@ impl McpClientManager {
                     Ok(refresh) => {
                         let expires_at = refresh.token.expires_at;
                         let refreshable = refresh.token.refresh_token.is_some();
+                        // Rotation can consume the predecessor. Retain the validated response
+                        // before any fallible or cancellable recheck. Persistence and dispatch
+                        // still require eligibility and the exact predecessor.
+                        self.oauth.retain_refresh(name, &refresh);
                         if desktop.is_some() {
                             match guard.check_current().await {
                                 Ok(true) => {}
                                 Ok(false) => return Err(unavailable().into()),
-                                Err(_) => {
-                                    self.oauth.retain_refresh(name, &refresh);
-                                    return Err(retry(Duration::ZERO, step));
-                                }
+                                Err(_) => return Err(retry(Duration::ZERO, step)),
                             }
                         }
-                        self.oauth.retain_refresh(name, &refresh);
                         self.oauth
                             .persist_refreshed_token(refresh, desktop.clone())
                             .await

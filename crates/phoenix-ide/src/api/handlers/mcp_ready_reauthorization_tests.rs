@@ -881,10 +881,15 @@ async fn journey(home: &Path, interrupt: bool) {
         );
     }
     provider.release_candidate.notify_one();
-    let stale = inflight.await.unwrap();
-    assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(stale.headers()[header::CACHE_CONTROL], "no-store");
-    let body = to_bytes(stale.into_body(), 64 * 1024).await.unwrap();
+    let rejected_callback = inflight.await.unwrap();
+    assert_eq!(rejected_callback.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        rejected_callback.headers()[header::CACHE_CONTROL],
+        "no-store"
+    );
+    let body = to_bytes(rejected_callback.into_body(), 64 * 1024)
+        .await
+        .unwrap();
     assert!(!std::str::from_utf8(&body)
         .unwrap()
         .contains("/api/mcp/oauth/receipt/"));
