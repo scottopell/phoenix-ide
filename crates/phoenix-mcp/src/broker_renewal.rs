@@ -58,8 +58,17 @@ pub struct BrokerRenewalBinding {
 
 type RenewalResult = Result<BrokerRenewalBinding, BrokerRenewalError>;
 
+#[cfg(feature = "broker-test-support")]
+type CompletionGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 #[derive(Default)]
-pub(super) struct BrokerRenewals(Mutex<HashMap<String, BrokerFlight>>);
+pub(super) struct BrokerRenewals(
+    Mutex<HashMap<String, BrokerFlight>>,
+    #[cfg(feature = "broker-test-support")] Mutex<Option<CompletionGate>>,
+);
 
 struct BrokerFlight {
     pin: BrokerGrantPin,
@@ -179,6 +188,30 @@ impl McpClientManager {
         }
     }
 
+    /// Pause a completed renewal before its result is published to flight waiters in a test.
+    ///
+    /// # Panics
+    /// Panics if a previous test gate was left armed.
+    #[cfg(feature = "broker-test-support")]
+    pub fn hold_next_broker_completion_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, seen) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        assert!(self
+            .oauth
+            .broker_renewals
+            .1
+            .lock()
+            .unwrap()
+            .replace((arrived, wait))
+            .is_none());
+        (seen, resume)
+    }
+
     fn start_or_join_broker_renewal(
         self: &Arc<Self>,
         pin: BrokerGrantPin,
@@ -215,6 +248,15 @@ impl McpClientManager {
             let result = manager
                 .renew_broker_grant_owned(pin, binding, phase.clone(), stop)
                 .await;
+            #[cfg(feature = "broker-test-support")]
+            {
+                let gate = manager.oauth.broker_renewals.1.lock().unwrap().take();
+                if let Some((arrived, wait)) = gate {
+                    if arrived.send(()).is_ok() {
+                        let _ = wait.await;
+                    }
+                }
+            }
             let mut flights = manager.oauth.broker_renewals.0.lock().unwrap();
             send.send_replace(Some(result));
             if flights

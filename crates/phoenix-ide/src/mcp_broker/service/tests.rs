@@ -1623,6 +1623,61 @@ mod renewal {
         run.close().await;
     }
 
+    async fn concurrent_reader_rebinds_an_accepted_rotation_before_the_winning_flight_finishes(
+        home: &Path,
+    ) {
+        let (hook, mut arrivals) = mpsc::unbounded_channel();
+        let run = RenewalFixture::start_with_options(home, true, None, None, Some(hook)).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        run.respond_to_refresh(&SCOPES.join(" "), None);
+        let (published, finish_flight) = run.manager.hold_next_broker_completion_for_test();
+        let args = calendar_args(None);
+        {
+            let first = f.call(&discovery, CALENDAR, &args);
+            tokio::pin!(first);
+            let first_renewal = timeout(Duration::from_secs(4), async {
+                tokio::select! {
+                    arrived = arrivals.recv() => arrived.unwrap(),
+                    result = &mut first => panic!("first read prematurely returned: {result}"),
+                }
+            })
+            .await
+            .unwrap();
+            let second = f.call(&discovery, CALENDAR, &args);
+            tokio::pin!(second);
+            let second_renewal = timeout(Duration::from_secs(4), async {
+                tokio::select! {
+                    arrived = arrivals.recv() => arrived.unwrap(),
+                    result = &mut second => panic!("second read prematurely returned: {result}"),
+                }
+            })
+            .await
+            .unwrap();
+            first_renewal.send(()).unwrap();
+            timeout(Duration::from_secs(4), async {
+                tokio::select! {
+                    arrived = published => arrived.unwrap(),
+                    result = &mut first => panic!("winning flight prematurely returned: {result}"),
+                }
+            })
+            .await
+            .unwrap();
+            second_renewal.send(()).unwrap();
+            assert_data(&second.await, &page(1));
+            run.assert_exchanges(1);
+            f.upstream
+                .assert_session("rotated", Some(json!({"name":CALENDAR, "arguments":args})));
+            finish_flight.send(()).unwrap();
+            assert_data(&first.await, &page(1));
+            run.assert_exchanges(1);
+            f.upstream
+                .assert_session("rotated", Some(json!({"name":CALENDAR, "arguments":args})));
+        }
+        run.close().await;
+    }
+
     async fn expired_discovery_renews_only_the_current_native_endpoint(home: &Path) {
         let run = RenewalFixture::start(home, true).await;
         let f = &run.fixture;
@@ -2726,6 +2781,8 @@ mod renewal {
             let home = Path::new(&home);
             passive_then_concurrent_reads(home).await;
             expired_discovery_renews_only_the_current_native_endpoint(home).await;
+            concurrent_reader_rebinds_an_accepted_rotation_before_the_winning_flight_finishes(home)
+                .await;
             rotation_during_verification_refuses_stale_bearer(home).await;
             live_binding_change_after_eligibility_refuses_before_dispatch(home).await;
             saved_rotation_is_invisible_while_its_acceptance_is_held(home).await;

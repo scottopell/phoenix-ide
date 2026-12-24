@@ -349,9 +349,11 @@ impl Service {
             // The separate read may see a same-grant refresh the ordinary lifecycle completed
             // while our earlier metadata was expired, even if broker renewal was refused.
             None
-        } else if let Some(binding) = renewal.transpose()? {
+        } else if let Some(Ok(binding)) = renewal {
             Some(binding)
         } else {
+            // The winning flight can publish its new epoch before clearing the old flight.
+            // Rebind the accepted row and verify it below; do not retry the exchange.
             let (manager, _) = self
                 .renewal
                 .as_ref()
