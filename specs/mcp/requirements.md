@@ -464,8 +464,9 @@ unexpired access token to the `initialize` handshake, or taking the silent
 refresh path on the first 401 when the access token has expired offline -- in
 neither case re-prompting the user, and **only when** its bound resource URI
 still matches the server's configured URI; a changed URL (or authorization
-server), or a fully dead token (expired with no refresh token), discards the
-stored token instead of sending it to the new endpoint
+server) discards the stored token instead of sending it to the new endpoint. A
+fully dead token (expired with no refresh token) is discarded unless retained
+only for owner replacement under REQ-MCP-022
 AND preserve the saved expiry in the restored bearer for eligibility checks, without changing
 whether an optional OAuth connection waits for a 401 before attempting refresh
 AND, on expiry or a post-authorization 401, refresh using the refresh token,
@@ -923,8 +924,8 @@ configuration, predecessor grant and serving supervisor incarnation and epoch.
 Disablement, removal, source or configuration changes, serving-epoch changes and
 superseding authorization SHALL invalidate it. Stale or duplicate callbacks
 SHALL NOT replace or revive a grant or connection. Before committing, the
-serving supervisor SHALL recheck the attempt, Ready epoch and installed grant,
-under the slot mutation fence, and serialize the conditional save, retirement
+serving supervisor SHALL recheck the attempt, Ready epoch, and exact installed
+or retained predecessor under the slot mutation fence, and serialize the conditional save, retirement
 and installation against recovery. **The replacement commits at the successful
 conditional saved-grant write**, which SHALL atomically match the eligible
 legacy predecessor and save the new grant ID and original exchange target.

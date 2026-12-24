@@ -1756,6 +1756,18 @@ fn oauth_active(config: &McpServerConfig, bearer: &SharedBearer) -> bool {
 // protocol mechanics in `mcp/oauth.rs`.
 // ---------------------------------------------------------------------------
 
+fn is_retained_expired_legacy(config: &McpServerConfig, saved: &OAuthTokenRecord) -> bool {
+    oauth_config(config).is_some()
+        && required_sign_in(config).is_none()
+        && gmail_desktop_mode(config) == GmailDesktopMode::Off
+        && saved.is_expired()
+        && saved.token.refresh_token.is_none()
+        && saved.token.refresh_target.is_none()
+        && saved.token.gmail_desktop_binding.is_none()
+        && oauth_resource_url(config)
+            .is_some_and(|url| oauth::canonical_resource(url) == saved.token.resource)
+}
+
 /// The pre-configured OAuth client id a config carries, if any. `None` for a
 /// dynamically registered client and for non-OAuth configs. A change here
 /// invalidates a stored token: it was minted under the old client identity.
@@ -5192,10 +5204,12 @@ impl McpClientManager {
             configured_oauth_scopes(config).iter().map(String::as_str),
         );
         if let Ok(Some(token)) = self.oauth.store().token(name).await {
-            extend_unique(
-                &mut plan.scopes,
-                token.token.scopes.iter().map(String::as_str),
-            );
+            if !is_retained_expired_legacy(config, &token) {
+                extend_unique(
+                    &mut plan.scopes,
+                    token.token.scopes.iter().map(String::as_str),
+                );
+            }
         }
         if let Some(scope) = plan
             .www_authenticate
@@ -7277,10 +7291,7 @@ impl McpClientManager {
                         );
                         let _ = oauth_rt.delete_token(name).await;
                     } else if token.is_expired() && token.token.refresh_token.is_none() {
-                        if oauth_config(entry).is_some()
-                            && gmail_desktop_mode(entry) == GmailDesktopMode::Off
-                            && token.token.refresh_target.is_none()
-                        {
+                        if is_retained_expired_legacy(entry, &token) {
                             legacy_without_bearer = Some(token.grant_id);
                         } else {
                             tracing::info!(server = %name, "Stored OAuth token is expired with no refresh token; discarding");
@@ -10213,6 +10224,46 @@ args = ["\u0000"]
             .1 = oauth::now_unix();
         assert_eq!(manager.native_oauth_completion(original), None);
         assert_eq!(manager.native_oauth_completion(next), Some(replacement));
+    }
+
+    #[tokio::test]
+    async fn ordinary_startup_retry_does_not_request_retained_expired_legacy_scopes() {
+        let manager = McpClientManager::new();
+        let url = "https://native.example/mcp";
+        let config = McpServerConfig::Http {
+            url: url.into(),
+            headers: HashMap::new(),
+            auth: HttpAuth::OAuth(OAuthConfig {
+                scopes: vec!["configured.read".into()],
+                ..OAuthConfig::default()
+            }),
+            tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
+        };
+        let mut row = OAuthTokenWrite {
+            server_name: "fixture".into(),
+            resource: url.into(),
+            access_token: "synthetic".into(),
+            expires_at: 1,
+            refresh_token: None,
+            scopes: vec!["old.write".into()],
+            refresh_target: None,
+            loopback_registration_id: None,
+            gmail_desktop_binding: None,
+        };
+        for refreshable in [false, true] {
+            row.refresh_token = refreshable.then(|| "synthetic-refresh".into());
+            manager.oauth.store().replace_token(&row).await.unwrap();
+            let mut plan = OAuthRetryPlan {
+                scopes: Vec::new(),
+                www_authenticate: Some("Bearer scope=\"challenged.read\"".into()),
+            };
+            manager
+                .extend_oauth_plan("fixture", &config, &mut plan)
+                .await;
+            assert!(plan.scopes.contains(&"configured.read".into()));
+            assert!(plan.scopes.contains(&"challenged.read".into()));
+            assert_eq!(plan.scopes.contains(&"old.write".into()), refreshable);
+        }
     }
 
     #[tokio::test]
