@@ -1268,6 +1268,45 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_parent_first",
         sql: include_str!("migrations/project_parent_first.sql"),
     },
+    Migration {
+        version: 234,
+        name: "project_capture_expected_root_count",
+        sql: "ALTER TABLE product_creation_projects ADD COLUMN expected_root_count INTEGER CHECK (expected_root_count IS NULL OR (typeof(expected_root_count) = 'integer' AND expected_root_count > 0));
+              ALTER TABLE product_creation_jobs ADD COLUMN project_capture_required INTEGER NOT NULL DEFAULT 0 CHECK (project_capture_required IN (0, 1));
+              UPDATE product_creation_jobs SET project_capture_required = 1 WHERE EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id);
+              CREATE TRIGGER project_capture_job_no_replacement BEFORE INSERT ON product_creation_jobs
+              WHEN EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.project_capture_required = 1 AND (j.request_id = NEW.request_id OR j.product_conversation_id = NEW.product_conversation_id OR j.published_product_id = NEW.published_product_id OR j.published_conversation_id = NEW.published_conversation_id))
+              BEGIN SELECT RAISE(IGNORE); END;
+              CREATE TRIGGER project_capture_job_identity_immutable BEFORE UPDATE OF request_id, product_conversation_id ON product_creation_jobs
+              WHEN OLD.project_capture_required = 1 AND (NEW.request_id IS NOT OLD.request_id OR NEW.product_conversation_id IS NOT OLD.product_conversation_id)
+              BEGIN SELECT RAISE(ABORT, 'project member job identity is immutable'); END;
+              CREATE TRIGGER project_capture_no_replacement BEFORE INSERT ON product_creation_projects
+              WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = NEW.request_id)
+              BEGIN SELECT RAISE(ABORT, 'Project capture already exists'); END;
+              CREATE TRIGGER project_capture_mark_job AFTER INSERT ON product_creation_projects
+              BEGIN UPDATE product_creation_jobs SET project_capture_required = 1 WHERE request_id = NEW.request_id; END;
+              CREATE TRIGGER project_capture_job_marker_immutable BEFORE UPDATE OF project_capture_required ON product_creation_jobs
+              WHEN OLD.project_capture_required = 1 AND NEW.project_capture_required <> 1
+              BEGIN SELECT RAISE(ABORT, 'Project capture marker is immutable'); END;
+              CREATE TRIGGER project_capture_parent_retained BEFORE DELETE ON product_creation_projects
+              WHEN EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id = OLD.request_id)
+              BEGIN SELECT RAISE(ABORT, 'Project capture required by job'); END;
+              CREATE TRIGGER project_capture_expected_root_count_immutable BEFORE UPDATE OF expected_root_count ON product_creation_projects
+              WHEN NEW.expected_root_count IS NOT OLD.expected_root_count
+              BEGIN SELECT RAISE(ABORT, 'Project capture count is immutable'); END;
+              CREATE TRIGGER project_capture_identity_immutable BEFORE UPDATE OF request_id, project_id, git_policy ON product_creation_projects
+              WHEN OLD.expected_root_count IS NOT NULL AND (NEW.request_id IS NOT OLD.request_id OR NEW.project_id IS NOT OLD.project_id OR NEW.git_policy IS NOT OLD.git_policy)
+              BEGIN SELECT RAISE(ABORT, 'Project capture identity is immutable'); END;
+              CREATE TRIGGER project_capture_roots_immutable_update BEFORE UPDATE ON product_creation_project_roots
+              WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id IN (OLD.request_id, NEW.request_id) AND p.expected_root_count IS NOT NULL)
+              BEGIN SELECT RAISE(ABORT, 'Project capture root is immutable'); END;
+              CREATE TRIGGER project_capture_roots_immutable_delete BEFORE DELETE ON product_creation_project_roots
+              WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = OLD.request_id AND p.expected_root_count IS NOT NULL)
+              BEGIN SELECT RAISE(ABORT, 'Project capture root is immutable'); END;
+              CREATE TRIGGER project_capture_roots_limit_insert BEFORE INSERT ON product_creation_project_roots
+              WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = NEW.request_id AND p.expected_root_count IS NOT NULL AND ((SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id = p.request_id) >= p.expected_root_count OR EXISTS (SELECT 1 FROM product_creation_project_roots r WHERE r.request_id = NEW.request_id AND r.ordinal = NEW.ordinal)))
+              BEGIN SELECT RAISE(ABORT, 'Project capture is complete'); END;",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17857,6 +17896,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (234, "project_capture_expected_root_count"),
         (233, "project_parent_first"),
         (232, "mcp_broker_rotation_state"),
         (231, "legacy_creation_cleanup_admission"),

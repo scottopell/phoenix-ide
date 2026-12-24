@@ -336,6 +336,32 @@ The identity check protects against observed replacement and stale Phoenix opera
 
 ---
 
+### REQ-CCR-005B: Captured Project Input Custody
+
+WHEN a private Project creation request is accepted with validated captured roots
+THE SYSTEM SHALL persist the positive number of those roots atomically with the ordered capture
+AND SHALL preserve the accepted capture's identity and root records against replacement or alteration while the job exists
+AND SHALL retain every captured root as a custody reference while its job is pending or its mapped scope is active
+AND SHALL derive Project input references from the validated capture rather than interpreting the Project job's intent cwd as an ordinary job's filesystem working directory
+
+WHEN custody of a destination or cleanup target is evaluated
+THE SYSTEM SHALL validate the recorded root count, ordinal continuity and capture ownership before relying on the capture
+AND SHALL revalidate the same persisted facts under the writer before admitting an effect
+AND SHALL perform filesystem inspection outside the writer
+AND SHALL retain ordinary job working directories, active scope paths and member overrides as custody references
+
+WHEN a relevant legacy Project capture has no recorded count
+THE SYSTEM SHALL accept completeness established by an independent immutable published workspace mapping or a guarded durable preparation
+AND SHALL retain every captured path as a custody reference
+AND SHALL NOT infer the original count from surviving roots, a mutable recipe, or the current filesystem
+
+WHEN a relevant capture is incomplete, has an orphaned ownership record, or lacks trustworthy completeness evidence
+THE SYSTEM SHALL retain its existing records and resources
+AND SHALL refuse custody admission that cannot exclude a missing reference
+AND SHALL preserve uncertainty while effects or their custody remain unresolved
+
+---
+
 ### REQ-CCR-006: First-Class Runtime Bootstrap
 
 WHEN provisioning needs to queue objective or navigation work after successful publication

@@ -5347,6 +5347,10 @@ async fn project_blueprint_real_browser() {
         .is_none());
     let identities: (String, String, String) = sqlx::query_as("SELECT checkout_identity, git_dir_identity, common_dir_identity FROM product_creation_project_roots WHERE request_id = ?1 AND ordinal = 0")
         .bind(request_id).fetch_one(db.pool()).await.unwrap();
+    sqlx::query("DROP TRIGGER project_capture_roots_immutable_update")
+        .execute(db.pool())
+        .await
+        .unwrap();
     sqlx::query("UPDATE product_creation_project_roots SET checkout_identity = NULL WHERE request_id = ?1 AND ordinal = 0")
         .bind(request_id).execute(db.pool()).await.unwrap();
     assert!(
@@ -5361,6 +5365,8 @@ async fn project_blueprint_real_browser() {
         .is_empty());
     sqlx::query("UPDATE product_creation_project_roots SET checkout_identity = ?2 WHERE request_id = ?1 AND ordinal = 0")
         .bind(request_id).bind(&identities.0).execute(db.pool()).await.unwrap();
+    sqlx::query("CREATE TRIGGER project_capture_roots_immutable_update BEFORE UPDATE ON product_creation_project_roots WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id IN (OLD.request_id, NEW.request_id) AND p.expected_root_count IS NOT NULL) BEGIN SELECT RAISE(ABORT, 'Project capture root is immutable'); END")
+        .execute(db.pool()).await.unwrap();
     assert_replaced_checkout_refused(&db, &claimed, &git).await;
     let start = crate::runtime::creation_worker::prepare_project_root_start(&db, &claimed, 0)
         .await
@@ -5687,6 +5693,10 @@ async fn project_blueprint_real_browser() {
     std::fs::rename(&displaced_source_before, &git).unwrap();
     let shared_identity: String = sqlx::query_scalar("SELECT directory_identity FROM product_creation_project_roots WHERE request_id=?1 AND ordinal=1")
         .bind(request_id).fetch_one(db.pool()).await.unwrap();
+    sqlx::query("DROP TRIGGER project_capture_roots_immutable_update")
+        .execute(db.pool())
+        .await
+        .unwrap();
     sqlx::query("UPDATE product_creation_project_roots SET directory_identity=NULL WHERE request_id=?1 AND ordinal=1")
         .bind(request_id).execute(db.pool()).await.unwrap();
     assert!(db
@@ -5696,6 +5706,8 @@ async fn project_blueprint_real_browser() {
     assert!(!composed.exists());
     sqlx::query("UPDATE product_creation_project_roots SET directory_identity=?2 WHERE request_id=?1 AND ordinal=1")
         .bind(request_id).bind(&shared_identity).execute(db.pool()).await.unwrap();
+    sqlx::query("CREATE TRIGGER project_capture_roots_immutable_update BEFORE UPDATE ON product_creation_project_roots WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id IN (OLD.request_id, NEW.request_id) AND p.expected_root_count IS NOT NULL) BEGIN SELECT RAISE(ABORT, 'Project capture root is immutable'); END")
+        .execute(db.pool()).await.unwrap();
     let displaced_shared = replacement.with_file_name("saved-shared-before-preparation");
     std::fs::rename(&replacement, &displaced_shared).unwrap();
     std::fs::create_dir(&replacement).unwrap();
@@ -7403,6 +7415,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         history_before_reopen
     );
     private.retire().await.unwrap();
+    let mut previous_swap_request: Option<String> = None;
     for swap in [true, false] {
         let db = reopened_db.clone();
         let state = reopened_state.clone();
@@ -7432,6 +7445,19 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .unwrap()
             .unwrap();
         assert_eq!(swapped.job.request_id, swapped_request);
+        if let Some(previous) = &previous_swap_request {
+            let prior: (String, String, i64) = sqlx::query_as(
+                "SELECT j.cwd, j.status, p.expected_root_count FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id = j.request_id WHERE j.request_id = ?1",
+            ).bind(previous).fetch_one(db.pool()).await.unwrap();
+            assert_eq!(prior.1, "claimed");
+            assert_eq!(prior.2, 2);
+            assert_eq!(prior.0, project);
+            assert!(!std::path::Path::new(&prior.0).is_absolute());
+            assert_eq!(
+                std::path::Path::new(&prior.0).parent(),
+                Some(std::path::Path::new(""))
+            );
+        }
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
@@ -7451,7 +7477,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             crate::runtime::creation_worker::stage_private_worker_project(&state.runtime, &swapped);
         tokio::pin!(staging);
         tokio::select! {
-            result = &mut staging => panic!("checkout completed before claim-loss fixture: {result:?}"),
+            result = &mut staging => panic!("checkout completed before claim-loss fixture (swap={swap}): {result:?}"),
             started = started_rx => started.unwrap(),
         }
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1")
@@ -7514,6 +7540,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .await
         .unwrap();
         assert_eq!(unresolved, 1);
+        previous_swap_request = Some(swapped_request);
         *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
             .lock()
             .unwrap() = None;

@@ -1654,8 +1654,10 @@ impl Database {
                 "Project request identity conflict".into(),
             ));
         }
-        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, ?3)")
-            .bind(request_id).bind(project_id).bind(if direct { "direct" } else { "managed" }).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES (?1, ?2, ?3, ?4)")
+            .bind(request_id).bind(project_id).bind(if direct { "direct" } else { "managed" })
+            .bind(i64::try_from(roots.len()).map_err(|_| DbError::Serialization("too many roots".into()))?)
+            .execute(&mut *tx).await?;
         for (ordinal, (kind, location, resolved, identity, directory_identity)) in
             roots.iter().enumerate()
         {
@@ -1735,8 +1737,10 @@ impl Database {
             if Self::insert_product_creation_job_on(&mut tx, request_id, &product_id, &intent, unix_micros_now()).await? != 1 {
                 return Err(DbError::Serialization("Project request identity conflict".into()));
             }
-            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, 'direct')")
-                .bind(request_id).bind(project_id).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES (?1, ?2, 'direct', ?3)")
+                .bind(request_id).bind(project_id)
+                .bind(i64::try_from(roots.len()).map_err(|_| DbError::Serialization("too many roots".into()))?)
+                .execute(&mut *tx).await?;
             for (ordinal, (kind, location, resolved, identity, directory_identity)) in roots.iter().enumerate() {
                 let ordinal = i64::try_from(ordinal).map_err(|_| DbError::Serialization("too many roots".into()))?;
                 sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
@@ -3982,6 +3986,7 @@ impl Database {
                  deletion_requested_at_unix_micros = NULL, updated_at_unix_micros = ?2
              WHERE request_id = ?1
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND (status IN ('accepted', 'claimed', 'retry_scheduled')
                     OR (status = 'delivery_pending' AND EXISTS (
@@ -4031,6 +4036,7 @@ impl Database {
             "SELECT claim_generation FROM product_creation_jobs
              WHERE request_id = ?1
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
@@ -4054,6 +4060,7 @@ impl Database {
                  deletion_requested_at_unix_micros = ?2, updated_at_unix_micros = ?2
              WHERE request_id = ?1 AND claim_generation = ?3
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
@@ -8595,6 +8602,49 @@ mod product_creation_tests {
         assert_eq!(count, 0);
     }
 
+    #[tokio::test]
+    async fn legacy_project_capture_upgrade_preserves_unknown_root_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("project-capture-upgrade.db");
+        let path = path.to_str().unwrap();
+        let db = Database::open_prefix_for_test(path, 233).await.unwrap();
+        sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('legacy-project', 'Legacy', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-job', 'legacy-product', 'legacy-project', '', 'phoenix-native', 'accepted', 0, 0);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('legacy-job', 'legacy-project', 'direct');
+            INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path) VALUES ('legacy-job', 0, 'directory', '/legacy-root', '/legacy-root');")
+            .execute(db.pool()).await.unwrap();
+        db.pool().close().await;
+        drop(db);
+        let db = Database::open(path).await.unwrap();
+        crate::migrations::run_pending_migrations(db.pool())
+            .await
+            .unwrap();
+        let (count, marker): (Option<i64>, i64) = sqlx::query_as("SELECT p.expected_root_count, j.project_capture_required FROM product_creation_projects p JOIN product_creation_jobs j ON j.request_id = p.request_id WHERE p.request_id = 'legacy-job'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!((count, marker), (None, 1));
+        let mut connection = db.pool().acquire().await.unwrap();
+        assert!(matches!(
+            input_custody::ReferenceSnapshot::read(&mut connection).await,
+            Err(DbError::Serialization(_))
+        ));
+        assert!(sqlx::query("UPDATE product_creation_projects SET expected_root_count = 1 WHERE request_id = 'legacy-job'").execute(&mut *connection).await.is_err());
+        assert!(sqlx::query(
+            "DELETE FROM product_creation_projects WHERE request_id = 'legacy-job'"
+        )
+        .execute(&mut *connection)
+        .await
+        .is_err());
+        drop(connection);
+        assert!(db
+            .cancel_product_creation("legacy-job", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let mut connection = db.pool().acquire().await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_ok());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
@@ -8637,10 +8687,176 @@ mod product_creation_tests {
             accepted,
             ProductCreationAcceptOutcome::Accepted(_)
         ));
+        let mut connection = db.pool().acquire().await.unwrap();
+        let references = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(references
+            .rows()
+            .iter()
+            .all(|(kind, _, _, owner, _)| !(kind == "job-cwd"
+                && owner.as_deref() == Some("project-before"))));
+        assert_eq!(
+            references
+                .rows()
+                .iter()
+                .filter(|(kind, _, _, owner, _)| {
+                    kind == "job-project-root" && owner.as_deref() == Some("project-before")
+                })
+                .count(),
+            2,
+            "snapshot must retain every captured Project root"
+        );
+        assert!(references.conflicts("other", &git).unwrap());
+        assert!(references.conflicts("other", &shared).unwrap());
+        let disjoint = temp.path().join("disjoint");
+        std::fs::create_dir(&disjoint).unwrap();
+        assert!(!references.conflicts("other", &disjoint).unwrap());
+        let replaced = sqlx::query("INSERT OR REPLACE INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros) SELECT request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros FROM product_creation_jobs WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.unwrap();
+        assert_eq!(replaced.rows_affected(), 0);
+        assert!(sqlx::query("INSERT OR REPLACE INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) SELECT request_id, project_id, git_policy, expected_root_count FROM product_creation_projects WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("INSERT OR REPLACE INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path) SELECT request_id, ordinal, kind, location, resolved_path FROM product_creation_project_roots WHERE request_id = 'project-before' AND ordinal = 1")
+            .execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET resolved_path = '/replacement' WHERE request_id = 'project-before' AND ordinal = 1")
+            .execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'project-before' AND ordinal = 1")
+            .execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("UPDATE product_creation_projects SET git_policy = 'managed' WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.is_err());
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_roots_immutable_delete")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'project-before' AND ordinal = 1")
+            .execute(&mut *connection).await.unwrap();
+        assert!(sqlx::query("INSERT OR REPLACE INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path) SELECT request_id, ordinal, kind, location, resolved_path FROM product_creation_project_roots WHERE request_id = 'project-before' AND ordinal = 0")
+            .execute(&mut *connection).await.is_err());
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_parent_retained")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM product_creation_projects WHERE request_id = 'project-before'")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(matches!(
+            input_custody::ReferenceSnapshot::read(&mut connection).await,
+            Err(DbError::Serialization(_))
+        ));
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(sqlx::query("UPDATE product_creation_projects SET expected_root_count = 1 WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.is_err());
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_expected_root_count_immutable")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE product_creation_projects SET expected_root_count = NULL WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("UPDATE product_creation_jobs SET status = 'claimed', claim_worker_id = 'worker', claim_token = 'token', claim_lease_until_unix_micros = 9999999999999999 WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.unwrap();
+        sqlx::query("INSERT INTO project_unowned_preparations (request_id, destination, parent_identity, generation, worker_id, claim_token) SELECT request_id, '/legacy-preparation', 'parent', claim_generation, claim_worker_id, claim_token FROM product_creation_jobs WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.unwrap();
+        let legacy = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(legacy.conflicts("other", &git).unwrap());
+        assert!(legacy.conflicts("other", &shared).unwrap());
+        assert!(!legacy.conflicts("other", &disjoint).unwrap());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        drop(connection);
+        let other_git = temp.path().join("other-git");
+        let other_shared = temp.path().join("other-shared");
+        std::fs::create_dir(&other_git).unwrap();
+        std::fs::create_dir(&other_shared).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&other_git)
+            .status()
+            .unwrap()
+            .success());
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('other-project', 'Other', 0)").execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('other-project', 0, 'git_checkout', ?1), ('other-project', 1, 'directory', ?2)")
+            .bind(other_git.to_str().unwrap()).bind(other_shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        let other_project = db
+            .get_project_blueprint("other-project")
+            .await
+            .unwrap()
+            .unwrap();
+        let other_capture =
+            crate::project_root_observation::validate_project_capture(&other_project).unwrap();
+        let mut identifier_intent = direct.clone();
+        identifier_intent.cwd = "project-identifier".into();
+        assert!(matches!(
+            db.accept_private_direct_project_classified(
+                "project-concurrent",
+                "other-project",
+                Some(&other_capture),
+                |_| Ok(identifier_intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        let mut connection = db.pool().acquire().await.unwrap();
+        let references = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(!references.conflicts("other", &disjoint).unwrap());
+        assert!(references.conflicts("other", &shared).unwrap());
+        assert!(references.conflicts("other", &other_git).unwrap());
+        assert!(references.conflicts("other", &other_shared).unwrap());
+        drop(connection);
+        sqlx::query("DELETE FROM product_creation_jobs WHERE request_id = 'project-concurrent'")
+            .execute(db.pool())
+            .await
+            .unwrap();
         let owner = intent(git.to_str().unwrap(), "owner");
         db.accept_product_creation("project-owner", &owner)
             .await
             .unwrap();
+        let mut connection = db.pool().acquire().await.unwrap();
+        let references = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(references
+            .rows()
+            .iter()
+            .any(|(kind, _, _, owner, _)| kind == "job-cwd"
+                && owner.as_deref() == Some("project-owner")));
+        assert!(references.conflicts("project-before", &git).unwrap());
+        drop(connection);
         let now = phoenix_time::utc_now();
         let claim = db
             .claim_product_creation(
@@ -9138,6 +9354,71 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert_eq!(cleanup.job.request_id, "cancel-first");
+    }
+
+    #[tokio::test]
+    async fn project_job_replacement_cannot_conflict_on_published_ids() {
+        let db = Database::open_in_memory().await.unwrap();
+        let delivery = staged_delivery(&db, "replace-project").await;
+        let other = staged_delivery(&db, "replacement-parents").await;
+        sqlx::query("DELETE FROM product_creation_jobs WHERE request_id = 'replacement-parents'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('replace-project', 'Project', 0)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('replace-project', 'replace-project', 'managed')")
+            .execute(db.pool()).await.unwrap();
+        let mut connection = db.pool().acquire().await.unwrap();
+        sqlx::query("PRAGMA recursive_triggers = OFF")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        for (request, product, conversation) in [
+            (
+                "replace-by-product",
+                delivery.job.published_product_id.as_deref().unwrap(),
+                other.job.published_conversation_id.as_deref().unwrap(),
+            ),
+            (
+                "replace-by-conversation",
+                other.job.published_product_id.as_deref().unwrap(),
+                delivery.job.published_conversation_id.as_deref().unwrap(),
+            ),
+        ] {
+            let result = sqlx::query("INSERT OR REPLACE INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, published_product_id, published_conversation_id) VALUES (?1, ?1, '/replacement', '', 'phoenix-native', 'published', 0, 0, ?2, ?3)")
+                .bind(request).bind(product).bind(conversation)
+                .execute(&mut *connection).await.unwrap();
+            assert_eq!(result.rows_affected(), 0);
+            let retained: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id = j.request_id WHERE j.request_id = 'replace-project' AND j.project_capture_required = 1)")
+                .fetch_one(&mut *connection).await.unwrap();
+            assert!(retained);
+            let attempted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id = ?1)",
+            )
+            .bind(request)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+            assert!(!attempted);
+        }
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_job_no_replacement")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let control = sqlx::query("INSERT OR REPLACE INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, published_product_id, published_conversation_id) VALUES ('unguarded', 'unguarded', '/replacement', '', 'phoenix-native', 'published', 0, 0, ?1, ?2)")
+            .bind(delivery.job.published_product_id.as_deref().unwrap())
+            .bind(other.job.published_conversation_id.as_deref().unwrap())
+            .execute(&mut *connection).await.unwrap();
+        assert_eq!(control.rows_affected(), 1);
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

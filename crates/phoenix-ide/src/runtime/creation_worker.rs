@@ -189,6 +189,13 @@ async fn process_claimed_product_creation(
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
     use crate::db::ProductCreationProvisioningStage as Stage;
+    #[cfg(not(unix))]
+    if manager
+        .db()
+        .is_private_worker_project(&claimed.job.request_id)
+    {
+        return Err("private Project staging is unsupported on this platform".into());
+    }
     #[cfg(unix)]
     if manager
         .db()
@@ -1256,6 +1263,13 @@ async fn deliver_product_creation_objective(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
+    #[cfg(not(all(test, unix)))]
+    if manager
+        .db()
+        .is_private_worker_project(&claimed.job.request_id)
+    {
+        return Err("private Project delivery is unsupported in this configuration".into());
+    }
     #[cfg(all(test, unix))]
     if manager
         .db()
