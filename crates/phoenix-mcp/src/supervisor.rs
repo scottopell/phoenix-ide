@@ -1181,7 +1181,7 @@ impl Actor {
                 reply,
             } => {
                 let ready = matches!(&self.state, SupervisorState::Ready(old)
-                    if old.installed_grant() == Some(predecessor) && old.is_alive());
+                    if old.matches_replacement_predecessor(predecessor));
                 if !ready
                     || epoch != self.epoch
                     || !self.snapshot.native_user_source
@@ -2167,6 +2167,7 @@ mod epoch_tests {
                 tools_changed: Arc::new(AtomicBool::new(false)),
                 session_reset: Arc::new(crate::SessionReset::default()),
                 pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
+                legacy_without_bearer: None,
                 oauth_bearer: SharedBearer::default(),
             },
             attempts,
@@ -2225,6 +2226,7 @@ mod epoch_tests {
                 tools_changed: Arc::new(AtomicBool::new(false)),
                 session_reset: Arc::new(crate::SessionReset::default()),
                 pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
+                legacy_without_bearer: None,
                 oauth_bearer: SharedBearer::default(),
             },
             receiver,

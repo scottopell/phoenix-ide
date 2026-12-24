@@ -4641,6 +4641,7 @@ pub(crate) mod tests {
                 tools_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 session_reset: Arc::new(crate::SessionReset::default()),
                 pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
+                legacy_without_bearer: None,
                 oauth_bearer: bearer,
             };
             let failure = crate::HandshakeFailure::Unauthorized {
@@ -7994,6 +7995,7 @@ pub(crate) mod tests {
             tools_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_reset: Arc::new(crate::SessionReset::default()),
             pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
+            legacy_without_bearer: None,
             oauth_bearer: bearer,
         };
         mcp.initialize().await.unwrap();

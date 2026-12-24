@@ -4595,16 +4595,15 @@ impl Database {
                  broker_rotation_state = 0, broker_accepted_registration = NULL
              WHERE server_name = ?1 AND resource_uri = ?2
                  AND grant_id = ?12 AND scopes = ?13 AND refresh_client_id IS NULL
-                 AND gmail_desktop_binding IS NULL
+                 AND gmail_desktop_binding IS NULL AND broker_rotation_state = 0
                  AND loopback_registration_id IS ?7
                  AND ((?7 IS NULL AND EXISTS (
                     SELECT 1 FROM mcp_oauth_registrations WHERE auth_server = ?9 AND client_id = ?11
-                        AND redirect_uri IS ?15 AND client_secret IS ?16 AND token_endpoint_auth_method = ?17
+                        AND redirect_uri IS ?14 AND client_secret IS ?15 AND token_endpoint_auth_method = ?16
                  )) OR (?7 IS NOT NULL AND EXISTS (
                     SELECT 1 FROM mcp_oauth_loopback_registrations WHERE id = ?7 AND auth_server = ?9 AND client_id = ?11
-                        AND redirect_uri IS ?15 AND client_secret IS ?16 AND token_endpoint_auth_method = ?17
+                        AND redirect_uri IS ?14 AND client_secret IS ?15 AND token_endpoint_auth_method = ?16
                  )))
-                 AND (expires_at > ?14 OR refresh_token IS NOT NULL)
                  AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
                  AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)",
         )
@@ -4621,7 +4620,6 @@ impl Database {
         .bind(&target.client_id)
         .bind(predecessor.as_bytes().as_slice())
         .bind(expected_scopes.join(" "))
-        .bind(now)
         .bind(&registration.redirect_uri)
         .bind(&registration.client_secret)
         .bind(&registration.token_endpoint_auth_method)
@@ -4976,6 +4974,31 @@ impl Database {
         Ok(Some(NativeOAuthGrantCandidate::RefreshBound(
             decode_mcp_oauth_grant_id(&id)?,
         )))
+    }
+
+    /// Identify an exact legacy row for owner replacement, never for dispatch.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] on lookup failure or an invalid stored grant ID.
+    pub async fn native_mcp_legacy_replacement_grant(
+        &self,
+        server_name: &str,
+        resource_uri: &str,
+    ) -> DbResult<Option<McpOAuthGrantId>> {
+        let row: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT grant_id FROM mcp_oauth_tokens
+             WHERE server_name = ?1 AND resource_uri = ?2
+                 AND refresh_client_id IS NULL AND gmail_desktop_binding IS NULL AND broker_rotation_state = 0
+                 AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)",
+        )
+        .bind(server_name)
+        .bind(resource_uri)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row
+            .map(|bytes| decode_mcp_oauth_grant_id(&bytes))
+            .transpose()?)
     }
 
     async fn native_mcp_oauth_candidate(
@@ -20609,6 +20632,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn ready_oauth_replacement_compares_the_exact_legacy_grant_and_scope() {
         let db = Database::open_in_memory().await.unwrap();
         let scope = format!("read,{},write", "a".repeat(130));
@@ -20625,6 +20649,27 @@ mod tests {
             loopback_registration_id: None,
         };
         let predecessor = db.replace_mcp_oauth_token(&old).await.unwrap();
+        assert_eq!(
+            db.native_mcp_legacy_replacement_grant("ready", &old.resource_uri)
+                .await
+                .unwrap(),
+            Some(predecessor)
+        );
+        assert!(db
+            .native_mcp_oauth_candidate("ready", &old.resource_uri, 61, true)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .native_mcp_legacy_replacement_grant("ready", "https://fixture.example/other")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .native_mcp_legacy_replacement_grant("missing", &old.resource_uri)
+            .await
+            .unwrap()
+            .is_none());
         let next = McpOAuthGrantId::generate();
         let new = McpOAuthTokenWrite {
             access_token: "fixture-new".into(),
@@ -20633,6 +20678,7 @@ mod tests {
                 token_endpoint: "https://fixture.example/token".into(),
                 client_id: "fixture".into(),
             }),
+            expires_at: 120,
             ..old.clone()
         };
         let registration = McpOAuthRegistrationRow {
@@ -20687,7 +20733,7 @@ mod tests {
             .await
             .unwrap());
         assert!(db
-            .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &new, 1)
+            .replace_legacy_mcp_oauth_token(predecessor, &ceiling, &registration, next, &new, 61)
             .await
             .unwrap());
         assert!(!db.refresh_mcp_oauth_token(predecessor, &old).await.unwrap());

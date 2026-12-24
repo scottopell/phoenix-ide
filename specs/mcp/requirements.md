@@ -842,17 +842,24 @@ it by name in its own configuration.
 
 ### REQ-MCP-022: Owner Sign-In Again for a Ready Legacy OAuth Slot
 
-WHEN an enabled, ready, trusted native-user HTTP OAuth slot meets the same
-source, resource, and installed-bearer checks as the owner grant inspection
-and has a matching saved grant without its original authorization-code exchange
-target (issuer, token endpoint, client ID), THE SYSTEM SHALL allow the owner to
-replace that login if there is no other pending authorization and the saved
-scope set is valid, nonempty, and includes every configured scope. Ordinary
-owner status SHALL expose `can_reauthorize: true` when this action is available,
-and `ready_reauthorization_attempt_id` only while the current ready slot has a
-pending attempt. This non-secret ID SHALL differ from the OAuth state and
-SHALL NOT authorize any action. Status SHALL NOT expose the consent URL or
-the legacy grant ID. `native_oauth_grant_unavailable` SHALL NOT be treated as eligibility.
+WHEN an enabled, ready, trusted native-user HTTP OAuth slot has a saved grant
+for its exact resource without the original authorization-code exchange target
+(issuer, token endpoint, client ID), THE SYSTEM SHALL offer owner replacement
+only if the current connection has that exact grant installed and not rejected
+or suspended, or reconnected without a bearer after retaining that exact expired
+legacy grant. It SHALL require no other pending authorization and a valid,
+nonempty saved scope set covering all configured scopes. Expiry alone SHALL NOT
+bar replacement. A missing, mismatched, removed, or rejected grant SHALL NOT
+qualify for this path. Retained expired grants SHALL NOT be sent on reconnect,
+influence ordinary startup challenge scopes, or become eligible for native
+references or broker dispatch because of retention.
+
+Ordinary owner status SHALL expose `can_reauthorize: true` when available and
+`reauthorization_login_expired: true` if that eligible saved login is expired.
+`ready_reauthorization_attempt_id` SHALL be present only while the current ready
+slot has a pending attempt, differ from the OAuth state, and authorize no action.
+Status SHALL NOT expose the consent URL or the legacy grant ID.
+`native_oauth_grant_unavailable` SHALL NOT itself be treated as eligibility.
 
 Only the owner's explicit `POST /api/mcp/servers/{name}/reauthorize` for the
 exact slot SHALL start this flow, under the existing owner authentication and

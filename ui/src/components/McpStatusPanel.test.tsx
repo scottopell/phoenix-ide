@@ -259,6 +259,20 @@ describe('ready MCP reauthorization', () => {
     fireEvent.click(screen.getByRole('button', prepare));
   }
 
+  it('distinguishes an expired replaceable login from an unavailable ready slot', async () => {
+    getMcpStatus.mockResolvedValue([
+      { ...eligible, reauthorization_login_expired: true },
+      { ...healthy, name: 'unknown-grant', auth: 'oauth' },
+    ]);
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    expect(await screen.findByText('The saved login expired. Sign in again to replace it.')).toBeVisible();
+    expect(screen.getByRole('button', start)).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Sign in again to unknown-grant' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', start));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
   it('explains what preparing the link does; cancellation sends nothing', async () => {
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', start));

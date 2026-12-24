@@ -139,6 +139,15 @@ pub trait OAuthStore: Send + Sync {
         self.native_grant_candidate(server_name, resource).await
     }
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
+    /// Identify an exact legacy row for owner replacement only, regardless of expiry.
+    async fn legacy_replacement_grant(
+        &self,
+        _server_name: &str,
+        _resource: &str,
+    ) -> Result<Option<McpOAuthGrantId>, String> {
+        Ok(None)
+    }
+
     async fn replace_legacy_token(
         &self,
         _predecessor: McpOAuthGrantId,
@@ -348,6 +357,24 @@ impl OAuthStore for MemoryOAuthStore {
         Ok(grant_id)
     }
 
+    async fn legacy_replacement_grant(
+        &self,
+        server_name: &str,
+        resource: &str,
+    ) -> Result<Option<McpOAuthGrantId>, String> {
+        let removals = self.removals.lock().unwrap();
+        let tokens = self.tokens.lock().unwrap();
+        Ok(tokens
+            .get(server_name)
+            .filter(|record| {
+                !removals.contains(server_name)
+                    && record.token.resource == resource
+                    && record.token.gmail_desktop_binding.is_none()
+                    && record.token.refresh_target.is_none()
+            })
+            .map(|record| record.grant_id))
+    }
+
     async fn replace_legacy_token(
         &self,
         predecessor: McpOAuthGrantId,
@@ -387,7 +414,6 @@ impl OAuthStore for MemoryOAuthStore {
             || token.gmail_desktop_binding.is_some()
             || old.token.scopes != expected_scopes
             || expected_scopes.is_empty()
-            || (old.is_expired() && old.token.refresh_token.is_none())
         {
             return Ok(false);
         }

@@ -630,3 +630,5 @@ Managed creation binds new pins to durable source identity and preserves unresol
 Explicit broker acquisition can renew an expired approved grant through the existing OAuth manager using its recorded target; `check` and owner inspection remain passive: [393](393_renew-expired-approved-broker-grants-in-the-oauth-manager.md), qualifying ADR-383 for credential renewal and affecting REQ-MCPB-004–009 and REQ-MCP-012.
 
 Project input custody records an acceptance-time root count and retains unknown legacy captures without guessing: [395](395_capture-project-root-count-at-acceptance.md), affecting REQ-CCR-005B.
+
+Ready owner sign-in can replace an exact expired legacy OAuth predecessor without keeping its bearer installed: [396](396_keep-expired-legacy-native-login-for-owner-replacement.md), extending ADR-388 and affecting REQ-MCP-022.
