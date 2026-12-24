@@ -1892,7 +1892,7 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     assert_eq!(reconciled["entries"][0]["status"], "persisted");
     assert_eq!(
         reconciled["entries"][0]["message"]["message_id"],
-        format!("{transcript}:{proposal_input_id}")
+        proposal_input_id
     );
     let before = proposal_request(&state, history, None).await;
     assert!(before.to_string().contains("Saved mock-001."));

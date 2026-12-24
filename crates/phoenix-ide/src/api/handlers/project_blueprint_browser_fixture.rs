@@ -8434,6 +8434,14 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     );
     // Keep A's registration resident while B commits but fails to bind. B must
     // settle under its own worker claim, and a subsequent C must still run.
+    assert_eq!(
+        followup_state
+            .runtime
+            .private_followup_registered_message(&id)
+            .await
+            .as_deref(),
+        Some(followup.message_id.as_str())
+    );
     let history_after_a =
         serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
     let mut unbound_b = followup.clone();
@@ -8531,6 +8539,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     })
     .await
     .unwrap();
+    reopened_db.pool().close().await;
     drop(reopened_db);
     let mut reopened_db =
         phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())

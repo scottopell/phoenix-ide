@@ -77,6 +77,8 @@ pub(crate) async fn run(
     kick_rx: watch::Receiver<u64>,
     ready_tx: tokio::sync::oneshot::Sender<()>,
 ) {
+    #[cfg(test)]
+    let shutdown = manager.external_effect_shutdown();
     let worker = DirectTurnWorker::new(
         manager.db().workflow_repository(),
         Arc::new(ProductionDirectTurnDispatcher {
@@ -86,7 +88,16 @@ pub(crate) async fn run(
         fresh_process_incarnation(),
     )
     .with_input_discovery(manager);
-    if let Err(error) = worker.run_loop(kick_rx, ready_tx).await {
+    #[cfg(test)]
+    let result = {
+        tokio::select! {
+            result = worker.run_loop(kick_rx, ready_tx) => result,
+            () = shutdown.cancelled() => return,
+        }
+    };
+    #[cfg(not(test))]
+    let result = worker.run_loop(kick_rx, ready_tx).await;
+    if let Err(error) = result {
         match error {
             StartupReconciliationError::Retryable(error) => {
                 tracing::warn!(%error, "direct-turn worker stopped with settlement still owed");
@@ -488,12 +499,11 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
                 return Ok(());
             }
             DirectTurnMaterializationEligibility::StaleAuthority => {
-                return Err(crate::runtime::DatabaseTerminalRecoveryError::Retryable(
-                    format!(
-                        "direct-turn authority for turn {} became stale before dispatch",
-                        candidate.turn_id.0
-                    ),
-                ));
+                tracing::debug!(
+                    turn_id = candidate.turn_id.0,
+                    "direct-turn authority stale before dispatch; skipping"
+                );
+                return Ok(());
             }
         }
         let event = Event::AuthoritativeUserMessage {

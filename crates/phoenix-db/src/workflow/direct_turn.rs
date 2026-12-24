@@ -9118,6 +9118,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_unbound_settlement_fences_reclaimed_and_materialized_turns() {
+        {
+            let repo = repo().await;
+            let (turn_id, workflow_id) = created_turn(&repo, "private-fence", 7).await;
+            sqlx::query("INSERT INTO private_project_followup_turns (turn_id) VALUES (?1)")
+                .bind(i64::try_from(turn_id.0).unwrap())
+                .execute(&repo.pool)
+                .await
+                .unwrap();
+            let now = terminal_commit_timestamp().0;
+            let old = repo
+                .claim_authoritative_turn(&claim_input(workflow_id, turn_id, now))
+                .await
+                .unwrap()
+                .authority
+                .unwrap();
+            let current = repo
+                .claim_authoritative_turn(&claim_input(workflow_id, turn_id, now + 11))
+                .await
+                .unwrap()
+                .authority
+                .unwrap();
+            assert!(matches!(
+                repo.cancel_unbound_private_followup(&CancelUnboundPrivateFollowupInput {
+                    turn_id,
+                    authority: old,
+                })
+                .await
+                .unwrap(),
+                CancelUnboundPrivateFollowupOutcome::StaleAuthority
+            ));
+            assert!(matches!(
+                repo.cancel_unbound_private_followup(&CancelUnboundPrivateFollowupInput {
+                    turn_id,
+                    authority: current,
+                })
+                .await
+                .unwrap(),
+                CancelUnboundPrivateFollowupOutcome::Cancelled
+            ));
+        }
+        let repo = repo().await;
+        let (turn_id, workflow_id) = created_turn(&repo, "private-materialized", 8).await;
+        sqlx::query("INSERT INTO private_project_followup_turns (turn_id) VALUES (?1)")
+            .bind(i64::try_from(turn_id.0).unwrap())
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        let now = terminal_commit_timestamp().0;
+        let authority = repo
+            .claim_authoritative_turn(&claim_input(workflow_id, turn_id, now))
+            .await
+            .unwrap()
+            .authority
+            .unwrap();
+        assert!(matches!(
+            repo.materialize_authoritative_turn(&materialize_input(
+                turn_id,
+                authority.clone(),
+                1,
+                1,
+                "message-conv-a-private-materialized",
+                now,
+            ))
+            .await
+            .established(),
+            Some(MaterializeAuthoritativeTurnOutcome::Materialized(_))
+        ));
+        assert!(matches!(
+            repo.cancel_unbound_private_followup(&CancelUnboundPrivateFollowupInput {
+                turn_id,
+                authority,
+            })
+            .await
+            .unwrap(),
+            CancelUnboundPrivateFollowupOutcome::Materialized
+        ));
+        let turn = repo
+            .load_authoritative_turn(turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(turn.lifecycle, TurnLifecycle::Accepted { .. }));
+    }
+
+    #[tokio::test]
     async fn local_attempt_authority_live_fence_rejects_reclaimed_attempt() {
         let repo = repo().await;
         let (turn_id, workflow_id) = created_turn(&repo, "live-fence", 7).await;

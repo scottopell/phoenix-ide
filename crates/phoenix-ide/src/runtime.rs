@@ -5094,7 +5094,12 @@ impl RuntimeManager {
                 "direct_turn_worker",
                 crate::runtime::direct_turn_worker::run(manager, rx, ready_tx),
             ));
-            match task.await {
+            let outcome = task.await;
+            #[cfg(test)]
+            if supervisor.external_effect_shutdown().is_cancelled() {
+                return;
+            }
+            match outcome {
                 Ok(()) => {
                     tracing::error!("direct-turn authority worker exited unexpectedly");
                     supervisor.signal_fatal_local_authority("direct_turn_worker_exit");
@@ -6607,6 +6612,18 @@ impl RuntimeManager {
             .lock()
             .await
             .insert(conversation_id.to_owned());
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn private_followup_registered_message(
+        &self,
+        conversation_id: &str,
+    ) -> Option<String> {
+        self.private_followup_dispatch
+            .lock()
+            .await
+            .get(conversation_id)
+            .map(|registration| registration.message_id.clone())
     }
 
     #[cfg(unix)]
