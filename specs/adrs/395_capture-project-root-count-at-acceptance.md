@@ -1,4 +1,4 @@
-# ADR-394: Capture Project root count at acceptance
+# ADR-395: Capture Project root count at acceptance
 
 - **Status:** Accepted
 - **Date:** 2026-12-24

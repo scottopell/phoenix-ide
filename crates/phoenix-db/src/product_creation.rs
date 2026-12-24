@@ -983,6 +983,8 @@ pub(crate) struct ParentFirstTestPause {
 
 #[cfg(feature = "test-support")]
 impl Database {
+    /// # Panics
+    /// Panics if another parent-first qualification pause is already installed or its mutex is poisoned.
     pub fn qualification_pause_parent_first(
         &self,
         request_id: &str,

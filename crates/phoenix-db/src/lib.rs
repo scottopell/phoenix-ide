@@ -7445,7 +7445,12 @@ impl Database {
         resource_identity: &str,
         now: DateTime<Utc>,
     ) -> DbResult<CreationCasOutcome> {
-        let mut tx = self.pool.begin().await?;
+        let (mut tx, conflicts) =
+            product_creation::input_custody::reservation_preflight(&self.pool, |reservations| {
+                reservations
+                    .parent_first_target_conflicts("", std::path::Path::new(resource_identity))
+            })
+            .await?;
         let authoritative: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM conversation_creation_jobs
              WHERE id = ?1 AND status = 'claimed' AND generation = ?2
@@ -7461,6 +7466,11 @@ impl Database {
         if authoritative.is_none() {
             tx.rollback().await?;
             return Ok(CreationCasOutcome::ClaimLost);
+        }
+        if conflicts.map_err(DbError::Serialization)? {
+            return Err(DbError::Serialization(
+                "legacy reservation conflicts with parent-first custody".into(),
+            ));
         }
         sqlx::query(
             "INSERT INTO conversation_creation_resource_reservations (

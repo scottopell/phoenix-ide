@@ -5367,11 +5367,11 @@ async fn project_blueprint_real_browser() {
         .is_empty());
     sqlx::query("UPDATE product_creation_project_roots SET checkout_identity = ?2 WHERE request_id = ?1 AND ordinal = 0")
         .bind(request_id).bind(&identities.0).execute(db.pool()).await.unwrap();
-    sqlx::query(&root_update_trigger.replacen(
+    sqlx::query(sqlx::AssertSqlSafe(root_update_trigger.replacen(
         "CREATE TRIGGER ",
         "CREATE TRIGGER IF NOT EXISTS ",
         1,
-    ))
+    )))
     .execute(db.pool())
     .await
     .unwrap();
@@ -5719,11 +5719,11 @@ async fn project_blueprint_real_browser() {
     assert!(!composed.exists());
     sqlx::query("UPDATE product_creation_project_roots SET directory_identity=?2 WHERE request_id=?1 AND ordinal=1")
         .bind(request_id).bind(&shared_identity).execute(db.pool()).await.unwrap();
-    sqlx::query(&root_update_trigger.replacen(
+    sqlx::query(sqlx::AssertSqlSafe(root_update_trigger.replacen(
         "CREATE TRIGGER ",
         "CREATE TRIGGER IF NOT EXISTS ",
         1,
-    ))
+    )))
     .execute(db.pool())
     .await
     .unwrap();
@@ -6991,6 +6991,222 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     )
     .await
     .unwrap();
+    // Exercise both admission orders through the public creation writers.
+    let legacy_id = uuid::Uuid::new_v4().to_string();
+    let legacy_conversation = uuid::Uuid::new_v4().to_string();
+    let legacy_message = uuid::Uuid::new_v4().to_string();
+    db.create_conversation(
+        &legacy_conversation,
+        &legacy_conversation,
+        root.to_str().unwrap(),
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    db.insert_conversation_creation_job(&phoenix_db::InsertConversationCreationJob {
+        id: legacy_id.clone(),
+        conversation_id: legacy_conversation.clone(),
+        message_id: Some(legacy_message.clone()),
+        intent: phoenix_core::domain::db_schema::ConversationCreationIntent {
+            access_plan: None,
+            cwd: root.to_str().unwrap().into(),
+            model: None,
+            effort: None,
+            text: "custody test".into(),
+            expansion_preflighted: false,
+            llm_text: None,
+            skill_invocation: None,
+            message_id: legacy_message,
+            images: Vec::new(),
+            files: Vec::new(),
+            mode: None,
+            base_branch: None,
+            checkout_ref: None,
+            seed_parent_id: None,
+            seed_label: None,
+            approved_task: None,
+        },
+    })
+    .await
+    .unwrap();
+    let phoenix_db::CreationClaimOutcome::Claimed(legacy_job) = db
+        .claim_next_conversation_creation_job(
+            &phoenix_core::domain::creation_protocol::CreationWorkerId("legacy-worker".into()),
+            &phoenix_core::domain::creation_protocol::CreationClaimToken("legacy-token".into()),
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("legacy claim")
+    };
+    let phoenix_core::domain::creation_protocol::CreationStatus::Claimed(legacy_claim) =
+        legacy_job.protocol.status
+    else {
+        panic!("legacy claimed status")
+    };
+    for legacy_first in [true, false] {
+        let id = uuid::Uuid::new_v4().to_string();
+        accept_member(
+            State(state.clone()),
+            Path(project.clone()),
+            Json(MemberInput {
+                request_id: id.clone(),
+                workspace:
+                    phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+                objective: None,
+            }),
+        )
+        .await
+        .unwrap();
+        db.qualification_enable_worker_project(&id);
+        let job = db
+            .claim_next_product_creation(
+                "custody-worker",
+                "custody-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.job.request_id, id);
+        let target = parent.join(job.job.product_conversation_id.as_str());
+        let nested = target.join("nested");
+        if legacy_first {
+            assert!(matches!(
+                db.reserve_conversation_creation_resource(
+                    "legacy-before",
+                    &legacy_id,
+                    &legacy_claim,
+                    source.to_str().unwrap(),
+                    nested.to_str().unwrap(),
+                    phoenix_time::utc_now()
+                )
+                .await
+                .unwrap(),
+                phoenix_db::CreationCasOutcome::Applied
+            ));
+            let error = db
+                .prepare_parent_first_project_directory(&id, &job.claim)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, phoenix_db::DbError::Serialization(ref message) if message.contains("destination conflicts with existing custody"))
+            );
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM project_parent_first_preparations WHERE request_id=?1",
+            )
+            .bind(&id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(count, 0);
+            assert!(!target.exists());
+        } else {
+            db.prepare_parent_first_project_directory(&id, &job.claim)
+                .await
+                .unwrap();
+            for (reservation, path) in [
+                ("legacy-after-same", target.clone()),
+                ("legacy-after-nested", nested),
+                ("legacy-after-ancestor", parent.clone()),
+            ] {
+                let err = db
+                    .reserve_conversation_creation_resource(
+                        reservation,
+                        &legacy_id,
+                        &legacy_claim,
+                        source.to_str().unwrap(),
+                        path.to_str().unwrap(),
+                        phoenix_time::utc_now(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, phoenix_db::DbError::Serialization(ref message) if message.contains("parent-first custody"))
+                );
+            }
+            let disjoint = parent.join("legacy-disjoint");
+            assert!(matches!(
+                db.reserve_conversation_creation_resource(
+                    "legacy-disjoint",
+                    &legacy_id,
+                    &legacy_claim,
+                    source.to_str().unwrap(),
+                    disjoint.to_str().unwrap(),
+                    phoenix_time::utc_now()
+                )
+                .await
+                .unwrap(),
+                phoenix_db::CreationCasOutcome::Applied
+            ));
+        }
+        let now = phoenix_time::utc_now();
+        assert!(db.cancel_product_creation(&id, now).await.unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "custody-cleanup",
+                "custody-cleanup-token",
+                now,
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.job.request_id, id);
+        if legacy_first {
+            assert!(db
+                .finish_product_creation_cleanup(&cleanup, now)
+                .await
+                .unwrap());
+        } else {
+            crate::runtime::creation_worker::qualify_reconcile_product_creation_cleanup(
+                &state.runtime,
+                &cleanup,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                db.get_product_creation_job(&id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "cleanup_ambiguous"
+            );
+        }
+    }
+    let now = phoenix_time::utc_now();
+    db.cancel_conversation_creation(&legacy_conversation, now)
+        .await
+        .unwrap();
+    let legacy_cleanup = db
+        .claim_next_conversation_creation_cleanup(
+            "legacy-cleanup",
+            "legacy-cleanup-token",
+            now,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_cleanup.job_id, legacy_id);
+    for reservation in ["legacy-before", "legacy-disjoint"] {
+        assert!(matches!(
+            db.release_creation_resource(&legacy_cleanup, reservation, now)
+                .await
+                .unwrap(),
+            phoenix_db::CreationCasOutcome::Applied
+        ));
+    }
+    db.finish_conversation_creation_cleanup(&legacy_cleanup, now)
+        .await
+        .unwrap();
+
     for point in [
         phoenix_db::ParentFirstTestPoint::BeforeDirectoryAdmission,
         phoenix_db::ParentFirstTestPoint::AfterDirectoryAdmission,
@@ -7031,7 +7247,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
                 .prepare_parent_first_project_directory(&worker_request, &worker_claim)
                 .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(30), reached)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), reached)
             .await
             .unwrap()
             .unwrap();
@@ -7161,7 +7377,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
                 .prepare_parent_first_shared_link(&worker_request, &worker_claim)
                 .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(30), reached)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), reached)
             .await
             .unwrap()
             .unwrap();
