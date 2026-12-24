@@ -28,6 +28,7 @@ Stale tool-result clearing takes its high-water mark from the lower of the model
 
 - **Positive:** operators can bound large-window conversations; the threshold calculation has one implementation shared by the state machine, executor and model metadata.
 - **Negative:** a change needs a Phoenix restart, and a sub-agent on a large-window model can still use 90% of it.
+- **Negative:** lowering the limit also applies to a generated handoff whose successor is not yet reserved. One that is now too large must be shortened, edited, or continued on another model. An opening already accepted for a reserved successor is exempt because it can no longer be edited.
 - **Neutral:** without a `[compaction]` table, compaction behavior is unchanged.
 
 ## References
