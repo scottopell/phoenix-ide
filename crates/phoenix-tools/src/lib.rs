@@ -1020,6 +1020,13 @@ impl ExploreToolPolicy {
 
 impl ToolRegistry {
     #[must_use]
+    pub fn private_project_patch() -> Self {
+        Self {
+            tools: vec![Arc::new(PatchTool::unrestricted())],
+        }
+    }
+
+    #[must_use]
     pub fn explore(
         tasks_dir_name: &str,
         agents: Vec<phoenix_agents::AgentDefinition>,

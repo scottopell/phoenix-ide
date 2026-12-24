@@ -494,11 +494,13 @@ pub(crate) struct PrivateFollowupAdmission {
 }
 
 #[cfg(unix)]
+#[derive(Clone)]
 struct PrivateFollowupDispatch {
     request_id: String,
     message_id: String,
     identity: Arc<()>,
     turn_id: u64,
+    dispatched: bool,
 }
 
 type RuntimeMaterializationResult = Result<ConversationHandle, String>;
@@ -6418,6 +6420,39 @@ impl RuntimeManager {
         Ok(())
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) async fn probe_private_followup_tool(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        turn_id: Option<u64>,
+    ) -> bool {
+        use crate::runtime::traits::ToolExecutor;
+        let handle = self.runtimes.read().await.get(conversation_id).cloned();
+        let Some(handle) = handle else {
+            return false;
+        };
+        let registration = self
+            .private_followup_dispatch
+            .lock()
+            .await
+            .get(conversation_id)
+            .cloned();
+        let Some(registration) = registration else {
+            return false;
+        };
+        if !Arc::ptr_eq(&handle.identity, &registration.identity) {
+            return false;
+        }
+        let executor = ToolRegistryExecutor::private_project(
+            self,
+            conversation_id.to_owned(),
+            handle.identity,
+            Arc::from([]),
+        );
+        let _ = executor.definitions().await;
+        executor.private_project_probe(turn_id, None).await
+    }
+
     #[cfg(unix)]
     async fn require_private_followup_turn(
         &self,
@@ -6458,7 +6493,10 @@ impl RuntimeManager {
         self.require_private_followup_turn(conversation_id, turn_id, &admission.message_id)
             .await?;
         let mut registrations = self.private_followup_dispatch.lock().await;
-        if registrations.contains_key(conversation_id) {
+        if registrations
+            .get(conversation_id)
+            .is_some_and(|existing| existing.turn_id == turn_id)
+        {
             return Err("private Project follow-up already registered".into());
         }
         registrations.insert(
@@ -6468,6 +6506,7 @@ impl RuntimeManager {
                 message_id: admission.message_id.clone(),
                 identity: admission.handle.identity.clone(),
                 turn_id,
+                dispatched: false,
             },
         );
         Ok(())
@@ -6482,6 +6521,9 @@ impl RuntimeManager {
         let mut registrations = self.private_followup_dispatch.lock().await;
         let registration = registrations.get(conversation_id)?;
         let result = async {
+            if registration.dispatched {
+                return Err("private Project follow-up already dispatched".into());
+            }
             let Event::AuthoritativeUserMessage { authority, payload } = event else {
                 return Err("private Project follow-up requires an authoritative turn".into());
             };
@@ -6528,7 +6570,10 @@ impl RuntimeManager {
         }
         .await;
         if result.is_ok() {
-            registrations.remove(conversation_id);
+            registrations
+                .get_mut(conversation_id)
+                .expect("registration held under lock")
+                .dispatched = true;
         }
         Some(result)
     }
@@ -7722,8 +7767,21 @@ impl RuntimeManager {
         };
         let agent_catalog: Arc<[phoenix_agents::AgentDefinition]> =
             Arc::from(agent_config.agents.clone());
+        let identity = Arc::new(());
         let tool_executor = if private_project_request.is_some() {
-            ToolRegistryExecutor::no_tools()
+            #[cfg(unix)]
+            {
+                ToolRegistryExecutor::private_project(
+                    self,
+                    conversation_id.to_owned(),
+                    identity.clone(),
+                    agent_catalog.clone(),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                ToolRegistryExecutor::no_tools()
+            }
         } else if let Some(named) = named {
             ToolRegistryExecutor::named_coordinator(
                 self.db.clone(),
@@ -8219,7 +8277,6 @@ impl RuntimeManager {
         let turn_trigger = runtime.turn_trigger_slot();
         // Unique token for this runtime instance. Cleanup guards against
         // removing a replacement entry created after eviction.
-        let identity = Arc::new(());
         let cleanup_identity = identity.clone();
         let (private_project_gate, private_project_gate_rx) = if private_project_request.is_some() {
             let (tx, rx) = oneshot::channel();

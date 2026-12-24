@@ -194,7 +194,11 @@ impl FixtureEdit {
 }
 
 #[cfg(unix)]
-struct ProjectEditLlm(std::sync::atomic::AtomicUsize, FixtureEdit);
+struct ProjectEditLlm(
+    std::sync::atomic::AtomicUsize,
+    FixtureEdit,
+    std::sync::OnceLock<(std::sync::Weak<crate::runtime::RuntimeManager>, String)>,
+);
 
 #[cfg(unix)]
 #[async_trait::async_trait]
@@ -211,6 +215,28 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Text { text } if text == self.1.text()))
         }));
+        if let Some((manager, conversation_id)) = self.2.get() {
+            let manager = manager.upgrade().expect("private runtime manager");
+            assert!(
+                manager
+                    .probe_private_followup_tool(conversation_id, None)
+                    .await
+            );
+            assert!(
+                !manager
+                    .probe_private_followup_tool(conversation_id, Some(u64::MAX))
+                    .await
+            );
+            assert_eq!(
+                request
+                    .tool_availability
+                    .callable_names()
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["patch"]
+            );
+        }
         let round = self.0.fetch_add(1, Ordering::SeqCst);
         let (content, end_turn) = match round {
             0 => (
@@ -1723,8 +1749,11 @@ async fn edit_published_member_owned(
         .published_conversation_id
         .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "member not published"))?;
     phase_marker.store(1, std::sync::atomic::Ordering::SeqCst);
-    let provider =
-        std::sync::Arc::new(ProjectEditLlm(std::sync::atomic::AtomicUsize::new(0), edit));
+    let provider = std::sync::Arc::new(ProjectEditLlm(
+        std::sync::atomic::AtomicUsize::new(0),
+        edit,
+        std::sync::OnceLock::new(),
+    ));
     let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         state.db.clone(),
         provider.clone(),
@@ -8076,11 +8105,19 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     let edit_provider = std::sync::Arc::new(ProjectEditLlm(
         std::sync::atomic::AtomicUsize::new(0),
         FixtureEdit::Managed,
+        std::sync::OnceLock::new(),
     ));
     let followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),
         edit_provider.clone(),
     );
+    assert!(edit_provider
+        .2
+        .set((
+            std::sync::Arc::downgrade(&followup_state.runtime),
+            id.clone()
+        ))
+        .is_ok());
     followup_state
         .runtime
         .start_direct_turn_worker()
@@ -8157,6 +8194,12 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .verify_published_project_workspace_for_qualification(&request)
         .await
         .unwrap();
+    assert!(
+        !followup_state
+            .runtime
+            .probe_private_followup_tool(&id, Some(u64::MAX))
+            .await
+    );
     let outcome = followup_service
         .send_private_project_followup(followup.clone(), &request)
         .await
@@ -8181,6 +8224,18 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             tokio::task::yield_now().await;
         }
     }).await.expect("private follow-up did not complete");
+    assert!(
+        !followup_state
+            .runtime
+            .probe_private_followup_tool(&id, Some(u64::MAX))
+            .await
+    );
+    assert!(
+        !followup_state
+            .runtime
+            .probe_private_followup_tool(&id, None)
+            .await
+    );
     assert_eq!(edit_provider.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(
         std::fs::read_to_string(checkout.join("keep")).unwrap(),
