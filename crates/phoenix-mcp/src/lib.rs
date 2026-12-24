@@ -11039,7 +11039,6 @@ for line in sys.stdin:
         manager.shutdown().await;
     }
 
-    #[derive(Default)]
     fn standard_pin(id: McpOAuthGrantId) -> NativeGrantPin {
         NativeGrantPin {
             id,
@@ -11047,6 +11046,7 @@ for line in sys.stdin:
         }
     }
 
+    #[derive(Default)]
     struct PinnedRecoveryStore {
         inner: oauth::MemoryOAuthStore,
         reads_until_failure: std::sync::atomic::AtomicUsize,

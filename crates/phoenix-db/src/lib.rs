@@ -20944,6 +20944,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "eligibility and rotation of one migrated grant"
+    )]
     async fn gmail_desktop_binding_persists_but_excludes_broker_and_native_candidates() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("gmail-desktop.db");

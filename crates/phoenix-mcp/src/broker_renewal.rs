@@ -825,7 +825,7 @@ impl McpClientManager {
                 binding.handle.incarnation,
                 binding.epoch,
                 NativeSlotPurpose::Dispatch,
-                NativeGrantAudience::Named,
+                super::NativeGrantAudience::Named,
             )
             .await
             .map_err(|_| Unavailable)?
