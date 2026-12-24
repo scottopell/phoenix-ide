@@ -667,9 +667,8 @@ impl WorkflowRepository {
             .await?;
         }
         match admission {
-            TurnAdmission::EmberLiveness { .. } => {}
-            TurnAdmission::PrivateProject(_) => {}
-            _ => {
+            TurnAdmission::EmberLiveness { .. } | TurnAdmission::PrivateProject(_) => {}
+            TurnAdmission::Ordinary | TurnAdmission::Federated(_) => {
                 crate::require_ordinary_project_chat_admission_tx(
                     &mut tx.tx,
                     &input.conversation().0,
