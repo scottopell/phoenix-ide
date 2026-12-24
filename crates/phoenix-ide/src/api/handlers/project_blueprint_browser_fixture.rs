@@ -7599,6 +7599,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
                 home: root.clone(),
                 swap_workspace_before_git: false,
                 pause_before_git: None,
+                pause_effect: None,
             },
         );
         crate::runtime::creation_worker::stage_private_worker_project(&state.runtime, &race)
@@ -7836,6 +7837,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             home: root.clone(),
             swap_workspace_before_git: false,
             pause_before_git: None,
+            pause_effect: None,
         },
     );
     state.runtime.start_creation_worker().await.unwrap();
@@ -8194,7 +8196,16 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         expected_cwd
     );
     let mut previous_swap_request: Option<String> = None;
-    for (swap, cancel) in [(true, false), (false, false), (false, true)] {
+    let mut revoked_requests = Vec::new();
+    for (swap, cancel, phase) in [
+        (true, false, "registration"),
+        (false, false, "registration"),
+        (false, true, "checkout-directory"),
+        (false, true, "registration"),
+        (false, true, "private-directory"),
+        (false, true, "populate"),
+        (false, true, "marker"),
+    ] {
         let db = reopened_db.clone();
         let state = reopened_state.clone();
         let swapped_request = uuid::Uuid::new_v4().to_string();
@@ -8227,7 +8238,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             let prior: (String, String, i64) = sqlx::query_as(
                 "SELECT j.cwd, j.status, p.expected_root_count FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id = j.request_id WHERE j.request_id = ?1",
             ).bind(previous).fetch_one(db.pool()).await.unwrap();
-            assert_eq!(prior.1, "claimed");
+            assert!(matches!(prior.1.as_str(), "claimed" | "cancelling"));
             assert_eq!(prior.2, 2);
             assert_eq!(prior.0, project);
             assert!(!std::path::Path::new(&prior.0).is_absolute());
@@ -8248,7 +8259,8 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
                 delivery_wake: None,
                 home: root.clone(),
                 swap_workspace_before_git: swap,
-                pause_before_git: Some((started_tx, resume_rx)),
+                pause_before_git: None,
+                pause_effect: Some((phase, started_tx, resume_rx)),
             },
         );
         let staging =
@@ -8305,10 +8317,19 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             );
             assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 1);
         } else {
+            let checkout = replacement.join("0-managed");
+            assert_eq!(checkout.exists(), phase != "checkout-directory");
             assert_eq!(
-                std::fs::read_to_string(replacement.join("0-managed/keep")).unwrap(),
-                "git-content"
+                checkout.join(".git").exists(),
+                matches!(phase, "private-directory" | "populate" | "marker")
             );
+            assert_eq!(checkout.join("keep").exists(), phase == "marker");
+            if phase == "marker" {
+                let dot_git = std::fs::read_to_string(checkout.join(".git")).unwrap();
+                let git_dir =
+                    std::path::PathBuf::from(dot_git.trim().strip_prefix("gitdir: ").unwrap());
+                assert!(!git_dir.join("phoenix-product-creation-owner").exists());
+            }
         }
         let swapped_job = db
             .get_product_creation_job(&swapped_request)
@@ -8340,12 +8361,41 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .await
         .unwrap();
         assert_eq!(unresolved, 1);
+        revoked_requests.push(swapped_request.clone());
         previous_swap_request = Some(swapped_request);
         *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
             .lock()
             .unwrap() = None;
     }
     drop(reopened_state);
+    reopened_db.pool().close().await;
     drop(reopened_db);
+    let cold =
+        phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+    for request in revoked_requests {
+        let retained: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id = ?1",
+        )
+        .bind(&request)
+        .fetch_one(cold.pool())
+        .await
+        .unwrap();
+        assert_eq!(retained, 1);
+        let roots: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_creation_project_roots WHERE request_id = ?1",
+        )
+        .bind(&request)
+        .fetch_one(cold.pool())
+        .await
+        .unwrap();
+        assert_eq!(roots, 2);
+        let settled: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?1")
+            .bind(&request).fetch_one(cold.pool()).await.unwrap();
+        assert_eq!(settled, 0);
+    }
+    cold.pool().close().await;
+    drop(cold);
     temp.safe_to_remove = true;
 }

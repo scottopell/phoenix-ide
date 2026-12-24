@@ -3727,6 +3727,31 @@ impl Database {
         Ok(result.rows_affected() == 1)
     }
 
+    pub async fn project_creation_effect_is_live(
+        &self,
+        request_id: &str,
+        ordinal: i64,
+        claim: &ProductCreationClaim,
+        effect_token: &str,
+    ) -> DbResult<bool> {
+        let live: i64 = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a
+             JOIN product_creation_project_root_starts s ON s.reservation_id = a.reservation_id
+             JOIN product_creation_resource_reservations r ON r.id = a.reservation_id
+             JOIN product_creation_jobs j ON j.request_id = a.request_id
+             WHERE s.request_id = ?1 AND s.ordinal = ?2 AND a.request_id = ?1
+               AND a.generation = ?3 AND a.worker_id = ?4 AND a.claim_token = ?5 AND a.effect_token = ?6
+               AND r.request_id = ?1 AND r.generation = ?3 AND r.status = 'reserved'
+               AND r.ownership_token IS NULL AND r.resource_identity = a.resource_identity
+               AND j.status = 'claimed' AND j.claim_generation = ?3 AND j.claim_worker_id = ?4
+               AND j.claim_token = ?5 AND j.claim_lease_until_unix_micros > ?7)",
+        )
+        .bind(request_id).bind(ordinal).bind(claim.generation).bind(&claim.worker_id)
+        .bind(&claim.token).bind(effect_token).bind(self.product_creation_fence_now())
+        .fetch_one(&self.pool).await?;
+        Ok(live != 0)
+    }
+
     /// Records a verified physical effect and releases its matching admission atomically.
     /// The caller must own the completed effect and have verified the physical witnesses;
     /// Record a verified effect only after the owner observes completion.

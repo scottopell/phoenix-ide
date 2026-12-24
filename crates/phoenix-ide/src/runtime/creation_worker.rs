@@ -13,6 +13,11 @@ pub(crate) struct PrivateWorkerQualification {
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
+    pub pause_effect: Option<(
+        &'static str,
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
 }
 
 #[cfg(all(test, unix))]
@@ -2192,7 +2197,7 @@ fn run_owned_project_checkout(
     child: &std::fs::File,
     source_git_dir: &Path,
     pin: &str,
-    before_spawn: impl FnOnce(),
+    before_spawn: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -2212,7 +2217,7 @@ fn run_owned_project_checkout(
             }
         });
     }
-    before_spawn();
+    before_spawn()?;
     crate::git_ops::run_project_git_command_bounded(
         command,
         &["worktree", "add"],
@@ -2227,6 +2232,7 @@ fn populate_owned_project_checkout(
     git_dir: &Path,
     source_objects: &Path,
     pin: &str,
+    authorize: &mut impl FnMut(&str) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -2237,11 +2243,13 @@ fn populate_owned_project_checkout(
         return Err("object directory cannot be safely used as a Git alternate".into());
     }
     let private = git_dir.join("phoenix-populate.git");
+    authorize("private-directory")?;
     std::fs::create_dir(&private)
         .map_err(|error| format!("cannot create private Git context: {error}"))?;
     let mut init = crate::git_ops::project_git_command();
     init.args(["init", "--bare", "--template=/dev/null"])
         .arg(&private);
+    authorize("private-init")?;
     crate::git_ops::run_project_git_command_bounded(
         init,
         &["init", "--bare"],
@@ -2269,6 +2277,7 @@ fn populate_owned_project_checkout(
             }
         });
     }
+    authorize("populate")?;
     crate::git_ops::run_project_git_command_bounded(
         command,
         &["read-tree"],
@@ -2318,6 +2327,7 @@ fn owned_checkout_substitution_does_not_write_foreign_directory() {
     run_owned_project_checkout(&child, &source.join(".git"), "HEAD", || {
         std::fs::rename(&checkout, &displaced).unwrap();
         std::fs::create_dir(&checkout).unwrap();
+        Ok(())
     })
     .unwrap();
     assert!(displaced.join(".git").is_file());
@@ -2368,6 +2378,7 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
                 )
                 .unwrap();
             },
+            |_| Ok(()),
         )
         .unwrap();
         assert!(!root.join("filter-ran").exists());
@@ -2546,6 +2557,7 @@ fn create_owned_project_checkout(
     expected_parent: &str,
     expected: &crate::project_root_observation::CheckoutIdentity,
     before_git: impl FnOnce(&Path),
+    mut authorize: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<(String, String, String), String> {
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -2570,6 +2582,7 @@ fn create_owned_project_checkout(
         Ok(())
     };
     verify_parent()?;
+    authorize("checkout-directory")?;
     if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c"0-managed".as_ptr(), 0o700) } != 0 {
         return Err(format!(
             "cannot exclusively create checkout: {}",
@@ -2608,7 +2621,10 @@ fn create_owned_project_checkout(
         Duration::from_secs(30),
     )?;
     verify_child()?;
-    run_owned_project_checkout(&child, &source_git_dir, pin, || before_git(parent))?;
+    run_owned_project_checkout(&child, &source_git_dir, pin, || {
+        before_git(parent);
+        authorize("registration")
+    })?;
     verify_child()?;
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
     let git_dir = isolated_git_path_output(
@@ -2630,7 +2646,13 @@ fn create_owned_project_checkout(
     if phoenix_core::git::observe_linked_worktree_fingerprint(destination).is_none() {
         return Err("linked checkout registration missing".into());
     }
-    populate_owned_project_checkout(&child, &git_dir, &common_dir.join("objects"), pin)?;
+    populate_owned_project_checkout(
+        &child,
+        &git_dir,
+        &common_dir.join("objects"),
+        pin,
+        &mut authorize,
+    )?;
     verify_child()?;
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
     let identity = crate::project_root_observation::checkout_identity(destination)?;
@@ -2644,6 +2666,7 @@ fn create_owned_project_checkout(
         &["rev-parse", "--absolute-git-dir"],
         Duration::from_secs(30),
     )?;
+    authorize("marker")?;
     let mut marker = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2669,6 +2692,7 @@ fn create_owned_project_checkout(
 struct ProjectStageHooks {
     workspace_parent: Option<PathBuf>,
     before_git: Box<dyn FnOnce(&Path) + Send>,
+    before_effect: Box<dyn FnMut(&str) + Send>,
     after_settle: Box<dyn FnOnce() -> bool + Send>,
 }
 
@@ -2680,6 +2704,7 @@ fn project_stage_hooks(request: &str) -> ProjectStageHooks {
         if let Some(config) = guard.as_mut().filter(|config| config.request_id == request) {
             let swap = config.swap_workspace_before_git;
             let pause = config.pause_before_git.take();
+            let mut effect_pause = config.pause_effect.take();
             let request_id = request.to_owned();
             return ProjectStageHooks {
                 workspace_parent: Some(config.composition_parent.clone()),
@@ -2693,6 +2718,16 @@ fn project_stage_hooks(request: &str) -> ProjectStageHooks {
                         std::fs::rename(parent, displaced).unwrap();
                         std::fs::create_dir(parent).unwrap();
                         std::fs::write(parent.join("foreign-sentinel"), "foreign").unwrap();
+                    }
+                }),
+                before_effect: Box::new(move |phase| {
+                    if effect_pause
+                        .as_ref()
+                        .is_some_and(|(target, _, _)| *target == phase)
+                    {
+                        let (_, started, resume) = effect_pause.take().unwrap();
+                        let _ = started.send(());
+                        let _ = resume.recv_timeout(Duration::from_secs(120));
                     }
                 }),
                 after_settle: Box::new(move || {
@@ -2716,6 +2751,7 @@ fn project_stage_hooks(request: &str) -> ProjectStageHooks {
     ProjectStageHooks {
         workspace_parent: None,
         before_git: Box::new(|_| {}),
+        before_effect: Box::new(|_| {}),
         after_settle: Box::new(|| false),
     }
 }
@@ -2789,6 +2825,7 @@ async fn stage_parent_first_project(
     }
     let ProjectStageHooks {
         before_git,
+        mut before_effect,
         after_settle,
         ..
     } = hooks;
@@ -2820,6 +2857,11 @@ async fn stage_parent_first_project(
         let destination = PathBuf::from(&checkout);
         let pin = oid.clone();
         let token = owner.clone();
+        let fence_db = db.clone();
+        let fence_request = request.clone();
+        let fence_claim = claimed.claim.clone();
+        let fence_effect = effect.clone();
+        let runtime = tokio::runtime::Handle::current();
         let evidence = tokio::task::spawn_blocking(move || {
             create_owned_project_checkout(
                 &source,
@@ -2829,6 +2871,22 @@ async fn stage_parent_first_project(
                 &expected_parent,
                 &expected,
                 before_git,
+                |phase| {
+                    before_effect(phase);
+                    let live = runtime
+                        .block_on(fence_db.project_creation_effect_is_live(
+                            &fence_request,
+                            0,
+                            &fence_claim,
+                            &fence_effect,
+                        ))
+                        .map_err(|error| error.to_string())?;
+                    if live {
+                        Ok(())
+                    } else {
+                        Err(format!("Project checkout authority lost before {phase}"))
+                    }
+                },
             )
         })
         .await

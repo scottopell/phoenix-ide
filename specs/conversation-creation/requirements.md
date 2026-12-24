@@ -305,6 +305,10 @@ AND deterministic staging paths SHALL be Phoenix-private resources whose Phoenix
 AND cleanup ownership checks SHALL protect against stale Phoenix operations and observed identity mismatch, while hostile same-user filesystem mutation outside Phoenix writers is not part of the automatic-cleanup threat model
 AND SHALL enter an explicit non-destructive ambiguous cleanup outcome when ownership, equivalence, or safety cannot be proven exactly
 
+WHEN a private Project checkout comprises distinct filesystem or Git mutations separated by blocking work
+THE SYSTEM SHALL require the same live claim and durable effect admission before starting each new mutation
+AND SHALL retain unresolved effect custody when completion is uncertain
+
 ADR-043 records the private staging namespace and automatic-cleanup threat boundary for this requirement.
 
 WHEN cancellation or deletion reconciles an owned managed worktree
