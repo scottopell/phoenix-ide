@@ -466,7 +466,11 @@ async fn ordinary_call(
 }
 
 async fn run_callback(app: &Router, path: &str) -> Response {
-    send(app, Request::get(path).body(Body::empty()).unwrap()).await
+    send(
+        app,
+        browser_request("GET", path).body(Body::empty()).unwrap(),
+    )
+    .await
 }
 
 fn write_slot(home: &Path, endpoint: &str, explicit_oauth: bool) {
@@ -877,7 +881,13 @@ async fn journey(home: &Path, interrupt: bool) {
         );
     }
     provider.release_candidate.notify_one();
-    assert_eq!(inflight.await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let stale = inflight.await.unwrap();
+    assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(stale.headers()[header::CACHE_CONTROL], "no-store");
+    let body = to_bytes(stale.into_body(), 64 * 1024).await.unwrap();
+    assert!(!std::str::from_utf8(&body)
+        .unwrap()
+        .contains("/api/mcp/oauth/receipt/"));
     assert!(saved_grant(&db).await == old_row);
     assert_eq!(
         ordinary_call(&provider, &manager, predecessor_bearer).await,
@@ -980,9 +990,11 @@ async fn journey(home: &Path, interrupt: bool) {
         if decision == "shared_session" {
             assert_eq!(provider.deletions.load(Ordering::Relaxed), deletions);
         }
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
         if decision == "token_rejected" {
-            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-            let body = std::str::from_utf8(&bytes).unwrap();
             assert!(body.contains("HTTP 4xx): invalid_grant"));
             assert!(!body.contains(PRIVATE_TOKEN_ERROR));
         }
@@ -991,6 +1003,18 @@ async fn journey(home: &Path, interrupt: bool) {
             assert_eq!(provider.posts.load(Ordering::Relaxed), previous_posts);
         }
         if status == StatusCode::OK {
+            let saved = saved_grant(&db).await.grant_id.to_string();
+            assert!(!body.contains(&saved));
+            let (_, link) = body.split_once("href=\"/api/mcp/oauth/receipt/").unwrap();
+            let (selector, _) = link.split_once('"').unwrap();
+            let receipt_path = format!("/api/mcp/oauth/receipt/{selector}");
+            let receipt = settings(&app, &cookie, "GET", &receipt_path).await;
+            assert_eq!(receipt.status(), StatusCode::OK);
+            assert_eq!(receipt.headers()[header::CACHE_CONTROL], "no-store");
+            let body = to_bytes(receipt.into_body(), 64 * 1024).await.unwrap();
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains(&format!("Saved OAuth grant ID: {saved}")));
             assert_eq!(
                 run_callback(&app, callback).await.status(),
                 StatusCode::BAD_REQUEST
