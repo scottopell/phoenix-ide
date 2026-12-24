@@ -515,6 +515,25 @@ async fn check_passwordless_review_origin(mut state: AppState, receipt_path: &st
     }
 }
 
+fn owner_review_request(
+    path: &str,
+    peer: Option<&str>,
+    session: Option<&str>,
+    fetch_site: Option<&str>,
+) -> axum::http::request::Builder {
+    let mut request = axum::http::Request::get(path).header(header::HOST, "localhost:32100");
+    if let Some(peer) = peer {
+        request = request.extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    }
+    if let Some(session) = session {
+        request = request.header(header::COOKIE, session);
+    }
+    if let Some(fetch_site) = fetch_site {
+        request = request.header("sec-fetch-site", fetch_site);
+    }
+    request
+}
+
 async fn check_dual_stack_owner_review(state: &AppState, receipt: &str, cookie: &str, grant: &str) {
     let inspection = format!("/api/mcp/status?ember_grant={SLOT}");
     let app = crate::api::handlers::create_router(state.clone());
@@ -526,20 +545,8 @@ async fn check_dual_stack_owner_review(state: &AppState, receipt: &str, cookie: 
     let passwordless = crate::api::handlers::create_router(passwordless);
 
     for path in [receipt, inspection.as_str()] {
-        let request = |peer: Option<&str>, session: Option<&str>, fetch_site: Option<&str>| {
-            let mut request =
-                axum::http::Request::get(path).header(header::HOST, "localhost:32100");
-            if let Some(peer) = peer {
-                request = request.extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
-            }
-            if let Some(session) = session {
-                request = request.header(header::COOKIE, session);
-            }
-            if let Some(fetch_site) = fetch_site {
-                request = request.header("sec-fetch-site", fetch_site);
-            }
-            request
-        };
+        let request =
+            |peer, session, fetch_site| owner_review_request(path, peer, session, fetch_site);
         let same_origin = |peer| request(peer, Some(cookie), Some("same-origin"));
         let mapped = || same_origin(Some(MAPPED_LOOPBACK_PEER));
         for peer in [LOOPBACK_PEER, "[::1]:32199", MAPPED_LOOPBACK_PEER] {
