@@ -21,7 +21,7 @@ use sqlx::{Connection, Row};
 
 use super::{
     CommitTransitionPlanCas, CreateWorkflowWithExternalAcceptance, DeliveryResolutionDecision,
-    DeliveryResolutionPlan, LocalCodec, LocalEffectDecl,
+    DeliveryResolutionPlan, LocalAttemptAuthority, LocalCodec, LocalEffectDecl,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +39,23 @@ const DIRECT_TURN_EFFECT_ID: u64 = 1;
 
 enum TurnAdmission<'a> {
     Ordinary,
+    PrivateProject(&'a PrivateProjectFollowup),
     Federated(&'a crate::FederationSendAuthority),
     EmberLiveness {
         candidate: &'a crate::ember_liveness::LivenessCandidate,
         now: phoenix_core::domain::reminder::ReminderTimestampUs,
         remote_enabled: bool,
     },
+}
+
+/// A physically verified, delivered private Project member. Constructed by the
+/// repository; the runtime must also retain and validate the matching idle handle.
+#[derive(Debug, Clone)]
+pub struct PrivateProjectFollowup {
+    request_id: String,
+    conversation_id: String,
+    workspace: String,
+    message_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +241,21 @@ pub struct PersistedConversationProjection {
     pub state_updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelUnboundPrivateFollowupInput {
+    pub turn_id: TurnAuthorityId,
+    pub authority: super::LocalAttemptAuthority,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelUnboundPrivateFollowupOutcome {
+    Cancelled,
+    StaleAuthority,
+    Materialized,
+    Terminal,
+    NotPrivate,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerminalizeAuthoritativeTurnInput {
     pub command: TurnCommand,
@@ -321,6 +347,55 @@ fn authority_event(
         authority.generation.0,
         authority.process_incarnation.0,
     )
+}
+
+async fn require_private_project_followup_tx(
+    connection: &mut sqlx::SqliteConnection,
+    authority: &PrivateProjectFollowup,
+    conversation_id: &str,
+) -> DbResult<()> {
+    let valid: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM conversations c
+         JOIN work_scopes s ON s.id = c.work_scope_id
+         JOIN valid_project_workspace_bindings b ON b.work_scope_id = s.id
+         JOIN product_creation_jobs j ON j.request_id = b.request_id
+         JOIN product_creation_projects p ON p.request_id = j.request_id
+         JOIN steering_acceptance_receipts r ON r.conversation_id = c.id
+          AND r.message_id = j.request_id AND r.request_fingerprint = 'product-create:' || j.request_id
+         WHERE c.id = ?1 AND j.request_id = ?2 AND b.destination = ?3 AND s.cwd = ?3
+          AND j.status = 'published' AND p.git_policy = 'managed'
+          AND j.published_conversation_id = c.id AND c.archived = 0)"
+    ).bind(conversation_id).bind(&authority.request_id).bind(&authority.workspace)
+        .fetch_one(connection).await?;
+    if authority.conversation_id != conversation_id || valid == 0 {
+        return Err(DbError::Serialization(
+            "private Project follow-up binding is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl crate::Database {
+    #[cfg(unix)]
+    pub async fn prepare_private_project_followup(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+    ) -> DbResult<PrivateProjectFollowup> {
+        let workspace = self
+            .verify_published_managed_project_workspace(request_id)
+            .await?;
+        let authority = PrivateProjectFollowup {
+            request_id: request_id.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            workspace,
+            message_id: message_id.to_owned(),
+        };
+        let mut connection = self.pool.acquire().await?;
+        require_private_project_followup_tx(&mut connection, &authority, conversation_id).await?;
+        Ok(authority)
+    }
 }
 
 async fn require_named_direct_input_tx(
@@ -434,6 +509,19 @@ impl WorkflowRepository {
         .await
     }
 
+    pub async fn accept_private_project_followup(
+        &self,
+        input: &AcceptAuthoritativeTurn,
+        authority: &PrivateProjectFollowup,
+    ) -> super::LocalAuthorityResult<DbResult<TurnStep>> {
+        self.accept_authoritative_turn_with_admission(
+            input,
+            TransactionCut::None,
+            TurnAdmission::PrivateProject(authority),
+        )
+        .await
+    }
+
     #[cfg(test)]
     async fn accept_authoritative_turn_at_cut(
         &self,
@@ -520,7 +608,9 @@ impl WorkflowRepository {
     ) -> DbResult<TurnStep> {
         let authority = match &admission {
             TurnAdmission::Federated(authority) => Some(*authority),
-            TurnAdmission::Ordinary | TurnAdmission::EmberLiveness { .. } => None,
+            TurnAdmission::Ordinary
+            | TurnAdmission::PrivateProject(_)
+            | TurnAdmission::EmberLiveness { .. } => None,
         };
         if let TurnAdmission::EmberLiveness {
             candidate,
@@ -544,6 +634,17 @@ impl WorkflowRepository {
                 crate::federation_enrollment::FederationSendIdentityJournal::DirectTurn,
             )
             .await?;
+        }
+        if let TurnAdmission::PrivateProject(authority) = &admission {
+            if input.client_key.as_str() != authority.message_id
+                || input.disposition != AcceptedDisposition::Runtime
+            {
+                return Err(DbError::Serialization(
+                    "private Project follow-up turn mismatch".into(),
+                ));
+            }
+            require_private_project_followup_tx(&mut tx.tx, authority, &input.conversation().0)
+                .await?;
         }
         if let Some(existing) = load_by_scoped_key(
             &self.pool,
@@ -580,9 +681,15 @@ impl WorkflowRepository {
             )
             .await?;
         }
-        if !matches!(admission, TurnAdmission::EmberLiveness { .. }) {
-            crate::require_ordinary_project_chat_admission_tx(&mut tx.tx, &input.conversation().0)
+        match admission {
+            TurnAdmission::EmberLiveness { .. } | TurnAdmission::PrivateProject(_) => {}
+            TurnAdmission::Ordinary | TurnAdmission::Federated(_) => {
+                crate::require_ordinary_project_chat_admission_tx(
+                    &mut tx.tx,
+                    &input.conversation().0,
+                )
                 .await?;
+            }
         }
         if let Err(error) =
             require_product_conversation_admission_tx(&mut tx.tx, &input.conversation().0).await
@@ -599,6 +706,13 @@ impl WorkflowRepository {
             ))
         })?;
         let submitted_message_id = prepared_payload.message_id();
+        if let TurnAdmission::PrivateProject(authority) = &admission {
+            if submitted_message_id != authority.message_id {
+                return Err(DbError::Serialization(
+                    "private Project follow-up message mismatch".into(),
+                ));
+            }
+        }
         if matches!(admission, TurnAdmission::EmberLiveness { .. }) {
             if submitted_message_id != input.client_key.as_str()
                 || prepared_payload.submitted.origin
@@ -688,6 +802,12 @@ impl WorkflowRepository {
         .execute(&mut *tx.tx)
         .await
         .map_err(map_constraint)?;
+        if matches!(admission, TurnAdmission::PrivateProject(_)) {
+            sqlx::query("INSERT INTO private_project_followup_turns (turn_id) VALUES (?1)")
+                .bind(to_i64(turn_id.0, "turn_id")?)
+                .execute(&mut *tx.tx)
+                .await?;
+        }
         if input.disposition == AcceptedDisposition::Runtime {
             let execution = phoenix_core::domain::conversation_goal::GoalExecution::parse(
                 to_i64(workflow_id.0, "workflow_id")?,
@@ -2069,6 +2189,156 @@ impl WorkflowRepository {
             });
         finish_workflow_transaction_at_cut(tx, cut).await?;
         Ok(outcome)
+    }
+
+    pub async fn local_attempt_authority_is_live(
+        &self,
+        authority: &LocalAttemptAuthority,
+    ) -> DbResult<bool> {
+        let now = terminal_commit_timestamp();
+        let live: i64 = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM workflow_effects e
+                JOIN workflows w ON w.workflow_id = e.workflow_id
+                JOIN workflow_attempts a
+                  ON a.workflow_id = e.workflow_id AND a.attempt_id = ?2
+                JOIN workflow_reclaimable_leases l
+                  ON l.workflow_id = a.workflow_id AND l.attempt_id = a.attempt_id
+                WHERE e.workflow_id = ?1 AND e.effect_id = ?3
+                  AND e.declared_workflow_version = ?4 AND e.generation = ?5
+                  AND e.status = 'Executing'
+                  AND w.version = ?4 AND w.generation = ?5 AND w.status = 'Active'
+                  AND a.effect_id = ?3 AND a.declared_workflow_version = ?4
+                  AND a.generation = ?5 AND a.process_incarnation = ?6
+                  AND a.status IN ('Begun', 'ObservationRecorded')
+                  AND l.lease_until > ?7
+            )",
+        )
+        .bind(to_i64(authority.workflow_id.0, "workflow_id")?)
+        .bind(to_i64(authority.attempt_id.0, "attempt_id")?)
+        .bind(to_i64(authority.effect_id.0, "effect_id")?)
+        .bind(to_i64(
+            authority.declared_workflow_version.0,
+            "declared_workflow_version",
+        )?)
+        .bind(to_i64(authority.generation.0, "generation")?)
+        .bind(to_i64(
+            authority.process_incarnation.0,
+            "process_incarnation",
+        )?)
+        .bind(to_i64(now.0, "now")?)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(live != 0)
+    }
+
+    pub async fn cancel_unbound_private_followup(
+        &self,
+        input: &CancelUnboundPrivateFollowupInput,
+    ) -> DbResult<CancelUnboundPrivateFollowupOutcome> {
+        let mut tx = self.begin_immediate_tx().await?;
+        let now = terminal_commit_timestamp();
+        let turn_id = to_i64(input.turn_id.0, "turn_id")?;
+        let authority = &input.authority;
+        let row = sqlx::query(
+            "SELECT dt.generation, dt.terminal_kind, dt.canonical_message_id,
+                    dt.disposition, dt.owns_conversation, dt.materialized,
+                    EXISTS (SELECT 1 FROM private_project_followup_turns p
+                            WHERE p.turn_id = dt.turn_id) AS private_marker,
+                    EXISTS (
+                        SELECT 1 FROM workflow_effects e
+                        JOIN workflows w ON w.workflow_id = e.workflow_id
+                        JOIN workflow_attempts a
+                          ON a.workflow_id = e.workflow_id AND a.attempt_id = ?5
+                        JOIN workflow_reclaimable_leases l
+                          ON l.workflow_id = a.workflow_id AND l.attempt_id = a.attempt_id
+                        WHERE e.workflow_id = ?2 AND e.effect_id = ?4
+                          AND e.declared_workflow_version = ?3 AND e.generation = ?6
+                          AND e.status = 'Executing'
+                          AND w.version = ?3 AND w.generation = ?6 AND w.status = 'Active'
+                          AND a.effect_id = ?4 AND a.declared_workflow_version = ?3
+                          AND a.generation = ?6 AND a.process_incarnation = ?7
+                          AND a.status IN ('Begun', 'ObservationRecorded')
+                          AND l.lease_until > ?8
+                    ) AS authority_live
+             FROM durable_turns dt
+             WHERE dt.turn_id = ?1 AND dt.workflow_id = ?2",
+        )
+        .bind(turn_id)
+        .bind(to_i64(authority.workflow_id.0, "workflow_id")?)
+        .bind(to_i64(
+            authority.declared_workflow_version.0,
+            "declared_workflow_version",
+        )?)
+        .bind(to_i64(authority.effect_id.0, "effect_id")?)
+        .bind(to_i64(authority.attempt_id.0, "attempt_id")?)
+        .bind(to_i64(authority.generation.0, "generation")?)
+        .bind(to_i64(
+            authority.process_incarnation.0,
+            "process_incarnation",
+        )?)
+        .bind(to_i64(now.0, "now")?)
+        .fetch_optional(&mut *tx.tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::StaleAuthority);
+        };
+        if row.get::<i64, _>("private_marker") == 0 {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::NotPrivate);
+        }
+        if row.get::<Option<String>, _>("terminal_kind").is_some() {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::Terminal);
+        }
+        if row
+            .get::<Option<String>, _>("canonical_message_id")
+            .is_some()
+            || row.get::<i64, _>("materialized") != 0
+        {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::Materialized);
+        }
+        if row.get::<i64, _>("generation") != to_i64(authority.generation.0, "generation")?
+            || row.get::<String, _>("disposition") != "Runtime"
+            || row.get::<i64, _>("owns_conversation") == 0
+            || row.get::<i64, _>("authority_live") == 0
+        {
+            tx.rollback().await?;
+            return Ok(CancelUnboundPrivateFollowupOutcome::StaleAuthority);
+        }
+        let command = TurnCommand::Cancel {
+            turn_id: input.turn_id,
+            expected_generation: authority.generation.0,
+        };
+        let terminal_input = TerminalizeAuthoritativeTurnInput {
+            command,
+            projection: None,
+            provider_replay_settlement:
+                phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
+        };
+        let step = self
+            .terminalize_authoritative_turn_in_tx(&mut tx, &terminal_input)
+            .await?;
+        let cancelled = matches!(
+            step.outcome,
+            TurnOutcome::Terminal {
+                terminal: TurnTerminal::Cancelled | TurnTerminal::CancelledWithSource { .. },
+                ..
+            } | TurnOutcome::TerminalReplay {
+                terminal: TurnTerminal::Cancelled | TurnTerminal::CancelledWithSource { .. },
+                ..
+            }
+        );
+        if !cancelled {
+            return Err(DbError::Serialization(
+                "private follow-up cancellation produced a non-cancelled terminal outcome".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(CancelUnboundPrivateFollowupOutcome::Cancelled)
     }
 
     pub async fn terminate_authoritative_turn(&self, command: TurnCommand) -> DbResult<TurnStep> {
@@ -8845,6 +9115,138 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].status, AttemptStatus::AuthorityLost);
         assert_eq!(attempts[1].status, AttemptStatus::Begun);
+    }
+
+    #[tokio::test]
+    async fn private_unbound_settlement_fences_reclaimed_and_materialized_turns() {
+        {
+            let repo = repo().await;
+            let (turn_id, workflow_id) = created_turn(&repo, "private-fence", 7).await;
+            sqlx::query("INSERT INTO private_project_followup_turns (turn_id) VALUES (?1)")
+                .bind(i64::try_from(turn_id.0).unwrap())
+                .execute(&repo.pool)
+                .await
+                .unwrap();
+            let now = terminal_commit_timestamp().0;
+            let old = repo
+                .claim_authoritative_turn(&claim_input(workflow_id, turn_id, now))
+                .await
+                .unwrap()
+                .authority
+                .unwrap();
+            let current = repo
+                .claim_authoritative_turn(&claim_input(workflow_id, turn_id, now + 11))
+                .await
+                .unwrap()
+                .authority
+                .unwrap();
+            assert!(matches!(
+                repo.cancel_unbound_private_followup(&CancelUnboundPrivateFollowupInput {
+                    turn_id,
+                    authority: old,
+                })
+                .await
+                .unwrap(),
+                CancelUnboundPrivateFollowupOutcome::StaleAuthority
+            ));
+            assert!(matches!(
+                repo.cancel_unbound_private_followup(&CancelUnboundPrivateFollowupInput {
+                    turn_id,
+                    authority: current,
+                })
+                .await
+                .unwrap(),
+                CancelUnboundPrivateFollowupOutcome::Cancelled
+            ));
+        }
+        let repo = repo().await;
+        let (turn_id, workflow_id) = created_turn(&repo, "private-materialized", 8).await;
+        sqlx::query("INSERT INTO private_project_followup_turns (turn_id) VALUES (?1)")
+            .bind(i64::try_from(turn_id.0).unwrap())
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        let now = terminal_commit_timestamp().0;
+        let authority = repo
+            .claim_authoritative_turn(&claim_input(workflow_id, turn_id, now))
+            .await
+            .unwrap()
+            .authority
+            .unwrap();
+        assert!(matches!(
+            repo.materialize_authoritative_turn(&materialize_input(
+                turn_id,
+                authority.clone(),
+                1,
+                1,
+                "message-conv-a-private-materialized",
+                now,
+            ))
+            .await
+            .established(),
+            Some(MaterializeAuthoritativeTurnOutcome::Materialized(_))
+        ));
+        assert!(matches!(
+            repo.cancel_unbound_private_followup(&CancelUnboundPrivateFollowupInput {
+                turn_id,
+                authority,
+            })
+            .await
+            .unwrap(),
+            CancelUnboundPrivateFollowupOutcome::Materialized
+        ));
+        let turn = repo
+            .load_authoritative_turn(turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(turn.lifecycle, TurnLifecycle::Accepted { .. }));
+    }
+
+    #[tokio::test]
+    async fn local_attempt_authority_live_fence_rejects_reclaimed_attempt() {
+        let repo = repo().await;
+        let (turn_id, workflow_id) = created_turn(&repo, "live-fence", 7).await;
+        let now = terminal_commit_timestamp().0;
+        let previous = repo
+            .claim_authoritative_turn(&ClaimAuthoritativeTurnInput {
+                turn_id,
+                workflow_id,
+                process_incarnation: ProcessIncarnation(40),
+                now: Timestamp(now),
+                lease_until: LeaseExpiry(now + 60_000),
+            })
+            .await
+            .unwrap()
+            .authority
+            .expect("first claim starts an attempt");
+
+        assert!(repo
+            .local_attempt_authority_is_live(&previous)
+            .await
+            .unwrap());
+
+        let reclaimed = repo
+            .claim_authoritative_turn(&ClaimAuthoritativeTurnInput {
+                turn_id,
+                workflow_id,
+                process_incarnation: ProcessIncarnation(41),
+                now: Timestamp(now + 60_001),
+                lease_until: LeaseExpiry(now + 120_000),
+            })
+            .await
+            .unwrap()
+            .authority
+            .expect("expired claim is reclaimed");
+
+        assert!(!repo
+            .local_attempt_authority_is_live(&previous)
+            .await
+            .unwrap());
+        assert!(repo
+            .local_attempt_authority_is_live(&reclaimed)
+            .await
+            .unwrap());
     }
 
     /// A runtime paused past its claim's lease resumes with the clock it read before

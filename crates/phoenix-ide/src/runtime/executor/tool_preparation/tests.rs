@@ -114,6 +114,66 @@ async fn named_preparation_rejects_retained_native_admission() {
     }
 }
 
+struct DeniedSelfGoal;
+
+#[async_trait::async_trait]
+impl ToolExecutor for DeniedSelfGoal {
+    fn permits_self_goal_tools(&self) -> bool {
+        false
+    }
+
+    async fn execute(
+        &self,
+        _call: CheckedToolCall,
+        _ctx: crate::tools::ToolContext,
+    ) -> Option<crate::tools::ToolOutput> {
+        panic!("native self-goal call must not reach the tool executor")
+    }
+
+    async fn definitions(&self) -> Vec<phoenix_llm::ToolDefinition> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn private_policy_rejects_retained_self_goal_calls() {
+    for name in ["create_goal", "enable_auto_continuation"] {
+        let call = ToolCall::new(
+            "retained-self-goal",
+            ToolInput::from_name_and_value(name, serde_json::json!({})),
+        );
+        let mut runtime = runtime_for(call.clone()).await;
+        selected(&mut runtime, "retained-self-goal-assistant", &call);
+        let selection = runtime.own_serial_selection(&call).unwrap();
+        let surface = runtime.preparation_surface(&selection);
+        let catalog = crate::runtime::agent_execution::SpawnCatalog::resolve(
+            &runtime.agent_config,
+            runtime.llm_registry.available_execution_routes(),
+        );
+        let result = prepare_selected_tool(
+            Arc::clone(&runtime.storage),
+            Arc::new(DeniedSelfGoal),
+            selection,
+            surface,
+            (catalog, false),
+            async { panic!("denied native self-goal future was polled") },
+        )
+        .await
+        .unwrap();
+        let PreparedTool::Result(event) = result else {
+            panic!("retained {name} did not produce a denial");
+        };
+        let Event::ToolComplete { result, .. } = *event else {
+            panic!("retained {name} did not produce a tool result");
+        };
+        assert!(matches!(
+            result.outcome,
+            phoenix_core::domain::db_schema::ToolOutcome::Error { output, .. }
+                if output.starts_with("EUNAVAIL:")
+        ));
+    }
+}
+
 async fn cancellation_while_read_held(mut runtime: TestRuntime, (entered, release): ReadGate) {
     let active_turn = runtime.active_direct_turn.as_deref().cloned();
     let executor = Arc::clone(&runtime.tool_executor);

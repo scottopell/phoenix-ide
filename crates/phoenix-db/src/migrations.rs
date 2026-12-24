@@ -1307,6 +1307,13 @@ const MIGRATIONS: &[Migration] = &[
               WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = NEW.request_id AND (EXISTS (SELECT 1 FROM project_parent_first_preparations f WHERE f.request_id = p.request_id) OR (p.expected_root_count IS NOT NULL AND ((SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id = p.request_id) >= p.expected_root_count OR EXISTS (SELECT 1 FROM product_creation_project_roots r WHERE r.request_id = NEW.request_id AND r.ordinal = NEW.ordinal)))))
               BEGIN SELECT RAISE(ABORT, 'Project capture is complete'); END;",
     },
+    Migration {
+        version: 235,
+        name: "private_project_followup_turns",
+        sql: r"CREATE TABLE private_project_followup_turns (
+            turn_id INTEGER PRIMARY KEY REFERENCES durable_turns(turn_id) ON DELETE CASCADE
+        );",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17896,6 +17903,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (235, "private_project_followup_turns"),
         (234, "project_capture_expected_root_count"),
         (233, "project_parent_first"),
         (232, "mcp_broker_rotation_state"),

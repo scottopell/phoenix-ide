@@ -865,6 +865,10 @@ use crate::tools::ToolContext;
 /// Executor for tools
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
+    fn permits_self_goal_tools(&self) -> bool {
+        true
+    }
+
     fn foreground_execution(&self, _name: &str) -> crate::tools::ForegroundExecution {
         crate::tools::ForegroundExecution::Serial
     }
@@ -1847,6 +1851,10 @@ impl<T: LlmClient + ?Sized> LlmClient for Arc<T> {
 
 #[async_trait]
 impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
+    fn permits_self_goal_tools(&self) -> bool {
+        (**self).permits_self_goal_tools()
+    }
+
     fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
         (**self).foreground_execution(name)
     }
@@ -3630,8 +3638,114 @@ pub struct ToolRegistryExecutor {
 
 enum ToolExecutionPolicy {
     NoTools,
+    #[cfg(all(test, unix))]
+    PrivateProject(Box<PrivateProjectToolExecutor>),
     Registry(Box<RegistryToolExecutor>),
     Named(Box<NamedCoordinatorToolExecutor>),
+}
+
+#[cfg(all(test, unix))]
+pub(super) struct PrivateProjectToolExecutor {
+    manager: std::sync::Weak<super::RuntimeManager>,
+    conversation_id: String,
+    identity: Arc<()>,
+    patch: RegistryToolExecutor,
+}
+
+#[cfg(all(test, unix))]
+impl PrivateProjectToolExecutor {
+    pub(super) async fn current(
+        &self,
+        turn_id: Option<u64>,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<String, String> {
+        let manager = self
+            .manager
+            .upgrade()
+            .ok_or("private Project manager unavailable")?;
+        let registration = manager
+            .private_followup_dispatch
+            .lock()
+            .await
+            .get(&self.conversation_id)
+            .cloned()
+            .ok_or("private Project binding missing")?;
+        if registration.dispatched_authority.is_none()
+            || !Arc::ptr_eq(&self.identity, &registration.identity)
+            || turn_id.is_some_and(|id| id != registration.turn_id)
+        {
+            return Err("private Project binding mismatch".into());
+        }
+        manager
+            .require_private_followup_turn(
+                &self.conversation_id,
+                registration.turn_id,
+                &registration.message_id,
+            )
+            .await?;
+        let marked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM private_project_followup_turns WHERE turn_id = ?1)",
+        )
+        .bind(i64::try_from(registration.turn_id).map_err(|e| e.to_string())?)
+        .fetch_one(manager.db().pool())
+        .await
+        .map_err(|e| e.to_string())?;
+        if !marked {
+            return Err("private Project durable marker missing".into());
+        }
+        let is_latest: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM durable_turns t WHERE t.turn_id = ?1 AND t.conversation_id = ?2 AND t.canonical_message_id = (SELECT message_id FROM messages WHERE conversation_id = ?2 AND message_type IN ('user', 'skill') ORDER BY sequence_id DESC LIMIT 1))",
+        ).bind(i64::try_from(registration.turn_id).map_err(|e| e.to_string())?).bind(&self.conversation_id).fetch_one(manager.db().pool()).await.map_err(|e| e.to_string())?;
+        if !is_latest
+            || manager
+                .db()
+                .has_steering_entries(&self.conversation_id)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            return Err("private Project execution was superseded by steering".into());
+        }
+        manager
+            .verify_private_project(&self.conversation_id, &registration.request_id)
+            .await?;
+        #[cfg(test)]
+        {
+            let verified_workspace = manager
+                .db()
+                .verify_published_project_workspace_for_qualification(&registration.request_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let managed_root = std::path::Path::new(&verified_workspace).join("0-managed");
+            if !registration.fixture_authority.authorizes(&managed_root) {
+                return Err(
+                    "fixture authority no longer matches the verified managed checkout".into(),
+                );
+            }
+        }
+        if let Some(cwd) = cwd {
+            let conversation = manager
+                .db()
+                .get_conversation(&self.conversation_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if cwd != std::path::Path::new(&conversation.cwd) {
+                return Err("private Project execution workspace changed".into());
+            }
+        }
+        let runtimes = manager.runtimes.read().await;
+        let handle = runtimes
+            .get(&self.conversation_id)
+            .ok_or("private Project runtime unavailable")?;
+        if !Arc::ptr_eq(&handle.identity, &self.identity)
+            || handle.private_project_request.as_deref() != Some(registration.request_id.as_str())
+            || handle.event_tx.is_closed()
+            || handle.private_project_gate.is_none()
+        {
+            return Err("private Project runtime changed".into());
+        }
+        super::require_reusable_project_gate(handle.private_project_gate.as_ref())?;
+        Ok(registration.request_id)
+    }
 }
 
 struct NamedCoordinatorToolExecutor {
@@ -3715,6 +3829,40 @@ impl ToolRegistryExecutor {
         }
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) async fn private_project_probe(
+        &self,
+        turn_id: Option<u64>,
+        cwd: Option<&std::path::Path>,
+    ) -> bool {
+        match &self.policy {
+            ToolExecutionPolicy::PrivateProject(executor) => {
+                executor.current(turn_id, cwd).await.is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn private_project(
+        manager: &Arc<super::RuntimeManager>,
+        conversation_id: String,
+        identity: Arc<()>,
+        agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
+    ) -> Self {
+        Self {
+            policy: ToolExecutionPolicy::PrivateProject(Box::new(PrivateProjectToolExecutor {
+                manager: Arc::downgrade(manager),
+                conversation_id,
+                identity,
+                patch: RegistryToolExecutor::builtin_only(
+                    ToolRegistry::private_project_patch(std::path::PathBuf::new(), String::new()),
+                    agent_catalog,
+                ),
+            })),
+        }
+    }
+
     pub fn builtin_only(
         registry: ToolRegistry,
         agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
@@ -3764,6 +3912,8 @@ impl ToolRegistryExecutor {
         match self.policy {
             ToolExecutionPolicy::Registry(executor) => Self::registry(f(*executor)),
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => self,
+            #[cfg(all(test, unix))]
+            ToolExecutionPolicy::PrivateProject(_) => self,
         }
     }
 
@@ -3801,9 +3951,19 @@ impl ToolRegistryExecutor {
 
 #[async_trait]
 impl ToolExecutor for ToolRegistryExecutor {
+    fn permits_self_goal_tools(&self) -> bool {
+        #[cfg(all(test, unix))]
+        if matches!(&self.policy, ToolExecutionPolicy::PrivateProject(_)) {
+            return false;
+        }
+        true
+    }
+
     fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.foreground_execution(name),
+            #[cfg(all(test, unix))]
+            ToolExecutionPolicy::PrivateProject(_) => crate::tools::ForegroundExecution::Serial,
             // Named tools may have external side effects. Preserve call order.
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
                 crate::tools::ForegroundExecution::Serial
@@ -3814,6 +3974,35 @@ impl ToolExecutor for ToolRegistryExecutor {
     async fn execute(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
         match &self.policy {
             ToolExecutionPolicy::NoTools => None,
+            #[cfg(all(test, unix))]
+            ToolExecutionPolicy::PrivateProject(executor) => {
+                let Some(turn) = ctx.direct_turn_id() else {
+                    return None;
+                };
+                if ctx.conversation_id != executor.conversation_id {
+                    return None;
+                }
+                let manager = executor.manager.upgrade()?;
+                let _acceptance_guard = manager
+                    .lock_message_acceptance(&executor.conversation_id)
+                    .await;
+                let request_id = executor
+                    .current(Some(turn.0), Some(ctx.working_dir()))
+                    .await
+                    .ok()?;
+                let (root, identity): (String, String) = sqlx::query_as(
+                    "SELECT r.resource_identity, e.checkout_identity FROM project_parent_first_preparations p JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE p.request_id=?1"
+                ).bind(request_id).fetch_one(manager.db().pool()).await.ok()?;
+                let root = std::path::PathBuf::from(root);
+                if root != ctx.working_dir().join("0-managed") {
+                    return None;
+                }
+                let patch = RegistryToolExecutor::builtin_only(
+                    ToolRegistry::private_project_patch(root, identity),
+                    executor.patch.agent_catalog.clone(),
+                );
+                patch.execute(call, ctx).await
+            }
             ToolExecutionPolicy::Registry(executor) => executor.execute(call, ctx).await,
             ToolExecutionPolicy::Named(executor) => executor.execute(call, ctx).await,
         }
@@ -3830,6 +4019,14 @@ impl ToolExecutor for ToolRegistryExecutor {
     ) -> Vec<phoenix_llm::ToolDefinition> {
         match &self.policy {
             ToolExecutionPolicy::NoTools => Vec::new(),
+            #[cfg(all(test, unix))]
+            ToolExecutionPolicy::PrivateProject(executor) => {
+                if executor.current(None, None).await.is_err() {
+                    Vec::new()
+                } else {
+                    executor.patch.definitions_for_language(language).await
+                }
+            }
             ToolExecutionPolicy::Registry(executor) => {
                 executor.definitions_for_language(language).await
             }
@@ -3840,6 +4037,8 @@ impl ToolExecutor for ToolRegistryExecutor {
     fn clearable_tool_names(&self) -> std::collections::HashSet<String> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.clearable_tool_names(),
+            #[cfg(all(test, unix))]
+            ToolExecutionPolicy::PrivateProject(_) => std::collections::HashSet::new(),
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
                 std::collections::HashSet::new()
             }
@@ -3851,6 +4050,8 @@ impl ToolExecutor for ToolRegistryExecutor {
     ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_skill_catalog(),
+            #[cfg(all(test, unix))]
+            ToolExecutionPolicy::PrivateProject(_) => None,
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
     }
@@ -3858,6 +4059,8 @@ impl ToolExecutor for ToolRegistryExecutor {
     fn coordinator_extension_prompt(&self) -> Option<String> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_extension_prompt(),
+            #[cfg(all(test, unix))]
+            ToolExecutionPolicy::PrivateProject(_) => None,
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
     }
@@ -3868,6 +4071,10 @@ impl ToolExecutor for ToolRegistryExecutor {
                 Err("Named Coordinator requires a named tool executor".into())
             }
             ToolExecutionPolicy::Named(executor) => executor.require_current().await,
+            #[cfg(all(test, unix))]
+            ToolExecutionPolicy::PrivateProject(_) => {
+                Err("Named Coordinator requires a named tool executor".into())
+            }
         }
     }
 
@@ -4624,5 +4831,33 @@ impl SvgArtifactRepository for DatabaseStorage {
                 LocalAuthorityResult::DurableFactUnclassified
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod self_goal_policy_tests {
+    use super::*;
+
+    struct NoSelfGoal;
+
+    #[async_trait]
+    impl ToolExecutor for NoSelfGoal {
+        fn permits_self_goal_tools(&self) -> bool {
+            false
+        }
+
+        async fn execute(&self, _call: CheckedToolCall, _ctx: ToolContext) -> Option<ToolOutput> {
+            None
+        }
+
+        async fn definitions(&self) -> Vec<phoenix_llm::ToolDefinition> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn arc_preserves_self_goal_denial() {
+        let executor = Arc::new(Arc::new(NoSelfGoal));
+        assert!(!executor.permits_self_goal_tools());
     }
 }

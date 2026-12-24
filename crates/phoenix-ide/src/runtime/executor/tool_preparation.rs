@@ -508,6 +508,13 @@ async fn prepare_selected_tool<S: Storage, T: ToolExecutor>(
     let tool = &origin.tool;
     let context = &origin.context;
     if matches!(tool.name(), "create_goal" | "enable_auto_continuation") {
+        if !executor.permits_self_goal_tools() {
+            return Ok(PreparedOrdinaryTool::Result(unavailable(
+                tool,
+                "self-goal tools are unavailable under the current execution policy",
+            ))
+            .into());
+        }
         return self_goal
             .await?
             .map(prepared_result)

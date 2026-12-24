@@ -77,6 +77,8 @@ pub(crate) async fn run(
     kick_rx: watch::Receiver<u64>,
     ready_tx: tokio::sync::oneshot::Sender<()>,
 ) {
+    #[cfg(test)]
+    let shutdown = manager.external_effect_shutdown();
     let worker = DirectTurnWorker::new(
         manager.db().workflow_repository(),
         Arc::new(ProductionDirectTurnDispatcher {
@@ -86,7 +88,16 @@ pub(crate) async fn run(
         fresh_process_incarnation(),
     )
     .with_input_discovery(manager);
-    if let Err(error) = worker.run_loop(kick_rx, ready_tx).await {
+    #[cfg(test)]
+    let result = {
+        tokio::select! {
+            result = worker.run_loop(kick_rx, ready_tx) => result,
+            () = shutdown.cancelled() => return,
+        }
+    };
+    #[cfg(not(test))]
+    let result = worker.run_loop(kick_rx, ready_tx).await;
+    if let Err(error) = result {
         match error {
             StartupReconciliationError::Retryable(error) => {
                 tracing::warn!(%error, "direct-turn worker stopped with settlement still owed");
@@ -618,7 +629,141 @@ struct ProductionDirectTurnDispatcher {
 
 #[async_trait]
 impl DirectTurnDispatcher for ProductionDirectTurnDispatcher {
+    #[allow(clippy::too_many_lines)]
     async fn dispatch(&self, conversation_id: &str, event: Event) -> Result<(), String> {
+        let Event::AuthoritativeUserMessage { authority, .. } = &event else {
+            return Err("direct-turn dispatch requires an authoritative message".into());
+        };
+        let turn_id = i64::try_from(authority.turn_id.0)
+            .map_err(|_| "direct-turn ID exceeds SQLite range")?;
+        let private: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM private_project_followup_turns WHERE turn_id = ?1)",
+        )
+        .bind(turn_id)
+        .fetch_one(self.addressed.manager.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        #[cfg(not(unix))]
+        if private {
+            return Err("private Project admission is unavailable".into());
+        }
+        #[cfg(unix)]
+        {
+            let _acceptance_guard = self
+                .addressed
+                .manager
+                .lock_message_acceptance(conversation_id)
+                .await;
+            if private {
+                let dispatched = self
+                    .addressed
+                    .manager
+                    .dispatch_private_followup(conversation_id, &event)
+                    .await;
+                if let Some(result) = dispatched {
+                    return result;
+                }
+                let authority_turn_id = authority.turn_id.0;
+                let authority_generation = authority.generation.0;
+                // The durable marker survives a process crash, while private runtime
+                // admission is in-memory. Retire only under the claim that admitted it.
+                let repository = self.addressed.manager.db().workflow_repository();
+                let authority = phoenix_db::LocalAttemptAuthority {
+                    workflow_id: phoenix_workflow::WorkflowId(authority.workflow_id.0),
+                    declared_workflow_version: phoenix_workflow::Version(
+                        authority.declared_workflow_version.0,
+                    ),
+                    generation: phoenix_workflow::Generation(authority.generation.0),
+                    effect_id: phoenix_workflow::EffectId(authority.effect_id.0),
+                    attempt_id: phoenix_workflow::AttemptId(authority.attempt_id.0),
+                    process_incarnation: phoenix_workflow::ProcessIncarnation(
+                        authority.process_incarnation.0,
+                    ),
+                };
+                let result = repository
+                    .cancel_unbound_private_followup(
+                        &phoenix_db::workflow::CancelUnboundPrivateFollowupInput {
+                            turn_id: phoenix_workflow::TurnAuthorityId(authority_turn_id),
+                            authority,
+                        },
+                    )
+                    .await;
+                match result {
+                    Ok(
+                        phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::Cancelled
+                        | phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::Materialized
+                        | phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::Terminal,
+                    ) => return Ok(()),
+                    Ok(
+                        phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::StaleAuthority,
+                    ) => {
+                        return Err("unbound private Project cancellation lost its authority; retrying recovery".into());
+                    }
+                    Ok(phoenix_db::workflow::CancelUnboundPrivateFollowupOutcome::NotPrivate) => {
+                        self.addressed.manager.signal_fatal_local_authority(
+                            "unbound_private_followup_marker_disappeared",
+                        );
+                        return Err(
+                            "private Project turn marker disappeared during recovery".into()
+                        );
+                    }
+                    Err(error) => {
+                        let probe = repository
+                            .load_authoritative_turn(phoenix_workflow::TurnAuthorityId(
+                                authority_turn_id,
+                            ))
+                            .await;
+                        match probe {
+                            Ok(Some(phoenix_workflow::DurableTurn {
+                                generation,
+                                lifecycle:
+                                    phoenix_workflow::TurnLifecycle::Terminal {
+                                        terminal:
+                                            phoenix_workflow::TurnTerminal::Cancelled
+                                            | phoenix_workflow::TurnTerminal::CancelledWithSource {
+                                                ..
+                                            },
+                                        ..
+                                    },
+                                ..
+                            })) if generation == authority_generation.saturating_add(1) => {
+                                return Ok(());
+                            }
+                            Ok(Some(phoenix_workflow::DurableTurn {
+                                generation,
+                                lifecycle:
+                                    phoenix_workflow::TurnLifecycle::Accepted {
+                                        disposition: phoenix_workflow::AcceptedDisposition::Runtime,
+                                    },
+                                ..
+                            })) if generation == authority_generation => {
+                                tracing::warn!(turn_id = authority_turn_id, %error,
+                                    "unbound private Project cancellation remains retryable");
+                                return Err(error.to_string());
+                            }
+                            other => {
+                                self.addressed.manager.signal_fatal_local_authority(
+                                    "unbound_private_followup_cancellation_unclassified",
+                                );
+                                return Err(format!(
+                                    "unbound private Project cancellation could not be classified ({error}); probe: {other:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if self
+                .addressed
+                .manager
+                .private_followup_dispatch
+                .lock()
+                .await
+                .contains_key(conversation_id)
+            {
+                return Err("private Project turn marker is missing".into());
+            }
+        }
         let handle = self.addressed.resolve(conversation_id).await?;
         if !matches!(
             handle.state_rx.borrow().phase,
@@ -1698,6 +1843,39 @@ mod tests {
             .unwrap()
             .authority
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_queue_admission_releases_claim_for_worker_retry() {
+        for failure in [
+            "private Project event queue is full",
+            "private Project event queue is closed",
+        ] {
+            let (repo, dispatcher) = fixture().await;
+            *dispatcher.result.lock().unwrap() = Err(failure.to_string());
+            let turn_id = accept(&repo, "queue-retry").await;
+            let workflow_id = repo.workflow_id_for_turn(turn_id).await.unwrap().unwrap();
+            worker(repo.clone(), dispatcher.clone(), 10, 1)
+                .run_once()
+                .await
+                .unwrap();
+            *dispatcher.result.lock().unwrap() = Ok(());
+            worker(repo.clone(), dispatcher.clone(), 11, 2)
+                .run_once()
+                .await
+                .unwrap();
+            let attempts = repo
+                .list_attempts(workflow_id, phoenix_workflow::EffectId(1))
+                .await
+                .unwrap();
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(
+                attempts[0].status,
+                phoenix_workflow::AttemptStatus::AuthorityLost
+            );
+            assert_eq!(attempts[1].status, phoenix_workflow::AttemptStatus::Begun);
+            assert_eq!(dispatcher.events.lock().unwrap().len(), 2);
+        }
     }
 
     #[tokio::test]

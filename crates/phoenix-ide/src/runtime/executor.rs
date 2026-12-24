@@ -12779,7 +12779,8 @@ where
         let mut available_tools = tool_executor.definitions_for_language(llm_language).await;
         self_goal::add_definitions(
             &mut available_tools,
-            self.context.is_ordinary_parent()
+            tool_executor.permits_self_goal_tools()
+                && self.context.is_ordinary_parent()
                 && (self.active_direct_turn.is_some()
                     || matches!(purpose, OrdinaryRequestPurpose::SuccessorCapacity)),
         );
