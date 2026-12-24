@@ -363,6 +363,37 @@ boundaries: creating a new parent runtime reloads worker preferences, not the
 server model catalog. Invalid TOML, unsupported file versions, and invalid model
 sections stop model-registry initialization with a path-specific diagnostic.
 
+## Compaction threshold (`[compaction]`)
+
+By default a conversation compacts when it has used 90% of its model's context
+window. Set lower thresholds, in tokens, for large-window models:
+
+```toml
+version = 1
+
+[compaction]
+# Every model whose context window is at least 1,000,000 tokens.
+large_context_threshold = 400000
+
+# Overrides by model ID; these work for a window of any size.
+[compaction.models]
+"claude-opus-5-5" = 500000
+"gpt-6.2-sol" = 200000
+```
+
+A threshold only lowers the default: Phoenix compacts at the configured value or
+90% of the window, whichever comes first. The window is that of the
+conversation's access plan, so an OpenAI model on the 272K Codex plan does not
+use `large_context_threshold`. Sub-agents cannot compact and keep the 90% limit.
+A lower threshold also makes Phoenix clear stale tool results earlier, and limits
+the handoff so the next conversation has room to work. If instructions and tools
+nearly fill the threshold, continuation stops with a capacity error. Change that
+conversation's model or write its handoff yourself, and raise the threshold to
+prevent the error in other conversations.
+
+Values must be at least 100000. Unknown fields and unknown model IDs stop startup
+with a diagnostic. Phoenix reads this table at startup, so restart it after a change.
+
 ## Worker execution preferences
 
 Candidates are tried in order. An unavailable route is skipped. A reached usable

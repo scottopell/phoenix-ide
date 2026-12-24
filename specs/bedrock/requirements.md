@@ -841,7 +841,7 @@ AND SHALL settle any entered requesting transition through its typed LLM error p
 
 ### REQ-BED-019: Context Continuation Threshold
 
-WHEN LLM response indicates context usage >= 90% of model's context window
+WHEN LLM response indicates context usage at or above the conversation's continuation threshold
 AND conversation uses threshold-based continuation behavior
 THE SYSTEM SHALL trigger continuation flow
 AND NOT execute any tools requested in that response
@@ -850,7 +850,17 @@ WHEN calculating context usage
 THE SYSTEM SHALL use total tokens from LLM response usage data
 AND compare against model-specific context window size
 
-**Rationale:** Users need graceful handling when conversations grow long. Triggering at 90% leaves room (~20k tokens on 200k models) for the continuation summary while avoiding hard failures. Rejecting tools at the threshold boundary prevents context overflow.
+THE SYSTEM SHALL set the continuation threshold to 90% of the effective route's context window
+AND, WHERE the operator configures a continuation token limit for that route (REQ-LLM-020), SHALL use the lower of that limit and 90%
+
+WHEN planning, generating, or reviewing a successor's handoff under a configured continuation token limit
+THE SYSTEM SHALL bound the successor's input space by that limit as well as by the model's input capacity
+AND SHALL apply the same instruction, tool, and working-room reservations within the lower bound
+AND, WHEN that limit leaves fewer than 8,192 tokens of handoff space, SHALL surface a recoverable capacity conflict instead of generating a handoff
+AND SHALL NOT apply that limit to an opening already accepted for a reserved successor
+AND, WHEN that limit leaves fewer than 8,192 tokens of handoff space in a review, SHALL review against the model's capacity
+
+**Rationale:** Users need graceful handling when conversations grow long. Triggering at 90% leaves room (~20k tokens on 200k models) for the continuation summary while avoiding hard failures. Rejecting tools at the threshold boundary prevents context overflow. A configured lower limit lets operators bound cost and quality drift on very large windows; bounding the handoff by the same limit leaves the successor room to work before it compacts again.
 
 ---
 
@@ -1024,8 +1034,12 @@ THE SYSTEM SHALL use the smallest known model limit as default
 
 ### REQ-BED-023: Context Warning Indicator
 
-WHEN context usage exceeds 80% of model's context window
+WHEN context usage reaches eight ninths of the continuation threshold (80% of the context window by default)
 THE SYSTEM SHALL display a warning indicator to the user
+
+WHERE a configured limit places the continuation threshold below 90% of the context window
+THE SYSTEM SHALL keep the indicator scaled to the full context window
+AND SHALL mark the continuation threshold on it
 
 WHEN an idle conversation has recorded context usage
 THE SYSTEM SHALL offer an option to trigger continuation manually regardless of warning threshold
@@ -1039,7 +1053,7 @@ THE SYSTEM SHALL behave identically to automatic continuation at threshold
 
 ### REQ-BED-024: Sub-Agent Context Exhaustion
 
-WHEN sub-agent context usage reaches threshold
+WHEN sub-agent context usage reaches 90% of the model's context window, regardless of any configured continuation token limit
 THE SYSTEM SHALL fail the sub-agent immediately
 AND NOT trigger continuation flow for sub-agents
 AND report failure to parent conversation as "context exhausted before result submission"

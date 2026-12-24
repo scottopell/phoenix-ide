@@ -3615,7 +3615,7 @@ pub fn transition_parent(
                     .with_effect(Effect::RequestLlm));
                 }
 
-                if should_trigger_continuation(&usage_data, context.context_window) {
+                if should_trigger_continuation(&usage_data, context) {
                     let tr = handle_context_exhaustion(
                         context,
                         content,
@@ -3802,7 +3802,7 @@ pub fn transition_parent(
             }
 
             // REQ-BED-019: Context exhaustion check (after propose_task/ask_user_question)
-            if should_trigger_continuation(&usage_data, context.context_window) {
+            if should_trigger_continuation(&usage_data, context) {
                 let tr = handle_context_exhaustion(
                     context,
                     content,
@@ -4502,7 +4502,7 @@ pub fn transition_sub_agent(
         ) => {
             let final_attempt = *attempt;
             // Context exhaustion check first (sub-agent fails immediately)
-            if should_trigger_continuation(&usage_data, context.context_window) {
+            if should_trigger_continuation(&usage_data, context) {
                 let tr = handle_context_exhaustion(
                     context,
                     content,
@@ -5121,10 +5121,7 @@ fn current_attempt(state: &ConvState) -> u32 {
 
 // Helper functions
 
-/// Threshold as fraction of context window for triggering continuation (REQ-BED-019)
-const CONTINUATION_THRESHOLD: f64 = 0.90;
-
-/// Check if context usage has exceeded the continuation threshold (REQ-BED-019).
+/// Check if context usage has reached the continuation threshold (REQ-BED-019).
 ///
 /// This is the sole trigger for a *completed* response (text-only, or a
 /// terminal `submit_result`/`submit_error`/`propose_task`/`ask_user_question`
@@ -5132,16 +5129,9 @@ const CONTINUATION_THRESHOLD: f64 = 0.90;
 /// budget. A declared output budget is reserved before *dispatch* — see
 /// `ConvContext::output_budget` and REQ-LLM-004f in `specs/llm/requirements.md`
 /// — not by lowering this post-response threshold, which would otherwise
-/// fail a successful response whose own usage is far below 90%.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
-fn should_trigger_continuation(usage: &UsageData, context_window: usize) -> bool {
-    let used = usage.context_window_used();
-    let threshold = (context_window as f64 * CONTINUATION_THRESHOLD) as u64;
-    used >= threshold
+/// fail a successful response whose own usage is far below it.
+fn should_trigger_continuation(usage: &UsageData, context: &ConvContext) -> bool {
+    context.context_exhausted_by(usage.context_window_used())
 }
 
 /// Handle context exhaustion based on conversation type (REQ-BED-019, REQ-BED-024)
@@ -5157,7 +5147,7 @@ fn handle_context_exhaustion(
     use crate::state::SubAgentOutcome;
 
     match ctx.context_exhaustion_behavior {
-        ContextExhaustionBehavior::ThresholdBasedContinuation => {
+        ContextExhaustionBehavior::ThresholdBasedContinuation { .. } => {
             let continuation_attempt =
                 overload_retry.map_or(1, |retry| (retry.attempt + 1).min(OVERLOAD_MAX_ATTEMPTS));
             let request = ContinuationSummaryRequest {
@@ -9345,6 +9335,51 @@ mod tests {
     // Context Exhaustion Tests (REQ-BED-019 through REQ-BED-024)
     // ========================================================================
 
+    fn context_with_window(context_window: usize) -> ConvContext {
+        ConvContext {
+            context_window,
+            ..test_context()
+        }
+    }
+
+    fn usage_of(input_tokens: u64) -> UsageData {
+        UsageData {
+            input_tokens,
+            output_tokens: 0,
+            reasoning_tokens: None,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn configured_limit_lowers_the_threshold_but_never_raises_it() {
+        let mut context = context_with_window(1_000_000);
+        context.set_continuation_token_limit(Some(400_000));
+        assert!(!should_trigger_continuation(&usage_of(399_999), &context));
+        assert!(should_trigger_continuation(&usage_of(400_000), &context));
+
+        context.set_continuation_token_limit(Some(950_000));
+        assert!(!should_trigger_continuation(&usage_of(899_999), &context));
+        assert!(should_trigger_continuation(&usage_of(900_000), &context));
+    }
+
+    #[test]
+    fn sub_agent_ignores_the_configured_limit() {
+        let mut context = ConvContext::sub_agent(
+            "sub",
+            PathBuf::from("/tmp"),
+            "test-model",
+            1_000_000,
+            16_384,
+            "root",
+            None,
+        );
+        context.set_continuation_token_limit(Some(400_000));
+        assert!(!should_trigger_continuation(&usage_of(899_999), &context));
+        assert!(should_trigger_continuation(&usage_of(900_000), &context));
+    }
+
     #[test]
     fn test_threshold_boundary_below() {
         // 89.9% should NOT trigger continuation
@@ -9356,7 +9391,7 @@ mod tests {
             cache_creation_tokens: 0,
         };
         assert!(
-            !should_trigger_continuation(&usage, 100_000),
+            !should_trigger_continuation(&usage, &context_with_window(100_000)),
             "89.9% should not trigger continuation"
         );
     }
@@ -9378,7 +9413,10 @@ mod tests {
             cache_read_tokens: 0,
         };
 
-        assert!(!should_trigger_continuation(&usage, 272_000));
+        assert!(!should_trigger_continuation(
+            &usage,
+            &context_with_window(272_000)
+        ));
     }
 
     #[test]
@@ -9392,7 +9430,7 @@ mod tests {
             cache_creation_tokens: 0,
         };
         assert!(
-            should_trigger_continuation(&usage, 100_000),
+            should_trigger_continuation(&usage, &context_with_window(100_000)),
             "90% should trigger continuation"
         );
     }
@@ -9408,7 +9446,7 @@ mod tests {
             cache_creation_tokens: 0,
         };
         assert!(
-            should_trigger_continuation(&usage, 100_000),
+            should_trigger_continuation(&usage, &context_with_window(100_000)),
             "90.1% should trigger continuation"
         );
     }
@@ -9424,7 +9462,7 @@ mod tests {
             cache_creation_tokens: 0,
         };
         assert!(
-            should_trigger_continuation(&usage, 100_000),
+            should_trigger_continuation(&usage, &context_with_window(100_000)),
             "Combined tokens should count toward threshold"
         );
     }

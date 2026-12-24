@@ -25,6 +25,7 @@ export function resolvePlanRoute(model: ModelInfo, plan: string | null | undefin
   return {
     ...model,
     context_window: route.context_window,
+    continuation_threshold: route.continuation_threshold,
     effort_capabilities: route.effort_capabilities,
     service_tier_capabilities: route.service_tier_capabilities,
   };

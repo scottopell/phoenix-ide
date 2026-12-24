@@ -95,7 +95,7 @@ defaults and this document do not disagree.
 
 One further parameter is derived per request rather than fixed config, so it
 carries no Allium default: `clear_trigger` (the high-water mark, a fraction of the
-model's context window, compared against the last turn's reported prompt size).
+model's input room or a lower configured `[compaction]` limit, compared against the last turn's reported prompt size).
 Its fraction is set at implementation against the deployed models' windows and
 recorded here once benchmarked. There is no `target_after_clear`: a sweep always
 clears the whole prefix outside the recency floor, so `keep_recent_rounds` alone

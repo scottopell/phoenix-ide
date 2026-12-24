@@ -7348,6 +7348,10 @@ impl RuntimeManager {
                 access_plan.clone(),
             )
         };
+        context.set_continuation_token_limit(
+            self.llm_registry
+                .continuation_token_limit(&model_id, context_window),
+        );
         if let Some((run_id, max_turns)) = sub_agent_execution {
             context.sub_agent_run_id = Some(run_id);
             context.max_turns = max_turns;

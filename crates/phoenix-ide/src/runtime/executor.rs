@@ -84,6 +84,15 @@ fn route_limits(registry: &ModelRegistry, context: &ConvContext) -> Option<(usiz
     Some((window, output))
 }
 
+fn refresh_route_limits(registry: &ModelRegistry, context: &mut ConvContext) {
+    if let Some((window, output)) = route_limits(registry, context) {
+        context.context_window = window;
+        context.output_budget = output;
+        let limit = registry.continuation_token_limit(&context.model_id, window);
+        context.set_continuation_token_limit(limit);
+    }
+}
+
 #[cfg(test)]
 mod concurrent_tools_tests;
 mod continuation;
@@ -1258,16 +1267,6 @@ mod provider_replay_lifecycle_tests {
             },
         ));
     }
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
-fn response_exceeds_context_threshold(usage: &phoenix_llm::Usage, context_window: usize) -> bool {
-    let threshold = (context_window as f64 * 0.90) as u64;
-    usage.context_window_used() >= threshold
 }
 
 fn content_contains_only_terminal_tool_call(
@@ -5028,7 +5027,9 @@ where
             if self.context.is_sub_agent
                 && self.grace_turn_granted
                 && !grace_response_can_enter_reducer(content, tool_calls)
-                && !response_exceeds_context_threshold(usage, self.context.context_window)
+                && !self
+                    .context
+                    .context_exhausted_by(usage.context_window_used())
             {
                 tracing::debug!(
                     conv_id = %self.context.conversation_id,
@@ -10950,10 +10951,7 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
         let planning_started = phoenix_time::Instant::now();
-        if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
-            self.context.context_window = window;
-            self.context.output_budget = output;
-        }
+        refresh_route_limits(&self.llm_registry, &mut self.context);
         if self.conversation_is_in_history().await {
             return Ok(Some(Event::UserCancel {
                 reason: Some("conversation_in_history".to_string()),
@@ -11424,6 +11422,11 @@ where
             ));
         let mut counting = CountingBudget::new();
         let clearing_room = input_limit.saturating_sub(trusted_token_reserve);
+        // A configured continuation limit must not preempt clearing (REQ-STR-001).
+        let sweep_room = self
+            .context
+            .continuation_token_limit()
+            .map_or(clearing_room, |limit| clearing_room.min(limit));
         let reported_pressure = self.storage.get_last_turn_prompt_tokens(&conv_id).await.unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to read last-turn usage; holding proactive clearing watermark");
             None
@@ -11438,7 +11441,7 @@ where
             &self.clearable_names,
             prior_watermark,
             reported_pressure,
-            clearing_room,
+            sweep_room,
         )
         .new_watermark
             > prior_watermark;
@@ -11471,11 +11474,13 @@ where
             .provider
             .map(|count| i64::try_from(count.tokens()).unwrap_or(i64::MAX))
             .or(reported_pressure);
-        let should_sweep = proposed_sweep
+        let sweep_trigger = sweep_room * CLEAR_TRIGGER_NUM / CLEAR_TRIGGER_DEN;
+        let limit_pressure = (self.context.continuation_token_limit().is_some()
+            && accounting.occupancy() > sweep_trigger)
+            .then(|| i64::try_from(accounting.occupancy()).unwrap_or(i64::MAX));
+        let reported_sweep = proposed_sweep
             && sweep_pressure.is_some_and(|pressure| {
-                pressure
-                    > i64::try_from(clearing_room * CLEAR_TRIGGER_NUM / CLEAR_TRIGGER_DEN)
-                        .unwrap_or(i64::MAX)
+                pressure > i64::try_from(sweep_trigger).unwrap_or(i64::MAX)
             });
         let initial_local = accounting.local_prediction;
         let attempt_capture = phoenix_llm::LlmAttemptCapture::new();
@@ -11489,18 +11494,18 @@ where
         };
         let mut planned_request = accounting.request().clone();
         let mut clearing_changed = false;
-        if exceeds_capacity || should_sweep {
+        if exceeds_capacity || limit_pressure.is_some() || reported_sweep {
             let input_budget = if exceeds_capacity {
                 EstimateShape::Ordinary
                     .raw_budget(clearing_room)
                     .saturating_sub(fixed_tokens)
             } else {
-                clearing_room
+                sweep_room
             };
             let pressure = if exceeds_capacity {
                 Some(i64::try_from(estimate_messages_tokens(&frozen_messages)).unwrap_or(i64::MAX))
             } else {
-                sweep_pressure
+                limit_pressure.or(sweep_pressure)
             };
             frozen_messages = assemble_cleared_messages_with_pressure(
                 &self.storage,
@@ -13076,15 +13081,25 @@ where
             cache_key: PromptCacheKey::stable(&self.context.conversation_id),
         };
         let mut counting = CountingBudget::new();
-        let capacity = SuccessorCapacity {
-            context_window: capacity::planning_context_window(
-                client.as_ref(),
-                self.context.context_window,
-                self.context.output_budget,
-            ),
+        let planning_window = capacity::planning_context_window(
+            client.as_ref(),
+            self.context.context_window,
+            self.context.output_budget,
+        );
+        let model_capacity = SuccessorCapacity {
+            context_window: planning_window,
             ordinary_overhead_tokens: estimate_fixed_request_tokens(&system, &tool_availability)
                 .saturating_add(MESSAGE_OVERHEAD_TOKENS),
             output_tokens: self.context.output_budget,
+            minimum_handoff_tokens: 0,
+        };
+        // An accepted opening, or a review the configured limit leaves no useful
+        // room for, is bound only by what the model can hold.
+        let limited_capacity = model_capacity.limited_to(self.context.continuation_token_limit());
+        let capacity = if reserved_opening || limited_capacity.handoff_budget().is_err() {
+            model_capacity
+        } else {
+            limited_capacity
         };
         let describe = |text: &str, authority: phoenix_core::domain::product_conversation::ContinuationOpeningAuthority| {
             let tokens = match authority {
@@ -13128,7 +13143,7 @@ where
                 &self.context.conversation_id,
                 &self.context.root_conversation_id,
                 client.as_ref(),
-                capacity.context_window,
+                planning_window,
                 review.source.fits(),
                 projection_started,
             ))
@@ -13181,15 +13196,13 @@ where
                 client.as_ref(),
                 request,
                 input,
-                capacity
-                    .context_window
-                    .saturating_sub(capacity.output_tokens),
+                planning_window.saturating_sub(capacity.output_tokens),
             )
             .await;
         let plan_outcome = if accounting
             .occupancy()
             .saturating_add(capacity.output_tokens)
-            > capacity.context_window
+            > planning_window
         {
             RequestPlanOutcome::CapacityConflict
         } else {
@@ -13205,7 +13218,7 @@ where
                         .expect("shortening identity"),
                     client.as_ref(),
                     RequestPlanKind::HandoffShortening,
-                    capacity.context_window,
+                    planning_window,
                     input,
                     InputReductionAction::None,
                     plan_outcome,
@@ -13216,9 +13229,9 @@ where
         if accounting
             .occupancy()
             .saturating_add(capacity.output_tokens)
-            > capacity.context_window
+            > planning_window
         {
-            review.shortening = super::HandoffShorteningResult::Failed { error: format!("The complete shortening request needs an estimated {input} input tokens plus {} output tokens in a {}-token context. The protected source was not clipped. Manually edit it or explicitly change model.", capacity.output_tokens, capacity.context_window) };
+            review.shortening = super::HandoffShorteningResult::Failed { error: format!("The complete shortening request needs an estimated {input} input tokens plus {} output tokens in a {}-token context. The protected source was not clipped. Manually edit it or explicitly change model.", capacity.output_tokens, planning_window) };
             return Ok(review);
         }
         let request = accounting.into_request();
@@ -13326,10 +13339,7 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
         let planning_started = phoenix_time::Instant::now();
-        if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
-            self.context.context_window = window;
-            self.context.output_budget = output;
-        }
+        refresh_route_limits(&self.llm_registry, &mut self.context);
         let operation_id = request.operation_id;
         let rejected_tool_calls = request.rejected_tool_calls;
         let retry_attempt = request.attempt;
@@ -13487,7 +13497,9 @@ where
             )
             .saturating_add(MESSAGE_OVERHEAD_TOKENS),
             output_tokens: self.context.output_budget,
-        };
+            minimum_handoff_tokens: 0,
+        }
+        .limited_to(self.context.continuation_token_limit());
         if successor_capacity.handoff_budget().is_err() {
             let mut required_request = successor_request.clone();
             required_request.messages = vec![LlmMessage {
@@ -13505,7 +13517,8 @@ where
                     successor_capacity
                         .ordinary_overhead_tokens
                         .saturating_add(estimate_successor_handoff_tokens("")),
-                    context_window
+                    successor_capacity
+                        .context_window
                         .saturating_sub(continuation_output_reserve)
                         .saturating_sub(capacity::SUCCESSOR_WORKING_ROOM_TOKENS),
                 )
@@ -14030,7 +14043,7 @@ where
                     let projected_handoff_tokens = estimate_successor_handoff_tokens(&summary);
                     let mut successor_review = super::HandoffCapacityReview {
                         counting_method: super::CapacityCountingMethod::ConservativeLocalEstimate,
-                        context_window_tokens: context_window,
+                        context_window_tokens: successor_capacity.context_window,
                         required_overhead_tokens: successor_capacity.ordinary_overhead_tokens,
                         output_reservation_tokens: successor_capacity.output_tokens,
                         successor_working_room_tokens: successor_capacity.working_room_tokens(),
@@ -14077,7 +14090,8 @@ where
                     let successor_validation = if successor_review.fits() {
                         Ok(())
                     } else if let Some(provider_tokens) = successor_review.provider_input_tokens {
-                        let input_limit = context_window
+                        let input_limit = successor_capacity
+                            .context_window
                             .saturating_sub(successor_review.output_reservation_tokens)
                             .saturating_sub(successor_review.successor_working_room_tokens);
                         Err(format!("The provider counted {provider_tokens} input tokens for the successor, exceeding its {input_limit}-token input budget after the output reservation and successor working room. Review a shorter handoff or select a model with more input capacity."))
@@ -19290,6 +19304,64 @@ mod authoritative_user_message_effect_tests {
         assert_eq!(message.content, original);
     }
 
+    #[test]
+    fn route_refresh_installs_the_configured_limit_for_parents_only() {
+        let registry = ModelRegistry::new(&phoenix_llm::LlmConfig {
+            anthropic_api_key: Some("test-only-not-a-credential".into()),
+            compaction: phoenix_llm::CompactionThresholds::for_test_large_context(400_000),
+            ..phoenix_llm::LlmConfig::default()
+        });
+        let plan = Some("anthropic".to_string());
+        let model = "claude-sonnet-5-5";
+        let mut parent = ConvContext::new("p", "/tmp".into(), model, 1, 1, plan.clone());
+        let mut child = ConvContext::sub_agent("c", "/tmp".into(), model, 1, 1, "p", plan);
+        refresh_route_limits(&registry, &mut parent);
+        refresh_route_limits(&registry, &mut child);
+        assert_eq!(parent.context_window, 1_000_000);
+        assert!(!parent.context_exhausted_by(399_999));
+        assert!(parent.context_exhausted_by(400_000));
+        assert!(!child.context_exhausted_by(899_999));
+        assert!(child.context_exhausted_by(900_000));
+    }
+
+    #[tokio::test]
+    async fn configured_limit_bounds_the_requested_handoff() {
+        let (mut rt, storage, _rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        rt.context.context_window = 1_000_000;
+        rt.context.output_budget = 32_768;
+        rt.context.set_continuation_token_limit(Some(400_000));
+        let conv = rt.context.conversation_id.clone();
+        storage
+            .add_message("m", &conv, &MessageContent::user("work"), None, None)
+            .await
+            .unwrap();
+        let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+            operation_id: "bounded-handoff".into(),
+            rejected_tool_calls: vec![],
+            attempt: 1,
+        };
+        rt.state = ConvState::AwaitingContinuation {
+            request: request.clone(),
+        };
+        rt.execute_effect(Effect::RequestContinuation { request })
+            .await
+            .unwrap();
+        rt.llm_task_handle.take().unwrap().await.unwrap();
+        let requests = rt.llm_client.recorded_requests();
+        let prompt = format!("{:?}", requests[0].messages.last().unwrap().content);
+        let target: usize = prompt
+            .split("must be at most ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((200_000..=300_000).contains(&target), "{target}");
+    }
+
     #[tokio::test]
     async fn preflight_pressure_below_completed_threshold_enters_real_compaction() {
         let (mut rt, storage, _rx) = runtime(
@@ -19572,6 +19644,100 @@ mod authoritative_user_message_effect_tests {
             MessageContent::continuation(original)
         );
         assert_eq!(storage.handoff_candidates.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_handoff_recovers_when_the_limit_leaves_no_useful_room() {
+        // Nothing left after working room, then only a sliver.
+        for limit in [8_000, 14_000] {
+            let (mut rt, _storage, _rx) = runtime(
+                DirectTurnMaterializationEligibility::StaleAuthority,
+                AuthoritativeUserMessageMaterialization::StaleAuthority,
+            );
+            rt.context.context_window = 1_000_000;
+            rt.context.output_budget = 128_000;
+            rt.context.set_continuation_token_limit(Some(limit));
+            rt.state = ConvState::ContextExhausted {
+                summary: "generated".into(),
+            };
+            let review = rt
+                .review_handoff("continue from here".into(), false, None)
+                .await
+                .unwrap();
+            assert!(review.source.fits());
+            assert!(review
+                .source
+                .handoff_target_tokens()
+                .is_some_and(|target| target > 100_000));
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_limit_does_not_reject_an_accepted_opening() {
+        use phoenix_core::domain::product_conversation::ContinuationOpeningAuthority;
+        let (mut rt, _storage, _rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        rt.context.context_window = 1_000_000;
+        rt.context.output_budget = 128_000;
+        rt.context.set_continuation_token_limit(Some(50_000));
+        rt.state = ConvState::Idle;
+        let review = rt
+            .review_handoff_input(super::super::HandoffReviewInput::ReservedGeneratedOpening(
+                phoenix_db::ContinuationDispatchIntent {
+                    parent_conversation_id: "parent".into(),
+                    successor_conversation_id: rt.context.conversation_id.clone(),
+                    message_id: phoenix_workflow::ClientTurnKey::new("opening").unwrap(),
+                    handoff: "retained context ".repeat(20_000),
+                    user_agent: None,
+                    opening_authority: ContinuationOpeningAuthority::GeneratedPredecessorContext,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(review.source.fits());
+    }
+
+    #[tokio::test]
+    async fn configured_limit_does_not_block_shortening_an_oversized_handoff() {
+        let (mut rt, storage, _rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        rt.context.context_window = 1_000_000;
+        rt.context.output_budget = 128_000;
+        rt.context.set_continuation_token_limit(Some(50_000));
+        let original = "retained context ".repeat(20_000);
+        rt.state = ConvState::ContextExhausted {
+            summary: original.clone(),
+        };
+        storage
+            .add_message(
+                "original",
+                &rt.context.conversation_id,
+                &MessageContent::continuation(&original),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        rt.llm_client
+            .queue_response(phoenix_llm::LlmResponse::non_streaming(
+                vec![ContentBlock::text("short candidate")],
+                true,
+                phoenix_llm::Usage::default(),
+            ));
+        let review = rt.review_handoff(original, true, None).await.unwrap();
+        assert!(!review.source.fits());
+        assert!(review
+            .source
+            .handoff_target_tokens()
+            .is_some_and(|target| target < 50_000));
+        assert!(matches!(
+            review.shortening,
+            super::super::HandoffShorteningResult::Generated { capacity, .. } if capacity.fits()
+        ));
     }
 
     #[tokio::test]
@@ -37683,10 +37849,15 @@ mod stale_tool_result_clearing_tests {
                     .map(|tokens| ProviderInputCount::OpenAiCompleteInput { tokens }))
             }
         }
-        for (pressure, tokens, swept, counts) in [
-            (180_000, None, true, 1),
-            (180_000, Some(10_000), false, 1),
-            (1_000, None, false, 0),
+        for (pressure, tokens, limit, swept, counts) in [
+            (180_000, None, None, true, 1),
+            (180_000, Some(10_000), None, false, 1),
+            (1_000, None, None, false, 0),
+            (90_000, None, None, false, 0),
+            (90_000, None, Some(100_000), true, 1),
+            (1_000, None, Some(5_000), true, 0),
+            (1_000, None, Some(14_000), true, 0),
+            (1_000, None, Some(100_000), false, 0),
         ] {
             let cwd = tempfile::TempDir::new().unwrap();
             let conv = "ordinary-proactive-clearing";
@@ -37730,6 +37901,7 @@ mod stale_tool_result_clearing_tests {
                 event_tx,
                 SseBroadcaster::new(16, 0),
             );
+            runtime.context.set_continuation_token_limit(limit);
             assert!(runtime
                 .execute_effect(Effect::RequestLlm)
                 .await

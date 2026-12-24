@@ -2997,13 +2997,22 @@ pub struct SubAgentSpec {
 }
 
 /// How a conversation handles approaching context limits
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextExhaustionBehavior {
-    /// Normal conversations: trigger continuation at 90% threshold
-    #[default]
-    ThresholdBasedContinuation,
+    /// Normal conversations: trigger continuation at
+    /// [`context_threshold_tokens`] (REQ-BED-019). `token_limit` is the
+    /// operator's `[compaction]` value for the active route, if any.
+    ThresholdBasedContinuation { token_limit: Option<usize> },
     /// Sub-agents: fail immediately (no continuation flow)
     IntentionallyUnhandled,
+}
+
+/// Used tokens at which a context counts as exhausted (REQ-BED-019): 90% of the
+/// window, or the configured limit when that is lower.
+#[must_use]
+pub fn context_threshold_tokens(context_window: usize, token_limit: Option<usize>) -> usize {
+    let default = context_window.saturating_mul(9) / 10;
+    token_limit.map_or(default, |limit| limit.min(default))
 }
 
 /// Simplified mode identifier for state machine guards.
@@ -3162,7 +3171,9 @@ impl ConvContext {
             service_tier: crate::domain::llm_types::ServiceTier::Standard,
             context_window,
             output_budget,
-            context_exhaustion_behavior: ContextExhaustionBehavior::ThresholdBasedContinuation,
+            context_exhaustion_behavior: ContextExhaustionBehavior::ThresholdBasedContinuation {
+                token_limit: None,
+            },
             mode_context: None,
             explore_bash: ExploreBashCapability::Unavailable,
             max_turns: 0,
@@ -3221,6 +3232,34 @@ impl ConvContext {
             crate::work_scope::ResourceScopeKey::Unattached(context.conversation_id.clone());
         context.profile = RuntimeProfile::NamedCoordinator { instructions };
         context
+    }
+
+    /// Install the configured continuation limit for the active route. A
+    /// sub-agent has no continuation flow, so it keeps the default threshold.
+    pub fn set_continuation_token_limit(&mut self, limit: Option<usize>) {
+        match &mut self.context_exhaustion_behavior {
+            ContextExhaustionBehavior::ThresholdBasedContinuation { token_limit } => {
+                *token_limit = limit;
+            }
+            ContextExhaustionBehavior::IntentionallyUnhandled => {}
+        }
+    }
+
+    #[must_use]
+    pub fn continuation_token_limit(&self) -> Option<usize> {
+        match self.context_exhaustion_behavior {
+            ContextExhaustionBehavior::ThresholdBasedContinuation { token_limit } => token_limit,
+            ContextExhaustionBehavior::IntentionallyUnhandled => None,
+        }
+    }
+
+    /// Whether `used_tokens` reaches this conversation's threshold
+    /// (REQ-BED-019, REQ-BED-024).
+    #[must_use]
+    pub fn context_exhausted_by(&self, used_tokens: u64) -> bool {
+        let threshold =
+            context_threshold_tokens(self.context_window, self.continuation_token_limit());
+        used_tokens >= u64::try_from(threshold).unwrap_or(u64::MAX)
     }
 
     #[must_use]
