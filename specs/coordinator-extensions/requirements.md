@@ -210,11 +210,11 @@ and client identity. A Gmail Desktop grant additionally requires exactly the
 Gmail Desktop pin, the operator SHALL compare the exact grant ID from the
 successful native sign-in receipt with the eligible grant ID returned by the
 owner-only direct same-host `ember_grant` inspection. A slot inspection alone
-SHALL NOT stand in for a reviewed sign-in. For an absent receipt or a mismatch,
-the operator must establish a fresh native sign-in through the existing native
-connection removal/disconnect/sign-in workflow. Ordinary refresh preserves
-the existing grant lineage and does not require a new sign-in or pin. This
-requirement does not affect ordinary use of the grant.
+SHALL NOT stand in for a reviewed sign-in. If the receipt is absent, expired,
+or does not match the eligible grant, the operator SHALL NOT enable a pin for
+that grant. Ordinary refresh preserves the existing grant lineage and does not
+require a new sign-in or pin. This requirement does not affect ordinary use of
+the grant.
 A pinned refresh SHALL use that recorded target without redirects or discovery
 from a rejection response and SHALL retain the saved grant identity. A rejected
 operation SHALL fail without replay. Following recovery, operations SHALL use a
