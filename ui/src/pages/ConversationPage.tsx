@@ -178,6 +178,7 @@ export interface EmbeddedConversationProjection {
   filePathRootDir: string;
   systemPrompt?: string | undefined;
   modelContextWindow?: number | undefined;
+  continuationThreshold?: number | undefined;
 }
 
 interface EmbeddedConversationHostProps {
@@ -1863,6 +1864,7 @@ function ConversationPageContent({
       filePathRootDir: conversation?.worktree_path ?? conversation?.cwd ?? '/',
       systemPrompt: atom.systemPrompt ?? undefined,
       ...(actualModelContextWindow ? { modelContextWindow: actualModelContextWindow } : {}),
+      ...(continuationThreshold ? { continuationThreshold } : {}),
     });
     return () => {
       onProjectionChange(null);
@@ -1887,6 +1889,7 @@ function ConversationPageContent({
     conversation?.cwd,
     atom.systemPrompt,
     actualModelContextWindow,
+    continuationThreshold,
   ]);
 
   const localCreateIntent = readCreateIntent(conversationId);

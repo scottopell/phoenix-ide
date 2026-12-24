@@ -236,6 +236,7 @@ vi.mock('../components/TaskApprovalReader', () => ({
       <div data-testid="aggregate-task-approval-handlers">
         {String(typeof props['onApprove'] === 'function')}|{String(typeof props['onReject'] === 'function')}|{String(typeof props['onSendFeedback'] === 'function')}
       </div>
+      <div data-testid="aggregate-task-approval-threshold">{String(props['continuationThreshold'])}</div>
       <div data-testid="aggregate-task-approval-mutation-enabled">{String(props['mutationEnabled'])}</div>
       <button disabled={props['mutationEnabled'] === false} onClick={() => (props['onApprove'] as ((handoff: string) => void))('continue')}>approve task</button>
     </div>
@@ -2531,9 +2532,11 @@ describe('ProductConversationPage', () => {
     emitLatestProjection({
       convState: { type: 'awaiting_task_approval', title: 'Plan', priority: 'p1', plan: 'Do it' },
       modelContextWindow: 200_000,
+      continuationThreshold: 120_000,
     });
 
     expect(await screen.findByTestId('aggregate-task-approval-owner')).toBeInTheDocument();
+    expect(screen.getByTestId('aggregate-task-approval-threshold')).toHaveTextContent('120000');
     expect(screen.getByTestId('aggregate-task-approval-title')).toHaveTextContent('Plan');
     expect(screen.getByTestId('aggregate-task-approval-copy')).toHaveTextContent('Continue|Compact and continue');
     expect(embeddedConversationPageSpy).toHaveBeenLastCalledWith(expect.objectContaining({

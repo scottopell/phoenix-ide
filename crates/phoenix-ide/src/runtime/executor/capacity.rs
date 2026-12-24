@@ -72,7 +72,7 @@ impl SuccessorCapacity {
             .saturating_add(self.working_room_tokens());
         if required >= self.context_window {
             return Err(format!(
-                "Required instructions/tools (estimated {} tokens), output reservation ({}), and successor working room ({}) leave no handoff space in the {} tokens available to the successor. Handoff editing cannot fix required-overhead pressure; select a model with more available input capacity, raise a configured compaction threshold, or revise required instructions/tools.",
+                "Required instructions/tools (estimated {} tokens), output reservation ({}), and successor working room ({}) leave no handoff space in the {} tokens available to the successor. Handoff editing cannot fix required-overhead pressure; select a model with more available input capacity or revise required instructions/tools. If a configured compaction threshold caused this, raising it prevents it in other conversations.",
                 self.ordinary_overhead_tokens, self.output_tokens, self.working_room_tokens(), self.context_window,
             ));
         }

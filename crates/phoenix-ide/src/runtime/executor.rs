@@ -13088,7 +13088,12 @@ where
             context_window: capacity::successor_context_window(
                 planning_window,
                 self.context.output_budget,
-                self.context.continuation_token_limit(),
+                // An accepted opening is bound only by what the model can hold.
+                if reserved_opening {
+                    None
+                } else {
+                    self.context.continuation_token_limit()
+                },
             ),
             ordinary_overhead_tokens: estimate_fixed_request_tokens(&system, &tool_availability)
                 .saturating_add(MESSAGE_OVERHEAD_TOKENS),
@@ -19639,6 +19644,33 @@ mod authoritative_user_message_effect_tests {
             MessageContent::continuation(original)
         );
         assert_eq!(storage.handoff_candidates.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn configured_limit_does_not_reject_an_accepted_opening() {
+        use phoenix_core::domain::product_conversation::ContinuationOpeningAuthority;
+        let (mut rt, _storage, _rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        rt.context.context_window = 1_000_000;
+        rt.context.output_budget = 128_000;
+        rt.context.set_continuation_token_limit(Some(50_000));
+        rt.state = ConvState::Idle;
+        let review = rt
+            .review_handoff_input(super::super::HandoffReviewInput::ReservedGeneratedOpening(
+                phoenix_db::ContinuationDispatchIntent {
+                    parent_conversation_id: "parent".into(),
+                    successor_conversation_id: rt.context.conversation_id.clone(),
+                    message_id: phoenix_workflow::ClientTurnKey::new("opening").unwrap(),
+                    handoff: "retained context ".repeat(20_000),
+                    user_agent: None,
+                    opening_authority: ContinuationOpeningAuthority::GeneratedPredecessorContext,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(review.source.fits());
     }
 
     #[tokio::test]

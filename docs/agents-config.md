@@ -387,7 +387,9 @@ conversation's access plan, so an OpenAI model on the 272K Codex plan does not
 use `large_context_threshold`. Sub-agents cannot compact and keep the 90% limit.
 A lower threshold also makes Phoenix clear stale tool results earlier, and limits
 the handoff so the next conversation has room to work. If instructions and tools
-nearly fill the threshold, continuation stops with a capacity error; raise it.
+nearly fill the threshold, continuation stops with a capacity error. Change that
+conversation's model or write its handoff yourself, and raise the threshold to
+prevent the error in other conversations.
 
 Values must be at least 50000. Unknown fields and unknown model IDs stop startup
 with a diagnostic. Phoenix reads this table at startup, so restart it after a change.
