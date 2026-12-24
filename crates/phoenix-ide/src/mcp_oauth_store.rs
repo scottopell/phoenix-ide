@@ -14,7 +14,7 @@ use crate::tools::mcp::oauth::{
 };
 use async_trait::async_trait;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 type RotationSavedGate = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
@@ -22,11 +22,11 @@ type RotationSavedGate = (
 
 pub struct DbOAuthStore {
     db: Database,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     broker_save_gate: std::sync::Mutex<Option<RotationSavedGate>>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     broker_accept_gate: std::sync::Mutex<Option<RotationSavedGate>>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     broker_proof_gate: std::sync::Mutex<Option<RotationSavedGate>>,
 }
 
@@ -34,16 +34,16 @@ impl DbOAuthStore {
     pub fn new(db: Database) -> Self {
         Self {
             db,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             broker_save_gate: std::sync::Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             broker_accept_gate: std::sync::Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             broker_proof_gate: std::sync::Mutex::new(None),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn hold_next_broker_save(
         &self,
     ) -> (
@@ -53,7 +53,7 @@ impl DbOAuthStore {
         Self::arm_gate(&self.broker_save_gate)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn hold_next_broker_acceptance(
         &self,
     ) -> (
@@ -63,7 +63,7 @@ impl DbOAuthStore {
         Self::arm_gate(&self.broker_accept_gate)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn hold_next_broker_predecessor_proof(
         &self,
     ) -> (
@@ -73,7 +73,7 @@ impl DbOAuthStore {
         Self::arm_gate(&self.broker_proof_gate)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn arm_gate(
         gate: &std::sync::Mutex<Option<RotationSavedGate>>,
     ) -> (
@@ -86,7 +86,7 @@ impl DbOAuthStore {
         (event, resume)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     async fn pause_at_gate(gate: &std::sync::Mutex<Option<RotationSavedGate>>) {
         let gate = gate.lock().unwrap().take();
         if let Some((arrived, resume)) = gate {
@@ -319,7 +319,7 @@ impl OAuthStore for DbOAuthStore {
             )
             .await
             .map_err(|_| "broker renewal could not be saved".to_owned())?;
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         if staged && settlement == BrokerRotationSettlement::BrokerHandoff {
             Self::pause_at_gate(&self.broker_save_gate).await;
         }
@@ -353,7 +353,7 @@ impl OAuthStore for DbOAuthStore {
             )
             .await
             .map_err(|_| "broker predecessor could not be verified".to_owned())?;
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         if current {
             Self::pause_at_gate(&self.broker_proof_gate).await;
         }
@@ -374,7 +374,7 @@ impl OAuthStore for DbOAuthStore {
             )
             .await
             .map_err(|_| "broker rotation could not be accepted".to_owned())?;
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         if accepted {
             Self::pause_at_gate(&self.broker_accept_gate).await;
         }
