@@ -6887,6 +6887,228 @@ async fn project_blueprint_real_browser() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
+async fn product_cleanup_and_parent_first_custody_exclude_overlaps() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for parent_first in [false, true] {
+        for relationship in ["same", "nested", "ancestor", "disjoint"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(temp.path()).unwrap();
+            let source = root.join("source");
+            let shared = root.join("shared");
+            let developer = root.join("Developer");
+            let parent = developer.join("Phoenix");
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&developer)
+                .unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&parent)
+                .unwrap();
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["init", "-q", "-b", "main"])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success());
+            std::fs::write(source.join("tracked"), "fixture").unwrap();
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["add", "tracked"])
+                .current_dir(&source)
+                .status()
+                .unwrap()
+                .success());
+            assert!(phoenix_core::git::test_command(&[])
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "initial"
+                ])
+                .current_dir(&source)
+                .status()
+                .unwrap()
+                .success());
+            let mut db = phoenix_db::Database::open_migrated_for_test(
+                root.join("db.sqlite").to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                db = db.with_qualification_composition_parent(&parent).unwrap();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                db = db
+                    .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+                    .unwrap();
+            }
+            let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+                db.clone(),
+                std::sync::Arc::new(ProjectQualificationLlm::default()),
+            );
+            let project = uuid::Uuid::new_v4().to_string();
+            let request = uuid::Uuid::new_v4().to_string();
+            db.insert_project_blueprint(
+                &project,
+                "custody matrix",
+                &[
+                    ProjectBlueprintRoot {
+                        kind: ProjectRootKind::GitCheckout,
+                        location: source.to_str().unwrap().into(),
+                    },
+                    ProjectBlueprintRoot {
+                        kind: ProjectRootKind::Directory,
+                        location: shared.to_str().unwrap().into(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+            let (status, _) = accept_member(
+                State(state),
+                Path(project),
+                Json(MemberInput {
+                    request_id: request.clone(),
+                    workspace:
+                        phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+                    objective: None,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+            db.qualification_enable_worker_project(&request);
+            let now = phoenix_time::utc_now();
+            let project_claim = db
+                .claim_project_product_creation(
+                    &request,
+                    "project-worker",
+                    "project-token",
+                    now,
+                    chrono::Duration::minutes(10),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let target = parent.join(project_claim.job.product_conversation_id.as_str());
+            let candidate = match relationship {
+                "same" => target.clone(),
+                "nested" => target.join("nested"),
+                "ancestor" => parent.clone(),
+                "disjoint" => parent.join("disjoint"),
+                _ => unreachable!(),
+            };
+            let ordinary = phoenix_db::ProductCreationIntent {
+                cwd: source.to_str().unwrap().into(),
+                objective: "ordinary custody control".into(),
+                origin: phoenix_db::ProductCreationOrigin::UserApi,
+                model: None,
+                effort: None,
+                access_plan: None,
+                workspace:
+                    phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+                llm_language: phoenix_core::llm_language::LlmLanguage::default(),
+                images: Vec::new(),
+            };
+            db.accept_product_creation("ordinary", &ordinary)
+                .await
+                .unwrap();
+            let ordinary_claim = db
+                .claim_product_creation(
+                    "ordinary",
+                    "ordinary-worker",
+                    "ordinary-token",
+                    now,
+                    chrono::Duration::minutes(10),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            if parent_first {
+                db.prepare_parent_first_project_directory(&request, &project_claim.claim)
+                    .await
+                    .unwrap();
+            }
+            let reservation = db
+                .reserve_product_creation_resource(
+                    "ordinary-reservation",
+                    "ordinary",
+                    &ordinary_claim.claim,
+                    source.to_str().unwrap(),
+                    candidate.to_str().unwrap(),
+                    now,
+                )
+                .await;
+            if parent_first && relationship != "disjoint" {
+                assert!(
+                    matches!(reservation, Err(phoenix_db::DbError::Serialization(ref message)) if message.contains("parent-first workspace custody"))
+                );
+                assert!(db
+                    .get_product_creation_resource_reservations("ordinary")
+                    .await
+                    .unwrap()
+                    .is_empty());
+                continue;
+            }
+            assert!(reservation.unwrap());
+            assert!(db.cancel_product_creation("ordinary", now).await.unwrap());
+            let cleanup = db
+                .claim_next_product_creation_cleanup(
+                    "cleanup",
+                    "cleanup-token",
+                    now,
+                    chrono::Duration::minutes(10),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cleanup.job.request_id, "ordinary");
+            assert_eq!(cleanup.reservations.len(), 1);
+            assert_eq!(cleanup.reservations[0].status, "cleanup_required");
+            assert_eq!(
+                cleanup.reservations[0].resource_identity,
+                candidate.to_str().unwrap()
+            );
+            assert!(db
+                .admit_product_creation_cleanup_effect(
+                    &cleanup,
+                    &cleanup.reservations[0],
+                    "cleanup-effect"
+                )
+                .await
+                .unwrap());
+            let admitted: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id='ordinary' AND effect_token='cleanup-effect'").fetch_one(db.pool()).await.unwrap();
+            assert_eq!(admitted, 1);
+            if !parent_first {
+                let result = db
+                    .prepare_parent_first_project_directory(&request, &project_claim.claim)
+                    .await;
+                if relationship == "disjoint" {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        matches!(result, Err(phoenix_db::DbError::Serialization(ref message)) if message.contains("destination conflicts with existing custody"))
+                    );
+                    let intents: i64 = sqlx::query_scalar("SELECT count(*) FROM project_parent_first_preparations WHERE request_id=?1").bind(&request).fetch_one(db.pool()).await.unwrap();
+                    assert_eq!(intents, 0);
+                    assert!(!target.exists());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     use std::os::unix::fs::DirBuilderExt;
     let mut temp = QualificationTemp {
@@ -7964,6 +8186,13 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .execute(&mut *legacy).await.unwrap();
     sqlx::query("COMMIT").execute(&mut *legacy).await.unwrap();
     drop(legacy);
+    assert_eq!(
+        reopened_db
+            .verify_published_project_workspace_for_qualification(&request)
+            .await
+            .unwrap(),
+        expected_cwd
+    );
     let mut previous_swap_request: Option<String> = None;
     for (swap, cancel) in [(true, false), (false, false), (false, true)] {
         let db = reopened_db.clone();
