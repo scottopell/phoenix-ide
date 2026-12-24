@@ -11,6 +11,15 @@ receipt to review a grant for Ember. Refresh cannot establish fresh consent;
 removing the slot to force sign-in risks an outage and discards the saved
 predecessor. Phoenix does not have an account-identity comparison for this flow.
 
+## Options considered
+
+- Treat the new sign-in as proof of account continuity. Rejected: the native
+  slot cannot compare provider accounts, and old approvals must not transfer.
+- Remove and recreate the slot. Rejected: this discards the working connection
+  before the replacement is validated.
+- Explicitly replace the login in the existing slot, keeping the old grant
+  until a validated conditional save.
+
 ## Decision
 
 Keep the existing slot and require the direct credential-verified local owner
@@ -21,7 +30,8 @@ infer same-account continuity, broaden scopes, or change ordinary OAuth.
 Require fresh consent credentials, including a fresh refresh token, and
 validate the candidate privately. Bind preparation and cutover to the same slot,
 retained exchange target, client, source, and predecessor. Reobserve the source
-after the conditional update and before SQLite commit, rolling back on failure.
+and the unchanged, usable installed bearer after the conditional update and
+before SQLite commit, rolling back on failure.
 This is not atomic with filesystem state; the Desktop bearer retains its source
 guard at publication and dispatch. Stale status discards only the exact stale
 attempt, not a later attempt or an attempt merely claimed by its callback.

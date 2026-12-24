@@ -2223,6 +2223,37 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    fn synthetic_desktop_transport(
+        server: &TestServer,
+        canonical: &str,
+        auth: &HttpAuth,
+        bearer: &SharedBearer,
+        sink: &Arc<dyn ServerMessageSink>,
+    ) -> HttpTransport {
+        let connect = |url| {
+            HttpTransport::connect(
+                "gmail",
+                url,
+                &HashMap::new(),
+                auth,
+                bearer.clone(),
+                sink.clone(),
+            )
+        };
+        assert!(
+            connect(canonical).is_err(),
+            "missing synthetic route must not fall back to the provider"
+        );
+        DESKTOP_TEST_RESOURCE.sync_scope(server.url.clone(), || {
+            assert!(
+                connect(&server.url).is_err(),
+                "unrelated destinations are rejected"
+            );
+            connect(canonical).unwrap()
+        })
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn gmail_desktop_transport_refuses_stale_or_ordinary_bearers() {
         let (dir, config, desktop) = crate::gmail_desktop::tests::bound_bearer_fixture().await;
@@ -2240,29 +2271,8 @@ pub(crate) mod tests {
         let cell: SharedBearer = Arc::default();
         *cell.write().unwrap() = Some(desktop);
         let sink = discard_sink();
-        let connect = |url| {
-            HttpTransport::connect(
-                "gmail",
-                url,
-                &HashMap::new(),
-                &auth,
-                cell.clone(),
-                sink.clone(),
-            )
-        };
-        assert!(
-            connect(&url).is_err(),
-            "missing synthetic route must not fall back to the provider"
-        );
-        let transport = DESKTOP_TEST_RESOURCE
-            .scope(server.url.clone(), async {
-                assert!(
-                    connect(&server.url).is_err(),
-                    "unrelated destinations are rejected"
-                );
-                connect(&url).unwrap()
-            })
-            .await;
+        let connect = || synthetic_desktop_transport(&server, &url, &auth, &cell, &sink);
+        let transport = connect();
         let timeout = Duration::from_secs(5);
         let params = serde_json::json!({});
         let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
@@ -2315,8 +2325,7 @@ pub(crate) mod tests {
                 Err(TransportError::Unauthorized { .. })
             ));
             assert!(stream.open(None).await.is_err());
-            let mut retiring = connect(&url).unwrap();
-            retiring.url.clone_from(&server.url);
+            let retiring = connect();
             *retiring.session_id.lock().unwrap() = Some("still-local".into());
             retiring.shutdown().await.unwrap();
             assert_eq!(server.recorded().len(), 3);

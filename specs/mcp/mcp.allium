@@ -1017,7 +1017,10 @@ rule CommitReadyReplacement {
         -- grant check, conditional store write, old retirement and installation
         -- against recovery. Hold the slot mutation fence through this operation.
         -- The conditional saved-grant write is the commit boundary: match the
-        -- eligible predecessor atomically with writing the fresh grant. A stale
+        -- eligible predecessor atomically with writing the fresh grant. After
+        -- the conditional update, reobserve source and expiry and check the
+        -- unchanged installed refresh-bound bearer remains usable before commit.
+        -- A stale
         -- predecessor or save failure takes DiscardReadyReauthorization instead;
         -- it cannot advance the epoch or clean up the serving transport.
         -- Only after commit, retire the old transport; old_retired is the

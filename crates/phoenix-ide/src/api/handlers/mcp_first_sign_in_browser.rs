@@ -33,6 +33,7 @@ struct Traffic {
     calls: usize,
     code_requests: usize,
     refresh_requests: usize,
+    sibling_metadata_requests: usize,
     invalid_state_sent: bool,
     challenge: Option<String>,
 }
@@ -271,7 +272,16 @@ async fn qualify() {
         .route("/token", post(token))
         .route("/mcp", post(mcp).get(mcp_session).delete(mcp_session))
         .route("/.well-known/oauth-protected-resource/mcp", get(|State(p): State<Provider>| async move {
-            Json(json!({"resource": p.resource, "authorization_servers": [p.base]}))
+            let issuers = if p.traffic.lock().unwrap().code_requests >= 3 {
+                vec![format!("{}/sibling", p.base), p.base]
+            } else {
+                vec![p.base]
+            };
+            Json(json!({"resource": p.resource, "authorization_servers": issuers}))
+        }))
+        .route("/.well-known/oauth-authorization-server/sibling", get(|State(p): State<Provider>| async move {
+            p.traffic.lock().unwrap().sibling_metadata_requests += 1;
+            StatusCode::NOT_FOUND
         }))
         .route("/.well-known/oauth-authorization-server", get(|State(p): State<Provider>| async move {
             Json(json!({"issuer": p.base, "authorization_endpoint": format!("{}/authorize", p.base),
@@ -432,6 +442,10 @@ async fn qualify() {
             "only state-valid callbacks exchanged codes"
         );
         assert_eq!(t.refresh_requests, 2, "rotation and definitive rejection");
+        assert_eq!(
+            t.sibling_metadata_requests, 0,
+            "replacement uses only its retained issuer"
+        );
         assert_eq!(t.calls, 7, "no failed tool call was replayed");
         assert!(
             t.lists >= 2,

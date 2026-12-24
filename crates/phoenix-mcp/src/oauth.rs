@@ -227,6 +227,9 @@ pub trait OAuthStore: Send + Sync {
     async fn complete_removal(&self, server_name: &str) -> Result<(), String>;
 }
 
+#[cfg(test)]
+type ReadyWriteProbe = Box<dyn FnOnce() + Send>;
+
 /// In-memory [`OAuthStore`]: the default for a manager constructed without a
 /// database, and the store the transport tests script against.
 #[derive(Default)]
@@ -237,6 +240,8 @@ pub struct MemoryOAuthStore {
     removals: std::sync::Mutex<std::collections::HashSet<String>>,
     #[cfg(test)]
     pub(crate) fail_next_refresh_write: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) before_ready_write_guard: std::sync::Mutex<Option<ReadyWriteProbe>>,
 }
 
 #[async_trait]
@@ -427,15 +432,24 @@ impl OAuthStore for MemoryOAuthStore {
             || old.token.refresh_target.as_ref() != expected_target
             || expected_target.is_some_and(|expected| {
                 token.refresh_target.as_ref() != Some(expected)
-                    || token.refresh_token.as_ref().is_none_or(String::is_empty)
+                    || token
+                        .refresh_token
+                        .as_deref()
+                        .is_none_or(|token| token.trim().is_empty())
             })
             || old.token.gmail_desktop_binding != token.gmail_desktop_binding
             || (token.gmail_desktop_binding.is_some()
                 && (expected_target.is_none() || token.loopback_registration_id.is_some()))
             || old.token.scopes != expected_scopes
             || expected_scopes.is_empty()
-            || !can_commit()
         {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if let Some(probe) = self.before_ready_write_guard.lock().unwrap().take() {
+            probe();
+        }
+        if !can_commit() {
             return Ok(false);
         }
         *old = OAuthTokenRecord {

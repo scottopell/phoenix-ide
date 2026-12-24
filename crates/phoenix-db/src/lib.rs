@@ -4583,7 +4583,10 @@ impl Database {
             || target.client_id != registration.client_id
             || expected_target.is_some_and(|expected| expected != target)
             || (expected_target.is_some()
-                && token.refresh_token.as_ref().is_none_or(String::is_empty))
+                && token
+                    .refresh_token
+                    .as_ref()
+                    .is_none_or(|refresh_token| refresh_token.trim().is_empty()))
             || (token.gmail_desktop_binding.is_some()
                 && (expected_target.is_none() || token.loopback_registration_id.is_some()))
             || predecessor == replacement
@@ -20865,6 +20868,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn ready_oauth_replacement_requires_bound_provenance_and_new_refresh() {
         let db = Database::open_in_memory().await.unwrap();
         let registration = McpOAuthRegistrationRow {
@@ -20909,6 +20913,10 @@ mod tests {
             refresh_token: None,
             ..new.clone()
         };
+        let whitespace_refresh = McpOAuthTokenWrite {
+            refresh_token: Some(" \t\n ".into()),
+            ..new.clone()
+        };
         let wrong_target = McpOAuthTokenWrite {
             refresh_target: Some(other_target.clone()),
             ..new.clone()
@@ -20917,6 +20925,7 @@ mod tests {
         for (expected, candidate) in [
             (None, &new),
             (Some(&target), &no_refresh),
+            (Some(&target), &whitespace_refresh),
             (Some(&target), &wrong_target),
             (Some(&other_target), &wrong_target),
         ] {

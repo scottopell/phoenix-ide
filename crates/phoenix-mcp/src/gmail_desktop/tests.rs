@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     gmail_desktop_mode,
-    oauth::{GmailDesktopBinding, McpOAuthRefreshTarget, OAuthTokenRecord, OAuthTokenWrite},
+    oauth::{
+        GmailDesktopBinding, McpOAuthRefreshTarget, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
+    },
     GmailDesktopMode, McpClientManager, McpServerConfig, OAuthBearer, OAuthCallbackError,
     OAuthHandshakeAction, OAuthRuntime, PendingAuthFlow, SupervisorHandle, SupervisorState,
 };
@@ -1268,28 +1270,54 @@ async fn ember_gmail_desktop_pin_lists_and_calls_only_current_synthetic_grant() 
 
 #[tokio::test]
 async fn ready_desktop_replacement_keeps_the_guard_and_retires_the_old_ember_pin() {
-    exercise_ready_desktop_replacement(SidecarChange::AfterInstall).await;
+    exercise_ready_desktop_replacement(ReplacementEvent::AfterInstall, token_reply()).await;
+}
+
+#[tokio::test]
+async fn ready_desktop_replacement_rejects_missing_refresh_credential() {
+    let mut reply = token_reply();
+    reply.as_object_mut().unwrap().remove("refresh_token");
+    exercise_ready_desktop_replacement(ReplacementEvent::AfterInstall, reply).await;
+}
+
+#[tokio::test]
+async fn ready_desktop_replacement_rejects_blank_refresh_credential() {
+    let mut reply = token_reply();
+    reply["refresh_token"] = json!("  \t");
+    exercise_ready_desktop_replacement(ReplacementEvent::AfterInstall, reply).await;
 }
 
 #[tokio::test]
 async fn ready_desktop_replacement_refuses_a_changed_sidecar_before_dispatch() {
-    exercise_ready_desktop_replacement(SidecarChange::DuringExchange).await;
+    exercise_ready_desktop_replacement(ReplacementEvent::DuringExchange, token_reply()).await;
 }
 
 #[tokio::test]
 async fn ready_desktop_replacement_status_invalidates_a_link_after_source_change() {
-    exercise_ready_desktop_replacement(SidecarChange::BeforeCallback).await;
+    exercise_ready_desktop_replacement(ReplacementEvent::BeforeCallback, token_reply()).await;
+}
+
+#[tokio::test]
+async fn ready_desktop_replacement_rechecks_predecessor_at_save() {
+    for event in [
+        ReplacementEvent::PredecessorRejectedAtSave,
+        ReplacementEvent::PredecessorExpiredAtSave,
+    ] {
+        exercise_ready_desktop_replacement(event, token_reply()).await;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SidecarChange {
+enum ReplacementEvent {
+    PredecessorRejectedAtSave,
+    PredecessorExpiredAtSave,
     BeforeCallback,
     DuringExchange,
     AfterInstall,
 }
 
 #[allow(clippy::too_many_lines)]
-async fn exercise_ready_desktop_replacement(change: SidecarChange) {
+async fn exercise_ready_desktop_replacement(change: ReplacementEvent, reply: Value) {
     let (_dir, config_path, _) = fixture();
     let callback = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = callback.local_addr().unwrap().port();
@@ -1316,7 +1344,8 @@ async fn exercise_ready_desktop_replacement(change: SidecarChange) {
     let GmailDesktopMode::Bound(binding) = crate::gmail_desktop_mode(&config) else {
         panic!("synthetic Desktop credential was not bound");
     };
-    let store = manager.oauth.store();
+    let store = Arc::new(crate::oauth::MemoryOAuthStore::default());
+    manager.set_oauth_store(store.clone());
     let predecessor = store
         .replace_token(&OAuthTokenWrite {
             expires_at: i64::MAX,
@@ -1324,6 +1353,10 @@ async fn exercise_ready_desktop_replacement(change: SidecarChange) {
         })
         .await
         .unwrap();
+    let expects_replacement = change == ReplacementEvent::AfterInstall
+        && reply["refresh_token"]
+            .as_str()
+            .is_some_and(|refresh_token| !refresh_token.trim().is_empty());
     let (provider, stop, requests) = fake_desktop_mcp_provider().await;
     let sidecar = config_path.with_file_name("gmail-desktop-client.json");
     crate::http::DESKTOP_TEST_RESOURCE
@@ -1338,6 +1371,21 @@ async fn exercise_ready_desktop_replacement(change: SidecarChange) {
             )
             .await
             .expect("synthetic predecessor connects");
+            if matches!(
+                change,
+                ReplacementEvent::PredecessorRejectedAtSave | ReplacementEvent::PredecessorExpiredAtSave
+            ) {
+                let installed = Arc::clone(&server.oauth_bearer);
+                *store.before_ready_write_guard.lock().unwrap() = Some(Box::new(move || {
+                    let mut installed = installed.write().unwrap();
+                    let bearer = installed.as_mut().unwrap();
+                    match change {
+                        ReplacementEvent::PredecessorRejectedAtSave => bearer.rejected = true,
+                        ReplacementEvent::PredecessorExpiredAtSave => bearer.expires_at = Some(1),
+                        ReplacementEvent::BeforeCallback | ReplacementEvent::DuringExchange | ReplacementEvent::AfterInstall => unreachable!(),
+                    }
+                }));
+            }
             manager.servers.write().await.insert(
                 "gmail".into(),
                 SupervisorHandle::connected_from_source(server, true),
@@ -1346,10 +1394,12 @@ async fn exercise_ready_desktop_replacement(change: SidecarChange) {
                 .bind_ember_native_oauth("gmail", RESOURCE, predecessor)
                 .await
                 .unwrap();
-            assert!(manager
-                .begin_ready_reauthorization("gmail", None)
-                .await
-                .is_err());
+            assert!(
+                manager
+                    .begin_ready_reauthorization("gmail", None)
+                    .await
+                    .is_err()
+            );
             let (origin, discovery) = fake_discovery().await;
             drop(callback);
             let start = crate::oauth::GMAIL_DESKTOP_TEST_DISCOVERY_ORIGIN
@@ -1361,14 +1411,18 @@ async fn exercise_ready_desktop_replacement(change: SidecarChange) {
                 .expect("exact predecessor permits consent");
             await_discovery(discovery).await;
             assert!(manager.bound_tool_definitions(&pin).await.is_ok());
-            let state = reqwest::Url::parse(&start.authorization_url)
-                .unwrap()
+            let authorization_url = reqwest::Url::parse(&start.authorization_url).unwrap();
+            let query: std::collections::HashMap<_, _> = authorization_url
                 .query_pairs()
-                .find(|(key, _)| key == "state")
-                .unwrap()
-                .1
-                .into_owned();
-            if change == SidecarChange::BeforeCallback {
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
+            assert_eq!(query.get("prompt").map(String::as_str), Some("consent select_account"));
+            assert_eq!(
+                query.get("access_type").map(String::as_str),
+                Some("offline")
+            );
+            let state = query.get("state").unwrap().clone();
+            if change == ReplacementEvent::BeforeCallback {
                 let status = manager.status_with_owner_replacement(true).await;
                 assert_eq!(
                     status[0].ready_reauthorization_attempt_id,
@@ -1385,10 +1439,10 @@ async fn exercise_ready_desktop_replacement(change: SidecarChange) {
                 );
                 return;
             }
-            let (endpoint, request) = fake_endpoint(token_reply(), {
+            let (endpoint, request) = fake_endpoint(reply, {
                 let sidecar = sidecar.clone();
                 move || {
-                    if change == SidecarChange::DuringExchange {
+                    if change == ReplacementEvent::DuringExchange {
                         std::fs::remove_file(sidecar).unwrap();
                     }
                 }
@@ -1404,20 +1458,34 @@ async fn exercise_ready_desktop_replacement(change: SidecarChange) {
                     ),
                 )
                 .await;
-            assert!(await_request(request)
-                .await
-                .contains("grant_type=authorization_code"));
+            assert!(
+                await_request(request)
+                    .await
+                    .contains("grant_type=authorization_code")
+            );
             let saved = store.token("gmail").await.unwrap().unwrap();
-            if change == SidecarChange::DuringExchange {
-                assert!(completed.is_err());
+            if !expects_replacement {
+                assert!(store.before_ready_write_guard.lock().unwrap().is_none());
+                assert!(
+                    completed.is_err(),
+                    "refused replacement must not produce an exact-save result"
+                );
                 assert_eq!(saved.grant_id, predecessor);
+                assert_eq!(saved.token.refresh_token.as_deref(), Some("old-refresh"));
+                assert_eq!(saved.token.access_token, "old-access");
+                let original = manager.servers.read().await["gmail"].snapshot();
+                let SupervisorState::Ready(original) = original.state else {
+                    panic!("refused replacement must not retire the predecessor");
+                };
+                assert_eq!(original.oauth_bearer.read().unwrap().as_ref().unwrap().grant_id, predecessor);
                 return;
             }
             let completed = completed.unwrap();
             assert_eq!(completed.native_grant_id, Some(saved.grant_id));
             assert_ne!(saved.grant_id, predecessor);
             assert_eq!(saved.token.gmail_desktop_binding, Some(binding));
-            assert!(saved.token.refresh_token.as_deref() == Some("new-refresh"));
+            assert_eq!(saved.token.scopes, SCOPES.map(str::to_owned));
+            assert_eq!(saved.token.refresh_token.as_deref(), Some("new-refresh"));
             assert!(manager.bound_tool_definitions(&pin).await.is_err());
             let installed = manager
                 .bind_ember_native_oauth("gmail", RESOURCE, saved.grant_id)
@@ -1428,8 +1496,33 @@ async fn exercise_ready_desktop_replacement(change: SidecarChange) {
             let SupervisorState::Ready(server) = servers["gmail"].snapshot().state else {
                 panic!("validated replacement was not installed");
             };
+            drop(servers);
             let bearer = server.oauth_bearer.read().unwrap().clone().unwrap();
             assert!(bearer.can_dispatch());
+
+            let expired = OAuthTokenWrite {
+                expires_at: 1,
+                ..saved.token.clone()
+            };
+            assert!(store.refresh_token(saved.grant_id, &expired).await.unwrap());
+            let refresh_reply = json!({"access_token": "refreshed-access", "expires_in": 3600, "token_type": "Bearer"});
+            let (refresh_endpoint, refresh_request) = fake_endpoint(refresh_reply, || {}).await;
+            let refreshed = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+                .scope(refresh_endpoint, restore_bearer(&manager.oauth, &config))
+                .await
+                .expect("replacement grant refreshes with its new credential");
+            assert_eq!(refreshed.access_token, "refreshed-access");
+            let refresh_wire = await_request(refresh_request).await;
+            assert!(refresh_wire.contains("grant_type=refresh_token"));
+            assert!(refresh_wire.contains("refresh_token=new-refresh"));
+            let after_refresh = store.token("gmail").await.unwrap().unwrap();
+            assert_eq!(after_refresh.grant_id, saved.grant_id);
+            assert_eq!(after_refresh.token.gmail_desktop_binding, Some(binding));
+            assert_eq!(after_refresh.token.scopes, SCOPES.map(str::to_owned));
+            assert_eq!(
+                after_refresh.token.refresh_token.as_deref(),
+                Some("new-refresh")
+            );
             std::fs::remove_file(&sidecar).unwrap();
             assert!(!bearer.can_dispatch());
         })
@@ -1440,7 +1533,12 @@ async fn exercise_ready_desktop_replacement(change: SidecarChange) {
         requests
             .iter()
             .any(|wire| has_authorization_header(wire, "Bearer new-access")),
-        change == SidecarChange::AfterInstall
+        expects_replacement
+            || matches!(
+                change,
+                ReplacementEvent::PredecessorRejectedAtSave
+                    | ReplacementEvent::PredecessorExpiredAtSave
+            )
     );
 }
 

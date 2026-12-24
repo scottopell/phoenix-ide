@@ -199,6 +199,10 @@ impl McpClientManager {
                 None,
                 Vec::new(),
                 Some(RetainedOAuthRequest {
+                    issuer: target
+                        .refresh_target
+                        .as_ref()
+                        .map(|target| target.issuer.clone()),
                     scopes: target.scopes.clone(),
                     loopback_registration_id: target.loopback_registration_id,
                 }),
@@ -360,7 +364,10 @@ impl McpClientManager {
             )
             || target.refresh_target.as_ref().is_some_and(|expected| {
                 record.refresh_target.as_ref() != Some(expected)
-                    || record.refresh_token.as_ref().is_none_or(String::is_empty)
+                    || record
+                        .refresh_token
+                        .as_deref()
+                        .is_none_or(|token| token.trim().is_empty())
             })
             || record.expires_at <= oauth::now_unix()
             || required_sign_in(&binding.config).is_some_and(|config| {
@@ -534,15 +541,7 @@ impl McpClientManager {
         if !refresh_bound {
             return old.matches_replacement_predecessor(id);
         }
-        let bearer = old.oauth_bearer.read().unwrap();
-        old.is_alive()
-            && bearer.as_ref().is_some_and(|bearer| {
-                bearer.grant_id == id
-                    && !bearer.rejected
-                    && !bearer.suspended
-                    && bearer.is_unexpired()
-                    && bearer.can_dispatch()
-            })
+        usable_replacement_bearer(&old, id).is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -583,6 +582,9 @@ impl McpClientManager {
                 ) else {
                     return Ok(false);
                 };
+                let Some(installed) = ReadyPredecessorAtSave::capture(&target) else {
+                    return Ok(false);
+                };
                 let saved = manager
                     .oauth
                     .store()
@@ -600,6 +602,7 @@ impl McpClientManager {
                                     .expires_at
                                     .is_none_or(|at| at > phoenix_time::timer::Instant::now())
                                 && record.expires_at > oauth::now_unix()
+                                && installed.is_current()
                         },
                     )
                     .await?;
@@ -743,6 +746,53 @@ impl ReadyReauthorization {
             && self.scopes == other.scopes
             && self.loopback_registration_id == other.loopback_registration_id
     }
+}
+
+enum ReadyPredecessorAtSave {
+    Legacy,
+    RefreshBound(Arc<McpServer>, super::OAuthBearer),
+}
+
+impl ReadyPredecessorAtSave {
+    fn capture(target: &ReadyReauthorization) -> Option<Self> {
+        if target.refresh_target.is_none() {
+            return Some(Self::Legacy);
+        }
+        let SupervisorState::Ready(server) = target.binding.handle.snapshot().state else {
+            return None;
+        };
+        let bearer = usable_replacement_bearer(&server, target.predecessor)?;
+        Some(Self::RefreshBound(server, bearer))
+    }
+
+    fn is_current(&self) -> bool {
+        match self {
+            Self::Legacy => true,
+            Self::RefreshBound(server, expected) => {
+                server.is_alive()
+                    && server
+                        .oauth_bearer
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|current| current == expected && current.is_unexpired())
+            }
+        }
+    }
+}
+
+fn usable_replacement_bearer(
+    server: &McpServer,
+    grant: McpOAuthGrantId,
+) -> Option<super::OAuthBearer> {
+    let bearer = server.oauth_bearer.read().unwrap().clone()?;
+    (server.is_alive()
+        && bearer.grant_id == grant
+        && !bearer.rejected
+        && !bearer.suspended
+        && bearer.is_unexpired()
+        && bearer.can_dispatch())
+    .then_some(bearer)
 }
 
 #[cfg(test)]

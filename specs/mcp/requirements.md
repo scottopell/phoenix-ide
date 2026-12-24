@@ -888,7 +888,9 @@ registration, including the exact saved loopback registration when present. It
 SHALL refuse to proceed rather than create or overwrite a registration for the
 working login. When a provider advertises multiple issuers, the ready flow
 SHALL skip cached registrations that do not match the configured client and
-redirect. The conditional write SHALL reject a superseded client registration.
+redirect. A refresh-bound replacement SHALL select only the retained issuer
+from the advertised list, regardless of order, and refuse if it is absent.
+The conditional write SHALL reject a superseded client registration.
 Status, reload, ordinary calls and grant inspection SHALL NOT start this flow. Settings SHALL present
 **Sign in again** on the eligible row. Before the owner prepares a replacement
 link, Settings SHALL state that this replaces the login used by ordinary
@@ -950,10 +952,11 @@ and installation against recovery. **The replacement commits at the successful
 conditional saved-grant write**, which SHALL atomically match the eligible
 predecessor, including its scope set, exchange target, and applicable source
 binding, and save the new grant ID and actual exchange target. After the
-conditional update and before committing, Phoenix SHALL check the trusted source
-and attempt and candidate expiry again and roll back if validation fails. This
-is an observation before SQLite commit, not an atomic update of the source file
-and database. The Desktop bearer SHALL retain its protected-source guard at
+conditional update and before committing, Phoenix SHALL check the trusted source,
+attempt and candidate expiry, and that the installed refresh-bound predecessor
+bearer is unchanged and still usable. Phoenix SHALL roll back if any check
+fails. These are observations before SQLite commit, not an atomic update of
+the source file, live transport and database. The Desktop bearer SHALL retain its protected-source guard at
 publication and dispatch. A receipt SHALL identify only that exact confirmed
 save and SHALL NOT grant access.
 A refresh of the old grant SHALL NOT overwrite the replacement.

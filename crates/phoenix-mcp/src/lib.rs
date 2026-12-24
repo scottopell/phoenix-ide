@@ -2196,33 +2196,54 @@ impl Registration {
     }
 }
 
+#[derive(Clone, Copy)]
 enum RegistrationLookup<'a> {
     Shared,
     Loopback(&'a str),
     Bound(&'a LoopbackRegistration),
 }
 
-/// Resolve a usable authorization server from the resource's advertised list
-/// (REQ-MCP-009, REQ-MCP-010): the first issuer with both valid metadata and
-/// an existing client registration wins; otherwise the first with valid
-/// metadata (the DCR fallback). An advertised server that fails discovery
-/// (unreachable, no PKCE, malformed metadata) is skipped rather than failing
-/// the flow while a usable sibling remains.
+fn authorization_servers_for_lookup(
+    prm: &oauth::ProtectedResourceMetadata,
+    retained_issuer: Option<&str>,
+) -> Result<Vec<String>, oauth::OAuthRequestError> {
+    let Some(issuer) = retained_issuer else {
+        return Ok(prm.authorization_servers.clone());
+    };
+    if prm
+        .authorization_servers
+        .iter()
+        .any(|advertised| advertised == issuer)
+    {
+        Ok(vec![issuer.to_owned()])
+    } else {
+        Err(oauth::OAuthRequestError::Rejected(
+            "the retained authorization server is no longer advertised".into(),
+        ))
+    }
+}
+
 async fn resolve_authorization_server(
     oauth_rt: &OAuthRuntime,
     client: &reqwest::Client,
     prm: &oauth::ProtectedResourceMetadata,
     lookup: RegistrationLookup<'_>,
+    retained_issuer: Option<&str>,
     accept_registration: impl Fn(&Registration) -> bool,
 ) -> Result<(oauth::AuthServerMetadata, Option<Registration>), oauth::OAuthRequestError> {
     let store = oauth_rt.store();
+    let issuers = authorization_servers_for_lookup(prm, retained_issuer)?;
     let mut fallback: Option<oauth::AuthServerMetadata> = None;
     let mut errors = Vec::new();
-    for issuer in &prm.authorization_servers {
+    for issuer in issuers {
         let metadata = match oauth::fetch_auth_server_metadata(
             client,
-            issuer,
-            oauth::IssuerTrust::ResourceAdvertised,
+            &issuer,
+            if retained_issuer.is_some() {
+                oauth::IssuerTrust::Strict
+            } else {
+                oauth::IssuerTrust::ResourceAdvertised
+            },
         )
         .await
         {
@@ -2442,7 +2463,7 @@ async fn discover_refresh_target(
         .map_err(RefreshFailure::metadata)?;
     let lookup = bound.map_or(RegistrationLookup::Shared, RegistrationLookup::Bound);
     let (metadata, registration) =
-        resolve_authorization_server(oauth_rt, client, &prm, lookup, |_| true)
+        resolve_authorization_server(oauth_rt, client, &prm, lookup, None, |_| true)
             .await
             .map_err(|error| match error {
                 oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
@@ -2907,6 +2928,7 @@ async fn begin_oauth_flow(
 }
 
 struct RetainedOAuthRequest {
+    issuer: Option<String>,
     scopes: Vec<String>,
     loopback_registration_id: Option<i64>,
 }
@@ -3066,8 +3088,15 @@ async fn prepare_oauth_flow(
                 _ => RegistrationLookup::Shared,
             }
         };
-        let (metadata, cached_registration) =
-            resolve_authorization_server(oauth_rt, &client, &prm, lookup, |cached| {
+        let (metadata, cached_registration) = resolve_authorization_server(
+            oauth_rt,
+            &client,
+            &prm,
+            lookup,
+            retained
+                .as_ref()
+                .and_then(|request| request.issuer.as_deref()),
+            |cached| {
                 retained.as_ref().is_none_or(|retained| {
                     matches_retained_oauth_registration(
                         cached,
@@ -3076,8 +3105,9 @@ async fn prepare_oauth_flow(
                         &redirect_uri,
                     )
                 })
-            })
-            .await?;
+            },
+        )
+        .await?;
 
         let registration = if retained.is_some() {
             cached_registration.ok_or_else(|| {
@@ -8536,6 +8566,31 @@ impl LoopbackCallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_replacement_selects_its_retained_issuer_not_the_first_sibling() {
+        let retained = Some("https://retained.example");
+        let prm = oauth::ProtectedResourceMetadata {
+            authorization_servers: vec![
+                "https://actually-first.example".into(),
+                "https://retained.example".into(),
+            ],
+            scopes_supported: vec!["narrow".into()],
+        };
+        assert_eq!(
+            authorization_servers_for_lookup(&prm, retained).unwrap(),
+            vec!["https://retained.example".to_owned()]
+        );
+
+        let no_retained_issuer = oauth::ProtectedResourceMetadata {
+            authorization_servers: vec!["https://actually-first.example".into()],
+            scopes_supported: vec!["narrow".into()],
+        };
+        assert!(matches!(
+            authorization_servers_for_lookup(&no_retained_issuer, retained),
+            Err(oauth::OAuthRequestError::Rejected(_))
+        ));
+    }
 
     #[test]
     fn first_sign_in_opt_in_is_native_http_public_client_only() {
