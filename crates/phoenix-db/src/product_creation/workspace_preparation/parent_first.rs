@@ -136,7 +136,6 @@ impl Database {
 }
 
 impl Database {
-    #[cfg(feature = "test-support")]
     pub async fn parent_first_directory_identity(
         &self,
         request_id: &str,
@@ -147,7 +146,6 @@ impl Database {
     }
 
     /// Settle the shared exposure after the managed child has settled.
-    #[cfg(feature = "test-support")]
     pub async fn prepare_parent_first_shared_link(
         &self,
         request_id: &str,

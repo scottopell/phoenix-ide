@@ -987,10 +987,15 @@ impl Database {
             .private_worker_request = Some(request_id.to_owned());
     }
 
+    #[must_use]
+    pub fn is_private_worker_project(&self, request_id: &str) -> bool {
+        self.private_worker_project_request().as_deref() == Some(request_id)
+    }
+
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn qualification_is_worker_project(&self, request_id: &str) -> bool {
-        self.private_worker_project_request().as_deref() == Some(request_id)
+        self.is_private_worker_project(request_id)
     }
 
     #[cfg_attr(not(any(test, feature = "test-support")), allow(clippy::unused_self))]
