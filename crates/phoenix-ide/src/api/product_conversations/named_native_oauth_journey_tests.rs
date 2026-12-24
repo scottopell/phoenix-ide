@@ -54,6 +54,7 @@ const FORBIDDEN_TOOL: &str = "named_write";
 const SENTINEL: &str = "nativejourney7f3c";
 const INSTRUCTIONS: &str = "Use the operator-pinned fixture tool when asked; never invent results.";
 const LOOPBACK_PEER: &str = "127.0.0.1:32199";
+const MAPPED_LOOPBACK_PEER: &str = "[::ffff:127.0.0.1]:32199";
 
 #[derive(Default)]
 struct Traffic {
@@ -514,6 +515,122 @@ async fn check_passwordless_review_origin(mut state: AppState, receipt_path: &st
     }
 }
 
+fn owner_review_request(
+    path: &str,
+    peer: Option<&str>,
+    session: Option<&str>,
+    fetch_site: Option<&str>,
+) -> axum::http::request::Builder {
+    let mut request = axum::http::Request::get(path).header(header::HOST, "localhost:32100");
+    if let Some(peer) = peer {
+        request = request.extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    }
+    if let Some(session) = session {
+        request = request.header(header::COOKIE, session);
+    }
+    if let Some(fetch_site) = fetch_site {
+        request = request.header("sec-fetch-site", fetch_site);
+    }
+    request
+}
+
+async fn check_dual_stack_owner_review(state: &AppState, receipt: &str, cookie: &str, grant: &str) {
+    let inspection = format!("/api/mcp/status?ember_grant={SLOT}");
+    let app = crate::api::handlers::create_router(state.clone());
+    let mut cleartext = state.clone();
+    Arc::make_mut(&mut cleartext.deployment).tls.enabled = false;
+    let cleartext = crate::api::handlers::create_router(cleartext);
+    let mut passwordless = state.clone();
+    passwordless.password = None;
+    let passwordless = crate::api::handlers::create_router(passwordless);
+
+    for path in [receipt, inspection.as_str()] {
+        let request =
+            |peer, session, fetch_site| owner_review_request(path, peer, session, fetch_site);
+        let same_origin = |peer| request(peer, Some(cookie), Some("same-origin"));
+        let mapped = || same_origin(Some(MAPPED_LOOPBACK_PEER));
+        for peer in [LOOPBACK_PEER, "[::1]:32199", MAPPED_LOOPBACK_PEER] {
+            let response = app
+                .clone()
+                .oneshot(
+                    request(Some(peer), Some(cookie), None)
+                        .header(header::ORIGIN, "https://localhost:32100")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path} from {peer}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            if path == receipt {
+                let text = std::str::from_utf8(&body).unwrap();
+                assert!(text.contains(&format!("Saved OAuth grant ID: {grant}</p>")));
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({ "status": "review_required", "grant_id": grant })
+                );
+            }
+        }
+        let forbidden = StatusCode::FORBIDDEN;
+        for (reason, router, request, expected) in [
+            (
+                "no session",
+                &app,
+                request(Some(MAPPED_LOOPBACK_PEER), None, Some("same-origin")),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "wrong origin",
+                &app,
+                request(Some(MAPPED_LOOPBACK_PEER), Some(cookie), None)
+                    .header(header::ORIGIN, "https://localhost:32101"),
+                forbidden,
+            ),
+            (
+                "cross-site navigation",
+                &app,
+                request(Some(MAPPED_LOOPBACK_PEER), Some(cookie), Some("cross-site")),
+                forbidden,
+            ),
+            (
+                "forwarded",
+                &app,
+                mapped().header("x-forwarded-for", "127.0.0.1"),
+                forbidden,
+            ),
+            (
+                "mapped remote peer",
+                &app,
+                same_origin(Some("[::ffff:192.0.2.1]:32199")),
+                forbidden,
+            ),
+            (
+                "IPv4-compatible but not mapped",
+                &app,
+                same_origin(Some("[::127.0.0.1]:32199")),
+                forbidden,
+            ),
+            ("missing peer", &app, same_origin(None), forbidden),
+            ("cleartext listener", &cleartext, mapped(), forbidden),
+            ("passwordless listener", &passwordless, mapped(), forbidden),
+        ] {
+            let request = request.body(Body::empty()).unwrap();
+            let response = (*router).clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}: {reason}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            if path == receipt {
+                assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+            }
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(!body.contains("Saved OAuth grant ID"));
+            assert!(!body.contains("grant_id"));
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn check_named_chat_journey(anchor: &Path) {
     use crate::coordinator_extensions::{
@@ -621,7 +738,11 @@ async fn check_named_chat_journey(anchor: &Path) {
         .strip_prefix(&base)
         .expect("callback stays on the trusted loopback origin")
         .to_owned();
-    let app = crate::api::handlers::create_router(state.clone());
+    let mut https = state.clone();
+    let deployment = Arc::make_mut(&mut https.deployment);
+    deployment.bind_address = "[::]:32100".parse().unwrap();
+    deployment.tls.enabled = true;
+    let app = crate::api::handlers::create_router(https.clone());
     let login = app
         .clone()
         .oneshot(
@@ -644,7 +765,9 @@ async fn check_named_chat_journey(anchor: &Path) {
         axum::http::Request::get(&callback_target)
             .header(header::COOKIE, cookie)
             .header("sec-fetch-site", "cross-site")
-            .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+            .extension(ConnectInfo(
+                MAPPED_LOOPBACK_PEER.parse::<SocketAddr>().unwrap(),
+            ))
             .body(Body::empty())
             .unwrap()
     };
@@ -666,39 +789,15 @@ async fn check_named_chat_journey(anchor: &Path) {
     let (selector, _) = link.split_once('"').unwrap();
     let receipt_path = format!("/api/mcp/oauth/receipt/{selector}");
     check_passwordless_review_origin(state.clone(), &receipt_path).await;
-    for (cookie, origin, forwarded, expected) in [
-        (None, "same-origin", false, StatusCode::UNAUTHORIZED),
-        (Some(cookie), "cross-site", false, StatusCode::FORBIDDEN),
-        (Some(cookie), "same-origin", true, StatusCode::FORBIDDEN),
-    ] {
-        let mut request = axum::http::Request::get(&receipt_path)
-            .header("sec-fetch-site", origin)
-            .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()));
-        if let Some(cookie) = cookie {
-            request = request.header(header::COOKIE, cookie);
-        }
-        if forwarded {
-            request = request.header("x-forwarded-for", "127.0.0.1");
-        }
-        let denied = app
-            .clone()
-            .oneshot(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(denied.status(), expected);
-        assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
-        let body = to_bytes(denied.into_body(), 4096).await.unwrap();
-        assert!(!std::str::from_utf8(&body)
-            .unwrap()
-            .contains("Saved OAuth grant ID"));
-    }
     let receipt = app
         .clone()
         .oneshot(
             axum::http::Request::get(&receipt_path)
                 .header(header::COOKIE, cookie)
                 .header("sec-fetch-site", "same-origin")
-                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+                .extension(ConnectInfo(
+                    MAPPED_LOOPBACK_PEER.parse::<SocketAddr>().unwrap(),
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -744,6 +843,7 @@ async fn check_named_chat_journey(anchor: &Path) {
     assert!(!callback.contains(&grant));
     assert_ne!(selector, grant);
     assert_eq!(inspection.as_object().unwrap().len(), 2);
+    check_dual_stack_owner_review(&https, &receipt_path, cookie, &grant).await;
     let anonymous_after_sign_in = traffic.lock().unwrap().anonymous;
     {
         let traffic = traffic.lock().unwrap();

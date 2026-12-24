@@ -105,8 +105,9 @@ grant ID or add it to the redirect URL. Open the link from that page in an
 owner-authenticated browser; the short-lived receipt shows the exact save, even
 if the slot is later replaced. Compare it with current `ember_grant` inspection
 before approving a pin. If the receipt is missing, expired, or does not match,
-use the native connection removal/disconnect/sign-in workflow for a fresh
-review. Ordinary refresh preserves the saved grant lineage.
+do not pin the grant. Removing the slot and reloading deletes the saved grant;
+re-adding it is not recovery. Ordinary refresh preserves the saved grant lineage
+but does not issue a sign-in receipt.
 
 The owner-only same-host `ember_grant` status selector inspects an exact
 native-user HTTP OAuth slot without involving a Coordinator activation or the
