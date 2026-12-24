@@ -7415,6 +7415,30 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         history_before_reopen
     );
     private.retire().await.unwrap();
+    // Simulate a published capture from before the expected-count migration.
+    let mut legacy = reopened_db.pool().acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *legacy).await.unwrap();
+    sqlx::query("DROP TRIGGER project_identity_bound_update")
+        .execute(&mut *legacy)
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER project_capture_expected_root_count_immutable")
+        .execute(&mut *legacy)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE product_creation_projects SET expected_root_count = NULL WHERE request_id = ?1",
+    )
+    .bind(&request)
+    .execute(&mut *legacy)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER project_capture_expected_root_count_immutable BEFORE UPDATE OF expected_root_count ON product_creation_projects WHEN NEW.expected_root_count IS NOT OLD.expected_root_count BEGIN SELECT RAISE(ABORT, 'Project capture count is immutable'); END")
+        .execute(&mut *legacy).await.unwrap();
+    sqlx::query("CREATE TRIGGER project_identity_bound_update BEFORE UPDATE ON product_creation_projects WHEN EXISTS (SELECT 1 FROM work_scopes WHERE project_mapping_request_id = OLD.request_id) BEGIN SELECT RAISE(ABORT, 'published project identity is immutable'); END")
+        .execute(&mut *legacy).await.unwrap();
+    sqlx::query("COMMIT").execute(&mut *legacy).await.unwrap();
+    drop(legacy);
     let mut previous_swap_request: Option<String> = None;
     for swap in [true, false] {
         let db = reopened_db.clone();

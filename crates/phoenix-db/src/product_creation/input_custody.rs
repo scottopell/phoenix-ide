@@ -44,6 +44,11 @@ fn resolved_path(path: &Path) -> Result<PathBuf, String> {
 /// Whether deleting `target` would remove `reference` on ordinary local layouts.
 pub(crate) fn target_contains_reference(target: &Path, reference: &Path) -> Result<bool, String> {
     let target = resolved_path(target)?;
+    for ancestor in reference.ancestors() {
+        if resolved_path(ancestor).is_ok_and(|path| path.starts_with(&target)) {
+            return Ok(true);
+        }
+    }
     let reference = match resolved_path(reference) {
         Ok(reference) => reference,
         Err(error) => {
@@ -266,6 +271,29 @@ impl ReferenceSnapshot {
                              JOIN product_creation_project_roots root ON root.request_id = p.request_id AND root.ordinal = 1 AND root.directory_identity = d.target_identity \
                              WHERE s.lifecycle = 'active' AND s.project_mapping_request_id = p.request_id \
                                AND (SELECT count(*) FROM project_workspace_preparation_roots m WHERE m.request_id = p.request_id) = 2)) \
+                        OR (p.git_policy = 'managed' AND count(r.ordinal) = 2 \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots g WHERE g.request_id = p.request_id AND g.ordinal = 0 AND g.kind = 'git_checkout') \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots d WHERE d.request_id = p.request_id AND d.ordinal = 1 AND d.kind = 'directory') \
+                         AND EXISTS (SELECT 1 FROM work_scopes s JOIN work_scope_environments env ON env.work_scope_id = s.id \
+                             JOIN project_parent_first_preparations f ON f.request_id = p.request_id AND f.destination = env.cwd AND f.directory_identity IS NOT NULL AND f.shared_link_identity IS NOT NULL \
+                             JOIN product_creation_project_root_starts st ON st.request_id = p.request_id AND st.ordinal = 0 \
+                             JOIN product_creation_resource_reservations q ON q.id = st.reservation_id AND q.request_id = p.request_id AND q.status = 'present' AND q.resource_identity = f.destination || '/0-managed' \
+                             JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id \
+                             WHERE s.lifecycle = 'active' AND s.project_mapping_request_id = p.request_id)) \
+                        OR (p.git_policy = 'managed' AND count(r.ordinal) = 2 \
+                         AND j.status IN ('claimed', 'retry_scheduled', 'cancelling', 'deletion_pending', 'cleanup_ambiguous') \
+                         AND j.published_product_id IS NULL AND j.published_conversation_id IS NULL \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots g WHERE g.request_id = p.request_id AND g.ordinal = 0 AND g.kind = 'git_checkout' AND length(trim(g.checkout_identity)) > 0 AND length(trim(g.git_dir_identity)) > 0 AND length(trim(g.common_dir_identity)) > 0) \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots d WHERE d.request_id = p.request_id AND d.ordinal = 1 AND d.kind = 'directory' AND length(trim(d.directory_identity)) > 0) \
+                         AND EXISTS (SELECT 1 FROM project_parent_first_preparations f WHERE f.request_id = p.request_id \
+                             AND f.generation > 0 AND f.generation <= j.claim_generation \
+                             AND length(trim(f.worker_id)) > 0 AND length(trim(f.claim_token)) > 0 \
+                             AND (j.status <> 'claimed' OR f.generation <> j.claim_generation OR (f.worker_id = j.claim_worker_id AND f.claim_token = j.claim_token)) \
+                             AND (j.staging_path IS NULL OR j.staging_path = f.destination) \
+                             AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts st LEFT JOIN product_creation_resource_reservations q ON q.id = st.reservation_id WHERE st.request_id = p.request_id AND (st.ordinal <> 0 OR q.id IS NULL OR q.request_id <> p.request_id OR q.resource_identity <> f.destination || '/0-managed' OR q.repository_identity <> (SELECT g.resolved_path FROM product_creation_project_roots g WHERE g.request_id = p.request_id AND g.ordinal = 0) OR q.generation > j.claim_generation)) \
+                             AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations q LEFT JOIN product_creation_project_root_starts st ON st.reservation_id = q.id AND st.request_id = p.request_id WHERE q.request_id = p.request_id AND (st.reservation_id IS NULL OR q.resource_identity <> f.destination || '/0-managed')) \
+                             AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations q ON q.id = e.reservation_id JOIN product_creation_project_roots g ON g.request_id = p.request_id AND g.ordinal = 0 WHERE q.request_id = p.request_id AND (q.status NOT IN ('present', 'cleanup_required', 'released') OR e.common_identity <> g.common_dir_identity)) \
+                             AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations q LEFT JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id WHERE q.request_id = p.request_id AND q.status = 'present' AND e.reservation_id IS NULL))) \
                         OR (p.git_policy = 'direct' \
                             AND EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = p.request_id) \
                             AND count(r.ordinal) = 2 \
@@ -517,5 +545,13 @@ mod tests {
         std::os::unix::fs::symlink(&checkout, &alias).unwrap();
         assert!(target_contains_reference(&checkout, &alias).unwrap());
         assert!(target_contains_reference(&alias, &checkout.join("future")).unwrap());
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(outside.join("nested")).unwrap();
+        let link_out = checkout.join("link-out");
+        std::os::unix::fs::symlink(&outside, &link_out).unwrap();
+        assert!(target_contains_reference(&checkout, &link_out).unwrap());
+        assert!(target_contains_reference(&checkout, &link_out.join("nested")).unwrap());
+        assert!(!target_contains_reference(&checkout, &outside.join("nested")).unwrap());
     }
 }

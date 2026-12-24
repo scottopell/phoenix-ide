@@ -8645,6 +8645,86 @@ mod product_creation_tests {
             .is_ok());
     }
 
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn legacy_parent_first_intent_retains_both_inputs_after_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("parent-first-upgrade.db");
+        let git = directory.path().join("git");
+        let shared = directory.path().join("shared");
+        let disjoint = directory.path().join("disjoint");
+        for path in [&git, &shared, &disjoint] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let destination = directory.path().join("workspace");
+        let db = Database::open_prefix_for_test(path.to_str().unwrap(), 233)
+            .await
+            .unwrap();
+        sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('legacy-parent', 'Legacy', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros) VALUES ('legacy-parent-job', 'legacy-parent-product', 'legacy-parent', '', 'phoenix-native', 'claimed', 0, 0, 1, 'worker', 'token', 100);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('legacy-parent-job', 'legacy-parent', 'managed');")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES ('legacy-parent-job', 0, 'git_checkout', ?1, ?1, 'checkout', 'git-dir', 'common', NULL), ('legacy-parent-job', 1, 'directory', ?2, ?2, NULL, NULL, NULL, 'shared')")
+            .bind(git.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO project_parent_first_preparations (request_id, destination, parent_identity, generation, worker_id, claim_token) VALUES ('legacy-parent-job', ?1, 'parent', 1, 'worker', 'token')")
+            .bind(destination.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        db.pool().close().await;
+        drop(db);
+        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+        crate::migrations::run_pending_migrations(db.pool())
+            .await
+            .unwrap();
+        let mut connection = db.pool().acquire().await.unwrap();
+        let snapshot = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .rows()
+                .iter()
+                .filter(|(kind, _, _, owner, _)| kind == "job-project-root"
+                    && owner.as_deref() == Some("legacy-parent-job"))
+                .count(),
+            2
+        );
+        assert!(snapshot.conflicts("other", &git).unwrap());
+        assert!(snapshot.conflicts("other", &shared).unwrap());
+        assert!(!snapshot.conflicts("other", &disjoint).unwrap());
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET resolved_path = '/replacement' WHERE request_id = 'legacy-parent-job' AND ordinal = 1").execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'legacy-parent-job' AND ordinal = 1").execute(&mut *connection).await.is_err());
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_roots_immutable_delete")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'legacy-parent-job' AND ordinal = 1").execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        drop(connection);
+        let (tx, result) = input_custody::custody_preflight(db.pool(), |references, _| {
+            references.conflicts("other", &disjoint)
+        })
+        .await
+        .unwrap();
+        assert!(!result.unwrap());
+        tx.rollback().await.unwrap();
+        let (tx, result) = input_custody::custody_preflight(db.pool(), |references, _| {
+            references.conflicts("other", &shared)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap());
+        tx.rollback().await.unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
@@ -9377,12 +9457,12 @@ mod product_creation_tests {
         for (request, product, conversation) in [
             (
                 "replace-by-product",
-                delivery.job.published_product_id.as_deref().unwrap(),
+                delivery.job.published_product_id.as_ref().unwrap().as_str(),
                 other.job.published_conversation_id.as_deref().unwrap(),
             ),
             (
                 "replace-by-conversation",
-                other.job.published_product_id.as_deref().unwrap(),
+                other.job.published_product_id.as_ref().unwrap().as_str(),
                 delivery.job.published_conversation_id.as_deref().unwrap(),
             ),
         ] {
@@ -9411,7 +9491,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         let control = sqlx::query("INSERT OR REPLACE INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, published_product_id, published_conversation_id) VALUES ('unguarded', 'unguarded', '/replacement', '', 'phoenix-native', 'published', 0, 0, ?1, ?2)")
-            .bind(delivery.job.published_product_id.as_deref().unwrap())
+            .bind(delivery.job.published_product_id.as_ref().unwrap().as_str())
             .bind(other.job.published_conversation_id.as_deref().unwrap())
             .execute(&mut *connection).await.unwrap();
         assert_eq!(control.rows_affected(), 1);
