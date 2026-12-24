@@ -403,8 +403,7 @@ fn build_system_prompt_with_snapshot(
                 | ModeContext::AttachedWorkChild
         )
     );
-    if !mode_states_worktree_boundary
-        && !(is_sub_agent && matches!(mode, Some(ModeContext::Direct)))
+    if !(mode_states_worktree_boundary || is_sub_agent && matches!(mode, Some(ModeContext::Direct)))
         && crate::git_ops::repo_root_from_phoenix_worktree(working_dir).is_some()
     {
         let _ = write!(

@@ -285,7 +285,8 @@ pub fn render_question_answers<S: std::hash::BuildHasher>(
                 } else {
                     ' '
                 });
-                rendered.push_str(&format!("notes: {notes}"));
+                rendered.push_str("notes: ");
+                rendered.push_str(notes);
             }
             Some(rendered)
         })
