@@ -420,11 +420,14 @@ fn compaction_accepts_external_models_and_other_readers_ignore_it() {
 #[test]
 fn invalid_compaction_settings_are_rejected() {
     for (section, expected) in [
-        ("large_context_threshold=400", "at least 50000"),
+        ("large_context_threshold=400", "at least 100000"),
         ("large_context_threshold=-1", "invalid value"),
         ("large_context_threshold='40%'", "invalid type"),
         ("threshold=400000", "unknown field"),
-        ("[compaction.models]\n'claude-opus-5-5'=0", "at least 50000"),
+        (
+            "[compaction.models]\n'claude-opus-5-5'=0",
+            "at least 100000",
+        ),
         (
             "[compaction.models]\n'no-such-model'=400000",
             "no-such-model",

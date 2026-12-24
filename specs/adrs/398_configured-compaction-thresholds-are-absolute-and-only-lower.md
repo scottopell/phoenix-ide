@@ -20,7 +20,7 @@ For sub-agents, applying the limit would bound their cost, but they have no cont
 
 Adopt option 3, as chosen by the operator. The limit is the lower of the configured count and 90% of the effective route's window, so configuration cannot remove the room reserved for the continuation summary. Sub-agents keep 90%. The context indicator keeps its full-window scale and marks the configured point.
 
-Values below 50,000 tokens are rejected because standing instructions and tool schemas alone would make such a conversation compact continuously. The limit also bounds the successor's input space when a handoff is planned, generated or reviewed. When instructions and tools leave no useful room below it, continuation stops with a capacity conflict instead of producing successors that compact at once.
+Values below 100,000 tokens are rejected because standing instructions and tool schemas alone can take tens of thousands, leaving little room between compactions. The limit also bounds the successor's input space when a handoff is planned, generated or reviewed. When instructions and tools leave no useful room below it, automatic generation stops with a capacity conflict instead of producing successors that compact at once. A handoff the user then reviews is held only to the model's capacity, so the conversation can still move on.
 
 Stale tool-result clearing takes its high-water mark from the lower of the model's input room and the configured limit. Otherwise a lower limit would summarize a conversation that clearing could have kept at full fidelity.
 

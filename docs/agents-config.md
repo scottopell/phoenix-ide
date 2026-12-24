@@ -391,7 +391,7 @@ nearly fill the threshold, continuation stops with a capacity error. Change that
 conversation's model or write its handoff yourself, and raise the threshold to
 prevent the error in other conversations.
 
-Values must be at least 50000. Unknown fields and unknown model IDs stop startup
+Values must be at least 100000. Unknown fields and unknown model IDs stop startup
 with a diagnostic. Phoenix reads this table at startup, so restart it after a change.
 
 ## Worker execution preferences

@@ -1135,14 +1135,14 @@ AND SHALL accept `[compaction.models]`, a map of Phoenix model ID to an absolute
 WHEN resolving the limit for a conversation
 THE SYSTEM SHALL use the context window of the conversation's effective route, so a model served through a smaller-window plan does not receive `large_context_threshold`
 
-THE SYSTEM SHALL reject an unknown field, a value below 50,000 tokens, or a model ID absent from the effective catalog with a path-specific configuration diagnostic
+THE SYSTEM SHALL reject an unknown field, a value below 100,000 tokens, or a model ID absent from the effective catalog with a path-specific configuration diagnostic
 AND SHALL ignore an entry for a retired built-in model with a warning naming its replacement
 AND SHALL load the table with the model catalog at process startup
 
 WHEN reporting model metadata
 THE SYSTEM SHALL report the effective continuation threshold of each route
 
-**Rationale:** Models with very large windows can run far past the point where an operator wants to pay for or rely on the full history. Absolute counts mean the same amount of context on 1,000,000, 1,048,576 and 1,050,000 token windows. The minimum keeps a mistyped value from compacting on every turn. REQ-BED-019 defines how the limit is applied.
+**Rationale:** Models with very large windows can run far past the point where an operator wants to pay for or rely on the full history. Absolute counts mean the same amount of context on 1,000,000, 1,048,576 and 1,050,000 token windows. The minimum catches mistyped values and leaves room for work beside ordinary instructions and tools. REQ-BED-019 defines how the limit is applied.
 
 ### REQ-LLM-004j: One Capacity Decision for the Prepared Request
 

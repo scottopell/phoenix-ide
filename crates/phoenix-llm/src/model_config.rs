@@ -59,8 +59,8 @@ pub(super) struct LoadedUserConfig {
 const LARGE_CONTEXT_WINDOW_TOKENS: usize = 1_000_000;
 
 /// Smallest accepted threshold. Standing instructions and tool schemas take
-/// tens of thousands of tokens, so a lower value would compact on every turn.
-const MIN_COMPACTION_THRESHOLD_TOKENS: usize = 50_000;
+/// tens of thousands of tokens, so a much lower value leaves little room between compactions.
+const MIN_COMPACTION_THRESHOLD_TOKENS: usize = 100_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -46,8 +46,9 @@ high-water mark below the context window, THE SYSTEM SHALL reduce the tokens sen
 by removing tool results the agent no longer needs.
 
 WHERE a continuation token limit is configured for the conversation (REQ-LLM-020),
-THE SYSTEM SHALL place the high-water mark below that limit as well, so removal is
-considered before the conversation is summarized.
+THE SYSTEM SHALL place the high-water mark below that limit as well
+AND SHALL consider removal when the request about to be sent is estimated to reach
+that limit, so removal is considered before the conversation is summarized.
 
 ### REQ-STR-002 — Only Remove Re-obtainable Information
 
