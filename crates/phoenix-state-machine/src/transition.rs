@@ -3079,6 +3079,7 @@ pub fn transition_parent(
                 matches!(
                     source.origin,
                     phoenix_core::domain::db_schema::InputOrigin::InternalConversation { .. }
+                        | phoenix_core::domain::db_schema::InputOrigin::RemoteCoordinator { .. }
                 )
             });
             let user_text = if answered_by_conversation {
@@ -11565,68 +11566,161 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_answers_are_labelled_as_the_coordinators() {
-        use crate::state::UserQuestion;
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Checks answer formatting and origin across all senders"
+    )]
+    fn question_answers_preserve_origin_and_attribute_only_coordinators() {
+        use phoenix_core::domain::db_schema::{InputOrigin, MessageContent, SourceToolCall};
+        use phoenix_core::domain::instance_identity::InstanceId;
+        use phoenix_core::domain::product_conversation::ProductConversationId;
+        use phoenix_core::domain::sm_event::QuestionAnswerSource;
+        use phoenix_core::domain::sm_state::{QuestionAnnotation, QuestionOption, UserQuestion};
+        use std::collections::HashMap;
 
         let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
         let request_id = request_authority.request_id().unwrap().clone();
         let state = ConvState::AwaitingUserResponse {
-            ask_message_id: Some("ask-message".to_string()),
+            ask_message_id: Some("ask-message".into()),
             questions: vec![UserQuestion {
-                question: "Which library?".to_string(),
-                header: "Dependencies".to_string(),
-                options: vec![],
+                question: "Which library?".into(),
+                header: "Dependencies".into(),
+                options: vec![QuestionOption {
+                    label: "lodash".into(),
+                    description: None,
+                    preview: Some("preview from the selected option\nsecond preview line".into()),
+                }],
                 multi_select: false,
             }],
-            tool_use_id: "tool-auq-1".to_string(),
+            tool_use_id: "tool-auq-1".into(),
             request_authority,
         };
-        let mut answers = std::collections::HashMap::new();
-        answers.insert("Which library?".to_string(), "lodash".to_string());
-        let origin = phoenix_core::domain::db_schema::InputOrigin::InternalConversation {
-            product_conversation_id:
-                phoenix_core::domain::product_conversation::ProductConversationId::parse(
-                    "coordinator",
-                )
-                .unwrap(),
-            transcript_id: "coordinator-transcript".to_string(),
-            source_call: None,
-        };
-
-        let result = transition(
-            &state,
-            &test_context(),
-            Event::UserQuestionResponse {
-                source: Some(phoenix_core::domain::sm_event::QuestionAnswerSource {
-                    message_id: "answer".to_string(),
-                    origin: origin.clone(),
-                }),
-                request_id: Some(request_id),
-                answers,
-                annotations: None,
+        let answers = HashMap::from([("Which library?".into(), "lodash".into())]);
+        let annotations = HashMap::from([(
+            "Which library?".into(),
+            QuestionAnnotation {
+                preview: None,
+                notes: Some("after CI\nkeep dates".into()),
             },
-        )
-        .unwrap();
+        )]);
+        let product = ProductConversationId::parse("source-product").unwrap();
+        let instance_id = InstanceId::new();
+        let source_call = Some(Box::new(SourceToolCall {
+            message_id: "source-message".into(),
+            tool_use_id: "source-tool".into(),
+        }));
+        let cases = [
+            (
+                "local Coordinator",
+                Some(InputOrigin::InternalConversation {
+                    product_conversation_id: product.clone(),
+                    transcript_id: "local-transcript".into(),
+                    source_call: source_call.clone(),
+                }),
+                true,
+            ),
+            (
+                "remote Coordinator",
+                Some(InputOrigin::RemoteCoordinator {
+                    instance_id,
+                    product_conversation_id: product.clone(),
+                    transcript_id: "remote-transcript".into(),
+                    source_call: source_call.clone(),
+                }),
+                true,
+            ),
+            ("user API", Some(InputOrigin::UserApi), false),
+            ("implicit user API", None, false),
+            (
+                "remote conversation",
+                Some(InputOrigin::RemoteConversation {
+                    instance_id,
+                    product_conversation_id: product,
+                    transcript_id: "remote-transcript".into(),
+                    source_call,
+                }),
+                false,
+            ),
+            (
+                "remote API",
+                Some(InputOrigin::RemoteApi { instance_id }),
+                false,
+            ),
+        ];
 
-        let persisted = result.effects.iter().find_map(|effect| {
-            if let Effect::SettleQuestion {
-                settlement: QuestionSettlement::Answered { content, origin: o },
-                ..
-            } = effect
-            {
-                Some((content.clone(), o.clone()))
+        for (label, origin, is_coordinator) in cases {
+            let result = transition(
+                &state,
+                &test_context(),
+                Event::UserQuestionResponse {
+                    source: origin.clone().map(|origin| QuestionAnswerSource {
+                        message_id: "answer".into(),
+                        origin,
+                    }),
+                    request_id: Some(request_id.clone()),
+                    answers: answers.clone(),
+                    annotations: Some(annotations.clone()),
+                },
+            )
+            .unwrap();
+
+            assert!(
+                matches!(result.new_state, ConvState::LlmRequesting { attempt: 1 }),
+                "{label}"
+            );
+            assert!(
+                result
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::RequestLlm)),
+                "{label}"
+            );
+            let (ask, message_id, content, persisted_origin) = result
+                .effects
+                .iter()
+                .find_map(|effect| {
+                    if let Effect::SettleQuestion {
+                        ask,
+                        message_id,
+                        settlement: QuestionSettlement::Answered { content, origin },
+                    } = effect
+                    {
+                        Some((ask, message_id, content, origin))
+                    } else {
+                        None
+                    }
+                })
+                .expect("answer is settled");
+            assert_eq!(ask.message_id.as_deref(), Some("ask-message"), "{label}");
+            assert_eq!(ask.tool_use_id, "tool-auq-1", "{label}");
+            assert_eq!(
+                ask.request_authority.request_id(),
+                Some(&request_id),
+                "{label}"
+            );
+            if origin.is_some() {
+                assert_eq!(message_id, "answer", "{label}");
             } else {
-                None
+                assert!(!message_id.is_empty(), "{label}");
             }
-        });
-        let (content, persisted_origin) = persisted.expect("answer is persisted");
-        assert_eq!(persisted_origin, origin);
-        let text = serde_json::to_string(&content).unwrap();
-        assert!(
-            text.contains("The Coordinator answered your questions for the user"),
-            "{text}"
-        );
-        assert!(!text.contains("Here are my answers"), "{text}");
+            assert_eq!(
+                persisted_origin,
+                &origin.unwrap_or(InputOrigin::UserApi),
+                "{label}"
+            );
+            let intro = if is_coordinator {
+                "The Coordinator answered your questions for the user:"
+            } else {
+                "Here are my answers:"
+            };
+            assert_eq!(
+                content,
+                &MessageContent::user(format!(
+                    "{intro}\n\"Which library?\" = \"lodash\" selected preview:\npreview from the selected option\nsecond preview line\nnotes: after CI\nkeep dates"
+                )),
+                "{label}"
+            );
+        }
     }
 
     #[test]

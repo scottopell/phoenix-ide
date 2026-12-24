@@ -91,7 +91,7 @@ mod tests {
         )]);
         assert_eq!(
             answer_reply("q-1", &questions, &answers, Some(&notes)),
-            "Answer to your question (request ID q-1):\n\"Merge now?\" = \"Yes\" user notes: after CI"
+            "Answer to your question (request ID q-1):\n\"Merge now?\" = \"Yes\" notes: after CI"
         );
         assert!(dismissal_reply("q-1").contains("request ID q-1"));
     }
