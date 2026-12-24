@@ -10846,6 +10846,31 @@ mod sub_agent_registry_resume_tests {
     }
 
     #[test]
+    fn child_registry_selection_never_grants_native_skills() {
+        for platform in [
+            PlatformCapability::None {
+                details: "test".into(),
+            },
+            PlatformCapability::Nono {
+                platform: "test".into(),
+                details: "test".into(),
+            },
+        ] {
+            for authority in [ResourceAuthority::Restricted, ResourceAuthority::Work] {
+                let registry = sub_agent_registry_for_authority(
+                    authority,
+                    ExploreToolPolicy::from_platform(&platform),
+                );
+                let definitions = registry.definitions();
+                assert!(!definitions
+                    .iter()
+                    .any(|def| def.name == "skill" || def.name == "external_skill"));
+                assert!(definitions.iter().any(|def| def.name == "submit_result"));
+            }
+        }
+    }
+
+    #[test]
     fn restricted_subagent_resume_excludes_patch() {
         assert!(!registry_has(ResourceAuthority::Restricted, "patch"));
         assert!(registry_has(ResourceAuthority::Restricted, "submit_result"));
@@ -12391,6 +12416,14 @@ mod scope_liveness_tests {
         let subdir = worktree.path().join("src");
         std::fs::create_dir(&subdir).unwrap();
         std::fs::write(worktree.path().join("parent.txt"), "parent").unwrap();
+        std::fs::write(worktree.path().join("AGENTS.md"), "Keep local guidance.\n").unwrap();
+        let skill_dir = worktree.path().join(".agents/skills/admission-test");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: admission-test\ndescription: Admission test skill\n---\nbody\n",
+        )
+        .unwrap();
         let parent = manager
             .db()
             .create_conversation_with_project(
@@ -12478,9 +12511,28 @@ mod scope_liveness_tests {
         for name in ["bash", "patch", "submit_result"] {
             assert!(names.iter().any(|n| n == name), "missing {name}");
         }
-        for name in ["propose_task", "spawn_agents", "ask_user_question"] {
+        for name in ["propose_task", "spawn_agents", "ask_user_question", "skill"] {
             assert!(!names.iter().any(|n| n == name), "unexpected {name}");
         }
+        let cwd = std::path::Path::new(&child.cwd);
+        let turn = crate::system_prompt::OrdinaryTurnContext::discover(cwd);
+        let mode = conv_mode_to_context(&child.conv_mode);
+        let prompt = crate::system_prompt::build_system_prompt_with_turn_context(
+            cwd,
+            "tasks",
+            true,
+            Some(&mode),
+            phoenix_core::llm_language::LlmLanguage::default(),
+            None,
+            phoenix_core::domain::sm_state::ExploreBashCapability::Unavailable,
+            &turn,
+        );
+        assert!(prompt.contains(&format!(
+            "Your starting directory is {}. It is not a filesystem boundary.",
+            subdir.display()
+        )));
+        assert!(prompt.contains("Keep local guidance."));
+        assert!(!prompt.contains("<available_skills>"));
         manager
             .handle_runtime_exit(&child, executor::RuntimeExitDisposition::Terminal)
             .await;

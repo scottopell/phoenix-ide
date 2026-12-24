@@ -212,6 +212,25 @@ pub fn base_prompt(lang: LlmLanguage) -> &'static str {
 }
 
 #[must_use]
+pub fn base_explore_child_prompt(lang: LlmLanguage) -> String {
+    let mut prompt = match lang {
+        LlmLanguage::PhoenixNative | LlmLanguage::Adhd => {
+            "You are a helpful AI assistant. Use the available tools to investigate the task. \
+             Be concise; briefly explain tool use."
+        }
+        LlmLanguage::Caveman => {
+            "You smart caveman. Use available tools to investigate. Talk short."
+        }
+    }
+    .to_string();
+    if lang == LlmLanguage::Adhd {
+        prompt.push_str("\n\n");
+        prompt.push_str(response_style_guidance(lang));
+    }
+    prompt
+}
+
+#[must_use]
 #[allow(clippy::too_many_lines)] // Prompt literals are source-wrapped for 100-column review.
 pub fn coordinator_prompt(lang: LlmLanguage) -> &'static str {
     match lang {
@@ -529,6 +548,54 @@ pub fn mode_explore(
 }
 
 #[must_use]
+pub fn mode_explore_child(
+    lang: LlmLanguage,
+    bash: impl Into<ExploreBashPromptCapability>,
+) -> String {
+    let bash_guidance = match (lang, bash.into()) {
+        (
+            LlmLanguage::PhoenixNative | LlmLanguage::Adhd,
+            ExploreBashPromptCapability::Sandboxed,
+        ) => {
+            "`bash` is available for investigation under an OS sandbox. Repository, Git metadata, \
+             and task files are read-only; network access is blocked. Only Phoenix-owned scratch \
+             and platform temp are writable."
+        }
+        (
+            LlmLanguage::PhoenixNative | LlmLanguage::Adhd,
+            ExploreBashPromptCapability::Unavailable,
+        ) => {
+            "`bash` is unavailable because this host cannot enforce the Explore sandbox; use other \
+             read-only tools."
+        }
+        (
+            LlmLanguage::PhoenixNative | LlmLanguage::Adhd,
+            ExploreBashPromptCapability::Unsandboxed,
+        ) => "Follow your read-only assignment.",
+        (LlmLanguage::Caveman, ExploreBashPromptCapability::Sandboxed) => {
+            "`bash` runs in OS sandbox. No repository, Git metadata, or task writes; no network. \
+             Only Phoenix scratch and platform temp writable."
+        }
+        (LlmLanguage::Caveman, ExploreBashPromptCapability::Unavailable) => {
+            "`bash` unavailable: host cannot enforce Explore sandbox. Use other read-only tools."
+        }
+        (LlmLanguage::Caveman, ExploreBashPromptCapability::Unsandboxed) => {
+            "Follow read-only task."
+        }
+    };
+    match lang {
+        LlmLanguage::PhoenixNative | LlmLanguage::Adhd => format!(
+            "\n\nYou are an Explore sub-agent. Investigate without modifying project files; \
+             return your findings to your parent. {bash_guidance}"
+        ),
+        LlmLanguage::Caveman => format!(
+            "\n\nYou Explore helper. Investigate without changing project files; return findings \
+             to parent. {bash_guidance}"
+        ),
+    }
+}
+
+#[must_use]
 pub fn mode_approved_explore_work(lang: LlmLanguage, worktree_path: &str) -> String {
     match lang {
         LlmLanguage::PhoenixNative | LlmLanguage::Adhd => format!(
@@ -665,6 +732,16 @@ pub fn mode_direct(lang: LlmLanguage) -> &'static str {
                 branch isolation. Changes happen on the current branch."
         }
         LlmLanguage::Caveman => "\n\nAll tool yours. Work here. Change land on current branch.",
+    }
+}
+
+#[must_use]
+pub fn mode_direct_child(lang: LlmLanguage) -> &'static str {
+    match lang {
+        LlmLanguage::PhoenixNative | LlmLanguage::Adhd => {
+            "\n\nYou are working directly with no branch isolation. Changes happen on the current branch."
+        }
+        LlmLanguage::Caveman => "\n\nWork here. Change land on current branch.",
     }
 }
 

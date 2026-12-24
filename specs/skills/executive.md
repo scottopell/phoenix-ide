@@ -32,7 +32,7 @@ invocation. Both converge to the same delivery function.
 | **REQ-SK-004:** Argument Substitution | ✅ Complete | `$ARGUMENTS`, `$ARGUMENTS[N]`, `$N` positional. Named args not yet supported |
 | **REQ-SK-005:** Unified Invocation | 🔄 Partial | Both paths call shared `invoke_skill` (identical content). Delivery differs: user path = `MessageContent::Skill`, tool path = `ToolOutput`. Full convergence requires `newMessages` on `ToolOutput` (YF616) |
 | **REQ-SK-006:** Skill Discovery | ✅ Complete | CWD walk-up, children, `$HOME`, symlink + content dedup |
-| **REQ-SK-007:** Skill Metadata in System Prompt | ✅ Complete | Catalog injected with names + descriptions |
+| **REQ-SK-007:** Skill Metadata in System Prompt | ✅ Complete | Ordinary parents receive the catalog; ordinary children without the native skill tool omit it and retain repository guidance |
 
 Additional turn-boundary requirements and their qualification are described below.
 
