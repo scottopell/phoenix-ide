@@ -2049,6 +2049,8 @@ pub const TOOL_PREPARATION_READS: usize = 4;
 struct ProductCreationTestControl {
     now: Option<chrono::DateTime<chrono::Utc>>,
     private_worker_request: Option<String>,
+    #[cfg(feature = "test-support")]
+    parent_first_pause: Option<product_creation::ParentFirstTestPause>,
 }
 
 pub struct Database {
@@ -7332,7 +7334,7 @@ impl Database {
             "UPDATE conversation_creation_resource_reservations
              SET status = 'released', updated_at = ?1
              WHERE id = ?2 AND job_id = ?3 AND generation = ?4
-               AND status = 'cleanup_required'
+               AND status = 'cleanup_required' AND cleanup_effect_token IS NULL
                AND EXISTS (
                    SELECT 1 FROM conversation_creation_jobs j
                    WHERE j.id = ?3 AND j.generation = ?4
@@ -7492,7 +7494,12 @@ impl Database {
         resource_identity: &str,
         now: DateTime<Utc>,
     ) -> DbResult<CreationCasOutcome> {
-        let mut tx = self.pool.begin().await?;
+        let (mut tx, conflicts) =
+            product_creation::input_custody::reservation_preflight(&self.pool, |reservations| {
+                reservations
+                    .parent_first_target_conflicts("", std::path::Path::new(resource_identity))
+            })
+            .await?;
         let authoritative: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM conversation_creation_jobs
              WHERE id = ?1 AND status = 'claimed' AND generation = ?2
@@ -7508,6 +7515,11 @@ impl Database {
         if authoritative.is_none() {
             tx.rollback().await?;
             return Ok(CreationCasOutcome::ClaimLost);
+        }
+        if conflicts.map_err(DbError::Serialization)? {
+            return Err(DbError::Serialization(
+                "legacy reservation conflicts with parent-first custody".into(),
+            ));
         }
         sqlx::query(
             "INSERT INTO conversation_creation_resource_reservations (

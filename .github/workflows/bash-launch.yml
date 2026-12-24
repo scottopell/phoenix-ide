@@ -64,6 +64,7 @@ jobs:
                 or test(product_creation::product_creation_tests::project_acceptance_rolls_back_and_replays_after_archive)
                 or test(product_creation::product_creation_tests::product_creation_deletion_tombstone_is_physically_removed_after_cleanup)
                 or test(product_creation::product_creation_tests::migration_227_preserves_interrupted_pin_and_published_conversation)
+                or test(product_creation::product_creation_tests::published_parent_first_custody_survives_v233_upgrade)
                 or test(product_creation::product_creation_tests::worktree_identity_migration_upgrades_source_identity_schema)
                 or test(product_creation::workspace_preparation::tests::extended_acl_is_rejected)
                 or test(product_creation::workspace_preparation::tests::external_parent_admission_and_revalidation_fail_closed)
@@ -121,4 +122,5 @@ jobs:
                 or test(api::deployment::tests::managed_worktrees_aggregate_does_not_claim_legacy_path_for_external_placement)
                 or test(api::deployment::tests::pr_context_aggregate_does_not_claim_legacy_path_for_external_placement)
                 or test(runtime::creation_worker::shared_checkout_tests)
-                or test(existing_worker_managed_shared_settlement_replay_and_reopen)))'
+                or test(existing_worker_managed_shared_settlement_replay_and_reopen)
+                or test(product_cleanup_and_parent_first_custody_exclude_overlaps)))'

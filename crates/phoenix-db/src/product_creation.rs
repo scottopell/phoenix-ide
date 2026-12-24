@@ -963,6 +963,80 @@ fn parse_product_creation_job_row(row: SqliteRow) -> Result<ProductCreationJobRe
     })
 }
 
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParentFirstTestPoint {
+    BeforeDirectoryAdmission,
+    AfterDirectoryAdmission,
+    BeforeLinkAdmission,
+    AfterLinkAdmission,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub(crate) struct ParentFirstTestPause {
+    request_id: String,
+    point: ParentFirstTestPoint,
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl Database {
+    /// # Panics
+    /// Panics if another parent-first qualification pause is already installed or its mutex is poisoned.
+    pub fn qualification_pause_parent_first(
+        &self,
+        request_id: &str,
+        point: ParentFirstTestPoint,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let previous = self
+            .product_creation_test_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .parent_first_pause
+            .replace(ParentFirstTestPause {
+                request_id: request_id.to_owned(),
+                point,
+                reached: reached_tx,
+                resume: resume_rx,
+            });
+        assert!(previous.is_none());
+        (reached_rx, resume_tx)
+    }
+
+    async fn qualification_reach_parent_first(
+        &self,
+        request_id: &str,
+        point: ParentFirstTestPoint,
+    ) {
+        let pause = {
+            let mut control = self
+                .product_creation_test_now
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if control
+                .parent_first_pause
+                .as_ref()
+                .is_some_and(|pause| pause.request_id == request_id && pause.point == point)
+            {
+                control.parent_first_pause.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.await;
+        }
+    }
+}
+
 impl Database {
     /// # Panics
     /// Panics if the test clock mutex is poisoned.
@@ -987,10 +1061,15 @@ impl Database {
             .private_worker_request = Some(request_id.to_owned());
     }
 
+    #[must_use]
+    pub fn is_private_worker_project(&self, request_id: &str) -> bool {
+        self.private_worker_project_request().as_deref() == Some(request_id)
+    }
+
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn qualification_is_worker_project(&self, request_id: &str) -> bool {
-        self.private_worker_project_request().as_deref() == Some(request_id)
+        self.is_private_worker_project(request_id)
     }
 
     #[cfg_attr(not(any(test, feature = "test-support")), allow(clippy::unused_self))]
@@ -1649,8 +1728,10 @@ impl Database {
                 "Project request identity conflict".into(),
             ));
         }
-        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, ?3)")
-            .bind(request_id).bind(project_id).bind(if direct { "direct" } else { "managed" }).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES (?1, ?2, ?3, ?4)")
+            .bind(request_id).bind(project_id).bind(if direct { "direct" } else { "managed" })
+            .bind(i64::try_from(roots.len()).map_err(|_| DbError::Serialization("too many roots".into()))?)
+            .execute(&mut *tx).await?;
         for (ordinal, (kind, location, resolved, identity, directory_identity)) in
             roots.iter().enumerate()
         {
@@ -1730,8 +1811,10 @@ impl Database {
             if Self::insert_product_creation_job_on(&mut tx, request_id, &product_id, &intent, unix_micros_now()).await? != 1 {
                 return Err(DbError::Serialization("Project request identity conflict".into()));
             }
-            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, 'direct')")
-                .bind(request_id).bind(project_id).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES (?1, ?2, 'direct', ?3)")
+                .bind(request_id).bind(project_id)
+                .bind(i64::try_from(roots.len()).map_err(|_| DbError::Serialization("too many roots".into()))?)
+                .execute(&mut *tx).await?;
             for (ordinal, (kind, location, resolved, identity, directory_identity)) in roots.iter().enumerate() {
                 let ordinal = i64::try_from(ordinal).map_err(|_| DbError::Serialization("too many roots".into()))?;
                 sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
@@ -2325,6 +2408,7 @@ impl Database {
              WHERE request_id = (
                  SELECT request_id FROM product_creation_jobs
                  WHERE (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?5)
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                    AND (status = 'accepted'
                     OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?4)
                     OR (status = 'claimed' AND claim_lease_until_unix_micros <= ?4))
@@ -3643,6 +3727,31 @@ impl Database {
         Ok(result.rows_affected() == 1)
     }
 
+    pub async fn project_creation_effect_is_live(
+        &self,
+        request_id: &str,
+        ordinal: i64,
+        claim: &ProductCreationClaim,
+        effect_token: &str,
+    ) -> DbResult<bool> {
+        let live: i64 = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a
+             JOIN product_creation_project_root_starts s ON s.reservation_id = a.reservation_id
+             JOIN product_creation_resource_reservations r ON r.id = a.reservation_id
+             JOIN product_creation_jobs j ON j.request_id = a.request_id
+             WHERE s.request_id = ?1 AND s.ordinal = ?2 AND a.request_id = ?1
+               AND a.generation = ?3 AND a.worker_id = ?4 AND a.claim_token = ?5 AND a.effect_token = ?6
+               AND r.request_id = ?1 AND r.generation = ?3 AND r.status = 'reserved'
+               AND r.ownership_token IS NULL AND r.resource_identity = a.resource_identity
+               AND j.status = 'claimed' AND j.claim_generation = ?3 AND j.claim_worker_id = ?4
+               AND j.claim_token = ?5 AND j.claim_lease_until_unix_micros > ?7)",
+        )
+        .bind(request_id).bind(ordinal).bind(claim.generation).bind(&claim.worker_id)
+        .bind(&claim.token).bind(effect_token).bind(self.product_creation_fence_now())
+        .fetch_one(&self.pool).await?;
+        Ok(live != 0)
+    }
+
     /// Records a verified physical effect and releases its matching admission atomically.
     /// The caller must own the completed effect and have verified the physical witnesses;
     /// Record a verified effect only after the owner observes completion.
@@ -3676,11 +3785,13 @@ impl Database {
              WHERE s.request_id = ?1 AND s.ordinal = ?2 AND s.exact_checkout_oid = ?3
                AND a.generation = ?4 AND a.worker_id = ?5 AND a.claim_token = ?6 AND a.effect_token = ?7
                AND ((r.status = 'reserved' AND j.status = 'claimed' AND j.claim_generation = ?4
-                     AND j.claim_worker_id = ?5 AND j.claim_token = ?6)
-                    OR (r.status = 'cleanup_required' AND j.status IN ('cancelling', 'deletion_pending')))"
+                     AND j.claim_worker_id = ?5 AND j.claim_token = ?6 AND j.claim_lease_until_unix_micros > ?8)
+                    OR (r.status = 'cleanup_required' AND j.status IN ('cancelling', 'deletion_pending')
+                        AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = s.request_id)))"
         )
         .bind(request_id).bind(ordinal).bind(evidence.exact_checkout_oid)
         .bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(effect_token)
+        .bind(self.product_creation_fence_now())
         .fetch_optional(&mut *tx).await?;
         let Some((reservation_id, status)) = row else {
             tx.rollback().await?;
@@ -4024,6 +4135,7 @@ impl Database {
             "SELECT claim_generation FROM product_creation_jobs
              WHERE request_id = ?1
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
@@ -4047,6 +4159,7 @@ impl Database {
                  deletion_requested_at_unix_micros = ?2, updated_at_unix_micros = ?2
              WHERE request_id = ?1 AND claim_generation = ?3
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
                AND objective_origin <> 'federated_conversation'
                AND status IN ('accepted', 'claimed', 'retry_scheduled', 'cancelling', 'cancelled', 'failed', 'cleanup_ambiguous')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
@@ -4108,7 +4221,9 @@ impl Database {
                AND (cleanup_lease_until_unix_micros IS NULL OR cleanup_lease_until_unix_micros <= ?1)
                AND status IN ('cancelling', 'deletion_pending')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id)
-               AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = j.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id)
+               AND (EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = j.request_id)
+                    OR NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = j.request_id))
              ORDER BY updated_at_unix_micros, request_id
              LIMIT 1",
         )
@@ -4227,13 +4342,17 @@ impl Database {
         resource: &str,
         effect_token: &str,
     ) -> DbResult<bool> {
-        let (mut tx, referenced) = input_custody::reference_preflight(&self.pool, |references| {
-            references.conflicts("", std::path::Path::new(resource))
-        })
-        .await?;
+        let (mut tx, referenced) =
+            input_custody::custody_preflight(&self.pool, |references, reservations| {
+                let target = std::path::Path::new(resource);
+                Ok(references.conflicts("", target)?
+                    || reservations.parent_first_target_conflicts("", target)?)
+            })
+            .await?;
         if referenced.map_err(DbError::Serialization)? {
             return Err(DbError::Serialization(
-                "legacy creation cleanup target has active references".into(),
+                "legacy creation cleanup target has active references or parent-first custody"
+                    .into(),
             ));
         }
         let generation = i64::try_from(cleanup.generation)
@@ -4287,13 +4406,14 @@ impl Database {
         if effect_token.is_empty() {
             return Err(DbError::Serialization("empty cleanup effect token".into()));
         }
-        let (mut tx, referenced) = input_custody::reference_preflight(&self.pool, |references| {
-            references.conflicts(
-                &cleanup.job.request_id,
-                std::path::Path::new(&reservation.resource_identity),
-            )
-        })
-        .await?;
+        let (mut tx, referenced) =
+            input_custody::custody_preflight(&self.pool, |references, reservations| {
+                let target = std::path::Path::new(&reservation.resource_identity);
+                Ok(references.conflicts(&cleanup.job.request_id, target)?
+                    || reservations
+                        .parent_first_target_conflicts(&cleanup.job.request_id, target)?)
+            })
+            .await?;
         let referenced = referenced.map_err(DbError::Serialization)?;
         if referenced {
             tx.rollback().await?;
@@ -4315,6 +4435,7 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?2 OR a.resource_identity = r.resource_identity)
                AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = ?2 OR u.destination = r.resource_identity)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations other ON other.id = e.reservation_id WHERE other.request_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations other WHERE other.id <> r.id AND other.resource_identity = r.resource_identity AND other.status <> 'released')
              ON CONFLICT DO NOTHING",
         )
@@ -4501,6 +4622,9 @@ impl Database {
              WHERE id = ?2 AND request_id = ?3 AND generation = ?4
                AND (status = 'cleanup_required' OR status = 'conflict')
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = ?3)
+               AND (?7 <> 'released' OR (
+                   NOT EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = ?3)
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e WHERE e.reservation_id = ?2)))
                AND EXISTS (
                    SELECT 1 FROM product_creation_jobs j
                    WHERE j.request_id = ?3 AND j.claim_generation = ?4
@@ -4704,6 +4828,7 @@ impl Database {
                  UNION ALL SELECT retry_at_unix_micros
                  FROM product_creation_jobs WHERE status = 'retry_scheduled' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
                  UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                  UNION ALL SELECT CASE
                      WHEN delivery_retry_at_unix_micros IS NULL THEN claim_lease_until_unix_micros
                      WHEN claim_lease_until_unix_micros IS NULL THEN delivery_retry_at_unix_micros
@@ -4726,7 +4851,8 @@ impl Database {
                  WHERE status IN ('cancelling', 'deletion_pending')
                    AND NOT EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = product_creation_jobs.request_id)
                AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
-                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id)
+                   AND (EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id)
+                        OR NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = product_creation_jobs.request_id))
              )",
         )
         .bind(self.private_worker_project_request())
@@ -8288,6 +8414,12 @@ mod product_creation_tests {
             .admit_legacy_creation_cleanup(&cleanup, "legacy-res", "/tmp", target, "effect")
             .await
             .unwrap());
+        assert!(matches!(
+            db.release_creation_resource(&cleanup, "legacy-res", phoenix_time::utc_now())
+                .await
+                .unwrap(),
+            crate::CreationCasOutcome::ClaimLost
+        ));
         sqlx::query("INSERT INTO app_settings (key, value) VALUES ('cleanup-progress', 'ok')")
             .execute(db.pool())
             .await
@@ -8587,6 +8719,444 @@ mod product_creation_tests {
         assert_eq!(count, 0);
     }
 
+    #[tokio::test]
+    async fn legacy_project_capture_upgrade_preserves_unknown_root_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("project-capture-upgrade.db");
+        let path = path.to_str().unwrap();
+        let db = Database::open_prefix_for_test(path, 233).await.unwrap();
+        sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('legacy-project', 'Legacy', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-job', 'legacy-product', 'legacy-project', '', 'phoenix-native', 'accepted', 0, 0);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('legacy-job', 'legacy-project', 'direct');
+            INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path) VALUES ('legacy-job', 0, 'directory', '/legacy-root', '/legacy-root');")
+            .execute(db.pool()).await.unwrap();
+        db.pool().close().await;
+        drop(db);
+        let db = Database::open(path).await.unwrap();
+        crate::migrations::run_pending_migrations(db.pool())
+            .await
+            .unwrap();
+        let (count, marker): (Option<i64>, i64) = sqlx::query_as("SELECT p.expected_root_count, j.project_capture_required FROM product_creation_projects p JOIN product_creation_jobs j ON j.request_id = p.request_id WHERE p.request_id = 'legacy-job'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!((count, marker), (None, 1));
+        let mut connection = db.pool().acquire().await.unwrap();
+        assert!(matches!(
+            input_custody::ReferenceSnapshot::read(&mut connection).await,
+            Err(DbError::Serialization(_))
+        ));
+        assert!(sqlx::query("UPDATE product_creation_projects SET expected_root_count = 1 WHERE request_id = 'legacy-job'").execute(&mut *connection).await.is_err());
+        assert!(sqlx::query(
+            "DELETE FROM product_creation_projects WHERE request_id = 'legacy-job'"
+        )
+        .execute(&mut *connection)
+        .await
+        .is_err());
+        drop(connection);
+        assert!(db
+            .cancel_product_creation("legacy-job", phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let mut connection = db.pool().acquire().await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn published_parent_first_custody_survives_v233_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("published-upgrade.db");
+        let git = root.path().join("git");
+        let shared = root.path().join("shared");
+        let disjoint = root.path().join("disjoint");
+        let destination = root.path().join("workspace");
+        for dir in [&git, &shared, &disjoint, &destination] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let db = Database::open_prefix_for_test(path.to_str().unwrap(), 233)
+            .await
+            .unwrap();
+        db.create_conversation(
+            "published-member",
+            "member",
+            destination.to_str().unwrap(),
+            true,
+            None,
+            Some("gpt-5"),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('published-project', 'Project', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, published_product_id, published_conversation_id, accepted_at_unix_micros, updated_at_unix_micros, claim_generation) VALUES ('published-job', (SELECT product_conversation_id FROM conversations WHERE id = 'published-member'), 'published-project', '', 'phoenix-native', 'published', (SELECT product_conversation_id FROM conversations WHERE id = 'published-member'), 'published-member', 0, 0, 1);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('published-job', 'published-project', 'managed');")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES ('published-job', 0, 'git_checkout', ?1, ?1, 'checkout', 'git-dir', 'common', NULL), ('published-job', 1, 'directory', ?2, ?2, NULL, NULL, NULL, 'shared')")
+            .bind(git.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO project_parent_first_preparations (request_id, destination, parent_identity, directory_identity, shared_link_attempted, shared_link_identity, generation, worker_id, claim_token) VALUES ('published-job', ?1, 'parent', 'directory', 1, 'link', 1, 'worker', 'token')")
+            .bind(destination.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES ('published-reservation', 'published-job', 1, ?1, ?2, 'present', 0, 0)")
+            .bind(git.to_str().unwrap()).bind(destination.join("0-managed").to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::raw_sql("INSERT INTO product_creation_project_root_starts (request_id, ordinal, exact_checkout_oid, logical_base, reservation_id) VALUES ('published-job', 0, '0123456789012345678901234567890123456789', 'main', 'published-reservation');
+            INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity) VALUES ('published-reservation', 'checkout', 'registration', 'common');
+            UPDATE work_scopes SET project_mapping_request_id = 'published-job' WHERE id = (SELECT work_scope_id FROM conversations WHERE id = 'published-member');")
+            .execute(db.pool()).await.unwrap();
+        let valid: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'published-job'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(valid, 1);
+        db.pool().close().await;
+        drop(db);
+        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+        crate::migrations::run_pending_migrations(db.pool())
+            .await
+            .unwrap();
+        let count: Option<i64> = sqlx::query_scalar("SELECT expected_root_count FROM product_creation_projects WHERE request_id = 'published-job'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(count, None);
+        let valid: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'published-job'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(valid, 1);
+        db.create_conversation(
+            "published-cleanup-conv",
+            "cleanup",
+            "/tmp",
+            true,
+            None,
+            Some("gpt-5"),
+        )
+        .await
+        .unwrap();
+        let lease_until = phoenix_time::utc_now() + chrono::Duration::minutes(5);
+        sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, generation, intent_json, accepted_at, created_at, updated_at, cleanup_worker_id, cleanup_token, cleanup_lease_until) VALUES ('published-cleanup', 'published-cleanup-conv', 'cancelling', 'validate_intent', 1, '{}', 't', 't', 't', 'worker', 'token', ?1)")
+            .bind(lease_until.to_rfc3339()).execute(db.pool()).await.unwrap();
+        for (id, target) in [
+            ("published-git", &git),
+            ("published-shared", &shared),
+            ("published-disjoint", &disjoint),
+        ] {
+            sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES (?1, 'published-cleanup', 1, '/tmp', ?2, 'cleanup_required', 't', 't')")
+                .bind(id).bind(target.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        }
+        let cleanup = crate::CreationCleanupJob {
+            job_id: "published-cleanup".into(),
+            conversation_id: "published-cleanup-conv".into(),
+            intent: crate::ConversationCreationIntent {
+                access_plan: None,
+                cwd: "/tmp".into(),
+                model: None,
+                effort: None,
+                text: "test".into(),
+                expansion_preflighted: false,
+                llm_text: None,
+                skill_invocation: None,
+                message_id: "message".into(),
+                images: vec![],
+                files: vec![],
+                mode: None,
+                base_branch: None,
+                checkout_ref: None,
+                seed_parent_id: None,
+                seed_label: None,
+                approved_task: None,
+            },
+            status: "cancelling".into(),
+            generation: 1,
+            worker_id: "worker".into(),
+            token: "token".into(),
+            lease_until,
+            reservations: vec![],
+        };
+        for (id, target) in [("published-git", &git), ("published-shared", &shared)] {
+            let error = db
+                .admit_legacy_creation_cleanup(
+                    &cleanup,
+                    id,
+                    "/tmp",
+                    target.to_str().unwrap(),
+                    "blocked",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, DbError::Serialization(ref message) if message.contains("active references"))
+            );
+            let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = ?1")
+                .bind(id).fetch_one(db.pool()).await.unwrap();
+            assert!(token.is_none());
+        }
+        assert!(db
+            .admit_legacy_creation_cleanup(
+                &cleanup,
+                "published-disjoint",
+                "/tmp",
+                disjoint.to_str().unwrap(),
+                "disjoint"
+            )
+            .await
+            .unwrap());
+        let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = 'published-disjoint'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(token.as_deref(), Some("disjoint"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn legacy_parent_first_intent_retains_both_inputs_after_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("parent-first-upgrade.db");
+        let git = directory.path().join("git");
+        let shared = directory.path().join("shared");
+        let disjoint = directory.path().join("disjoint");
+        for path in [&git, &shared, &disjoint] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let destination = directory.path().join("workspace");
+        let db = Database::open_prefix_for_test(path.to_str().unwrap(), 233)
+            .await
+            .unwrap();
+        sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('legacy-parent', 'Legacy', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros) VALUES ('legacy-parent-job', 'legacy-parent-product', 'legacy-parent', '', 'phoenix-native', 'claimed', 0, 0, 1, 'worker', 'token', 100);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('legacy-parent-job', 'legacy-parent', 'managed');")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES ('legacy-parent-job', 0, 'git_checkout', ?1, ?1, 'checkout', 'git-dir', 'common', NULL), ('legacy-parent-job', 1, 'directory', ?2, ?2, NULL, NULL, NULL, 'shared')")
+            .bind(git.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO project_parent_first_preparations (request_id, destination, parent_identity, generation, worker_id, claim_token) VALUES ('legacy-parent-job', ?1, 'parent', 1, 'worker', 'token')")
+            .bind(destination.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        db.pool().close().await;
+        drop(db);
+        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+        crate::migrations::run_pending_migrations(db.pool())
+            .await
+            .unwrap();
+        let mut connection = db.pool().acquire().await.unwrap();
+        let snapshot = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .rows()
+                .iter()
+                .filter(|(kind, _, _, owner, _)| kind == "job-project-root"
+                    && owner.as_deref() == Some("legacy-parent-job"))
+                .count(),
+            2
+        );
+        assert!(snapshot.conflicts("other", &git).unwrap());
+        assert!(snapshot.conflicts("other", &shared).unwrap());
+        assert!(!snapshot.conflicts("other", &disjoint).unwrap());
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET resolved_path = '/replacement' WHERE request_id = 'legacy-parent-job' AND ordinal = 1").execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'legacy-parent-job' AND ordinal = 1").execute(&mut *connection).await.is_err());
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_roots_immutable_delete")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'legacy-parent-job' AND ordinal = 1").execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE project_parent_first_preparations SET directory_identity = 'directory' WHERE request_id = 'legacy-parent-job'")
+            .execute(&mut *connection).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-reservation', 'legacy-parent-job', 1, ?1, ?2, 'reserved', 0, 0)")
+            .bind(git.to_str().unwrap()).bind(destination.join("0-managed").to_str().unwrap()).execute(&mut *connection).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_root_starts (request_id, ordinal, exact_checkout_oid, logical_base, reservation_id) VALUES ('legacy-parent-job', 0, '0123456789012345678901234567890123456789', 'main', 'legacy-reservation')")
+            .execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_ok());
+        sqlx::query("INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity) VALUES ('legacy-reservation', 'checkout', 'registration', 'common')")
+
+            .execute(&mut *connection).await.unwrap();
+        sqlx::query("UPDATE product_creation_resource_reservations SET status = 'present' WHERE id = 'legacy-reservation'")
+            .execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_ok());
+        sqlx::query("UPDATE product_creation_project_physical_evidence SET common_identity = 'wrong' WHERE reservation_id = 'legacy-reservation'")
+            .execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        drop(connection);
+        let (tx, result) = input_custody::custody_preflight(db.pool(), |references, _| {
+            references.conflicts("other", &disjoint)
+        })
+        .await
+        .unwrap();
+        assert!(!result.unwrap());
+        tx.rollback().await.unwrap();
+        let (tx, result) = input_custody::custody_preflight(db.pool(), |references, _| {
+            references.conflicts("other", &shared)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap());
+        tx.rollback().await.unwrap();
+
+        let now = phoenix_time::utc_now();
+        let lease_until = now + chrono::Duration::minutes(5);
+        sqlx::query("UPDATE product_creation_jobs SET attempt_count = 4, claim_lease_until_unix_micros = ?1 WHERE request_id = 'legacy-parent-job'")
+            .bind(datetime_to_unix_micros(lease_until))
+            .execute(db.pool()).await.unwrap();
+        let claim = ProductCreationClaim {
+            worker_id: "worker".into(),
+            token: "token".into(),
+            generation: 1,
+            lease_until,
+        };
+        assert!(db
+            .schedule_product_creation_retry("legacy-parent-job", &claim, "exhausted", now)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_product_creation_job("legacy-parent-job")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        let mut connection = db.pool().acquire().await.unwrap();
+        let failed = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(failed.conflicts("other", &git).unwrap());
+        assert!(failed.conflicts("other", &shared).unwrap());
+        assert!(!failed.conflicts("other", &disjoint).unwrap());
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_roots_immutable_delete")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'legacy-parent-job' AND ordinal = 1").execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        drop(connection);
+        db.create_conversation(
+            "failed-cleanup-conv",
+            "cleanup",
+            "/tmp",
+            true,
+            None,
+            Some("gpt-5"),
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, generation, intent_json, accepted_at, created_at, updated_at, cleanup_worker_id, cleanup_token, cleanup_lease_until) VALUES ('failed-cleanup', 'failed-cleanup-conv', 'cancelling', 'validate_intent', 1, '{}', 't', 't', 't', 'worker', 'token', ?1)")
+            .bind(lease_until.to_rfc3339()).execute(db.pool()).await.unwrap();
+        for (id, target) in [
+            ("failed-git", &git),
+            ("failed-shared", &shared),
+            ("failed-workspace", &destination),
+            ("failed-workspace-child", &destination.join("nested")),
+            ("failed-disjoint", &disjoint),
+        ] {
+            sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES (?1, 'failed-cleanup', 1, '/tmp', ?2, 'cleanup_required', 't', 't')")
+                .bind(id).bind(target.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        }
+        let cleanup = crate::CreationCleanupJob {
+            job_id: "failed-cleanup".into(),
+            conversation_id: "failed-cleanup-conv".into(),
+            intent: crate::ConversationCreationIntent {
+                access_plan: None,
+                cwd: "/tmp".into(),
+                model: None,
+                effort: None,
+                text: "test".into(),
+                expansion_preflighted: false,
+                llm_text: None,
+                skill_invocation: None,
+                message_id: "message".into(),
+                images: vec![],
+                files: vec![],
+                mode: None,
+                base_branch: None,
+                checkout_ref: None,
+                seed_parent_id: None,
+                seed_label: None,
+                approved_task: None,
+            },
+            status: "cancelling".into(),
+            generation: 1,
+            worker_id: "worker".into(),
+            token: "token".into(),
+            lease_until,
+            reservations: vec![],
+        };
+        for (id, target) in [("failed-git", &git), ("failed-shared", &shared)] {
+            let error = db
+                .admit_legacy_creation_cleanup(
+                    &cleanup,
+                    id,
+                    "/tmp",
+                    target.to_str().unwrap(),
+                    "blocked-effect",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, DbError::Serialization(ref message) if message.contains("active references"))
+            );
+            let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = ?1").bind(id).fetch_one(db.pool()).await.unwrap();
+            assert!(token.is_none());
+        }
+        for (id, target) in [
+            ("failed-workspace", destination.clone()),
+            ("failed-workspace-child", destination.join("nested")),
+        ] {
+            let error = db
+                .admit_legacy_creation_cleanup(
+                    &cleanup,
+                    id,
+                    "/tmp",
+                    target.to_str().unwrap(),
+                    "blocked-effect",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, DbError::Serialization(ref message) if message.contains("parent-first custody"))
+            );
+            let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = ?1").bind(id).fetch_one(db.pool()).await.unwrap();
+            assert!(token.is_none());
+        }
+        assert!(db
+            .admit_legacy_creation_cleanup(
+                &cleanup,
+                "failed-disjoint",
+                "/tmp",
+                disjoint.to_str().unwrap(),
+                "disjoint-effect"
+            )
+            .await
+            .unwrap());
+        let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = 'failed-disjoint'").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(token.as_deref(), Some("disjoint-effect"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
@@ -8629,10 +9199,176 @@ mod product_creation_tests {
             accepted,
             ProductCreationAcceptOutcome::Accepted(_)
         ));
+        let mut connection = db.pool().acquire().await.unwrap();
+        let references = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(references
+            .rows()
+            .iter()
+            .all(|(kind, _, _, owner, _)| !(kind == "job-cwd"
+                && owner.as_deref() == Some("project-before"))));
+        assert_eq!(
+            references
+                .rows()
+                .iter()
+                .filter(|(kind, _, _, owner, _)| {
+                    kind == "job-project-root" && owner.as_deref() == Some("project-before")
+                })
+                .count(),
+            2,
+            "snapshot must retain every captured Project root"
+        );
+        assert!(references.conflicts("other", &git).unwrap());
+        assert!(references.conflicts("other", &shared).unwrap());
+        let disjoint = temp.path().join("disjoint");
+        std::fs::create_dir(&disjoint).unwrap();
+        assert!(!references.conflicts("other", &disjoint).unwrap());
+        let replaced = sqlx::query("INSERT OR REPLACE INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros) SELECT request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros FROM product_creation_jobs WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.unwrap();
+        assert_eq!(replaced.rows_affected(), 0);
+        assert!(sqlx::query("INSERT OR REPLACE INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) SELECT request_id, project_id, git_policy, expected_root_count FROM product_creation_projects WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("INSERT OR REPLACE INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path) SELECT request_id, ordinal, kind, location, resolved_path FROM product_creation_project_roots WHERE request_id = 'project-before' AND ordinal = 1")
+            .execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET resolved_path = '/replacement' WHERE request_id = 'project-before' AND ordinal = 1")
+            .execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'project-before' AND ordinal = 1")
+            .execute(&mut *connection).await.is_err());
+        assert!(sqlx::query("UPDATE product_creation_projects SET git_policy = 'managed' WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.is_err());
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_roots_immutable_delete")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM product_creation_project_roots WHERE request_id = 'project-before' AND ordinal = 1")
+            .execute(&mut *connection).await.unwrap();
+        assert!(sqlx::query("INSERT OR REPLACE INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path) SELECT request_id, ordinal, kind, location, resolved_path FROM product_creation_project_roots WHERE request_id = 'project-before' AND ordinal = 0")
+            .execute(&mut *connection).await.is_err());
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_parent_retained")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM product_creation_projects WHERE request_id = 'project-before'")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(matches!(
+            input_custody::ReferenceSnapshot::read(&mut connection).await,
+            Err(DbError::Serialization(_))
+        ));
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(sqlx::query("UPDATE product_creation_projects SET expected_root_count = 1 WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.is_err());
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_expected_root_count_immutable")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE product_creation_projects SET expected_root_count = NULL WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("UPDATE product_creation_jobs SET status = 'claimed', claim_worker_id = 'worker', claim_token = 'token', claim_lease_until_unix_micros = 9999999999999999 WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.unwrap();
+        sqlx::query("INSERT INTO project_unowned_preparations (request_id, destination, parent_identity, generation, worker_id, claim_token) SELECT request_id, '/legacy-preparation', 'parent', claim_generation, claim_worker_id, claim_token FROM product_creation_jobs WHERE request_id = 'project-before'")
+            .execute(&mut *connection).await.unwrap();
+        let legacy = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(legacy.conflicts("other", &git).unwrap());
+        assert!(legacy.conflicts("other", &shared).unwrap());
+        assert!(!legacy.conflicts("other", &disjoint).unwrap());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        drop(connection);
+        let other_git = temp.path().join("other-git");
+        let other_shared = temp.path().join("other-shared");
+        std::fs::create_dir(&other_git).unwrap();
+        std::fs::create_dir(&other_shared).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&other_git)
+            .status()
+            .unwrap()
+            .success());
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('other-project', 'Other', 0)").execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('other-project', 0, 'git_checkout', ?1), ('other-project', 1, 'directory', ?2)")
+            .bind(other_git.to_str().unwrap()).bind(other_shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        let other_project = db
+            .get_project_blueprint("other-project")
+            .await
+            .unwrap()
+            .unwrap();
+        let other_capture =
+            crate::project_root_observation::validate_project_capture(&other_project).unwrap();
+        let mut identifier_intent = direct.clone();
+        identifier_intent.cwd = "project-identifier".into();
+        assert!(matches!(
+            db.accept_private_direct_project_classified(
+                "project-concurrent",
+                "other-project",
+                Some(&other_capture),
+                |_| Ok(identifier_intent.clone()),
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        let mut connection = db.pool().acquire().await.unwrap();
+        let references = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(!references.conflicts("other", &disjoint).unwrap());
+        assert!(references.conflicts("other", &shared).unwrap());
+        assert!(references.conflicts("other", &other_git).unwrap());
+        assert!(references.conflicts("other", &other_shared).unwrap());
+        drop(connection);
+        sqlx::query("DELETE FROM product_creation_jobs WHERE request_id = 'project-concurrent'")
+            .execute(db.pool())
+            .await
+            .unwrap();
         let owner = intent(git.to_str().unwrap(), "owner");
         db.accept_product_creation("project-owner", &owner)
             .await
             .unwrap();
+        let mut connection = db.pool().acquire().await.unwrap();
+        let references = input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .unwrap();
+        assert!(references
+            .rows()
+            .iter()
+            .any(|(kind, _, _, owner, _)| kind == "job-cwd"
+                && owner.as_deref() == Some("project-owner")));
+        assert!(references.conflicts("project-before", &git).unwrap());
+        drop(connection);
         let now = phoenix_time::utc_now();
         let claim = db
             .claim_product_creation(
@@ -9130,6 +9866,71 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert_eq!(cleanup.job.request_id, "cancel-first");
+    }
+
+    #[tokio::test]
+    async fn project_job_replacement_cannot_conflict_on_published_ids() {
+        let db = Database::open_in_memory().await.unwrap();
+        let delivery = staged_delivery(&db, "replace-project").await;
+        let other = staged_delivery(&db, "replacement-parents").await;
+        sqlx::query("DELETE FROM product_creation_jobs WHERE request_id = 'replacement-parents'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('replace-project', 'Project', 0)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('replace-project', 'replace-project', 'managed')")
+            .execute(db.pool()).await.unwrap();
+        let mut connection = db.pool().acquire().await.unwrap();
+        sqlx::query("PRAGMA recursive_triggers = OFF")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        for (request, product, conversation) in [
+            (
+                "replace-by-product",
+                delivery.job.published_product_id.as_ref().unwrap().as_str(),
+                other.job.published_conversation_id.as_deref().unwrap(),
+            ),
+            (
+                "replace-by-conversation",
+                other.job.published_product_id.as_ref().unwrap().as_str(),
+                delivery.job.published_conversation_id.as_deref().unwrap(),
+            ),
+        ] {
+            let result = sqlx::query("INSERT OR REPLACE INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, published_product_id, published_conversation_id) VALUES (?1, ?1, '/replacement', '', 'phoenix-native', 'published', 0, 0, ?2, ?3)")
+                .bind(request).bind(product).bind(conversation)
+                .execute(&mut *connection).await.unwrap();
+            assert_eq!(result.rows_affected(), 0);
+            let retained: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id = j.request_id WHERE j.request_id = 'replace-project' AND j.project_capture_required = 1)")
+                .fetch_one(&mut *connection).await.unwrap();
+            assert!(retained);
+            let attempted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id = ?1)",
+            )
+            .bind(request)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+            assert!(!attempted);
+        }
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_job_no_replacement")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let control = sqlx::query("INSERT OR REPLACE INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros, published_product_id, published_conversation_id) VALUES ('unguarded', 'unguarded', '/replacement', '', 'phoenix-native', 'published', 0, 0, ?1, ?2)")
+            .bind(delivery.job.published_product_id.as_ref().unwrap().as_str())
+            .bind(other.job.published_conversation_id.as_deref().unwrap())
+            .execute(&mut *connection).await.unwrap();
+        assert_eq!(control.rows_affected(), 1);
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

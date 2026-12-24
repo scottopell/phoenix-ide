@@ -305,6 +305,10 @@ AND deterministic staging paths SHALL be Phoenix-private resources whose Phoenix
 AND cleanup ownership checks SHALL protect against stale Phoenix operations and observed identity mismatch, while hostile same-user filesystem mutation outside Phoenix writers is not part of the automatic-cleanup threat model
 AND SHALL enter an explicit non-destructive ambiguous cleanup outcome when ownership, equivalence, or safety cannot be proven exactly
 
+WHEN a private Project checkout comprises distinct filesystem or Git mutations separated by blocking work
+THE SYSTEM SHALL require the same live claim and durable effect admission before starting each new mutation
+AND SHALL retain unresolved effect custody when completion is uncertain
+
 ADR-043 records the private staging namespace and automatic-cleanup threat boundary for this requirement.
 
 WHEN cancellation or deletion reconciles an owned managed worktree
@@ -333,6 +337,32 @@ AND SHALL retain it for manual investigation when the durable evidence cannot es
 The identity check protects against observed replacement and stale Phoenix operations under the same-user threat boundary of REQ-CCR-005. Published workspaces retain their existing reopening behavior; this requirement does not migrate them.
 
 **Rationale:** Creation needs one truthful starting-point fact. The pin records where the conversation began; it is not a branch-ownership claim and it does not get recomputed after acceptance.
+
+---
+
+### REQ-CCR-005B: Captured Project Input Custody
+
+WHEN a private Project creation request is accepted with validated captured roots
+THE SYSTEM SHALL persist the positive number of those roots atomically with the ordered capture
+AND SHALL preserve the accepted capture's identity and root records against replacement or alteration while the job exists
+AND SHALL retain every captured root as a custody reference while its job is pending, its mapped scope is active, or its job retains unresolved preparation, reservation, or effect evidence
+AND SHALL derive Project input references from the validated capture rather than interpreting the Project job's intent cwd as an ordinary job's filesystem working directory
+
+WHEN custody of a destination or cleanup target is evaluated
+THE SYSTEM SHALL validate the recorded root count, ordinal continuity and capture ownership before relying on the capture
+AND SHALL revalidate the same persisted facts under the writer before admitting an effect
+AND SHALL perform filesystem inspection outside the writer
+AND SHALL retain ordinary job working directories, active scope paths and member overrides as custody references
+
+WHEN a relevant legacy Project capture has no recorded count
+THE SYSTEM SHALL accept completeness established by an independent immutable published workspace mapping or a guarded durable preparation
+AND SHALL retain every captured path as a custody reference
+AND SHALL NOT infer the original count from surviving roots, a mutable recipe, or the current filesystem
+
+WHEN a relevant capture is incomplete, has an orphaned ownership record, or lacks trustworthy completeness evidence
+THE SYSTEM SHALL retain its existing records and resources
+AND SHALL refuse custody admission that cannot exclude a missing reference
+AND SHALL preserve uncertainty while effects or their custody remain unresolved
 
 ---
 

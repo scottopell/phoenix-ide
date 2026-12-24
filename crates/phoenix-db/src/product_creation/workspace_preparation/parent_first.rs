@@ -58,6 +58,12 @@ impl Database {
         let destination_text = destination
             .to_str()
             .ok_or_else(|| DbError::Serialization("workspace path is not UTF-8".into()))?;
+        #[cfg(feature = "test-support")]
+        self.qualification_reach_parent_first(
+            request_id,
+            ParentFirstTestPoint::BeforeDirectoryAdmission,
+        )
+        .await;
         let (mut tx, conflict) = crate::product_creation::input_custody::custody_preflight(
             &self.pool,
             |references, reservations| {
@@ -75,6 +81,12 @@ impl Database {
             .bind(request_id).bind(destination_text).bind(&parent_identity).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).bind(self.product_creation_fence_now()).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         if inserted == 1 {
+            #[cfg(feature = "test-support")]
+            self.qualification_reach_parent_first(
+                request_id,
+                ParentFirstTestPoint::AfterDirectoryAdmission,
+            )
+            .await;
             if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
                 return Err(DbError::Serialization(
                     std::io::Error::last_os_error().to_string(),
@@ -136,7 +148,6 @@ impl Database {
 }
 
 impl Database {
-    #[cfg(feature = "test-support")]
     pub async fn parent_first_directory_identity(
         &self,
         request_id: &str,
@@ -147,7 +158,6 @@ impl Database {
     }
 
     /// Settle the shared exposure after the managed child has settled.
-    #[cfg(feature = "test-support")]
     pub async fn prepare_parent_first_shared_link(
         &self,
         request_id: &str,
@@ -173,10 +183,22 @@ impl Database {
             ));
         }
         let dir = open_directory_nofollow(&destination)?;
+        #[cfg(feature = "test-support")]
+        self.qualification_reach_parent_first(
+            request_id,
+            ParentFirstTestPoint::BeforeLinkAdmission,
+        )
+        .await;
         let attempt = sqlx::query("UPDATE project_parent_first_preparations SET shared_link_attempted=1 WHERE request_id=?1 AND generation=?2 AND worker_id=?3 AND claim_token=?4 AND shared_link_attempted=0 AND directory_identity=?5 AND EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id=?1 AND j.status='claimed' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?6)")
             .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
             .bind(fd_identity(&dir)?).bind(self.product_creation_fence_now()).execute(&self.pool).await?.rows_affected();
         if attempt == 1 {
+            #[cfg(feature = "test-support")]
+            self.qualification_reach_parent_first(
+                request_id,
+                ParentFirstTestPoint::AfterLinkAdmission,
+            )
+            .await;
             let target_c = std::ffi::CString::new(Path::new(&target).as_os_str().as_bytes())
                 .map_err(|_| DbError::Serialization("invalid shared path".into()))?;
             if unsafe { libc::symlinkat(target_c.as_ptr(), dir.as_raw_fd(), c"1-shared".as_ptr()) }

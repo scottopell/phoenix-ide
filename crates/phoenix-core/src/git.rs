@@ -190,10 +190,9 @@ pub fn command_with_config(config: &[(&str, &str)]) -> std::process::Command {
 /// routing and injected Git configuration, with empty global/system sources.
 ///
 /// Explicit environment entries added to the returned command take precedence
-/// over these defaults, so callers can configure a deliberate test repository.
-#[cfg(any(test, feature = "test-support"))]
+/// over these defaults, so callers can configure a deliberate repository.
 #[must_use]
-pub fn test_command(config: &[(&str, &str)]) -> std::process::Command {
+pub fn isolated_command(config: &[(&str, &str)]) -> std::process::Command {
     const REPOSITORY_ENV: &[&str] = &[
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -227,6 +226,12 @@ pub fn test_command(config: &[(&str, &str)]) -> std::process::Command {
     command.env("GIT_CONFIG_SYSTEM", null_config);
     command.env("GIT_CONFIG_NOSYSTEM", "1");
     command
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn test_command(config: &[(&str, &str)]) -> std::process::Command {
+    isolated_command(config)
 }
 
 fn inherited_config_count() -> Option<usize> {

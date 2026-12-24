@@ -44,6 +44,11 @@ fn resolved_path(path: &Path) -> Result<PathBuf, String> {
 /// Whether deleting `target` would remove `reference` on ordinary local layouts.
 pub(crate) fn target_contains_reference(target: &Path, reference: &Path) -> Result<bool, String> {
     let target = resolved_path(target)?;
+    for ancestor in reference.ancestors() {
+        if resolved_path(ancestor).is_ok_and(|path| path.starts_with(&target)) {
+            return Ok(true);
+        }
+    }
     let reference = match resolved_path(reference) {
         Ok(reference) => reference,
         Err(error) => {
@@ -98,6 +103,11 @@ fn reservation_contains_reference(target: &Path, reference: &Path) -> Result<boo
             }
         }
     };
+    for ancestor in reference.ancestors() {
+        if resolved_path(ancestor).is_ok_and(|path| path.starts_with(&target)) {
+            return Ok(true);
+        }
+    }
     let reference = resolved_path(reference)?;
     Ok(reference.starts_with(target))
 }
@@ -229,15 +239,115 @@ pub(crate) fn project_input_conflict(
 pub(crate) struct ReferenceSnapshot(Vec<(String, String, i64, Option<String>, String)>);
 
 impl ReferenceSnapshot {
-    pub(crate) async fn read(connection: &mut sqlx::SqliteConnection) -> Result<Self, sqlx::Error> {
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> &[(String, String, i64, Option<String>, String)] {
+        &self.0
+    }
+}
+
+impl ReferenceSnapshot {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn read(connection: &mut sqlx::SqliteConnection) -> crate::DbResult<Self> {
+        let invalid_project_capture: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM product_creation_projects p \
+                 LEFT JOIN product_creation_jobs j ON j.request_id = p.request_id \
+                 LEFT JOIN named_projects n ON n.id = p.project_id \
+                 LEFT JOIN product_creation_project_roots r ON r.request_id = p.request_id \
+                 WHERE j.request_id IS NULL OR n.id IS NULL \
+                    OR j.status IN ('accepted', 'claimed', 'retry_scheduled') \
+                    OR (j.status IN ('cancelling', 'deletion_pending', 'cleanup_ambiguous', 'failed') AND ( \
+                        EXISTS (SELECT 1 FROM product_creation_resource_reservations q WHERE q.request_id = j.request_id AND q.status <> 'released') \
+                        OR EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id) \
+                        OR EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id) \
+                        OR EXISTS (SELECT 1 FROM project_parent_first_preparations f WHERE f.request_id = j.request_id))) \
+                    OR EXISTS (SELECT 1 FROM work_scopes s WHERE s.lifecycle = 'active' AND s.project_mapping_request_id = p.request_id) \
+                 GROUP BY p.request_id \
+                 HAVING j.request_id IS NULL OR n.id IS NULL OR j.project_capture_required <> 1 \
+                    OR count(r.ordinal) = 0 OR min(r.ordinal) <> 0 OR max(r.ordinal) <> count(r.ordinal) - 1 \
+                    OR (p.expected_root_count IS NOT NULL AND (typeof(p.expected_root_count) <> 'integer' OR p.expected_root_count <= 0 OR count(r.ordinal) <> p.expected_root_count)) \
+                    OR (p.expected_root_count IS NULL AND NOT ( \
+                        (p.git_policy = 'managed' AND count(r.ordinal) = 2 \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots g WHERE g.request_id = p.request_id AND g.ordinal = 0 AND g.kind = 'git_checkout') \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots d WHERE d.request_id = p.request_id AND d.ordinal = 1 AND d.kind = 'directory') \
+                         AND EXISTS (SELECT 1 FROM work_scopes s JOIN work_scope_environments env ON env.work_scope_id = s.id JOIN project_workspace_preparations w ON w.request_id = p.request_id AND w.destination = env.cwd AND w.directory_identity IS NOT NULL \
+                             JOIN project_workspace_preparation_roots g ON g.request_id = p.request_id AND g.ordinal = 0 AND g.exposure = '0-managed' \
+                             JOIN project_workspace_preparation_roots d ON d.request_id = p.request_id AND d.ordinal = 1 AND d.exposure = '1-shared' \
+                             JOIN product_creation_project_physical_evidence e ON e.reservation_id = w.reservation_id AND e.checkout_identity = g.target_identity \
+                             JOIN product_creation_project_roots root ON root.request_id = p.request_id AND root.ordinal = 1 AND root.directory_identity = d.target_identity \
+                             WHERE s.lifecycle = 'active' AND s.project_mapping_request_id = p.request_id \
+                               AND (SELECT count(*) FROM project_workspace_preparation_roots m WHERE m.request_id = p.request_id) = 2)) \
+                        OR (p.git_policy = 'managed' AND count(r.ordinal) = 2 \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots g WHERE g.request_id = p.request_id AND g.ordinal = 0 AND g.kind = 'git_checkout') \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots d WHERE d.request_id = p.request_id AND d.ordinal = 1 AND d.kind = 'directory') \
+                         AND EXISTS (SELECT 1 FROM work_scopes s JOIN work_scope_environments env ON env.work_scope_id = s.id \
+                             JOIN project_parent_first_preparations f ON f.request_id = p.request_id AND f.destination = env.cwd AND f.directory_identity IS NOT NULL AND f.shared_link_identity IS NOT NULL \
+                             JOIN product_creation_project_root_starts st ON st.request_id = p.request_id AND st.ordinal = 0 \
+                             JOIN product_creation_project_roots source ON source.request_id = p.request_id AND source.ordinal = 0 AND source.kind = 'git_checkout' \
+                             JOIN product_creation_resource_reservations q ON q.id = st.reservation_id AND q.request_id = p.request_id AND q.status = 'present' AND q.resource_identity = f.destination || '/0-managed' AND q.repository_identity = source.resolved_path \
+                             JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id AND e.common_identity = source.common_dir_identity \
+                             WHERE s.lifecycle = 'active' AND s.project_mapping_request_id = p.request_id)) \
+                        OR (p.git_policy = 'managed' AND count(r.ordinal) = 2 \
+                         AND j.status IN ('claimed', 'retry_scheduled', 'cancelling', 'deletion_pending', 'cleanup_ambiguous', 'failed') \
+                         AND j.published_product_id IS NULL AND j.published_conversation_id IS NULL \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots g WHERE g.request_id = p.request_id AND g.ordinal = 0 AND g.kind = 'git_checkout' AND length(trim(g.checkout_identity)) > 0 AND length(trim(g.git_dir_identity)) > 0 AND length(trim(g.common_dir_identity)) > 0) \
+                         AND EXISTS (SELECT 1 FROM product_creation_project_roots d WHERE d.request_id = p.request_id AND d.ordinal = 1 AND d.kind = 'directory' AND length(trim(d.directory_identity)) > 0) \
+                         AND EXISTS (SELECT 1 FROM project_parent_first_preparations f WHERE f.request_id = p.request_id \
+                             AND f.generation > 0 AND f.generation <= j.claim_generation \
+                             AND length(trim(f.worker_id)) > 0 AND length(trim(f.claim_token)) > 0 \
+                             AND (j.status <> 'claimed' OR f.generation <> j.claim_generation OR (f.worker_id = j.claim_worker_id AND f.claim_token = j.claim_token)) \
+                             AND (j.staging_path IS NULL OR j.staging_path = f.destination) \
+                             AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts st LEFT JOIN product_creation_resource_reservations q ON q.id = st.reservation_id WHERE st.request_id = p.request_id AND (st.ordinal <> 0 OR q.id IS NULL OR q.request_id <> p.request_id OR q.resource_identity <> f.destination || '/0-managed' OR q.repository_identity <> (SELECT g.resolved_path FROM product_creation_project_roots g WHERE g.request_id = p.request_id AND g.ordinal = 0) OR q.generation > j.claim_generation)) \
+                             AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations q LEFT JOIN product_creation_project_root_starts st ON st.reservation_id = q.id AND st.request_id = p.request_id WHERE q.request_id = p.request_id AND (st.reservation_id IS NULL OR q.resource_identity <> f.destination || '/0-managed')) \
+                             AND NOT EXISTS (SELECT 1 FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations q ON q.id = e.reservation_id JOIN product_creation_project_roots g ON g.request_id = p.request_id AND g.ordinal = 0 WHERE q.request_id = p.request_id AND (q.status NOT IN ('present', 'cleanup_required', 'released') OR e.common_identity <> g.common_dir_identity)) \
+                             AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations q LEFT JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id WHERE q.request_id = p.request_id AND q.status = 'present' AND e.reservation_id IS NULL))) \
+                        OR (p.git_policy = 'direct' \
+                            AND EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = p.request_id) \
+                            AND count(r.ordinal) = 2 \
+                            AND EXISTS (SELECT 1 FROM product_creation_project_roots g WHERE g.request_id = p.request_id AND g.ordinal = 0 AND g.kind = 'git_checkout') \
+                            AND EXISTS (SELECT 1 FROM product_creation_project_roots d WHERE d.request_id = p.request_id AND d.ordinal = 1 AND d.kind = 'directory')) \
+                    )) \
+                    OR sum(CASE WHEN typeof(r.ordinal) <> 'integer' OR r.kind IS NULL OR r.kind NOT IN ('git_checkout', 'directory') OR r.location IS NULL OR length(trim(r.location)) = 0 OR r.resolved_path IS NULL OR length(trim(r.resolved_path)) = 0 THEN 1 ELSE 0 END) > 0 \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM product_creation_project_roots r \
+                 LEFT JOIN product_creation_projects p ON p.request_id = r.request_id \
+                 LEFT JOIN product_creation_jobs j ON j.request_id = r.request_id \
+                 WHERE p.request_id IS NULL OR j.request_id IS NULL \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM product_creation_jobs j LEFT JOIN product_creation_projects p ON p.request_id = j.request_id \
+                 WHERE j.project_capture_required = 1 AND p.request_id IS NULL \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM work_scopes s LEFT JOIN product_creation_projects p ON p.request_id = s.project_mapping_request_id \
+                 WHERE s.lifecycle = 'active' AND s.project_mapping_request_id IS NOT NULL AND p.request_id IS NULL \
+             )",
+        )
+        .fetch_one(&mut *connection)
+        .await?;
+        if invalid_project_capture {
+            return Err(crate::DbError::Serialization(
+                "Project capture is missing, incomplete, or has unknown original root count; custody cannot be established".into(),
+            ));
+        }
         let rows = sqlx::query_as(
             "SELECT 'job-cwd', j.request_id, -1, j.request_id, j.cwd \
              FROM product_creation_jobs j \
              WHERE j.status IN ('accepted', 'claimed', 'retry_scheduled') \
+               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id) \
+             UNION ALL \
+             SELECT 'job-project-root', r.request_id, r.ordinal, r.request_id, r.resolved_path \
+             FROM product_creation_project_roots r JOIN product_creation_jobs j ON j.request_id = r.request_id \
+             JOIN product_creation_projects p ON p.request_id = r.request_id \
+             WHERE j.status IN ('accepted', 'claimed', 'retry_scheduled') \
+                OR (j.status IN ('cancelling', 'deletion_pending', 'cleanup_ambiguous', 'failed') AND ( \
+                    EXISTS (SELECT 1 FROM product_creation_resource_reservations q WHERE q.request_id = j.request_id AND q.status <> 'released') \
+                    OR EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = j.request_id) \
+                    OR EXISTS (SELECT 1 FROM project_unowned_preparations u WHERE u.request_id = j.request_id) \
+                    OR EXISTS (SELECT 1 FROM project_parent_first_preparations f WHERE f.request_id = j.request_id))) \
              UNION ALL \
              SELECT 'job-root', r.request_id, r.ordinal, r.request_id, r.resolved_path \
              FROM product_creation_project_roots r JOIN product_creation_jobs j ON j.request_id = r.request_id \
              WHERE j.status IN ('accepted', 'claimed', 'retry_scheduled') \
+               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = r.request_id) \
              UNION ALL \
              SELECT 'scope-cwd', s.id, -1, s.project_mapping_request_id, e.cwd \
              FROM work_scopes s JOIN work_scope_environments e ON e.work_scope_id = s.id \
@@ -262,10 +372,18 @@ impl ReferenceSnapshot {
     }
 
     pub(crate) fn conflicts(&self, request_id: &str, target: &Path) -> Result<bool, String> {
-        for (kind, _, _, owner, reference) in &self.0 {
+        for (kind, id, ordinal, owner, reference) in &self.0 {
+            if (kind == "job-project-root" || kind == "scope-project-root")
+                && !Path::new(reference).is_absolute()
+            {
+                return Err(format!("invalid custody reference: {kind}"));
+            }
             let own_pending_input =
                 kind.starts_with("job-") && owner.as_deref() == Some(request_id);
-            if !own_pending_input && target_contains_reference(target, Path::new(reference))? {
+            if !own_pending_input
+                && target_contains_reference(target, Path::new(reference))
+                    .map_err(|_| format!("custody reference resolution failed: kind={kind}, id={id}, ordinal={ordinal}; inspect target and referenced path"))?
+            {
                 return Ok(true);
             }
         }
@@ -313,27 +431,6 @@ where
         if ReferenceSnapshot::read(&mut tx).await? == references
             && ReservationSnapshot::read(&mut tx).await? == reservations
         {
-            return Ok((tx, result));
-        }
-        tx.rollback().await?;
-    }
-    Err(crate::DbError::CreationCustodyContended)
-}
-
-pub(crate) async fn reference_preflight<F>(
-    pool: &sqlx::SqlitePool,
-    mut validate: F,
-) -> crate::DbResult<(sqlx::Transaction<'_, sqlx::Sqlite>, Result<bool, String>)>
-where
-    F: FnMut(&ReferenceSnapshot) -> Result<bool, String>,
-{
-    for _ in 0..PREFLIGHT_MAX_ATTEMPTS {
-        let mut read_tx = pool.begin().await?;
-        let before = ReferenceSnapshot::read(&mut read_tx).await?;
-        read_tx.rollback().await?;
-        let result = validate(&before);
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        if ReferenceSnapshot::read(&mut tx).await? == before {
             return Ok((tx, result));
         }
         tx.rollback().await?;
@@ -434,5 +531,15 @@ mod tests {
         std::os::unix::fs::symlink(&checkout, &alias).unwrap();
         assert!(target_contains_reference(&checkout, &alias).unwrap());
         assert!(target_contains_reference(&alias, &checkout.join("future")).unwrap());
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(outside.join("nested")).unwrap();
+        let link_out = checkout.join("link-out");
+        std::os::unix::fs::symlink(&outside, &link_out).unwrap();
+        assert!(target_contains_reference(&checkout, &link_out).unwrap());
+        assert!(target_contains_reference(&checkout, &link_out.join("nested")).unwrap());
+        assert!(reservation_contains_reference(&checkout, &link_out.join("nested")).unwrap());
+        assert!(!target_contains_reference(&checkout, &outside.join("nested")).unwrap());
+        assert!(!reservation_contains_reference(&checkout, &outside.join("nested")).unwrap());
     }
 }
