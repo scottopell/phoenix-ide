@@ -4708,7 +4708,13 @@ impl McpClientManager {
                             mut oauth_plan,
                         }) => {
                             if let Some(plan) = &mut oauth_plan {
-                                self.extend_oauth_plan(name, config, plan).await;
+                                self.extend_oauth_plan(
+                                    name,
+                                    config,
+                                    plan,
+                                    server.legacy_without_bearer,
+                                )
+                                .await;
                             }
                             handle
                                 .retain_quiescence_failure(epoch, error.clone(), server, oauth_plan)
@@ -5198,13 +5204,14 @@ impl McpClientManager {
         name: &str,
         config: &McpServerConfig,
         plan: &mut OAuthRetryPlan,
+        retained_without_bearer: Option<McpOAuthGrantId>,
     ) {
         extend_unique(
             &mut plan.scopes,
             configured_oauth_scopes(config).iter().map(String::as_str),
         );
         if let Ok(Some(token)) = self.oauth.store().token(name).await {
-            if !is_retained_expired_legacy(config, &token) {
+            if retained_without_bearer != Some(token.grant_id) {
                 extend_unique(
                     &mut plan.scopes,
                     token.token.scopes.iter().map(String::as_str),
@@ -5236,7 +5243,8 @@ impl McpClientManager {
             mut plan,
             minimum,
         } = cleanup;
-        self.extend_oauth_plan(name, config, &mut plan).await;
+        self.extend_oauth_plan(name, config, &mut plan, server.legacy_without_bearer)
+            .await;
         if !handle
             .retain_oauth_handshake_failure(epoch, error.clone(), server, plan.clone())
             .await
@@ -10239,7 +10247,7 @@ args = ["\u0000"]
             }),
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
         };
-        let mut row = OAuthTokenWrite {
+        let row = OAuthTokenWrite {
             server_name: "fixture".into(),
             resource: url.into(),
             access_token: "synthetic".into(),
@@ -10250,19 +10258,23 @@ args = ["\u0000"]
             loopback_registration_id: None,
             gmail_desktop_binding: None,
         };
-        for refreshable in [false, true] {
-            row.refresh_token = refreshable.then(|| "synthetic-refresh".into());
-            manager.oauth.store().replace_token(&row).await.unwrap();
+        let grant = manager.oauth.store().replace_token(&row).await.unwrap();
+        // An expired row still contributes ordinary prior scopes if its bearer
+        // was installed before expiry, not retained without one at startup.
+        for retained in [Some(grant), None] {
             let mut plan = OAuthRetryPlan {
                 scopes: Vec::new(),
                 www_authenticate: Some("Bearer scope=\"challenged.read\"".into()),
             };
             manager
-                .extend_oauth_plan("fixture", &config, &mut plan)
+                .extend_oauth_plan("fixture", &config, &mut plan, retained)
                 .await;
             assert!(plan.scopes.contains(&"configured.read".into()));
             assert!(plan.scopes.contains(&"challenged.read".into()));
-            assert_eq!(plan.scopes.contains(&"old.write".into()), refreshable);
+            assert_eq!(
+                plan.scopes.contains(&"old.write".into()),
+                retained.is_none()
+            );
         }
     }
 
