@@ -92,9 +92,12 @@ try {
       const denied = await anonTab.goto(receiptPath);
       assert.ok(denied);
       assert.equal(denied.status(), 401);
+      assert.equal(denied.headers()['cache-control'], 'no-store');
+      assert.equal(denied.headers()['referrer-policy'], 'no-referrer');
       assert.ok(!(await anonTab.locator('body').innerText()).includes('Saved OAuth grant ID'));
       const anonInspect = await unauthenticated.request.get(inspectPath, { timeout: 10000 });
       assert.equal(anonInspect.status(), 401);
+      assert.equal(anonInspect.headers()['cache-control'], 'no-store');
       assert.ok(!(await anonInspect.text()).includes('grant_id'));
     } finally {
       await unauthenticated.close();
@@ -117,6 +120,8 @@ try {
         }, target),
       ]);
       assert.equal(denied.status(), 403);
+      assert.equal(denied.headers()['cache-control'], 'no-store');
+      assert.equal(denied.headers()['referrer-policy'], 'no-referrer');
       assert.ok(!(await crossOriginTab.locator('body').innerText()).includes('Saved OAuth grant ID'));
     } finally {
       await crossOriginTab.close();
@@ -128,6 +133,8 @@ try {
       timeout: 10000,
     });
     assert.equal(forwardedReceipt.status(), 403);
+    assert.equal(forwardedReceipt.headers()['cache-control'], 'no-store');
+    assert.equal(forwardedReceipt.headers()['referrer-policy'], 'no-referrer');
     assert.ok(!(await forwardedReceipt.text()).includes('Saved OAuth grant ID'));
     for (const badHeaders of [
       { origin: providerOrigin },
@@ -138,9 +145,7 @@ try {
         timeout: 10000,
       });
       assert.equal(deniedInspect.status(), 403);
-      if ('x-forwarded-for' in badHeaders) {
-        assert.equal(deniedInspect.headers()['cache-control'], 'no-store');
-      }
+      assert.equal(deniedInspect.headers()['cache-control'], 'no-store');
       assert.ok(!(await deniedInspect.text()).includes('grant_id'));
     }
   }

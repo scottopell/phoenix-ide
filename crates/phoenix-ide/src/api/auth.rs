@@ -550,11 +550,30 @@ fn browser_origin(req: &Request<Body>, native_tls: bool) -> BrowserOrigin {
     )
 }
 
-pub(super) fn reject_disallowed_browser_origin(
+pub(super) fn reject_disallowed_passwordless_review_origin(
     req: &Request<Body>,
     native_tls: bool,
 ) -> Option<Response> {
-    (browser_origin(req, native_tls) == BrowserOrigin::Denied).then(browser_origin_denied)
+    // Plain HTTP browser requests may lack both Origin and Fetch Metadata.
+    let loopback_authority = |authority: &axum::http::uri::Authority| {
+        let host = authority.host();
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
+    let host = if req.headers().contains_key(header::HOST) {
+        single_header(req.headers(), "host")
+            .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
+            .is_some_and(|host| loopback_authority(&host))
+    } else {
+        req.uri().authority().is_some()
+    };
+    let valid_authority = host && req.uri().authority().is_none_or(loopback_authority);
+    (!valid_authority || browser_origin(req, native_tls) == BrowserOrigin::Denied)
+        .then(browser_origin_denied)
 }
 
 fn browser_origin_denied() -> Response {

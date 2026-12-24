@@ -9362,7 +9362,10 @@ async fn mcp_review_response(
         && Query::<McpStatusQuery>::try_from_uri(request.uri())
             .map_or(true, |Query(query)| query.ember_grant.is_some());
     let denied = if (receipt || inspection) && state.password.is_none() {
-        super::auth::reject_disallowed_browser_origin(&request, state.deployment.tls.enabled)
+        super::auth::reject_disallowed_passwordless_review_origin(
+            &request,
+            state.deployment.tls.enabled,
+        )
     } else {
         None
     };

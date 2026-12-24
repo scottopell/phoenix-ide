@@ -481,32 +481,37 @@ async fn check_passwordless_review_origin(mut state: AppState, receipt_path: &st
     let app = crate::api::handlers::create_router(state);
     let inspection_path = format!("/api/mcp/status?ember_grant={SLOT}");
     for path in [receipt_path, inspection_path.as_str()] {
-        for site in ["cross-site", "same-site"] {
+        let direct = || {
+            axum::http::Request::get(path)
+                .header(header::HOST, "127.0.0.1:32100")
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+        };
+        for request in [
+            direct().header("sec-fetch-site", "cross-site"),
+            direct().header("sec-fetch-site", "same-site"),
+            direct().header(header::ORIGIN, "http://127.0.0.1:32101"),
+            axum::http::Request::get(path)
+                .header(header::HOST, "non-local.example.test:32100")
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap())),
+        ] {
             let denied = app
                 .clone()
-                .oneshot(
-                    axum::http::Request::get(path)
-                        .header("sec-fetch-site", site)
-                        .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .oneshot(request.body(Body::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(denied.status(), StatusCode::FORBIDDEN);
             assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+            if path == receipt_path {
+                assert_eq!(denied.headers()[header::REFERRER_POLICY], "no-referrer");
+            }
         }
+        let admitted = app
+            .clone()
+            .oneshot(direct().body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(admitted.status(), StatusCode::OK);
     }
-    let receipt = app
-        .oneshot(
-            axum::http::Request::get(receipt_path)
-                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(receipt.status(), StatusCode::OK);
 }
 
 #[allow(clippy::too_many_lines)]
