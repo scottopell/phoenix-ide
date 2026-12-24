@@ -8105,6 +8105,37 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .send_private_project_followup(followup.clone(), &uuid::Uuid::new_v4().to_string())
         .await
         .is_err());
+    sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
+        .bind(&id)
+        .execute(reopened_db.pool())
+        .await
+        .unwrap();
+    assert!(followup_service
+        .send_private_project_followup(followup.clone(), &request)
+        .await
+        .is_err());
+    sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+        .bind(&id)
+        .execute(reopened_db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE product_creation_jobs SET status = 'delivery_failed' WHERE request_id = ?1",
+    )
+    .bind(&request)
+    .execute(reopened_db.pool())
+    .await
+    .unwrap();
+    assert!(followup_service
+        .send_private_project_followup(followup.clone(), &request)
+        .await
+        .is_err());
+    sqlx::query("UPDATE product_creation_jobs SET status = 'published' WHERE request_id = ?1")
+        .bind(&request)
+        .execute(reopened_db.pool())
+        .await
+        .unwrap();
+    let shared_sentinel_before = std::fs::read(shared.join("qualification-runtime-patch")).unwrap();
     let shared_before = std::fs::read(shared.join("keep")).unwrap();
     let displaced_checkout = workspace.join("displaced-checkout");
     std::fs::rename(&checkout, &displaced_checkout).unwrap();
@@ -8174,6 +8205,10 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         "git-content"
     );
     assert_eq!(std::fs::read(shared.join("keep")).unwrap(), shared_before);
+    assert_eq!(
+        std::fs::read(shared.join("qualification-runtime-patch")).unwrap(),
+        shared_sentinel_before
+    );
     let history_before_reopen =
         serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
     assert!(matches!(

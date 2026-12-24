@@ -508,6 +508,10 @@ impl SendChatApplicationService {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "private follow-up is not publicly activated")
+    )]
     pub(crate) async fn send_private_project_followup(
         &self,
         req: SendChatRequest,
