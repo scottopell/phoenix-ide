@@ -3387,27 +3387,6 @@ impl NativeSlotAccess {
         (candidate == NativeOAuthGrantCandidate::RefreshBound(pin.id)).then_some(snapshot)
     }
 
-    async fn current_candidate(
-        &self,
-        name: &str,
-        config: &McpServerConfig,
-        incarnation: uuid::Uuid,
-        epoch: u64,
-        purpose: NativeSlotPurpose,
-    ) -> Option<(NativeOAuthGrantCandidate, supervisor::Snapshot)> {
-        self.current_candidate_checked(
-            name,
-            config,
-            incarnation,
-            epoch,
-            purpose,
-            NativeGrantAudience::Named,
-        )
-        .await
-        .ok()
-        .flatten()
-    }
-
     async fn current_candidate_checked(
         &self,
         name: &str,
@@ -3474,6 +3453,34 @@ impl NativeSlotAccess {
             .map(|candidate| (candidate, snapshot)))
     }
 
+    fn native_source_matches(
+        &self,
+        oauth: &OAuthRuntime,
+        name: &str,
+        config: &McpServerConfig,
+    ) -> Option<impl Fn() -> bool + Send + Sync + 'static> {
+        let reader = self.config_reader.read().unwrap().clone()?;
+        let desktop_path = if matches!(gmail_desktop_mode(config), GmailDesktopMode::Bound(_)) {
+            Some(oauth.gmail_desktop_config_path.get()?.clone())
+        } else {
+            None
+        };
+        let name = name.to_owned();
+        let config = config.clone();
+        Some(move || {
+            let Some(mut current) = reader().and_then(|mut entries| entries.remove(&name)) else {
+                return false;
+            };
+            if let Some(path) = &desktop_path {
+                if gmail_desktop_mode(&current) != GmailDesktopMode::Unavailable {
+                    return false;
+                }
+                bind_native_gmail_desktop_slot(path, &name, &mut current);
+            }
+            current == config
+        })
+    }
+
     async fn current_native_snapshot(
         &self,
         oauth: &OAuthRuntime,
@@ -3482,32 +3489,11 @@ impl NativeSlotAccess {
         incarnation: uuid::Uuid,
         epoch: u64,
     ) -> Option<supervisor::Snapshot> {
-        let Some(reader) = self.config_reader.read().unwrap().clone() else {
-            return None;
-        };
-        let desktop_path = if matches!(gmail_desktop_mode(config), GmailDesktopMode::Bound(_)) {
-            let Some(path) = oauth.gmail_desktop_config_path.get().cloned() else {
-                return None;
-            };
-            Some(path)
-        } else {
-            None
-        };
-        let current = {
-            let name = name.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let mut current = reader()?.remove(&name)?;
-                if let Some(path) = desktop_path {
-                    if gmail_desktop_mode(&current) != GmailDesktopMode::Unavailable {
-                        return None;
-                    }
-                    bind_native_gmail_desktop_slot(&path, &name, &mut current);
-                }
-                Some(current)
-            })
+        let matches_source = self.native_source_matches(oauth, name, config)?;
+        if !tokio::task::spawn_blocking(matches_source)
             .await
-        };
-        if !current.is_ok_and(|current| current.as_ref() == Some(config)) {
+            .unwrap_or(false)
+        {
             return None;
         }
         if self.pending_urls.read().await.contains_key(name)
@@ -5414,12 +5400,12 @@ impl McpClientManager {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     pub async fn status(&self) -> Vec<McpServerStatus> {
         self.status_with_owner_replacement(false).await
     }
 
     /// Include refresh-bound confirmation data only for a verified direct local owner.
+    #[allow(clippy::too_many_lines)]
     pub async fn status_with_owner_replacement(&self, direct_owner: bool) -> Vec<McpServerStatus> {
         self.expire_finished_oauth_listeners().await;
         let handles: Vec<(String, SupervisorHandle)> = self
@@ -5470,9 +5456,12 @@ impl McpClientManager {
                 }
                 SupervisorState::Removed => continue,
             };
-            let ready_reauthorization_attempt_id = (state == McpConnState::Ready)
-                .then(|| self.ready_reauthorization_attempt_id(&name, &handle, snapshot.epoch))
-                .flatten();
+            let ready_reauthorization_attempt_id = if state == McpConnState::Ready {
+                self.ready_reauthorization_attempt_id(&name, &handle, snapshot.epoch)
+                    .await
+            } else {
+                None
+            };
             let repair =
                 if state == McpConnState::Ready && ready_reauthorization_attempt_id.is_none() {
                     self.ready_reauthorization_target(&name, direct_owner).await
@@ -5494,7 +5483,7 @@ impl McpClientManager {
                 can_reauthorize: repair.is_some(),
                 replacement_predecessor: repair
                     .as_ref()
-                    .and_then(|attempt| attempt.replacement_predecessor()),
+                    .and_then(reauthorize::ReadyReauthorization::replacement_predecessor),
                 reauthorization_login_expired: repair.is_some_and(|attempt| attempt.login_expired),
                 ready_reauthorization_attempt_id,
                 pending_oauth_url: pending_url,

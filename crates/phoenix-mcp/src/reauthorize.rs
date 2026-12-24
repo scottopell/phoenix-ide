@@ -97,17 +97,37 @@ where
 }
 
 impl McpClientManager {
-    pub(super) fn ready_reauthorization_attempt_id(
+    pub(super) async fn ready_reauthorization_attempt_id(
         &self,
         name: &str,
         handle: &super::SupervisorHandle,
         epoch: u64,
     ) -> Option<uuid::Uuid> {
+        let (nonce, target) = {
+            let pending = self.oauth.pending.lock().unwrap();
+            let flow = pending.get(name)?;
+            (
+                flow.state_nonce.clone(),
+                flow.ready_reauthorization.clone()?,
+            )
+        };
+        let id = target.pending_id_on(handle, epoch)?;
+        if target.refresh_target.is_none() {
+            return Some(id);
+        }
+        if !self.ready_attempt_current(name, &nonce, &target).await {
+            target.invalidate();
+            let _ = self
+                .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
+                .await;
+            return None;
+        }
         self.oauth
             .pending
             .lock()
             .unwrap()
-            .get(name)?
+            .get(name)
+            .filter(|flow| flow.state_nonce == nonce)?
             .ready_reauthorization
             .as_ref()?
             .pending_id_on(handle, epoch)
@@ -504,7 +524,9 @@ impl McpClientManager {
                     )
                     .await
             }
-            _ => return false,
+            super::GmailDesktopMode::Unavailable | super::GmailDesktopMode::Bound(_) => {
+                return false
+            }
         };
         let Some(SupervisorState::Ready(old)) = snapshot.map(|snapshot| snapshot.state) else {
             return false;
@@ -554,6 +576,13 @@ impl McpClientManager {
                 {
                     return Ok(false);
                 }
+                let Some(source_matches) = manager.native_slot_access().native_source_matches(
+                    &manager.oauth,
+                    &name,
+                    &target.binding.config,
+                ) else {
+                    return Ok(false);
+                };
                 let saved = manager
                     .oauth
                     .store()
@@ -564,6 +593,14 @@ impl McpClientManager {
                         &registration,
                         replacement,
                         &record,
+                        &|| {
+                            source_matches()
+                                && !target.invalidated.is_cancelled()
+                                && target
+                                    .expires_at
+                                    .is_none_or(|at| at > phoenix_time::timer::Instant::now())
+                                && record.expires_at > oauth::now_unix()
+                        },
                     )
                     .await?;
                 if saved {

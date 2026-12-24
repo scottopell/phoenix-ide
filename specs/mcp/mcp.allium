@@ -901,7 +901,7 @@ rule InsufficientScopeStepUp {
 }
 
 ------------------------------------------------------------
--- Rules: owner replacement of a ready legacy OAuth login (REQ-MCP-022)
+-- Rules: owner replacement of a ready native OAuth login (REQ-MCP-022)
 ------------------------------------------------------------
 
 rule StartReadyReauthorization {
@@ -973,6 +973,8 @@ rule DiscardReadyReauthorization {
         -- Disablement, removal, a change of source, configuration or serving
         -- epoch, and superseding authorization invalidate the attempt. A late
         -- result cannot publish even if teardown or cleanup is still pending.
+        -- Revalidate a refresh-bound attempt for status. If stale, discard
+        -- that exact attempt, never a newer one. Claim alone is not staleness.
         -- Abandoned consent expires; do not delete the saved grant, fail the
         -- serving connection, or retire it just because this intent ends.
         -- An independent provider rejection still follows ordinary recovery.
@@ -1385,6 +1387,10 @@ invariant OneReadyReauthorizationPerSlot {
 --   its enabled Ready slot still owns the same eligible saved grant, scope
 --   set, exchange target and source binding. Invalidation cannot be undone
 --   by an old completion.
+--   After the conditional update and before commit, reobserve the trusted
+--   source and attempt and candidate expiry; roll back on failure. File state
+--   and database commit are not atomic with each other. A Desktop bearer
+--   remains guarded at publication and dispatch.
 -- ready_callback_valid(attempt, code): Bool
 --   The existing callback protections accept this intent's nonce and issuer.
 -- ready_replacement_prepared(attempt, code): Bool

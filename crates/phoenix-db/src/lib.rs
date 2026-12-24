@@ -4559,6 +4559,7 @@ impl Database {
 
     /// Replace the exact enabled grant captured for owner sign-in, without
     /// recreating a missing row or overwriting a changed grant or scope ceiling.
+    /// `can_commit` is checked after the conditional update, before commit.
     ///
     /// # Errors
     ///
@@ -4573,6 +4574,7 @@ impl Database {
         replacement: McpOAuthGrantId,
         token: &McpOAuthTokenWrite,
         now: i64,
+        can_commit: &(dyn Fn() -> bool + Sync),
     ) -> DbResult<bool> {
         let Some(target) = token.refresh_target.as_ref() else {
             return Ok(false);
@@ -4593,6 +4595,7 @@ impl Database {
         {
             return Ok(false);
         }
+        let mut tx = self.pool.begin().await?;
         let changed = sqlx::query(
             "UPDATE mcp_oauth_tokens
              SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
@@ -4634,9 +4637,14 @@ impl Database {
         .bind(expected_target.map(|target| target.token_endpoint.as_str()))
         .bind(expected_target.map(|target| target.client_id.as_str()))
         .bind(token.gmail_desktop_binding.as_ref().map(|binding| binding.as_bytes().as_slice()))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(changed.rows_affected() == 1)
+        if changed.rows_affected() != 1 || !can_commit() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Read the exact bounded scope column for a broker refresh comparison.
@@ -20714,7 +20722,8 @@ mod tests {
                 &registration,
                 next,
                 &new,
-                1
+                1,
+                &|| true,
             )
             .await
             .unwrap());
@@ -20739,7 +20748,8 @@ mod tests {
                 &registration,
                 next,
                 &new,
-                1
+                1,
+                &|| true,
             )
             .await
             .unwrap());
@@ -20753,7 +20763,8 @@ mod tests {
                 &registration,
                 next,
                 &new,
-                1
+                1,
+                &|| true,
             )
             .await
             .unwrap());
@@ -20766,7 +20777,8 @@ mod tests {
                 &registration,
                 next,
                 &new,
-                1
+                1,
+                &|| true,
             )
             .await
             .unwrap());
@@ -20778,7 +20790,8 @@ mod tests {
                 &registration,
                 next,
                 &new,
-                61
+                61,
+                &|| true,
             )
             .await
             .unwrap());
@@ -20791,7 +20804,8 @@ mod tests {
                 &registration,
                 McpOAuthGrantId::generate(),
                 &new,
-                1
+                1,
+                &|| true,
             )
             .await
             .unwrap());
@@ -20818,7 +20832,8 @@ mod tests {
                 registration,
                 next,
                 &enlarged,
-                1
+                1,
+                &|| true,
             )
             .await
             .unwrap());
@@ -20834,7 +20849,8 @@ mod tests {
                 registration,
                 next,
                 &desktop,
-                1
+                1,
+                &|| true,
             )
             .await
             .unwrap());
@@ -20912,7 +20928,8 @@ mod tests {
                     &registration,
                     replacement,
                     candidate,
-                    1
+                    1,
+                    &|| true,
                 )
                 .await
                 .unwrap());
@@ -20920,6 +20937,27 @@ mod tests {
             assert_eq!(unchanged.grant_id, predecessor);
             assert!(unchanged.token == old);
         }
+        let checked = std::sync::atomic::AtomicBool::new(false);
+        assert!(!db
+            .replace_ready_mcp_oauth_token(
+                predecessor,
+                &scope,
+                Some(&target),
+                &registration,
+                replacement,
+                &new,
+                1,
+                &|| {
+                    checked.store(true, std::sync::atomic::Ordering::Relaxed);
+                    false
+                },
+            )
+            .await
+            .unwrap());
+        assert!(checked.into_inner());
+        let unchanged = db.get_mcp_oauth_token("bound").await.unwrap().unwrap();
+        assert_eq!(unchanged.grant_id, predecessor);
+        assert!(unchanged.token == old);
         assert!(db
             .replace_ready_mcp_oauth_token(
                 predecessor,
@@ -20928,7 +20966,8 @@ mod tests {
                 &registration,
                 replacement,
                 &new,
-                1
+                1,
+                &|| true,
             )
             .await
             .unwrap());

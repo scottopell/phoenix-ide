@@ -425,7 +425,7 @@ configured scopes. WHERE neither configured nor challenge-required scopes are
 present, THE SYSTEM SHALL request the protected resource metadata's advertised
 scope set as the fallback. Any prior grants carried into re-authorization SHALL
 be unioned with that resulting set. Owner-requested replacement of a ready
-legacy login uses the narrower scope policy in REQ-MCP-022 instead.
+native login uses the narrower scope policy in REQ-MCP-022 instead.
 
 THE SYSTEM SHALL perform this flow natively, without delegating to an external
 process such as `mcp-remote`.
@@ -841,7 +841,7 @@ it by name in its own configuration.
 
 ---
 
-### REQ-MCP-022: Owner Sign-In Again for a Ready Legacy OAuth Slot
+### REQ-MCP-022: Owner Sign-In Again for a Ready Native OAuth Slot
 
 WHEN an enabled, ready, trusted native-user HTTP OAuth slot has a saved grant
 for its exact resource without the original authorization-code exchange target
@@ -867,6 +867,9 @@ Ordinary owner status SHALL expose `can_reauthorize: true` when available and
 `reauthorization_login_expired: true` if that eligible saved login is expired.
 `ready_reauthorization_attempt_id` SHALL be present only while the current ready
 slot has a pending attempt, differ from the OAuth state, and authorize no action.
+For a refresh-bound attempt, status SHALL revalidate the exact attempt against
+its source, slot, and saved predecessor, and discard that attempt if no longer
+current. Claiming the callback alone SHALL NOT hide the pending attempt.
 Status SHALL NOT expose the consent URL or the legacy grant ID.
 `native_oauth_grant_unavailable` SHALL NOT itself be treated as eligibility.
 
@@ -946,8 +949,13 @@ or retained predecessor under the slot mutation fence, and serialize the conditi
 and installation against recovery. **The replacement commits at the successful
 conditional saved-grant write**, which SHALL atomically match the eligible
 predecessor, including its scope set, exchange target, and applicable source
-binding, and save the new grant ID and actual exchange target. A receipt
-SHALL identify only that exact confirmed save and SHALL NOT grant access.
+binding, and save the new grant ID and actual exchange target. After the
+conditional update and before committing, Phoenix SHALL check the trusted source
+and attempt and candidate expiry again and roll back if validation fails. This
+is an observation before SQLite commit, not an atomic update of the source file
+and database. The Desktop bearer SHALL retain its protected-source guard at
+publication and dispatch. A receipt SHALL identify only that exact confirmed
+save and SHALL NOT grant access.
 A refresh of the old grant SHALL NOT overwrite the replacement.
 
 Before that commit, THE SYSTEM SHALL leave the saved grant and serving

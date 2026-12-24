@@ -149,6 +149,9 @@ pub trait OAuthStore: Send + Sync {
         Ok(None)
     }
 
+    /// The synchronous guard runs at the final save boundary while the store
+    /// owns the write. It must not reenter the store.
+    #[allow(clippy::too_many_arguments)]
     async fn replace_ready_token(
         &self,
         _predecessor: McpOAuthGrantId,
@@ -157,6 +160,7 @@ pub trait OAuthStore: Send + Sync {
         _registration: &OAuthRegistrationRecord,
         _replacement: McpOAuthGrantId,
         _token: &OAuthTokenWrite,
+        _can_commit: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool, String> {
         Err("Ready OAuth replacement is unsupported by this store".into())
     }
@@ -378,6 +382,7 @@ impl OAuthStore for MemoryOAuthStore {
             .map(|record| record.grant_id))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn replace_ready_token(
         &self,
         predecessor: McpOAuthGrantId,
@@ -386,6 +391,7 @@ impl OAuthStore for MemoryOAuthStore {
         registration: &OAuthRegistrationRecord,
         replacement: McpOAuthGrantId,
         token: &OAuthTokenWrite,
+        can_commit: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool, String> {
         let shared = self.registrations.lock().unwrap();
         let loopback = self.loopback.lock().unwrap();
@@ -428,6 +434,7 @@ impl OAuthStore for MemoryOAuthStore {
                 && (expected_target.is_none() || token.loopback_registration_id.is_some()))
             || old.token.scopes != expected_scopes
             || expected_scopes.is_empty()
+            || !can_commit()
         {
             return Ok(false);
         }

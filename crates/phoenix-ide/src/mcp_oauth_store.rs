@@ -289,6 +289,7 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn replace_ready_token(
         &self,
         predecessor: McpOAuthGrantId,
@@ -297,6 +298,7 @@ impl OAuthStore for DbOAuthStore {
         registration: &OAuthRegistrationRecord,
         replacement: McpOAuthGrantId,
         record: &OAuthTokenWrite,
+        can_commit: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool, String> {
         self.db
             .replace_ready_mcp_oauth_token(
@@ -307,6 +309,7 @@ impl OAuthStore for DbOAuthStore {
                 replacement,
                 &token_write(record),
                 phoenix_time::utc_now().timestamp(),
+                can_commit,
             )
             .await
             .map_err(|_| "could not save replacement OAuth grant".to_owned())

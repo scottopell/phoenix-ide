@@ -1268,15 +1268,28 @@ async fn ember_gmail_desktop_pin_lists_and_calls_only_current_synthetic_grant() 
 
 #[tokio::test]
 async fn ready_desktop_replacement_keeps_the_guard_and_retires_the_old_ember_pin() {
-    exercise_ready_desktop_replacement(false).await;
+    exercise_ready_desktop_replacement(SidecarChange::AfterInstall).await;
 }
 
 #[tokio::test]
 async fn ready_desktop_replacement_refuses_a_changed_sidecar_before_dispatch() {
-    exercise_ready_desktop_replacement(true).await;
+    exercise_ready_desktop_replacement(SidecarChange::DuringExchange).await;
 }
 
-async fn exercise_ready_desktop_replacement(remove_sidecar: bool) {
+#[tokio::test]
+async fn ready_desktop_replacement_status_invalidates_a_link_after_source_change() {
+    exercise_ready_desktop_replacement(SidecarChange::BeforeCallback).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidecarChange {
+    BeforeCallback,
+    DuringExchange,
+    AfterInstall,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn exercise_ready_desktop_replacement(change: SidecarChange) {
     let (_dir, config_path, _) = fixture();
     let callback = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = callback.local_addr().unwrap().port();
@@ -1355,10 +1368,27 @@ async fn exercise_ready_desktop_replacement(remove_sidecar: bool) {
                 .unwrap()
                 .1
                 .into_owned();
+            if change == SidecarChange::BeforeCallback {
+                let status = manager.status_with_owner_replacement(true).await;
+                assert_eq!(
+                    status[0].ready_reauthorization_attempt_id,
+                    Some(start.attempt_id)
+                );
+                std::fs::remove_file(&sidecar).unwrap();
+                let status = manager.status_with_owner_replacement(true).await;
+                assert_eq!(status[0].state, crate::McpConnState::Ready);
+                assert!(status[0].ready_reauthorization_attempt_id.is_none());
+                assert!(!manager.oauth.pending.lock().unwrap().contains_key("gmail"));
+                assert_eq!(
+                    store.token("gmail").await.unwrap().unwrap().grant_id,
+                    predecessor
+                );
+                return;
+            }
             let (endpoint, request) = fake_endpoint(token_reply(), {
                 let sidecar = sidecar.clone();
                 move || {
-                    if remove_sidecar {
+                    if change == SidecarChange::DuringExchange {
                         std::fs::remove_file(sidecar).unwrap();
                     }
                 }
@@ -1378,7 +1408,7 @@ async fn exercise_ready_desktop_replacement(remove_sidecar: bool) {
                 .await
                 .contains("grant_type=authorization_code"));
             let saved = store.token("gmail").await.unwrap().unwrap();
-            if remove_sidecar {
+            if change == SidecarChange::DuringExchange {
                 assert!(completed.is_err());
                 assert_eq!(saved.grant_id, predecessor);
                 return;
@@ -1410,7 +1440,7 @@ async fn exercise_ready_desktop_replacement(remove_sidecar: bool) {
         requests
             .iter()
             .any(|wire| has_authorization_header(wire, "Bearer new-access")),
-        !remove_sidecar
+        change == SidecarChange::AfterInstall
     );
 }
 

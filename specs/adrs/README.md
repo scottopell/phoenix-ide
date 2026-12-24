@@ -634,3 +634,5 @@ Project input custody records an acceptance-time root count and retains unknown 
 Configured compaction thresholds are absolute token counts that only lower the default: [398](398_configured-compaction-thresholds-are-absolute-and-only-lower.md), affecting REQ-LLM-020, REQ-BED-019, REQ-BED-023, REQ-BED-024 and REQ-STR-001.
 
 Ready owner sign-in can replace an exact expired legacy OAuth predecessor without keeping its bearer installed: [396](396_keep-expired-legacy-native-login-for-owner-replacement.md), extending ADR-388 and affecting REQ-MCP-022.
+
+A direct credential-verified local owner can explicitly replace a bound native MCP login without removing the slot. The exact-save receipt is not account continuity or transferable approval: [399](399_explicit-owner-replacement-of-a-bound-native-mcp-login.md), extending ADR-388 and affecting REQ-MCP-022/023 and REQ-CEXT-010.
