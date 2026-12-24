@@ -46,6 +46,7 @@ fn check_consent_scope(
 
 #[derive(Clone)]
 pub(super) struct ReadyReauthorization {
+    pub(super) login_expired: bool,
     binding: McpConnectionBinding,
     attempt_id: uuid::Uuid,
     predecessor: McpOAuthGrantId,
@@ -89,29 +90,9 @@ impl McpClientManager {
             return None;
         }
         let binding = self.bind_connection(name).await.ok()?;
-        let (NativeOAuthGrantCandidate::Legacy(predecessor), snapshot) = self
-            .native_slot_access()
-            .current_candidate(
-                name,
-                &binding.config,
-                binding.handle.incarnation,
-                binding.epoch,
-                NativeSlotPurpose::Dispatch,
-            )
-            .await?
-        else {
-            return None;
-        };
-        let SupervisorState::Ready(old) = snapshot.state else {
-            return None;
-        };
-        if !old.is_alive()
-            || old.installed_grant() != Some(predecessor)
-            || self.disabled_servers.read().await.contains(name)
-        {
-            return None;
-        }
+        let predecessor = self.current_replacement_predecessor(&binding).await?;
         let saved = self.oauth.store().token(name).await.ok()??;
+        let login_expired = saved.is_expired();
         let scopes = saved.token.scopes;
         if saved.grant_id != predecessor
             || saved.token.refresh_target.is_some()
@@ -124,6 +105,7 @@ impl McpClientManager {
             .is_none()
             .then(|| phoenix_time::timer::Instant::now() + CONSENT_WINDOW);
         Some(ReadyReauthorization {
+            login_expired,
             binding,
             attempt_id: uuid::Uuid::new_v4(),
             predecessor,
@@ -405,11 +387,40 @@ impl McpClientManager {
         {
             return false;
         }
-        matches!(self.native_slot_access().current_candidate(
-            name, &binding.config, binding.handle.incarnation, binding.epoch, NativeSlotPurpose::Dispatch,
-        ).await, Some((NativeOAuthGrantCandidate::Legacy(id), snapshot))
-            if id == target.predecessor && matches!(&snapshot.state, SupervisorState::Ready(old)
-                if old.is_alive() && old.installed_grant() == Some(id)))
+        self.current_replacement_predecessor(binding).await == Some(target.predecessor)
+    }
+
+    async fn current_replacement_predecessor(
+        &self,
+        binding: &McpConnectionBinding,
+    ) -> Option<McpOAuthGrantId> {
+        let name = &binding.server_name;
+        let config = &binding.config;
+        super::oauth_config(config)?;
+        if super::gmail_desktop_mode(config) != super::GmailDesktopMode::Off {
+            return None;
+        }
+        let resource = oauth::canonical_resource(super::oauth_resource_url(config)?);
+        let id = self
+            .oauth
+            .store()
+            .legacy_replacement_grant(name, &resource)
+            .await
+            .ok()??;
+        let snapshot = self
+            .native_slot_access()
+            .current_native_snapshot(
+                &self.oauth,
+                name,
+                config,
+                binding.handle.incarnation,
+                binding.epoch,
+            )
+            .await?;
+        let SupervisorState::Ready(old) = snapshot.state else {
+            return None;
+        };
+        old.matches_replacement_predecessor(id).then_some(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -610,6 +621,7 @@ mod tests {
             "fixture".into(),
             super::super::PendingAuthFlow {
                 ready_reauthorization: Some(ReadyReauthorization {
+                    login_expired: false,
                     binding,
                     attempt_id: uuid::Uuid::new_v4(),
                     predecessor: McpOAuthGrantId::generate(),

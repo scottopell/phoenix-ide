@@ -1727,6 +1727,36 @@ mod renewal {
         }
     }
 
+    async fn expired_legacy_replacement_does_not_move_broker_approval(home: &Path) {
+        let run = RenewalFixture::start(home, false).await;
+        let f = &run.fixture;
+        let discovery = f.discover_with("initial").await;
+        run.expire().await;
+        let mut old = run.store.token(SLOT).await.unwrap().unwrap().token;
+        old.refresh_token = None;
+        assert!(run.store.refresh_token(run.grant, &old).await.unwrap());
+        assert_error(
+            &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
+            "reauth_required",
+            "not_sent",
+        );
+        let mut replacement = old;
+        replacement.access_token = "replacement-fixture-bearer".into();
+        replacement.expires_at = phoenix_time::utc_now().timestamp() + 3600;
+        assert_ne!(
+            run.store.replace_token(&replacement).await.unwrap(),
+            run.grant
+        );
+        assert_error(
+            &f.call(&discovery, CALENDAR, &calendar_args(None)).await,
+            "approval_required",
+            "not_sent",
+        );
+        f.upstream.assert_no_requests();
+        run.assert_exchanges(0);
+        run.close().await;
+    }
+
     async fn malformed_returned_scopes_fail_closed(home: &Path) {
         let run = RenewalFixture::start(home, true).await;
         let f = &run.fixture;
@@ -2792,6 +2822,7 @@ mod renewal {
             ordinary_same_grant_refresh_after_expiry_read_needs_no_broker_receipt(home).await;
             delayed_ordinary_401_cannot_refresh_or_replay_after_rotation(home).await;
             changed_scopes_and_legacy_refuse(home).await;
+            expired_legacy_replacement_does_not_move_broker_approval(home).await;
             malformed_returned_scopes_fail_closed(home).await;
             unusable_returned_bearer_preserves_rotation(home).await;
             malformed_success_without_replacement_retires_the_predecessor(home).await;
