@@ -116,7 +116,7 @@ function CapacityBreakdown({ capacity }: { capacity: HandoffCapacityReview }) {
       : capacity.status.kind === 'required_overhead' ? 'Required instructions and output reserve leave insufficient room. Editing the handoff cannot fix this; select a different model when available.'
         : `Handoff is too large. Reduce it to at most ${capacity.status.target_tokens.toLocaleString()} estimated tokens.`}</p>
     <dl>
-      <dt>Context window</dt><dd>{capacity.context_window_tokens.toLocaleString()}</dd>
+      <dt>Usable context</dt><dd>{capacity.context_window_tokens.toLocaleString()}</dd>
       <dt>Required instructions and tools (estimate)</dt><dd>{capacity.required_overhead_tokens.toLocaleString()}</dd>
       <dt>Full output reserve</dt><dd>{capacity.output_reservation_tokens.toLocaleString()}</dd>
       <dt>Successor working room</dt><dd>{capacity.successor_working_room_tokens.toLocaleString()}</dd>

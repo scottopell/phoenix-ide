@@ -1820,6 +1820,7 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
               plan={taskApprovalOverlay.plan}
               contextWindowUsed={approvalContextWindowUsed ?? undefined}
               modelContextWindow={currentLatestProjection.modelContextWindow}
+              continuationThreshold={currentLatestProjection.continuationThreshold}
               mutationEnabled={liveControlsEnabled}
               {...(liveControlsEnabled ? {
                 onApprove: (handoff) => api.approveTask(taskApprovalOverlay.conversationId, handoff)

@@ -2606,6 +2606,7 @@ final class ServerManagerHelpersTests: XCTestCase {
           anthropic = "https://api.anthropic.com/v1/messages",
         }
         routing = { default = ["home", "gateway"] }
+        compaction.large_context_threshold = 400000
         mcp_servers.local.command = "/bin/tools"
 
         [llm]
@@ -2659,6 +2660,7 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertTrue(merged.contains("[access.gateway.names]\nadd_prefix = { anthropic = \"anthropic/\" }"))
         XCTAssertTrue(merged.contains("[access.gateway.connectivity_probe]\nkind = \"command\"\ncommand = \"vpn-cli status --connected\""))
         XCTAssertTrue(merged.contains("[routing.families]\nGoogle = [\"gateway\"]"))
+        XCTAssertTrue(merged.contains("compaction.large_context_threshold = 400000"))
         XCTAssertTrue(merged.contains("mcp_servers.local.command = \"/bin/tools\""))
         XCTAssertTrue(merged.contains("[mcp_servers.remote]"))
         XCTAssertFalse(merged.contains("ddtool auth token"))
@@ -2670,7 +2672,7 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertTrue(mergedAccessOnly.contains("[access.codex]\nauth = { kind = \"codex_oauth\" }"))
         XCTAssertTrue(mergedAccessOnly.contains("[routing]\ndefault = [\"codex\"]"))
 
-        for section in ["access", "routing", "mcp_servers"] {
+        for section in ["access", "routing", "compaction", "mcp_servers"] {
             let pasted = "[llm]\napi_key_helper = \"x\"\n\n[\(section).x]\nkind = \"y\"\n"
             XCTAssertThrowsError(try UserConfigTomlParser.parseSnippet(pasted)) { error in
                 XCTAssertEqual(error as? UserConfigTomlError, .unsupportedSectionInSnippet(section))

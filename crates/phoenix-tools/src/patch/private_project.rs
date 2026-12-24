@@ -89,6 +89,7 @@ pub(super) fn run(
 
 use super::Operation;
 
+#[allow(clippy::too_many_lines)]
 fn apply(
     root: &Path,
     identity: &str,

@@ -3,7 +3,10 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::access::{format_llm_conflict, validate_declared_access, RawPlan, RawRouting};
+use crate::access::{
+    format_llm_conflict, unconfigured_retired_model, validate_declared_access,
+    warn_ignored_retired_model, RawPlan, RawRouting,
+};
 use crate::models::{external_model_spec_from_config, ExternalModelSpec};
 use crate::{
     all_models, merge_model_specs, parse_external_models, AuthStyle, DeclaredAccess, ModelSpec,
@@ -49,6 +52,80 @@ pub(super) struct LoadedUserConfig {
     pub llm: Option<UserLlmConfig>,
     /// Declared access mode, validated against built-ins plus `external_models`.
     pub access: Option<DeclaredAccess>,
+    pub compaction: CompactionThresholds,
+}
+
+/// Smallest context window `compaction.large_context_threshold` applies to.
+const LARGE_CONTEXT_WINDOW_TOKENS: usize = 1_000_000;
+
+/// Smallest accepted threshold. Standing instructions and tool schemas take
+/// tens of thousands of tokens, so a much lower value leaves little room between compactions.
+const MIN_COMPACTION_THRESHOLD_TOKENS: usize = 100_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCompaction {
+    large_context_threshold: Option<usize>,
+    #[serde(default)]
+    models: BTreeMap<String, usize>,
+}
+
+/// Validated `[compaction]` token thresholds (REQ-LLM-020).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionThresholds {
+    large_context: Option<usize>,
+    models: BTreeMap<String, usize>,
+}
+
+impl CompactionThresholds {
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn for_test_large_context(tokens: usize) -> Self {
+        Self {
+            large_context: Some(tokens),
+            models: BTreeMap::new(),
+        }
+    }
+
+    fn validate(raw: RawCompaction, catalog: &[ModelSpec]) -> Result<Self, String> {
+        let check = |field: &str, tokens: usize| {
+            if tokens < MIN_COMPACTION_THRESHOLD_TOKENS {
+                return Err(format!(
+                    "{field} must be at least {MIN_COMPACTION_THRESHOLD_TOKENS} tokens, got {tokens}"
+                ));
+            }
+            Ok(tokens)
+        };
+        let large_context = raw
+            .large_context_threshold
+            .map(|tokens| check("compaction.large_context_threshold", tokens))
+            .transpose()?;
+        let mut models = BTreeMap::new();
+        for (id, tokens) in raw.models {
+            let tokens = check(&format!("compaction.models.\"{id}\""), tokens)?;
+            if let Some(retired) = unconfigured_retired_model(catalog, &id) {
+                warn_ignored_retired_model("compaction.models", retired);
+                continue;
+            }
+            if !catalog.iter().any(|spec| spec.id == id) {
+                return Err(format!("compaction.models: unknown model ID '{id}'"));
+            }
+            models.insert(id, tokens);
+        }
+        Ok(Self {
+            large_context,
+            models,
+        })
+    }
+
+    /// The configured limit for `model_id` on a route with `context_window`.
+    #[must_use]
+    pub(super) fn limit_for(&self, model_id: &str, context_window: usize) -> Option<usize> {
+        self.models.get(model_id).copied().or_else(|| {
+            self.large_context
+                .filter(|_| context_window >= LARGE_CONTEXT_WINDOW_TOKENS)
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -59,6 +136,7 @@ struct ModelConfigFile {
     models: Option<Vec<ExternalModelSpec>>,
     access: Option<BTreeMap<String, RawPlan>>,
     routing: Option<RawRouting>,
+    compaction: Option<RawCompaction>,
     #[serde(rename = "agents")]
     _agents: Option<serde::de::IgnoredAny>,
     #[serde(rename = "tiers")]
@@ -137,6 +215,7 @@ pub(super) struct ParsedUserConfig {
     pub models: Option<Vec<ModelSpec>>,
     pub llm: Option<UserLlmConfig>,
     pub access: Option<RawAccessSection>,
+    compaction: Option<RawCompaction>,
 }
 
 /// `[llm]` fields that carry a value, for the `[access]` mixing error.
@@ -215,6 +294,7 @@ fn parse_user_config(content: &str) -> Result<ParsedUserConfig, String> {
         models,
         llm,
         access,
+        compaction: config.compaction,
     })
 }
 
@@ -239,12 +319,14 @@ pub(super) fn load_user_config(
         models,
         llm,
         access,
+        compaction,
     } = match std::fs::read_to_string(path) {
         Ok(content) => parse_user_config(&content),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ParsedUserConfig {
             models: None,
             llm: None,
             access: None,
+            compaction: None,
         }),
         Err(error) => Err(format!("Cannot read Phoenix config: {}", error.kind())),
     }
@@ -300,10 +382,19 @@ pub(super) fn load_user_config(
             "loaded TOML [access] plans"
         );
     }
+    let compaction = compaction
+        .map(|raw| {
+            let catalog = merge_model_specs(all_models(), &external_models);
+            CompactionThresholds::validate(raw, &catalog)
+                .map_err(|error| format!("{}: {error}", path.display()))
+        })
+        .transpose()?
+        .unwrap_or_default();
     Ok(LoadedUserConfig {
         external_models,
         llm,
         access,
+        compaction,
     })
 }
 

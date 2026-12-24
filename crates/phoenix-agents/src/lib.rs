@@ -41,6 +41,8 @@ struct ConfigFile {
     _access: Option<serde::de::IgnoredAny>,
     #[serde(rename = "routing")]
     _routing: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "compaction")]
+    _compaction: Option<serde::de::IgnoredAny>,
     #[serde(rename = "mcp_servers")]
     _mcp_servers: Option<serde::de::IgnoredAny>,
     #[serde(default)]

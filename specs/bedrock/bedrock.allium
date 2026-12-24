@@ -525,6 +525,8 @@ entity Conversation {
     context_usage_ratio: Decimal
     model: String
     model_context_window: Integer
+    -- Operator-configured limit for the active route (REQ-LLM-020)
+    continuation_token_limit: Integer?
     resolved_model_id: String
 
 
@@ -630,8 +632,11 @@ entity Conversation {
                               executing_tools, awaiting_sub_agents,
                               cancelling_tool, cancelling_sub_agents }
     task_proposal_eligible: active_filesystem_work_scope_id(product_conversation) != absent
-    context_warning: context_usage_ratio >= config.context_warning_threshold
-    context_at_threshold: context_usage_ratio >= config.context_continuation_threshold
+    -- continuation_threshold_ratio is config.context_continuation_threshold, or
+    -- continuation_token_limit / model_context_window when that is lower and
+    -- the conversation is a Parent. A SubAgent never uses the limit.
+    context_at_threshold: context_usage_ratio >= continuation_threshold_ratio(this)
+    context_warning: context_usage_ratio >= continuation_threshold_ratio(this) * config.context_warning_threshold / config.context_continuation_threshold
 
 }
 

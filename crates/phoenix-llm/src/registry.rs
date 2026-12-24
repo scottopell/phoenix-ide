@@ -356,6 +356,8 @@ pub struct LlmConfig {
     /// built-ins.
     pub external_models: Vec<super::ModelSpec>,
     pub request_models: RequestModelOverrides,
+    /// `[compaction]` thresholds from the user TOML.
+    pub compaction: super::CompactionThresholds,
     /// User has signed into the native `ChatGPT` bridge.
     /// When true, `OpenAI` models route through the bridge; when true but
     /// `codex_credential` is `None` (load failed), `OpenAI` models are
@@ -412,6 +414,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("auth_style", &self.auth_style)
             .field("external_models", &self.external_models.len())
             .field("request_models", &self.request_models.len())
+            .field("compaction", &self.compaction)
             .field("use_codex_auth", &self.use_codex_auth)
             .field("codex_credential", &self.codex_credential.is_some())
             .field("codex_credential_path", &self.codex_credential_path)
@@ -439,6 +442,7 @@ impl Clone for LlmConfig {
             auth_style: self.auth_style,
             external_models: self.external_models.clone(),
             request_models: self.request_models.clone(),
+            compaction: self.compaction.clone(),
             use_codex_auth: self.use_codex_auth,
             codex_credential: self.codex_credential.as_ref().map(Arc::clone),
             codex_credential_path: self.codex_credential_path.clone(),
@@ -466,6 +470,7 @@ impl Default for LlmConfig {
             auth_style: AuthStyle::ApiKey,
             external_models: Vec::new(),
             request_models: RequestModelOverrides::default(),
+            compaction: super::CompactionThresholds::default(),
             use_codex_auth: false,
             codex_credential: None,
             codex_credential_path: None,
@@ -499,6 +504,7 @@ impl LlmConfig {
         let external_models = user_config.external_models;
         let toml_llm = user_config.llm.unwrap_or_default();
         let access = user_config.access;
+        let compaction = user_config.compaction;
         if access.is_some() {
             let conflicts = crate::access::legacy_env_conflicts(|name| std::env::var(name).ok());
             assert!(
@@ -649,6 +655,7 @@ impl LlmConfig {
             auth_style,
             external_models,
             request_models,
+            compaction,
             use_codex_auth,
             codex_credential,
             codex_credential_path,
@@ -1819,6 +1826,13 @@ impl ModelRegistry {
         Some(spec.context_window_for(route.service.as_ref()))
     }
 
+    /// Operator-configured continuation limit for `model_id` on a route whose
+    /// effective window is `context_window` (REQ-LLM-020).
+    #[must_use]
+    pub fn continuation_token_limit(&self, model_id: &str, context_window: usize) -> Option<usize> {
+        self.config.compaction.limit_for(model_id, context_window)
+    }
+
     /// Get the context window size for a model's default route (REQ-BED-022)
     pub fn context_window(&self, model_id: &str) -> usize {
         self.default_route_for(model_id)
@@ -2116,9 +2130,15 @@ impl ModelRegistry {
                     .into_iter()
                     .filter_map(|plan| {
                         let route = routes.get(&RouteId::new(model_id.clone(), plan.clone()))?;
+                        let context_window = spec.context_window_for(route.service.as_ref());
                         Some(super::ModelAccessRoute {
                             plan: plan.as_str().to_owned(),
-                            context_window: spec.context_window_for(route.service.as_ref()),
+                            context_window,
+                            continuation_threshold:
+                                phoenix_core::domain::sm_state::context_threshold_tokens(
+                                    context_window,
+                                    self.continuation_token_limit(model_id, context_window),
+                                ),
                             effort_capabilities: spec
                                 .effort_capabilities_for(route.service.as_ref()),
                             service_tier_capabilities: spec
@@ -2135,6 +2155,7 @@ impl ModelRegistry {
                 provider: spec.family.clone(),
                 description: spec.description.clone(),
                 context_window: default.context_window,
+                continuation_threshold: default.continuation_threshold,
                 recommended: spec.recommended,
                 effort_capabilities: default.effort_capabilities.clone(),
                 service_tier_capabilities: default.service_tier_capabilities,

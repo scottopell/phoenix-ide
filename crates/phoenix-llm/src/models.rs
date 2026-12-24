@@ -216,6 +216,8 @@ pub struct ModelInfo {
     pub provider: String,
     pub description: String,
     pub context_window: usize,
+    /// Used tokens at which a conversation on this route compacts.
+    pub continuation_threshold: usize,
     pub recommended: bool,
     pub effort_capabilities: EffortCapabilities,
     pub service_tier_capabilities: ServiceTierCapabilities,
@@ -230,6 +232,8 @@ pub struct ModelInfo {
 pub struct ModelAccessRoute {
     pub plan: String,
     pub context_window: usize,
+    /// Used tokens at which a conversation on this route compacts.
+    pub continuation_threshold: usize,
     pub effort_capabilities: EffortCapabilities,
     pub service_tier_capabilities: ServiceTierCapabilities,
 }

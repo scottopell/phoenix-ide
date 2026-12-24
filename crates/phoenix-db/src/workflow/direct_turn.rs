@@ -2191,6 +2191,48 @@ impl WorkflowRepository {
         Ok(outcome)
     }
 
+    pub async fn local_attempt_authority_is_live(
+        &self,
+        authority: &LocalAttemptAuthority,
+    ) -> DbResult<bool> {
+        let now = terminal_commit_timestamp();
+        let live: i64 = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM workflow_effects e
+                JOIN workflows w ON w.workflow_id = e.workflow_id
+                JOIN workflow_attempts a
+                  ON a.workflow_id = e.workflow_id AND a.attempt_id = ?2
+                JOIN workflow_reclaimable_leases l
+                  ON l.workflow_id = a.workflow_id AND l.attempt_id = a.attempt_id
+                WHERE e.workflow_id = ?1 AND e.effect_id = ?3
+                  AND e.declared_workflow_version = ?4 AND e.generation = ?5
+                  AND e.status = 'Executing'
+                  AND w.version = ?4 AND w.generation = ?5 AND w.status = 'Active'
+                  AND a.effect_id = ?3 AND a.declared_workflow_version = ?4
+                  AND a.generation = ?5 AND a.process_incarnation = ?6
+                  AND a.status IN ('Begun', 'ObservationRecorded')
+                  AND l.lease_until > ?7
+            )",
+        )
+        .bind(to_i64(authority.workflow_id.0, "workflow_id")?)
+        .bind(to_i64(authority.attempt_id.0, "attempt_id")?)
+        .bind(to_i64(authority.effect_id.0, "effect_id")?)
+        .bind(to_i64(
+            authority.declared_workflow_version.0,
+            "declared_workflow_version",
+        )?)
+        .bind(to_i64(authority.generation.0, "generation")?)
+        .bind(to_i64(
+            authority.process_incarnation.0,
+            "process_incarnation",
+        )?)
+        .bind(to_i64(now.0, "now")?)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(live != 0)
+    }
+
     pub async fn cancel_unbound_private_followup(
         &self,
         input: &CancelUnboundPrivateFollowupInput,
@@ -9073,6 +9115,52 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].status, AttemptStatus::AuthorityLost);
         assert_eq!(attempts[1].status, AttemptStatus::Begun);
+    }
+
+    #[tokio::test]
+    async fn local_attempt_authority_live_fence_rejects_reclaimed_attempt() {
+        let repo = repo().await;
+        let (turn_id, workflow_id) = created_turn(&repo, "live-fence", 7).await;
+        let now = terminal_commit_timestamp().0;
+        let previous = repo
+            .claim_authoritative_turn(&ClaimAuthoritativeTurnInput {
+                turn_id,
+                workflow_id,
+                process_incarnation: ProcessIncarnation(40),
+                now: Timestamp(now),
+                lease_until: LeaseExpiry(now + 60_000),
+            })
+            .await
+            .unwrap()
+            .authority
+            .expect("first claim starts an attempt");
+
+        assert!(repo
+            .local_attempt_authority_is_live(&previous)
+            .await
+            .unwrap());
+
+        let reclaimed = repo
+            .claim_authoritative_turn(&ClaimAuthoritativeTurnInput {
+                turn_id,
+                workflow_id,
+                process_incarnation: ProcessIncarnation(41),
+                now: Timestamp(now + 60_001),
+                lease_until: LeaseExpiry(now + 120_000),
+            })
+            .await
+            .unwrap()
+            .authority
+            .expect("expired claim is reclaimed");
+
+        assert!(!repo
+            .local_attempt_authority_is_live(&previous)
+            .await
+            .unwrap());
+        assert!(repo
+            .local_attempt_authority_is_live(&reclaimed)
+            .await
+            .unwrap());
     }
 
     /// A runtime paused past its claim's lease resumes with the clock it read before

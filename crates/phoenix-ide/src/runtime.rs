@@ -577,9 +577,42 @@ struct PrivateFollowupDispatch {
     message_id: String,
     identity: Arc<()>,
     turn_id: u64,
-    dispatched: bool,
+    dispatched_authority: Option<phoenix_db::LocalAttemptAuthority>,
     #[cfg(test)]
     fixture_authority: PrivateProjectFixtureAuthority,
+}
+
+#[cfg(unix)]
+fn try_private_followup_send<T>(
+    sender: &tokio::sync::mpsc::Sender<T>,
+    event: T,
+) -> Result<(), String> {
+    sender.try_send(event).map_err(|error| match error {
+        tokio::sync::mpsc::error::TrySendError::Full(_) => {
+            "private Project event queue is full".to_owned()
+        }
+        tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+            "private Project event queue is closed".to_owned()
+        }
+    })
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn private_followup_queue_full_and_closed_are_retryable_without_enqueuing() {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    try_private_followup_send(&sender, 1).unwrap();
+    assert!(try_private_followup_send(&sender, 2)
+        .unwrap_err()
+        .contains("full"));
+    assert_eq!(receiver.recv().await, Some(1));
+    try_private_followup_send(&sender, 2).unwrap();
+    assert_eq!(receiver.recv().await, Some(2));
+    assert!(receiver.try_recv().is_err());
+    drop(receiver);
+    assert!(try_private_followup_send(&sender, 3)
+        .unwrap_err()
+        .contains("closed"));
 }
 
 type RuntimeMaterializationResult = Result<ConversationHandle, String>;
@@ -6585,6 +6618,7 @@ impl RuntimeManager {
         admission: &PrivateFollowupAdmission,
         turn_id: u64,
     ) -> Result<(), String> {
+        let mut registrations = self.private_followup_dispatch.lock().await;
         self.verify_private_project(conversation_id, &admission.request_id)
             .await?;
         self.require_private_followup_handle(
@@ -6604,7 +6638,6 @@ impl RuntimeManager {
         {
             return Err("injected private Project binding failure".into());
         }
-        let mut registrations = self.private_followup_dispatch.lock().await;
         if registrations
             .get(conversation_id)
             .is_some_and(|existing| existing.turn_id == turn_id)
@@ -6618,7 +6651,7 @@ impl RuntimeManager {
                 message_id: admission.message_id.clone(),
                 identity: admission.handle.identity.clone(),
                 turn_id,
-                dispatched: false,
+                dispatched_authority: None,
                 #[cfg(test)]
                 fixture_authority: admission.fixture_authority.clone(),
             },
@@ -6634,15 +6667,62 @@ impl RuntimeManager {
     ) -> Option<Result<(), String>> {
         let mut registrations = self.private_followup_dispatch.lock().await;
         let registration = registrations.get(conversation_id)?;
-        if registration.dispatched {
-            return None;
-        }
         if let Event::AuthoritativeUserMessage { authority, payload } = event {
             if authority.turn_id.0 != registration.turn_id
                 || payload.message_id() != registration.message_id
             {
-                return None;
+                return Some(Err(
+                    "private Project turn is already bound to a different admission".into(),
+                ));
             }
+            let event_authority = phoenix_db::LocalAttemptAuthority {
+                workflow_id: phoenix_workflow::WorkflowId(authority.workflow_id.0),
+                declared_workflow_version: phoenix_workflow::Version(
+                    authority.declared_workflow_version.0,
+                ),
+                generation: phoenix_workflow::Generation(authority.generation.0),
+                effect_id: phoenix_workflow::EffectId(authority.effect_id.0),
+                attempt_id: phoenix_workflow::AttemptId(authority.attempt_id.0),
+                process_incarnation: phoenix_workflow::ProcessIncarnation(
+                    authority.process_incarnation.0,
+                ),
+            };
+            let event_authority_live = self
+                .db
+                .workflow_repository()
+                .local_attempt_authority_is_live(&event_authority)
+                .await;
+            match event_authority_live {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Some(Err(
+                        "private Project follow-up authority is no longer live".into()
+                    ));
+                }
+                Err(error) => return Some(Err(error.to_string())),
+            }
+            if let Some(dispatched_authority) = &registration.dispatched_authority {
+                if dispatched_authority == &event_authority {
+                    return Some(Err(
+                        "private Project follow-up attempt is already registered".into(),
+                    ));
+                }
+                let previous_authority_live = self
+                    .db
+                    .workflow_repository()
+                    .local_attempt_authority_is_live(dispatched_authority)
+                    .await
+                    .map_err(|error| error.to_string());
+                match previous_authority_live {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Some(Err("private Project follow-up attempt is still live".into()));
+                    }
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        } else if registration.dispatched_authority.is_some() {
+            return None;
         }
         let result = async {
             let Event::AuthoritativeUserMessage {
@@ -6696,18 +6776,28 @@ impl RuntimeManager {
                 return Err("private Project runtime changed before dispatch".into());
             }
             require_reusable_project_gate(handle.private_project_gate.as_ref())?;
-            handle
-                .event_tx
-                .send(event.clone())
-                .await
-                .map_err(|e| e.to_string())
+            try_private_followup_send(&handle.event_tx, event.clone())
         }
         .await;
         if result.is_ok() {
+            let Event::AuthoritativeUserMessage { authority, .. } = event else {
+                unreachable!("private follow-up dispatch validates authoritative events");
+            };
             registrations
                 .get_mut(conversation_id)
                 .expect("registration held under lock")
-                .dispatched = true;
+                .dispatched_authority = Some(phoenix_db::LocalAttemptAuthority {
+                workflow_id: phoenix_workflow::WorkflowId(authority.workflow_id.0),
+                declared_workflow_version: phoenix_workflow::Version(
+                    authority.declared_workflow_version.0,
+                ),
+                generation: phoenix_workflow::Generation(authority.generation.0),
+                effect_id: phoenix_workflow::EffectId(authority.effect_id.0),
+                attempt_id: phoenix_workflow::AttemptId(authority.attempt_id.0),
+                process_incarnation: phoenix_workflow::ProcessIncarnation(
+                    authority.process_incarnation.0,
+                ),
+            });
         }
         Some(result)
     }
@@ -7750,6 +7840,10 @@ impl RuntimeManager {
                 access_plan.clone(),
             )
         };
+        context.set_continuation_token_limit(
+            self.llm_registry
+                .continuation_token_limit(&model_id, context_window),
+        );
         if let Some((run_id, max_turns)) = sub_agent_execution {
             context.sub_agent_run_id = Some(run_id);
             context.max_turns = max_turns;

@@ -8250,7 +8250,16 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     let still_active: (i64, Option<String>, i64, i64, Option<String>) = sqlx::query_as(
         "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
     ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
-    assert_eq!((&still_active.1, still_active.2), (&None, 0));
+    assert_eq!(
+        (
+            &still_active.1,
+            still_active.2,
+            still_active.3,
+            &still_active.4
+        ),
+        (&None, 0, 1, &None),
+        "the committed private follow-up remains unbound before restart recovery"
+    );
     followup_state
         .runtime
         .signal_fatal_local_authority("follow-up binding-failure restart");
@@ -8268,6 +8277,24 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .execute(reopened_db.pool())
         .await
         .unwrap();
+    reopened_db.pool().close().await;
+    drop(reopened_db);
+    let mut reopened_db =
+        phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        reopened_db = reopened_db
+            .with_qualification_composition_parent(&parent)
+            .unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        reopened_db = reopened_db
+            .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+            .unwrap();
+    }
     edit_provider = std::sync::Arc::new(ProjectEditLlm(
         std::sync::atomic::AtomicUsize::new(0),
         FixtureEdit::Managed,

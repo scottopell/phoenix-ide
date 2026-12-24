@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AccessPlanInfo, ModelInfo } from './api';
-import { createAccessPlanOverride, helperPlanToRun, upgradeAccessPlan } from './accessPlans';
+import { createAccessPlanOverride, helperPlanToRun, resolvePlanRoute, upgradeAccessPlan } from './accessPlans';
 
 const route = (plan: string) => ({
   plan,
@@ -65,5 +65,23 @@ describe('helperPlanToRun', () => {
     expect(helperPlanToRun(plans)).toBe('b');
     expect(helperPlanToRun([helper('a', 'failed'), helper('b', 'required')], 'b')).toBe('b');
     expect(helperPlanToRun([helper('a', 'valid'), helper('b', 'valid')], 'b')).toBe('b');
+  });
+});
+
+describe('resolvePlanRoute', () => {
+  it('uses the pinned plan context window and compaction threshold together', () => {
+    const model = {
+      ...multi,
+      context_window: 272_000,
+      continuation_threshold: 244_800,
+      access_plans: [
+        { ...route('codex'), context_window: 272_000, continuation_threshold: 244_800 },
+        { ...route('openai'), context_window: 1_050_000, continuation_threshold: 400_000 },
+      ],
+    } as ModelInfo;
+    expect(resolvePlanRoute(model, 'openai')).toMatchObject({
+      context_window: 1_050_000,
+      continuation_threshold: 400_000,
+    });
   });
 });

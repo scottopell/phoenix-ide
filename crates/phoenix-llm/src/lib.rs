@@ -50,6 +50,7 @@ mod error;
 mod headers;
 mod mock;
 mod model_config;
+pub use model_config::CompactionThresholds;
 mod models;
 mod openai;
 #[cfg(feature = "test-support")]

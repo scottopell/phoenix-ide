@@ -3638,13 +3638,13 @@ pub struct ToolRegistryExecutor {
 
 enum ToolExecutionPolicy {
     NoTools,
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     PrivateProject(Box<PrivateProjectToolExecutor>),
     Registry(Box<RegistryToolExecutor>),
     Named(Box<NamedCoordinatorToolExecutor>),
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(super) struct PrivateProjectToolExecutor {
     manager: std::sync::Weak<super::RuntimeManager>,
     conversation_id: String,
@@ -3652,7 +3652,7 @@ pub(super) struct PrivateProjectToolExecutor {
     patch: RegistryToolExecutor,
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 impl PrivateProjectToolExecutor {
     pub(super) async fn current(
         &self,
@@ -3670,7 +3670,7 @@ impl PrivateProjectToolExecutor {
             .get(&self.conversation_id)
             .cloned()
             .ok_or("private Project binding missing")?;
-        if !registration.dispatched
+        if registration.dispatched_authority.is_none()
             || !Arc::ptr_eq(&self.identity, &registration.identity)
             || turn_id.is_some_and(|id| id != registration.turn_id)
         {
@@ -3693,10 +3693,10 @@ impl PrivateProjectToolExecutor {
         if !marked {
             return Err("private Project durable marker missing".into());
         }
-        let latest_user: Option<String> = sqlx::query_scalar(
-            "SELECT message_id FROM messages WHERE conversation_id = ?1 AND message_type IN ('user', 'skill') ORDER BY sequence_id DESC LIMIT 1",
-        ).bind(&self.conversation_id).fetch_optional(manager.db().pool()).await.map_err(|e| e.to_string())?;
-        if latest_user.as_deref() != Some(registration.message_id.as_str())
+        let is_latest: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM durable_turns t WHERE t.turn_id = ?1 AND t.conversation_id = ?2 AND t.canonical_message_id = (SELECT message_id FROM messages WHERE conversation_id = ?2 AND message_type IN ('user', 'skill') ORDER BY sequence_id DESC LIMIT 1))",
+        ).bind(i64::try_from(registration.turn_id).map_err(|e| e.to_string())?).bind(&self.conversation_id).fetch_one(manager.db().pool()).await.map_err(|e| e.to_string())?;
+        if !is_latest
             || manager
                 .db()
                 .has_steering_entries(&self.conversation_id)
@@ -3843,7 +3843,7 @@ impl ToolRegistryExecutor {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(super) fn private_project(
         manager: &Arc<super::RuntimeManager>,
         conversation_id: String,
@@ -3912,7 +3912,7 @@ impl ToolRegistryExecutor {
         match self.policy {
             ToolExecutionPolicy::Registry(executor) => Self::registry(f(*executor)),
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => self,
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => self,
         }
     }
@@ -3952,7 +3952,7 @@ impl ToolRegistryExecutor {
 #[async_trait]
 impl ToolExecutor for ToolRegistryExecutor {
     fn permits_self_goal_tools(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(all(test, unix))]
         if matches!(&self.policy, ToolExecutionPolicy::PrivateProject(_)) {
             return false;
         }
@@ -3962,7 +3962,7 @@ impl ToolExecutor for ToolRegistryExecutor {
     fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.foreground_execution(name),
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => crate::tools::ForegroundExecution::Serial,
             // Named tools may have external side effects. Preserve call order.
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
@@ -3974,7 +3974,7 @@ impl ToolExecutor for ToolRegistryExecutor {
     async fn execute(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
         match &self.policy {
             ToolExecutionPolicy::NoTools => None,
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(executor) => {
                 let Some(turn) = ctx.direct_turn_id() else {
                     return None;
@@ -4019,7 +4019,7 @@ impl ToolExecutor for ToolRegistryExecutor {
     ) -> Vec<phoenix_llm::ToolDefinition> {
         match &self.policy {
             ToolExecutionPolicy::NoTools => Vec::new(),
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(executor) => {
                 if executor.current(None, None).await.is_err() {
                     Vec::new()
@@ -4037,7 +4037,7 @@ impl ToolExecutor for ToolRegistryExecutor {
     fn clearable_tool_names(&self) -> std::collections::HashSet<String> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.clearable_tool_names(),
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => std::collections::HashSet::new(),
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
                 std::collections::HashSet::new()
@@ -4050,7 +4050,7 @@ impl ToolExecutor for ToolRegistryExecutor {
     ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_skill_catalog(),
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => None,
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
@@ -4059,7 +4059,7 @@ impl ToolExecutor for ToolRegistryExecutor {
     fn coordinator_extension_prompt(&self) -> Option<String> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_extension_prompt(),
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => None,
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
@@ -4071,7 +4071,7 @@ impl ToolExecutor for ToolRegistryExecutor {
                 Err("Named Coordinator requires a named tool executor".into())
             }
             ToolExecutionPolicy::Named(executor) => executor.require_current().await,
-            #[cfg(unix)]
+            #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => {
                 Err("Named Coordinator requires a named tool executor".into())
             }
