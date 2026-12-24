@@ -414,6 +414,8 @@ async fn ember_native_oauth_pin_discovers_and_dispatches_only_current_allowliste
                 ]}),
                 "tools/call" => {
                     calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(request["params"]["name"], "read");
+                    assert_eq!(request["params"]["arguments"], json!({"query":"synthetic"}));
                     json!({"content":[{"type":"text", "text":"synthetic Ember result"}]})
                 }
                 _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -469,15 +471,6 @@ async fn ember_native_oauth_pin_discovers_and_dispatches_only_current_allowliste
         .await
         .iter()
         .any(|name| name.starts_with("ember-mail__")));
-    assert!(call(
-        &wrong_identity,
-        "ember-mail__read",
-        json!({}),
-        Some(json!({"type":"object"}))
-    )
-    .await
-    .is_none());
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
     let defs = definitions(&executor).await;
     let read = defs
         .iter()
@@ -487,6 +480,21 @@ async fn ember_native_oauth_pin_discovers_and_dispatches_only_current_allowliste
         .iter()
         .any(|definition| definition.name == "ember-mail__write"));
     assert_ember_model_declaration(&defs, &read.input_schema);
+    let refused = call(
+        &wrong_identity,
+        "ember-mail__read",
+        json!({"query":"synthetic"}),
+        Some(read.input_schema.clone()),
+    )
+    .await
+    .expect("a schema-bound unavailable tool returns an error");
+    assert!(!refused.is_success());
+    assert!(
+        refused.output().contains("EUNAVAIL"),
+        "{}",
+        refused.output()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     let output = call(
         &executor,
         "ember-mail__read",
