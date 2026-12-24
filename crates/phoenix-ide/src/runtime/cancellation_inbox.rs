@@ -113,6 +113,15 @@ pub(crate) fn channel(
 }
 
 impl ConversationEventSender {
+    #[cfg(unix)]
+    pub fn is_closed(&self) -> bool {
+        match &self.0 {
+            EventDestination::Runtime { ordinary, .. } => ordinary.is_closed(),
+            #[cfg(test)]
+            EventDestination::TestReceiver(ordinary) => ordinary.is_closed(),
+        }
+    }
+
     #[cfg(test)]
     pub async fn closed(&self) {
         match &self.0 {

@@ -194,7 +194,11 @@ impl FixtureEdit {
 }
 
 #[cfg(unix)]
-struct ProjectEditLlm(std::sync::atomic::AtomicUsize, FixtureEdit);
+struct ProjectEditLlm(
+    std::sync::atomic::AtomicUsize,
+    FixtureEdit,
+    std::sync::OnceLock<(std::sync::Weak<crate::runtime::RuntimeManager>, String)>,
+);
 
 #[cfg(unix)]
 #[async_trait::async_trait]
@@ -211,8 +215,30 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Text { text } if text == self.1.text()))
         }));
+        if let Some((manager, conversation_id)) = self.2.get() {
+            let manager = manager.upgrade().expect("private runtime manager");
+            assert!(
+                manager
+                    .probe_private_followup_tool(conversation_id, None)
+                    .await
+            );
+            assert!(
+                !manager
+                    .probe_private_followup_tool(conversation_id, Some(u64::MAX))
+                    .await
+            );
+            assert_eq!(
+                request
+                    .tool_availability
+                    .callable_names()
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["patch"]
+            );
+        }
         let round = self.0.fetch_add(1, Ordering::SeqCst);
-        let (content, end_turn) = match round {
+        let (content, end_turn) = match round % 2 {
             0 => (
                 vec![ContentBlock::ToolUse {
                     id: self.1.tool_id().into(),
@@ -222,9 +248,15 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
                 false,
             ),
             1 => {
-                assert!(request.messages.iter().any(|message| message.content.iter().any(
+                let results: Vec<_> = request
+                    .messages
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+                    .collect();
+                assert!(results.iter().any(
                     |block| matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == self.1.tool_id())
-                )), "provider did not receive the successful patch result");
+                ), "provider did not receive the successful patch result: {results:?}");
                 (
                     vec![ContentBlock::Text {
                         text: self.1.reply().into(),
@@ -1529,7 +1561,7 @@ async fn finish_edit_fixture(
 #[cfg(unix)]
 struct QualificationTemp {
     dir: Option<tempfile::TempDir>,
-    safe_to_remove: bool,
+    safe_to_remove: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(unix)]
@@ -1542,12 +1574,17 @@ impl QualificationTemp {
 #[cfg(unix)]
 impl Drop for QualificationTemp {
     fn drop(&mut self) {
-        if !self.safe_to_remove {
-            let path = self.dir.take().unwrap().keep();
-            eprintln!(
-                "qualification workspace preserved at {}: runtime quiescence uncertain",
-                path.display()
-            );
+        if !self
+            .safe_to_remove
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(dir) = self.dir.take() {
+                let path = dir.keep();
+                eprintln!(
+                    "qualification workspace preserved at {}: runtime quiescence uncertain",
+                    path.display()
+                );
+            }
         }
     }
 }
@@ -1559,7 +1596,7 @@ async fn qualification_cleanup_bounds_failure_and_preserves_workspace() {
     let path = dir.path().to_path_buf();
     let fixture = QualificationTemp {
         dir: Some(dir),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let tasks = EditTasks::default();
     tasks
@@ -1717,8 +1754,11 @@ async fn edit_published_member_owned(
         .published_conversation_id
         .ok_or_else(|| fixture_error(StatusCode::CONFLICT, "member not published"))?;
     phase_marker.store(1, std::sync::atomic::Ordering::SeqCst);
-    let provider =
-        std::sync::Arc::new(ProjectEditLlm(std::sync::atomic::AtomicUsize::new(0), edit));
+    let provider = std::sync::Arc::new(ProjectEditLlm(
+        std::sync::atomic::AtomicUsize::new(0),
+        edit,
+        std::sync::OnceLock::new(),
+    ));
     let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         state.db.clone(),
         provider.clone(),
@@ -3435,9 +3475,9 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
     use std::os::unix::fs::DirBuilderExt;
     use tower::ServiceExt;
 
-    let mut temp = QualificationTemp {
+    let temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let checkout = root.join("checkout");
@@ -3724,7 +3764,8 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
     db.pool().close().await;
     drop(db);
     assert!(weak.upgrade().is_none());
-    temp.safe_to_remove = true;
+    temp.safe_to_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(target_os = "linux")]
@@ -3733,9 +3774,9 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
 async fn external_parent_linked_checkout_full_lifecycle() {
     use std::os::unix::fs::DirBuilderExt;
 
-    let mut temp = QualificationTemp {
+    let temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let owner = root.join("owner");
@@ -3904,7 +3945,8 @@ async fn external_parent_linked_checkout_full_lifecycle() {
     );
     reopened.pool().close().await;
     drop(reopened);
-    temp.safe_to_remove = true;
+    temp.safe_to_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(target_os = "linux")]
@@ -4032,9 +4074,9 @@ async fn project_blueprint_real_browser() {
         .unwrap()
         .parent()
         .unwrap();
-    let mut temp = QualificationTemp {
+    let temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let git = temp.path().join("git");
     let shared = temp.path().join("shared");
@@ -6881,7 +6923,8 @@ async fn project_blueprint_real_browser() {
         .unwrap()
         .expect("no-effect completion unblocks cancellation cleanup");
     assert_eq!(cleanup.job.request_id, request_id);
-    temp.safe_to_remove = true;
+    temp.safe_to_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -7113,7 +7156,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     use std::os::unix::fs::DirBuilderExt;
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
-        safe_to_remove: false,
+        safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let source = root.join("source");
@@ -7964,6 +8007,20 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     let receipt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM steering_acceptance_receipts WHERE conversation_id=?1 AND message_id=?2")
         .bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
     assert_eq!(receipt, 1);
+    assert_eq!(
+        db.verify_published_managed_project_workspace(&request)
+            .await
+            .unwrap(),
+        conversation.cwd
+    );
+    assert!(db
+        .verify_published_direct_project_workspace(&request)
+        .await
+        .is_err());
+    assert!(db
+        .prepare_private_project_followup(&uuid::Uuid::new_v4().to_string(), &request, "followup")
+        .await
+        .is_err());
     let handle = state
         .runtime
         .private_project_test_handle(&id)
@@ -8018,41 +8075,8 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .expect("initial runtime did not retire");
     drop(handle);
     assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let tasks = EditTasks::default();
-    let exchange = run_fixture_edit(
-        state.clone(),
-        project.clone(),
-        request.clone(),
-        tasks.clone(),
-        FixtureEdit::Shared,
-    )
-    .await
-    .unwrap();
-    assert_eq!(exchange.0["runtimeId"], id);
-    assert_eq!(
-        std::fs::read_to_string(
-            shared.join(FixtureEdit::Shared.path().trim_start_matches("1-shared/"))
-        )
-        .unwrap(),
-        FixtureEdit::Shared.after()
-    );
-    assert_eq!(
-        std::fs::read_to_string(source.join("keep")).unwrap(),
-        "git-content"
-    );
-    assert_eq!(
-        std::fs::read_to_string(checkout.join("keep")).unwrap(),
-        "git-content"
-    );
-    assert!(!source.join("qualification-runtime-patch").exists());
-    assert!(!checkout.join("qualification-runtime-patch").exists());
-    assert!(!sibling.join("qualification-runtime-patch").exists());
-    assert_eq!(
-        std::fs::read_to_string(sibling.join("keep")).unwrap(),
-        "git-content"
-    );
-    let history_before_reopen = serde_json::to_value(db.get_messages(&id).await.unwrap()).unwrap();
-    assert!(history_before_reopen.as_array().unwrap().len() >= 4);
+    let initial_history = serde_json::to_value(db.get_messages(&id).await.unwrap()).unwrap();
+    assert_eq!(initial_history.as_array().unwrap().len(), 2);
     let expected_cwd = conversation.cwd.clone();
     state
         .runtime
@@ -8086,11 +8110,95 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
             .unwrap();
     }
+    let mut edit_provider = std::sync::Arc::new(ProjectEditLlm(
+        std::sync::atomic::AtomicUsize::new(0),
+        FixtureEdit::Managed,
+        std::sync::OnceLock::new(),
+    ));
+    let mut followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        reopened_db.clone(),
+        edit_provider.clone(),
+    );
+    assert!(edit_provider
+        .2
+        .set((
+            std::sync::Arc::downgrade(&followup_state.runtime),
+            id.clone()
+        ))
+        .is_ok());
+    followup_state
+        .runtime
+        .start_direct_turn_worker()
+        .await
+        .unwrap();
+    let followup_service = crate::send_chat_service::SendChatApplicationService::new(
+        reopened_db.clone(),
+        followup_state.runtime.clone(),
+    );
+    let followup = crate::send_chat_service::SendChatRequest {
+        conversation_id: id.clone(),
+        origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+        text: FixtureEdit::Managed.text().into(),
+        message_id: uuid::Uuid::new_v4().to_string(),
+        images: vec![],
+        files: vec![],
+        user_agent: None,
+        expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+    };
+    assert!(matches!(
+        followup_service.send(followup.clone()).await.unwrap(),
+        crate::send_chat_service::SendChatOutcome::Rejected {
+            code: "project_private_admission",
+            ..
+        }
+    ));
+    let fixture_managed_root = std::fs::canonicalize(&checkout).unwrap();
+    let fixture_managed_identity =
+        crate::project_root_observation::checkout_identity(&fixture_managed_root).unwrap();
+    let fixture_root = temp
+        .dir
+        .take()
+        .expect("fixture temp directory remains owned until authority creation");
+    let fixture_authority = crate::runtime::PrivateProjectFixtureAuthority::for_fixture_root(
+        fixture_root,
+        temp.safe_to_remove.clone(),
+        &fixture_managed_root,
+        fixture_managed_identity,
+    )
+    .unwrap();
+    assert!(followup_service
+        .send_private_project_followup(
+            followup.clone(),
+            &uuid::Uuid::new_v4().to_string(),
+            &fixture_authority,
+        )
+        .await
+        .is_err());
+    sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
+        .bind(&id)
+        .execute(reopened_db.pool())
+        .await
+        .unwrap();
+    assert!(followup_service
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
+        .await
+        .is_err());
+    sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+        .bind(&id)
+        .execute(reopened_db.pool())
+        .await
+        .unwrap();
+    let shared_sentinel_before = std::fs::read(shared.join("qualification-runtime-patch")).unwrap();
+    let shared_before = std::fs::read(shared.join("keep")).unwrap();
     let displaced_checkout = workspace.join("displaced-checkout");
     std::fs::rename(&checkout, &displaced_checkout).unwrap();
     std::fs::create_dir(&checkout).unwrap();
     assert!(reopened_db
         .verify_published_project_workspace_for_qualification(&request)
+        .await
+        .is_err());
+    assert!(followup_service
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
         .await
         .is_err());
     std::fs::remove_dir(&checkout).unwrap();
@@ -8102,12 +8210,389 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .verify_published_project_workspace_for_qualification(&request)
         .await
         .is_err());
+    assert!(followup_service
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
+        .await
+        .is_err());
     std::fs::remove_file(&shared_exposure).unwrap();
     std::fs::rename(&displaced_link, &shared_exposure).unwrap();
     reopened_db
         .verify_published_project_workspace_for_qualification(&request)
         .await
         .unwrap();
+    assert!(
+        !followup_state
+            .runtime
+            .probe_private_followup_tool(&id, Some(u64::MAX))
+            .await
+    );
+    let mut failed_followup = followup.clone();
+    failed_followup.message_id = uuid::Uuid::new_v4().to_string();
+    let provider_calls_before_failure = edit_provider.0.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(provider_calls_before_failure, 0);
+    let history_before_failure =
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
+    followup_state
+        .runtime
+        .inject_private_followup_binding_failure(&id)
+        .await;
+    sqlx::query("CREATE TRIGGER fail_private_followup_cancel BEFORE UPDATE OF terminal_kind ON durable_turns WHEN NEW.terminal_kind IS NOT OLD.terminal_kind BEGIN SELECT RAISE(ABORT, 'injected cancellation persistence failure'); END")
+        .execute(reopened_db.pool()).await.unwrap();
+    let failure = followup_service
+        .send_private_project_followup(failed_followup.clone(), &request, &fixture_authority)
+        .await;
+    assert!(failure.is_err(), "binding failure must be returned");
+    assert_eq!(
+        edit_provider.0.load(std::sync::atomic::Ordering::SeqCst),
+        provider_calls_before_failure,
+        "a failed private binding must not invoke the provider"
+    );
+    let still_active: (i64, Option<String>, i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
+    ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
+    assert_eq!(
+        (
+            &still_active.1,
+            still_active.2,
+            still_active.3,
+            &still_active.4
+        ),
+        (&None, 0, 1, &None),
+        "the committed private follow-up remains unbound before restart recovery"
+    );
+    followup_state
+        .runtime
+        .signal_fatal_local_authority("follow-up binding-failure restart");
+    let prior_runtime = std::sync::Arc::downgrade(&followup_state.runtime);
+    drop(followup_service);
+    drop(followup_state);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+        while prior_runtime.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("prior follow-up runtime did not shut down before restart");
+    sqlx::query("DROP TRIGGER fail_private_followup_cancel")
+        .execute(reopened_db.pool())
+        .await
+        .unwrap();
+    reopened_db.pool().close().await;
+    drop(reopened_db);
+    let mut reopened_db =
+        phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        reopened_db = reopened_db
+            .with_qualification_composition_parent(&parent)
+            .unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        reopened_db = reopened_db
+            .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+            .unwrap();
+    }
+    edit_provider = std::sync::Arc::new(ProjectEditLlm(
+        std::sync::atomic::AtomicUsize::new(0),
+        FixtureEdit::Managed,
+        std::sync::OnceLock::new(),
+    ));
+    followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        reopened_db.clone(),
+        edit_provider.clone(),
+    );
+    assert!(prior_runtime.upgrade().is_none());
+    assert!(edit_provider
+        .2
+        .set((
+            std::sync::Arc::downgrade(&followup_state.runtime),
+            id.clone(),
+        ))
+        .is_ok());
+    followup_state
+        .runtime
+        .start_direct_turn_worker()
+        .await
+        .unwrap();
+    let followup_service = crate::send_chat_service::SendChatApplicationService::new(
+        reopened_db.clone(),
+        followup_state.runtime.clone(),
+    );
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let settled: Option<(Option<String>, i64)> = sqlx::query_as(
+                "SELECT terminal_kind, generation FROM durable_turns WHERE turn_id=?1",
+            )
+            .bind(still_active.0)
+            .fetch_optional(reopened_db.pool())
+            .await
+            .unwrap();
+            if settled == Some((Some("Cancelled".to_string()), 1)) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unbound private turn was not cancelled by recovery");
+    let failed: (i64, String, i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
+    ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
+    assert_eq!(
+        (&failed.1, failed.2, failed.3, &failed.4),
+        (&"Cancelled".to_string(), 1, 0, &None)
+    );
+    assert_eq!(
+        edit_provider.0.load(std::sync::atomic::Ordering::SeqCst),
+        provider_calls_before_failure
+    );
+    assert_eq!(
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
+        history_before_failure
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("keep")).unwrap(),
+        "git-content"
+    );
+    assert_eq!(std::fs::read(shared.join("keep")).unwrap(), shared_before);
+    assert!(matches!(
+        followup_service
+            .send_private_project_followup(failed_followup.clone(), &request, &fixture_authority)
+            .await
+            .unwrap(),
+        crate::send_chat_service::SendChatOutcome::Rejected {
+            code: "turn_terminal",
+            ..
+        }
+    ));
+    let failed_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM durable_turns WHERE conversation_id=?1 AND client_turn_key=?2",
+    )
+    .bind(&id)
+    .bind(&failed_followup.message_id)
+    .fetch_one(reopened_db.pool())
+    .await
+    .unwrap();
+    assert_eq!(failed_count, 1);
+
+    let outcome = followup_service
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::send_chat_service::SendChatOutcome::Delivered
+    ));
+    let classified: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM private_project_followup_turns p JOIN durable_turns t ON t.turn_id = p.turn_id WHERE t.conversation_id = ?1 AND t.client_turn_key = ?2",
+    ).bind(&id).bind(&followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
+    assert_eq!(classified, 1);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let messages = reopened_db.get_messages(&id).await.unwrap();
+            let done = messages.iter().any(|m| matches!(&m.content,
+                phoenix_core::domain::db_schema::MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b, phoenix_core::domain::llm_types::ContentBlock::Text { text } if text == FixtureEdit::Managed.reply()))));
+            let active = reopened_db.workflow_repository().load_active_runtime_turn(
+                &phoenix_workflow::ConversationAuthority(id.clone()),
+            ).await.unwrap();
+            if done && active.is_none() { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("private follow-up did not complete");
+    assert!(
+        !followup_state
+            .runtime
+            .probe_private_followup_tool(&id, Some(u64::MAX))
+            .await
+    );
+    assert!(
+        !followup_state
+            .runtime
+            .probe_private_followup_tool(&id, None)
+            .await
+    );
+    assert_eq!(edit_provider.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("keep")).unwrap(),
+        FixtureEdit::Managed.after()
+    );
+    assert_eq!(
+        std::fs::read_to_string(source.join("keep")).unwrap(),
+        "git-content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sibling.join("keep")).unwrap(),
+        "git-content"
+    );
+    assert_eq!(std::fs::read(shared.join("keep")).unwrap(), shared_before);
+    assert_eq!(
+        std::fs::read(shared.join("qualification-runtime-patch")).unwrap(),
+        shared_sentinel_before
+    );
+    // Keep A's registration resident while B commits but fails to bind. B must
+    // settle under its own worker claim, and a subsequent C must still run.
+    assert_eq!(
+        followup_state
+            .runtime
+            .private_followup_registered_message(&id)
+            .await
+            .as_deref(),
+        Some(followup.message_id.as_str())
+    );
+    let history_after_a =
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
+    let mut unbound_b = followup.clone();
+    unbound_b.message_id = uuid::Uuid::new_v4().to_string();
+    followup_state
+        .runtime
+        .inject_private_followup_binding_failure(&id)
+        .await;
+    sqlx::query("CREATE TRIGGER fail_private_followup_cancel_again BEFORE UPDATE OF terminal_kind ON durable_turns WHEN NEW.terminal_kind IS NOT OLD.terminal_kind BEGIN SELECT RAISE(ABORT, 'injected cancellation persistence failure'); END")
+        .execute(reopened_db.pool()).await.unwrap();
+    assert!(followup_service
+        .send_private_project_followup(unbound_b.clone(), &request, &fixture_authority)
+        .await
+        .is_err());
+    sqlx::query("DROP TRIGGER fail_private_followup_cancel_again")
+        .execute(reopened_db.pool())
+        .await
+        .unwrap();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let terminal: Option<String> = sqlx::query_scalar("SELECT terminal_kind FROM durable_turns WHERE conversation_id=?1 AND client_turn_key=?2")
+                .bind(&id).bind(&unbound_b.message_id).fetch_one(reopened_db.pool()).await.unwrap();
+            if terminal.as_deref() == Some("Cancelled") { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("stale registration blocked unbound settlement");
+    assert_eq!(edit_provider.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
+        history_after_a
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("keep")).unwrap(),
+        FixtureEdit::Managed.after()
+    );
+    let mut next_c = followup.clone();
+    next_c.message_id = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        followup_service
+            .send_private_project_followup(next_c, &request, &fixture_authority)
+            .await
+            .unwrap(),
+        crate::send_chat_service::SendChatOutcome::Delivered
+    ));
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let active = reopened_db
+                .workflow_repository()
+                .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(id.clone()))
+                .await
+                .unwrap();
+            if edit_provider.0.load(std::sync::atomic::Ordering::SeqCst) == 4 && active.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("valid follow-up after unbound settlement did not complete");
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("keep")).unwrap(),
+        "git-content-edited-edited"
+    );
+
+    let history_before_reopen =
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
+    assert!(matches!(
+        followup_service
+            .send_private_project_followup(followup.clone(), &request, &fixture_authority)
+            .await
+            .unwrap(),
+        crate::send_chat_service::SendChatOutcome::AlreadyPersisted
+    ));
+    assert_eq!(
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
+        history_before_reopen
+    );
+    assert!(matches!(
+        followup_service.send(followup.clone()).await.unwrap(),
+        crate::send_chat_service::SendChatOutcome::Rejected {
+            code: "project_private_admission",
+            ..
+        }
+    ));
+    followup_state
+        .runtime
+        .signal_fatal_local_authority("follow-up qualification shutdown");
+    let weak_followup = std::sync::Arc::downgrade(&followup_state.runtime);
+    drop(followup_service);
+    drop(followup_state);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+        while weak_followup.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    reopened_db.pool().close().await;
+    drop(reopened_db);
+    let mut reopened_db =
+        phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        reopened_db = reopened_db
+            .with_qualification_composition_parent(&parent)
+            .unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        reopened_db = reopened_db
+            .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+            .unwrap();
+    }
+    let persisted = reopened_db.get_messages(&id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&persisted).unwrap(),
+        history_before_reopen
+    );
+    let persisted_json = serde_json::to_value(&persisted).unwrap();
+    let persisted_rows = persisted_json.as_array().unwrap();
+    let original_rows = initial_history.as_array().unwrap();
+    assert_eq!(
+        &persisted_rows[..original_rows.len()],
+        original_rows.as_slice()
+    );
+    let tool_use_count = persisted.iter().filter(|m| matches!(&m.content,
+        phoenix_core::domain::db_schema::MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b,
+            phoenix_core::domain::llm_types::ContentBlock::ToolUse { id, name, input }
+            if id == FixtureEdit::Managed.tool_id() && name == "patch" && input["path"] == FixtureEdit::Managed.path())))).count();
+    assert_eq!(tool_use_count, 2);
+    let canonical_followup_id: String = sqlx::query_scalar("SELECT canonical_message_id FROM durable_turns WHERE conversation_id=?1 AND client_turn_key=?2")
+        .bind(&id).bind(&followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
+    let user_count = persisted
+        .iter()
+        .filter(|m| m.message_id == canonical_followup_id)
+        .count();
+    assert_eq!(user_count, 1);
+    let reply_count = persisted.iter().filter(|m| matches!(&m.content,
+        phoenix_core::domain::db_schema::MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b, phoenix_core::domain::llm_types::ContentBlock::Text { text } if text == FixtureEdit::Managed.reply())))).count();
+    assert_eq!(reply_count, 2);
+    let tool_count = persisted
+        .iter()
+        .filter(|m| {
+            matches!(&m.content,
+        phoenix_core::domain::db_schema::MessageContent::Tool(result)
+            if result.tool_use_id == FixtureEdit::Managed.tool_id() && !result.is_error)
+        })
+        .count();
+    assert_eq!(tool_count, 2);
     let reopen_gate = std::sync::Arc::new(QualificationGate::default());
     let reopened_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),
@@ -8367,6 +8852,22 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .lock()
             .unwrap() = None;
     }
+    sqlx::query(
+        "UPDATE product_creation_jobs SET status = 'delivery_failed' WHERE request_id = ?1",
+    )
+    .bind(&request)
+    .execute(reopened_db.pool())
+    .await
+    .unwrap();
+    let followup_service = crate::send_chat_service::SendChatApplicationService::new(
+        reopened_db.clone(),
+        reopened_state.runtime.clone(),
+    );
+    assert!(followup_service
+        .send_private_project_followup(followup.clone(), &request, &fixture_authority)
+        .await
+        .is_err());
+    drop(followup_service);
     drop(reopened_state);
     reopened_db.pool().close().await;
     drop(reopened_db);
@@ -8397,5 +8898,6 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     }
     cold.pool().close().await;
     drop(cold);
-    temp.safe_to_remove = true;
+    temp.safe_to_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
