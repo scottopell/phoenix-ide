@@ -419,9 +419,16 @@ impl SendChatApplicationService {
                     return Err(SendChatServiceError::NotFound(conversation_id));
                 }
                 req.conversation_id = conversation_id.clone();
-                Box::pin(self.send_with_admission_guard(req, None, &mut replay, authority))
-                    .await
-                    .map(|outcome| (conversation_id, outcome, replay))
+                Box::pin(self.send_with_admission_guard(
+                    req,
+                    None,
+                    &mut replay,
+                    authority,
+                    #[cfg(unix)]
+                    None,
+                ))
+                .await
+                .map(|outcome| (conversation_id, outcome, replay))
             }
             SendChatTarget::StableProductConversation(product_conversation_id) => {
                 let _product_admission = self
@@ -453,6 +460,8 @@ impl SendChatApplicationService {
                         None,
                         &mut replay,
                         authority,
+                        #[cfg(unix)]
+                        None,
                     ))
                     .await
                     .map(|outcome| (conversation_id, outcome, replay));
@@ -489,6 +498,8 @@ impl SendChatApplicationService {
                     Some(admission_guard),
                     &mut replay,
                     authority,
+                    #[cfg(unix)]
+                    None,
                 ))
                 .await
                 .map(|outcome| (conversation_id, outcome, replay));
@@ -496,11 +507,51 @@ impl SendChatApplicationService {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn send_private_project_followup(
+        &self,
+        req: SendChatRequest,
+        request_id: &str,
+    ) -> Result<SendChatOutcome, SendChatServiceError> {
+        if req.origin != InputOrigin::UserApi
+            || req.expansion_policy != MessageExpansionPolicy::LiteralText
+        {
+            return Err(SendChatServiceError::Internal(
+                "private Project follow-up requires ordinary user input".into(),
+            ));
+        }
+        let guard = self
+            .runtime
+            .lock_message_acceptance(&req.conversation_id)
+            .await;
+        let private = self
+            .runtime
+            .prepare_private_followup(&req.conversation_id, request_id, &req.message_id)
+            .await
+            .map_err(SendChatServiceError::Internal)?;
+        self.send_with_admission_guard(
+            req,
+            Some(guard),
+            &mut SendChatReplay::New,
+            None,
+            Some(private),
+        )
+        .await
+    }
+
     pub(crate) async fn send(
         &self,
         req: SendChatRequest,
     ) -> Result<SendChatOutcome, SendChatServiceError> {
-        Box::pin(self.send_with_admission_guard(req, None, &mut SendChatReplay::New, None)).await
+        Box::pin(self.send_with_admission_guard(
+            req,
+            None,
+            &mut SendChatReplay::New,
+            None,
+            #[cfg(unix)]
+            None,
+        ))
+        .await
     }
 
     pub(crate) async fn accept_ember_liveness(
@@ -591,7 +642,12 @@ impl SendChatApplicationService {
         admission_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
         replay: &mut SendChatReplay,
         authority: Option<&crate::db::FederationSendAuthority>,
+        #[cfg(unix)] private: Option<crate::runtime::PrivateFollowupAdmission>,
     ) -> Result<SendChatOutcome, SendChatServiceError> {
+        #[cfg(unix)]
+        let is_private = private.is_some();
+        #[cfg(not(unix))]
+        let is_private = false;
         if let phoenix_core::domain::db_schema::InputOrigin::ScheduledReminder { reminder_id } =
             &req.origin
         {
@@ -620,6 +676,18 @@ impl SendChatApplicationService {
             .get_conversation(&req.conversation_id)
             .await
             .map_err(map_conversation_load_error)?;
+        if !is_private
+            && self
+                .db
+                .conversation_has_project_mapping(&conversation.id)
+                .await
+                .map_err(|error| map_db_internal_error(&error))?
+        {
+            return Ok(SendChatOutcome::Rejected {
+                message: "Project workspace requires private admission".into(),
+                code: "project_private_admission",
+            });
+        }
         let named_coordinator =
             if conversation.runtime_role == phoenix_core::work_scope::RuntimeRole::Coordinator {
                 match self
@@ -745,11 +813,12 @@ impl SendChatApplicationService {
             return Ok(outcome);
         }
 
-        if self
-            .db
-            .conversation_has_project_mapping(&conversation.id)
-            .await
-            .map_err(|error| map_db_internal_error(&error))?
+        if !is_private
+            && self
+                .db
+                .conversation_has_project_mapping(&conversation.id)
+                .await
+                .map_err(|error| map_db_internal_error(&error))?
         {
             return Ok(SendChatOutcome::Rejected {
                 message: "Project workspace requires private admission".into(),
@@ -918,6 +987,15 @@ impl SendChatApplicationService {
                 code: "continuation_opening_pending",
             });
         }
+        if is_private
+            && (reserved_opening
+                || should_enqueue_steering(&acceptability)
+                || should_enqueue_steering(&acceptance_acceptability)
+                || !steering_queue.is_empty()
+                || active_direct_turn.is_some())
+        {
+            return Err(SendChatServiceError::Busy);
+        }
         if !reserved_opening
             && (should_enqueue_steering(&acceptability)
                 || should_enqueue_steering(&acceptance_acceptability)
@@ -1028,8 +1106,18 @@ impl SendChatApplicationService {
         };
         let pass = DirectTurnAcceptancePass::new(&self.runtime)?;
         let acceptance_repo = self.db.workflow_repository();
+        #[cfg(unix)]
+        let private_binding = private.as_ref().map(|p| p.binding.clone());
         let authority = authority.cloned();
         let acceptance = tokio::spawn(async move {
+            #[cfg(unix)]
+            if let Some(binding) = private_binding.as_ref() {
+                let result = acceptance_repo
+                    .accept_private_project_followup(&input, binding)
+                    .await;
+                let result = pass.complete(result);
+                return (result, acceptance_guard);
+            }
             let result = match authority.as_ref() {
                 Some(authority) => {
                     acceptance_repo
@@ -1130,6 +1218,18 @@ impl SendChatApplicationService {
             }
             Err(error) => return Err(map_direct_turn_accept_error(error)),
         };
+        #[cfg(unix)]
+        if let Some(private) = private.as_ref() {
+            let TurnOutcome::Created { turn_id, .. } = &step.outcome else {
+                return Err(SendChatServiceError::Internal(
+                    "private Project follow-up is not a new turn".into(),
+                ));
+            };
+            self.runtime
+                .register_private_followup(&conversation.id, private, turn_id.0)
+                .await
+                .map_err(SendChatServiceError::Internal)?;
+        }
         drop(acceptance_guard);
         match step.outcome {
             TurnOutcome::Created { .. } => self.runtime.kick_direct_turn_worker(),

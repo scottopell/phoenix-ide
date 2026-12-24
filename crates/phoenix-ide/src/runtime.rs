@@ -485,6 +485,22 @@ mod conversation_mutex_gate_tests {
     }
 }
 
+#[cfg(unix)]
+pub(crate) struct PrivateFollowupAdmission {
+    request_id: String,
+    message_id: String,
+    handle: ConversationHandle,
+    pub(crate) binding: phoenix_db::workflow::PrivateProjectFollowup,
+}
+
+#[cfg(unix)]
+struct PrivateFollowupDispatch {
+    request_id: String,
+    message_id: String,
+    identity: Arc<()>,
+    turn_id: u64,
+}
+
 type RuntimeMaterializationResult = Result<ConversationHandle, String>;
 
 struct RuntimeMaterializationSlot {
@@ -834,6 +850,8 @@ pub struct RuntimeManager {
     /// materialize concurrently, while callers for one conversation observe the
     /// same typed success or failure.
     runtime_creations: AsyncMutex<HashMap<String, Arc<RuntimeMaterializationSlot>>>,
+    #[cfg(unix)]
+    private_followup_dispatch: AsyncMutex<HashMap<String, PrivateFollowupDispatch>>,
     conversation_admissions: AsyncMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
     subagent_dispatch: ConversationMutexGates,
     #[cfg(test)]
@@ -3048,6 +3066,8 @@ impl RuntimeManager {
             terminals,
             runtimes: RwLock::new(HashMap::new()),
             runtime_creations: AsyncMutex::new(HashMap::new()),
+            #[cfg(unix)]
+            private_followup_dispatch: AsyncMutex::new(HashMap::new()),
             conversation_admissions: AsyncMutex::new(HashMap::new()),
             subagent_dispatch: ConversationMutexGates::default(),
             #[cfg(test)]
@@ -6283,22 +6303,27 @@ impl RuntimeManager {
         {
             return Err("Project admission requires the published member".into());
         }
-        #[cfg(test)]
-        let workspace = if self.db().qualification_is_worker_project(request_id) {
-            self.db()
-                .verify_published_project_workspace_for_qualification(request_id)
-                .await
-        } else {
-            self.db()
-                .verify_published_direct_project_workspace(request_id)
-                .await
-        };
-        #[cfg(not(test))]
-        let workspace = self
-            .db()
-            .verify_published_direct_project_workspace(request_id)
-            .await;
-        let workspace = workspace.map_err(|e| e.to_string())?;
+        let policy: String = sqlx::query_scalar(
+            "SELECT git_policy FROM product_creation_projects WHERE request_id = ?1",
+        )
+        .bind(request_id)
+        .fetch_one(self.db().pool())
+        .await
+        .map_err(|e| e.to_string())?;
+        let workspace = match policy.as_str() {
+            "direct" => {
+                self.db()
+                    .verify_published_direct_project_workspace(request_id)
+                    .await
+            }
+            "managed" => {
+                self.db()
+                    .verify_published_managed_project_workspace(request_id)
+                    .await
+            }
+            _ => return Err("unsupported private Project policy".into()),
+        }
+        .map_err(|e| e.to_string())?;
         let conversation = self
             .db()
             .get_conversation(conversation_id)
@@ -6308,6 +6333,172 @@ impl RuntimeManager {
             return Err("published Project workspace differs from conversation".into());
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn prepare_private_followup(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+    ) -> Result<PrivateFollowupAdmission, String> {
+        self.require_no_private_project_recovery(conversation_id)
+            .await?;
+        if self
+            .db
+            .has_steering_entries(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("private Project follow-up requires an empty steering queue".into());
+        }
+        let binding = self
+            .db
+            .prepare_private_project_followup(conversation_id, request_id, message_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.verify_private_project(conversation_id, request_id)
+            .await?;
+        if self
+            .db
+            .workflow_repository()
+            .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+                conversation_id.to_owned(),
+            ))
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err("private Project follow-up does not recover an active turn".into());
+        }
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let cancellation_guard = cancellation.clone().drop_guard();
+        let handle = self
+            .get_or_create_inner(
+                conversation_id,
+                false,
+                Some(request_id.to_owned()),
+                Some(cancellation),
+            )
+            .await?;
+        let mut handoff = PrivateProjectHandoff(handle.private_project_gate.clone());
+        self.verify_private_project(conversation_id, request_id)
+            .await?;
+        self.require_private_followup_handle(conversation_id, request_id, &handle)
+            .await?;
+        cancellation_guard.disarm();
+        handoff.release()?;
+        Ok(PrivateFollowupAdmission {
+            request_id: request_id.to_owned(),
+            message_id: message_id.to_owned(),
+            handle,
+            binding,
+        })
+    }
+
+    #[cfg(unix)]
+    async fn require_private_followup_handle(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        handle: &ConversationHandle,
+    ) -> Result<(), String> {
+        let runtimes = self.runtimes.read().await;
+        let current = runtimes
+            .get(conversation_id)
+            .ok_or("private Project runtime disappeared")?;
+        if !Arc::ptr_eq(&current.identity, &handle.identity)
+            || current.private_project_request.as_deref() != Some(request_id)
+            || current.state_rx.borrow().phase != ConvState::Idle
+            || current.event_tx.is_closed()
+        {
+            return Err("private Project runtime is not the verified idle runtime".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn register_private_followup(
+        &self,
+        conversation_id: &str,
+        admission: &PrivateFollowupAdmission,
+        turn_id: u64,
+    ) -> Result<(), String> {
+        self.verify_private_project(conversation_id, &admission.request_id)
+            .await?;
+        self.require_private_followup_handle(
+            conversation_id,
+            &admission.request_id,
+            &admission.handle,
+        )
+        .await?;
+        let mut registrations = self.private_followup_dispatch.lock().await;
+        if registrations.contains_key(conversation_id) {
+            return Err("private Project follow-up already registered".into());
+        }
+        registrations.insert(
+            conversation_id.to_owned(),
+            PrivateFollowupDispatch {
+                request_id: admission.request_id.clone(),
+                message_id: admission.message_id.clone(),
+                identity: admission.handle.identity.clone(),
+                turn_id,
+            },
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn dispatch_private_followup(
+        &self,
+        conversation_id: &str,
+        event: &Event,
+    ) -> Option<Result<(), String>> {
+        let mut registrations = self.private_followup_dispatch.lock().await;
+        let registration = registrations.get(conversation_id)?;
+        let result = async {
+            let Event::AuthoritativeUserMessage { authority, payload } = event else {
+                return Err("private Project follow-up requires an authoritative turn".into());
+            };
+            if authority.turn_id.0 != registration.turn_id
+                || payload.message_id() != registration.message_id
+            {
+                return Err("private Project follow-up turn mismatch".into());
+            }
+            self.db
+                .prepare_private_project_followup(
+                    conversation_id,
+                    &registration.request_id,
+                    payload.message_id(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            self.verify_private_project(conversation_id, &registration.request_id)
+                .await?;
+            let runtimes = self.runtimes.read().await;
+            let handle = runtimes
+                .get(conversation_id)
+                .ok_or("private Project runtime disappeared")?;
+            if !Arc::ptr_eq(&handle.identity, &registration.identity)
+                || handle.private_project_request.as_deref()
+                    != Some(registration.request_id.as_str())
+                || handle.state_rx.borrow().phase != ConvState::Idle
+                || handle.event_tx.is_closed()
+            {
+                return Err("private Project runtime changed before dispatch".into());
+            }
+            require_reusable_project_gate(handle.private_project_gate.as_ref())?;
+            handle
+                .event_tx
+                .send(event.clone())
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .await;
+        if result.is_ok() {
+            registrations.remove(conversation_id);
+        }
+        Some(result)
     }
 
     #[cfg(unix)]
@@ -8671,6 +8862,10 @@ impl RuntimeManager {
         request_id: &str,
     ) -> Result<SteeringWakeOutcome, String> {
         let _acceptance_guard = self.lock_message_acceptance(conversation_id).await;
+        self.db()
+            .verify_published_direct_project_workspace(request_id)
+            .await
+            .map_err(|e| e.to_string())?;
         self.verify_private_project(conversation_id, request_id)
             .await?;
         if !self

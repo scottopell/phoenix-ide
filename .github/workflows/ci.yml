@@ -445,6 +445,11 @@ jobs:
       - name: ./dev.py check (rust) ${{ matrix.part }}
         timeout-minutes: 35
         run: ./dev.py check --lanes rust --rust-phase ${{ matrix.phase }} ${{ matrix.partition && format('--rust-partition {0}', matrix.partition) || '' }} --profile-work --profile-work-dir "$RUST_EVIDENCE_DIR/check"
+      - name: Qualify managed Project cold follow-up with the named worker
+        if: ${{ matrix.partition == '1/4' }}
+        timeout-minutes: 10
+        run: |
+          cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E 'test(existing_worker_managed_shared_settlement_replay_and_reopen)' --no-capture
       - name: Qualify Project blueprint and MCP first sign-in in Chromium
         if: ${{ matrix.partition == '1/4' }}
         timeout-minutes: 10

@@ -619,6 +619,49 @@ struct ProductionDirectTurnDispatcher {
 #[async_trait]
 impl DirectTurnDispatcher for ProductionDirectTurnDispatcher {
     async fn dispatch(&self, conversation_id: &str, event: Event) -> Result<(), String> {
+        #[cfg(unix)]
+        let _acceptance_guard = self
+            .addressed
+            .manager
+            .lock_message_acceptance(conversation_id)
+            .await;
+        let Event::AuthoritativeUserMessage { authority, .. } = &event else {
+            return Err("direct-turn dispatch requires an authoritative message".into());
+        };
+        let turn_id = i64::try_from(authority.turn_id.0)
+            .map_err(|_| "direct-turn ID exceeds SQLite range")?;
+        let private: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM private_project_followup_turns WHERE turn_id = ?1)",
+        )
+        .bind(turn_id)
+        .fetch_one(self.addressed.manager.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        #[cfg(not(unix))]
+        if private {
+            return Err("private Project admission is unavailable".into());
+        }
+        #[cfg(unix)]
+        {
+            if private {
+                return self
+                    .addressed
+                    .manager
+                    .dispatch_private_followup(conversation_id, &event)
+                    .await
+                    .unwrap_or_else(|| Err("private Project turn lost its live admission".into()));
+            }
+            if self
+                .addressed
+                .manager
+                .private_followup_dispatch
+                .lock()
+                .await
+                .contains_key(conversation_id)
+            {
+                return Err("private Project turn marker is missing".into());
+            }
+        }
         let handle = self.addressed.resolve(conversation_id).await?;
         if !matches!(
             handle.state_rx.borrow().phase,

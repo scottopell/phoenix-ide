@@ -39,12 +39,23 @@ const DIRECT_TURN_EFFECT_ID: u64 = 1;
 
 enum TurnAdmission<'a> {
     Ordinary,
+    PrivateProject(&'a PrivateProjectFollowup),
     Federated(&'a crate::FederationSendAuthority),
     EmberLiveness {
         candidate: &'a crate::ember_liveness::LivenessCandidate,
         now: phoenix_core::domain::reminder::ReminderTimestampUs,
         remote_enabled: bool,
     },
+}
+
+/// A physically verified, delivered private Project member. Constructed by the
+/// repository; the runtime must also retain and validate the matching idle handle.
+#[derive(Debug, Clone)]
+pub struct PrivateProjectFollowup {
+    request_id: String,
+    conversation_id: String,
+    workspace: String,
+    message_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +334,55 @@ fn authority_event(
     )
 }
 
+async fn require_private_project_followup_tx(
+    connection: &mut sqlx::SqliteConnection,
+    authority: &PrivateProjectFollowup,
+    conversation_id: &str,
+) -> DbResult<()> {
+    let valid: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM conversations c
+         JOIN work_scopes s ON s.id = c.work_scope_id
+         JOIN valid_project_workspace_bindings b ON b.work_scope_id = s.id
+         JOIN product_creation_jobs j ON j.request_id = b.request_id
+         JOIN product_creation_projects p ON p.request_id = j.request_id
+         JOIN steering_acceptance_receipts r ON r.conversation_id = c.id
+          AND r.message_id = j.request_id AND r.request_fingerprint = 'product-create:' || j.request_id
+         WHERE c.id = ?1 AND j.request_id = ?2 AND b.destination = ?3 AND s.cwd = ?3
+          AND j.status = 'published' AND p.git_policy = 'managed'
+          AND j.published_conversation_id = c.id AND c.archived = 0)"
+    ).bind(conversation_id).bind(&authority.request_id).bind(&authority.workspace)
+        .fetch_one(connection).await?;
+    if authority.conversation_id != conversation_id || valid == 0 {
+        return Err(DbError::Serialization(
+            "private Project follow-up binding is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl crate::Database {
+    #[cfg(unix)]
+    pub async fn prepare_private_project_followup(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+    ) -> DbResult<PrivateProjectFollowup> {
+        let workspace = self
+            .verify_published_managed_project_workspace(request_id)
+            .await?;
+        let authority = PrivateProjectFollowup {
+            request_id: request_id.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            workspace,
+            message_id: message_id.to_owned(),
+        };
+        let mut connection = self.pool.acquire().await?;
+        require_private_project_followup_tx(&mut connection, &authority, conversation_id).await?;
+        Ok(authority)
+    }
+}
+
 async fn require_named_direct_input_tx(
     connection: &mut sqlx::SqliteConnection,
     input: &AcceptAuthoritativeTurn,
@@ -434,6 +494,19 @@ impl WorkflowRepository {
         .await
     }
 
+    pub async fn accept_private_project_followup(
+        &self,
+        input: &AcceptAuthoritativeTurn,
+        authority: &PrivateProjectFollowup,
+    ) -> super::LocalAuthorityResult<DbResult<TurnStep>> {
+        self.accept_authoritative_turn_with_admission(
+            input,
+            TransactionCut::None,
+            TurnAdmission::PrivateProject(authority),
+        )
+        .await
+    }
+
     #[cfg(test)]
     async fn accept_authoritative_turn_at_cut(
         &self,
@@ -520,7 +593,9 @@ impl WorkflowRepository {
     ) -> DbResult<TurnStep> {
         let authority = match &admission {
             TurnAdmission::Federated(authority) => Some(*authority),
-            TurnAdmission::Ordinary | TurnAdmission::EmberLiveness { .. } => None,
+            TurnAdmission::Ordinary
+            | TurnAdmission::PrivateProject(_)
+            | TurnAdmission::EmberLiveness { .. } => None,
         };
         if let TurnAdmission::EmberLiveness {
             candidate,
@@ -544,6 +619,17 @@ impl WorkflowRepository {
                 crate::federation_enrollment::FederationSendIdentityJournal::DirectTurn,
             )
             .await?;
+        }
+        if let TurnAdmission::PrivateProject(authority) = &admission {
+            if input.client_key.as_str() != authority.message_id
+                || input.disposition != AcceptedDisposition::Runtime
+            {
+                return Err(DbError::Serialization(
+                    "private Project follow-up turn mismatch".into(),
+                ));
+            }
+            require_private_project_followup_tx(&mut tx.tx, authority, &input.conversation().0)
+                .await?;
         }
         if let Some(existing) = load_by_scoped_key(
             &self.pool,
@@ -580,9 +666,16 @@ impl WorkflowRepository {
             )
             .await?;
         }
-        if !matches!(admission, TurnAdmission::EmberLiveness { .. }) {
-            crate::require_ordinary_project_chat_admission_tx(&mut tx.tx, &input.conversation().0)
+        match admission {
+            TurnAdmission::EmberLiveness { .. } => {}
+            TurnAdmission::PrivateProject(_) => {}
+            _ => {
+                crate::require_ordinary_project_chat_admission_tx(
+                    &mut tx.tx,
+                    &input.conversation().0,
+                )
                 .await?;
+            }
         }
         if let Err(error) =
             require_product_conversation_admission_tx(&mut tx.tx, &input.conversation().0).await
@@ -599,6 +692,13 @@ impl WorkflowRepository {
             ))
         })?;
         let submitted_message_id = prepared_payload.message_id();
+        if let TurnAdmission::PrivateProject(authority) = &admission {
+            if submitted_message_id != authority.message_id {
+                return Err(DbError::Serialization(
+                    "private Project follow-up message mismatch".into(),
+                ));
+            }
+        }
         if matches!(admission, TurnAdmission::EmberLiveness { .. }) {
             if submitted_message_id != input.client_key.as_str()
                 || prepared_payload.submitted.origin
@@ -688,6 +788,12 @@ impl WorkflowRepository {
         .execute(&mut *tx.tx)
         .await
         .map_err(map_constraint)?;
+        if matches!(admission, TurnAdmission::PrivateProject(_)) {
+            sqlx::query("INSERT INTO private_project_followup_turns (turn_id) VALUES (?1)")
+                .bind(to_i64(turn_id.0, "turn_id")?)
+                .execute(&mut *tx.tx)
+                .await?;
+        }
         if input.disposition == AcceptedDisposition::Runtime {
             let execution = phoenix_core::domain::conversation_goal::GoalExecution::parse(
                 to_i64(workflow_id.0, "workflow_id")?,
