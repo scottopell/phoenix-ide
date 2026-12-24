@@ -8119,22 +8119,6 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .execute(reopened_db.pool())
         .await
         .unwrap();
-    sqlx::query(
-        "UPDATE product_creation_jobs SET status = 'delivery_failed' WHERE request_id = ?1",
-    )
-    .bind(&request)
-    .execute(reopened_db.pool())
-    .await
-    .unwrap();
-    assert!(followup_service
-        .send_private_project_followup(followup.clone(), &request)
-        .await
-        .is_err());
-    sqlx::query("UPDATE product_creation_jobs SET status = 'published' WHERE request_id = ?1")
-        .bind(&request)
-        .execute(reopened_db.pool())
-        .await
-        .unwrap();
     let shared_sentinel_before = std::fs::read(shared.join("qualification-runtime-patch")).unwrap();
     let shared_before = std::fs::read(shared.join("keep")).unwrap();
     let displaced_checkout = workspace.join("displaced-checkout");
@@ -8540,6 +8524,22 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .lock()
             .unwrap() = None;
     }
+    sqlx::query(
+        "UPDATE product_creation_jobs SET status = 'delivery_failed' WHERE request_id = ?1",
+    )
+    .bind(&request)
+    .execute(reopened_db.pool())
+    .await
+    .unwrap();
+    let followup_service = crate::send_chat_service::SendChatApplicationService::new(
+        reopened_db.clone(),
+        reopened_state.runtime.clone(),
+    );
+    assert!(followup_service
+        .send_private_project_followup(followup.clone(), &request)
+        .await
+        .is_err());
+    drop(followup_service);
     drop(reopened_state);
     reopened_db.pool().close().await;
     drop(reopened_db);
