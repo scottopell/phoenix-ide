@@ -1715,7 +1715,7 @@ fn gmail_desktop_token_endpoint() -> String {
 }
 
 #[cfg(test)]
-fn gmail_desktop_test_url(endpoint: &str) -> reqwest::Url {
+pub(super) fn gmail_desktop_test_url(endpoint: &str) -> reqwest::Url {
     let url = reqwest::Url::parse(endpoint).expect("valid synthetic Gmail Desktop URL");
     assert!(
         url.scheme() == "http"

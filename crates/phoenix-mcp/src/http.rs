@@ -211,15 +211,6 @@ impl HttpTransport {
         let exact_endpoint_client = exact_endpoint_client.build().map_err(|e| {
             format!("MCP server '{name}': failed to build exact-endpoint HTTP client: {e}")
         })?;
-        #[cfg(test)]
-        let test_url = DESKTOP_TEST_RESOURCE.try_with(Clone::clone).ok();
-        #[cfg(test)]
-        if test_url.is_some()
-            && (url != crate::gmail_desktop::RESOURCE
-                || !matches!(bearer_policy, BearerPolicy::GmailDesktop(_)))
-        {
-            return Err("Desktop test resource requires the canonical Desktop route".to_owned());
-        }
         Ok(Self {
             name: name.to_string(),
             client,
@@ -230,7 +221,7 @@ impl HttpTransport {
             #[cfg(not(test))]
             url: url.to_string(),
             #[cfg(test)]
-            url: test_url.unwrap_or_else(|| url.to_string()),
+            url: synthetic_transport_url(url, bearer_policy)?,
             base_headers,
             session_id: std::sync::Mutex::new(None),
             protocol_version: std::sync::Mutex::new(None),
@@ -1664,6 +1655,22 @@ tokio::task_local! {
 }
 
 #[cfg(test)]
+fn synthetic_transport_url(url: &str, policy: BearerPolicy) -> Result<String, String> {
+    match (policy, DESKTOP_TEST_RESOURCE.try_with(Clone::clone)) {
+        (BearerPolicy::GmailDesktop(_), Ok(endpoint)) => {
+            Ok(crate::oauth::gmail_desktop_test_url(&endpoint).to_string())
+        }
+        (BearerPolicy::GmailDesktop(_), Err(_)) => {
+            Err("Gmail Desktop transport tests must provide a synthetic endpoint".to_owned())
+        }
+        (BearerPolicy::Optional | BearerPolicy::Required, Ok(_)) => {
+            Err("Desktop test resource requires the canonical Desktop route".to_owned())
+        }
+        (BearerPolicy::Optional | BearerPolicy::Required, Err(_)) => Ok(url.to_owned()),
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::OAuthBearer;
@@ -2244,12 +2251,18 @@ pub(crate) mod tests {
             )
         };
         assert!(
-            connect(&server.url).is_err(),
-            "unrelated destinations are rejected"
+            connect(&url).is_err(),
+            "missing synthetic route must not fall back to the provider"
         );
-        let mut transport = connect(&url).unwrap();
-        // Substitute loopback after checking the production constructor's exact destination.
-        transport.url.clone_from(&server.url);
+        let transport = DESKTOP_TEST_RESOURCE
+            .scope(server.url.clone(), async {
+                assert!(
+                    connect(&server.url).is_err(),
+                    "unrelated destinations are rejected"
+                );
+                connect(&url).unwrap()
+            })
+            .await;
         let timeout = Duration::from_secs(5);
         let params = serde_json::json!({});
         let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
