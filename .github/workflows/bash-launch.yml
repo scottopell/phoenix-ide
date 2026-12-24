@@ -120,4 +120,5 @@ jobs:
                 or test(system_prompt::tests::explore_prompt_grounds_external_checkout)
                 or test(api::deployment::tests::managed_worktrees_aggregate_does_not_claim_legacy_path_for_external_placement)
                 or test(api::deployment::tests::pr_context_aggregate_does_not_claim_legacy_path_for_external_placement)
-                or test(runtime::creation_worker::shared_checkout_tests)))'
+                or test(runtime::creation_worker::shared_checkout_tests)
+                or test(existing_worker_managed_shared_settlement_replay_and_reopen)))'

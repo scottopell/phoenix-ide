@@ -227,23 +227,25 @@ impl ExternalCompositionParent {
                 ));
             }
         }
-        if targets.len() != 3 || targets[0] != targets[2] {
+        if targets.len() != 3 || targets[0] == targets[1] || targets[1] == targets[2] {
             return Err(DbError::Serialization(
                 "qualification root shape changed".into(),
             ));
         }
-        for (left, right) in [
-            (&self.path, &targets[0]),
-            (&self.path, &targets[1]),
-            (&targets[0], &targets[1]),
-        ] {
-            if left.starts_with(right)
-                || right.starts_with(left)
-                || relationship(left, right)
-                    .map_err(DbError::Serialization)?
-                    .is_some()
-            {
-                return Err(DbError::Serialization("qualification roots overlap".into()));
+        let paths = [&self.path, &targets[0], &targets[1], &targets[2]];
+        for (i, left) in paths.iter().enumerate() {
+            for (j, right) in paths.iter().enumerate().skip(i + 1) {
+                if i == 1 && j == 3 && left == right {
+                    continue;
+                }
+                if left.starts_with(right)
+                    || right.starts_with(left)
+                    || relationship(left, right)
+                        .map_err(DbError::Serialization)?
+                        .is_some()
+                {
+                    return Err(DbError::Serialization("qualification roots overlap".into()));
+                }
             }
         }
         let fd = open_directory_nofollow(&self.path)?;

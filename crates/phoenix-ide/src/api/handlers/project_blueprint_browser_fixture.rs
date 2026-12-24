@@ -150,7 +150,6 @@ const EDIT_TOOL_ID: &str = "project-qualification-managed-edit";
 #[derive(Clone, Copy)]
 enum FixtureEdit {
     Managed,
-    #[cfg(target_os = "linux")]
     Shared,
 }
 
@@ -159,42 +158,36 @@ impl FixtureEdit {
     fn text(self) -> &'static str {
         match self {
             Self::Managed => EDIT_TEXT,
-            #[cfg(target_os = "linux")]
             Self::Shared => "Edit the shared Project fixture sentinel.",
         }
     }
     fn tool_id(self) -> &'static str {
         match self {
             Self::Managed => EDIT_TOOL_ID,
-            #[cfg(target_os = "linux")]
             Self::Shared => "project-qualification-shared-edit",
         }
     }
     fn path(self) -> &'static str {
         match self {
             Self::Managed => "0-managed/keep",
-            #[cfg(target_os = "linux")]
             Self::Shared => "1-shared/qualification-runtime-patch",
         }
     }
     fn before(self) -> &'static str {
         match self {
             Self::Managed => "git-content",
-            #[cfg(target_os = "linux")]
             Self::Shared => "shared-runtime-patch-before",
         }
     }
     fn after(self) -> &'static str {
         match self {
             Self::Managed => "git-content-edited",
-            #[cfg(target_os = "linux")]
             Self::Shared => "shared-runtime-patch-after",
         }
     }
     fn reply(self) -> &'static str {
         match self {
             Self::Managed => "Managed fixture edit complete.",
-            #[cfg(target_os = "linux")]
             Self::Shared => "Shared fixture edit complete.",
         }
     }
@@ -1749,7 +1742,6 @@ async fn edit_published_member_owned(
     let cwd = std::path::Path::new(&cwd);
     let (link_name, other_name) = match edit {
         FixtureEdit::Managed => ("0-managed", "1-shared"),
-        #[cfg(target_os = "linux")]
         FixtureEdit::Shared => ("1-shared", "0-managed"),
     };
     let link = cwd.join(link_name);
@@ -6855,7 +6847,7 @@ async fn project_blueprint_real_browser() {
     temp.safe_to_remove = true;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
@@ -6916,11 +6908,20 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .status()
         .unwrap()
         .success());
-    let db = phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
-        .await
-        .unwrap()
-        .with_qualification_composition_parent(&parent)
-        .unwrap();
+    let mut db =
+        phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        db = db.with_qualification_composition_parent(&parent).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        db = db
+            .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+            .unwrap();
+    }
     let gate = std::sync::Arc::new(QualificationGate::default());
     gate.release.add_permits(1);
     let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
@@ -6971,6 +6972,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             composition_parent: parent.clone(),
             interrupt_claim: Some(interrupt_tx),
             delivery_wake: Some(wake_tx),
+            home: root.clone(),
         },
     );
     state.runtime.start_creation_worker().await.unwrap();
@@ -6991,6 +6993,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     assert_eq!(reservations.len(), 1);
     assert_eq!(reservations[0].status, "present");
     let checkout = std::path::PathBuf::from(&reservations[0].resource_identity);
+    assert!(checkout.starts_with(root.join("Developer/Phoenix")));
     assert_ne!(
         std::fs::canonicalize(&checkout).unwrap(),
         std::fs::canonicalize(&source).unwrap()
@@ -7027,8 +7030,16 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let job = match job {
+        Ok(job) => job,
+        Err(error) => panic!(
+            "worker publication timed out: {error}; job={:?}; reservations={:?}",
+            db.get_product_creation_job(&request).await,
+            db.get_product_creation_resource_reservations(&request)
+                .await,
+        ),
+    };
     assert!(job.claim_generation > first.claim_generation);
     let id = job.published_conversation_id.unwrap();
     let conversation = db.get_conversation(&id).await.unwrap();
@@ -7146,24 +7157,9 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::fs::read_to_string(sibling.join("keep")).unwrap(),
         "git-content"
     );
-    let history_before_reopen = db.get_messages(&id).await.unwrap();
-    assert!(history_before_reopen.len() >= 4);
-    let reopened = db
-        .verify_published_project_workspace_for_qualification(&request)
-        .await
-        .unwrap();
-    assert_eq!(reopened, conversation.cwd);
-    assert_eq!(
-        serde_json::to_value(db.get_messages(&id).await.unwrap()).unwrap(),
-        serde_json::to_value(history_before_reopen).unwrap()
-    );
-    assert_eq!(
-        db.get_product_creation_resource_reservations(&request)
-            .await
-            .unwrap()[0]
-            .resource_identity,
-        checkout.to_str().unwrap()
-    );
+    let history_before_reopen = serde_json::to_value(db.get_messages(&id).await.unwrap()).unwrap();
+    assert!(history_before_reopen.as_array().unwrap().len() >= 4);
+    let expected_cwd = conversation.cwd.clone();
     state
         .runtime
         .signal_fatal_local_authority("private worker test shutdown");
@@ -7179,5 +7175,79 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
         .lock()
         .unwrap() = None;
+    drop(db);
+    let mut reopened_db =
+        phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        reopened_db = reopened_db
+            .with_qualification_composition_parent(&parent)
+            .unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        reopened_db = reopened_db
+            .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+            .unwrap();
+    }
+    let reopen_gate = std::sync::Arc::new(QualificationGate::default());
+    let reopened_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        reopened_db.clone(),
+        std::sync::Arc::new(ProjectQualificationLlm {
+            gate: Some(reopen_gate.clone()),
+            ..Default::default()
+        }),
+    );
+    let reopened = reopened_db
+        .verify_published_project_workspace_for_qualification(&request)
+        .await
+        .unwrap();
+    assert_eq!(reopened, expected_cwd);
+    assert_eq!(
+        reopened_db.get_conversation(&id).await.unwrap().cwd,
+        expected_cwd
+    );
+    assert_eq!(
+        reopened_db
+            .get_product_creation_resource_reservations(&request)
+            .await
+            .unwrap()[0]
+            .resource_identity,
+        checkout.to_str().unwrap()
+    );
+    let selected = crate::runtime::creation_worker::select_published_project_qualification(
+        &reopened_state.runtime,
+        &request,
+    )
+    .await
+    .unwrap();
+    let (outcome, private) = Box::pin(
+        reopened_state
+            .runtime
+            .wake_published_project_qualification(selected),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::runtime::SteeringWakeOutcome::NothingToDrain
+    ));
+    assert_eq!(
+        private.handle.state_rx.borrow().phase,
+        crate::state_machine::ConvState::Idle
+    );
+    assert_eq!(
+        reopen_gate.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
+        history_before_reopen
+    );
+    private.retire().await.unwrap();
+    drop(reopened_state);
+    drop(reopened_db);
     temp.safe_to_remove = true;
 }
