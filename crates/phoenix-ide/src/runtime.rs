@@ -6336,10 +6336,6 @@ impl RuntimeManager {
     }
 
     #[cfg(unix)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "private follow-up is not publicly activated")
-    )]
     pub(crate) async fn prepare_private_followup(
         self: &Arc<Self>,
         conversation_id: &str,
