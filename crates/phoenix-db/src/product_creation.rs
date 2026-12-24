@@ -77,12 +77,14 @@ pub enum ManagedProjectRoot {
 
 #[cfg(unix)]
 impl ManagedProjectRoot {
+    #[must_use]
     pub fn ordinal(&self) -> i64 {
         match self {
             Self::Checkout { ordinal, .. } | Self::Shared { ordinal, .. } => *ordinal,
         }
     }
 
+    #[must_use]
     pub fn exposure(&self) -> String {
         match self {
             Self::Checkout { ordinal, .. } => format!("{ordinal}-managed"),
@@ -99,10 +101,14 @@ pub struct ManagedProjectPlan {
 
 #[cfg(unix)]
 impl ManagedProjectPlan {
+    #[must_use]
     pub fn roots(&self) -> &[ManagedProjectRoot] {
         &self.roots
     }
 
+    /// # Panics
+    /// Panics if the validated plan does not contain a shared root.
+    #[must_use]
     pub fn shared(&self) -> &ManagedProjectRoot {
         self.roots
             .iter()
