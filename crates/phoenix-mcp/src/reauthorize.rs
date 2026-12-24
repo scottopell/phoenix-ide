@@ -2,8 +2,8 @@ use super::{
     configured_oauth_scopes, matches_required_grant, oauth, prepare_oauth_flow, publish_oauth_flow,
     required_sign_in, supervisor::ReadyReplacement, FlowSnapshot, HttpRouting, McpClientManager,
     McpConnectionBinding, McpOAuthGrantId, McpOAuthRefreshTarget, McpServer, NativeDispatchGuard,
-    NativeGrantAudience, NativeSlotPurpose, OAuthBearer, OAuthTokenWrite, RetainedOAuthRequest,
-    SupervisorState,
+    NativeEligibilityStoreUnavailable, NativeGrantAudience, NativeOAuthGrantCandidate,
+    NativeSlotPurpose, OAuthBearer, OAuthTokenWrite, RetainedOAuthRequest, SupervisorState,
 };
 use crate::oauth::OAuthCallbackError;
 use std::{sync::Arc, time::Duration};
@@ -115,12 +115,16 @@ impl McpClientManager {
         if target.refresh_target.is_none() {
             return Some(id);
         }
-        if !self.ready_attempt_current(name, &nonce, &target).await {
-            target.invalidate();
-            let _ = self
-                .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
-                .await;
-            return None;
+        match self.ready_attempt_current(name, &nonce, &target).await {
+            Ok(true) => {}
+            Ok(false) => {
+                target.invalidate();
+                let _ = self
+                    .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
+                    .await;
+                return None;
+            }
+            Err(NativeEligibilityStoreUnavailable) => return None,
         }
         self.oauth
             .pending
@@ -150,6 +154,7 @@ impl McpClientManager {
             || !self
                 .current_replacement_predecessor(&binding, saved.grant_id, refresh_target.is_some())
                 .await
+                .unwrap_or(false)
             || !allowed_scopes(&scopes, &scopes, configured_oauth_scopes(&binding.config))
         {
             return None;
@@ -336,7 +341,11 @@ impl McpClientManager {
         target: ReadyReauthorization,
     ) -> Result<(McpOAuthGrantId, super::OAuthCompletionConnection), OAuthCallbackError> {
         let binding = &target.binding;
-        if !self.ready_attempt_current(name, nonce, &target).await {
+        if !self
+            .ready_attempt_current(name, nonce, &target)
+            .await
+            .unwrap_or(false)
+        {
             return Err(OAuthCallbackError::Superseded);
         }
         let (response, desktop) = flow.exchange_for_slot(&self.oauth, name, code).await?;
@@ -356,27 +365,7 @@ impl McpClientManager {
             refresh_token: response.refresh_token,
             expires_at: response.expires_at,
         };
-        if !super::http::valid_access_token(&record.access_token)
-            || !allowed_scopes(
-                &record.scopes,
-                &target.scopes,
-                configured_oauth_scopes(&binding.config),
-            )
-            || target.refresh_target.as_ref().is_some_and(|expected| {
-                record.refresh_target.as_ref() != Some(expected)
-                    || record
-                        .refresh_token
-                        .as_deref()
-                        .is_none_or(|token| token.trim().is_empty())
-            })
-            || record.expires_at <= oauth::now_unix()
-            || required_sign_in(&binding.config).is_some_and(|config| {
-                super::oauth_resource_url(&binding.config)
-                    .is_none_or(|url| !matches_required_grant(config, url, &record))
-            })
-        {
-            return Err(OAuthCallbackError::GrantValidation);
-        }
+        target.validate_replacement_record(&record)?;
 
         let replacement = McpOAuthGrantId::generate();
         let candidate = McpServer::connect_with_routing(
@@ -405,9 +394,9 @@ impl McpClientManager {
                         nonce.clone(),
                         target.clone(),
                     );
-                    Box::pin(async move {
-                        Ok(manager.ready_attempt_current(&name, &nonce, &target).await)
-                    })
+                    Box::pin(
+                        async move { manager.ready_attempt_current(&name, &nonce, &target).await },
+                    )
                 }),
             }
         };
@@ -442,39 +431,49 @@ impl McpClientManager {
         name: &str,
         nonce: &str,
         target: &ReadyReauthorization,
-    ) -> bool {
-        let binding = &target.binding;
-        if target.invalidated.is_cancelled()
-            || target
-                .expires_at
-                .is_some_and(|deadline| deadline <= phoenix_time::timer::Instant::now())
-            || self.disabled_servers.read().await.contains(name)
-            || !self
-                .oauth
-                .pending
-                .lock()
-                .unwrap()
-                .get(name)
-                .is_some_and(|flow| {
-                    flow.state_nonce == nonce && flow.ready_reauthorization.is_some()
-                })
-        {
-            return false;
-        }
-        let Some(saved) = self.oauth.store().token(name).await.ok().flatten() else {
-            return false;
+    ) -> Result<bool, NativeEligibilityStoreUnavailable> {
+        let attempt_pending = || {
+            !target.invalidated.is_cancelled()
+                && target
+                    .expires_at
+                    .is_none_or(|deadline| deadline > phoenix_time::timer::Instant::now())
+                && self
+                    .oauth
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .is_some_and(|flow| {
+                        flow.state_nonce == nonce && flow.ready_reauthorization.is_some()
+                    })
         };
-        saved.grant_id == target.predecessor
-            && saved.token.scopes == target.scopes
-            && saved.token.refresh_target == target.refresh_target
-            && saved.token.loopback_registration_id == target.loopback_registration_id
-            && self
-                .current_replacement_predecessor(
-                    binding,
-                    target.predecessor,
-                    target.refresh_target.is_some(),
-                )
-                .await
+        if !attempt_pending() || self.disabled_servers.read().await.contains(name) {
+            return Ok(false);
+        }
+        let Some(saved) = self
+            .oauth
+            .store()
+            .token(name)
+            .await
+            .map_err(|_| NativeEligibilityStoreUnavailable)?
+        else {
+            return Ok(false);
+        };
+        if saved.grant_id != target.predecessor
+            || saved.token.scopes != target.scopes
+            || saved.token.refresh_target != target.refresh_target
+            || saved.token.loopback_registration_id != target.loopback_registration_id
+        {
+            return Ok(false);
+        }
+        let predecessor_current = self
+            .current_replacement_predecessor(
+                &target.binding,
+                target.predecessor,
+                target.refresh_target.is_some(),
+            )
+            .await?;
+        Ok(predecessor_current && attempt_pending())
     }
 
     async fn current_replacement_predecessor(
@@ -482,14 +481,14 @@ impl McpClientManager {
         binding: &McpConnectionBinding,
         id: McpOAuthGrantId,
         refresh_bound: bool,
-    ) -> bool {
+    ) -> Result<bool, NativeEligibilityStoreUnavailable> {
         let name = &binding.server_name;
         let config = &binding.config;
         if super::oauth_config(config).is_none() {
-            return false;
+            return Ok(false);
         }
         let Some(url) = super::oauth_resource_url(config) else {
-            return false;
+            return Ok(false);
         };
         let slots = self.native_slot_access();
         let snapshot = match super::gmail_desktop_mode(config) {
@@ -500,11 +499,10 @@ impl McpClientManager {
                     .store()
                     .ready_replacement_grant(name, &resource, refresh_bound)
                     .await
-                    .ok()
-                    .flatten()
+                    .map_err(|_| NativeEligibilityStoreUnavailable)?
                     != Some(id)
                 {
-                    return false;
+                    return Ok(false);
                 }
                 slots
                     .current_native_snapshot(
@@ -516,32 +514,30 @@ impl McpClientManager {
                     )
                     .await
             }
-            super::GmailDesktopMode::Bound(_) if refresh_bound => {
-                slots
-                    .current_slot(
-                        name,
-                        config,
-                        super::NativeGrantPin {
-                            id,
-                            audience: NativeGrantAudience::OwnerReplacement,
-                        },
-                        binding.handle.incarnation,
-                        binding.epoch,
-                        NativeSlotPurpose::Maintenance,
-                    )
-                    .await
-            }
+            super::GmailDesktopMode::Bound(_) if refresh_bound => slots
+                .current_candidate_checked(
+                    name,
+                    config,
+                    binding.handle.incarnation,
+                    binding.epoch,
+                    NativeSlotPurpose::Maintenance,
+                    NativeGrantAudience::OwnerReplacement,
+                )
+                .await?
+                .and_then(|(candidate, snapshot)| {
+                    (candidate == NativeOAuthGrantCandidate::RefreshBound(id)).then_some(snapshot)
+                }),
             super::GmailDesktopMode::Unavailable | super::GmailDesktopMode::Bound(_) => {
-                return false
+                return Ok(false)
             }
         };
         let Some(SupervisorState::Ready(old)) = snapshot.map(|snapshot| snapshot.state) else {
-            return false;
+            return Ok(false);
         };
         if !refresh_bound {
-            return old.matches_replacement_predecessor(id);
+            return Ok(old.matches_replacement_predecessor(id));
         }
-        usable_replacement_bearer(&old, id).is_some()
+        Ok(usable_replacement_bearer(&old, id).is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -569,7 +565,10 @@ impl McpClientManager {
             let name = name.to_owned();
             let nonce = nonce.to_owned();
             Box::pin(async move {
-                if !manager.ready_attempt_current(&name, &nonce, &target).await
+                if !manager
+                    .ready_attempt_current(&name, &nonce, &target)
+                    .await
+                    .map_err(|_| "ready replacement store unavailable".to_owned())?
                     || record.expires_at <= oauth::now_unix()
                     || desktop.as_ref().is_some_and(|guard| !guard.is_current())
                 {
@@ -735,6 +734,35 @@ impl ReadyReauthorization {
 
     pub(super) fn invalidate(&self) {
         self.invalidated.cancel();
+    }
+
+    fn validate_replacement_record(
+        &self,
+        record: &OAuthTokenWrite,
+    ) -> Result<(), OAuthCallbackError> {
+        let binding = &self.binding;
+        if !super::http::valid_access_token(&record.access_token)
+            || !allowed_scopes(
+                &record.scopes,
+                &self.scopes,
+                configured_oauth_scopes(&binding.config),
+            )
+            || self.refresh_target.as_ref().is_some_and(|expected| {
+                record.refresh_target.as_ref() != Some(expected)
+                    || record
+                        .refresh_token
+                        .as_deref()
+                        .is_none_or(|token| token.trim().is_empty())
+            })
+            || record.expires_at <= oauth::now_unix()
+            || required_sign_in(&binding.config).is_some_and(|config| {
+                super::oauth_resource_url(&binding.config)
+                    .is_none_or(|url| !matches_required_grant(config, url, record))
+            })
+        {
+            return Err(OAuthCallbackError::GrantValidation);
+        }
+        Ok(())
     }
 
     fn same_target(&self, other: &Self) -> bool {

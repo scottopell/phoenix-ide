@@ -1428,6 +1428,11 @@ async fn exercise_ready_desktop_replacement(change: ReplacementEvent, reply: Val
                     status[0].ready_reauthorization_attempt_id,
                     Some(start.attempt_id)
                 );
+                store.fail_next_token_read.store(true, Ordering::SeqCst);
+                let unavailable = manager.status_with_owner_replacement(true).await;
+                assert!(unavailable[0].ready_reauthorization_attempt_id.is_none());
+                let restored = manager.status_with_owner_replacement(true).await;
+                assert_eq!(restored[0].ready_reauthorization_attempt_id, Some(start.attempt_id));
                 std::fs::remove_file(&sidecar).unwrap();
                 let status = manager.status_with_owner_replacement(true).await;
                 assert_eq!(status[0].state, crate::McpConnState::Ready);

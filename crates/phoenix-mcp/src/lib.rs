@@ -2213,7 +2213,7 @@ fn authorization_servers_for_lookup(
     if prm
         .authorization_servers
         .iter()
-        .any(|advertised| advertised == issuer)
+        .any(|advertised| advertised.trim_end_matches('/') == issuer.trim_end_matches('/'))
     {
         Ok(vec![issuer.to_owned()])
     } else {
@@ -8573,7 +8573,7 @@ mod tests {
         let prm = oauth::ProtectedResourceMetadata {
             authorization_servers: vec![
                 "https://actually-first.example".into(),
-                "https://retained.example".into(),
+                "https://retained.example/".into(),
             ],
             scopes_supported: vec!["narrow".into()],
         };

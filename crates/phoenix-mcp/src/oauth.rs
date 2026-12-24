@@ -239,6 +239,8 @@ pub struct MemoryOAuthStore {
     tokens: std::sync::Mutex<HashMap<String, OAuthTokenRecord>>,
     removals: std::sync::Mutex<std::collections::HashSet<String>>,
     #[cfg(test)]
+    pub(crate) fail_next_token_read: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     pub(crate) fail_next_refresh_write: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) before_ready_write_guard: std::sync::Mutex<Option<ReadyWriteProbe>>,
@@ -304,6 +306,13 @@ impl OAuthStore for MemoryOAuthStore {
     }
 
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String> {
+        #[cfg(test)]
+        if self
+            .fail_next_token_read
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("synthetic token read failure".into());
+        }
         Ok(self.tokens.lock().unwrap().get(server_name).cloned())
     }
 
