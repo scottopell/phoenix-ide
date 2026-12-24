@@ -2561,11 +2561,11 @@ fn create_owned_project_checkout(
 ) -> Result<(String, String, String), String> {
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     let _lock = RepositoryMutationLock::acquire_project(source).map_err(|error| error.0)?;
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
     validate_local_project_source(source, pin)?;
-    use std::os::unix::ffi::OsStrExt;
     let parent = destination.parent().ok_or("missing checkout parent")?;
     let name = destination.file_name().ok_or("missing checkout name")?;
     if !matches!(

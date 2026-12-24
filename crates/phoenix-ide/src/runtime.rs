@@ -543,9 +543,8 @@ impl PrivateProjectFixtureAuthority {
         if observed != managed_identity {
             return Err("fixture identity does not match its managed checkout".into());
         }
-        let [std::path::Component::Normal(leaf)] =
-            permitted_leaf.components().collect::<Vec<_>>().as_slice()
-        else {
+        let components = permitted_leaf.components().collect::<Vec<_>>();
+        let [std::path::Component::Normal(leaf)] = components.as_slice() else {
             return Err("fixture leaf must be one ordinary filename".into());
         };
         let permitted_leaf = leaf

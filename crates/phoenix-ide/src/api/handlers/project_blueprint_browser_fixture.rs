@@ -7998,7 +7998,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .status()
         .unwrap()
         .success());
-    let changed = sqlx::query(
+    let changed = phoenix_db::list_write::query(
         "UPDATE product_creation_jobs SET provisioning_stage = 'finalize_attachments', claim_lease_until_unix_micros = 1 WHERE request_id = ?1 AND status = 'claimed'",
     )
     .bind(&request)
@@ -8297,7 +8297,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         )
         .await
         .is_err());
-    sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
+    phoenix_db::list_write::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
         .bind(&id)
         .execute(reopened_db.pool())
         .await
@@ -8306,7 +8306,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .send_private_project_followup(followup.clone(), &request, &fixture_authority)
         .await
         .is_err());
-    sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+    phoenix_db::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
         .bind(&id)
         .execute(reopened_db.pool())
         .await
@@ -8796,8 +8796,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     private.retire().await.unwrap();
     if !multi {
         // Simulate a published capture from before the expected-count migration.
-        let mut legacy = reopened_db.pool().acquire().await.unwrap();
-        sqlx::query("BEGIN").execute(&mut *legacy).await.unwrap();
+        let mut legacy = reopened_db.pool().begin().await.unwrap();
         sqlx::query("DROP TRIGGER project_identity_bound_update")
             .execute(&mut *legacy)
             .await
@@ -8818,8 +8817,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .execute(&mut *legacy).await.unwrap();
         sqlx::query("CREATE TRIGGER project_identity_bound_update BEFORE UPDATE ON product_creation_projects WHEN EXISTS (SELECT 1 FROM work_scopes WHERE project_mapping_request_id = OLD.request_id) BEGIN SELECT RAISE(ABORT, 'published project identity is immutable'); END")
         .execute(&mut *legacy).await.unwrap();
-        sqlx::query("COMMIT").execute(&mut *legacy).await.unwrap();
-        drop(legacy);
+        legacy.commit().await.unwrap();
         assert_eq!(
             reopened_db
                 .verify_published_project_workspace_for_qualification(&request)
@@ -8909,7 +8907,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
                 .await
                 .unwrap());
         } else {
-            sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1")
+            phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1")
                 .bind(&swapped_request).execute(db.pool()).await.unwrap();
         }
         let competing = db
@@ -9000,7 +8998,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
             .lock()
             .unwrap() = None;
     }
-    sqlx::query(
+    phoenix_db::list_write::query(
         "UPDATE product_creation_jobs SET status = 'delivery_failed' WHERE request_id = ?1",
     )
     .bind(&request)
