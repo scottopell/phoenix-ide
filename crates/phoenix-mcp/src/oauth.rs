@@ -87,6 +87,13 @@ impl OAuthTokenRecord {
     }
 }
 
+/// The lifecycle that owns publication of a retained broker exchange.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BrokerRotationSettlement {
+    BrokerHandoff,
+    OrdinaryRefresh,
+}
+
 /// Persistence for OAuth registrations and tokens. The production impl is
 /// backed by `phoenix-db`; tests (and a manager constructed without a
 /// database) use [`MemoryOAuthStore`]. Errors are display strings — OAuth
@@ -137,6 +144,52 @@ pub trait OAuthStore: Send + Sync {
         predecessor: McpOAuthGrantId,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String>;
+    async fn broker_scope_predecessor(
+        &self,
+        _slot: &str,
+        _grant: McpOAuthGrantId,
+    ) -> Result<Option<String>, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
+    async fn refresh_broker_grant(
+        &self,
+        _previous: &OAuthTokenRecord,
+        _previous_scope_text: &str,
+        _registration: &OAuthRegistrationRecord,
+        _token: &OAuthTokenWrite,
+        _settlement: BrokerRotationSettlement,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
+    async fn retire_broker_refresh(
+        &self,
+        _previous: &OAuthTokenRecord,
+        _raw_scopes: &str,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
+    async fn broker_predecessor_current(
+        &self,
+        _current: &OAuthTokenRecord,
+        _raw_scopes: &str,
+        _registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
+    async fn accept_broker_rotation(
+        &self,
+        _current: &OAuthTokenRecord,
+        _registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
+    async fn approved_broker_rotation_current(
+        &self,
+        _current: &OAuthTokenRecord,
+        _registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        Err("Broker renewal is unsupported by this store".into())
+    }
     async fn delete_grant(
         &self,
         server_name: &str,
@@ -588,6 +641,21 @@ pub(crate) fn pinned_oauth_http_client() -> Result<reqwest::Client, String> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "failed to build pinned OAuth HTTP client".into())
+}
+
+pub(super) fn usable_broker_bearer(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+pub(crate) fn broker_oauth_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(OAUTH_HTTP_TIMEOUT)
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| "failed to build broker OAuth HTTP client".into())
 }
 
 async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, OAuthRequestError> {
@@ -1733,6 +1801,25 @@ pub async fn refresh_grant(
     refresh_token: &str,
     resource: &str,
 ) -> Result<TokenResponse, OAuthRequestError> {
+    refresh_grant_with_policy(
+        client,
+        token_endpoint,
+        registration,
+        refresh_token,
+        resource,
+        false,
+    )
+    .await
+}
+
+pub(super) async fn refresh_grant_with_policy(
+    client: &reqwest::Client,
+    token_endpoint: &str,
+    registration: &OAuthRegistrationRecord,
+    refresh_token: &str,
+    resource: &str,
+    broker: bool,
+) -> Result<TokenResponse, OAuthRequestError> {
     let response = send_token_grant(
         client,
         token_endpoint,
@@ -1745,12 +1832,151 @@ pub async fn refresh_grant(
     )
     .await
     .map_err(OAuthRequestError::request)?;
+    if broker && !response.status().is_success() {
+        if response.status() == reqwest::StatusCode::BAD_REQUEST
+            && read_standard_token_error(response).await == Some(StandardTokenError::InvalidGrant)
+        {
+            return Err(OAuthRequestError::Rejected("saved grant rejected".into()));
+        }
+        return Err(OAuthRequestError::Permanent(
+            "saved token endpoint unavailable".into(),
+        ));
+    }
+    if broker {
+        let body = response.bytes().await.map_err(|_| {
+            OAuthRequestError::Rejected("successful broker rotation could not be read".into())
+        })?;
+        return decode_broker_token_grant(&body)
+            .map_err(|detail| OAuthRequestError::Rejected(detail.into()));
+    }
     refresh_token_response(response, TokenResponsePolicy::Ordinary).await
+}
+
+fn decode_broker_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str> {
+    #[derive(serde::Deserialize)]
+    struct BearerMembers {
+        #[serde(rename = "access_token")]
+        _access: Option<serde::de::IgnoredAny>,
+        #[serde(rename = "token_type")]
+        _kind: Option<serde::de::IgnoredAny>,
+        #[serde(rename = "expires_in")]
+        _expiry: Option<serde::de::IgnoredAny>,
+        #[serde(rename = "scope")]
+        _scope: Option<serde::de::IgnoredAny>,
+    }
+    #[derive(serde::Deserialize)]
+    struct RefreshMember {
+        #[serde(rename = "refresh_token")]
+        _refresh: Option<serde::de::IgnoredAny>,
+    }
+    // A 2xx can spend a refresh token even when the returned bearer is unusable.
+    // Decode a uniquely provided rotation independently; ambiguous refresh evidence
+    // retires the predecessor rather than replaying a possibly consumed token.
+    serde_json::from_slice::<RefreshMember>(body)
+        .map_err(|_| "broker rotation credential is ambiguous")?;
+    let doc: Value =
+        serde_json::from_slice(body).map_err(|_| "broker rotation could not be decoded")?;
+    let refresh_token = doc
+        .get("refresh_token")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|token| !token.trim().is_empty())
+                .ok_or("broker rotation credential is invalid")
+                .map(str::to_owned)
+        })
+        .transpose()?;
+    let unique_bearer_members = serde_json::from_slice::<BearerMembers>(body).is_ok();
+    let bearer_fields_valid = doc.get("token_type").is_none_or(|value| {
+        value
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("bearer"))
+    }) && doc
+        .get("expires_in")
+        .is_none_or(|value| value.as_i64().is_some_and(|expiry| expiry > 0));
+    let mut token = match decode_token_grant(body, TokenResponsePolicy::Ordinary) {
+        Ok(token) if bearer_fields_valid => token,
+        Ok(_) | Err(_) => TokenResponse {
+            access_token: String::new(),
+            refresh_token: refresh_token.clone(),
+            expires_at: now_unix(),
+            exact_scope_encoding: false,
+            scopes: None,
+        },
+    };
+    token.exact_scope_encoding &= unique_bearer_members
+        && token.scopes.as_ref().is_none_or(|scopes| {
+            scopes
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == scopes.len()
+        });
+    if !unique_bearer_members {
+        token.access_token.clear();
+    }
+    if refresh_token.is_none()
+        && (!usable_broker_bearer(&token.access_token) || !token.exact_scope_encoding)
+    {
+        return Err("malformed broker rotation has no verified replacement credential");
+    }
+    Ok(token)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_token_scope_evidence_is_unambiguous() {
+        for (raw, exact) in [
+            (r#"{"access_token":"next","refresh_token":"rotated"}"#, true),
+            (
+                r#"{"access_token":"next","refresh_token":"rotated","scope":"read write"}"#,
+                true,
+            ),
+            (
+                r#"{"access_token":"next","refresh_token":"rotated","scope":null}"#,
+                false,
+            ),
+            (
+                r#"{"access_token":"next","refresh_token":"rotated","scope":"read","scope":"write"}"#,
+                false,
+            ),
+            (
+                r#"{"access_token":"next","refresh_token":"rotated","scope":"read read"}"#,
+                false,
+            ),
+        ] {
+            let token = decode_broker_token_grant(raw.as_bytes()).unwrap();
+            assert_eq!(token.exact_scope_encoding, exact);
+            assert_eq!(token.refresh_token.as_deref(), Some("rotated"));
+        }
+    }
+
+    #[test]
+    fn broker_retains_a_certain_rotation_even_without_a_usable_bearer() {
+        for raw in [
+            br#"{"refresh_token":"rotated"}"#.as_slice(),
+            br#"{"access_token":7,"refresh_token":"rotated"}"#,
+            br#"{"access_token":"new","token_type":"DPoP","refresh_token":"rotated"}"#,
+            br#"{"access_token":"new","token_type":null,"refresh_token":"rotated"}"#,
+        ] {
+            let response = decode_broker_token_grant(raw).unwrap();
+            assert!(response.access_token.is_empty());
+            assert!(!response.exact_scope_encoding);
+            assert_eq!(response.refresh_token.as_deref(), Some("rotated"));
+        }
+        for raw in [
+            br#"{"access_token":"new","refresh_token":null}"#.as_slice(),
+            br#"{"access_token":7}"#,
+            br#"{"access_token":"new","scope":null}"#,
+            br#"{"access_token":"new","token_type":"DPoP"}"#,
+            br#"{"refresh_token":"one","refresh_token":"two"}"#,
+        ] {
+            assert!(decode_broker_token_grant(raw).is_err());
+        }
+    }
 
     #[test]
     fn ordinary_token_grants_keep_the_missing_expiry_fallback() {

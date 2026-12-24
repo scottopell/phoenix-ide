@@ -122,6 +122,17 @@ pub(crate) enum ReadyReplacement {
 
 pub(crate) type CommitReady = futures::future::BoxFuture<'static, Result<bool, String>>;
 
+pub(crate) enum BrokerReconciliation {
+    Preserve(crate::BrokerRenewalError),
+    Install {
+        bearer: OAuthBearer,
+        publish: CommitReady,
+    },
+    Retire(crate::BrokerRenewalError),
+}
+
+type CommitBrokerRotation = futures::future::BoxFuture<'static, BrokerReconciliation>;
+
 impl SupervisorHandle {
     pub(crate) fn same_actor(&self, other: &Self) -> bool {
         self.mailbox.same_channel(&other.mailbox)
@@ -160,6 +171,7 @@ impl SupervisorHandle {
                 state,
                 epoch: 0,
                 recovery_from: None,
+                broker_reconciled_epoch: None,
                 next_call_id: 1,
                 stdio_active: false,
                 stdio_queue: VecDeque::new(),
@@ -418,6 +430,27 @@ impl SupervisorHandle {
         receive
             .await
             .unwrap_or_else(|_| RecoveryClaim::Unavailable(stopped()))
+    }
+
+    pub(crate) async fn reconcile_broker_rotation(
+        &self,
+        epoch: u64,
+        grant: crate::McpOAuthGrantId,
+        commit: CommitBrokerRotation,
+    ) -> Result<u64, crate::BrokerRenewalError> {
+        let (reply, receive) = oneshot::channel();
+        self.mailbox
+            .send(Command::ReconcileBrokerRotation {
+                epoch,
+                grant,
+                commit,
+                reply,
+            })
+            .await
+            .map_err(|_| crate::BrokerRenewalError::Unavailable)?;
+        receive
+            .await
+            .map_err(|_| crate::BrokerRenewalError::Unavailable)?
     }
 
     pub(crate) async fn finish_oauth_recovery(
@@ -873,6 +906,12 @@ enum Command {
         kind: RecoveryKind,
         reply: oneshot::Sender<RecoveryClaim>,
     },
+    ReconcileBrokerRotation {
+        epoch: u64,
+        grant: crate::McpOAuthGrantId,
+        commit: CommitBrokerRotation,
+        reply: oneshot::Sender<Result<u64, crate::BrokerRenewalError>>,
+    },
     FinishOAuthRecovery {
         epoch: u64,
         bearer: OAuthBearer,
@@ -946,6 +985,7 @@ struct Actor {
     state: SupervisorState,
     epoch: u64,
     recovery_from: Option<u64>,
+    broker_reconciled_epoch: Option<u64>,
     next_call_id: u64,
     stdio_active: bool,
     stdio_queue: VecDeque<QueuedCall>,
@@ -1368,7 +1408,14 @@ impl Actor {
             } => {
                 self.active_calls.remove(&call_id);
                 let is_stdio = !context.is_http();
-                let _ = reply.send(Ok(context.outcome(epoch, result)));
+                let mut outcome = context.outcome(epoch, result);
+                if self
+                    .broker_reconciled_epoch
+                    .is_some_and(|fence| epoch < fence)
+                {
+                    outcome.recovery = CallRecovery::None;
+                }
+                let _ = reply.send(Ok(outcome));
                 if is_stdio {
                     self.stdio_active = false;
                     self.start_next_stdio_call();
@@ -1486,6 +1533,15 @@ impl Actor {
                 kind,
                 reply,
             } => {
+                if self
+                    .broker_reconciled_epoch
+                    .is_some_and(|fence| observed_epoch < fence)
+                {
+                    let _ = reply.send(RecoveryClaim::Unavailable(
+                        "MCP credential changed during the request".into(),
+                    ));
+                    return;
+                }
                 if matches!(kind, RecoveryKind::OAuth)
                     && matches!(self.state, SupervisorState::Failed)
                     && self.recovery_from == Some(observed_epoch)
@@ -1590,6 +1646,14 @@ impl Actor {
                 } else {
                     let _ = reply.send(RecoveryClaim::Unavailable(self.not_ready_message()));
                 }
+            }
+            Command::ReconcileBrokerRotation {
+                epoch,
+                grant,
+                commit,
+                reply,
+            } => {
+                let _ = reply.send(self.reconcile_broker_rotation(epoch, grant, commit).await);
             }
             Command::FinishOAuthRecovery {
                 epoch,
@@ -1884,6 +1948,66 @@ impl Actor {
         self.publish_snapshot(Some(error), None);
     }
 
+    async fn reconcile_broker_rotation(
+        &mut self,
+        epoch: u64,
+        grant: crate::McpOAuthGrantId,
+        commit: CommitBrokerRotation,
+    ) -> Result<u64, crate::BrokerRenewalError> {
+        use crate::BrokerRenewalError::Unavailable;
+        let SupervisorState::Ready(server) = &self.state else {
+            return Err(Unavailable);
+        };
+        if self.epoch != epoch || server.installed_grant() != Some(grant) || !server.is_alive() {
+            return Err(Unavailable);
+        }
+        let server = Arc::clone(server);
+        if let Some(current) = &mut *server.oauth_bearer.write().unwrap() {
+            current.suspended = true;
+        }
+        let result = commit.await;
+        if let BrokerReconciliation::Preserve(error) = result {
+            if let Some(current) = &mut *server.oauth_bearer.write().unwrap() {
+                current.suspended = false;
+            }
+            return Err(error);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.broker_reconciled_epoch = Some(self.epoch);
+        self.recovery_from = None;
+        let error = match result {
+            BrokerReconciliation::Install {
+                mut bearer,
+                publish,
+            } if server.is_alive() && bearer.grant_id == grant => {
+                bearer.generation = self.epoch;
+                bearer.suspended = true;
+                *server.oauth_bearer.write().unwrap() = Some(bearer);
+                if matches!(publish.await, Ok(true)) {
+                    if let Some(installed) = &mut *server.oauth_bearer.write().unwrap() {
+                        installed.suspended = false;
+                    }
+                    self.publish_snapshot(None, None);
+                    return Ok(self.epoch);
+                }
+                Unavailable
+            }
+            BrokerReconciliation::Install { .. } => Unavailable,
+            BrokerReconciliation::Retire(error) => error,
+            BrokerReconciliation::Preserve(_) => unreachable!(),
+        };
+        self.state = SupervisorState::Failed;
+        self.publish_snapshot(Some("MCP OAuth credential must be reloaded".into()), None);
+        for cancellation in self.active_calls.drain().map(|(_, value)| value) {
+            cancellation.cancel();
+        }
+        if server.transport.shutdown_pinned().await.is_err() {
+            self.teardown_retry
+                .push(RetainedTransport::PinnedRecovery(server));
+        }
+        Err(error)
+    }
+
     async fn stop_server(&mut self) -> Result<(), String> {
         if let SupervisorState::Ready(server) =
             std::mem::replace(&mut self.state, SupervisorState::Removed)
@@ -2032,7 +2156,7 @@ mod epoch_tests {
                 tools: crate::SharedToolCatalog::default(),
                 config: stdio_config(),
                 tools_changed: Arc::new(AtomicBool::new(false)),
-                session_reset: Arc::new(tokio::sync::Notify::new()),
+                session_reset: Arc::new(crate::SessionReset::default()),
                 pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
                 oauth_bearer: SharedBearer::default(),
             },
@@ -2090,7 +2214,7 @@ mod epoch_tests {
                 tools: crate::SharedToolCatalog::default(),
                 config,
                 tools_changed: Arc::new(AtomicBool::new(false)),
-                session_reset: Arc::new(tokio::sync::Notify::new()),
+                session_reset: Arc::new(crate::SessionReset::default()),
                 pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
                 oauth_bearer: SharedBearer::default(),
             },
@@ -2114,6 +2238,76 @@ mod epoch_tests {
             args: Vec::new(),
             env: HashMap::new(),
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
+        }
+    }
+
+    #[tokio::test]
+    async fn broker_rotation_fences_queued_old_recovery_and_declines_an_invalid_install() {
+        for valid in [true, false] {
+            let (mut server, _, _) = server(http_config());
+            let old = OAuthBearer::for_test("synthetic-old");
+            let grant = old.grant_id;
+            server.oauth_bearer = Arc::new(std::sync::RwLock::new(Some(old.clone())));
+            let installed = Arc::clone(&server.oauth_bearer);
+            let actor = SupervisorHandle::connected(server);
+            let epoch = actor.snapshot().epoch;
+            let (entered, enter) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            let task = tokio::spawn({
+                let actor = actor.clone();
+                async move {
+                    actor
+                        .reconcile_broker_rotation(
+                            epoch,
+                            grant,
+                            Box::pin(async move {
+                                entered.send(()).unwrap();
+                                released.await.unwrap();
+                                let mut next = OAuthBearer::for_test("synthetic-new");
+                                if valid {
+                                    next.grant_id = grant;
+                                }
+                                BrokerReconciliation::Install {
+                                    bearer: next,
+                                    publish: Box::pin(async { Ok(true) }),
+                                }
+                            }),
+                        )
+                        .await
+                }
+            });
+            enter.await.unwrap();
+            assert!(installed.read().unwrap().as_ref().unwrap().suspended);
+            let mut old_claim = Box::pin(actor.claim_oauth_recovery(epoch));
+            assert!(futures::poll!(old_claim.as_mut()).is_pending());
+            release.send(()).unwrap();
+            let result = task.await.unwrap();
+            assert!(matches!(old_claim.await, RecoveryClaim::Unavailable(_)));
+            assert!(matches!(
+                actor
+                    .call_bound(
+                        http_config(),
+                        DispatchEpoch::Exact(epoch),
+                        "old pinned call".into(),
+                        serde_json::json!({}),
+                        CancellationToken::new(),
+                        None
+                    )
+                    .await,
+                Err(McpOneShotError::NotDispatched(_))
+            ));
+            if valid {
+                assert_ne!(result.unwrap(), epoch);
+                assert!(actor.snapshot().is_ready());
+                let installed = installed.read().unwrap();
+                let current = installed.as_ref().unwrap();
+                assert_eq!(current.access_token, "synthetic-new");
+                assert!(!current.suspended);
+            } else {
+                assert_eq!(result, Err(crate::BrokerRenewalError::Unavailable));
+                assert!(matches!(actor.snapshot().state, SupervisorState::Failed));
+                assert!(installed.read().unwrap().as_ref().unwrap().suspended);
+            }
         }
     }
 

@@ -9,17 +9,91 @@ use crate::db::{
     McpOAuthTokenWrite, NativeOAuthGrantCandidate,
 };
 use crate::tools::mcp::oauth::{
-    LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
+    BrokerRotationSettlement, LoopbackRegistration, OAuthRegistrationRecord, OAuthStore,
+    OAuthTokenRecord, OAuthTokenWrite,
 };
 use async_trait::async_trait;
 
+#[cfg(test)]
+type RotationSavedGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 pub struct DbOAuthStore {
     db: Database,
+    #[cfg(test)]
+    broker_save_gate: std::sync::Mutex<Option<RotationSavedGate>>,
+    #[cfg(test)]
+    broker_accept_gate: std::sync::Mutex<Option<RotationSavedGate>>,
+    #[cfg(test)]
+    broker_proof_gate: std::sync::Mutex<Option<RotationSavedGate>>,
 }
 
 impl DbOAuthStore {
     pub fn new(db: Database) -> Self {
-        Self { db }
+        Self {
+            db,
+            #[cfg(test)]
+            broker_save_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            broker_accept_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            broker_proof_gate: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_broker_save(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate(&self.broker_save_gate)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_broker_acceptance(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate(&self.broker_accept_gate)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_broker_predecessor_proof(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate(&self.broker_proof_gate)
+    }
+
+    #[cfg(test)]
+    fn arm_gate(
+        gate: &std::sync::Mutex<Option<RotationSavedGate>>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (ready, event) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        assert!(gate.lock().unwrap().replace((ready, wait)).is_none());
+        (event, resume)
+    }
+
+    #[cfg(test)]
+    async fn pause_at_gate(gate: &std::sync::Mutex<Option<RotationSavedGate>>) {
+        let gate = gate.lock().unwrap().take();
+        if let Some((arrived, resume)) = gate {
+            if arrived.send(()).is_ok() {
+                let _ = resume.await;
+            }
+        }
     }
 }
 
@@ -212,6 +286,114 @@ impl OAuthStore for DbOAuthStore {
             .refresh_mcp_oauth_token(predecessor, &token_write(record))
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn broker_scope_predecessor(
+        &self,
+        slot: &str,
+        grant: McpOAuthGrantId,
+    ) -> Result<Option<String>, String> {
+        self.db
+            .mcp_broker_scope_predecessor(slot, grant)
+            .await
+            .map_err(|_| "broker predecessor could not be read".into())
+    }
+
+    async fn refresh_broker_grant(
+        &self,
+        previous: &OAuthTokenRecord,
+        previous_scope_text: &str,
+        registration: &OAuthRegistrationRecord,
+        token: &OAuthTokenWrite,
+        settlement: BrokerRotationSettlement,
+    ) -> Result<bool, String> {
+        let staged = self
+            .db
+            .settle_mcp_broker_rotation(
+                previous.grant_id,
+                &token_write(&previous.token),
+                previous_scope_text,
+                &registration_row(registration),
+                &token_write(token),
+                settlement == BrokerRotationSettlement::BrokerHandoff,
+            )
+            .await
+            .map_err(|_| "broker renewal could not be saved".to_owned())?;
+        #[cfg(test)]
+        if staged && settlement == BrokerRotationSettlement::BrokerHandoff {
+            Self::pause_at_gate(&self.broker_save_gate).await;
+        }
+        Ok(staged)
+    }
+
+    async fn retire_broker_refresh(
+        &self,
+        previous: &OAuthTokenRecord,
+        raw_scopes: &str,
+    ) -> Result<bool, String> {
+        self.db
+            .retire_mcp_broker_refresh(previous.grant_id, &token_write(&previous.token), raw_scopes)
+            .await
+            .map_err(|_| "broker refresh credential could not be retired".into())
+    }
+
+    async fn broker_predecessor_current(
+        &self,
+        current: &OAuthTokenRecord,
+        raw_scopes: &str,
+        registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        let current = self
+            .db
+            .mcp_broker_predecessor_current(
+                current.grant_id,
+                &token_write(&current.token),
+                raw_scopes,
+                &registration_row(registration),
+            )
+            .await
+            .map_err(|_| "broker predecessor could not be verified".to_owned())?;
+        #[cfg(test)]
+        if current {
+            Self::pause_at_gate(&self.broker_proof_gate).await;
+        }
+        Ok(current)
+    }
+
+    async fn accept_broker_rotation(
+        &self,
+        current: &OAuthTokenRecord,
+        registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        let accepted = self
+            .db
+            .accept_mcp_broker_rotation(
+                current.grant_id,
+                &token_write(&current.token),
+                &registration_row(registration),
+            )
+            .await
+            .map_err(|_| "broker rotation could not be accepted".to_owned())?;
+        #[cfg(test)]
+        if accepted {
+            Self::pause_at_gate(&self.broker_accept_gate).await;
+        }
+        Ok(accepted)
+    }
+
+    async fn approved_broker_rotation_current(
+        &self,
+        current: &OAuthTokenRecord,
+        registration: &OAuthRegistrationRecord,
+    ) -> Result<bool, String> {
+        self.db
+            .approved_mcp_broker_rotation_current(
+                current.grant_id,
+                &token_write(&current.token),
+                &registration_row(registration),
+            )
+            .await
+            .map_err(|_| "approved broker rotation could not be verified".into())
     }
 
     async fn delete_grant(

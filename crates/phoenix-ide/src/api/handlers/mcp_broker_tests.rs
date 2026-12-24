@@ -165,6 +165,15 @@ async fn broker_grant_inspection_is_exact_local_owner_status_not_consumer_author
     let plain = body(request(&app, "/api/mcp/status", Some(OWNER), None, None).await).await;
     assert!(plain.is_array());
     assert!(!plain.to_string().contains(&grant.to_string()));
+    sqlx::query("UPDATE mcp_oauth_tokens SET broker_rotation_state = 1 WHERE server_name = ?")
+        .bind("fixture-slot")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        broker_projection(&app).await,
+        json!({"status":"not_eligible", "reason":"rotation_pending"})
+    );
     db.disable_mcp_server("fixture-slot").await.unwrap();
     assert_eq!(
         broker_projection(&app).await,

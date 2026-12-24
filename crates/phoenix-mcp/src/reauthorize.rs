@@ -463,8 +463,8 @@ impl McpClientManager {
         drop(enabled);
         drop(serial);
         match outcome {
-            Ok(ReadyReplacement::Published(epoch)) => {
-                self.observe_session_reset(name.to_owned(), &handle, epoch, reset, None);
+            Ok(ReadyReplacement::Published(_epoch)) => {
+                self.observe_session_reset(name.to_owned(), &handle, reset, None);
                 Ok(())
             }
             Ok(ReadyReplacement::Refused(candidate)) => {
