@@ -2313,6 +2313,7 @@ fn owned_checkout_substitution_does_not_write_foreign_directory() {
 
 #[cfg(all(test, unix))]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_isolation() {
     use std::io::Write as _;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -2780,6 +2781,10 @@ async fn stage_parent_first_project(
             .map_err(|error| error.to_string())?;
         let owner = format!("project:{request}:0");
         let effect = format!("project-effect:{request}:0");
+        let expected_parent = db
+            .parent_first_directory_identity(request, &claimed.claim)
+            .await
+            .map_err(|e| e.to_string())?;
         if !db
             .admit_project_creation_effect(request, 0, &claimed.claim, &effect)
             .await
@@ -2791,10 +2796,6 @@ async fn stage_parent_first_project(
         let destination = PathBuf::from(&checkout);
         let pin = oid.clone();
         let token = owner.clone();
-        let expected_parent = db
-            .parent_first_directory_identity(request, &claimed.claim)
-            .await
-            .map_err(|e| e.to_string())?;
         let evidence = tokio::task::spawn_blocking(move || {
             create_owned_project_checkout(
                 &source,
