@@ -67,10 +67,11 @@ impl Drop for Temp<'_> {
 pub(super) fn run(
     root: &Path,
     identity: &str,
+    permitted_path: &str,
     input: &PatchInput,
     planner: &Mutex<PatchPlanner>,
 ) -> ToolOutput {
-    match apply(root, identity, input, planner) {
+    match apply(root, identity, permitted_path, input, planner) {
         Ok(diff) => {
             let diff_block = format!("<diff>\n{}</diff>", bounded_diff(&diff));
             let text = phoenix_core::domain::db_schema::PreviewedText::from_parts(
@@ -93,6 +94,7 @@ use super::Operation;
 fn apply(
     root: &Path,
     identity: &str,
+    permitted_path: &str,
     input: &PatchInput,
     planner: &Mutex<PatchPlanner>,
 ) -> Result<String, String> {
@@ -111,7 +113,12 @@ fn apply(
         return Err("clipboard operations are unavailable for private Project patches".into());
     }
     let parts: Vec<_> = input.path.split('/').collect();
-    if parts.as_slice() != ["0-managed", "keep"] {
+    if input.path != permitted_path
+        || parts.len() < 2
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
         return Err("only existing managed files with safe relative paths are allowed".into());
     }
     let mut dir = OpenOptions::new()
@@ -236,6 +243,15 @@ fn apply(
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, MetadataExt};
+
+    fn apply(
+        root: &Path,
+        identity: &str,
+        input: &PatchInput,
+        planner: &Mutex<PatchPlanner>,
+    ) -> Result<String, String> {
+        super::apply(root, identity, "0-managed/keep", input, planner)
+    }
 
     fn input(path: &str) -> PatchInput {
         serde_json::from_value(serde_json::json!({

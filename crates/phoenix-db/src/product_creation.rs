@@ -60,6 +60,57 @@ fn unix_micros_to_datetime(value: i64) -> Result<DateTime<Utc>, sqlx::Error> {
     })
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+pub enum ManagedProjectRoot {
+    Checkout {
+        ordinal: i64,
+        source: std::path::PathBuf,
+        identity: crate::project_root_observation::CheckoutIdentity,
+    },
+    Shared {
+        ordinal: i64,
+        source: std::path::PathBuf,
+        identity: String,
+    },
+}
+
+#[cfg(unix)]
+impl ManagedProjectRoot {
+    pub fn ordinal(&self) -> i64 {
+        match self {
+            Self::Checkout { ordinal, .. } | Self::Shared { ordinal, .. } => *ordinal,
+        }
+    }
+
+    pub fn exposure(&self) -> String {
+        match self {
+            Self::Checkout { ordinal, .. } => format!("{ordinal}-managed"),
+            Self::Shared { ordinal, .. } => format!("{ordinal}-shared"),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ManagedProjectPlan {
+    roots: Vec<ManagedProjectRoot>,
+}
+
+#[cfg(unix)]
+impl ManagedProjectPlan {
+    pub fn roots(&self) -> &[ManagedProjectRoot] {
+        &self.roots
+    }
+
+    pub fn shared(&self) -> &ManagedProjectRoot {
+        self.roots
+            .iter()
+            .find(|root| matches!(root, ManagedProjectRoot::Shared { .. }))
+            .expect("validated managed plan has one shared root")
+    }
+}
+
 pub struct ProductCreationAdmittedCleanupEvidence {
     pub source: Option<(String, crate::project_root_observation::CheckoutIdentity)>,
     pub target: Option<crate::project_root_observation::CheckoutIdentity>,

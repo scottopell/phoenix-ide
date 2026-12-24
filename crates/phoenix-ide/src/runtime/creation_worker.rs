@@ -2565,7 +2565,16 @@ fn create_owned_project_checkout(
     let _lock = RepositoryMutationLock::acquire_project(source).map_err(|error| error.0)?;
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
     validate_local_project_source(source, pin)?;
+    use std::os::unix::ffi::OsStrExt;
     let parent = destination.parent().ok_or("missing checkout parent")?;
+    let name = destination.file_name().ok_or("missing checkout name")?;
+    if !matches!(
+        Path::new(name).components().collect::<Vec<_>>().as_slice(),
+        [std::path::Component::Normal(_)]
+    ) {
+        return Err("invalid checkout name".into());
+    }
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| "invalid checkout name")?;
     let parent_fd = std::fs::File::open(parent).map_err(|e| e.to_string())?;
     let parent_identity = parent_fd.metadata().map_err(|e| e.to_string())?;
     if format!("{}:{}", parent_identity.dev(), parent_identity.ino()) != expected_parent {
@@ -2583,7 +2592,7 @@ fn create_owned_project_checkout(
     };
     verify_parent()?;
     authorize("checkout-directory")?;
-    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c"0-managed".as_ptr(), 0o700) } != 0 {
+    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
         return Err(format!(
             "cannot exclusively create checkout: {}",
             std::io::Error::last_os_error()
@@ -2592,7 +2601,7 @@ fn create_owned_project_checkout(
     let raw = unsafe {
         libc::openat(
             parent_fd.as_raw_fd(),
-            c"0-managed".as_ptr(),
+            name.as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
@@ -2785,17 +2794,29 @@ async fn stage_parent_first_project(
         .get_product_creation_resource_reservations(request)
         .await
         .map_err(|error| error.to_string())?;
-    if !reservations
-        .iter()
-        .any(|reservation| reservation.status == "present")
-    {
+    let plan = db
+        .managed_project_plan(request)
+        .await
+        .map_err(|error| error.to_string())?;
+    for root in plan.roots() {
+        let phoenix_db::ManagedProjectRoot::Checkout { ordinal, .. } = root else {
+            continue;
+        };
+        let ordinal = *ordinal;
+        let reservation_id = format!("{request}:project-root:{ordinal}");
+        if reservations
+            .iter()
+            .any(|reservation| reservation.id == reservation_id && reservation.status == "present")
+        {
+            continue;
+        }
         let persisted_pin = db
-            .project_root_start(request, 0, &claimed.claim, None)
+            .project_root_start(request, ordinal, &claimed.claim, None)
             .await
             .map_err(|error| error.to_string())?
             .map(|start| start.0);
         let (source, identity) = db
-            .claimed_project_git_root(request, 0, &claimed.claim)
+            .claimed_project_git_root(request, ordinal, &claimed.claim)
             .await
             .map_err(|error| error.to_string())?;
         tokio::task::spawn_blocking(move || {
@@ -2823,31 +2844,55 @@ async fn stage_parent_first_project(
     {
         return Err("workspace authority changed".into());
     }
+    for root in plan.roots() {
+        let phoenix_db::ManagedProjectRoot::Checkout { ordinal, .. } = root else {
+            continue;
+        };
+        let reservation_id = format!("{request}:project-root:{ordinal}");
+        if reservations
+            .iter()
+            .any(|reservation| reservation.id == reservation_id && reservation.status == "present")
+        {
+            continue;
+        }
+        let destination = workspace.join(root.exposure());
+        prepare_project_root_start_at(db, claimed, *ordinal, Some(&destination)).await?;
+    }
     let ProjectStageHooks {
         before_git,
         mut before_effect,
         after_settle,
         ..
     } = hooks;
-    let managed_destination = workspace.join("0-managed");
-    if !reservations
-        .iter()
-        .any(|reservation| reservation.status == "present")
-    {
+    let mut before_git = Some(before_git);
+    let mut after_settle = Some(after_settle);
+    for root in plan.roots() {
+        let phoenix_db::ManagedProjectRoot::Checkout { ordinal, .. } = root else {
+            continue;
+        };
+        let ordinal = *ordinal;
+        let reservation_id = format!("{request}:project-root:{ordinal}");
+        if reservations
+            .iter()
+            .any(|reservation| reservation.id == reservation_id && reservation.status == "present")
+        {
+            continue;
+        }
+        let managed_destination = workspace.join(root.exposure());
         let (oid, _, checkout) =
-            prepare_project_root_start_at(db, claimed, 0, Some(&managed_destination)).await?;
+            prepare_project_root_start_at(db, claimed, ordinal, Some(&managed_destination)).await?;
         let (repository, expected) = db
-            .claimed_project_git_root(request, 0, &claimed.claim)
+            .claimed_project_git_root(request, ordinal, &claimed.claim)
             .await
             .map_err(|error| error.to_string())?;
-        let owner = format!("project:{request}:0");
-        let effect = format!("project-effect:{request}:0");
+        let owner = format!("project:{request}:{ordinal}");
+        let effect = format!("project-effect:{request}:{ordinal}");
         let expected_parent = db
             .parent_first_directory_identity(request, &claimed.claim)
             .await
             .map_err(|e| e.to_string())?;
         if !db
-            .admit_project_creation_effect(request, 0, &claimed.claim, &effect)
+            .admit_project_creation_effect(request, ordinal, &claimed.claim, &effect)
             .await
             .map_err(|error| error.to_string())?
         {
@@ -2862,8 +2907,9 @@ async fn stage_parent_first_project(
         let fence_claim = claimed.claim.clone();
         let fence_effect = effect.clone();
         let runtime = tokio::runtime::Handle::current();
-        let evidence = tokio::task::spawn_blocking(move || {
-            create_owned_project_checkout(
+        let before_git = before_git.take().unwrap_or_else(|| Box::new(|_| {}));
+        let (evidence, returned_hook) = tokio::task::spawn_blocking(move || {
+            let evidence = create_owned_project_checkout(
                 &source,
                 &destination,
                 &pin,
@@ -2876,7 +2922,7 @@ async fn stage_parent_first_project(
                     let live = runtime
                         .block_on(fence_db.project_creation_effect_is_live(
                             &fence_request,
-                            0,
+                            ordinal,
                             &fence_claim,
                             &fence_effect,
                         ))
@@ -2887,10 +2933,12 @@ async fn stage_parent_first_project(
                         Err(format!("Project checkout authority lost before {phase}"))
                     }
                 },
-            )
+            )?;
+            Ok::<_, String>((evidence, before_effect))
         })
         .await
         .map_err(|error| error.to_string())??;
+        before_effect = returned_hook;
         let physical = phoenix_db::ProjectCreationPhysicalEvidence {
             ownership_token: &owner,
             exact_checkout_oid: &oid,
@@ -2899,13 +2947,13 @@ async fn stage_parent_first_project(
             common_identity: &evidence.2,
         };
         if !db
-            .settle_project_creation_effect(request, 0, &claimed.claim, &effect, &physical)
+            .settle_project_creation_effect(request, ordinal, &claimed.claim, &effect, &physical)
             .await
             .map_err(|error| error.to_string())?
         {
             return Err("Project checkout settlement lost".into());
         }
-        if after_settle() {
+        if after_settle.take().is_some_and(|hook| hook()) {
             return Ok(());
         }
     }

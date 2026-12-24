@@ -198,6 +198,7 @@ struct ProjectEditLlm(
     std::sync::atomic::AtomicUsize,
     FixtureEdit,
     std::sync::OnceLock<(std::sync::Weak<crate::runtime::RuntimeManager>, String)>,
+    Option<String>,
 );
 
 #[cfg(unix)]
@@ -243,7 +244,7 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
                 vec![ContentBlock::ToolUse {
                     id: self.1.tool_id().into(),
                     name: "patch".into(),
-                    input: json!({"path":self.1.path(), "patches":[{"operation":"replace", "oldText":self.1.before(), "newText":self.1.after()}]}),
+                    input: json!({"path":self.3.as_deref().unwrap_or_else(|| self.1.path()), "patches":[{"operation":"replace", "oldText":self.1.before(), "newText":self.1.after()}]}),
                 }],
                 false,
             ),
@@ -1758,6 +1759,7 @@ async fn edit_published_member_owned(
         std::sync::atomic::AtomicUsize::new(0),
         edit,
         std::sync::OnceLock::new(),
+        None,
     ));
     let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         state.db.clone(),
@@ -7153,6 +7155,18 @@ async fn product_cleanup_and_parent_first_custody_exclude_overlaps() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
+    run_existing_worker_managed_shared(false).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn existing_worker_multiroot_managed_shared_cold_followup() {
+    run_existing_worker_managed_shared(true).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_lines)]
+async fn run_existing_worker_managed_shared(multi: bool) {
     use std::os::unix::fs::DirBuilderExt;
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
@@ -7854,9 +7868,69 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         "foreign"
     );
 
+    let second_source = root.join("second-source");
+    let main_project = if multi {
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q", "-b", "main"])
+            .arg(&second_source)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(second_source.join("keep"), "git-content").unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["add", "keep"])
+            .current_dir(&second_source)
+            .status()
+            .unwrap()
+            .success());
+        assert!(phoenix_core::git::test_command(&[])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "initial"
+            ])
+            .current_dir(&second_source)
+            .status()
+            .unwrap()
+            .success());
+        let second_project = uuid::Uuid::new_v4().to_string();
+        db.insert_project_blueprint(
+            &second_project,
+            "multi managed shared",
+            &[
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::GitCheckout,
+                    location: source.to_str().unwrap().into(),
+                },
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::GitCheckout,
+                    location: second_source.to_str().unwrap().into(),
+                },
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::Directory,
+                    location: shared.to_str().unwrap().into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        second_project
+    } else {
+        project.clone()
+    };
+    let second_index_before = if multi {
+        Some(std::fs::read(second_source.join(".git/index")).unwrap())
+    } else {
+        None
+    };
     let (status, _) = accept_member(
         State(state.clone()),
-        Path(project.clone()),
+        Path(main_project),
         Json(MemberInput {
             request_id: request.clone(),
             workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
@@ -7898,9 +7972,9 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .get_product_creation_resource_reservations(&request)
         .await
         .unwrap();
-    assert_eq!(reservations.len(), 1);
-    assert_eq!(reservations[0].status, "present");
-    let checkout = std::path::PathBuf::from(&reservations[0].resource_identity);
+    assert_eq!(reservations.len(), if multi { 2 } else { 1 });
+    let first_reservation = reservations.iter().find(|r| r.status == "present").unwrap();
+    let checkout = std::path::PathBuf::from(&first_reservation.resource_identity);
     let workspace = checkout.parent().unwrap();
     assert_eq!(workspace.parent().unwrap(), root.join("Developer/Phoenix"));
     assert_eq!(checkout.file_name().unwrap(), "0-managed");
@@ -7911,7 +7985,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::fs::canonicalize(&checkout).unwrap(),
         std::fs::canonicalize(&source).unwrap()
     );
-    assert!(reservations[0].ownership_token.is_some());
+    assert!(first_reservation.ownership_token.is_some());
     assert!(!phoenix_core::git::test_command(&[])
         .args(["symbolic-ref", "-q", "HEAD"])
         .current_dir(&checkout)
@@ -7975,18 +8049,37 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         workspace.file_name().unwrap(),
         conversation.product_conversation_id.as_str()
     );
-    let shared_exposure = workspace.join("1-shared");
+    let plan = db.managed_project_plan(&request).await.unwrap();
+    let target_root = plan
+        .roots()
+        .iter()
+        .find(|r| match r {
+            phoenix_db::ManagedProjectRoot::Checkout {
+                source: captured, ..
+            } => captured == if multi { &second_source } else { &source },
+            _ => false,
+        })
+        .expect("captured target checkout identity");
+    let first_checkout = checkout.clone();
+    let checkout = workspace.join(target_root.exposure());
+    let target_leaf = std::path::Path::new("keep");
+    let target_path = format!("{}/{}", target_root.exposure(), target_leaf.display());
+    let shared_exposure = workspace.join(plan.shared().exposure());
     assert!(std::fs::symlink_metadata(&shared_exposure)
         .unwrap()
         .file_type()
         .is_symlink());
     assert_eq!(std::fs::read_link(&shared_exposure).unwrap(), shared);
     assert_eq!(
-        std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join("0-managed")).unwrap(),
+        std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join(target_root.exposure()))
+            .unwrap(),
         checkout
     );
     assert_eq!(
-        std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join("1-shared")).unwrap(),
+        std::fs::canonicalize(
+            std::path::Path::new(&conversation.cwd).join(plan.shared().exposure())
+        )
+        .unwrap(),
         shared
     );
     phoenix_time::timer::timeout(std::time::Duration::from_secs(120), wake_rx)
@@ -8114,6 +8207,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::sync::atomic::AtomicUsize::new(0),
         FixtureEdit::Managed,
         std::sync::OnceLock::new(),
+        Some(target_path.clone()),
     ));
     let mut followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),
@@ -8152,6 +8246,34 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             ..
         }
     ));
+    let source_index_before = std::fs::read(source.join(".git/index")).unwrap();
+    let sibling_git_index = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "--git-path", "index"])
+        .current_dir(&sibling)
+        .output()
+        .unwrap();
+    assert!(sibling_git_index.status.success());
+    let sibling_index_path =
+        std::path::PathBuf::from(String::from_utf8(sibling_git_index.stdout).unwrap().trim());
+    let sibling_index_before = std::fs::read(&sibling_index_path).unwrap();
+    if multi {
+        let mut tx = reopened_db.pool().begin().await.unwrap();
+        sqlx::query("DROP TRIGGER project_capture_roots_immutable_update")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+            .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(&mut *tx).await.unwrap();
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings WHERE request_id = ?1)",
+        )
+        .bind(&request)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(!valid, "substituted captured mapping must fail closed");
+        tx.rollback().await.unwrap();
+    }
     let fixture_managed_root = std::fs::canonicalize(&checkout).unwrap();
     let fixture_managed_identity =
         crate::project_root_observation::checkout_identity(&fixture_managed_root).unwrap();
@@ -8164,6 +8286,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         temp.safe_to_remove.clone(),
         &fixture_managed_root,
         fixture_managed_identity,
+        target_leaf,
     )
     .unwrap();
     assert!(followup_service
@@ -8299,6 +8422,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::sync::atomic::AtomicUsize::new(0),
         FixtureEdit::Managed,
         std::sync::OnceLock::new(),
+        Some(target_path.clone()),
     ));
     followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),
@@ -8423,6 +8547,28 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::fs::read_to_string(source.join("keep")).unwrap(),
         "git-content"
     );
+    assert_eq!(
+        std::fs::read(source.join(".git/index")).unwrap(),
+        source_index_before
+    );
+    assert_eq!(
+        std::fs::read(sibling_index_path).unwrap(),
+        sibling_index_before
+    );
+    if multi {
+        assert_eq!(
+            std::fs::read_to_string(first_checkout.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second_source.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        assert_eq!(
+            std::fs::read(second_source.join(".git/index")).unwrap(),
+            second_index_before.clone().unwrap()
+        );
+    }
     assert_eq!(
         std::fs::read_to_string(sibling.join("keep")).unwrap(),
         "git-content"
@@ -8572,7 +8718,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     let tool_use_count = persisted.iter().filter(|m| matches!(&m.content,
         phoenix_core::domain::db_schema::MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b,
             phoenix_core::domain::llm_types::ContentBlock::ToolUse { id, name, input }
-            if id == FixtureEdit::Managed.tool_id() && name == "patch" && input["path"] == FixtureEdit::Managed.path())))).count();
+            if id == FixtureEdit::Managed.tool_id() && name == "patch" && input["path"] == target_path)))).count();
     assert_eq!(tool_use_count, 2);
     let canonical_followup_id: String = sqlx::query_scalar("SELECT canonical_message_id FROM durable_turns WHERE conversation_id=?1 AND client_turn_key=?2")
         .bind(&id).bind(&followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
@@ -8616,7 +8762,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .await
             .unwrap()[0]
             .resource_identity,
-        checkout.to_str().unwrap()
+        first_checkout.to_str().unwrap()
     );
     let selected = crate::runtime::creation_worker::select_published_project_qualification(
         &reopened_state.runtime,
@@ -8648,38 +8794,40 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         history_before_reopen
     );
     private.retire().await.unwrap();
-    // Simulate a published capture from before the expected-count migration.
-    let mut legacy = reopened_db.pool().acquire().await.unwrap();
-    sqlx::query("BEGIN").execute(&mut *legacy).await.unwrap();
-    sqlx::query("DROP TRIGGER project_identity_bound_update")
-        .execute(&mut *legacy)
-        .await
-        .unwrap();
-    sqlx::query("DROP TRIGGER project_capture_expected_root_count_immutable")
-        .execute(&mut *legacy)
-        .await
-        .unwrap();
-    let changed = sqlx::query(
-        "UPDATE product_creation_projects SET expected_root_count = NULL WHERE request_id = ?1",
-    )
-    .bind(&request)
-    .execute(&mut *legacy)
-    .await
-    .unwrap();
-    assert_eq!(changed.rows_affected(), 1);
-    sqlx::query("CREATE TRIGGER project_capture_expected_root_count_immutable BEFORE UPDATE OF expected_root_count ON product_creation_projects WHEN NEW.expected_root_count IS NOT OLD.expected_root_count BEGIN SELECT RAISE(ABORT, 'Project capture count is immutable'); END")
-        .execute(&mut *legacy).await.unwrap();
-    sqlx::query("CREATE TRIGGER project_identity_bound_update BEFORE UPDATE ON product_creation_projects WHEN EXISTS (SELECT 1 FROM work_scopes WHERE project_mapping_request_id = OLD.request_id) BEGIN SELECT RAISE(ABORT, 'published project identity is immutable'); END")
-        .execute(&mut *legacy).await.unwrap();
-    sqlx::query("COMMIT").execute(&mut *legacy).await.unwrap();
-    drop(legacy);
-    assert_eq!(
-        reopened_db
-            .verify_published_project_workspace_for_qualification(&request)
+    if !multi {
+        // Simulate a published capture from before the expected-count migration.
+        let mut legacy = reopened_db.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN").execute(&mut *legacy).await.unwrap();
+        sqlx::query("DROP TRIGGER project_identity_bound_update")
+            .execute(&mut *legacy)
             .await
-            .unwrap(),
-        expected_cwd
-    );
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_expected_root_count_immutable")
+            .execute(&mut *legacy)
+            .await
+            .unwrap();
+        let changed = sqlx::query(
+            "UPDATE product_creation_projects SET expected_root_count = NULL WHERE request_id = ?1",
+        )
+        .bind(&request)
+        .execute(&mut *legacy)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        sqlx::query("CREATE TRIGGER project_capture_expected_root_count_immutable BEFORE UPDATE OF expected_root_count ON product_creation_projects WHEN NEW.expected_root_count IS NOT OLD.expected_root_count BEGIN SELECT RAISE(ABORT, 'Project capture count is immutable'); END")
+        .execute(&mut *legacy).await.unwrap();
+        sqlx::query("CREATE TRIGGER project_identity_bound_update BEFORE UPDATE ON product_creation_projects WHEN EXISTS (SELECT 1 FROM work_scopes WHERE project_mapping_request_id = OLD.request_id) BEGIN SELECT RAISE(ABORT, 'published project identity is immutable'); END")
+        .execute(&mut *legacy).await.unwrap();
+        sqlx::query("COMMIT").execute(&mut *legacy).await.unwrap();
+        drop(legacy);
+        assert_eq!(
+            reopened_db
+                .verify_published_project_workspace_for_qualification(&request)
+                .await
+                .unwrap(),
+            expected_cwd
+        );
+    }
     let mut previous_swap_request: Option<String> = None;
     let mut revoked_requests = Vec::new();
     for (swap, cancel, phase) in [

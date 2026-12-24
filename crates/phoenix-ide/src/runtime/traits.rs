@@ -3715,12 +3715,10 @@ impl PrivateProjectToolExecutor {
                 .verify_published_project_workspace_for_qualification(&registration.request_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            let managed_root = std::path::Path::new(&verified_workspace).join("0-managed");
-            if !registration.fixture_authority.authorizes(&managed_root) {
-                return Err(
-                    "fixture authority no longer matches the verified managed checkout".into(),
-                );
-            }
+            registration
+                .fixture_authority
+                .resolve(manager.db(), &registration.request_id, &verified_workspace)
+                .await?;
         }
         if let Some(cwd) = cwd {
             let conversation = manager
@@ -3856,7 +3854,11 @@ impl ToolRegistryExecutor {
                 conversation_id,
                 identity,
                 patch: RegistryToolExecutor::builtin_only(
-                    ToolRegistry::private_project_patch(std::path::PathBuf::new(), String::new()),
+                    ToolRegistry::private_project_patch(
+                        std::path::PathBuf::new(),
+                        String::new(),
+                        String::new(),
+                    ),
                     agent_catalog,
                 ),
             })),
@@ -3990,15 +3992,26 @@ impl ToolExecutor for ToolRegistryExecutor {
                     .current(Some(turn.0), Some(ctx.working_dir()))
                     .await
                     .ok()?;
+                let registration = manager
+                    .private_followup_dispatch
+                    .lock()
+                    .await
+                    .get(&executor.conversation_id)
+                    .cloned()?;
+                let (ordinal, permitted_path) = registration
+                    .fixture_authority
+                    .resolve(manager.db(), &request_id, ctx.working_dir().to_str()?)
+                    .await
+                    .ok()?;
                 let (root, identity): (String, String) = sqlx::query_as(
-                    "SELECT r.resource_identity, e.checkout_identity FROM project_parent_first_preparations p JOIN product_creation_project_root_starts s ON s.request_id=p.request_id AND s.ordinal=0 JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE p.request_id=?1"
-                ).bind(request_id).fetch_one(manager.db().pool()).await.ok()?;
+                    "SELECT r.resource_identity, e.checkout_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE s.request_id=?1 AND s.ordinal=?2"
+                ).bind(&request_id).bind(ordinal).fetch_one(manager.db().pool()).await.ok()?;
                 let root = std::path::PathBuf::from(root);
-                if root != ctx.working_dir().join("0-managed") {
+                if root != ctx.working_dir().join(permitted_path.split('/').next()?) {
                     return None;
                 }
                 let patch = RegistryToolExecutor::builtin_only(
-                    ToolRegistry::private_project_patch(root, identity),
+                    ToolRegistry::private_project_patch(root, identity, permitted_path),
                     executor.patch.agent_catalog.clone(),
                 );
                 patch.execute(call, ctx).await
