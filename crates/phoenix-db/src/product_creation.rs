@@ -8708,6 +8708,36 @@ mod product_creation_tests {
             .execute(&mut *connection)
             .await
             .unwrap();
+        sqlx::query("BEGIN")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE project_parent_first_preparations SET directory_identity = 'directory' WHERE request_id = 'legacy-parent-job'")
+            .execute(&mut *connection).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES ('legacy-reservation', 'legacy-parent-job', 1, ?1, ?2, 'reserved', 0, 0)")
+            .bind(git.to_str().unwrap()).bind(destination.join("0-managed").to_str().unwrap()).execute(&mut *connection).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_root_starts (request_id, ordinal, exact_checkout_oid, logical_base, reservation_id) VALUES ('legacy-parent-job', 0, '0123456789012345678901234567890123456789', 'main', 'legacy-reservation')")
+            .execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_ok());
+        sqlx::query("INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity) VALUES ('legacy-reservation', 'checkout', 'registration', 'common')")
+
+            .execute(&mut *connection).await.unwrap();
+        sqlx::query("UPDATE product_creation_resource_reservations SET status = 'present' WHERE id = 'legacy-reservation'")
+            .execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_ok());
+        sqlx::query("UPDATE product_creation_project_physical_evidence SET common_identity = 'wrong' WHERE reservation_id = 'legacy-reservation'")
+            .execute(&mut *connection).await.unwrap();
+        assert!(input_custody::ReferenceSnapshot::read(&mut connection)
+            .await
+            .is_err());
+        sqlx::query("ROLLBACK")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
         drop(connection);
         let (tx, result) = input_custody::custody_preflight(db.pool(), |references, _| {
             references.conflicts("other", &disjoint)

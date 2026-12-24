@@ -103,6 +103,11 @@ fn reservation_contains_reference(target: &Path, reference: &Path) -> Result<boo
             }
         }
     };
+    for ancestor in reference.ancestors() {
+        if resolved_path(ancestor).is_ok_and(|path| path.starts_with(&target)) {
+            return Ok(true);
+        }
+    }
     let reference = resolved_path(reference)?;
     Ok(reference.starts_with(target))
 }
@@ -241,6 +246,7 @@ impl ReferenceSnapshot {
 }
 
 impl ReferenceSnapshot {
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn read(connection: &mut sqlx::SqliteConnection) -> crate::DbResult<Self> {
         let invalid_project_capture: bool = sqlx::query_scalar(
             "SELECT EXISTS ( \
@@ -277,8 +283,9 @@ impl ReferenceSnapshot {
                          AND EXISTS (SELECT 1 FROM work_scopes s JOIN work_scope_environments env ON env.work_scope_id = s.id \
                              JOIN project_parent_first_preparations f ON f.request_id = p.request_id AND f.destination = env.cwd AND f.directory_identity IS NOT NULL AND f.shared_link_identity IS NOT NULL \
                              JOIN product_creation_project_root_starts st ON st.request_id = p.request_id AND st.ordinal = 0 \
-                             JOIN product_creation_resource_reservations q ON q.id = st.reservation_id AND q.request_id = p.request_id AND q.status = 'present' AND q.resource_identity = f.destination || '/0-managed' \
-                             JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id \
+                             JOIN product_creation_project_roots source ON source.request_id = p.request_id AND source.ordinal = 0 AND source.kind = 'git_checkout' \
+                             JOIN product_creation_resource_reservations q ON q.id = st.reservation_id AND q.request_id = p.request_id AND q.status = 'present' AND q.resource_identity = f.destination || '/0-managed' AND q.repository_identity = source.resolved_path \
+                             JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id AND e.common_identity = source.common_dir_identity \
                              WHERE s.lifecycle = 'active' AND s.project_mapping_request_id = p.request_id)) \
                         OR (p.git_policy = 'managed' AND count(r.ordinal) = 2 \
                          AND j.status IN ('claimed', 'retry_scheduled', 'cancelling', 'deletion_pending', 'cleanup_ambiguous') \
@@ -552,6 +559,8 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &link_out).unwrap();
         assert!(target_contains_reference(&checkout, &link_out).unwrap());
         assert!(target_contains_reference(&checkout, &link_out.join("nested")).unwrap());
+        assert!(reservation_contains_reference(&checkout, &link_out.join("nested")).unwrap());
         assert!(!target_contains_reference(&checkout, &outside.join("nested")).unwrap());
+        assert!(!reservation_contains_reference(&checkout, &outside.join("nested")).unwrap());
     }
 }
