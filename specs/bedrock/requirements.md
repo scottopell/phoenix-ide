@@ -856,6 +856,7 @@ AND, WHERE the operator configures a continuation token limit for that route (RE
 WHEN planning, generating, or reviewing a successor's handoff under a configured continuation token limit
 THE SYSTEM SHALL bound the successor's input space by that limit as well as by the model's input capacity
 AND SHALL apply the same instruction, tool, and working-room reservations within the lower bound
+AND, WHEN that limit leaves fewer than 8,192 tokens of handoff space, SHALL surface a recoverable capacity conflict instead of generating a handoff
 AND SHALL NOT apply that limit to an opening already accepted for a reserved successor
 AND, WHEN that limit leaves fewer than 8,192 tokens of handoff space in a review, SHALL review against the model's capacity
 

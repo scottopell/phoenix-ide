@@ -13091,24 +13091,15 @@ where
             ordinary_overhead_tokens: estimate_fixed_request_tokens(&system, &tool_availability)
                 .saturating_add(MESSAGE_OVERHEAD_TOKENS),
             output_tokens: self.context.output_budget,
-        };
-        let limited_capacity = SuccessorCapacity {
-            context_window: capacity::successor_context_window(
-                planning_window,
-                self.context.output_budget,
-                self.context.continuation_token_limit(),
-            ),
-            ..model_capacity
+            minimum_handoff_tokens: 0,
         };
         // An accepted opening, or a review the configured limit leaves no useful
         // room for, is bound only by what the model can hold.
-        let limit_leaves_room = limited_capacity
-            .handoff_budget()
-            .is_ok_and(|budget| budget >= capacity::SUCCESSOR_WORKING_ROOM_TOKENS);
-        let capacity = if limit_leaves_room && !reserved_opening {
-            limited_capacity
-        } else {
+        let limited_capacity = model_capacity.limited_to(self.context.continuation_token_limit());
+        let capacity = if reserved_opening || limited_capacity.handoff_budget().is_err() {
             model_capacity
+        } else {
+            limited_capacity
         };
         let describe = |text: &str, authority: phoenix_core::domain::product_conversation::ContinuationOpeningAuthority| {
             let tokens = match authority {
@@ -13499,18 +13490,16 @@ where
         };
         let mut counting = CountingBudget::new();
         let mut successor_capacity = SuccessorCapacity {
-            context_window: capacity::successor_context_window(
-                context_window,
-                self.context.output_budget,
-                self.context.continuation_token_limit(),
-            ),
+            context_window,
             ordinary_overhead_tokens: estimate_fixed_request_tokens(
                 &ordinary_system,
                 &tool_availability,
             )
             .saturating_add(MESSAGE_OVERHEAD_TOKENS),
             output_tokens: self.context.output_budget,
-        };
+            minimum_handoff_tokens: 0,
+        }
+        .limited_to(self.context.continuation_token_limit());
         if successor_capacity.handoff_budget().is_err() {
             let mut required_request = successor_request.clone();
             required_request.messages = vec![LlmMessage {

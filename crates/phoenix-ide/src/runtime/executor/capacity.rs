@@ -36,27 +36,30 @@ pub(super) fn planning_context_window(
 
 pub(super) const SUCCESSOR_WORKING_ROOM_TOKENS: usize = 8192;
 
-/// The window a successor may plan against: the model's, or the configured
-/// continuation limit plus the output reservation when that is lower, so an
-/// opening handoff leaves working room before the successor compacts.
-pub(super) fn successor_context_window(
-    context_window: usize,
-    output_tokens: usize,
-    continuation_token_limit: Option<usize>,
-) -> usize {
-    continuation_token_limit.map_or(context_window, |limit| {
-        context_window.min(limit.saturating_add(output_tokens))
-    })
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SuccessorCapacity {
     pub(super) context_window: usize,
     pub(super) ordinary_overhead_tokens: usize,
     pub(super) output_tokens: usize,
+    /// Smallest handoff budget worth planning a successor for.
+    pub(super) minimum_handoff_tokens: usize,
 }
 
 impl SuccessorCapacity {
+    /// Bound the successor by a configured continuation limit, so an opening
+    /// handoff leaves working room before the successor compacts. The output
+    /// reservation is outside the limit, which counts used tokens only.
+    pub(super) fn limited_to(self, continuation_token_limit: Option<usize>) -> Self {
+        continuation_token_limit
+            .map(|limit| limit.saturating_add(self.output_tokens))
+            .filter(|window| *window < self.context_window)
+            .map_or(self, |context_window| Self {
+                context_window,
+                minimum_handoff_tokens: SUCCESSOR_WORKING_ROOM_TOKENS,
+                ..self
+            })
+    }
+
     pub(super) fn working_room_tokens(self) -> usize {
         self.context_window
             .saturating_sub(self.ordinary_overhead_tokens)
@@ -70,13 +73,20 @@ impl SuccessorCapacity {
             .ordinary_overhead_tokens
             .saturating_add(self.output_tokens)
             .saturating_add(self.working_room_tokens());
-        if required >= self.context_window {
+        let budget = self.context_window.saturating_sub(required);
+        if budget < self.minimum_handoff_tokens {
             return Err(format!(
-                "Required instructions/tools (estimated {} tokens), output reservation ({}), and successor working room ({}) leave no handoff space in the {} tokens available to the successor. Handoff editing cannot fix required-overhead pressure; select a model with more available input capacity or revise required instructions/tools. If a configured compaction threshold caused this, raising it prevents it in other conversations.",
+                "Required instructions/tools (estimated {} tokens) and successor working room ({}) leave no useful handoff space under the configured compaction threshold. Write a handoff or change the model to continue; raise the threshold to prevent this in other conversations.",
+                self.ordinary_overhead_tokens, self.working_room_tokens(),
+            ));
+        }
+        if budget == 0 {
+            return Err(format!(
+                "Required instructions/tools (estimated {} tokens), output reservation ({}), and successor working room ({}) leave no handoff space in the {}-token context. Handoff editing cannot fix required-overhead pressure; select a model with more available input capacity or revise required instructions/tools.",
                 self.ordinary_overhead_tokens, self.output_tokens, self.working_room_tokens(), self.context_window,
             ));
         }
-        Ok(self.context_window - required)
+        Ok(budget)
     }
 
     pub(super) fn validate(self, handoff_tokens: usize) -> Result<(), String> {
@@ -527,6 +537,7 @@ mod tests {
             context_window: 272_000,
             ordinary_overhead_tokens: 20_000,
             output_tokens: 128_000,
+            minimum_handoff_tokens: 0,
         };
         assert_eq!(successor.working_room_tokens(), 31_000);
         assert_eq!(successor.handoff_budget().unwrap(), 93_000);
@@ -543,11 +554,13 @@ mod tests {
 
     #[test]
     fn configured_limit_bounds_the_successor_handoff() {
-        let successor = |limit| SuccessorCapacity {
-            context_window: successor_context_window(1_000_000, 128_000, limit),
-            ordinary_overhead_tokens: 40_000,
+        let model = |ordinary_overhead_tokens| SuccessorCapacity {
+            context_window: 1_000_000,
+            ordinary_overhead_tokens,
             output_tokens: 128_000,
+            minimum_handoff_tokens: 0,
         };
+        let successor = |limit| model(40_000).limited_to(limit);
         let bounded = successor(Some(400_000));
         assert_eq!(bounded.working_room_tokens(), 90_000);
         assert_eq!(bounded.handoff_budget().unwrap(), 270_000);
@@ -556,11 +569,13 @@ mod tests {
             successor(Some(950_000)).handoff_budget().unwrap(),
             successor(None).handoff_budget().unwrap()
         );
-        let crowded = SuccessorCapacity {
-            ordinary_overhead_tokens: 45_000,
-            ..successor(Some(50_000))
-        };
-        assert!(crowded.handoff_budget().is_err());
+        // 808 tokens would remain: positive, but not a useful handoff.
+        assert!(model(91_000).handoff_budget().is_ok());
+        assert!(model(91_000)
+            .limited_to(Some(100_000))
+            .handoff_budget()
+            .unwrap_err()
+            .contains("configured compaction threshold"));
     }
 
     #[test]
