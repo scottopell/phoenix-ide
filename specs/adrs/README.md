@@ -632,3 +632,5 @@ Explicit broker acquisition can renew an expired approved grant through the exis
 Project input custody records an acceptance-time root count and retains unknown legacy captures without guessing: [395](395_capture-project-root-count-at-acceptance.md), affecting REQ-CCR-005B.
 
 Configured compaction thresholds are absolute token counts that only lower the default: [398](398_configured-compaction-thresholds-are-absolute-and-only-lower.md), affecting REQ-LLM-020, REQ-BED-019, REQ-BED-023, REQ-BED-024 and REQ-STR-001.
+
+Ready owner sign-in can replace an exact expired legacy OAuth predecessor without keeping its bearer installed: [396](396_keep-expired-legacy-native-login-for-owner-replacement.md), extending ADR-388 and affecting REQ-MCP-022.

@@ -70,6 +70,9 @@ struct Provider {
     retirement_arrived: tokio::sync::Notify,
     hold_old_call: AtomicBool,
     old_revoked: AtomicBool,
+    allow_anonymous: AtomicBool,
+    challenge_anonymous_tools: AtomicBool,
+    anonymous_tool_challenges: AtomicUsize,
     old_call_arrived: tokio::sync::Notify,
 }
 
@@ -105,6 +108,9 @@ async fn synthetic_provider(
         retirement_arrived: tokio::sync::Notify::new(),
         hold_old_call: AtomicBool::new(false),
         old_revoked: AtomicBool::new(false),
+        allow_anonymous: AtomicBool::new(false),
+        challenge_anonymous_tools: AtomicBool::new(false),
+        anonymous_tool_challenges: AtomicUsize::new(0),
         old_call_arrived: tokio::sync::Notify::new(),
     });
     let resource_metadata = json!({
@@ -272,6 +278,7 @@ async fn mcp(
         .and_then(|value| value.strip_prefix("Bearer "));
     let bearer = match bearer {
         Some(bearer @ (OLD_ACCESS | RENEWED_ACCESS | NEW_ACCESS)) => bearer,
+        None if provider.allow_anonymous.load(Ordering::SeqCst) => "anonymous",
         Some(REJECTED_ACCESS) => {
             assert_eq!(message["method"], "initialize");
             return StatusCode::FORBIDDEN.into_response();
@@ -286,7 +293,16 @@ async fn mcp(
             return resource_challenge(&provider, "/challenge-resource", Some(BROADER_SCOPE));
         }
     };
-    provider.posts.fetch_add(1, Ordering::Relaxed);
+    if bearer != "anonymous" {
+        provider.posts.fetch_add(1, Ordering::Relaxed);
+    } else if message["method"] == "tools/call"
+        && provider.challenge_anonymous_tools.load(Ordering::SeqCst)
+    {
+        provider
+            .anonymous_tool_challenges
+            .fetch_add(1, Ordering::Relaxed);
+        return resource_challenge(&provider, "/challenge-resource", Some(BROADER_SCOPE));
+    }
     if bearer == OLD_ACCESS && provider.reject_old_bearer.load(Ordering::SeqCst) {
         return resource_challenge(&provider, "/refresh-resource", None);
     }
@@ -1078,6 +1094,228 @@ async fn journey(home: &Path, interrupt: bool) {
     server.abort();
 }
 
+#[allow(clippy::too_many_lines)]
+async fn expired_legacy_journey(home: &Path) {
+    let (provider, base, server) = synthetic_provider(0, false).await;
+    let db_path = home.join("fixture.db");
+    let db = Database::open_migrated_for_test(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let owner_app = |db: Database| {
+        let mut state =
+            crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db(db.clone());
+        state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
+        let manager = Arc::clone(&state.mcp_manager);
+        configure_trusted_slot(home, &manager, &provider.endpoint);
+        manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(db)));
+        manager.set_oauth_redirect_base(base.clone());
+        (manager, create_router(state))
+    };
+    db.upsert_mcp_oauth_registration(&phoenix_db::McpOAuthRegistrationRow {
+        auth_server: provider.issuer.clone(),
+        client_id: CLIENT.into(),
+        client_secret: None,
+        token_endpoint_auth_method: "none".into(),
+        redirect_uri: None,
+    })
+    .await
+    .unwrap();
+    let mut legacy = McpOAuthTokenWrite {
+        server_name: SLOT.into(),
+        resource_uri: provider.endpoint.clone(),
+        scopes: provider.scope.clone(),
+        access_token: OLD_ACCESS.into(),
+        refresh_token: None,
+        expires_at: i64::MAX,
+        refresh_target: None,
+        loopback_registration_id: None,
+        gmail_desktop_binding: None,
+    };
+    let grant = db.replace_mcp_oauth_token(&legacy).await.unwrap();
+    let (manager, app) = owner_app(db.clone());
+    manager.reload().await.unwrap();
+    manager.wait_for_servers_settled().await;
+    ordinary_call(&provider, &manager, OLD_ACCESS).await;
+    let cookie = owner_session(&app).await;
+    // Simulate wall-clock expiry in the saved row without changing its identity or reconnecting.
+    legacy.expires_at = 1;
+    assert!(db.refresh_mcp_oauth_token(grant, &legacy).await.unwrap());
+    assert_expired_replacement_only(&app, &cookie, &db, &manager, &provider, grant).await;
+    manager.shutdown().await;
+    drop(app);
+    drop(manager);
+    drop(db);
+
+    let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
+    let (manager, app) = owner_app(db.clone());
+    let cookie = owner_session(&app).await;
+    provider.allow_anonymous.store(true, Ordering::SeqCst);
+    provider.reject_old_bearer.store(true, Ordering::SeqCst);
+    let authenticated = provider.posts.load(Ordering::Relaxed);
+    manager.reload().await.unwrap();
+    manager.wait_for_servers_settled().await;
+    assert_eq!(provider.posts.load(Ordering::Relaxed), authenticated);
+    assert_expired_replacement_only(&app, &cookie, &db, &manager, &provider, grant).await;
+    let expired = saved_grant(&db).await;
+    assert_eq!(expired.grant_id, grant);
+    assert!(expired.token == legacy);
+
+    let browser = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for decision in ["stale", "deny", "replace"] {
+        let response = settings(&app, &cookie, "POST", START).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let link = json_body(response).await;
+        expect_ready(
+            &app,
+            &cookie,
+            ReadyState::ConsentPending(link["attempt_id"].as_str().unwrap()),
+        )
+        .await;
+        let mut url = reqwest::Url::parse(link["authorization_url"].as_str().unwrap()).unwrap();
+        url.query_pairs_mut().append_pair(
+            "decision",
+            if decision == "stale" {
+                "replace"
+            } else {
+                decision
+            },
+        );
+        let redirect = browser.get(url).send().await.unwrap();
+        let callback = redirect.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .strip_prefix(&base)
+            .unwrap();
+        if decision == "stale" {
+            let file = home.join("phoenix-ide/config.toml");
+            let changed = std::fs::read_to_string(&file)
+                .unwrap()
+                .replace("timeoutSeconds = 20", "timeoutSeconds = 21");
+            std::fs::write(&file, changed).unwrap();
+            manager.reload().await.unwrap();
+            manager.wait_for_servers_settled().await;
+        }
+        let response = run_callback(&app, callback).await;
+        let status = response.status();
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        if matches!(decision, "deny" | "stale") {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!body.contains("/api/mcp/oauth/receipt/"));
+            assert!(saved_grant(&db).await == expired);
+            assert_expired_replacement_only(&app, &cookie, &db, &manager, &provider, grant).await;
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            let saved = saved_grant(&db).await.grant_id.to_string();
+            assert!(!body.contains(&saved));
+            let (_, receipt) = body.split_once("href=\"/api/mcp/oauth/receipt/").unwrap();
+            let (selector, _) = receipt.split_once('"').unwrap();
+            let receipt = settings(
+                &app,
+                &cookie,
+                "GET",
+                &format!("/api/mcp/oauth/receipt/{selector}"),
+            )
+            .await;
+            assert_eq!(receipt.status(), StatusCode::OK);
+            let body = to_bytes(receipt.into_body(), 64 * 1024).await.unwrap();
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains(&format!("Saved OAuth grant ID: {saved}")));
+        }
+    }
+    let replacement = saved_grant(&db).await;
+    assert_ne!(replacement.grant_id, grant);
+    assert!(replacement.token.refresh_target.is_some());
+    assert_eq!(provider.refreshes.load(Ordering::Relaxed), 0);
+    assert_eq!(provider.exchanges.load(Ordering::Relaxed), 1);
+    ordinary_call(&provider, &manager, NEW_ACCESS).await;
+    exercise_named_pins(home, &db, &manager, &provider, grant, replacement.grant_id).await;
+    manager.shutdown().await;
+    let exchanges = provider.exchanges.load(Ordering::Relaxed);
+    let challenged = db.replace_mcp_oauth_token(&legacy).await.unwrap();
+    provider.allow_anonymous.store(false, Ordering::SeqCst);
+    let (manager, app) = owner_app(db.clone());
+    let cookie = owner_session(&app).await;
+    manager.reload().await.unwrap();
+    manager.wait_for_servers_settled().await;
+    let status = json_body(settings(&app, &cookie, "GET", "/api/mcp/status").await).await;
+    let row = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == SLOT)
+        .unwrap();
+    assert_eq!(row["state"], "unauthorized");
+    assert!(row["can_reauthorize"].is_null());
+    let url = reqwest::Url::parse(row["pending_oauth_url"].as_str().unwrap()).unwrap();
+    assert!(!url
+        .query_pairs()
+        .any(|(key, value)| key == "scope" && value.contains(&provider.scope)));
+    assert_eq!(saved_grant(&db).await.grant_id, challenged);
+    assert_eq!(provider.exchanges.load(Ordering::Relaxed), exchanges);
+    manager.shutdown().await;
+    provider.allow_anonymous.store(true, Ordering::SeqCst);
+    provider
+        .challenge_anonymous_tools
+        .store(true, Ordering::SeqCst);
+    let (manager, app) = owner_app(db.clone());
+    let cookie = owner_session(&app).await;
+    manager.reload().await.unwrap();
+    manager.wait_for_servers_settled().await;
+    assert!(manager
+        .call_tool(SLOT, "example_read", json!({}))
+        .await
+        .is_err());
+    assert_eq!(
+        provider.anonymous_tool_challenges.load(Ordering::Relaxed),
+        1
+    );
+    assert_expired_replacement_only(&app, &cookie, &db, &manager, &provider, challenged).await;
+    assert_eq!(provider.exchanges.load(Ordering::Relaxed), exchanges);
+    manager.shutdown().await;
+    server.abort();
+}
+
+async fn assert_expired_replacement_only(
+    app: &Router,
+    cookie: &str,
+    db: &Database,
+    manager: &McpClientManager,
+    provider: &Provider,
+    grant: McpOAuthGrantId,
+) {
+    expect_ready(app, cookie, ReadyState::Eligible).await;
+    let status = json_body(settings(app, cookie, "GET", "/api/mcp/status").await).await;
+    let row = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == SLOT)
+        .unwrap();
+    assert_eq!(row["reauthorization_login_expired"], true);
+    assert_eq!(
+        json_body(settings(app, cookie, "GET", INSPECT).await).await,
+        json!({"status":"not_eligible", "reason":"native_oauth_grant_unavailable"})
+    );
+    assert!(manager
+        .bind_native_oauth(SLOT, &provider.endpoint, grant)
+        .await
+        .is_none());
+    let McpBrokerGrantState::Available(metadata) =
+        db.mcp_broker_grant_metadata(SLOT).await.unwrap()
+    else {
+        panic!("expired grant is still stored, but must not be eligible for broker dispatch");
+    };
+    assert_eq!(metadata.grant_id, grant);
+    assert!(metadata.expires_at <= phoenix_time::utc_now().timestamp());
+}
+
 async fn verify_restart(home: &Path) {
     let port = std::fs::read_to_string(home.join("port"))
         .unwrap()
@@ -1123,8 +1361,11 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
         let home = temp.path().canonicalize().unwrap();
         let interrupted = tempfile::tempdir().unwrap();
         let restart_home = interrupted.path().canonicalize().unwrap();
+        let expired = tempfile::tempdir().unwrap();
+        let expired_home = expired.path().canonicalize().unwrap();
         for (home, phase, marker) in [
             (&home, "normal", COMPLETE),
+            (&expired_home, "expired", COMPLETE),
             (
                 &restart_home,
                 "interrupt",
@@ -1169,6 +1410,7 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
                 Box::pin(async {
                     match std::env::var("PHOENIX_TEST_REAUTH_PHASE").unwrap().as_str() {
                         "normal" => journey(Path::new(&home), false).await,
+                        "expired" => expired_legacy_journey(Path::new(&home)).await,
                         "interrupt" => journey(Path::new(&home), true).await,
                         "restart" => verify_restart(Path::new(&home)).await,
                         _ => panic!("unknown fixture phase"),

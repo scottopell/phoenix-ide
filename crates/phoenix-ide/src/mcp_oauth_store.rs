@@ -277,6 +277,17 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())
     }
 
+    async fn legacy_replacement_grant(
+        &self,
+        server_name: &str,
+        resource: &str,
+    ) -> Result<Option<McpOAuthGrantId>, String> {
+        self.db
+            .native_mcp_legacy_replacement_grant(server_name, resource)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn replace_legacy_token(
         &self,
         predecessor: McpOAuthGrantId,

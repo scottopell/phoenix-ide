@@ -464,8 +464,9 @@ unexpired access token to the `initialize` handshake, or taking the silent
 refresh path on the first 401 when the access token has expired offline -- in
 neither case re-prompting the user, and **only when** its bound resource URI
 still matches the server's configured URI; a changed URL (or authorization
-server), or a fully dead token (expired with no refresh token), discards the
-stored token instead of sending it to the new endpoint
+server) discards the stored token instead of sending it to the new endpoint. A
+fully dead token (expired with no refresh token) is discarded unless retained
+only for owner replacement under REQ-MCP-022
 AND preserve the saved expiry in the restored bearer for eligibility checks, without changing
 whether an optional OAuth connection waits for a 401 before attempting refresh
 AND, on expiry or a post-authorization 401, refresh using the refresh token,
@@ -842,17 +843,24 @@ it by name in its own configuration.
 
 ### REQ-MCP-022: Owner Sign-In Again for a Ready Legacy OAuth Slot
 
-WHEN an enabled, ready, trusted native-user HTTP OAuth slot meets the same
-source, resource, and installed-bearer checks as the owner grant inspection
-and has a matching saved grant without its original authorization-code exchange
-target (issuer, token endpoint, client ID), THE SYSTEM SHALL allow the owner to
-replace that login if there is no other pending authorization and the saved
-scope set is valid, nonempty, and includes every configured scope. Ordinary
-owner status SHALL expose `can_reauthorize: true` when this action is available,
-and `ready_reauthorization_attempt_id` only while the current ready slot has a
-pending attempt. This non-secret ID SHALL differ from the OAuth state and
-SHALL NOT authorize any action. Status SHALL NOT expose the consent URL or
-the legacy grant ID. `native_oauth_grant_unavailable` SHALL NOT be treated as eligibility.
+WHEN an enabled, ready, trusted native-user HTTP OAuth slot has a saved grant
+for its exact resource without the original authorization-code exchange target
+(issuer, token endpoint, client ID), THE SYSTEM SHALL offer owner replacement
+only if the current connection has that exact grant installed and not rejected
+or suspended, or reconnected without a bearer after retaining that exact expired
+legacy grant. It SHALL require no other pending authorization and a valid,
+nonempty saved scope set covering all configured scopes. Expiry alone SHALL NOT
+bar replacement. A missing, mismatched, removed, or rejected grant SHALL NOT
+qualify for this path. Retained expired grants SHALL NOT be sent on reconnect,
+influence ordinary startup challenge scopes, or become eligible for native
+references or broker dispatch because of retention.
+
+Ordinary owner status SHALL expose `can_reauthorize: true` when available and
+`reauthorization_login_expired: true` if that eligible saved login is expired.
+`ready_reauthorization_attempt_id` SHALL be present only while the current ready
+slot has a pending attempt, differ from the OAuth state, and authorize no action.
+Status SHALL NOT expose the consent URL or the legacy grant ID.
+`native_oauth_grant_unavailable` SHALL NOT itself be treated as eligibility.
 
 Only the owner's explicit `POST /api/mcp/servers/{name}/reauthorize` for the
 exact slot SHALL start this flow, under the existing owner authentication and
@@ -916,8 +924,8 @@ configuration, predecessor grant and serving supervisor incarnation and epoch.
 Disablement, removal, source or configuration changes, serving-epoch changes and
 superseding authorization SHALL invalidate it. Stale or duplicate callbacks
 SHALL NOT replace or revive a grant or connection. Before committing, the
-serving supervisor SHALL recheck the attempt, Ready epoch and installed grant,
-under the slot mutation fence, and serialize the conditional save, retirement
+serving supervisor SHALL recheck the attempt, Ready epoch, and exact installed
+or retained predecessor under the slot mutation fence, and serialize the conditional save, retirement
 and installation against recovery. **The replacement commits at the successful
 conditional saved-grant write**, which SHALL atomically match the eligible
 legacy predecessor and save the new grant ID and original exchange target.
