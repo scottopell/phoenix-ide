@@ -193,6 +193,7 @@ impl McpClientManager {
     /// # Panics
     /// Panics if a previous test gate was left armed.
     #[cfg(feature = "broker-test-support")]
+    #[must_use]
     pub fn hold_next_broker_completion_for_test(
         &self,
     ) -> (
