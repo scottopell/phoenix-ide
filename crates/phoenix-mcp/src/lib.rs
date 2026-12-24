@@ -2259,6 +2259,9 @@ async fn oauth_refresh(
             }
         }
     };
+    let allow_expired_rotation = unpersisted
+        .as_ref()
+        .is_some_and(|refresh| refresh.token.refresh_token.is_some());
     let refresh = if let Some(refresh) = unpersisted {
         refresh
     } else if let Some(guard) = &desktop {
@@ -2279,14 +2282,28 @@ async fn oauth_refresh(
         .await?
     };
     if !eligible(&refresh.token)
-        || (required.is_some() && refresh.token.expires_at <= oauth::now_unix())
+        || (required.is_some()
+            && !allow_expired_rotation
+            && refresh.token.expires_at <= oauth::now_unix())
     {
         return Err(RefreshFailure::Rejected(
             "refreshed grant does not match configured OAuth".into(),
         ));
     }
+    let refreshable = refresh.token.refresh_token.is_some();
     oauth_rt.retain_refresh(name, &refresh);
-    oauth_rt.persist_refreshed_token(refresh, desktop).await
+    let bearer = oauth_rt.persist_refreshed_token(refresh, desktop).await?;
+    if required.is_some() && !bearer.is_unexpired() {
+        return Err(if refreshable {
+            RefreshFailure::Transient(
+                "Saved rotated OAuth token needs another refresh".into(),
+                Duration::ZERO,
+            )
+        } else {
+            RefreshFailure::Rejected("Refreshed OAuth bearer has expired".into())
+        });
+    }
+    Ok(bearer)
 }
 
 async fn exchange_desktop_refresh(

@@ -755,6 +755,70 @@ async fn exercise_callback(reply: CallbackReply) {
 }
 
 #[tokio::test]
+async fn required_desktop_reconnect_persists_expired_retained_rotation_before_refreshing() {
+    use crate::oauth::OAuthStore;
+    use std::sync::atomic::Ordering;
+
+    let (_dir, config_path, config, binding) = bound_fixture();
+    let manager = McpClientManager::new();
+    manager.set_gmail_desktop_config_path(config_path);
+    let store = Arc::new(crate::oauth::MemoryOAuthStore::default());
+    manager.set_oauth_store(store.clone());
+    let grant_id = store.replace_token(&token(binding)).await.unwrap();
+    let reconnect = || {
+        McpClientManager::required_bearer(
+            &manager.oauth,
+            "gmail",
+            &config,
+            OAuthHandshakeAction::Refresh,
+            None,
+        )
+    };
+
+    let (endpoint, request) = fake_endpoint(token_reply(), || {}).await;
+    store.fail_next_refresh_write.store(true, Ordering::SeqCst);
+    let result = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .scope(endpoint.clone(), reconnect())
+        .await;
+    assert!(matches!(result, Err(failure) if failure.retry.is_some()));
+    assert!(await_request(request)
+        .await
+        .contains("refresh_token=old-refresh"));
+    manager
+        .oauth
+        .unpersisted_refresh_tokens
+        .lock()
+        .unwrap()
+        .get_mut("gmail")
+        .unwrap()
+        .token
+        .expires_at = 0;
+
+    let result = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .scope(endpoint, reconnect())
+        .await;
+    assert!(matches!(result, Err(failure) if failure.retry.is_some()));
+    let saved = store.token("gmail").await.unwrap().unwrap();
+    assert_eq!(saved.grant_id, grant_id);
+    assert_eq!(saved.token.refresh_token.as_deref(), Some("new-refresh"));
+    assert!(saved.is_expired());
+
+    let (endpoint, request) = fake_endpoint(token_reply(), || {}).await;
+    let bearer = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+        .scope(endpoint, restore_bearer(&manager.oauth, &config))
+        .await
+        .expect("reconnect uses the saved rotation");
+    assert!(bearer.is_unexpired());
+    assert!(await_request(request)
+        .await
+        .contains("refresh_token=new-refresh"));
+    assert_eq!(
+        store.token("gmail").await.unwrap().unwrap().grant_id,
+        grant_id
+    );
+}
+
+#[tokio::test]
 async fn sidecar_removal_during_refresh_discards_the_reply() {
     let (dir, config_path, mut config) = fixture();
     let (binding, _) = crate::read_gmail_desktop(&config_path, "gmail", &config)
