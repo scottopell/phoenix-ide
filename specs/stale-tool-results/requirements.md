@@ -47,8 +47,8 @@ by removing tool results the agent no longer needs.
 
 WHERE a continuation token limit is configured for the conversation (REQ-LLM-020),
 THE SYSTEM SHALL place the high-water mark below that limit as well
-AND SHALL consider removal when the request about to be sent is estimated to reach
-that limit, so removal is considered before the conversation is summarized.
+AND SHALL also compare the estimated size of the request about to be sent with that
+mark, so removal is considered before the conversation is summarized.
 
 ### REQ-STR-002 — Only Remove Re-obtainable Information
 

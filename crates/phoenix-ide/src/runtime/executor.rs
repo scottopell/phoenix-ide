@@ -11474,16 +11474,13 @@ where
             .provider
             .map(|count| i64::try_from(count.tokens()).unwrap_or(i64::MAX))
             .or(reported_pressure);
-        let limit_pressure = self
-            .context
-            .continuation_token_limit()
-            .filter(|limit| accounting.occupancy() >= *limit)
-            .map(|_| i64::try_from(accounting.occupancy()).unwrap_or(i64::MAX));
+        let sweep_trigger = sweep_room * CLEAR_TRIGGER_NUM / CLEAR_TRIGGER_DEN;
+        let limit_pressure = (self.context.continuation_token_limit().is_some()
+            && accounting.occupancy() > sweep_trigger)
+            .then(|| i64::try_from(accounting.occupancy()).unwrap_or(i64::MAX));
         let reported_sweep = proposed_sweep
             && sweep_pressure.is_some_and(|pressure| {
-                pressure
-                    > i64::try_from(sweep_room * CLEAR_TRIGGER_NUM / CLEAR_TRIGGER_DEN)
-                        .unwrap_or(i64::MAX)
+                pressure > i64::try_from(sweep_trigger).unwrap_or(i64::MAX)
             });
         let initial_local = accounting.local_prediction;
         let attempt_capture = phoenix_llm::LlmAttemptCapture::new();
@@ -13103,12 +13100,15 @@ where
             ),
             ..model_capacity
         };
-        // An accepted opening, or a review the configured limit leaves no room
-        // for, is bound only by what the model can hold.
-        let capacity = if reserved_opening || limited_capacity.handoff_budget().is_err() {
-            model_capacity
-        } else {
+        // An accepted opening, or a review the configured limit leaves no useful
+        // room for, is bound only by what the model can hold.
+        let limit_leaves_room = limited_capacity
+            .handoff_budget()
+            .is_ok_and(|budget| budget >= capacity::SUCCESSOR_WORKING_ROOM_TOKENS);
+        let capacity = if limit_leaves_room && !reserved_opening {
             limited_capacity
+        } else {
+            model_capacity
         };
         let describe = |text: &str, authority: phoenix_core::domain::product_conversation::ContinuationOpeningAuthority| {
             let tokens = match authority {
@@ -19658,23 +19658,29 @@ mod authoritative_user_message_effect_tests {
     }
 
     #[tokio::test]
-    async fn manual_handoff_recovers_when_the_limit_leaves_no_room() {
-        let (mut rt, _storage, _rx) = runtime(
-            DirectTurnMaterializationEligibility::StaleAuthority,
-            AuthoritativeUserMessageMaterialization::StaleAuthority,
-        );
-        rt.context.context_window = 1_000_000;
-        rt.context.output_budget = 128_000;
-        // Below the minimum working room, so no handoff fits under it.
-        rt.context.set_continuation_token_limit(Some(8_000));
-        rt.state = ConvState::ContextExhausted {
-            summary: "generated".into(),
-        };
-        let review = rt
-            .review_handoff("continue from here".into(), false, None)
-            .await
-            .unwrap();
-        assert!(review.source.fits());
+    async fn manual_handoff_recovers_when_the_limit_leaves_no_useful_room() {
+        // Nothing left after working room, then only a sliver.
+        for limit in [8_000, 14_000] {
+            let (mut rt, _storage, _rx) = runtime(
+                DirectTurnMaterializationEligibility::StaleAuthority,
+                AuthoritativeUserMessageMaterialization::StaleAuthority,
+            );
+            rt.context.context_window = 1_000_000;
+            rt.context.output_budget = 128_000;
+            rt.context.set_continuation_token_limit(Some(limit));
+            rt.state = ConvState::ContextExhausted {
+                summary: "generated".into(),
+            };
+            let review = rt
+                .review_handoff("continue from here".into(), false, None)
+                .await
+                .unwrap();
+            assert!(review.source.fits());
+            assert!(review
+                .source
+                .handoff_target_tokens()
+                .is_some_and(|target| target > 100_000));
+        }
     }
 
     #[tokio::test]
@@ -37861,6 +37867,8 @@ mod stale_tool_result_clearing_tests {
             (90_000, None, None, false, 0),
             (90_000, None, Some(100_000), true, 1),
             (1_000, None, Some(5_000), true, 0),
+            (1_000, None, Some(14_000), true, 0),
+            (1_000, None, Some(100_000), false, 0),
         ] {
             let cwd = tempfile::TempDir::new().unwrap();
             let conv = "ordinary-proactive-clearing";

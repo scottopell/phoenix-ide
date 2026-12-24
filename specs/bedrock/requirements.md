@@ -857,7 +857,7 @@ WHEN planning, generating, or reviewing a successor's handoff under a configured
 THE SYSTEM SHALL bound the successor's input space by that limit as well as by the model's input capacity
 AND SHALL apply the same instruction, tool, and working-room reservations within the lower bound
 AND SHALL NOT apply that limit to an opening already accepted for a reserved successor
-AND, WHEN that limit leaves no handoff space in a review the model's own capacity would allow, SHALL review against the model's capacity
+AND, WHEN that limit leaves fewer than 8,192 tokens of handoff space in a review, SHALL review against the model's capacity
 
 **Rationale:** Users need graceful handling when conversations grow long. Triggering at 90% leaves room (~20k tokens on 200k models) for the continuation summary while avoiding hard failures. Rejecting tools at the threshold boundary prevents context overflow. A configured lower limit lets operators bound cost and quality drift on very large windows; bounding the handoff by the same limit leaves the successor room to work before it compacts again.
 
