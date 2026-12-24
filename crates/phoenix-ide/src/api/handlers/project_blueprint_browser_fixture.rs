@@ -222,9 +222,15 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
                 false,
             ),
             1 => {
-                assert!(request.messages.iter().any(|message| message.content.iter().any(
+                let results: Vec<_> = request
+                    .messages
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+                    .collect();
+                assert!(results.iter().any(
                     |block| matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == self.1.tool_id())
-                )), "provider did not receive the successful patch result");
+                ), "provider did not receive the successful patch result: {results:?}");
                 (
                     vec![ContentBlock::Text {
                         text: self.1.reply().into(),
