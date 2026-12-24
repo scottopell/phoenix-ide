@@ -8739,6 +8739,143 @@ mod product_creation_tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
+    async fn published_parent_first_custody_survives_v233_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("published-upgrade.db");
+        let git = root.path().join("git");
+        let shared = root.path().join("shared");
+        let disjoint = root.path().join("disjoint");
+        let destination = root.path().join("workspace");
+        for dir in [&git, &shared, &disjoint, &destination] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let db = Database::open_prefix_for_test(path.to_str().unwrap(), 233)
+            .await
+            .unwrap();
+        db.create_conversation(
+            "published-member",
+            "member",
+            destination.to_str().unwrap(),
+            true,
+            None,
+            Some("gpt-5"),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('published-project', 'Project', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, published_product_id, published_conversation_id, accepted_at_unix_micros, updated_at_unix_micros, claim_generation, project_capture_required) VALUES ('published-job', (SELECT product_conversation_id FROM conversations WHERE id = 'published-member'), 'published-project', '', 'phoenix-native', 'published', (SELECT product_conversation_id FROM conversations WHERE id = 'published-member'), 'published-member', 0, 0, 1, 1);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('published-job', 'published-project', 'managed');")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES ('published-job', 0, 'git_checkout', ?1, ?1, 'checkout', 'git-dir', 'common', NULL), ('published-job', 1, 'directory', ?2, ?2, NULL, NULL, NULL, 'shared')")
+            .bind(git.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO project_parent_first_preparations (request_id, destination, parent_identity, directory_identity, shared_link_attempted, shared_link_identity, generation, worker_id, claim_token) VALUES ('published-job', ?1, 'parent', 'directory', 1, 'link', 1, 'worker', 'token')")
+            .bind(destination.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES ('published-reservation', 'published-job', 1, ?1, ?2, 'present', 0, 0)")
+            .bind(git.to_str().unwrap()).bind(destination.join("0-managed").to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::raw_sql("INSERT INTO product_creation_project_root_starts (request_id, ordinal, exact_checkout_oid, logical_base, reservation_id) VALUES ('published-job', 0, '0123456789012345678901234567890123456789', 'main', 'published-reservation');
+            INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity) VALUES ('published-reservation', 'checkout', 'registration', 'common');
+            UPDATE work_scopes SET project_mapping_request_id = 'published-job' WHERE id = (SELECT work_scope_id FROM conversations WHERE id = 'published-member');")
+            .execute(db.pool()).await.unwrap();
+        let valid: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'published-job'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(valid, 1);
+        db.pool().close().await;
+        drop(db);
+        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+        crate::migrations::run_pending_migrations(db.pool())
+            .await
+            .unwrap();
+        let count: Option<i64> = sqlx::query_scalar("SELECT expected_root_count FROM product_creation_projects WHERE request_id = 'published-job'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(count, None);
+        let valid: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'published-job'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(valid, 1);
+        db.create_conversation(
+            "published-cleanup-conv",
+            "cleanup",
+            "/tmp",
+            true,
+            None,
+            Some("gpt-5"),
+        )
+        .await
+        .unwrap();
+        let lease_until = phoenix_time::utc_now() + chrono::Duration::minutes(5);
+        sqlx::query("INSERT INTO conversation_creation_jobs (id, conversation_id, status, stage, generation, intent_json, accepted_at, created_at, updated_at, cleanup_worker_id, cleanup_token, cleanup_lease_until) VALUES ('published-cleanup', 'published-cleanup-conv', 'cancelling', 'validate_intent', 1, '{}', 't', 't', 't', 'worker', 'token', ?1)")
+            .bind(lease_until.to_rfc3339()).execute(db.pool()).await.unwrap();
+        for (id, target) in [
+            ("published-git", &git),
+            ("published-shared", &shared),
+            ("published-disjoint", &disjoint),
+        ] {
+            sqlx::query("INSERT INTO conversation_creation_resource_reservations (id, job_id, generation, repository_identity, resource_identity, status, created_at, updated_at) VALUES (?1, 'published-cleanup', 1, '/tmp', ?2, 'cleanup_required', 't', 't')")
+                .bind(id).bind(target.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        }
+        let cleanup = crate::CreationCleanupJob {
+            job_id: "published-cleanup".into(),
+            conversation_id: "published-cleanup-conv".into(),
+            intent: crate::ConversationCreationIntent {
+                access_plan: None,
+                cwd: "/tmp".into(),
+                model: None,
+                effort: None,
+                text: "test".into(),
+                expansion_preflighted: false,
+                llm_text: None,
+                skill_invocation: None,
+                message_id: "message".into(),
+                images: vec![],
+                files: vec![],
+                mode: None,
+                base_branch: None,
+                checkout_ref: None,
+                seed_parent_id: None,
+                seed_label: None,
+                approved_task: None,
+            },
+            status: "cancelling".into(),
+            generation: 1,
+            worker_id: "worker".into(),
+            token: "token".into(),
+            lease_until,
+            reservations: vec![],
+        };
+        for (id, target) in [("published-git", &git), ("published-shared", &shared)] {
+            let error = db
+                .admit_legacy_creation_cleanup(
+                    &cleanup,
+                    id,
+                    "/tmp",
+                    target.to_str().unwrap(),
+                    "blocked",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, DbError::Serialization(ref message) if message.contains("active references"))
+            );
+            let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = ?1")
+                .bind(id).fetch_one(db.pool()).await.unwrap();
+            assert!(token.is_none());
+        }
+        assert!(db
+            .admit_legacy_creation_cleanup(
+                &cleanup,
+                "published-disjoint",
+                "/tmp",
+                disjoint.to_str().unwrap(),
+                "disjoint"
+            )
+            .await
+            .unwrap());
+        let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = 'published-disjoint'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(token.as_deref(), Some("disjoint"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn legacy_parent_first_intent_retains_both_inputs_after_upgrade() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("parent-first-upgrade.db");
