@@ -2993,6 +2993,29 @@ async fn ready_resource_metadata_challenge(url: &str) -> Option<HashMap<String, 
     Some(HashMap::from([("resource_metadata".into(), metadata)]))
 }
 
+async fn discover_oauth_resource_metadata(
+    client: &reqwest::Client,
+    url: &str,
+    challenge: &HashMap<String, String>,
+    retained: Option<&RetainedOAuthRequest>,
+) -> Result<oauth::ProtectedResourceMetadata, oauth::OAuthRequestError> {
+    use oauth::ResourceMetadataDiscovery::{AdvertisedOnly, AllowOriginFallback};
+    let discovery = if retained.is_some_and(|request| request.issuer.is_some()) {
+        AdvertisedOnly
+    } else {
+        AllowOriginFallback
+    };
+    match oauth::discover_protected_resource_metadata(client, url, challenge, discovery).await {
+        Err(error) if retained.is_some() => {
+            let Some(discovered) = ready_resource_metadata_challenge(url).await else {
+                return Err(error);
+            };
+            oauth::discover_protected_resource_metadata(client, url, &discovered, discovery).await
+        }
+        result => result,
+    }
+}
+
 #[allow(clippy::too_many_lines)] // Authorization discovery and the matching flow record share one scope.
 async fn prepare_oauth_flow(
     oauth_rt: &OAuthRuntime,
@@ -3055,15 +3078,8 @@ async fn prepare_oauth_flow(
                 .map_or_else(|| scopes.to_vec(), |request| request.scopes.clone()),
         )
     } else {
-        let prm = match oauth::fetch_protected_resource_metadata(&client, url, &challenge).await {
-            Err(error) if retained.is_some() => {
-                let Some(discovered) = ready_resource_metadata_challenge(url).await else {
-                    return Err(error);
-                };
-                oauth::fetch_protected_resource_metadata(&client, url, &discovered).await?
-            }
-            result => result?,
-        };
+        let prm =
+            discover_oauth_resource_metadata(&client, url, &challenge, retained.as_ref()).await?;
         let bound = if let Some(id) = retained
             .as_ref()
             .and_then(|request| request.loopback_registration_id)

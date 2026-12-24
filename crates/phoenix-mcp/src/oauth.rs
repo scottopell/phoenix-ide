@@ -865,6 +865,12 @@ fn auth_server_issuer_from_metadata(doc: &Value) -> Option<&str> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ResourceMetadataDiscovery {
+    AllowOriginFallback,
+    AdvertisedOnly,
+}
+
 /// Locate the Protected Resource Metadata for an MCP endpoint (REQ-MCP-009):
 /// the `resource_metadata` URI from the 401's challenge when present,
 /// otherwise the well-known locations.
@@ -877,6 +883,21 @@ pub async fn fetch_protected_resource_metadata(
     client: &reqwest::Client,
     mcp_url: &str,
     challenge: &HashMap<String, String>,
+) -> Result<ProtectedResourceMetadata, OAuthRequestError> {
+    discover_protected_resource_metadata(
+        client,
+        mcp_url,
+        challenge,
+        ResourceMetadataDiscovery::AllowOriginFallback,
+    )
+    .await
+}
+
+pub(super) async fn discover_protected_resource_metadata(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    challenge: &HashMap<String, String>,
+    discovery: ResourceMetadataDiscovery,
 ) -> Result<ProtectedResourceMetadata, OAuthRequestError> {
     let mut candidates = Vec::new();
     if let Some(from_challenge) = challenge.get("resource_metadata") {
@@ -913,7 +934,11 @@ pub async fn fetch_protected_resource_metadata(
     // issuer as the registration key under resource-advertised trust. This
     // keeps PRM-first behavior while unblocking servers like Atlassian's hosted
     // MCP endpoint.
-    if let Some(origin) = origin_from_url(mcp_url) {
+    let fallback_origin = match discovery {
+        ResourceMetadataDiscovery::AllowOriginFallback => origin_from_url(mcp_url),
+        ResourceMetadataDiscovery::AdvertisedOnly => None,
+    };
+    if let Some(origin) = fallback_origin {
         for candidate in as_metadata_candidates(&origin) {
             match fetch_json(client, &candidate).await {
                 Ok(doc) => {

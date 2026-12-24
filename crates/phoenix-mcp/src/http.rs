@@ -3732,6 +3732,105 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn ready_replacement_requires_resource_advertisement_of_the_retained_issuer() {
+        use crate::oauth::OAuthRequestError;
+        use crate::{prepare_oauth_flow, RetainedOAuthRequest};
+
+        const AS_METADATA: &str = "/.well-known/oauth-authorization-server";
+        const LINKED_METADATA: &str = "/linked-metadata";
+        for advertises_retained in [None, Some(false), Some(true)] {
+            let server = TestServer::start(vec![]).await;
+            let origin = server.base();
+            install_oauth_discovery(&server, true);
+            for path in [
+                "/.well-known/oauth-protected-resource/mcp",
+                "/.well-known/oauth-protected-resource",
+            ] {
+                server.route(path, status_response(404, &[]));
+            }
+            let challenge = advertises_retained.map_or_else(
+                || "Bearer".to_owned(),
+                |includes_retained| {
+                    let mut issuers = vec![format!("{origin}/sibling")];
+                    if includes_retained {
+                        issuers.push(origin.clone());
+                    }
+                    server.route(
+                        LINKED_METADATA,
+                        json_doc(&serde_json::json!({ "authorization_servers": issuers })),
+                    );
+                    format!("Bearer resource_metadata=\"{origin}{LINKED_METADATA}\"")
+                },
+            );
+            server.route(
+                "/mcp",
+                status_response(401, &[("www-authenticate", &challenge)]),
+            );
+            let manager = McpClientManager::new();
+            manager.set_oauth_redirect_base(REDIRECT_BASE.into());
+            manager
+                .oauth
+                .store()
+                .upsert_registration(&none_registration(&origin))
+                .await
+                .unwrap();
+            let config = http_config(&server.url, HttpAuth::None);
+            let prepare = |retained| {
+                prepare_oauth_flow(&manager.oauth, "remote", &config, None, vec![], retained)
+            };
+            let retained = |issuer| RetainedOAuthRequest {
+                issuer,
+                scopes: vec!["mcp.read".into()],
+                loopback_registration_id: None,
+            };
+
+            assert!(prepare(None).await.is_ok(), "ordinary fallback");
+            assert!(
+                prepare(Some(retained(None))).await.is_ok(),
+                "legacy fallback"
+            );
+            assert!(server.recorded_for_path("/mcp").is_empty());
+            let as_requests = server.recorded_for_path(AS_METADATA).len();
+            assert!(as_requests > 0);
+
+            let result = prepare(Some(retained(Some(origin.clone())))).await;
+            match advertises_retained {
+                None => assert!(result.is_err(), "AS metadata alone is not advertisement"),
+                Some(false) => assert!(matches!(result, Err(OAuthRequestError::Rejected(_)))),
+                Some(true) => {
+                    let (flow, _) = result.expect("a genuinely advertised retained issuer works");
+                    assert_eq!(flow.issuer, origin);
+                }
+            }
+            let posts = server
+                .recorded()
+                .into_iter()
+                .filter(|(method, _)| method == "POST")
+                .map(|(_, rpc)| rpc)
+                .collect::<Vec<_>>();
+            assert_eq!(posts, ["initialize"]);
+            assert_eq!(
+                server.recorded_for_path(LINKED_METADATA).len(),
+                usize::from(advertises_retained.is_some())
+            );
+            assert_eq!(
+                server.recorded_for_path(AS_METADATA).len(),
+                as_requests + usize::from(advertises_retained == Some(true))
+            );
+            for path in [
+                "/.well-known/oauth-authorization-server/sibling",
+                "/.well-known/openid-configuration/sibling",
+                "/sibling/.well-known/openid-configuration",
+            ] {
+                assert!(
+                    server.recorded_for_path(path).is_empty(),
+                    "unexpected request to {path}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn oauth_metadata_alternatives_survive_temporary_primary_failures() {
         for status in [408, 429, 500, 502, 503, 504] {
             for resource_metadata in [true, false] {
