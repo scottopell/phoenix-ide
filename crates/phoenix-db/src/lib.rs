@@ -326,7 +326,8 @@ use sqlite_telemetry::{SqliteOperation, SqliteTelemetry};
 #[cfg(any(test, feature = "test-support"))]
 use sqlx::sqlite::SqliteTransactionManager;
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+    SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
+    SqliteSynchronous,
 };
 use sqlx::{Connection, Row, Sqlite, SqlitePool, Transaction};
 #[cfg(any(test, feature = "test-support"))]
@@ -1116,7 +1117,14 @@ pub struct McpBrokerGrantFields {
     pub expires_at: i64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum McpBrokerBearerKind {
+    Saved,
+    Renewed,
+}
+
 pub struct McpBrokerAccessGrant {
+    pub kind: McpBrokerBearerKind,
     pub metadata: McpBrokerGrantFields,
     pub access_token: String,
 }
@@ -1125,6 +1133,7 @@ pub enum McpBrokerGrantState<T> {
     Available(T),
     RemovalPending,
     Disabled,
+    RotationPending(McpBrokerGrantFields),
     Missing,
     ScopesMissing,
     ScopeMetadataInvalid,
@@ -1170,13 +1179,17 @@ fn decode_mcp_broker_grant<T>(
         }
         Err(error) => return Err(error),
     };
-    available(McpBrokerGrantFields {
+    let metadata = McpBrokerGrantFields {
         grant_id,
         resource_uri,
         scopes,
         expires_at,
-    })
-    .map(McpBrokerGrantState::Available)
+    };
+    if row.try_get::<i64, _>("broker_rotation_state")? == 1 {
+        Ok(McpBrokerGrantState::RotationPending(metadata))
+    } else {
+        available(metadata).map(McpBrokerGrantState::Available)
+    }
 }
 
 macro_rules! mcp_broker_grant_projection {
@@ -1187,6 +1200,7 @@ macro_rules! mcp_broker_grant_projection {
                        EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1) AS disabled
              )
              SELECT removal_pending, disabled, grant_id, resource_uri, expires_at,
+                    COALESCE(broker_rotation_state, 0) AS broker_rotation_state,
                     COALESCE(length(CAST(scopes AS BLOB)) > ?2, 0) AS scopes_too_large,
                     CASE WHEN length(CAST(scopes AS BLOB)) <= ?2 THEN scopes END AS scopes",
             $extra_columns,
@@ -1195,6 +1209,77 @@ macro_rules! mcp_broker_grant_projection {
                   AND gmail_desktop_binding IS NULL",
         )
     };
+}
+
+macro_rules! mcp_broker_exact_row {
+    ($statement:literal, $pending:literal $(, $suffix:literal)?) => {
+        concat!(
+            $statement,
+            " WHERE server_name = ?1 AND grant_id = ?2 AND resource_uri = ?3
+                AND loopback_registration_id IS ?4 AND gmail_desktop_binding IS NULL
+                AND scopes = ?5 AND access_token = ?6 AND refresh_token IS ?7 AND expires_at = ?8
+                AND refresh_issuer = ?9 AND refresh_endpoint = ?10 AND refresh_client_id = ?11
+                AND ((?4 IS NULL AND EXISTS (
+                   SELECT 1 FROM mcp_oauth_registrations WHERE auth_server = ?9 AND client_id = ?11
+                       AND redirect_uri IS ?12 AND client_secret IS ?13 AND token_endpoint_auth_method = ?14
+                )) OR (?4 IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM mcp_oauth_loopback_registrations WHERE id = ?4 AND auth_server = ?9 AND client_id = ?11
+                       AND redirect_uri IS ?12 AND client_secret IS ?13 AND token_endpoint_auth_method = ?14
+                )))
+                AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
+                AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)
+                AND broker_rotation_state IN (",
+            $pending,
+            ")" $(, $suffix)?,
+        )
+    };
+}
+
+fn broker_registration_identity(registration: &McpOAuthRegistrationRow) -> Vec<u8> {
+    use sha2::Digest as _;
+    let stable = serde_json::to_vec(&(
+        "mcp-broker-registration-v1",
+        &registration.auth_server,
+        &registration.client_id,
+        &registration.redirect_uri,
+        &registration.client_secret,
+        &registration.token_endpoint_auth_method,
+    ))
+    .expect("registration consists only of strings");
+    sha2::Sha256::digest(stable).to_vec()
+}
+
+fn bind_mcp_broker_exact_row<'a>(
+    statement: &'static str,
+    grant: &'a McpOAuthGrantId,
+    current: &'a McpOAuthTokenWrite,
+    raw_scopes: &'a str,
+    registration: &'a McpOAuthRegistrationRow,
+) -> Option<sqlx::query::Query<'a, Sqlite, SqliteArguments>> {
+    let target = current.refresh_target.as_ref()?;
+    if target.issuer != registration.auth_server
+        || target.client_id != registration.client_id
+        || current.gmail_desktop_binding.is_some()
+    {
+        return None;
+    }
+    Some(
+        sqlx::query(statement)
+            .bind(&current.server_name)
+            .bind(grant.as_bytes().as_slice())
+            .bind(&current.resource_uri)
+            .bind(current.loopback_registration_id)
+            .bind(raw_scopes)
+            .bind(&current.access_token)
+            .bind(&current.refresh_token)
+            .bind(current.expires_at)
+            .bind(&target.issuer)
+            .bind(&target.token_endpoint)
+            .bind(&target.client_id)
+            .bind(&registration.redirect_uri)
+            .bind(&registration.client_secret)
+            .bind(&registration.token_endpoint_auth_method),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4449,7 +4534,9 @@ impl Database {
                  refresh_issuer = excluded.refresh_issuer,
                  refresh_endpoint = excluded.refresh_endpoint,
                  refresh_client_id = excluded.refresh_client_id,
-                 gmail_desktop_binding = excluded.gmail_desktop_binding",
+                 gmail_desktop_binding = excluded.gmail_desktop_binding,
+                 broker_rotation_state = excluded.broker_rotation_state,
+                 broker_accepted_registration = NULL",
         )
         .bind(&token.server_name)
         .bind(&token.resource_uri)
@@ -4502,7 +4589,8 @@ impl Database {
             "UPDATE mcp_oauth_tokens
              SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
                  loopback_registration_id = ?7, grant_id = ?8,
-                 refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11
+                 refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11,
+                 broker_rotation_state = 0, broker_accepted_registration = NULL
              WHERE server_name = ?1 AND resource_uri = ?2
                  AND grant_id = ?12 AND scopes = ?13 AND refresh_client_id IS NULL
                  AND gmail_desktop_binding IS NULL
@@ -4540,6 +4628,221 @@ impl Database {
         Ok(changed.rows_affected() == 1)
     }
 
+    /// Read the exact bounded scope column for a broker refresh comparison.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot read the row.
+    pub async fn mcp_broker_scope_predecessor(
+        &self,
+        slot: &str,
+        grant: McpOAuthGrantId,
+    ) -> DbResult<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT scopes FROM mcp_oauth_tokens WHERE server_name = ?1
+            AND grant_id = ?2 AND length(CAST(scopes AS BLOB)) <= ?3",
+        )
+        .bind(slot)
+        .bind(grant.as_bytes().as_slice())
+        .bind(mcp_broker_scopes::SCOPE_BYTE_LIMIT)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Stage a broker rotation against the exact previously admitted row and registration.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot complete the comparison and update.
+    pub async fn refresh_mcp_broker_grant(
+        &self,
+        grant: McpOAuthGrantId,
+        previous: &McpOAuthTokenWrite,
+        previous_scope_text: &str,
+        registration: &McpOAuthRegistrationRow,
+        token: &McpOAuthTokenWrite,
+    ) -> DbResult<bool> {
+        self.settle_mcp_broker_rotation(
+            grant,
+            previous,
+            previous_scope_text,
+            registration,
+            token,
+            true,
+        )
+        .await
+    }
+
+    /// Clear a spent refresh credential without enabling the slot or publishing an access bearer.
+    /// A different predecessor, even with the same grant ID, is not affected.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot compare and update the exact predecessor.
+    pub async fn retire_mcp_broker_refresh(
+        &self,
+        grant: McpOAuthGrantId,
+        previous: &McpOAuthTokenWrite,
+        raw_scopes: &str,
+    ) -> DbResult<bool> {
+        let Some(target) = previous.refresh_target.as_ref() else {
+            return Ok(false);
+        };
+        Ok(sqlx::query(
+            "UPDATE mcp_oauth_tokens SET refresh_token = NULL
+            WHERE server_name = ?1 AND grant_id = ?2 AND resource_uri = ?3
+                AND loopback_registration_id IS ?4 AND gmail_desktop_binding IS NULL
+                AND scopes = ?5 AND access_token = ?6 AND refresh_token = ?7 AND expires_at = ?8
+                AND refresh_issuer = ?9 AND refresh_endpoint = ?10 AND refresh_client_id = ?11
+                AND broker_rotation_state IN (0, 2)",
+        )
+        .bind(&previous.server_name)
+        .bind(grant.as_bytes().as_slice())
+        .bind(&previous.resource_uri)
+        .bind(previous.loopback_registration_id)
+        .bind(raw_scopes)
+        .bind(&previous.access_token)
+        .bind(&previous.refresh_token)
+        .bind(previous.expires_at)
+        .bind(&target.issuer)
+        .bind(&target.token_endpoint)
+        .bind(&target.client_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    /// Persist a retained broker rotation through ordinary manager recovery, or stage it for broker acceptance.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot compare and update the exact predecessor.
+    pub async fn settle_mcp_broker_rotation(
+        &self,
+        grant: McpOAuthGrantId,
+        previous: &McpOAuthTokenWrite,
+        previous_scope_text: &str,
+        registration: &McpOAuthRegistrationRow,
+        token: &McpOAuthTokenWrite,
+        pending: bool,
+    ) -> DbResult<bool> {
+        if token.refresh_target != previous.refresh_target
+            || token.server_name != previous.server_name
+            || token.resource_uri != previous.resource_uri
+            || token.loopback_registration_id != previous.loopback_registration_id
+            || token.gmail_desktop_binding.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(query) = bind_mcp_broker_exact_row(
+            mcp_broker_exact_row!(
+                "UPDATE mcp_oauth_tokens SET scopes = ?15, access_token = ?16,
+                     refresh_token = ?17, expires_at = ?18, broker_rotation_state = ?19, broker_accepted_registration = NULL",
+                "0, 2"
+            ),
+            &grant,
+            previous,
+            previous_scope_text,
+            registration,
+        ) else {
+            return Ok(false);
+        };
+        let changed = query
+            .bind(&token.scopes)
+            .bind(&token.access_token)
+            .bind(&token.refresh_token)
+            .bind(token.expires_at)
+            .bind(pending)
+            .execute(&self.pool)
+            .await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    /// Publish a staged broker rotation only if both the row and its registration still match.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot complete the comparison and update.
+    pub async fn accept_mcp_broker_rotation(
+        &self,
+        grant: McpOAuthGrantId,
+        current: &McpOAuthTokenWrite,
+        registration: &McpOAuthRegistrationRow,
+    ) -> DbResult<bool> {
+        let Some(query) = bind_mcp_broker_exact_row(
+            mcp_broker_exact_row!("UPDATE mcp_oauth_tokens SET broker_rotation_state = 2, broker_accepted_registration = ?15", "1"),
+            &grant,
+            current,
+            &current.scopes,
+            registration,
+        ) else {
+            return Ok(false);
+        };
+        Ok(query
+            .bind(broker_registration_identity(registration))
+            .execute(&self.pool)
+            .await?
+            .rows_affected()
+            == 1)
+    }
+
+    /// Check the exact published row and registration in a single `SQLite` snapshot.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot perform the comparison.
+    pub async fn approved_mcp_broker_rotation_current(
+        &self,
+        grant: McpOAuthGrantId,
+        current: &McpOAuthTokenWrite,
+        registration: &McpOAuthRegistrationRow,
+    ) -> DbResult<bool> {
+        let Some(query) = bind_mcp_broker_exact_row(
+            mcp_broker_exact_row!(
+                "SELECT 1 FROM mcp_oauth_tokens",
+                "2",
+                " AND broker_accepted_registration = ?15"
+            ),
+            &grant,
+            current,
+            &current.scopes,
+            registration,
+        ) else {
+            return Ok(false);
+        };
+        Ok(query
+            .bind(broker_registration_identity(registration))
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
+    /// Prove the exact currently approved broker refresh predecessor and registration before exchange.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot perform the comparison.
+    pub async fn mcp_broker_predecessor_current(
+        &self,
+        grant: McpOAuthGrantId,
+        current: &McpOAuthTokenWrite,
+        raw_scopes: &str,
+        registration: &McpOAuthRegistrationRow,
+    ) -> DbResult<bool> {
+        let Some(query) = bind_mcp_broker_exact_row(
+            mcp_broker_exact_row!(
+                "SELECT 1 FROM mcp_oauth_tokens",
+                "0, 2",
+                " AND (broker_rotation_state = 0 OR broker_accepted_registration = ?15)"
+            ),
+            &grant,
+            current,
+            raw_scopes,
+            registration,
+        ) else {
+            return Ok(false);
+        };
+        Ok(query
+            .bind(broker_registration_identity(registration))
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
     /// Persist a refresh only if its predecessor still occupies the slot.
     /// Returns `false` if the grant was removed or replaced.
     ///
@@ -4554,7 +4857,8 @@ impl Database {
         let changed = sqlx::query(
             "UPDATE mcp_oauth_tokens
              SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
-                 refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11
+                 refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11,
+                 broker_rotation_state = 0, broker_accepted_registration = NULL
              WHERE server_name = ?1 AND resource_uri = ?2 AND loopback_registration_id IS ?7
                  AND grant_id = ?8 AND gmail_desktop_binding IS ?12
                  AND (gmail_desktop_binding IS NULL OR
@@ -4666,7 +4970,8 @@ impl Database {
     /// Returns a [`DbError`] if the underlying database operation fails.
     pub async fn mcp_broker_grant(&self, name: &str) -> DbResult<McpBrokerGrant> {
         let row = sqlx::query(mcp_broker_grant_projection!(
-            ", CASE WHEN length(CAST(scopes AS BLOB)) <= ?2 THEN access_token END AS access_token"
+            ", CASE WHEN broker_rotation_state != 1 AND length(CAST(scopes AS BLOB)) <= ?2
+                    THEN access_token END AS access_token"
         ))
         .bind(name)
         .bind(SCOPE_BYTE_LIMIT)
@@ -4674,6 +4979,11 @@ impl Database {
         .await?;
         Ok(decode_mcp_broker_grant(&row, |metadata| {
             Ok(McpBrokerAccessGrant {
+                kind: if row.try_get::<i64, _>("broker_rotation_state")? == 2 {
+                    McpBrokerBearerKind::Renewed
+                } else {
+                    McpBrokerBearerKind::Saved
+                },
                 metadata,
                 access_token: row.try_get("access_token")?,
             })
@@ -20678,6 +20988,247 @@ mod tests {
         assert!(persisted.token.refresh_target == Some(target));
     }
 
+    fn broker_rotation_tokens() -> (
+        McpOAuthRegistrationRow,
+        McpOAuthTokenWrite,
+        McpOAuthTokenWrite,
+    ) {
+        let registration = McpOAuthRegistrationRow {
+            auth_server: "https://as.example".into(),
+            client_id: "calendar-client".into(),
+            client_secret: Some("synthetic-secret".into()),
+            token_endpoint_auth_method: "client_secret_post".into(),
+            redirect_uri: Some("http://127.0.0.1:49173/callback".into()),
+        };
+        let previous = McpOAuthTokenWrite {
+            server_name: "calendar".into(),
+            resource_uri: "https://mcp.example/mcp".into(),
+            refresh_target: Some(McpOAuthRefreshTarget {
+                issuer: registration.auth_server.clone(),
+                client_id: registration.client_id.clone(),
+                token_endpoint: "https://as.example/token".into(),
+            }),
+            scopes: "calendar.read  events.read".into(),
+            access_token: "first-access".into(),
+            refresh_token: Some("first-refresh".into()),
+            expires_at: 1_900_000_000,
+            loopback_registration_id: None,
+            gmail_desktop_binding: None,
+        };
+        let rotated = McpOAuthTokenWrite {
+            scopes: "events.read calendar.read".into(),
+            access_token: "rotated-access".into(),
+            refresh_token: Some("rotated-refresh".into()),
+            expires_at: previous.expires_at + 3600,
+            ..previous.clone()
+        };
+        (registration, previous, rotated)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn mcp_broker_rotation_stays_private_across_restart_until_exact_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth.db");
+        let path = path.to_str().unwrap();
+        let db = Database::open_migrated_for_test(path).await.unwrap();
+        let (registration, previous, rotated) = broker_rotation_tokens();
+        let slot = &previous.server_name;
+        db.upsert_mcp_oauth_registration(&registration)
+            .await
+            .unwrap();
+        let id = db.replace_mcp_oauth_token(&previous).await.unwrap();
+        assert!(db
+            .refresh_mcp_broker_grant(id, &previous, &previous.scopes, &registration, &rotated)
+            .await
+            .unwrap());
+        db.pool().close().await;
+        let db = Database::open_migrated_for_test(path).await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant(slot).await.unwrap(),
+            McpBrokerGrantState::RotationPending(_)
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant_metadata(slot).await.unwrap(),
+            McpBrokerGrantState::RotationPending(_)
+        ));
+        assert!(!db
+            .refresh_mcp_broker_grant(id, &rotated, &rotated.scopes, &registration, &rotated)
+            .await
+            .unwrap());
+        assert!(!db
+            .approved_mcp_broker_rotation_current(id, &rotated, &registration)
+            .await
+            .unwrap());
+
+        let reordered_scopes = McpOAuthTokenWrite {
+            scopes: "calendar.read events.read".into(),
+            ..rotated.clone()
+        };
+        let changed_bearer = McpOAuthTokenWrite {
+            access_token: "other-access".into(),
+            ..rotated.clone()
+        };
+        for wrong in [&previous, &reordered_scopes, &changed_bearer] {
+            assert!(!db
+                .accept_mcp_broker_rotation(id, wrong, &registration)
+                .await
+                .unwrap());
+        }
+        let changed_registration = McpOAuthRegistrationRow {
+            client_secret: Some("changed-secret".into()),
+            ..registration.clone()
+        };
+        db.upsert_mcp_oauth_registration(&changed_registration)
+            .await
+            .unwrap();
+        assert!(!db
+            .accept_mcp_broker_rotation(id, &rotated, &registration)
+            .await
+            .unwrap());
+        db.upsert_mcp_oauth_registration(&registration)
+            .await
+            .unwrap();
+        db.disable_mcp_server(slot).await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant(slot).await.unwrap(),
+            McpBrokerGrantState::Disabled
+        ));
+        assert!(!db
+            .accept_mcp_broker_rotation(id, &rotated, &registration)
+            .await
+            .unwrap());
+        db.record_mcp_oauth_removal(slot).await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant_metadata(slot).await.unwrap(),
+            McpBrokerGrantState::RemovalPending
+        ));
+        db.enable_mcp_server(slot).await.unwrap();
+        assert!(!db
+            .accept_mcp_broker_rotation(id, &rotated, &registration)
+            .await
+            .unwrap());
+        db.cancel_mcp_oauth_removal(slot).await.unwrap();
+
+        assert!(db
+            .accept_mcp_broker_rotation(id, &rotated, &registration)
+            .await
+            .unwrap());
+        assert!(!db
+            .accept_mcp_broker_rotation(id, &rotated, &registration)
+            .await
+            .unwrap());
+        assert!(db
+            .approved_mcp_broker_rotation_current(id, &rotated, &registration)
+            .await
+            .unwrap());
+        assert!(matches!(db.mcp_broker_grant(slot).await.unwrap(),
+            McpBrokerGrantState::Available(saved) if saved.access_token == rotated.access_token));
+        db.upsert_mcp_oauth_registration(&changed_registration)
+            .await
+            .unwrap();
+        assert!(!db
+            .approved_mcp_broker_rotation_current(id, &rotated, &registration)
+            .await
+            .unwrap());
+        assert!(!db
+            .approved_mcp_broker_rotation_current(id, &rotated, &changed_registration)
+            .await
+            .unwrap());
+        db.pool().close().await;
+        let db = Database::open_migrated_for_test(path).await.unwrap();
+        assert!(!db
+            .approved_mcp_broker_rotation_current(id, &rotated, &changed_registration)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn mcp_broker_retained_response_settled_by_ordinary_oauth_does_not_stay_pending() {
+        let db = Database::open_in_memory().await.unwrap();
+        let (registration, previous, rotated) = broker_rotation_tokens();
+        db.upsert_mcp_oauth_registration(&registration)
+            .await
+            .unwrap();
+        let grant = db.replace_mcp_oauth_token(&previous).await.unwrap();
+        let mut wrong = previous.clone();
+        wrong.refresh_token = Some("not-the-predecessor".into());
+        assert!(!db
+            .settle_mcp_broker_rotation(
+                grant,
+                &wrong,
+                &previous.scopes,
+                &registration,
+                &rotated,
+                false
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .settle_mcp_broker_rotation(
+                grant,
+                &previous,
+                &previous.scopes,
+                &registration,
+                &rotated,
+                false
+            )
+            .await
+            .unwrap());
+        assert!(
+            matches!(db.mcp_broker_grant(&previous.server_name).await.unwrap(),
+            McpBrokerGrantState::Available(grant) if grant.kind == McpBrokerBearerKind::Saved && grant.access_token == rotated.access_token)
+        );
+        assert!(!db
+            .approved_mcp_broker_rotation_current(grant, &rotated, &registration)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn mcp_broker_rotation_state_does_not_follow_other_writes() {
+        let db = Database::open_in_memory().await.unwrap();
+        let (registration, mut previous, mut rotated) = broker_rotation_tokens();
+        let loopback = db
+            .retain_mcp_oauth_loopback_registration(&registration)
+            .await
+            .unwrap();
+        previous.loopback_registration_id = Some(loopback.id);
+        rotated.loopback_registration_id = Some(loopback.id);
+        let id = db.replace_mcp_oauth_token(&previous).await.unwrap();
+        let slot = &previous.server_name;
+        assert!(db
+            .refresh_mcp_broker_grant(id, &previous, &previous.scopes, &registration, &rotated)
+            .await
+            .unwrap());
+        assert!(db
+            .accept_mcp_broker_rotation(id, &rotated, &registration)
+            .await
+            .unwrap());
+        assert!(db
+            .approved_mcp_broker_rotation_current(id, &rotated, &registration)
+            .await
+            .unwrap());
+        assert!(db
+            .refresh_mcp_broker_grant(id, &rotated, &rotated.scopes, &registration, &previous)
+            .await
+            .unwrap());
+        assert!(db.refresh_mcp_oauth_token(id, &rotated).await.unwrap());
+        assert!(matches!(db.mcp_broker_grant(slot).await.unwrap(),
+            McpBrokerGrantState::Available(saved) if saved.access_token == rotated.access_token));
+        assert!(db
+            .refresh_mcp_broker_grant(id, &rotated, &rotated.scopes, &registration, &previous)
+            .await
+            .unwrap());
+        let replacement_id = db.replace_mcp_oauth_token(&previous).await.unwrap();
+        assert!(matches!(db.mcp_broker_grant_metadata(slot).await.unwrap(),
+            McpBrokerGrantState::Available(saved) if saved.grant_id == replacement_id));
+        assert!(!db
+            .accept_mcp_broker_rotation(id, &previous, &registration)
+            .await
+            .unwrap());
+    }
+
     #[tokio::test]
     async fn mcp_broker_projections_report_the_exact_slot_and_honor_removal_and_disable() {
         let db = Database::open_in_memory().await.unwrap();
@@ -20890,7 +21441,7 @@ mod tests {
             "ALTER TABLE mcp_oauth_tokens RENAME TO stored_tokens;
              CREATE VIEW mcp_oauth_tokens AS
              SELECT server_name, grant_id, resource_uri, scopes, expires_at, access_token,
-                    gmail_desktop_binding,
+                    gmail_desktop_binding, broker_rotation_state,
                     json_extract('malformed ' || refresh_token, '$') AS refresh_token
              FROM stored_tokens;",
         )
@@ -20905,6 +21456,7 @@ mod tests {
             "DROP VIEW mcp_oauth_tokens;
              CREATE VIEW mcp_oauth_tokens AS
              SELECT server_name, grant_id, resource_uri, scopes, expires_at, gmail_desktop_binding,
+                    broker_rotation_state,
                     json_extract('malformed ' || access_token, '$') AS access_token,
                     json_extract('malformed ' || refresh_token, '$') AS refresh_token
              FROM stored_tokens;",
@@ -20917,6 +21469,22 @@ mod tests {
             McpBrokerGrantState::Available(_)
         ));
         assert!(db.mcp_broker_grant("calendar").await.is_err());
+        sqlx::query("UPDATE stored_tokens SET broker_rotation_state = 1")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::RotationPending(_),
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+            McpBrokerGrantState::RotationPending(_),
+        ));
+        sqlx::query("UPDATE stored_tokens SET broker_rotation_state = 0")
+            .execute(db.pool())
+            .await
+            .unwrap();
         // TEXT length stops at NUL; the BLOB byte length must see the entire field.
         sqlx::query("UPDATE stored_tokens SET scopes = ?")
             .bind(format!("read\0{}", "x".repeat(MCP_BROKER_SCOPE_MAX_BYTES)))

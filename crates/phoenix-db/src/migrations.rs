@@ -1252,6 +1252,17 @@ const MIGRATIONS: &[Migration] = &[
         WHEN OLD.cleanup_effect_token IS NOT NULL
         BEGIN SELECT RAISE(ABORT, 'legacy cleanup effect requires settlement'); END;",
     },
+    Migration {
+        version: 232,
+        name: "mcp_broker_rotation_state",
+        sql: "ALTER TABLE mcp_oauth_tokens ADD COLUMN broker_rotation_state INTEGER NOT NULL
+              DEFAULT 0 CHECK (broker_rotation_state IN (0, 1, 2));
+              ALTER TABLE mcp_oauth_tokens ADD COLUMN broker_accepted_registration BLOB CHECK (
+                  (broker_rotation_state = 2 AND typeof(broker_accepted_registration) = 'blob'
+                      AND length(broker_accepted_registration) = 32)
+                  OR (broker_rotation_state != 2 AND broker_accepted_registration IS NULL)
+              );",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17841,6 +17852,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (232, "mcp_broker_rotation_state"),
         (231, "legacy_creation_cleanup_admission"),
         (230, "product_creation_custody_epoch"),
         (229, "product_creation_cleanup_evidence"),
@@ -23994,6 +24006,31 @@ pub(crate) mod tests {
         assert!(
             dup.is_err(),
             "second token row for one server must violate the primary key"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_broker_rotation_migration_preserves_published_grants() {
+        use crate::{Database, McpBrokerGrantState};
+
+        let db = Database::open_in_memory_prefix_for_test(231).await.unwrap();
+        sqlx::query(
+            "INSERT INTO mcp_oauth_tokens (server_name, resource_uri, scopes, access_token, expires_at, grant_id)
+             VALUES ('calendar', 'https://mcp.example/mcp', 'calendar.read', 'synthetic-access', 100, zeroblob(16))",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        run_pending_migrations(db.pool()).await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::Available(_),
+        ));
+        assert!(
+            sqlx::query("UPDATE mcp_oauth_tokens SET broker_rotation_state = 3")
+                .execute(db.pool())
+                .await
+                .is_err()
         );
     }
 
