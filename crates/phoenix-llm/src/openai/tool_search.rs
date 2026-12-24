@@ -89,6 +89,7 @@ fn omit_byte_format(schema: &mut Value) {
     };
     if object.get("format").and_then(Value::as_str) == Some("byte") {
         object.remove("format");
+        tracing::debug!("omitting unsupported byte format from OpenAI Responses tool schema");
     }
     for (key, value) in object {
         match key.as_str() {
