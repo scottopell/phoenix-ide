@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -181,9 +181,8 @@ fn apply(
         };
         file.write_all(plan.resulting_content.as_bytes())
             .map_err(|e| e.to_string())?;
-        if unsafe { libc::fchmod(file.as_raw_fd(), before.mode() & 0o777) } != 0 {
-            return Err(io::Error::last_os_error().to_string());
-        }
+        file.set_permissions(std::fs::Permissions::from_mode(before.mode() & 0o777))
+            .map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         let current = open_at(
             &dir,
@@ -244,6 +243,36 @@ mod tests {
             "patches": [{"operation":"replace", "oldText":"before", "newText":"after"}]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn private_patch_rejects_links_at_allowed_target() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("managed");
+        std::fs::create_dir(&root).unwrap();
+        let outside = fixture.path().join("outside");
+        std::fs::write(&outside, "before").unwrap();
+        let target = root.join("keep");
+        let meta = std::fs::metadata(&root).unwrap();
+        let identity = format!("{}:{}", meta.dev(), meta.ino());
+        let planner = Mutex::new(PatchPlanner::new());
+
+        symlink(&outside, &target).unwrap();
+        assert!(apply(&root, &identity, &input("0-managed/keep"), &planner).is_err());
+        assert!(std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "before");
+
+        std::fs::remove_file(&target).unwrap();
+        std::fs::hard_link(&outside, &target).unwrap();
+        assert!(apply(&root, &identity, &input("0-managed/keep"), &planner).is_err());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().ino(),
+            std::fs::metadata(&outside).unwrap().ino()
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "before");
     }
 
     #[test]

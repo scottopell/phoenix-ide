@@ -631,12 +631,6 @@ struct ProductionDirectTurnDispatcher {
 impl DirectTurnDispatcher for ProductionDirectTurnDispatcher {
     #[allow(clippy::too_many_lines)]
     async fn dispatch(&self, conversation_id: &str, event: Event) -> Result<(), String> {
-        #[cfg(unix)]
-        let _acceptance_guard = self
-            .addressed
-            .manager
-            .lock_message_acceptance(conversation_id)
-            .await;
         let Event::AuthoritativeUserMessage { authority, .. } = &event else {
             return Err("direct-turn dispatch requires an authoritative message".into());
         };
@@ -655,6 +649,11 @@ impl DirectTurnDispatcher for ProductionDirectTurnDispatcher {
         }
         #[cfg(unix)]
         {
+            let _acceptance_guard = self
+                .addressed
+                .manager
+                .lock_message_acceptance(conversation_id)
+                .await;
             if private {
                 let dispatched = self
                     .addressed
