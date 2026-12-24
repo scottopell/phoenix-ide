@@ -13,6 +13,7 @@ pub(crate) enum Reason {
     NonHttps,
     Disabled,
     RemovalPending,
+    RotationPending,
     GrantMissing,
     GrantExpired,
     ResourceMismatch,
@@ -73,6 +74,13 @@ async fn review(
             McpBrokerGrantState::Available(grant) => grant,
             McpBrokerGrantState::RemovalPending => return Err(Reason::RemovalPending),
             McpBrokerGrantState::Disabled => return Err(Reason::Disabled),
+            McpBrokerGrantState::RotationPending(metadata) => {
+                check_metadata(&metadata, &endpoint).map_err(|error| match error {
+                    Eligibility::Expired => Reason::GrantExpired,
+                    Eligibility::ResourceMismatch => Reason::ResourceMismatch,
+                })?;
+                return Err(Reason::RotationPending);
+            }
             McpBrokerGrantState::Missing => return Err(Reason::GrantMissing),
             McpBrokerGrantState::ScopesMissing => return Err(Reason::ScopesMissing),
             McpBrokerGrantState::ScopeMetadataInvalid => return Err(Reason::ScopeMetadataInvalid),

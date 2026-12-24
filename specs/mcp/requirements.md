@@ -403,8 +403,12 @@ endpoint.
 WHEN sign-in fails at the OAuth callback, THE SYSTEM SHALL report the failure
 stage using fixed diagnostics: malformed redirect, unmatched state, missing or
 mismatched issuer, transport failure, token endpoint rejection, unusable token
-response, grant validation, or persistence. For token endpoint rejections the
-system SHALL report the HTTP status class and MAY classify a bounded error
+response, grant validation, or persistence. For an authorization-error redirect,
+Phoenix SHALL validate the state and issuer before showing a fixed message for
+recognized error codes: refusal, rejected permissions, client registration,
+request settings, required browser interaction, or provider service failure.
+It SHALL use a generic message for unknown codes. For token endpoint rejections,
+Phoenix SHALL report the HTTP status class and MAY classify a bounded error
 response using an allowlist of OAuth error codes and exact known conditions.
 The diagnostic SHALL NOT include callback values, URLs, credentials, or raw
 provider response fields. A failed callback SHALL NOT resolve or alter a
@@ -462,6 +466,8 @@ neither case re-prompting the user, and **only when** its bound resource URI
 still matches the server's configured URI; a changed URL (or authorization
 server), or a fully dead token (expired with no refresh token), discards the
 stored token instead of sending it to the new endpoint
+AND preserve the saved expiry in the restored bearer for eligibility checks, without changing
+whether an optional OAuth connection waits for a 401 before attempting refresh
 AND, on expiry or a post-authorization 401, refresh using the refresh token,
 persisting any rotated refresh token the server returns; a successful grant
 whose local store write fails SHALL retain its response and retry persistence
@@ -492,6 +498,20 @@ of refreshed credentials SHALL be conditional on that predecessor grant still
 occupying the slot; late refresh results SHALL NOT restore a deleted row or
 overwrite a replacement. A retained refresh response SHALL carry its predecessor
 ID and SHALL be discarded when that grant no longer occupies the slot.
+
+WHEN an approved broker acquisition needs an expired grant renewed
+THE SYSTEM SHALL route it to the existing OAuth manager as specified in
+[REQ-MCPB-009](../mcp-broker/requirements.md#req-mcpb-009-renew-only-the-expired-approved-grant-on-acquisition).
+During the save-and-install handoff, the ready supervisor SHALL prevent new dispatch with the
+predecessor bearer. It SHALL install a validated rotation on the same actor and advance the serving
+epoch, or retire the predecessor without authenticated cleanup if the saved rotation cannot serve.
+A failed save may restore admission only when the saved predecessor still matches. A response or
+recovery claim from before the new epoch SHALL NOT refresh the new credential or replay its call.
+Idle session reset observation SHALL continue for the serving transport; a reset attributed to a
+superseded bearer SHALL NOT recover the newly installed bearer. A rejection during temporary
+suspension applies if it came from the exact installed bearer, and suspension alone SHALL NOT
+terminate the GET retry loop. Broker visibility of a saved rotation is separately fenced until its
+exact saved row and registration are accepted after installation.
 
 WHEN a forward schema migration adds grant IDs to saved OAuth rows,
 THE SYSTEM SHALL assign a distinct ID to each existing row AND preserve its

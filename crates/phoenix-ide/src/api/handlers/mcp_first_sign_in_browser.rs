@@ -149,6 +149,9 @@ async fn mcp(
         }
         Some("tools/call") => {
             traffic.calls += 1;
+            if body["params"]["name"].as_str() != Some("fixture_read") {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
             let expected = match traffic.calls {
                 1 => Some("Bearer initial-access"),
                 3 => Some("Bearer rotated-access"),

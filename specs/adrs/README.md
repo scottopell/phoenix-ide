@@ -624,3 +624,5 @@ Gmail Desktop OAuth uses an explicit native MCP opt-in, a protected fixed siblin
 Standalone managed workspaces use external, identity-bound locations without changing Close recovery: [391](391_external-standalone-workspace-placement.md), affecting REQ-PROJ-005 and REQ-CCR-005.
 
 Managed creation binds new pins to durable source identity and preserves unresolved legacy pins for manual investigation: [392](392_bind-creation-pins-to-source-identity.md), affecting REQ-CCR-005A.
+
+Explicit broker acquisition can renew an expired approved grant through the existing OAuth manager using its recorded target; `check` and owner inspection remain passive: [393](393_renew-expired-approved-broker-grants-in-the-oauth-manager.md), qualifying ADR-383 for credential renewal and affecting REQ-MCPB-004–009 and REQ-MCP-012.

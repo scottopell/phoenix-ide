@@ -173,6 +173,12 @@ pub struct HttpTransport {
     next_id: AtomicU64,
 }
 
+enum HttpRequestAuthority<'a> {
+    Current,
+    Admitted(Option<&'a OAuthBearer>),
+    Bound(OAuthBearer, HeaderValue),
+}
+
 impl HttpTransport {
     /// Build the transport. Performs no I/O; the connection is exercised by
     /// the `initialize` handshake.
@@ -303,10 +309,6 @@ impl HttpTransport {
             self.protocol_version.lock().unwrap().as_deref(),
         );
         (builder, session_id)
-    }
-
-    fn post(&self, timeout: Duration) -> (reqwest::RequestBuilder, Option<String>) {
-        self.post_with_bearer(&self.client, timeout, self.bearer_header())
     }
 
     /// Classify an HTTP status into a `TransportError`, or pass a success
@@ -482,13 +484,74 @@ fn required_bearer(
         })
 }
 
+fn checked_bearer_snapshot(
+    shared: Option<&SharedBearer>,
+) -> Result<Option<OAuthBearer>, TransportError> {
+    let snapshot = shared.and_then(|cell| cell.read().unwrap().clone());
+    if snapshot.as_ref().is_some_and(|bearer| bearer.suspended) {
+        return Err(TransportError::NotDispatched(
+            "MCP credential handoff in progress".into(),
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn same_request_bearer(now: &OAuthBearer, sent: &OAuthBearer) -> bool {
+    !now.suspended
+        && now.grant_id == sent.grant_id
+        && now.access_token == sent.access_token
+        && now.expires_at == sent.expires_at
+        && now.generation == sent.generation
+}
+
+fn check_request_bearer(
+    shared: Option<&SharedBearer>,
+    expected: Option<&OAuthBearer>,
+    policy: BearerPolicy,
+    bound: bool,
+) -> Result<(), TransportError> {
+    let current = checked_bearer_snapshot(shared)?;
+    let same = match (current.as_ref(), expected) {
+        (None, None) => true,
+        (Some(now), Some(sent)) => same_request_bearer(now, sent),
+        (Some(_), None) | (None, Some(_)) => false,
+    };
+    if !same {
+        return Err(TransportError::NotDispatched(
+            "MCP credential changed before dispatch".into(),
+        ));
+    }
+    if let Some(now) = current.as_ref() {
+        if bound && now.rejected && expected.is_some_and(|selected| !selected.rejected) {
+            return Err(TransportError::NotDispatched(
+                "native MCP bearer was rejected during admission".into(),
+            ));
+        }
+        if policy.requires_bearer() && (now.rejected || !now.is_unexpired()) {
+            return Err(TransportError::Unauthorized {
+                www_authenticate: None,
+            });
+        }
+        if bound && now.rejected {
+            return Err(TransportError::NotDispatched(
+                "native MCP bearer is no longer usable".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn mark_rejected(shared: Option<&SharedBearer>, sent: Option<&OAuthBearer>) -> bool {
     if let (Some(shared), Some(sent)) = (shared, sent) {
         let mut installed = shared.write().unwrap();
-        if let Some(current) = installed
-            .as_mut()
-            .filter(|current| !current.rejected && *current == sent)
-        {
+        if let Some(current) = installed.as_mut().filter(|current| {
+            !current.rejected
+                && current.generation == sent.generation
+                && current.grant_id == sent.grant_id
+                && current.access_token == sent.access_token
+                && current.expires_at == sent.expires_at
+                && current.desktop == sent.desktop
+        }) {
             current.rejected = true;
             return true;
         }
@@ -506,6 +569,7 @@ async fn guarded_bearer(
             "Gmail Desktop is not eligible for pinned native MCP dispatch".into(),
         ));
     }
+    let selected = checked_bearer_snapshot(cell)?;
     match guard.check_current().await {
         Ok(true) => {}
         Ok(false) => {
@@ -517,8 +581,10 @@ async fn guarded_bearer(
             return Err(TransportError::NativeEligibilityStoreUnavailable);
         }
     }
-    let (bearer, header) = request_bearer(cell, policy)
-        .filter(|(bearer, _)| bearer.grant_id == guard.grant_id())
+    check_request_bearer(cell, selected.as_ref(), policy, true)?;
+    let (bearer, header) = selected
+        .filter(|bearer| bearer.grant_id == guard.grant_id())
+        .and_then(|bearer| token_header(&bearer, policy).map(|header| (bearer, header)))
         .ok_or_else(|| {
             TransportError::NotDispatched(
                 "native MCP bearer does not match the authorized grant".into(),
@@ -546,7 +612,7 @@ pub(super) fn valid_access_token(token: &str) -> bool {
 }
 
 fn token_header(token: &OAuthBearer, policy: BearerPolicy) -> Option<HeaderValue> {
-    if !policy.admits(token) {
+    if token.suspended || !policy.admits(token) {
         return None;
     }
     let mut header = HeaderValue::from_str(&format!("Bearer {}", token.access_token)).ok()?;
@@ -643,6 +709,45 @@ impl HttpTransport {
         }
     }
 
+    fn request_credentials(
+        &self,
+        authority: HttpRequestAuthority<'_>,
+    ) -> Result<(&reqwest::Client, Option<OAuthBearer>, Option<HeaderValue>), TransportError> {
+        let snapshot = match authority {
+            HttpRequestAuthority::Current => checked_bearer_snapshot(self.oauth_bearer.as_ref())?,
+            HttpRequestAuthority::Admitted(expected) => {
+                check_request_bearer(
+                    self.oauth_bearer.as_ref(),
+                    expected,
+                    self.bearer_policy,
+                    false,
+                )?;
+                expected.cloned()
+            }
+            HttpRequestAuthority::Bound(bearer, header) => {
+                return Ok((&self.exact_endpoint_client, Some(bearer), Some(header)));
+            }
+        };
+        let header = snapshot
+            .as_ref()
+            .and_then(|bearer| token_header(bearer, self.bearer_policy));
+        let client = if self.bearer_policy.requires_bearer() {
+            if header.is_none()
+                || snapshot
+                    .as_ref()
+                    .is_none_or(|bearer| bearer.rejected || !bearer.is_unexpired())
+            {
+                return Err(TransportError::Unauthorized {
+                    www_authenticate: None,
+                });
+            }
+            &self.exact_endpoint_client
+        } else {
+            &self.client
+        };
+        Ok((client, snapshot, header))
+    }
+
     /// POST one JSON-RPC request. Requests are concurrent by design: HTTP
     /// correlates each POST with its own response, so no per-server
     /// round-trip lock exists here (unlike stdio).
@@ -652,34 +757,26 @@ impl HttpTransport {
         params: Value,
         timeout: Duration,
         sink: &dyn ServerMessageSink,
-        bound_bearer: Option<(OAuthBearer, HeaderValue)>,
+        authority: HttpRequestAuthority<'_>,
     ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json_rpc_request(id, method, params);
-
-        let (client, sent) = if let Some(bound) = bound_bearer {
-            (&self.exact_endpoint_client, Some(bound))
-        } else if self.bearer_policy.requires_bearer() {
-            (
-                &self.exact_endpoint_client,
-                Some(required_bearer(
-                    self.oauth_bearer.as_ref(),
-                    self.bearer_policy,
-                )?),
-            )
-        } else {
-            (
-                &self.client,
-                request_bearer(self.oauth_bearer.as_ref(), self.bearer_policy),
-            )
-        };
-        let (sent_bearer, header) = sent.unzip();
+        let bound = matches!(authority, HttpRequestAuthority::Bound(..));
+        let report_session_expiry = matches!(authority, HttpRequestAuthority::Admitted(Some(_)));
+        let (client, sent_bearer, header) = self.request_credentials(authority)?;
+        let authenticated = header.is_some();
         let (builder, sent_session_id) = self.post_with_bearer(client, timeout, header);
         let request = builder
             .json(&body)
             .build()
             .map_err(|e| Self::classify_request_error(e, method))?;
         let endpoint = request.url().clone();
+        check_request_bearer(
+            self.oauth_bearer.as_ref(),
+            sent_bearer.as_ref(),
+            self.bearer_policy,
+            bound,
+        )?;
         let response = client
             .execute(request)
             .await
@@ -696,10 +793,17 @@ impl HttpTransport {
             }
         }
 
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && response.url() == &endpoint {
+        if authenticated
+            && response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && response.url() == &endpoint
+        {
             mark_rejected(self.oauth_bearer.as_ref(), sent_bearer.as_ref());
         }
-        let response = Self::classify_status(response, sent_session_id.as_deref())?;
+        let response = Self::classify_status(response, sent_session_id.as_deref());
+        if report_session_expiry && matches!(response, Err(TransportError::SessionExpired)) {
+            self.sink.on_session_reset();
+        }
+        let response = response?;
 
         let content_type = response
             .headers()
@@ -768,29 +872,52 @@ impl HttpTransport {
         Ok(result)
     }
 
+    fn observe_bound_failure(&self, sent: &OAuthBearer, result: &Result<Value, TransportError>) {
+        if !matches!(
+            result,
+            Err(TransportError::SessionExpired
+                | TransportError::Timeout(_)
+                | TransportError::Disconnected(_))
+        ) {
+            return;
+        }
+        if let Some(shared) = &self.oauth_bearer {
+            let installed = shared.read().unwrap();
+            if installed
+                .as_ref()
+                .is_some_and(|now| same_request_bearer(now, sent))
+            {
+                self.retired.cancel();
+                return;
+            }
+        }
+        if matches!(result, Err(TransportError::SessionExpired)) {
+            // A definite 404 on this still-owned session survives an in-place credential swap.
+            self.sink.on_session_reset();
+        }
+    }
+
     async fn notify_active(
         &self,
         notification: &Value,
         guard: Option<&NativeDispatchGuard>,
     ) -> Result<(), TransportError> {
-        let (builder, sent_session_id) = if let Some(guard) = guard {
-            let (_, header) =
+        let authority = if let Some(guard) = guard {
+            let (bearer, header) =
                 guarded_bearer(self.oauth_bearer.as_ref(), guard, self.bearer_policy).await?;
-            self.post_with_bearer(
-                &self.exact_endpoint_client,
-                crate::NOTIFY_TIMEOUT,
-                Some(header),
-            )
-        } else if self.bearer_policy.requires_bearer() {
-            let (_, header) = required_bearer(self.oauth_bearer.as_ref(), self.bearer_policy)?;
-            self.post_with_bearer(
-                &self.exact_endpoint_client,
-                crate::NOTIFY_TIMEOUT,
-                Some(header),
-            )
+            HttpRequestAuthority::Bound(bearer, header)
         } else {
-            self.post(crate::NOTIFY_TIMEOUT)
+            HttpRequestAuthority::Current
         };
+        let (client, sent, header) = self.request_credentials(authority)?;
+        let (builder, sent_session_id) =
+            self.post_with_bearer(client, crate::NOTIFY_TIMEOUT, header);
+        check_request_bearer(
+            self.oauth_bearer.as_ref(),
+            sent.as_ref(),
+            self.bearer_policy,
+            guard.is_some(),
+        )?;
         let response = builder
             .json(notification)
             .send()
@@ -813,8 +940,32 @@ impl McpTransport for HttpTransport {
         timeout: Duration,
         sink: &dyn ServerMessageSink,
     ) -> Result<Value, TransportError> {
-        self.while_active(self.request_active(method, params, timeout, sink, None))
-            .await
+        self.while_active(self.request_active(
+            method,
+            params,
+            timeout,
+            sink,
+            HttpRequestAuthority::Current,
+        ))
+        .await
+    }
+
+    async fn request_admitted(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        sink: &dyn ServerMessageSink,
+        credential: Option<&OAuthBearer>,
+    ) -> Result<Value, TransportError> {
+        self.while_active(self.request_active(
+            method,
+            params,
+            timeout,
+            sink,
+            HttpRequestAuthority::Admitted(credential),
+        ))
+        .await
     }
 
     async fn request_bound(
@@ -825,23 +976,22 @@ impl McpTransport for HttpTransport {
         sink: &dyn ServerMessageSink,
         guard: &NativeDispatchGuard,
     ) -> Result<Value, TransportError> {
-        let result = self
-            .while_active(async {
-                let (bearer, header) =
-                    guarded_bearer(self.oauth_bearer.as_ref(), guard, self.bearer_policy).await?;
-                self.request_active(method, params, timeout, sink, Some((bearer, header)))
-                    .await
-            })
-            .await;
-        if matches!(
-            result,
-            Err(TransportError::SessionExpired
-                | TransportError::Timeout(_)
-                | TransportError::Disconnected(_))
-        ) {
-            self.retired.cancel();
-        }
-        result
+        self.while_active(async {
+            let (bearer, header) =
+                guarded_bearer(self.oauth_bearer.as_ref(), guard, self.bearer_policy).await?;
+            let result = self
+                .request_active(
+                    method,
+                    params,
+                    timeout,
+                    sink,
+                    HttpRequestAuthority::Bound(bearer.clone(), header),
+                )
+                .await;
+            self.observe_bound_failure(&bearer, &result);
+            result
+        })
+        .await
     }
 
     async fn notify(&self, notification: &Value) -> Result<(), TransportError> {
@@ -1129,16 +1279,25 @@ impl ServerStream {
             .get(&self.url)
             .headers(self.base_headers.clone())
             .header(ACCEPT, ACCEPT_EVENT_STREAM);
-        let (sent, header) = if self.bearer_policy.requires_bearer() {
-            let Ok(bearer) = required_bearer(self.oauth_bearer.as_ref(), self.bearer_policy) else {
+        let sent = checked_bearer_snapshot(self.oauth_bearer.as_ref())
+            .map_err(|error| error.to_string())?;
+        let header = sent
+            .as_ref()
+            .and_then(|bearer| token_header(bearer, self.bearer_policy));
+        if self.bearer_policy.requires_bearer()
+            && (header.is_none()
+                || sent
+                    .as_ref()
+                    .is_none_or(|bearer| bearer.rejected || !bearer.is_unexpired()))
+        {
+            if let Some(bearer) = &sent {
+                self.sink.on_oauth_session_reset(bearer.generation);
+            } else {
                 self.sink.on_session_reset();
-                return Err("required MCP OAuth bearer is unavailable".to_owned());
-            };
-            Some(bearer)
-        } else {
-            request_bearer(self.oauth_bearer.as_ref(), self.bearer_policy)
+            }
+            return Err("required MCP OAuth bearer is unavailable".to_owned());
         }
-        .unzip();
+        let authenticated = header.is_some();
         if let Some(header) = header {
             builder = builder.header(AUTHORIZATION, header);
         }
@@ -1159,15 +1318,27 @@ impl ServerStream {
             .build()
             .map_err(|e| format!("GET stream request failed: {}", e.without_url()))?;
         let endpoint = request.url().clone();
+        check_request_bearer(
+            self.oauth_bearer.as_ref(),
+            sent.as_ref(),
+            self.bearer_policy,
+            false,
+        )
+        .map_err(|error| error.to_string())?;
         let response = self
             .client
             .execute(request)
             .await
             .map_err(|e| format!("GET stream request failed: {}", e.without_url()))?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && response.url() == &endpoint {
+        if authenticated
+            && response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && response.url() == &endpoint
+        {
             let newly_rejected = mark_rejected(self.oauth_bearer.as_ref(), sent.as_ref());
             if newly_rejected && self.reset_on_bearer_rejection {
-                self.sink.on_session_reset();
+                if let Some(bearer) = &sent {
+                    self.sink.on_oauth_session_reset(bearer.generation);
+                }
             }
         }
         Ok(response)
@@ -1259,11 +1430,14 @@ impl ServerStream {
         }
     }
 
-    /// Whether a usable OAuth bearer token is currently held. Distinct from the
-    /// shared cell merely existing: a `HttpAuth::None` server carries the cell
-    /// but holds no token, and a GET-stream 401/403 there is unrecoverable.
+    /// Whether there is an OAuth bearer to recover, even if dispatch is suspended.
     fn has_bearer(&self) -> bool {
-        bearer_header(self.oauth_bearer.as_ref(), self.bearer_policy).is_some()
+        self.oauth_bearer.as_ref().is_some_and(|shared| {
+            shared.read().unwrap().as_ref().is_some_and(|bearer| {
+                self.bearer_policy.admits(bearer)
+                    && HeaderValue::from_str(&bearer.access_token).is_ok()
+            })
+        })
     }
 
     /// Forward server-initiated messages in one SSE event to the protocol
@@ -2131,6 +2305,160 @@ pub(crate) mod tests {
             server.get_recorded().is_empty(),
             "SSE reconnect did not reach the server"
         );
+    }
+
+    #[tokio::test]
+    async fn bound_request_and_notification_reject_rotation_during_authorization() {
+        let server = TestServer::start(vec![accepted()]).await;
+        let grant = crate::McpOAuthGrantId::generate();
+        let shared: crate::SharedBearer = Arc::default();
+        let mut transport = HttpTransport::connect(
+            "remote",
+            &server.url,
+            &HashMap::new(),
+            &HttpAuth::None,
+            shared.clone(),
+            discard_sink(),
+        )
+        .unwrap();
+        let guard = NativeDispatchGuard {
+            grant,
+            verify: Arc::new({
+                let shared = shared.clone();
+                move || {
+                    let shared = shared.clone();
+                    Box::pin(async move {
+                        let mut current = shared.write().unwrap();
+                        let installed = current.as_mut().unwrap();
+                        installed.access_token = "synthetic-next".into();
+                        installed.generation += 1;
+                        Ok(true)
+                    })
+                }
+            }),
+        };
+        *shared.write().unwrap() = Some(OAuthBearer::new("synthetic-first".into(), grant));
+        let result = transport
+            .request_bound(
+                "tools/list",
+                serde_json::json!({}),
+                Duration::from_secs(2),
+                discard_sink().as_ref(),
+                &guard,
+            )
+            .await;
+        assert!(matches!(result, Err(TransportError::NotDispatched(_))));
+        let result = transport
+            .notify_bound(
+                &serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                &guard,
+            )
+            .await;
+        assert!(matches!(result, Err(TransportError::NotDispatched(_))));
+        assert_eq!(shared.read().unwrap().as_ref().unwrap().generation, 2);
+        assert!(server.recorded().is_empty());
+        let stable = NativeDispatchGuard {
+            grant,
+            verify: Arc::new(|| Box::pin(async { Ok(true) })),
+        };
+        transport
+            .notify_bound(
+                &serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                &stable,
+            )
+            .await
+            .unwrap();
+        assert_eq!(server.recorded().len(), 1);
+        assert_eq!(
+            server.requests.lock().unwrap()[0].header("authorization"),
+            Some("Bearer synthetic-next")
+        );
+
+        transport.bearer_policy = BearerPolicy::Required;
+        shared.write().unwrap().as_mut().unwrap().expires_at =
+            Some(crate::oauth::now_unix() + 3600);
+        let concurrent_rejection = NativeDispatchGuard {
+            grant,
+            verify: Arc::new({
+                let shared = shared.clone();
+                move || {
+                    let shared = shared.clone();
+                    Box::pin(async move {
+                        shared.write().unwrap().as_mut().unwrap().rejected = true;
+                        Ok(true)
+                    })
+                }
+            }),
+        };
+        let result = transport
+            .request_bound(
+                "tools/list",
+                serde_json::json!({}),
+                Duration::from_secs(2),
+                discard_sink().as_ref(),
+                &concurrent_rejection,
+            )
+            .await;
+        assert!(matches!(result, Err(TransportError::NotDispatched(_))));
+        assert_eq!(server.recorded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_http_worker_cannot_select_a_bearer_rotated_after_its_actor_admission() {
+        let server = TestServer::start(vec![]).await;
+        let grant = crate::McpOAuthGrantId::generate();
+        let shared: crate::SharedBearer = Arc::default();
+        let before_admission = OAuthBearer::new("synthetic-first".into(), grant);
+        let mut rotated = OAuthBearer::new("synthetic-next".into(), grant);
+        rotated.generation = 1;
+        *shared.write().unwrap() = Some(rotated);
+        let transport = HttpTransport::connect(
+            "remote",
+            &server.url,
+            &HashMap::new(),
+            &HttpAuth::None,
+            shared,
+            discard_sink(),
+        )
+        .unwrap();
+        let error = transport
+            .request_admitted(
+                "tools/call",
+                serde_json::json!({}),
+                Duration::from_secs(2),
+                discard_sink().as_ref(),
+                Some(&before_admission),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TransportError::NotDispatched(_)));
+        assert!(server.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delayed_bound_timeout_does_not_retire_rotated_transport() {
+        let server = TestServer::start(vec![]).await;
+        let grant = crate::McpOAuthGrantId::generate();
+        let shared: crate::SharedBearer = Arc::default();
+        let sent = OAuthBearer::new("synthetic-first".into(), grant);
+        let mut current = OAuthBearer::new("synthetic-next".into(), grant);
+        current.generation = 1;
+        *shared.write().unwrap() = Some(current.clone());
+        let transport = HttpTransport::connect(
+            "remote",
+            &server.url,
+            &HashMap::new(),
+            &HttpAuth::None,
+            shared,
+            discard_sink(),
+        )
+        .unwrap();
+        let timeout = Err(TransportError::Timeout("synthetic timeout".into()));
+        transport.observe_bound_failure(&sent, &timeout);
+        assert!(transport.is_alive());
+        transport.observe_bound_failure(&current, &timeout);
+        assert!(!transport.is_alive());
+        assert!(server.recorded().is_empty());
     }
 
     #[tokio::test]
@@ -4299,7 +4627,7 @@ pub(crate) mod tests {
                 config: http_config(&server.url, HttpAuth::None),
                 tools: <_>::default(),
                 tools_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                session_reset: Arc::new(tokio::sync::Notify::new()),
+                session_reset: Arc::new(crate::SessionReset::default()),
                 pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
                 oauth_bearer: bearer,
             };
@@ -4597,6 +4925,71 @@ pub(crate) mod tests {
         assert!(!shared.read().unwrap().as_ref().unwrap().rejected);
         assert!(mark_rejected(Some(&shared), Some(&rotated)));
         assert!(!mark_rejected(Some(&shared), Some(&rotated)));
+    }
+
+    #[tokio::test]
+    async fn suspended_bearer_sse_401_retries_and_rejects_only_the_sent_generation() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        for rotated in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let sent = OAuthBearer::for_test("predecessor");
+            let shared = Arc::new(std::sync::RwLock::new(Some(sent.clone())));
+            let transport = HttpTransport::connect(
+                "remote",
+                &url,
+                &HashMap::new(),
+                &HttpAuth::None,
+                Arc::clone(&shared),
+                discard_sink(),
+            )
+            .unwrap();
+            let stream = transport.server_stream();
+            let respond = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(socket).lines();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    "GET /mcp HTTP/1.1"
+                );
+                let mut authenticated = false;
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    authenticated |= line.eq_ignore_ascii_case("authorization: Bearer predecessor");
+                }
+                assert!(authenticated);
+
+                let mut installed = sent.clone();
+                installed.suspended = true;
+                installed.generation += u64::from(rotated);
+                *shared.write().unwrap() = Some(installed);
+                lines
+                    .into_inner()
+                    .into_inner()
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            let mut cursor = None;
+            let (outcome, ()) = phoenix_time::timer::timeout(Duration::from_secs(5), async {
+                tokio::join!(stream.connect_once(&mut cursor), respond)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(outcome, StreamOutcome::Disconnected { reason, .. }
+                if reason.starts_with("GET stream rejected with HTTP 401")));
+            assert_eq!(shared.read().unwrap().as_ref().unwrap().rejected, !rotated);
+
+            *shared.write().unwrap() = None;
+            assert!(matches!(
+                stream.classify_stream_status(reqwest::StatusCode::UNAUTHORIZED),
+                Some(StreamOutcome::Fatal(_))
+            ));
+        }
     }
 
     #[tokio::test]
@@ -5099,6 +5492,7 @@ pub(crate) mod tests {
     async fn stored_unexpired_token_restores_onto_first_initialize() {
         let server = TestServer::start(handshake_responses("sess-1")).await;
         let manager = Arc::new(McpClientManager::new());
+        let expiry = far_future();
         manager
             .oauth
             .store()
@@ -5107,7 +5501,7 @@ pub(crate) mod tests {
                 "at-9",
                 Some("rt-9"),
                 &["mcp.read"],
-                far_future(),
+                expiry,
             ))
             .await
             .unwrap();
@@ -5116,6 +5510,8 @@ pub(crate) mod tests {
             .await
             .expect("silent restore connects with no 401 round trip");
         assert_eq!(mcp.tools().len(), 1);
+        let installed = mcp.oauth_bearer.read().unwrap();
+        assert_eq!(installed.as_ref().unwrap().expires_at, Some(expiry));
 
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
@@ -6690,6 +7086,8 @@ pub(crate) mod tests {
             .insert(
                 "remote".into(),
                 crate::PendingTokenRefresh {
+                    broker: None,
+                    exact_scope_encoding: true,
                     predecessor: McpOAuthGrantId::generate(),
                     token,
                 },
@@ -7582,7 +7980,7 @@ pub(crate) mod tests {
             config: http_config(&server.url, HttpAuth::None),
             tools: <_>::default(),
             tools_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            session_reset: Arc::new(tokio::sync::Notify::new()),
+            session_reset: Arc::new(crate::SessionReset::default()),
             pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
             oauth_bearer: bearer,
         };

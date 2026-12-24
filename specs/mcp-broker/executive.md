@@ -17,9 +17,9 @@ freshness. The recipe does not qualify any live provider.
 
 ## Status and Remaining Gates
 
-The broker defaults to off. The code paths below identify where each requirement is implemented.
-Use the pull request's exact-head check results for verification evidence. The Python/Unix/TLS
-fixture is a separate local run because it requires a four-second wall-clock budget.
+The broker defaults to off. The table separates the existing paths from expired-grant acquisition.
+The Python/Unix/TLS fixture is a separate local run because it requires a four-second wall-clock
+budget.
 
 | Requirement | Source to inspect |
 | --- | --- |
@@ -31,8 +31,33 @@ fixture is a separate local run because it requires a four-second wall-clock bud
 | REQ-MCPB-006: Discover and call | `Request`, `Service::connected`, `source_revision`, `schema_revision`. |
 | REQ-MCPB-007: Results and failures | `Reply`, `object_result`, `dispatch_state`; no provider-specific output mapping. |
 | REQ-MCPB-008: Local eligibility check | `Request`, `Reply`, `Service::run`, `Database::mcp_broker_grant_metadata`; no upstream I/O. |
+| REQ-MCPB-009: Expired-grant acquisition | [ADR-393](../adrs/393_renew-expired-approved-broker-grants-in-the-oauth-manager.md). OAuth-manager ownership and exact-build runtime verification pending. |
 
-Before delivery, record evidence for:
+The renewal contract lets an explicit `discover` or `call` ask the existing OAuth manager to renew
+an otherwise eligible expired native-user HTTPS grant against its recorded target. It does not
+borrow the ordinary session, start consent or broaden scope. Owner inspection and `check` stay
+passive. An expired legacy grant still fails closed; the owner's existing sign-in path is separate
+and produces a new ID that must be reviewed and repinned.
+
+Record local disposable loopback evidence for REQ-MCPB-009 before treating it as verified:
+
+- On one connected grant after expiry, `check` and owner inspection make no network requests. An
+  explicitly approved acquisition makes one token exchange, uses the same grant ID and rotated
+  bearer in a separate session, and performs only the intended read. Concurrent first acquisitions
+  do not spend the same rotating refresh token twice; unexpired and legacy paths do not trigger
+  broker renewal.
+- Wrong client key, tool, source revision, endpoint or scopes, owner replacement in progress,
+  disablement, removal and grant replacement block stale dispatch; a known mismatch before exchange
+  also blocks the token request. Exercise changes before and during the exchange, plus changed or
+  unprovable response scopes. Verify bounded v1 codes and `not_sent` evidence, no consent or probe,
+  and no replay after an uncertain call.
+- Simulate definitive and transient failures, waiter deadline and a credential-store write failure.
+  Verify the manager retains a successful rotation for conditional persistence without repeating
+  the exchange or overwriting a newer grant. Run ordinary MCP and named Coordinator regressions.
+
+These are verification gates, not results or live-provider qualification.
+
+Existing broker verification gates:
 
 - **Grant lifecycle and inspection:** synthetic old-database migration preserving grants,
   registrations, and pending removals; same-grant rotation and late-refresh refusal after

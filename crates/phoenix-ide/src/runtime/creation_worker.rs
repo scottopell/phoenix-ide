@@ -6131,10 +6131,11 @@ mod product_creation_delivery_replay_tests {
         db.pool().close().await;
         drop(db);
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
-        assert_eq!(
-            phoenix_db::run_pending_migrations(db.pool()).await.unwrap(),
-            6
-        );
+        phoenix_db::run_pending_migrations(db.pool()).await.unwrap();
+        let applied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM _migrations WHERE version = 227 AND name = 'product_creation_source_identity')",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert!(applied);
         let environment =
             phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(home.path());
         let manager = Arc::new(RuntimeManager::new_with_message_retriever_and_runtime_env(

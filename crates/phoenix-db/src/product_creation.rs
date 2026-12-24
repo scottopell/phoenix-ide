@@ -12164,12 +12164,13 @@ mod product_creation_tests {
         drop(db);
 
         let db = Database::open(path).await.unwrap();
-        assert_eq!(
-            crate::migrations::run_pending_migrations(db.pool())
-                .await
-                .unwrap(),
-            5
-        );
+        crate::migrations::run_pending_migrations(db.pool())
+            .await
+            .unwrap();
+        let applied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM _migrations WHERE version = 228 AND name = 'product_creation_worktree_identity')",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert!(applied);
         assert!(db
             .get_product_creation_job("candidate")
             .await
@@ -12247,12 +12248,13 @@ mod product_creation_tests {
         drop(db);
 
         let db = Database::open(path).await.unwrap();
-        assert_eq!(
-            crate::migrations::run_pending_migrations(db.pool())
-                .await
-                .unwrap(),
-            6
-        );
+        crate::migrations::run_pending_migrations(db.pool())
+            .await
+            .unwrap();
+        let applied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM _migrations WHERE version = 227 AND name = 'product_creation_source_identity')",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert!(applied);
         let job = db
             .get_product_creation_job("legacy-interrupted")
             .await
