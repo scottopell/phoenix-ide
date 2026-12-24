@@ -630,3 +630,5 @@ Managed creation binds new pins to durable source identity and preserves unresol
 Explicit broker acquisition can renew an expired approved grant through the existing OAuth manager using its recorded target; `check` and owner inspection remain passive: [393](393_renew-expired-approved-broker-grants-in-the-oauth-manager.md), qualifying ADR-383 for credential renewal and affecting REQ-MCPB-004–009 and REQ-MCP-012.
 
 Project input custody records an acceptance-time root count and retains unknown legacy captures without guessing: [395](395_capture-project-root-count-at-acceptance.md), affecting REQ-CCR-005B.
+
+Configured compaction thresholds are absolute token counts that only lower the default: [398](398_configured-compaction-thresholds-are-absolute-and-only-lower.md), affecting REQ-LLM-020, REQ-BED-019, REQ-BED-023 and REQ-BED-024.

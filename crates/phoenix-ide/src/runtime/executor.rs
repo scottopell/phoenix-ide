@@ -84,6 +84,15 @@ fn route_limits(registry: &ModelRegistry, context: &ConvContext) -> Option<(usiz
     Some((window, output))
 }
 
+fn refresh_route_limits(registry: &ModelRegistry, context: &mut ConvContext) {
+    if let Some((window, output)) = route_limits(registry, context) {
+        context.context_window = window;
+        context.output_budget = output;
+        let limit = registry.continuation_token_limit(&context.model_id, window);
+        context.set_continuation_token_limit(limit);
+    }
+}
+
 #[cfg(test)]
 mod concurrent_tools_tests;
 mod continuation;
@@ -1258,16 +1267,6 @@ mod provider_replay_lifecycle_tests {
             },
         ));
     }
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
-fn response_exceeds_context_threshold(usage: &phoenix_llm::Usage, context_window: usize) -> bool {
-    let threshold = (context_window as f64 * 0.90) as u64;
-    usage.context_window_used() >= threshold
 }
 
 fn content_contains_only_terminal_tool_call(
@@ -5028,7 +5027,9 @@ where
             if self.context.is_sub_agent
                 && self.grace_turn_granted
                 && !grace_response_can_enter_reducer(content, tool_calls)
-                && !response_exceeds_context_threshold(usage, self.context.context_window)
+                && !self
+                    .context
+                    .context_exhausted_by(usage.context_window_used())
             {
                 tracing::debug!(
                     conv_id = %self.context.conversation_id,
@@ -10950,10 +10951,7 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
         let planning_started = phoenix_time::Instant::now();
-        if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
-            self.context.context_window = window;
-            self.context.output_budget = output;
-        }
+        refresh_route_limits(&self.llm_registry, &mut self.context);
         if self.conversation_is_in_history().await {
             return Ok(Some(Event::UserCancel {
                 reason: Some("conversation_in_history".to_string()),
@@ -13326,10 +13324,7 @@ where
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
         let planning_started = phoenix_time::Instant::now();
-        if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
-            self.context.context_window = window;
-            self.context.output_budget = output;
-        }
+        refresh_route_limits(&self.llm_registry, &mut self.context);
         let operation_id = request.operation_id;
         let rejected_tool_calls = request.rejected_tool_calls;
         let retry_attempt = request.attempt;
@@ -13574,6 +13569,11 @@ where
             fallback_raw_input_limit.saturating_sub(next_compaction_overhead);
         let handoff_target = handoff_target
             .min(next_compaction_input_budget)
+            .min(
+                self.context
+                    .continuation_token_limit()
+                    .map_or(usize::MAX, |limit| limit / 4),
+            )
             .saturating_sub(
                 approved_task_pointer
                     .as_deref()
@@ -19288,6 +19288,60 @@ mod authoritative_user_message_effect_tests {
         };
         reproject_generated_handoff(&mut message, Some(&receipt));
         assert_eq!(message.content, original);
+    }
+
+    #[test]
+    fn route_refresh_installs_the_configured_limit_for_parents_only() {
+        let registry = ModelRegistry::new(&phoenix_llm::LlmConfig {
+            anthropic_api_key: Some("test-only-not-a-credential".into()),
+            compaction: phoenix_llm::CompactionThresholds::for_test_large_context(400_000),
+            ..phoenix_llm::LlmConfig::default()
+        });
+        let plan = Some("anthropic".to_string());
+        let model = "claude-sonnet-5-5";
+        let mut parent = ConvContext::new("p", "/tmp".into(), model, 1, 1, plan.clone());
+        let mut child = ConvContext::sub_agent("c", "/tmp".into(), model, 1, 1, "p", plan);
+        refresh_route_limits(&registry, &mut parent);
+        refresh_route_limits(&registry, &mut child);
+        assert_eq!(parent.context_window, 1_000_000);
+        assert!(!parent.context_exhausted_by(399_999));
+        assert!(parent.context_exhausted_by(400_000));
+        assert!(!child.context_exhausted_by(899_999));
+        assert!(child.context_exhausted_by(900_000));
+    }
+
+    #[tokio::test]
+    async fn configured_limit_bounds_the_requested_handoff() {
+        let (mut rt, storage, _rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        rt.context.context_window = 1_000_000;
+        rt.context.output_budget = 32_768;
+        rt.context.set_continuation_token_limit(Some(400_000));
+        let conv = rt.context.conversation_id.clone();
+        storage
+            .add_message("m", &conv, &MessageContent::user("work"), None, None)
+            .await
+            .unwrap();
+        let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+            operation_id: "bounded-handoff".into(),
+            rejected_tool_calls: vec![],
+            attempt: 1,
+        };
+        rt.state = ConvState::AwaitingContinuation {
+            request: request.clone(),
+        };
+        rt.execute_effect(Effect::RequestContinuation { request })
+            .await
+            .unwrap();
+        rt.llm_task_handle.take().unwrap().await.unwrap();
+        let requests = rt.llm_client.recorded_requests();
+        let prompt = format!("{:?}", requests[0].messages.last().unwrap().content);
+        assert!(
+            prompt.contains("must be at most 100000 estimated"),
+            "{prompt}"
+        );
     }
 
     #[tokio::test]

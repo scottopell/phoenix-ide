@@ -3103,6 +3103,7 @@ pre:hover .copy-btn {
 }
 
 .context-bar {
+  position: relative;
   width: 40px;
   height: 6px;
   background: var(--bg-primary);
@@ -3115,6 +3116,14 @@ pre:hover .copy-btn {
   background: var(--accent-green);
   border-radius: 3px;
   transition: width 0.3s ease, background-color 0.3s ease;
+}
+
+.context-compaction-marker {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--text-primary);
 }
 
 .context-indicator.warning .context-fill {

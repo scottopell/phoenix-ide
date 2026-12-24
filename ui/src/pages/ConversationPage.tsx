@@ -652,7 +652,11 @@ function ConversationPageContent({
   const conversationCredentialStatus = accessPlans.length === 0 ? credentialStatus
     : pinnedAccessPlan?.auth_kind === 'helper' ? pinnedAccessPlan.credential_status : null;
   const conversationHelperPlan = pinnedAccessPlan?.auth_kind === 'helper' ? pinnedAccessPlan.name : undefined;
-  const actualModelContextWindow = matchingModel ? resolvePlanRoute(matchingModel, atom.conversation?.access_plan).context_window : null;
+  const modelRoute = matchingModel ? resolvePlanRoute(matchingModel, atom.conversation?.access_plan) : null;
+  const actualModelContextWindow = modelRoute?.context_window ?? null;
+  const isSubAgentConversation = Boolean(atom.conversation?.parent_conversation_id)
+    || atom.conversation?.runtime_role === 'sub_agent';
+  const continuationThreshold = isSubAgentConversation ? undefined : modelRoute?.continuation_threshold;
   const modelContextWindow = actualModelContextWindow ?? 200_000;
 
   const [showTaskApproval, setShowTaskApproval] = useState(false);
@@ -2674,6 +2678,7 @@ function ConversationPageContent({
         nextRetryIn={connectionInfo.nextRetryIn}
         contextWindowUsed={atom.contextWindow.used}
         modelContextWindow={modelContextWindow}
+        continuationThreshold={continuationThreshold}
         availableModels={availableModels}
         accessPlans={accessPlans}
         onRetryNow={connectionInfo.retryNow}

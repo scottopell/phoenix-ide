@@ -371,3 +371,91 @@ fn toml_llm_section_rejects_static_api_keys_blank_fields_and_unknown_keys() {
         );
     }
 }
+
+fn load(content: &str) -> Result<LoadedUserConfig, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, content).unwrap();
+    load_user_config(&path, None)
+}
+
+#[test]
+fn compaction_thresholds_resolve_by_model_then_large_window() {
+    let compaction = load(
+        "version=1\n[compaction]\nlarge_context_threshold=400000\n\
+         [compaction.models]\n'claude-opus-5-5'=500000\n'gpt-6.2-sol'=200000\n",
+    )
+    .unwrap()
+    .compaction;
+    assert_eq!(
+        compaction.limit_for("claude-opus-5-5", 1_000_000),
+        Some(500_000)
+    );
+    assert_eq!(
+        compaction.limit_for("claude-sonnet-5-5", 1_000_000),
+        Some(400_000)
+    );
+    assert_eq!(compaction.limit_for("gpt-6.2-sol", 272_000), Some(200_000));
+    assert_eq!(compaction.limit_for("gpt-6-luna", 272_000), None);
+    assert_eq!(
+        load("version=1\n").unwrap().compaction,
+        CompactionThresholds::default()
+    );
+}
+
+#[test]
+fn compaction_accepts_external_models_and_other_readers_ignore_it() {
+    let content = format!(
+        "{}\n[compaction.models]\n'local-open-weight'=300000\n",
+        config()
+    );
+    let compaction = load(&content).unwrap().compaction;
+    assert_eq!(
+        compaction.limit_for("local-open-weight", 1_048_576),
+        Some(300_000)
+    );
+    phoenix_agents::parse_config(&content).unwrap();
+}
+
+#[test]
+fn invalid_compaction_settings_are_rejected() {
+    for (section, expected) in [
+        ("large_context_threshold=400", "at least 50000"),
+        ("large_context_threshold=-1", "invalid value"),
+        ("large_context_threshold='40%'", "invalid type"),
+        ("threshold=400000", "unknown field"),
+        ("[compaction.models]\n'claude-opus-5-5'=0", "at least 50000"),
+        (
+            "[compaction.models]\n'no-such-model'=400000",
+            "no-such-model",
+        ),
+    ] {
+        let error = load(&format!("version=1\n[compaction]\n{section}\n")).unwrap_err();
+        assert!(error.contains(expected), "{section}: {error}");
+    }
+}
+
+#[test]
+fn model_info_reports_the_effective_threshold() {
+    let threshold = |compaction| {
+        ModelRegistry::new(&LlmConfig {
+            anthropic_api_key: Some("test-only-not-a-credential".into()),
+            compaction,
+            ..LlmConfig::default()
+        })
+        .available_model_info()
+        .into_iter()
+        .find(|model| model.id == "claude-sonnet-5-5")
+        .unwrap()
+    };
+    let default = threshold(CompactionThresholds::default());
+    assert_eq!(default.continuation_threshold, 900_000);
+    let configured = threshold(
+        load("version=1\n[compaction]\nlarge_context_threshold=400000\n")
+            .unwrap()
+            .compaction,
+    );
+    assert_eq!(configured.continuation_threshold, 400_000);
+    assert_eq!(configured.access_plans[0].continuation_threshold, 400_000);
+    assert_eq!(configured.context_window, 1_000_000);
+}

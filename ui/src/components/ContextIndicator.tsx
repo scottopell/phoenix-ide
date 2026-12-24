@@ -2,13 +2,15 @@ import { useState, useRef, useEffect } from 'react';
 import { api } from '../api';
 import type { ConversationUsage, UsageTotals } from '../api';
 
-// Thresholds (match backend constants)
-const WARNING_THRESHOLD = 0.80;
-const CONTINUATION_THRESHOLD = 0.90;
+const DEFAULT_COMPACTION_FRACTION = 0.90;
+// Warn at 8/9 of the compaction point: 80% of the window by default.
+const WARNING_FRACTION_OF_COMPACTION = 8 / 9;
 
 interface ContextIndicatorProps {
   used: number;
   max: number;
+  /** Used tokens at which the conversation compacts; defaults to 90% of `max`. */
+  compactsAt?: number | undefined;
   conversationId: string;
   /** When provided, the trigger menu includes a "Summarize & continue" action. */
   onTriggerContinuation?: (() => void) | undefined;
@@ -25,27 +27,45 @@ const formatTokens = (n: number): string => {
   return n.toString();
 };
 
-function contextLevel(used: number, max: number): { percent: number; levelClass: string } {
-  const percent = Math.min((used / max) * 100, 100);
-  const fraction = percent / 100;
-  const levelClass = fraction >= CONTINUATION_THRESHOLD ? ' critical'
-    : fraction >= WARNING_THRESHOLD ? ' warning'
-      : '';
-  return { percent, levelClass };
+interface ContextLevel {
+  percent: number;
+  levelClass: string;
+  /** Set only when compaction is configured below the default point. */
+  marker: { tokens: number; percent: number } | null;
 }
 
-function contextUsageText(used: number, max: number, percent: number): string {
-  return `Context window usage: ${formatTokens(used)} / ${formatTokens(max)} tokens (${percent.toFixed(1)}%).`;
+function contextLevel(used: number, max: number, compactsAt: number | undefined): ContextLevel {
+  const percent = Math.min((used / max) * 100, 100);
+  const defaultThreshold = Math.floor(max * DEFAULT_COMPACTION_FRACTION);
+  const threshold = Math.min(compactsAt ?? defaultThreshold, defaultThreshold);
+  const levelClass = used >= threshold ? ' critical'
+    : used >= threshold * WARNING_FRACTION_OF_COMPACTION ? ' warning'
+      : '';
+  const marker = threshold < defaultThreshold
+    ? { tokens: threshold, percent: (threshold / max) * 100 }
+    : null;
+  return { percent, levelClass, marker };
+}
+
+function contextUsageText(used: number, max: number, { percent, marker }: ContextLevel): string {
+  const usage = `Context window usage: ${formatTokens(used)} / ${formatTokens(max)} tokens (${percent.toFixed(1)}%).`;
+  return marker ? `${usage} Compacts at ${formatTokens(marker.tokens)}.` : usage;
+}
+
+function CompactionMarker({ marker }: { marker: ContextLevel['marker'] }) {
+  return marker && <span className="context-compaction-marker" style={{ left: `${marker.percent}%` }} />;
 }
 
 /** Non-interactive context usage for surfaces that are themselves one control. */
-export function ContextReadout({ used, max }: { used: number; max: number }) {
-  const { percent, levelClass } = contextLevel(used, max);
+export function ContextReadout({ used, max, compactsAt }: Pick<ContextIndicatorProps, 'used' | 'max' | 'compactsAt'>) {
+  const level = contextLevel(used, max, compactsAt);
+  const { percent, levelClass, marker } = level;
   return (
-    <span className={`context-readout${levelClass}`} title={contextUsageText(used, max, percent)}>
+    <span className={`context-readout${levelClass}`} title={contextUsageText(used, max, level)}>
       <span className="context-readout__label">{Math.floor(percent)}%</span>
       <span className="context-readout__bar" aria-hidden="true">
         <span className="context-readout__fill" style={{ width: `${percent}%` }} />
+        <CompactionMarker marker={marker} />
       </span>
     </span>
   );
@@ -80,7 +100,7 @@ function UsageStatsSection({ label, totals }: { label: string; totals: UsageTota
   );
 }
 
-export function ContextIndicator({ used, max, conversationId, onTriggerContinuation }: ContextIndicatorProps) {
+export function ContextIndicator({ used, max, compactsAt, conversationId, onTriggerContinuation }: ContextIndicatorProps) {
   const [panelOpen, setPanelOpen] = useState(false);
   const [usage, setUsage] = useState<ConversationUsage | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
@@ -105,10 +125,11 @@ export function ContextIndicator({ used, max, conversationId, onTriggerContinuat
       .catch(() => setUsageLoading(false));
   }, [panelOpen, conversationId]);
 
-  const { percent, levelClass } = contextLevel(used, max);
+  const level = contextLevel(used, max, compactsAt);
+  const { percent, levelClass, marker } = level;
   const canTrigger = !!onTriggerContinuation;
 
-  const usageText = contextUsageText(used, max, percent);
+  const usageText = contextUsageText(used, max, level);
   const tooltipText = canTrigger
     ? `${usageText} Phoenix can prepare a handoff summary for a continuation conversation.`
     : usageText;
@@ -127,6 +148,7 @@ export function ContextIndicator({ used, max, conversationId, onTriggerContinuat
       >
         <div className="context-bar">
           <div className="context-fill" style={{ width: `${percent}%` }} />
+          <CompactionMarker marker={marker} />
         </div>
         <span className="context-label">{formatTokens(used)} / {formatTokens(max)}</span>
         <span className="context-menu-indicator">&#9660;</span>
@@ -139,6 +161,12 @@ export function ContextIndicator({ used, max, conversationId, onTriggerContinuat
               {formatTokens(used)} / {formatTokens(max)} tokens ({percent.toFixed(1)}%)
             </span>
           </div>
+          {marker && (
+            <div className="usage-panel-header">
+              <span className="usage-panel-header-label">Compacts at</span>
+              <span className="usage-panel-header-value">{formatTokens(marker.tokens)} tokens</span>
+            </div>
+          )}
           <div className="usage-panel-stats">
             {usageLoading ? (
               <div className="usage-panel-loading">Loading...</div>

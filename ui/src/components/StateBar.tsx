@@ -101,6 +101,8 @@ interface StateBarProps {
   contextWindowUsed: number;
   /** Model's maximum context window in tokens */
   modelContextWindow: number;
+  /** Used tokens at which this conversation compacts; defaults to 90% of the window. */
+  continuationThreshold?: number | undefined;
   /** Available models from the API (used to populate the model picker) */
   availableModels?: ModelInfo[];
   accessPlans?: AccessPlanInfo[];
@@ -317,6 +319,7 @@ export function StateBar({
   nextRetryIn,
   contextWindowUsed,
   modelContextWindow,
+  continuationThreshold,
   availableModels,
   accessPlans,
   onRetryNow,
@@ -1369,7 +1372,7 @@ export function StateBar({
             </div>
             {!mobileExpanded && (
               <div className="statebar-mobile-metrics">
-                {contextWindowUsed > 0 && <ContextReadout used={contextWindowUsed} max={maxTokens} />}
+                {contextWindowUsed > 0 && <ContextReadout used={contextWindowUsed} max={maxTokens} compactsAt={continuationThreshold} />}
                 {reminderItems?.glyph}
               </div>
             )}
@@ -1538,6 +1541,7 @@ export function StateBar({
                   <ContextIndicator
                     used={contextWindowUsed}
                     max={maxTokens}
+                    compactsAt={continuationThreshold}
                     conversationId={conversation.id}
                     onTriggerContinuation={indicatorTrigger}
                   />
@@ -1629,6 +1633,7 @@ export function StateBar({
             <ContextIndicator
               used={contextWindowUsed}
               max={maxTokens}
+              compactsAt={continuationThreshold}
               conversationId={conversation.id}
               onTriggerContinuation={indicatorTrigger}
             />

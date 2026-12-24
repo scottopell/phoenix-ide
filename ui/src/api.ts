@@ -890,6 +890,8 @@ export interface ModelInfo {
   provider: string;
   description: string;
   context_window: number;
+  /** Used tokens at which a conversation compacts; absent on older servers. */
+  continuation_threshold?: number | undefined;
   recommended: boolean;
   effort_capabilities?: EffortCapabilities;
   service_tier_capabilities?: 'unsupported' | 'supported';
@@ -902,6 +904,8 @@ export interface ModelInfo {
 export interface ModelAccessRoute {
   plan: string;
   context_window: number;
+  /** Used tokens at which a conversation compacts; absent on older servers. */
+  continuation_threshold?: number | undefined;
   effort_capabilities: EffortCapabilities;
   service_tier_capabilities: 'unsupported' | 'supported';
 }

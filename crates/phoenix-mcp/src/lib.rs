@@ -8061,6 +8061,8 @@ struct NativeMcpConfig {
     _access: Option<serde::de::IgnoredAny>,
     #[serde(rename = "routing")]
     _routing: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "compaction")]
+    _compaction: Option<serde::de::IgnoredAny>,
     mcp_servers: Option<std::collections::BTreeMap<String, Value>>,
 }
 
