@@ -7470,6 +7470,19 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             competing.is_none(),
             "unsettled checkout admitted a competing claim"
         );
+        let scheduler_claim = db
+            .claim_next_product_creation(
+                "competing-scheduler",
+                "scheduler-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap();
+        assert!(
+            scheduler_claim.is_none(),
+            "scheduler reclaimed an unsettled checkout"
+        );
         resume_tx.send(()).unwrap();
         let swap_result = staging.await;
         assert!(swap_result.is_err(), "stale claim published a checkout");

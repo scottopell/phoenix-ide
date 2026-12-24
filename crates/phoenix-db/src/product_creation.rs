@@ -2330,6 +2330,7 @@ impl Database {
              WHERE request_id = (
                  SELECT request_id FROM product_creation_jobs
                  WHERE (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?5)
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                    AND (status = 'accepted'
                     OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?4)
                     OR (status = 'claimed' AND claim_lease_until_unix_micros <= ?4))
@@ -4710,6 +4711,7 @@ impl Database {
                  UNION ALL SELECT retry_at_unix_micros
                  FROM product_creation_jobs WHERE status = 'retry_scheduled' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
                  UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                  UNION ALL SELECT CASE
                      WHEN delivery_retry_at_unix_micros IS NULL THEN claim_lease_until_unix_micros
                      WHEN claim_lease_until_unix_micros IS NULL THEN delivery_retry_at_unix_micros
