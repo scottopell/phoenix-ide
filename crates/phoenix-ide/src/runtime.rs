@@ -8898,6 +8898,27 @@ impl RuntimeManager {
             .verify_published_direct_project_workspace(request_id)
             .await
             .map_err(|e| e.to_string())?;
+        self.wake_private_project_locked(conversation_id, request_id)
+            .await
+    }
+
+    #[cfg(all(test, unix))]
+    async fn wake_private_worker_project(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<SteeringWakeOutcome, String> {
+        let _acceptance_guard = self.lock_message_acceptance(conversation_id).await;
+        self.wake_private_project_locked(conversation_id, request_id)
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn wake_private_project_locked(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<SteeringWakeOutcome, String> {
         self.verify_private_project(conversation_id, request_id)
             .await?;
         if !self

@@ -1289,7 +1289,7 @@ async fn deliver_product_creation_objective(
                     .as_deref()
                     .ok_or("missing staged conversation")?;
                 manager
-                    .wake_private_direct_project(id, &claimed.job.request_id)
+                    .wake_private_worker_project(id, &claimed.job.request_id)
                     .await?;
                 Ok(())
             }
