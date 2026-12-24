@@ -2396,6 +2396,8 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
             "foreign"
         );
         assert!(!root.join("foreign-index").exists());
+        assert!(!root.join("foreign/.git/phoenix-creation.lock").exists());
+        assert!(source.join(".git/phoenix-creation.lock").exists());
         assert!(!root.join("hook-ran").exists());
         return;
     }
@@ -2406,6 +2408,12 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
     std::fs::create_dir(&foreign).unwrap();
     std::fs::create_dir(root.join("workspace")).unwrap();
     std::fs::write(foreign.join("sentinel"), "foreign").unwrap();
+    assert!(phoenix_core::git::test_command(&[])
+        .args(["init", "-q", "-b", "main"])
+        .arg(&foreign)
+        .status()
+        .unwrap()
+        .success());
     assert!(phoenix_core::git::test_command(&[])
         .args(["init", "-q", "-b", "main"])
         .arg(&source)
@@ -2492,6 +2500,8 @@ fn existing_worker_managed_shared_settlement_replay_and_reopen_git_environment_i
             "--nocapture",
         ])
         .env(CHILD, &root)
+        .env("GIT_DIR", foreign.join(".git"))
+        .env("GIT_COMMON_DIR", foreign.join(".git"))
         .env("GIT_WORK_TREE", &foreign)
         .env("GIT_INDEX_FILE", root.join("foreign-index"))
         .env("GIT_CONFIG_GLOBAL", &config)
@@ -2526,7 +2536,7 @@ fn create_owned_project_checkout(
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::MetadataExt;
-    let _lock = RepositoryMutationLock::acquire(source).map_err(|error| error.0)?;
+    let _lock = RepositoryMutationLock::acquire_project(source).map_err(|error| error.0)?;
     crate::project_root_observation::verify_checkout_identity(source, expected)?;
     validate_local_project_source(source, pin)?;
     let parent = destination.parent().ok_or("missing checkout parent")?;
@@ -2741,7 +2751,7 @@ async fn stage_parent_first_project(
         tokio::task::spawn_blocking(move || {
             let source = Path::new(&source);
             crate::project_root_observation::verify_checkout_identity(source, &identity)?;
-            let _lock = RepositoryMutationLock::acquire(source).map_err(|error| error.0)?;
+            let _lock = RepositoryMutationLock::acquire_project(source).map_err(|error| error.0)?;
             crate::project_root_observation::verify_checkout_identity(source, &identity)?;
             let pin = match persisted_pin {
                 Some(pin) => pin,
@@ -2932,7 +2942,7 @@ async fn prepare_project_root_start_at(
             );
         }
         phoenix_db::project_root_observation::verify_checkout_identity(path, &identity)?;
-        let _lock = RepositoryMutationLock::acquire(path).map_err(|e| e.0)?;
+        let _lock = RepositoryMutationLock::acquire_project(path).map_err(|e| e.0)?;
         phoenix_db::project_root_observation::verify_checkout_identity(path, &identity)?;
         let pin = strict_isolated_project_pin(path)?;
         validate_local_project_source(path, &pin.0)?;
@@ -2952,16 +2962,23 @@ async fn prepare_project_root_start_at(
         .as_ref()
         .filter(|config| &config.request_id == request_id)
         .map(|config| config.home.clone());
-    #[cfg(all(test, unix))]
-    let path = if let Some(home) = qualification_home {
-        external_managed_worktree_path(&home, Path::new(&repository), &key)?
+    let path = if let Some(destination) = destination {
+        destination.to_path_buf()
     } else {
-        deterministic_worktree_path(&repository, &key)
+        #[cfg(all(test, unix))]
+        {
+            if let Some(home) = qualification_home {
+                external_managed_worktree_path(&home, Path::new(&repository), &key)?
+            } else {
+                deterministic_worktree_path(&repository, &key)
+            }
+        }
+        #[cfg(not(all(test, unix)))]
+        {
+            deterministic_worktree_path(&repository, &key)
+        }
     };
-    #[cfg(not(all(test, unix)))]
-    let path = deterministic_worktree_path(&repository, &key);
-    let path = destination
-        .unwrap_or(&path)
+    let path = path
         .to_str()
         .ok_or("Project reservation path is not UTF-8")?;
     db.project_root_start(
@@ -4037,6 +4054,28 @@ pub(crate) struct RepositoryMutationLock {
 impl RepositoryMutationLock {
     pub(crate) fn acquire(repo_root: &Path) -> Result<Self, (String, ErrorKind)> {
         Self::acquire_with_timeout(repo_root, Duration::from_secs(30))
+    }
+
+    #[cfg(unix)]
+    fn acquire_project(repo_root: &Path) -> Result<Self, (String, ErrorKind)> {
+        let timeout = Duration::from_secs(30);
+        let deadline = phoenix_time::Instant::now() + timeout;
+        let common_dir = isolated_git_path_output(
+            repo_root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            timeout,
+        )
+        .map_err(|error| (error, ErrorKind::ServerError))?;
+        let (file, lock_path) = Self::open_common_directory_file(&common_dir)?;
+        Self::acquire_open_file_until(file, &lock_path, deadline)
+    }
+
+    #[cfg(not(unix))]
+    fn acquire_project(_repo_root: &Path) -> Result<Self, (String, ErrorKind)> {
+        Err((
+            "private Project checkout requires Unix".to_string(),
+            ErrorKind::ServerError,
+        ))
     }
 
     fn acquire_with_timeout(
