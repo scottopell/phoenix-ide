@@ -920,8 +920,12 @@ rule StartReadyReauthorization {
 
     @guidance
         -- Only an explicit owner POST may request this intent; recheck after
-        -- bounded discovery and before recording it. Reuse the native consent,
-        -- PKCE, nonce, issuer and loopback handling. Return the URL in the
+        -- bounded discovery and before recording it. Reconnect may retain the ID of an exact expired non-refreshable
+        -- legacy row without installing its bearer. The ID is a predecessor
+        -- for replacement only, not authority to dispatch. Rejected,
+        -- removed, absent or mismatched predecessors do not qualify.
+        -- Reuse native consent, PKCE, nonce, issuer and loopback handling.
+        -- Return the URL in the
         -- requesting owner's no-store response. Owner status shows only
         -- the non-secret ID of the pending ready attempt, never its link.
         -- Settings confirms the receipt with a status read started after the

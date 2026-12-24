@@ -534,6 +534,8 @@ pub struct McpServerStatus {
     pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_reauthorize: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reauthorization_login_expired: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready_reauthorization_attempt_id: Option<uuid::Uuid>,
     /// Set while the server is waiting for the user to complete an OAuth flow.
@@ -1094,6 +1096,7 @@ pub struct McpServer {
     /// (REQ-MCP-012). Seeded from the token store at connect, rotated in
     /// place on refresh, and retained across re-establish so a rebuilt
     /// transport keeps the credential.
+    legacy_without_bearer: Option<McpOAuthGrantId>,
     oauth_bearer: SharedBearer,
 }
 
@@ -1145,6 +1148,7 @@ impl McpServer {
             tools_changed,
             session_reset,
             pending_oauth_urls,
+            legacy_without_bearer: None,
             oauth_bearer,
         })
     }
@@ -1312,6 +1316,16 @@ impl McpServer {
             }
         }
         Ok(all_defs)
+    }
+
+    fn matches_replacement_predecessor(&self, predecessor: McpOAuthGrantId) -> bool {
+        self.is_alive()
+            && match self.oauth_bearer.read().unwrap().as_ref() {
+                Some(bearer) => {
+                    bearer.grant_id == predecessor && !bearer.rejected && !bearer.suspended
+                }
+                None => self.legacy_without_bearer == Some(predecessor),
+            }
     }
 
     fn installed_grant(&self) -> Option<McpOAuthGrantId> {
@@ -1741,6 +1755,18 @@ fn oauth_active(config: &McpServerConfig, bearer: &SharedBearer) -> bool {
 // OAuth lifecycle (REQ-MCP-009..013) -- the manager-side orchestration of the
 // protocol mechanics in `mcp/oauth.rs`.
 // ---------------------------------------------------------------------------
+
+fn is_retained_expired_legacy(config: &McpServerConfig, saved: &OAuthTokenRecord) -> bool {
+    oauth_config(config).is_some()
+        && required_sign_in(config).is_none()
+        && gmail_desktop_mode(config) == GmailDesktopMode::Off
+        && saved.is_expired()
+        && saved.token.refresh_token.is_none()
+        && saved.token.refresh_target.is_none()
+        && saved.token.gmail_desktop_binding.is_none()
+        && oauth_resource_url(config)
+            .is_some_and(|url| oauth::canonical_resource(url) == saved.token.resource)
+}
 
 /// The pre-configured OAuth client id a config carries, if any. `None` for a
 /// dynamically registered client and for non-OAuth configs. A change here
@@ -3387,12 +3413,31 @@ impl NativeSlotAccess {
             }
             (GmailDesktopMode::Unavailable | GmailDesktopMode::Bound(_), _) => return Ok(None),
         };
-        let Some(reader) = self.config_reader.read().unwrap().clone() else {
+        let snapshot = self
+            .current_native_snapshot(&oauth, name, config, incarnation, epoch)
+            .await;
+        let Some(snapshot) = snapshot else {
             return Ok(None);
+        };
+        Ok(candidate
+            .map_err(|_| NativeEligibilityStoreUnavailable)?
+            .map(|candidate| (candidate, snapshot)))
+    }
+
+    async fn current_native_snapshot(
+        &self,
+        oauth: &OAuthRuntime,
+        name: &str,
+        config: &McpServerConfig,
+        incarnation: uuid::Uuid,
+        epoch: u64,
+    ) -> Option<supervisor::Snapshot> {
+        let Some(reader) = self.config_reader.read().unwrap().clone() else {
+            return None;
         };
         let desktop_path = if matches!(gmail_desktop_mode(config), GmailDesktopMode::Bound(_)) {
             let Some(path) = oauth.gmail_desktop_config_path.get().cloned() else {
-                return Ok(None);
+                return None;
             };
             Some(path)
         } else {
@@ -3413,7 +3458,7 @@ impl NativeSlotAccess {
             .await
         };
         if !current.is_ok_and(|current| current.as_ref() == Some(config)) {
-            return Ok(None);
+            return None;
         }
         if self.pending_urls.read().await.contains_key(name)
             || oauth
@@ -3423,13 +3468,13 @@ impl NativeSlotAccess {
                 .get(name)
                 .is_some_and(|flow| flow.ready_reauthorization.is_none())
         {
-            return Ok(None);
+            return None;
         }
         let Some(servers) = self.servers.upgrade() else {
-            return Ok(None);
+            return None;
         };
         let Some(handle) = servers.read().await.get(name).cloned() else {
-            return Ok(None);
+            return None;
         };
         let snapshot = handle.snapshot();
         if handle.incarnation != incarnation
@@ -3438,11 +3483,9 @@ impl NativeSlotAccess {
             || snapshot.pending_oauth_url.is_some()
             || snapshot.config != *config
         {
-            return Ok(None);
+            return None;
         }
-        Ok(candidate
-            .map_err(|_| NativeEligibilityStoreUnavailable)?
-            .map(|candidate| (candidate, snapshot)))
+        Some(snapshot)
     }
 
     fn maintenance_guard(
@@ -4665,7 +4708,13 @@ impl McpClientManager {
                             mut oauth_plan,
                         }) => {
                             if let Some(plan) = &mut oauth_plan {
-                                self.extend_oauth_plan(name, config, plan).await;
+                                self.extend_oauth_plan(
+                                    name,
+                                    config,
+                                    plan,
+                                    server.legacy_without_bearer,
+                                )
+                                .await;
                             }
                             handle
                                 .retain_quiescence_failure(epoch, error.clone(), server, oauth_plan)
@@ -5155,16 +5204,19 @@ impl McpClientManager {
         name: &str,
         config: &McpServerConfig,
         plan: &mut OAuthRetryPlan,
+        retained_without_bearer: Option<McpOAuthGrantId>,
     ) {
         extend_unique(
             &mut plan.scopes,
             configured_oauth_scopes(config).iter().map(String::as_str),
         );
         if let Ok(Some(token)) = self.oauth.store().token(name).await {
-            extend_unique(
-                &mut plan.scopes,
-                token.token.scopes.iter().map(String::as_str),
-            );
+            if retained_without_bearer != Some(token.grant_id) {
+                extend_unique(
+                    &mut plan.scopes,
+                    token.token.scopes.iter().map(String::as_str),
+                );
+            }
         }
         if let Some(scope) = plan
             .www_authenticate
@@ -5191,7 +5243,8 @@ impl McpClientManager {
             mut plan,
             minimum,
         } = cleanup;
-        self.extend_oauth_plan(name, config, &mut plan).await;
+        self.extend_oauth_plan(name, config, &mut plan, server.legacy_without_bearer)
+            .await;
         if !handle
             .retain_oauth_handshake_failure(epoch, error.clone(), server, plan.clone())
             .await
@@ -5332,6 +5385,7 @@ impl McpClientManager {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn status(&self) -> Vec<McpServerStatus> {
         self.expire_finished_oauth_listeners().await;
         let handles: Vec<(String, SupervisorHandle)> = self
@@ -5385,6 +5439,12 @@ impl McpClientManager {
             let ready_reauthorization_attempt_id = (state == McpConnState::Ready)
                 .then(|| self.ready_reauthorization_attempt_id(&name, &handle, snapshot.epoch))
                 .flatten();
+            let repair =
+                if state == McpConnState::Ready && ready_reauthorization_attempt_id.is_none() {
+                    self.ready_reauthorization_target(&name).await
+                } else {
+                    None
+                };
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 state,
@@ -5397,9 +5457,8 @@ impl McpClientManager {
                 tool_count: tools.len(),
                 tools: tools.iter().map(|tool| tool.name.clone()).collect(),
                 enabled: !disabled.contains(&name),
-                can_reauthorize: state == McpConnState::Ready
-                    && ready_reauthorization_attempt_id.is_none()
-                    && self.ready_reauthorization_target(&name).await.is_some(),
+                can_reauthorize: repair.is_some(),
+                reauthorization_login_expired: repair.is_some_and(|attempt| attempt.login_expired),
                 ready_reauthorization_attempt_id,
                 pending_oauth_url: pending_url,
                 last_error,
@@ -5419,6 +5478,7 @@ impl McpClientManager {
                 tools: vec![],
                 enabled: !disabled.contains(name),
                 can_reauthorize: false,
+                reauthorization_login_expired: false,
                 ready_reauthorization_attempt_id: None,
                 pending_oauth_url: None,
                 last_error: Some(error.clone()),
@@ -7182,6 +7242,7 @@ impl McpClientManager {
         // A pre-configured client (Claude Code's `oauth` shape) is seeded only
         // once discovery resolves the authorization server's issuer, since the
         // config does not name it — see `acquire_client_registration`.
+        let mut legacy_without_bearer = None;
         let bearer: SharedBearer = Arc::default();
         if oauth_resource_url(entry).is_none() {
             // The config no longer selects OAuth (static credentials or
@@ -7238,11 +7299,12 @@ impl McpClientManager {
                         );
                         let _ = oauth_rt.delete_token(name).await;
                     } else if token.is_expired() && token.token.refresh_token.is_none() {
-                        tracing::info!(
-                            server = %name,
-                            "Stored OAuth token is expired with no refresh token; discarding"
-                        );
-                        let _ = oauth_rt.delete_token(name).await;
+                        if is_retained_expired_legacy(entry, &token) {
+                            legacy_without_bearer = Some(token.grant_id);
+                        } else {
+                            tracing::info!(server = %name, "Stored OAuth token is expired with no refresh token; discarding");
+                            let _ = oauth_rt.delete_token(name).await;
+                        }
                     } else {
                         // Silent restore: the bearer and its saved grant ride
                         // the first initialize; refresh preserves this identity.
@@ -7265,6 +7327,7 @@ impl McpClientManager {
             Arc::clone(&bearer),
         )
         .await?;
+        server.legacy_without_bearer = legacy_without_bearer;
         let handshake = match fence.network(server.handshake()).await {
             ConnectionIo::Current(result) => result,
             ConnectionIo::Superseded(Ok(())) => return Ok(server),
@@ -7310,7 +7373,7 @@ impl McpClientManager {
         // Silent refresh before any re-prompt: a restored token whose access
         // half expired offline refreshes on this first 401 (REQ-MCP-012).
         let stored = match oauth_rt.store().token(name).await {
-            Ok(token) => token,
+            Ok(token) => token.filter(|row| legacy_without_bearer != Some(row.grant_id)),
             Err(error) if required_sign_in(entry).is_some() => {
                 return Err(ConnectFailure {
                     message: format!("MCP server '{name}': OAuth token lookup failed: {error}"),
@@ -9199,6 +9262,7 @@ args = ["\u0000"]
                 tools_changed: Arc::new(AtomicBool::new(false)),
                 session_reset: Arc::new(SessionReset::default()),
                 pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
+                legacy_without_bearer: None,
                 oauth_bearer: Arc::default(),
             },
             attempts,
@@ -9307,6 +9371,7 @@ args = ["\u0000"]
             tools_changed: Arc::new(AtomicBool::new(false)),
             session_reset: Arc::new(SessionReset::default()),
             pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
+            legacy_without_bearer: None,
             oauth_bearer: Arc::default(),
         };
         (server, requests, notifications)
@@ -10167,6 +10232,50 @@ args = ["\u0000"]
             .1 = oauth::now_unix();
         assert_eq!(manager.native_oauth_completion(original), None);
         assert_eq!(manager.native_oauth_completion(next), Some(replacement));
+    }
+
+    #[tokio::test]
+    async fn ordinary_startup_retry_does_not_request_retained_expired_legacy_scopes() {
+        let manager = McpClientManager::new();
+        let url = "https://native.example/mcp";
+        let config = McpServerConfig::Http {
+            url: url.into(),
+            headers: HashMap::new(),
+            auth: HttpAuth::OAuth(OAuthConfig {
+                scopes: vec!["configured.read".into()],
+                ..OAuthConfig::default()
+            }),
+            tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
+        };
+        let row = OAuthTokenWrite {
+            server_name: "fixture".into(),
+            resource: url.into(),
+            access_token: "synthetic".into(),
+            expires_at: 1,
+            refresh_token: None,
+            scopes: vec!["old.write".into()],
+            refresh_target: None,
+            loopback_registration_id: None,
+            gmail_desktop_binding: None,
+        };
+        let grant = manager.oauth.store().replace_token(&row).await.unwrap();
+        // An expired row still contributes ordinary prior scopes if its bearer
+        // was installed before expiry, not retained without one at startup.
+        for retained in [Some(grant), None] {
+            let mut plan = OAuthRetryPlan {
+                scopes: Vec::new(),
+                www_authenticate: Some("Bearer scope=\"challenged.read\"".into()),
+            };
+            manager
+                .extend_oauth_plan("fixture", &config, &mut plan, retained)
+                .await;
+            assert!(plan.scopes.contains(&"configured.read".into()));
+            assert!(plan.scopes.contains(&"challenged.read".into()));
+            assert_eq!(
+                plan.scopes.contains(&"old.write".into()),
+                retained.is_none()
+            );
+        }
     }
 
     #[tokio::test]

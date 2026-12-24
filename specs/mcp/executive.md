@@ -127,8 +127,12 @@ not a live provider account or interoperability check.
 
 In **Settings → MCP Connections**, find the connected server and select
 **Sign in again**. It appears only for an enabled native-user HTTP OAuth
-connection serving a matching legacy grant with enough saved scope to sign in
-again. Sign-in reuses a compatible saved client registration; it will not create
+connection with a matching legacy grant and enough saved scope to sign in
+again. **Connected** can describe a session that does not have a usable login.
+If the row says **The saved login expired**, choose **Sign in again**; do not
+delete the connection. On reconnect, Phoenix can retain that exact expired
+legacy row for replacement without sending its bearer. The expired grant is
+not usable by named Coordinators or the broker. Sign-in reuses a compatible saved client registration; it will not create
 or overwrite one. `native_oauth_reauthorization_required` means the grant lacks
 the original exchange details; `native_oauth_grant_unavailable` does not mean
 you should sign in again. The ordinary status response does not expose a grant

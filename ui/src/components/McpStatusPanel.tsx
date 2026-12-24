@@ -81,7 +81,7 @@ type Reauthorization =
   | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number; opened: boolean };
 
 type SignInStatus =
-  | { kind: 'current'; canStart: boolean; attemptId: string | undefined; requestedAt: number }
+  | { kind: 'current'; canStart: boolean; loginExpired: boolean; attemptId: string | undefined; requestedAt: number }
   | { kind: 'checking' | 'stale'; attemptId: string | undefined };
 
 function McpReauthorization({ name, status, refreshStatus, showError }: {
@@ -232,6 +232,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       action = canStart ? 'start' : undefined;
     }
   } else if (canStart) {
+    if (current.loginExpired) message = 'The saved login expired. Sign in again to replace it.';
     action = 'start';
   }
 
@@ -494,7 +495,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
               {management && !readOnly && server.enabled && server.state === 'ready' && (
                 <McpReauthorization name={server.name} refreshStatus={checkReauthorization} showError={showError}
                   status={!reloading && status.kind === 'current'
-                    ? { kind: 'current', canStart: server.can_reauthorize === true, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
+                    ? { kind: 'current', canStart: server.can_reauthorize === true, loginExpired: server.reauthorization_login_expired === true, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
                     : { kind: status.kind === 'stale' ? 'stale' : 'checking', attemptId: server.ready_reauthorization_attempt_id }} />
               )}
               {expandedServers.has(server.name) && (
