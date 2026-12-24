@@ -4761,6 +4761,9 @@ impl McpClientManager {
                     .get(name)
                     .filter(|refresh| refresh.predecessor == grant)
                     .cloned();
+                let allow_expired_rotation = retained
+                    .as_ref()
+                    .is_some_and(|refresh| refresh.token.refresh_token.is_some());
                 let refreshed = if let Some(refresh) = retained {
                     if refresh.token.refresh_target != token.token.refresh_target {
                         return Err(unavailable().into());
@@ -4791,7 +4794,8 @@ impl McpClientManager {
                     Ok(refresh)
                         if required.is_some_and(|required| {
                             !matches_required_grant(required, url, &refresh.token)
-                                || refresh.token.expires_at <= oauth::now_unix()
+                                || (refresh.token.expires_at <= oauth::now_unix()
+                                    && !allow_expired_rotation)
                         }) =>
                     {
                         Err(RefreshFailure::Rejected(
@@ -4844,6 +4848,12 @@ impl McpClientManager {
                         return Err(retry(minimum, step));
                     }
                 };
+                if expires_at <= oauth::now_unix() {
+                    if refreshable {
+                        return Err(retry(Duration::ZERO, PinnedRecoveryStep::Refresh));
+                    }
+                    return Err(self.retire_pinned_grant(name, pin).await);
+                }
                 (
                     bearer,
                     expires_at,
@@ -4938,9 +4948,16 @@ impl McpClientManager {
 
     async fn retire_pinned_grant(&self, name: &str, pin: NativeGrantPin) -> ConnectFailure {
         match self.oauth.store().delete_grant(name, pin.id).await {
-            Ok(()) => "Pinned native MCP OAuth grant was rejected"
-                .to_owned()
-                .into(),
+            Ok(()) => {
+                self.oauth
+                    .unpersisted_refresh_tokens
+                    .lock()
+                    .unwrap()
+                    .retain(|slot, refresh| slot != name || refresh.predecessor != pin.id);
+                "Pinned native MCP OAuth grant was rejected"
+                    .to_owned()
+                    .into()
+            }
             Err(_) => ConnectFailure {
                 message: "Could not discard rejected native MCP OAuth grant".into(),
                 teardown_retry: None,

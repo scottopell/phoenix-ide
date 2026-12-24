@@ -1326,8 +1326,8 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
             faults.reject_tool_calls.store(false, Ordering::SeqCst);
 
             let rotated_reply = json!({
-                "access_token": "rotated-access",
-                "refresh_token": "rotated-refresh",
+                "access_token": "retained-expired-access",
+                "refresh_token": "retained-refresh",
                 "expires_in": 3600,
                 "token_type": "Bearer",
             });
@@ -1366,9 +1366,62 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
                 Some("old-refresh")
             );
             let refresh_wire = await_request(refresh_request).await;
-            // The one-shot endpoint has closed. Retrying must not exchange the spent token.
+            // Model a store outage that outlasts the retained access token.
+            manager
+                .oauth
+                .unpersisted_refresh_tokens
+                .lock()
+                .unwrap()
+                .get_mut("gmail")
+                .expect("successful rotation is retained after a store error")
+                .token
+                .expires_at = 0;
+            {
+                let mut fence = ConnectionFence::new(
+                    manager.oauth.mutation_gate("gmail"),
+                    Some((handle.clone(), permit.epoch)),
+                )
+                .await;
+                // The one-shot endpoint has closed. Do not exchange the spent token.
+                let result = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+                    .scope(
+                        refresh_endpoint,
+                        manager.connect_pinned(
+                            "gmail",
+                            &permit.config,
+                            pin,
+                            PinnedRecoveryStep::Refresh,
+                            &mut fence,
+                        ),
+                    )
+                    .await;
+                let Err(failure) = result else {
+                    panic!("an expired access token must not connect");
+                };
+                assert!(matches!(
+                    failure.retry.unwrap().action,
+                    OAuthHandshakeAction::Pinned(_, PinnedRecoveryStep::Refresh)
+                ));
+            }
+            let saved_rotation = manager.oauth.store().token("gmail").await.unwrap().unwrap();
+            assert_eq!(saved_rotation.grant_id, grant_id);
+            assert!(saved_rotation.is_expired());
+            assert_eq!(
+                saved_rotation.token.refresh_token.as_deref(),
+                Some("retained-refresh")
+            );
+            let (next_endpoint, next_request) = fake_endpoint(
+                json!({
+                    "access_token": "rotated-access",
+                    "refresh_token": "rotated-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }),
+                || {},
+            )
+            .await;
             crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
-                .scope(refresh_endpoint, async {
+                .scope(next_endpoint, async {
                     manager
                         .connect_actor_owned(
                             "gmail",
@@ -1379,9 +1432,12 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
                             None,
                         )
                         .await
-                        .expect("pinned Desktop persists the retained rotation and reconnects");
+                        .expect("pinned Desktop refreshes the saved rotation and reconnects");
                 })
                 .await;
+            assert!(await_request(next_request)
+                .await
+                .contains("refresh_token=retained-refresh"));
             for expected in [
                 "grant_type=refresh_token",
                 "refresh_token=old-refresh",
@@ -1589,6 +1645,12 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
             request.contains("Host: 127.0.0.1:") || request.contains("host: 127.0.0.1:")
         }),
         "all traffic stays on the synthetic loopback provider"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("retained-expired-access")),
+        "expired access token is never sent to the MCP provider"
     );
     assert!(
         requests
