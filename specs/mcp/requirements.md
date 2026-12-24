@@ -998,8 +998,21 @@ native slot's current config and the sidecar file revision used for authorizatio
 A grant is eligible for this path only while that recorded binding matches the
 configuration and file revision observed for the attempt. This requirement does
 not specify detection while Phoenix is stopped. Gmail Desktop grants SHALL NOT
-be eligible for the local MCP broker, Ember's native-user OAuth reference, or
-ready legacy OAuth replacement (REQ-MCP-022).
+be eligible for the local MCP broker or ready legacy OAuth replacement
+(REQ-MCP-022). They MAY be eligible for the Coordinator reference in
+REQ-CEXT-010 only when the exact Gmail readonly scope set is granted:
+`https://www.googleapis.com/auth/gmail.messages.readonly` and
+`https://www.googleapis.com/auth/gmail.labels.readonly`. No other Gmail scope
+set is eligible. This is generic native OAuth grant eligibility; it SHALL NOT add
+Gmail-specific Coordinator permissions, catalog entries, or UI. The existing
+owner-only direct same-host `ember_grant` inspection remains unchanged and
+reports the same response shape. A successful native owner sign-in callback MAY
+display the exact nonsecret saved grant ID in its success HTML only when the
+existing direct owner-authenticated/local callback gate is satisfied; otherwise
+the receipt is absent. The receipt SHALL NOT add URL parameters or expose a
+secret. A missing historical receipt or grant ID SHALL NOT be inferred or
+accepted retrospectively; a fresh native sign-in must establish it.
+
 This opt-in SHALL NOT qualify or activate live tools by itself. Configurations
 without this opt-in retain the existing public-client and dynamic-registration
 behavior.

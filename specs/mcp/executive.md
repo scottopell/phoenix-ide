@@ -57,7 +57,7 @@ Only that opt-in reads `gmail-desktop-client.json` beside `$XDG_CONFIG_HOME/phoe
 
 If Google does not return a refresh token, the grant is usable only until the access token expires. Use **Sign in** on the Gmail slot when prompted to recover; the initial consent is not a promise of unattended refresh.
 
-A grant from this path is only eligible while its stored nonsecret binding matches the native slot's current config and the sidecar revision observed for the attempt. The contract makes no claim about detecting changes while Phoenix is stopped. Such grants are not eligible for broker or Ember use; the option itself does not qualify or activate tools. Existing public-client and DCR behavior remains unchanged when opted out.
+A grant from this path is only eligible while its stored nonsecret binding matches the native slot's current config and the sidecar revision observed for the attempt. The contract makes no claim about detecting changes while Phoenix is stopped. Such grants are not eligible for broker use. Ember may reference one only through the existing generic native OAuth pin, and only when its saved grant has exactly `https://www.googleapis.com/auth/gmail.messages.readonly` and `https://www.googleapis.com/auth/gmail.labels.readonly`. This adds no Gmail-specific Ember permission or UI. The option itself does not qualify or activate tools. Existing public-client and DCR behavior remains unchanged when opted out.
 
 | Requirement | Title | Status | Notes |
 |---|---|---|---|
@@ -83,7 +83,7 @@ A grant from this path is only eligible while its stored nonsecret binding match
 | REQ-MCP-020 | OAuth Redirect Origin Resolution | Complete | The redirect base is the canonical external origin: `PHOENIX_EXTERNAL_URL` override, else derived from the TLS host config (`ConfigSource::external_host`, first non-loopback host in order) + scheme + bind port (`resolve_external_origin`). Derived from trusted config, not request headers. A cached DCR client registered with a different `redirect_uri` is re-registered (`acquire_client_registration`; registrations carry the redirect_uri, phoenix-db migration 23). An all-interfaces bind that still resolves to loopback warns at startup and on every `unauthorized` status entry (`auth_redirect_warning`). A pre-configured client pinning a loopback `callbackPort` (its app allowlist Phoenix can't edit) uses an `http://localhost:<port>/callback` redirect and a loopback listener (`bind_loopback_listeners`/`run_loopback_redirect`, `OAuthRuntime::loopback_listeners`) — bound synchronously before the URL is surfaced (bind failure fails the flow), on both IP families, accepting until the flow resolves or 25 minutes expire — that 302-bounces the callback to the real route. An accepted callback with exactly one matching nonce retains thirty seconds for redirect completion without accepting new connections (`oauth_callback_near_deadline_retains_only_a_bounded_nonce_matched_grace`). |
 | REQ-MCP-021 | Explicit Environment for Stdio Servers | Implemented; local focused tests | `StdioTransport::spawn` builds its command with `env_clear`, the shared `phoenix_core::child_env::child_env` passthrough set, then the server's configured `env`. A spawn test asserts no test-process variable outside that set reaches the child and that configured entries do. Not yet deployed. ADR-310. |
 | REQ-MCP-022 | Owner Sign-In Again for a Ready Legacy OAuth Slot | Verified locally with a synthetic provider | Optional `can_reauthorize` in owner status, explicit owner POST and a private handshake before the supervisor's conditional grant save and install. ADR-388. |
-| REQ-MCP-023 | Opt-In Google Gmail Desktop OAuth Client | Implemented; synthetic macOS coverage; hosted qualification and live interoperability unverified | Native TOML opt-in, exact endpoints, protected fixed sibling sidecar, current-config/file-revision binding, broker/Ember exclusion. ADR-389. |
+| REQ-MCP-023 | Opt-In Google Gmail Desktop OAuth Client | Implemented; synthetic macOS coverage; hosted qualification and live interoperability unverified | Native TOML opt-in, exact endpoints, protected fixed sibling sidecar, current-config/file-revision binding, broker exclusion; Ember eligibility is limited by ADR-394 to its generic exact pin and exact readonly scope set. |
 
 Explicit loopback callbacks support `oauth.callbackUrl` for preconfigured and
 dynamically registered public clients, including a root path. Dynamic
@@ -98,6 +98,14 @@ occupied-port failure.
 Live Snowflake sign-in and token renewal remain unverified.
 
 ## Native OAuth grant inspection and Coordinator references
+
+A successful native owner sign-in may display the exact nonsecret saved grant ID
+in callback success HTML only when the existing direct owner-authenticated/local
+callback gate is satisfied. Otherwise no receipt appears. The receipt adds no
+callback URL parameter or secret. It is not retroactive proof for an older or
+unverified grant; use the existing native connection removal/disconnect/sign-in
+workflow for a fresh sign-in. Ordinary refresh preserves the saved grant
+lineage.
 
 The owner-only same-host `ember_grant` status selector inspects an exact
 native-user HTTP OAuth slot without involving a Coordinator activation or the

@@ -262,8 +262,8 @@ fn runtime_for(snapshot: ExtensionSnapshot) -> Arc<ExtensionRuntime> {
     ExtensionRuntime::new(snapshot)
 }
 
-#[test]
-fn native_oauth_tool_namespace_is_exactly_the_pinned_allowlist_and_identity() {
+#[tokio::test]
+async fn native_oauth_tool_namespace_is_exactly_the_pinned_allowlist_and_identity() {
     let f = Fixture::new();
     f.policy_file(
         &f.user,
@@ -280,6 +280,174 @@ tools = ["read"]
     assert!(!ember.runs_concurrently("mail__write"));
     assert!(!ember.runs_concurrently("other__read"));
     assert!(runtime.bind(&id("different-identity")).is_none());
+
+    // A pin is not a live native binding. Discovery and dispatch both stay
+    // closed when the runtime has no native manager, including for an allowed
+    // tool; an unselected tool is rejected before attempting resolution.
+    assert!(ember.definitions(&Default::default()).await.is_empty());
+    assert!(ember
+        .resolve("mail__read", Some(&json!({"type": "object"})))
+        .await
+        .is_none());
+    assert!(ember
+        .resolve("mail__write", Some(&json!({"type": "object"})))
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn ember_native_oauth_pin_discovers_and_dispatches_only_current_allowlisted_tools() {
+    use axum::{
+        extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server_calls = calls.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |State(calls): State<Arc<AtomicUsize>>, Json(request): Json<Value>| async move {
+            let method = request["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "initialize" => json!({"protocolVersion":"2025-03-26", "capabilities":{"tools":{}}, "serverInfo":{"name":"local", "version":"1"}}),
+                "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                "tools/list" => json!({"tools":[
+                    {"name":"read", "description":"Synthetic read", "inputSchema":{"type":"object", "properties":{"query":{"type":"string"}}}},
+                    {"name":"write", "description":"Synthetic write", "inputSchema":{"type":"object"}}
+                ]}),
+                "tools/call" => {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    json!({"content":[{"type":"text", "text":"synthetic Ember result"}]})
+                }
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            Json(json!({"jsonrpc":"2.0", "id":request["id"], "result":result})).into_response()
+        }),
+    ).with_state(server_calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let db = crate::db::Database::open_in_memory().await.unwrap();
+    let refresh_target = phoenix_core::mcp_oauth_grant::McpOAuthRefreshTarget {
+        issuer: endpoint.trim_end_matches("/mcp").to_owned(),
+        token_endpoint: format!("{}/token", endpoint.trim_end_matches("/mcp")),
+        client_id: "synthetic".into(),
+    };
+    let grant = db
+        .replace_mcp_oauth_token(&crate::db::McpOAuthTokenWrite {
+            server_name: "ember-mail".into(),
+            refresh_target: Some(refresh_target.clone()),
+            loopback_registration_id: None,
+            gmail_desktop_binding: None,
+            resource_uri: endpoint.clone(),
+            scopes: "synthetic.read synthetic.write".into(),
+            access_token: "synthetic-access".into(),
+            refresh_token: None,
+            expires_at: i64::MAX,
+        })
+        .await
+        .unwrap();
+    let native_manager = Arc::new(phoenix_mcp::McpClientManager::new());
+    let config = phoenix_mcp::McpClientManager::parse_native_mcp_config(
+        &format!("version=1\n[mcp_servers.ember-mail]\ntype='http'\nurl='{endpoint}'\noauth={{clientId='synthetic'}}\n"),
+        Path::new("synthetic-config.toml"),
+    ).unwrap();
+    native_manager.set_native_oauth_config_reader(Arc::new(move || Some(config.clone())));
+    native_manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
+        db.clone(),
+    )));
+    native_manager.reload().await.unwrap();
+    native_manager.wait_for_servers_settled().await;
+
+    let f = Fixture::new();
+    f.policy_file(&f.user, &format!(
+        "version=1\n[extensions.\"ember\".native_http_oauth.ember-mail]\nendpoint={endpoint:?}\ngrant_id={:?}\ntools=['read']\n",
+        grant.to_string()
+    ));
+    let runtime = runtime_for(f.snapshot()).with_native_manager(native_manager.clone());
+    let executor = executor_for(&runtime, "ember");
+    let wrong_identity = executor_for(&runtime, "unapproved");
+    assert!(!names(&wrong_identity)
+        .await
+        .iter()
+        .any(|name| name.starts_with("ember-mail__")));
+    assert!(call(
+        &wrong_identity,
+        "ember-mail__read",
+        json!({}),
+        Some(json!({"type":"object"}))
+    )
+    .await
+    .is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let defs = definitions(&executor).await;
+    let read = defs
+        .iter()
+        .find(|definition| definition.name == "ember-mail__read")
+        .expect("pinned Ember tool discovered");
+    assert!(!defs
+        .iter()
+        .any(|definition| definition.name == "ember-mail__write"));
+    let output = call(
+        &executor,
+        "ember-mail__read",
+        json!({"query":"synthetic"}),
+        Some(read.input_schema.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(output.is_success(), "{}", output.output());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let before = calls.load(Ordering::SeqCst);
+    let denied = call(
+        &executor,
+        "ember-mail__write",
+        json!({}),
+        Some(json!({"type":"object"})),
+    )
+    .await;
+    assert!(!denied.is_some_and(|out| out.is_success()));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "unselected pin tool must not send HTTP"
+    );
+
+    // Replacing the persisted grant invalidates the discovered binding before dispatch.
+    db.replace_mcp_oauth_token(&crate::db::McpOAuthTokenWrite {
+        server_name: "ember-mail".into(),
+        refresh_target: Some(refresh_target.clone()),
+        loopback_registration_id: None,
+        gmail_desktop_binding: None,
+        resource_uri: endpoint,
+        scopes: "synthetic.read".into(),
+        access_token: "replacement-access".into(),
+        refresh_token: None,
+        expires_at: i64::MAX,
+    })
+    .await
+    .unwrap();
+    let stale = call(
+        &executor,
+        "ember-mail__read",
+        json!({"query":"stale"}),
+        Some(read.input_schema.clone()),
+    )
+    .await;
+    assert!(
+        !stale.is_some_and(|out| out.is_success()),
+        "stale pin must be unavailable"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "stale/replaced pin must not send HTTP"
+    );
+    native_manager.shutdown().await;
+    server_task.abort();
 }
 
 #[tokio::test]
@@ -468,7 +636,7 @@ async fn a_connection_running_a_different_definition_is_neither_listed_nor_serve
     let other = Fixture::new();
     other.policy_file(&other.user, &other.server_policy("OTHER", &["ember"], None));
     let other_snapshot = other.snapshot();
-    let manager = Arc::new(crate::tools::mcp::McpClientManager::new());
+    let manager = Arc::new(phoenix_mcp::McpClientManager::new());
     manager
         .reload_with_configs(other_snapshot.activated_server_configs())
         .await;
@@ -786,7 +954,7 @@ async fn project_and_ordinary_sources_never_reach_the_coordinator() {
     runtime.connect().await;
     let ordinary = ToolRegistryExecutor::with_mcp(
         ToolRegistry::coordinator(Vec::new(), None),
-        Arc::new(crate::tools::mcp::McpClientManager::new()),
+        Arc::new(phoenix_mcp::McpClientManager::new()),
         Arc::from(Vec::new()),
     );
     assert!(!names(&ordinary)
@@ -1072,7 +1240,7 @@ fn new_manager(
         crate::platform::PlatformCapability::None {
             details: "test".into(),
         },
-        Arc::new(crate::tools::mcp::McpClientManager::new()),
+        Arc::new(phoenix_mcp::McpClientManager::new()),
         None,
         &phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect(),
         extensions,
@@ -1174,7 +1342,7 @@ async fn startup_recovery_materializes_a_coordinator_with_the_installed_extensio
         crate::platform::PlatformCapability::None {
             details: "test".into(),
         },
-        Arc::new(crate::tools::mcp::McpClientManager::new()),
+        Arc::new(phoenix_mcp::McpClientManager::new()),
         None,
         None,
         Arc::new(crate::api::deployment::DeploymentConfig::for_tests()),

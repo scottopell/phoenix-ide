@@ -354,7 +354,7 @@ fn extract_cookie_value(cookie_header: &str) -> Option<&str> {
 /// `Sync`, so a `&Request<Body>` borrow held across the `.await` below would make
 /// the enclosing handler future non-`Send` and fail axum's `Handler` bound.
 /// `HeaderMap` is `Sync`, so a borrow of it is safe to hold across the await.
-async fn cookie_is_valid(headers: &header::HeaderMap, sessions: &SessionStore) -> bool {
+pub(super) async fn cookie_is_valid(headers: &header::HeaderMap, sessions: &SessionStore) -> bool {
     let token = headers
         .get(header::COOKIE)
         .and_then(|h| h.to_str().ok())

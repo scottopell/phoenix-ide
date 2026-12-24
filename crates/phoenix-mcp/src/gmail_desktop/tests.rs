@@ -945,3 +945,243 @@ async fn fake_http<const N: usize>(
     });
     (format!("http://{address}"), handle)
 }
+
+async fn fake_desktop_mcp_provider() -> (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Vec<String>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        loop {
+            let (mut stream, _) = tokio::select! {
+                biased;
+                incoming = listener.accept() => incoming.unwrap(),
+                _ = &mut stopped => break,
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0; 2048];
+            let body_end = loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0, "provider client closed before sending request");
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    let end = header_end + 4 + content_length;
+                    if request.len() >= end {
+                        break end;
+                    }
+                }
+            };
+            let wire = String::from_utf8_lossy(&request[..body_end]).into_owned();
+            let body_offset = wire.find("\r\n\r\n").unwrap() + 4;
+            if !wire.starts_with("POST ") {
+                requests.push(wire);
+                stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                continue;
+            }
+            let message: Value = serde_json::from_str(&wire[body_offset..]).unwrap();
+            let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+            requests.push(wire);
+            let Some(id) = message.get("id") else {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                continue;
+            };
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "synthetic-gmail", "version": "1"}
+                }),
+                "tools/list" => json!({"tools": [
+                    {"name": "messages.list", "description": "List messages", "inputSchema": {"type": "object"}},
+                    {"name": "messages.modify", "description": "Modify messages", "inputSchema": {"type": "object"}}
+                ]}),
+                "tools/call" => json!({"content": [{"type": "text", "text": "synthetic result"}]}),
+                other => panic!("unexpected synthetic provider method: {other}"),
+            };
+            let response = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nMCP-Protocol-Version: 2025-03-26\r\n\r\n{}",
+                response.len(), response
+            );
+            stream.write_all(http.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    (format!("http://{address}"), stop, task)
+}
+
+#[tokio::test]
+async fn ember_gmail_desktop_pin_lists_and_calls_only_current_synthetic_grant() {
+    use crate::McpOneShotError;
+
+    let (_dir, config_path, mut config) = fixture();
+    let (binding_id, _) = crate::read_gmail_desktop(&config_path, "gmail", &config)
+        .unwrap()
+        .unwrap();
+    set_bound(&mut config, binding_id);
+
+    let manager = Arc::new(McpClientManager::new());
+    manager.set_gmail_desktop_config_path(config_path.clone());
+    let stored = OAuthTokenWrite {
+        expires_at: i64::MAX,
+        ..token(binding_id)
+    };
+    let grant_id = manager.oauth.store().replace_token(&stored).await.unwrap();
+    manager.set_native_oauth_config_reader(Arc::new({
+        let config = config.clone();
+        move || {
+            Some(std::collections::HashMap::from([(
+                "gmail".into(),
+                config.clone(),
+            )]))
+        }
+    }));
+
+    let (provider, stop, requests) = fake_desktop_mcp_provider().await;
+    crate::http::DESKTOP_TEST_RESOURCE
+        .scope(provider, async {
+            let server = McpClientManager::connect_one(
+                "gmail",
+                &config,
+                Arc::clone(&manager.pending_oauth_urls),
+                Arc::clone(&manager.oauth),
+                OAuthHandshakeAction::Refresh,
+                None,
+            )
+            .await
+            .expect("synthetic provider connects");
+            manager.servers.write().await.insert(
+                "gmail".into(),
+                SupervisorHandle::connected_from_source(server, true),
+            );
+
+            let pinned = manager
+                .bind_ember_native_oauth("gmail", RESOURCE, grant_id)
+                .await
+                .expect("exact Ember candidate binds");
+            let tools = manager
+                .bound_tool_definitions(&pinned)
+                .await
+                .expect("bound list uses the pin");
+            let list_schema = tools
+                .iter()
+                .find(|tool| tool.name == "messages.list")
+                .expect("synthetic list tool")
+                .input_schema
+                .clone();
+            let result = manager
+                .call_tool_once_bound(&pinned, "messages.list", json!({}), list_schema)
+                .await
+                .expect("bound list tool call succeeds");
+            assert!(result.contains("synthetic result"));
+
+            assert!(
+                manager
+                    .bind_native_oauth("gmail", RESOURCE, grant_id)
+                    .await
+                    .is_none(),
+                "a Desktop-bound grant is not admitted to named-server dispatch"
+            );
+
+            let mut broader = config.clone();
+            if let McpServerConfig::Http {
+                auth: crate::HttpAuth::OAuth(oauth),
+                ..
+            } = &mut broader
+            {
+                oauth.scopes.push(BROADER_SCOPE.into());
+            }
+            manager.set_native_oauth_config_reader(Arc::new(move || {
+                Some(std::collections::HashMap::from([(
+                    "gmail".into(),
+                    broader.clone(),
+                )]))
+            }));
+            assert!(
+                matches!(
+                    manager.bound_tool_definitions(&pinned).await,
+                    Err(McpOneShotError::NotDispatched(_))
+                ),
+                "changed scope set invalidates the existing pin before provider I/O"
+            );
+            manager.set_native_oauth_config_reader(Arc::new({
+                let config = config.clone();
+                move || {
+                    Some(std::collections::HashMap::from([(
+                        "gmail".into(),
+                        config.clone(),
+                    )]))
+                }
+            }));
+
+            std::fs::write(
+                config_path
+                    .parent()
+                    .unwrap()
+                    .join("gmail-desktop-client.json"),
+                r#"{"installed":{"client_id":"desktop-client","client_secret":"rotated-secret"}}"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                config_path
+                    .parent()
+                    .unwrap()
+                    .join("gmail-desktop-client.json"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    manager.bound_tool_definitions(&pinned).await,
+                    Err(McpOneShotError::NotDispatched(_))
+                ),
+                "credential replacement invalidates the pin before provider I/O"
+            );
+
+            manager.disable_server("gmail").await;
+            assert!(matches!(
+                manager.bound_tool_definitions(&pinned).await,
+                Err(McpOneShotError::NotDispatched(_))
+            ));
+        })
+        .await;
+
+    stop.send(()).unwrap();
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(30), requests)
+        .await
+        .expect("synthetic provider observed the expected script")
+        .unwrap();
+    assert!(
+        requests.iter().all(|request| {
+            request.contains("Host: 127.0.0.1:") || request.contains("host: 127.0.0.1:")
+        }),
+        "all traffic stays on the synthetic loopback provider"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.contains("\"method\":\"tools/call\""))
+            .count(),
+        1,
+        "denied named/disabled dispatches do not reach the provider"
+    );
+}

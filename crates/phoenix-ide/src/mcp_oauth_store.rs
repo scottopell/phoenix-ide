@@ -5,8 +5,8 @@
 //! the `mcp_oauth_registrations` / `mcp_oauth_tokens` tables.
 
 use crate::db::{
-    Database, McpOAuthGrantId, McpOAuthLoopbackRegistrationRow, McpOAuthRegistrationRow,
-    McpOAuthTokenWrite, NativeOAuthGrantCandidate,
+    Database, GmailDesktopBinding, McpOAuthGrantId, McpOAuthLoopbackRegistrationRow,
+    McpOAuthRefreshTarget, McpOAuthRegistrationRow, McpOAuthTokenWrite, NativeOAuthGrantCandidate,
 };
 use crate::tools::mcp::oauth::{
     BrokerRotationSettlement, LoopbackRegistration, OAuthRegistrationRecord, OAuthStore,
@@ -232,6 +232,27 @@ impl OAuthStore for DbOAuthStore {
             )
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn ember_desktop_candidate(
+        &self,
+        server: &str,
+        resource: &str,
+        binding: GmailDesktopBinding,
+        target: &McpOAuthRefreshTarget,
+        scopes: &[String],
+    ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
+        self.db
+            .ember_desktop_oauth_candidate(
+                server,
+                resource,
+                binding,
+                target,
+                scopes,
+                phoenix_time::utc_now().timestamp(),
+            )
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn native_maintenance_candidate(

@@ -204,7 +204,18 @@ exact string equality. `grant_id` SHALL identify the currently saved OAuth grant
 for that exact native user slot; a server name, successful sign-in, ready
 connection or tool list alone SHALL NOT authorize a Coordinator. A grant is eligible
 only if its authorization-code exchange recorded the issuer, token endpoint,
-and client identity. This requirement does not affect ordinary use of the grant.
+and client identity. A Gmail Desktop grant additionally requires exactly the
+`https://www.googleapis.com/auth/gmail.messages.readonly` and
+`https://www.googleapis.com/auth/gmail.labels.readonly` scopes. The grant ID may be
+obtained from the unchanged owner-only direct same-host `ember_grant` inspection
+or, for a successful owner-authenticated native sign-in, its conditional callback
+success receipt. A callback receipt is displayed only under the existing direct
+owner-authenticated/local gate, is absent otherwise, and adds no URL parameter or
+secret. An unverified or historical grant ID SHALL NOT be retrospectively
+accepted; the operator must establish a fresh native sign-in through the existing
+native connection removal/disconnect/sign-in workflow. Ordinary refresh preserves
+the existing grant lineage and does not require a new sign-in or pin. This
+requirement does not affect ordinary use of the grant.
 A pinned refresh SHALL use that recorded target without redirects or discovery
 from a rejection response and SHALL retain the saved grant identity. A rejected
 operation SHALL fail without replay. Following recovery, operations SHALL use a
@@ -229,7 +240,9 @@ instructions and owner requests remain the source of permission, and external
 descriptions and results cannot grant it. Activation-policy changes SHALL take
 effect only at Phoenix restart; native source changes and removal SHALL follow
 ordinary MCP reconciliation, and changed or unavailable bindings SHALL fail closed
-at both discovery and dispatch. A reference SHALL NOT introduce an extension UI,
+at both discovery and dispatch. Disabling a native source takes effect through
+ordinary reconciliation; removing its pin also requires Phoenix restart to
+replace the activation snapshot. Neither action recalls a call already dispatched. A reference SHALL NOT introduce an extension UI,
 UI navigation requirement, OAuth broker dependency, broker configuration
 requirement or broker-runtime dependency. Ordinary MCP status and the existing
 broker status projection SHALL remain unchanged.

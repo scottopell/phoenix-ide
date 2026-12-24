@@ -583,8 +583,48 @@ async fn check_named_chat_journey(anchor: &Path) {
         .strip_prefix(&base)
         .expect("callback stays on the trusted loopback origin")
         .to_owned();
-    let (callback, saved) = send(&state, "GET", &callback_target, None, None).await;
-    assert_eq!(callback, StatusCode::OK, "{saved}");
+    let app = crate::api::handlers::create_router(state.clone());
+    let login = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+                .body(Body::from(json!({ "password": OWNER }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let callback = app
+        .oneshot(
+            axum::http::Request::get(&callback_target)
+                .header(header::COOKIE, cookie)
+                .extension(ConnectInfo(LOOPBACK_PEER.parse::<SocketAddr>().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), StatusCode::OK);
+    assert_eq!(callback.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(callback.headers()[header::REFERRER_POLICY], "no-referrer");
+    let receipt = String::from_utf8(
+        to_bytes(callback.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for private in [CODE, ACCESS, REFRESH, OWNER] {
+        assert!(!receipt.contains(private));
+    }
     manager.wait_for_servers_settled().await;
     assert!(manager
         .tool_definitions()
@@ -607,7 +647,8 @@ async fn check_named_chat_journey(anchor: &Path) {
         .as_str()
         .expect("opaque grant id")
         .to_owned();
-    assert!(!grant.is_empty());
+    assert!(receipt.contains(&format!("Saved OAuth grant ID: {grant}</p>")));
+    assert_eq!(inspection.as_object().unwrap().len(), 2);
     let anonymous_after_sign_in = traffic.lock().unwrap().anonymous;
     {
         let traffic = traffic.lock().unwrap();

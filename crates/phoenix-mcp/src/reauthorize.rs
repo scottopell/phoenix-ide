@@ -233,7 +233,7 @@ impl McpClientManager {
         nonce: &str,
         code: &str,
         iss: Option<&str>,
-    ) -> Option<Result<String, OAuthCallbackError>> {
+    ) -> Option<Result<super::CompletedOAuthAuthorization, OAuthCallbackError>> {
         let (name, flow, target) = {
             let mut flows = self.oauth.pending.lock().unwrap();
             let (name, pending) = flows
@@ -264,7 +264,10 @@ impl McpClientManager {
                     .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
                     .await;
             }
-            result.map(|()| name)
+            result.map(|grant_id| super::CompletedOAuthAuthorization {
+                server_name: name,
+                grant_id,
+            })
         })
         .await
         .unwrap_or(Err(OAuthCallbackError::ReadyOutcomeUnknown));
@@ -278,7 +281,7 @@ impl McpClientManager {
         code: &str,
         flow: FlowSnapshot,
         target: ReadyReauthorization,
-    ) -> Result<(), OAuthCallbackError> {
+    ) -> Result<McpOAuthGrantId, OAuthCallbackError> {
         let binding = &target.binding;
         if !self.ready_attempt_current(name, nonce, &target).await {
             return Err(OAuthCallbackError::Superseded);
@@ -370,7 +373,8 @@ impl McpClientManager {
             registration,
             candidate,
         )
-        .await
+        .await?;
+        Ok(replacement)
     }
 
     async fn ready_attempt_current(
@@ -522,7 +526,10 @@ impl McpClientManager {
             drop(serial);
             let _ = manager.connect_actor_owned(
                 &name, &snapshot.config, &handle, epoch,
-                super::OAuthHandshakeAction::Pinned(replacement, super::PinnedRecoveryStep::Reconnect), None,
+                super::OAuthHandshakeAction::Pinned(
+                    super::NativeGrantPin { id: replacement, audience: super::NativeGrantAudience::Named },
+                    super::PinnedRecoveryStep::Reconnect,
+                ), None,
             ).await;
         }));
     }
