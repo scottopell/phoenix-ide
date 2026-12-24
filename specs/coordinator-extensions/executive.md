@@ -104,33 +104,31 @@ loopback-bound passwordless owner listener can omit the authorization header. Th
 host, not through a forwarded or remote request path. The inspection query is
 not available through an MCP UI or broker configuration, and does not require
 the broker to be configured or running. A successful eligible response is
-`{"status":"review_required","grant_id":"…"}`; copy only that opaque
-`grant_id` after verifying the intended sign-in account.
-`not_eligible` means that exact slot is missing or ineligible. If the reason is
+`{"status":"review_required","grant_id":"…"}`. `not_eligible` means that exact
+slot is missing or ineligible. If the reason is
 `native_oauth_reauthorization_required`, the grant still works for ordinary MCP
-but lacks a recorded refresh target. Complete one new ordinary sign-in, then
-inspect and pin the new grant ID for Ember.
+but lacks a recorded refresh target. Complete a fresh reviewed native sign-in
+before approving a pin.
 
-For Gmail Desktop, open Phoenix Settings directly on the server machine using
-Phoenix's canonical external origin, without a proxy. Log in there if the
-listener requires a password. The Desktop loopback listener returns the browser
-to that canonical origin, whose host may differ from the loopback listener or
-from an alias used for Settings. Complete the native sign-in for the intended
-account. On the completion page, follow **Review this sign-in's saved grant**
-while the receipt is available. Compare the ID shown there with `grant_id` from
-a fresh eligible `ember_grant` inspection of the intended slot. Only if these
-match, copy the ID into the pin. If the receipt is absent, expired, or differs
-from inspection, do not adopt the inspected grant. Use the existing native
-connection removal/disconnect/sign-in workflow for a fresh reviewed sign-in.
-This inspection does
-not attest an account, approve tools or expose authorization
+Open Phoenix Settings directly on the server machine using Phoenix's canonical
+external origin, without a proxy. Log in there if the listener requires a
+password. For Gmail Desktop, the loopback listener returns the browser to that
+canonical origin, whose host may differ from the listener or a Settings alias.
+Complete native sign-in for the intended account. On the completion page,
+follow **Review this sign-in's saved grant** while the receipt is available.
+Compare its ID with `grant_id` from a fresh eligible inspection of the intended
+slot. Copy the ID into the pin only if they match. If the receipt is absent,
+expired, or does not match, do not adopt the inspected grant. Use the existing
+native connection removal/disconnect/sign-in workflow for a fresh review.
+Inspection does not attest an account, approve tools, or expose authorization
 URLs or credentials. Do not share the full request URL, which contains the
 server name, in diagnostics or logs; redact `ember_grant` values from captured
 URLs. The response is marked `Cache-Control: no-store`.
 
 Put the exact server name, endpoint string from native `config.toml`, copied
 `grant_id`, and a nonempty exact tool-name list in the trusted **user**
-`coordinator-extensions.toml` for Ember's persisted product conversation ID:
+`coordinator-extensions.toml` for Ember's persisted product conversation ID.
+Include only tools you have individually reviewed and want Ember to use:
 
 ```toml
 [extensions."<ember product conversation id>".native_http_oauth."<server-name>"]

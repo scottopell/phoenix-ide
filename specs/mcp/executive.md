@@ -99,13 +99,14 @@ Live Snowflake sign-in and token renewal remain unverified.
 
 ## Native OAuth grant inspection and Coordinator references
 
-A successful native owner sign-in may display the exact nonsecret saved grant ID
-in callback success HTML only when the existing direct owner-authenticated/local
-callback gate is satisfied. Otherwise no receipt appears. The receipt adds no
-callback URL parameter or secret. It is not retroactive proof for an older or
-unverified grant; use the existing native connection removal/disconnect/sign-in
-workflow for a fresh sign-in. Ordinary refresh preserves the saved grant
-lineage.
+On the canonical Phoenix origin, a direct same-host native sign-in callback can
+link to **Review this sign-in's saved grant**. The callback does not display the
+grant ID or add it to the redirect URL. Open the link from that page in an
+owner-authenticated browser; the short-lived receipt shows the exact save, even
+if the slot is later replaced. Compare it with current `ember_grant` inspection
+before approving a pin. If the receipt is missing, expired, or does not match,
+use the native connection removal/disconnect/sign-in workflow for a fresh
+review. Ordinary refresh preserves the saved grant lineage.
 
 The owner-only same-host `ember_grant` status selector inspects an exact
 native-user HTTP OAuth slot without involving a Coordinator activation or the

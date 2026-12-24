@@ -121,6 +121,7 @@ const STREAMING_ROUTES: &[&str] = &[
 const MAX_REMOTE_QUERY_REQUEST_BODY_BYTES: usize = 100 * 1024;
 
 const MCP_STATUS_PATH: &str = "/api/mcp/status";
+const MCP_OAUTH_RECEIPT_PATH: &str = "/api/mcp/oauth/receipt/{id}";
 
 async fn peer_fallback_auth(
     State(state): State<AppState>,
@@ -566,7 +567,7 @@ pub(crate) fn create_router_with_inventory(
             post(reauthorize_mcp_server),
         )
         .route("/api/mcp/oauth/callback", get(mcp_oauth_callback))
-        .route("/api/mcp/oauth/receipt/{id}", get(mcp_oauth_receipt))
+        .route(MCP_OAUTH_RECEIPT_PATH, get(mcp_oauth_receipt))
         .route(
             "/api/conversations/{id}/reminders",
             get(super::reminders::list),
@@ -932,7 +933,7 @@ pub(crate) fn create_router_with_inventory(
             state.clone(),
             super::auth::auth_middleware,
         ))
-        .route_layer(middleware::from_fn(mcp_ember_inspection_no_store))
+        .route_layer(middleware::from_fn(mcp_review_no_store))
         .route_layer(middleware::from_fn(
             |request: axum::extract::Request, next: middleware::Next| {
                 phoenix_db::operation("http_request", next.run(request))
@@ -9345,15 +9346,18 @@ enum McpGrantInspection {
     Ember(String),
 }
 
-async fn mcp_ember_inspection_no_store(
-    request: axum::extract::Request,
-    next: middleware::Next,
-) -> Response {
+async fn mcp_review_no_store(request: axum::extract::Request, next: middleware::Next) -> Response {
+    let receipt = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|path| path.as_str() == MCP_OAUTH_RECEIPT_PATH);
     let inspection = request.uri().path() == MCP_STATUS_PATH
         && Query::<McpStatusQuery>::try_from_uri(request.uri())
             .map_or(true, |Query(query)| query.ember_grant.is_some());
     let response = next.run(request).await;
-    if inspection {
+    if receipt {
+        mcp_oauth_response(response)
+    } else if inspection {
         mcp_inspection_response(response)
     } else {
         response
@@ -9654,25 +9658,23 @@ async fn mcp_oauth_callback(
                                 .remember_native_oauth_completion(&completed)
                         })
                         .flatten();
-                    return mcp_oauth_response(
-                        mcp_oauth_callback_page_with_receipt(
+                    let (title, detail) = if completed.needs_ready_reconnect() {
+                        (
+                            "Authorization saved; connection not ready",
+                            phoenix_mcp::oauth::OAuthCallbackError::ReadyReconnect.to_string(),
+                        )
+                    } else {
+                        (
                             "Authorization complete",
-                            &format!(
+                            format!(
                                 "Phoenix is connecting to MCP server '{}'.",
                                 completed.server_name
                             ),
-                            receipt,
                         )
-                        .into_response(),
-                    );
-                }
-                Err(error @ phoenix_mcp::oauth::OAuthCallbackError::ReadyReconnect) => {
+                    };
                     return mcp_oauth_response(
-                        mcp_oauth_callback_page(
-                            "Authorization saved; connection not ready",
-                            &error.to_string(),
-                        )
-                        .into_response(),
+                        mcp_oauth_callback_page_with_receipt(title, &detail, receipt)
+                            .into_response(),
                     );
                 }
                 Err(error) => error,

@@ -1244,7 +1244,7 @@ async fn fail_bound_call_and_claim_pinned_recovery(
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject_broader_scopes() {
-    use crate::{McpOneShotError, PinnedRecoveryStep};
+    use crate::{oauth::MemoryOAuthStore, ConnectionFence, McpOneShotError, PinnedRecoveryStep};
     use std::sync::atomic::Ordering;
 
     let (_dir, config_path, _) = fixture();
@@ -1269,6 +1269,8 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
         expires_at: i64::MAX,
         ..token(binding_id)
     };
+    let store = Arc::new(MemoryOAuthStore::default());
+    manager.set_oauth_store(store.clone());
     let grant_id = manager.oauth.store().replace_token(&stored).await.unwrap();
 
     let faults = Arc::new(DesktopProviderFaults::default());
@@ -1326,6 +1328,41 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
                 "token_type": "Bearer",
             });
             let (refresh_endpoint, refresh_request) = fake_endpoint(rotated_reply, || {}).await;
+            store.fail_next_refresh_write.store(true, Ordering::SeqCst);
+            {
+                let mut fence = ConnectionFence::new(
+                    manager.oauth.mutation_gate("gmail"),
+                    Some((handle.clone(), permit.epoch)),
+                )
+                .await;
+                let failed = crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
+                    .scope(
+                        refresh_endpoint.clone(),
+                        manager.connect_pinned(
+                            "gmail",
+                            &permit.config,
+                            pin,
+                            PinnedRecoveryStep::Refresh,
+                            &mut fence,
+                        ),
+                    )
+                    .await;
+                let Err(failure) = failed else {
+                    panic!("failed persistence must not publish the refresh");
+                };
+                assert!(matches!(
+                    failure.retry.unwrap().action,
+                    OAuthHandshakeAction::Pinned(_, PinnedRecoveryStep::Refresh)
+                ));
+            }
+            let saved_before_retry = manager.oauth.store().token("gmail").await.unwrap().unwrap();
+            assert_eq!(saved_before_retry.grant_id, grant_id);
+            assert_eq!(
+                saved_before_retry.token.refresh_token.as_deref(),
+                Some("old-refresh")
+            );
+            let refresh_wire = await_request(refresh_request).await;
+            // The one-shot endpoint has closed. Retrying must not exchange the spent token.
             crate::oauth::GMAIL_DESKTOP_TEST_TOKEN_ENDPOINT
                 .scope(refresh_endpoint, async {
                     manager
@@ -1338,10 +1375,9 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
                             None,
                         )
                         .await
-                        .expect("pinned Desktop refresh reconnects");
+                        .expect("pinned Desktop persists the retained rotation and reconnects");
                 })
                 .await;
-            let refresh_wire = await_request(refresh_request).await;
             for expected in [
                 "grant_type=refresh_token",
                 "refresh_token=old-refresh",

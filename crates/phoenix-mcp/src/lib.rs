@@ -3207,13 +3207,27 @@ pub enum NativeOAuthGrantReview {
     Unavailable,
 }
 
-/// Owns all MCP server connections.
 /// Outcome of a completed OAuth callback, without credentials.
 pub struct CompletedOAuthAuthorization {
     pub server_name: String,
     native_grant_id: Option<McpOAuthGrantId>,
+    connection: OAuthCompletionConnection,
 }
 
+#[derive(Clone, Copy)]
+enum OAuthCompletionConnection {
+    Normal,
+    ReadyReconnect,
+}
+
+impl CompletedOAuthAuthorization {
+    #[must_use]
+    pub fn needs_ready_reconnect(&self) -> bool {
+        matches!(self.connection, OAuthCompletionConnection::ReadyReconnect)
+    }
+}
+
+/// Owns all MCP server connections.
 #[derive(Clone)]
 pub struct McpClientManager {
     servers: Arc<RwLock<ServerMap>>,
@@ -3668,13 +3682,20 @@ impl McpClientManager {
     ) -> Result<String, OAuthCallbackError> {
         self.complete_oauth_authorization_with_grant(state_nonce, code, iss)
             .await
-            .map(|completed| completed.server_name)
+            .and_then(|completed| {
+                if completed.needs_ready_reconnect() {
+                    Err(OAuthCallbackError::ReadyReconnect)
+                } else {
+                    Ok(completed.server_name)
+                }
+            })
     }
 
     /// Keep an exact native completion result briefly for the owner to review.
     ///
     /// # Panics
     /// Panics if an internal lock is poisoned.
+    #[must_use]
     pub fn remember_native_oauth_completion(
         &self,
         completed: &CompletedOAuthAuthorization,
@@ -3693,6 +3714,7 @@ impl McpClientManager {
 
     /// # Panics
     /// Panics if an internal lock is poisoned.
+    #[must_use]
     pub fn native_oauth_completion(&self, receipt_id: uuid::Uuid) -> Option<McpOAuthGrantId> {
         let receipts = self.oauth.completed_native_grants.lock().unwrap();
         let &(grant_id, expires_at) = receipts.get(&receipt_id)?;
@@ -3892,6 +3914,7 @@ impl McpClientManager {
         Ok(CompletedOAuthAuthorization {
             server_name: name,
             native_grant_id: native_user_source.then_some(grant_id),
+            connection: OAuthCompletionConnection::Normal,
         })
     }
 

@@ -647,6 +647,7 @@ async fn check_named_chat_journey(anchor: &Path) {
             .await
             .unwrap();
         assert_eq!(denied.status(), expected);
+        assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
         let body = to_bytes(denied.into_body(), 4096).await.unwrap();
         assert!(!std::str::from_utf8(&body)
             .unwrap()

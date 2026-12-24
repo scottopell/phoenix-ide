@@ -220,6 +220,8 @@ pub struct MemoryOAuthStore {
     loopback: std::sync::Mutex<HashMap<(String, String), LoopbackRegistration>>,
     tokens: std::sync::Mutex<HashMap<String, OAuthTokenRecord>>,
     removals: std::sync::Mutex<std::collections::HashSet<String>>,
+    #[cfg(test)]
+    pub(crate) fail_next_refresh_write: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -401,6 +403,13 @@ impl OAuthStore for MemoryOAuthStore {
         predecessor: McpOAuthGrantId,
         token: &OAuthTokenWrite,
     ) -> Result<bool, String> {
+        #[cfg(test)]
+        if self
+            .fail_next_refresh_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("synthetic refresh write failure".into());
+        }
         let mut tokens = self.tokens.lock().unwrap();
         let Some(current) = tokens.get_mut(&token.server_name) else {
             return Ok(false);
