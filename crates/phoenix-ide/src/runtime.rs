@@ -6409,10 +6409,33 @@ impl RuntimeManager {
             .ok_or("private Project runtime disappeared")?;
         if !Arc::ptr_eq(&current.identity, &handle.identity)
             || current.private_project_request.as_deref() != Some(request_id)
+            || current.private_project_gate.is_none()
             || current.state_rx.borrow().phase != ConvState::Idle
             || current.event_tx.is_closed()
         {
             return Err("private Project runtime is not the verified idle runtime".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn require_private_followup_turn(
+        &self,
+        conversation_id: &str,
+        turn_id: u64,
+        message_id: &str,
+    ) -> Result<(), String> {
+        let turn = self
+            .db
+            .workflow_repository()
+            .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+                conversation_id.to_owned(),
+            ))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("private Project turn is no longer active")?;
+        if turn.id.0 != turn_id || turn.client_key.as_str() != message_id {
+            return Err("private Project active turn changed".into());
         }
         Ok(())
     }
@@ -6432,6 +6455,8 @@ impl RuntimeManager {
             &admission.handle,
         )
         .await?;
+        self.require_private_followup_turn(conversation_id, turn_id, &admission.message_id)
+            .await?;
         let mut registrations = self.private_followup_dispatch.lock().await;
         if registrations.contains_key(conversation_id) {
             return Err("private Project follow-up already registered".into());
@@ -6475,6 +6500,12 @@ impl RuntimeManager {
                 .map_err(|e| e.to_string())?;
             self.verify_private_project(conversation_id, &registration.request_id)
                 .await?;
+            self.require_private_followup_turn(
+                conversation_id,
+                registration.turn_id,
+                &registration.message_id,
+            )
+            .await?;
             let runtimes = self.runtimes.read().await;
             let handle = runtimes
                 .get(conversation_id)
@@ -6482,6 +6513,7 @@ impl RuntimeManager {
             if !Arc::ptr_eq(&handle.identity, &registration.identity)
                 || handle.private_project_request.as_deref()
                     != Some(registration.request_id.as_str())
+                || handle.private_project_gate.is_none()
                 || handle.state_rx.borrow().phase != ConvState::Idle
                 || handle.event_tx.is_closed()
             {
