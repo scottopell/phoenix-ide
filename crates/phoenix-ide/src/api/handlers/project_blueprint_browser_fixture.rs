@@ -3475,7 +3475,7 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
     use std::os::unix::fs::DirBuilderExt;
     use tower::ServiceExt;
 
-    let mut temp = QualificationTemp {
+    let temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
         safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
@@ -3774,7 +3774,7 @@ async fn private_direct_handler_mac_exchange_and_reopen() {
 async fn external_parent_linked_checkout_full_lifecycle() {
     use std::os::unix::fs::DirBuilderExt;
 
-    let mut temp = QualificationTemp {
+    let temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
         safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
@@ -4074,7 +4074,7 @@ async fn project_blueprint_real_browser() {
         .unwrap()
         .parent()
         .unwrap();
-    let mut temp = QualificationTemp {
+    let temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
         safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };

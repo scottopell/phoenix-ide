@@ -583,11 +583,8 @@ struct PrivateFollowupDispatch {
 }
 
 #[cfg(unix)]
-fn try_private_followup_send<T>(
-    sender: &tokio::sync::mpsc::Sender<T>,
-    event: T,
-) -> Result<(), String> {
-    sender.try_send(event).map_err(|error| match error {
+fn try_private_followup_send(sender: &ConversationEventSender, event: Event) -> Result<(), String> {
+    sender.try_send(event).map_err(|error| match *error {
         tokio::sync::mpsc::error::TrySendError::Full(_) => {
             "private Project event queue is full".to_owned()
         }
@@ -600,17 +597,18 @@ fn try_private_followup_send<T>(
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn private_followup_queue_full_and_closed_are_retryable_without_enqueuing() {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-    try_private_followup_send(&sender, 1).unwrap();
-    assert!(try_private_followup_send(&sender, 2)
+    let (tx, mut receiver) = tokio::sync::mpsc::channel(1);
+    let sender = ConversationEventSender::for_test_receiver(tx);
+    try_private_followup_send(&sender, Event::DismissError).unwrap();
+    assert!(try_private_followup_send(&sender, Event::DismissError)
         .unwrap_err()
         .contains("full"));
-    assert_eq!(receiver.recv().await, Some(1));
-    try_private_followup_send(&sender, 2).unwrap();
-    assert_eq!(receiver.recv().await, Some(2));
+    assert!(matches!(receiver.recv().await, Some(Event::DismissError)));
+    try_private_followup_send(&sender, Event::DismissError).unwrap();
+    assert!(matches!(receiver.recv().await, Some(Event::DismissError)));
     assert!(receiver.try_recv().is_err());
     drop(receiver);
-    assert!(try_private_followup_send(&sender, 3)
+    assert!(try_private_followup_send(&sender, Event::DismissError)
         .unwrap_err()
         .contains("closed"));
 }

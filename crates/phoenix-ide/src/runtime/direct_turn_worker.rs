@@ -1836,6 +1836,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_queue_admission_releases_claim_for_worker_retry() {
+        for failure in [
+            "private Project event queue is full",
+            "private Project event queue is closed",
+        ] {
+            let (repo, dispatcher) = fixture().await;
+            *dispatcher.result.lock().unwrap() = Err(failure.to_string());
+            let turn_id = accept(&repo, "queue-retry").await;
+            let workflow_id = repo.workflow_id_for_turn(turn_id).await.unwrap().unwrap();
+            worker(repo.clone(), dispatcher.clone(), 10, 1)
+                .run_once()
+                .await
+                .unwrap();
+            *dispatcher.result.lock().unwrap() = Ok(());
+            worker(repo.clone(), dispatcher.clone(), 11, 2)
+                .run_once()
+                .await
+                .unwrap();
+            let attempts = repo
+                .list_attempts(workflow_id, phoenix_workflow::EffectId(1))
+                .await
+                .unwrap();
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(
+                attempts[0].status,
+                phoenix_workflow::AttemptStatus::AuthorityLost
+            );
+            assert_eq!(attempts[1].status, phoenix_workflow::AttemptStatus::Begun);
+            assert_eq!(dispatcher.events.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
     async fn malformed_payload_is_skipped_without_dispatch() {
         let (repo, dispatcher) = fixture().await;
         let step = repo
