@@ -9389,8 +9389,9 @@ fn mcp_direct_owner_local(
     ember_inspection: bool,
 ) -> bool {
     peer.is_some_and(|axum::Extension(axum::extract::ConnectInfo(peer))| {
-        let direct_loopback =
-            peer.ip().is_loopback() && state.deployment.bind_address.ip().is_loopback();
+        let peer = peer.ip().to_canonical();
+        let listener = state.deployment.bind_address.ip().to_canonical();
+        let direct_loopback = peer.is_loopback() && listener.is_loopback();
         let forwarded = headers.keys().any(|name| {
             let name = name.as_str();
             name == "forwarded"
@@ -9398,7 +9399,7 @@ fn mcp_direct_owner_local(
                 || (name == "x-real-ip" && ember_inspection)
         });
         !forwarded
-            && super::local_reveal::client_is_local(peer.ip(), headers)
+            && super::local_reveal::client_is_local(peer, headers)
             && (direct_loopback || (state.deployment.tls.enabled && state.password.is_some()))
     })
 }
