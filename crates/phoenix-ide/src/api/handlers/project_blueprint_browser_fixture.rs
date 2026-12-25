@@ -148,6 +148,8 @@ const WRONG_ORDINAL_TEXT: &str =
     "Try to edit the first checkout while authorized for the second checkout.";
 #[cfg(unix)]
 const EDIT_TOOL_ID: &str = "project-qualification-managed-edit";
+#[cfg(unix)]
+const WRONG_ORDINAL_TOOL_ID: &str = "project-qualification-wrong-ordinal-edit";
 
 #[cfg(unix)]
 #[derive(Clone, Copy)]
@@ -213,16 +215,26 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
         use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage};
         use std::sync::atomic::Ordering;
-        let wrong_ordinal_attempt = request
-            .messages
+        let turn_start = request.messages.iter().rposition(|message| {
+            message.role == MessageRole::User && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()))
+        }).expect("fixture request has no user text");
+        let current_turn = &request.messages[turn_start..];
+        let current_user_text = current_turn[0]
+            .content
             .iter()
-            .rev()
-            .find(|message| message.role == MessageRole::User)
-            .is_some_and(|message| {
-                message.content.iter().any(
-                    |block| matches!(block, ContentBlock::Text { text } if text == WRONG_ORDINAL_TEXT),
-                )
+            .find_map(|block| match block {
+                ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+                _ => None,
             });
+        assert!(
+            matches!(current_user_text, Some(text) if text == self.1.text() || text == WRONG_ORDINAL_TEXT)
+        );
+        let wrong_ordinal_attempt = current_user_text == Some(WRONG_ORDINAL_TEXT);
+        let invocation_id = if wrong_ordinal_attempt {
+            WRONG_ORDINAL_TOOL_ID
+        } else {
+            self.1.tool_id()
+        };
         assert!(request.messages.iter().any(|message| {
             message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == self.1.text() || text == WRONG_ORDINAL_TEXT))
         }));
@@ -252,32 +264,45 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
         let (content, end_turn) = match round % 2 {
             0 => (
                 vec![ContentBlock::ToolUse {
-                    id: self.1.tool_id().into(),
+                    id: invocation_id.into(),
                     name: "patch".into(),
                     input: json!({"path":if wrong_ordinal_attempt { "0-managed/keep" } else { self.3.as_deref().unwrap_or_else(|| self.1.path()) }, "patches":[{"operation":"replace", "oldText":self.1.before(), "newText":self.1.after()}]}),
                 }],
                 false,
             ),
             1 => {
-                let results: Vec<_> = request
-                    .messages
+                let results: Vec<_> = current_turn
                     .iter()
                     .flat_map(|message| &message.content)
                     .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
                     .collect();
+                let patch_attempts: Vec<_> = current_turn
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+                    .collect();
+                assert!(
+                    matches!(patch_attempts.as_slice(), [ContentBlock::ToolUse { id, name, .. }] if id == invocation_id && name == "patch"),
+                    "expected one current patch attempt: {patch_attempts:?}"
+                );
+                let correlated_results: Vec<_> = results.iter().filter(|block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == invocation_id)).collect();
+                assert_eq!(
+                    results.len(),
+                    1,
+                    "expected only the current patch result: {results:?}"
+                );
+                assert_eq!(
+                    correlated_results.len(),
+                    1,
+                    "expected one correlated result: {results:?}"
+                );
                 if wrong_ordinal_attempt {
-                    assert!(results.iter().any(
-                        |block| matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: true, .. } if tool_use_id == self.1.tool_id())
-                    ), "wrong-ordinal patch was not refused: {results:?}");
-                    let patch_attempts = request
-                        .messages
-                        .iter()
-                        .flat_map(|message| &message.content)
-                        .filter(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == self.1.tool_id()))
-                        .count();
-                    assert_eq!(
-                        patch_attempts, 1,
-                        "provider must not retry or fall back to another root"
+                    assert!(
+                        matches!(
+                            correlated_results[0],
+                            ContentBlock::ToolResult { is_error: true, .. }
+                        ),
+                        "wrong-ordinal patch was not refused: {results:?}"
                     );
                     (
                         vec![ContentBlock::Text {
@@ -287,9 +312,16 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
                         true,
                     )
                 } else {
-                    assert!(results.iter().any(
-                        |block| matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == self.1.tool_id())
-                    ), "provider did not receive the successful patch result: {results:?}");
+                    assert!(
+                        matches!(
+                            correlated_results[0],
+                            ContentBlock::ToolResult {
+                                is_error: false,
+                                ..
+                            }
+                        ),
+                        "provider did not receive the successful patch result: {results:?}"
+                    );
                     (
                         vec![ContentBlock::Text {
                             text: self.1.reply().into(),
@@ -8354,24 +8386,6 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     let sibling_index_path =
         std::path::PathBuf::from(String::from_utf8(sibling_git_index.stdout).unwrap().trim());
     let sibling_index_before = std::fs::read(&sibling_index_path).unwrap();
-    if multi {
-        let mut tx = reopened_db.pool().begin().await.unwrap();
-        sqlx::query("DROP TRIGGER project_capture_roots_immutable_update")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
-            .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(&mut *tx).await.unwrap();
-        let valid: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings WHERE request_id = ?1)",
-        )
-        .bind(&request)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-        assert!(!valid, "substituted captured mapping must fail closed");
-        tx.rollback().await.unwrap();
-    }
     let fixture_managed_root = std::fs::canonicalize(&checkout).unwrap();
     let fixture_managed_identity =
         crate::project_root_observation::checkout_identity(&fixture_managed_root).unwrap();
@@ -8388,10 +8402,73 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     )
     .unwrap();
     if multi {
-        sqlx::query("DROP TRIGGER project_capture_roots_immutable_update")
-            .execute(reopened_db.pool())
+        let trigger_names = [
+            "project_capture_roots_immutable_update",
+            "project_capture_bound_update",
+        ];
+        let mut trigger_sql = Vec::new();
+        for name in trigger_names {
+            let definition: String = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1",
+            )
+            .bind(name)
+            .fetch_one(reopened_db.pool())
             .await
             .unwrap();
+            trigger_sql.push(definition);
+        }
+        let original_path: String = sqlx::query_scalar("SELECT resolved_path FROM product_creation_project_roots WHERE request_id = ?1 AND ordinal = ?2")
+            .bind(&request).bind(target_root.ordinal()).fetch_one(reopened_db.pool()).await.unwrap();
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+            .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(reopened_db.pool()).await.is_err(), "published capture must be immutable before fault injection");
+        for (drop_sql, expected_error) in [
+            (
+                "DROP TRIGGER project_capture_roots_immutable_update",
+                "published project capture is immutable",
+            ),
+            (
+                "DROP TRIGGER project_capture_bound_update",
+                "Project capture root is immutable",
+            ),
+        ] {
+            let mut tx = reopened_db.pool().begin().await.unwrap();
+            sqlx::query(drop_sql).execute(&mut *tx).await.unwrap();
+            let error = sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+                .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(&mut *tx).await.unwrap_err();
+            assert!(
+                error.to_string().contains(expected_error),
+                "unexpected guard failure: {error}"
+            );
+            tx.rollback().await.unwrap();
+        }
+        {
+            let mut tx = reopened_db.pool().begin().await.unwrap();
+            for drop_sql in [
+                "DROP TRIGGER project_capture_roots_immutable_update",
+                "DROP TRIGGER project_capture_bound_update",
+            ] {
+                sqlx::query(drop_sql).execute(&mut *tx).await.unwrap();
+            }
+            sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+            .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(&mut *tx).await.unwrap();
+            let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings WHERE request_id = ?1)",
+        )
+        .bind(&request)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+            assert!(!valid, "substituted captured mapping must fail closed");
+            tx.rollback().await.unwrap();
+        }
+        let mut tx = reopened_db.pool().begin().await.unwrap();
+        for drop_sql in [
+            "DROP TRIGGER project_capture_roots_immutable_update",
+            "DROP TRIGGER project_capture_bound_update",
+        ] {
+            sqlx::query(drop_sql).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
         sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
             .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(reopened_db.pool()).await.unwrap();
         assert!(followup_service
@@ -8406,12 +8483,31 @@ async fn run_existing_worker_managed_shared(multi: bool) {
             std::fs::read_to_string(checkout.join(target_leaf)).unwrap(),
             "git-content"
         );
+        let mut tx = reopened_db.pool().begin().await.unwrap();
         sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
-            .bind(second_source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(reopened_db.pool()).await.unwrap();
-        sqlx::query("CREATE TRIGGER project_capture_roots_immutable_update BEFORE UPDATE ON product_creation_project_roots WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id IN (OLD.request_id, NEW.request_id) AND (p.expected_root_count IS NOT NULL OR EXISTS (SELECT 1 FROM project_parent_first_preparations f WHERE f.request_id = p.request_id))) BEGIN SELECT RAISE(ABORT, 'Project capture root is immutable'); END")
-            .execute(reopened_db.pool())
+            .bind(&original_path).bind(&request).bind(target_root.ordinal()).execute(&mut *tx).await.unwrap();
+        for definition in &trigger_sql {
+            sqlx::query(sqlx::AssertSqlSafe(definition.as_str()))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let restored_path: String = sqlx::query_scalar("SELECT resolved_path FROM product_creation_project_roots WHERE request_id = ?1 AND ordinal = ?2")
+            .bind(&request).bind(target_root.ordinal()).fetch_one(reopened_db.pool()).await.unwrap();
+        assert_eq!(restored_path, original_path);
+        for (name, definition) in trigger_names.into_iter().zip(&trigger_sql) {
+            let restored: String = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1",
+            )
+            .bind(name)
+            .fetch_one(reopened_db.pool())
             .await
             .unwrap();
+            assert_eq!(&restored, definition);
+        }
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+            .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(reopened_db.pool()).await.is_err(), "restored guards must refuse substitution");
     }
     assert!(followup_service
         .send_private_project_followup(
@@ -8565,7 +8661,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .start_direct_turn_worker()
         .await
         .unwrap();
-    let followup_service = crate::send_chat_service::SendChatApplicationService::new(
+    let mut followup_service = crate::send_chat_service::SendChatApplicationService::new(
         reopened_db.clone(),
         followup_state.runtime.clone(),
     );
@@ -8642,9 +8738,13 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 let messages = reopened_db.get_messages(&id).await.unwrap();
-                if messages.iter().any(|message| matches!(&message.content,
+                let done = messages.iter().any(|message| matches!(&message.content,
                     phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
-                    if blocks.iter().any(|block| matches!(block, phoenix_core::domain::llm_types::ContentBlock::Text { text } if text == "The wrong-ordinal edit was refused; no fallback was attempted.")))) {
+                    if blocks.iter().any(|block| matches!(block, phoenix_core::domain::llm_types::ContentBlock::Text { text } if text == "The wrong-ordinal edit was refused; no fallback was attempted."))));
+                let active = reopened_db.workflow_repository().load_active_runtime_turn(
+                    &phoenix_workflow::ConversationAuthority(id.clone()),
+                ).await.unwrap();
+                if done && active.is_none() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -8659,9 +8759,85 @@ async fn run_existing_worker_managed_shared(multi: bool) {
             2,
             "wrong-ordinal tool attempt must be refused without fallback"
         );
-        edit_provider
-            .0
-            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    if multi {
+        let history_before_fresh_edit =
+            serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
+        let wrong_ordinal_sentinel = std::fs::read(first_checkout.join(target_leaf)).unwrap();
+        followup_state
+            .runtime
+            .signal_fatal_local_authority("wrong-ordinal fixture runtime restart");
+        let prior_runtime = std::sync::Arc::downgrade(&followup_state.runtime);
+        drop(followup_service);
+        drop(followup_state);
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+            while prior_runtime.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("wrong-ordinal runtime did not shut down before fresh edit");
+        reopened_db.pool().close().await;
+        drop(reopened_db);
+        reopened_db =
+            phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+                .await
+                .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            reopened_db = reopened_db
+                .with_qualification_composition_parent(&parent)
+                .unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            reopened_db = reopened_db
+                .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+                .unwrap();
+        }
+        assert_eq!(
+            serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
+            history_before_fresh_edit,
+            "database reopen must preserve the wrong-ordinal exchange history"
+        );
+        assert_eq!(
+            std::fs::read(first_checkout.join(target_leaf)).unwrap(),
+            wrong_ordinal_sentinel,
+            "wrong-ordinal checkout sentinel changed before the fresh edit"
+        );
+        edit_provider = std::sync::Arc::new(ProjectEditLlm(
+            std::sync::atomic::AtomicUsize::new(0),
+            FixtureEdit::Managed,
+            std::sync::OnceLock::new(),
+            Some(target_path.clone()),
+        ));
+        followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+            reopened_db.clone(),
+            edit_provider.clone(),
+        );
+        assert!(prior_runtime.upgrade().is_none());
+        assert!(edit_provider
+            .2
+            .set((
+                std::sync::Arc::downgrade(&followup_state.runtime),
+                id.clone(),
+            ))
+            .is_ok());
+        followup_state
+            .runtime
+            .start_direct_turn_worker()
+            .await
+            .unwrap();
+        followup_service = crate::send_chat_service::SendChatApplicationService::new(
+            reopened_db.clone(),
+            followup_state.runtime.clone(),
+        );
+        assert_eq!(
+            edit_provider.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "fresh runtime must not run before the positive edit"
+        );
     }
 
     let outcome = followup_service
