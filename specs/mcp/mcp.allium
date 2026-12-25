@@ -1585,6 +1585,17 @@ invariant SchemaBoundInvocationsCannotRetarget {
     -- Callers without a schema retain their own invocation contracts.
 }
 
+invariant SharedEmberSelectionRestrictsOrdinaryCatalogAndDispatch {
+    -- REQ-MCP-024 / REQ-CEXT-010. A native HTTP OAuth slot that explicitly
+    -- shares Ember's tool selection uses the same trusted exact grant pin
+    -- for both consumers. The flag does not activate Ember. Missing or stale
+    -- pins and invalidated catalogs admit no shared discovery or dispatch.
+    -- Only exact selected names in the serving catalog are eligible, even
+    -- for calls without a schema. Provider catalog additions do not grant tools.
+    -- Selection edits take effect at Phoenix restart and preserve the saved
+    -- grant. Already-dispatched operations are not recalled.
+}
+
 invariant RequiredPublicClientInvocationIsNotReplayed {
     -- REQ-MCP-012. A native requireSignIn slot dispatches only with a usable
     -- bearer at the configured resource endpoint. Any recovery after a failed

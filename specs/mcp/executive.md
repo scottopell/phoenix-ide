@@ -34,6 +34,21 @@ scopes = "example.read"
 
 This is a public-client flow, not client-secret support or evidence of compatibility with a particular provider. Without the opt-in, discovery and authentication retain their existing behavior.
 
+### Share one tool selection with Ember
+
+Sign in once using the existing native HTTP OAuth slot. Set `share_ember_tools = true`
+directly under `[mcp_servers.<slot>]` in the trusted user `config.toml`, not in its
+`.oauth` table. Configure [Ember's exact grant reference](../coordinator-extensions/executive.md#ember-native-http-oauth-reference)
+in the trusted user `coordinator-extensions.toml`, then restart Phoenix. Choose
+exact provider tool names only in that reference's `tools` list. To add or remove
+a tool, change that list and restart; do not replace the login. To disable all tools
+for the shared slot, remove the pin and restart while keeping the flag enabled.
+
+The flag alone does not activate Ember. With the flag set, a missing pin, changed
+grant, endpoint mismatch, or unavailable catalog withholds shared tools. With it
+omitted or false, ordinary tools and Ember's independent pin behave as before.
+A tool-name selection does not restrict arguments or enlarge provider OAuth scopes.
+
 ### Google Gmail Desktop client
 
 Native Phoenix TOML can opt in with `[mcp_servers.<slot>.oauth]`, `gmailDesktop = true`, `requireSignIn = true`, an explicit Desktop `clientId`, a nonempty `scopes` set, and either a loopback `callbackUrl` or `callbackPort`. This selects only `https://gmailmcp.googleapis.com/mcp/v1`, the Google Accounts issuer and authorization endpoint, and `https://oauth2.googleapis.com/token`. Phoenix does not follow redirects, substitute endpoints, or fall back to DCR for this mode. Phoenix requests only the configured scopes and rejects widened grants at exchange, refresh, and restore. PKCE and explicit first sign-in remain required. This does not establish live interoperability.
@@ -84,6 +99,7 @@ A grant from this path is only eligible while its stored nonsecret binding match
 | REQ-MCP-021 | Explicit Environment for Stdio Servers | Implemented; local focused tests | `StdioTransport::spawn` builds its command with `env_clear`, the shared `phoenix_core::child_env::child_env` passthrough set, then the server's configured `env`. A spawn test asserts no test-process variable outside that set reaches the child and that configured entries do. Not yet deployed. ADR-310. |
 | REQ-MCP-022 | Owner Sign-In Again for a Ready Native OAuth Slot | Legacy path verified with a synthetic provider; bound replacement qualification pending | A direct credential-verified local owner confirms the exact saved predecessor for a bound login. Phoenix privately validates the candidate, rechecks the source before committing, then installs under the same supervisor. Status drops an exact stale attempt and distinguishes a temporary per-slot store failure. Synthetic coverage includes same-tab link recovery after a failed store read, a source change before callback, and a refused commit with the predecessor retained. ADR-388, ADR-396, ADR-399. |
 | REQ-MCP-023 | Opt-In Google Gmail Desktop OAuth Client | Implemented; synthetic macOS coverage; hosted qualification and live interoperability unverified | Native TOML opt-in, exact endpoints, protected fixed sibling sidecar, current-config/file-revision binding, broker exclusion; Ember eligibility is limited by ADR-394 to its generic exact pin and exact readonly scope set. |
+| REQ-MCP-024 | Use Ember's Native OAuth Tool Selection in Ordinary Conversations | Implemented; hosted verification required | `McpClientManager::shared_ember_binding`; parser, shared discovery/dispatch, and first-sign-in browser fixtures. |
 
 Explicit loopback callbacks support `oauth.callbackUrl` for preconfigured and
 dynamically registered public clients, including a root path. Dynamic

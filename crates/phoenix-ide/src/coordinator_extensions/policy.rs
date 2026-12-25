@@ -270,6 +270,13 @@ impl ExtensionSnapshot {
         });
     }
 
+    pub(super) fn shared_ember_pins(&self) -> BTreeMap<String, NativeOAuthServer> {
+        self.identities
+            .values()
+            .find(|activation| activation.is_ember)
+            .map_or_else(BTreeMap::new, |activation| activation.native_oauth.clone())
+    }
+
     /// The effective policy for `identity`, or `None` when nothing is activated for it.
     #[must_use]
     pub fn policy_for(
@@ -483,11 +490,11 @@ mod native_oauth_policy_tests {
     use crate::coordinator_extensions::NativeOAuthServer;
 
     fn native() -> NativeOAuthServer {
-        NativeOAuthServer {
+        Arc::new(phoenix_mcp::NativeOAuthToolPin {
             endpoint: "https://oauth.example/mcp".into(),
             grant_id: phoenix_db::McpOAuthGrantId::generate(),
             tools: ["read".to_string()].into_iter().collect(),
-        }
+        })
     }
 
     fn data(native_oauth: BTreeMap<String, NativeOAuthServer>) -> LoadedScope {

@@ -1,6 +1,7 @@
 //! The Coordinator-only binding between one effective policy and the shared
 //! extension connection pool.
 
+use super::config::valid_tool_name;
 use super::policy::{EffectiveExtensionPolicy, ExtensionSnapshot};
 use crate::tools::mcp::{McpClientManager, McpConnState};
 use phoenix_core::domain::product_conversation::ProductConversationId;
@@ -52,9 +53,9 @@ impl ExtensionRuntime {
         mut self: Arc<Self>,
         manager: Arc<McpClientManager>,
     ) -> Arc<Self> {
-        Arc::get_mut(&mut self)
-            .expect("extension runtime is not yet shared")
-            .native = Some(manager);
+        let runtime = Arc::get_mut(&mut self).expect("extension runtime is not yet shared");
+        manager.install_shared_ember_pins(runtime.snapshot.shared_ember_pins());
+        runtime.native = Some(manager);
         self
     }
 
@@ -410,12 +411,4 @@ fn sanitize_error(raw: &str) -> String {
 #[cfg(test)]
 pub(super) fn sanitize_error_for_test(raw: &str) -> String {
     sanitize_error(raw)
-}
-
-fn valid_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }

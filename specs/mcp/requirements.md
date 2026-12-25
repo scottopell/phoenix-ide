@@ -1068,3 +1068,27 @@ behavior.
 operator-owned local file, not in the portable MCP configuration or process
 environment. Fixed endpoints and exact opt-in prevent a special-purpose client
 from changing the trust behavior of other MCP servers.
+
+### REQ-MCP-024: Use Ember’s Native OAuth Tool Selection in Ordinary Conversations
+
+WHERE a native HTTP OAuth slot in `config.toml` has `share_ember_tools = true`
+directly in `[mcp_servers.<slot>]`, THE SYSTEM SHALL use the tool selection from
+Ember’s independently activated [REQ-CEXT-010](../coordinator-extensions/requirements.md)
+reference for ordinary conversation discovery and invocation. The flag supplies no
+selection or authorization to Ember. False or omission preserves independent
+admission. A non-boolean value, use in any other native slot type, or placement
+inside `oauth` or `auth` SHALL reject the native MCP configuration load. The flag
+is not supported by compatibility JSON sources.
+
+WHERE a slot explicitly shares the selection, THE SYSTEM SHALL advertise only
+selected exact names in the current serving catalog. IF the trusted Ember
+reference is missing, invalid or stale, or the serving catalog is invalidated,
+THE SYSTEM SHALL expose no ordinary tools from that slot until it has a current
+reference and catalog. THE SYSTEM SHALL reject names that are unselected or no
+longer advertised before sending `tools/call`, including direct calls without an
+advertised schema. Provider catalog additions SHALL NOT enable tools automatically.
+
+WHEN an operator changes only the trusted tool selection, THE SYSTEM SHALL apply
+it to both consumers at Phoenix restart without replacing or deleting the saved
+grant. A selection change does not recall already-dispatched calls. Tool-name
+admission does not grant OAuth scopes, constrain arguments, or attest to effects.

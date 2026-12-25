@@ -1,4 +1,7 @@
 use super::{create_router, hard_delete_cascade_tests::make_test_state};
+use crate::coordinator_extensions::{
+    tests, ExtensionRoots, ExtensionRuntime, ExtensionSnapshot, PathTrust,
+};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -24,7 +27,7 @@ use tokio::net::TcpListener;
 const SLOT: &str = "public-catalog";
 const OWNER: &str = "synthetic-mcp-browser-owner";
 const CLIENT: &str = "synthetic-public-client";
-const SCOPES: &str = "fixture.read fixture.write";
+const SCOPES: &str = "fixture.read";
 
 #[derive(Default)]
 struct Traffic {
@@ -152,7 +155,10 @@ async fn mcp(
             } else {
                 "public_preview"
             };
-            json!({"tools": [{"name": name, "inputSchema": {"type": "object"}}]})
+            json!({"tools": [
+                {"name": name, "inputSchema": {"type": "object"}},
+                {"name": "newly_advertised", "inputSchema": {"type": "object"}}
+            ]})
         }
         Some("tools/call") => {
             traffic.calls += 1;
@@ -163,7 +169,7 @@ async fn mcp(
                 1 => Some("Bearer initial-access"),
                 3 => Some("Bearer rotated-access"),
                 5 | 6 => Some("Bearer renewed-access"),
-                7 => Some("Bearer replacement-access"),
+                7..=9 => Some("Bearer replacement-access"),
                 _ => None,
             };
             if bearer.is_none() || bearer != expected {
@@ -302,24 +308,27 @@ async fn qualify() {
     let store = Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(db.clone()));
     manager.set_oauth_store(store.clone());
     manager.set_oauth_redirect_base(base.clone());
-    let config = format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{resource}'\n\
-        oauth = {{requireSignIn = true, clientId = '{CLIENT}', callbackUrl = '{redirect}', scopes = '{SCOPES}'}}\n");
+    let config = |sharing: &str| {
+        format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{resource}'\n{sharing}\n\
+        oauth = {{requireSignIn = true, clientId = '{CLIENT}', callbackUrl = '{redirect}', scopes = '{SCOPES}'}}\n")
+    };
     let path = state.runtime_env.user_config_path().unwrap();
     let config_dir = path.parent().unwrap();
     std::fs::create_dir_all(config_dir).unwrap();
-    std::fs::write(&path, config).unwrap();
-    let home = state.runtime_env.home();
-    let trust = crate::coordinator_extensions::PathTrust::anchored(
-        home,
-        vec![home.metadata().unwrap().uid()],
-    );
-    manager.set_native_oauth_config_reader(Arc::new(move || {
-        let directory = trust.resolve_dir(path.parent()?).ok()?;
-        let contents = trust
-            .read_file(&directory, "config.toml", 1024 * 1024)
-            .ok()?;
-        McpClientManager::parse_native_mcp_config(&contents, &path).ok()
-    }));
+    std::fs::write(&path, config("")).unwrap();
+    let home = state.runtime_env.home().to_owned();
+    let native_reader: phoenix_mcp::NativeOAuthConfigReader = {
+        let path = path.clone();
+        let trust = PathTrust::anchored(&home, vec![home.metadata().unwrap().uid()]);
+        Arc::new(move || {
+            let directory = trust.resolve_dir(path.parent()?).ok()?;
+            let contents = trust
+                .read_file(&directory, "config.toml", 1024 * 1024)
+                .ok()?;
+            McpClientManager::parse_native_mcp_config(&contents, &path).ok()
+        })
+    };
+    manager.set_native_oauth_config_reader(native_reader.clone());
     assert!(db.get_mcp_oauth_token(SLOT).await.unwrap().is_none());
     drop(callback);
     manager.reload().await.unwrap();
@@ -390,7 +399,7 @@ async fn qualify() {
         .arg("scripts/mcp-first-sign-in-journey.mjs")
         .current_dir(workspace.join("ui"))
         .env("PHOENIX_MCP_FIXTURE_BASE", base)
-        .env("PHOENIX_MCP_FIXTURE_CALLBACK", redirect)
+        .env("PHOENIX_MCP_FIXTURE_CALLBACK", &redirect)
         .env("PHOENIX_MCP_FIXTURE_PROVIDER", provider_base)
         .env("PHOENIX_MCP_FIXTURE_PASSWORD", OWNER)
         .kill_on_drop(true);
@@ -466,5 +475,106 @@ async fn qualify() {
     }
     manager.shutdown().await;
     server.abort();
+
+    // Use the grant created by the browser, not a token or pin injected into the manager.
+    let ember = db
+        .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+        .await
+        .unwrap();
+    std::fs::write(&path, config("share_ember_tools = true")).unwrap();
+    std::fs::write(config_dir.join("coordinator-extensions.toml"), format!(
+        "version = 1\n[extensions.{:?}.native_http_oauth.{SLOT}]\nendpoint = {resource:?}\ngrant_id = {:?}\ntools = ['fixture_read']\n",
+        ember.product_conversation_id.as_str(), saved.grant_id.to_string(),
+    )).unwrap();
+    let restarted = Arc::new(McpClientManager::new());
+    restarted.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
+        db.clone(),
+    )));
+    restarted.set_native_oauth_config_reader(native_reader);
+    let snapshot = ExtensionSnapshot::load(
+        &ExtensionRoots {
+            system: None,
+            user: Some(config_dir.to_owned()),
+        },
+        &PathTrust::anchored(&home, vec![home.metadata().unwrap().uid()]),
+    );
+    let runtime = ExtensionRuntime::for_provisioned_coordinators(
+        &db,
+        snapshot,
+        crate::named_coordinators::NamedCoordinators::default(),
+    )
+    .await
+    .unwrap()
+    .with_native_manager(restarted.clone());
+    restarted.reload().await.unwrap();
+    restarted.wait_for_servers_settled().await;
+    let ordinary = restarted.tool_definitions().await;
+    assert_eq!(
+        ordinary
+            .iter()
+            .filter(|(slot, _)| slot == SLOT)
+            .map(|(_, tool)| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["fixture_read"]
+    );
+    let executor = tests::executor_for(&runtime, ember.product_conversation_id.as_str());
+    let defs = tests::definitions(&executor).await;
+    let selected = format!("{SLOT}__fixture_read");
+    let denied = format!("{SLOT}__newly_advertised");
+    assert_eq!(
+        defs.iter()
+            .filter(|tool| tool.name.starts_with(&format!("{SLOT}__")))
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        [selected.as_str()]
+    );
+    assert!(restarted
+        .call_tool(SLOT, "newly_advertised", json!({}))
+        .await
+        .unwrap_err()
+        .contains("EUNAVAIL"));
+    assert!(!tests::call(
+        &executor,
+        &denied,
+        json!({}),
+        Some(json!({"type":"object"}))
+    )
+    .await
+    .is_some_and(|result| result.is_success()));
+    assert_eq!(
+        traffic.lock().unwrap().calls,
+        7,
+        "unselected tool never reaches transport"
+    );
+    assert!(restarted
+        .call_tool(SLOT, "fixture_read", json!({}))
+        .await
+        .unwrap()
+        .contains("fixture-result"));
+    let schema = defs
+        .into_iter()
+        .find(|tool| tool.name == selected)
+        .unwrap()
+        .input_schema;
+    assert!(tests::call(&executor, &selected, json!({}), Some(schema))
+        .await
+        .unwrap()
+        .is_success());
+    assert_eq!(
+        db.get_mcp_oauth_token(SLOT)
+            .await
+            .unwrap()
+            .unwrap()
+            .grant_id,
+        saved.grant_id
+    );
+    {
+        let t = traffic.lock().unwrap();
+        assert_eq!(
+            (t.calls, t.code_requests, t.refresh_requests, t.anonymous),
+            (9, 4, 2, 0)
+        );
+    }
+    restarted.shutdown().await;
     synthetic.abort();
 }
