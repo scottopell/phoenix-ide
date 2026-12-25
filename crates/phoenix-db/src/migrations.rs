@@ -1319,6 +1319,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_parent_first_multiroot",
         sql: include_str!("migrations/project_parent_first_multiroot.sql"),
     },
+    Migration {
+        version: 237,
+        name: "managed_project_members",
+        sql: include_str!("migrations/managed_project_members.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17908,6 +17913,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (237, "managed_project_members"),
         (236, "project_parent_first_multiroot"),
         (235, "private_project_followup_turns"),
         (234, "project_capture_expected_root_count"),
