@@ -144,7 +144,7 @@ impl Database {
                 }
             }
         }
-        let parent_fd = authority.open_with_relationship(
+        let parent_fd = authority.open_managed_plan_with_relationship(
             &sources,
             crate::project_root_observation::physical_relationship,
         )?;
@@ -434,7 +434,7 @@ impl Database {
                 | ManagedProjectRoot::Shared { source, .. } => source.clone(),
             })
             .collect();
-        let parent = authority.open_with_relationship(
+        let parent = authority.open_managed_plan_with_relationship(
             &sources,
             crate::project_root_observation::physical_relationship,
         )?;

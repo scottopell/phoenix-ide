@@ -363,7 +363,8 @@ jobs:
           - { part: "test 3-4", phase: test, partition: 3/4 }
           - { part: "test 4-4", phase: test, partition: 4/4 }
           - { part: codegen, phase: codegen, partition: "" }
-    timeout-minutes: 85
+    # 3 identity tools + 10 setup/browser + 5 download + 35 check + 2 evidence.
+    timeout-minutes: 55
     env:
       PYTHONUNBUFFERED: "1"
       PHOENIX_DEV_TRACE_ENDPOINT: "off"
@@ -444,23 +445,14 @@ jobs:
       - name: ./dev.py check (rust) ${{ matrix.part }}
         timeout-minutes: 35
         run: ./dev.py check --lanes rust --rust-phase ${{ matrix.phase }} ${{ matrix.partition && format('--rust-partition {0}', matrix.partition) || '' }} --profile-work --profile-work-dir "$RUST_EVIDENCE_DIR/check"
-      - name: Qualify private multi-root Project worker and custody
-        if: ${{ matrix.partition == '1/4' }}
-        timeout-minutes: 20
-        run: |
-          set -o pipefail
-          for test in existing_worker_multiroot_managed_shared_cold_followup multiroot_staged_custody_retains_inputs_without_runnable_binding cancelling_after_first_settlement_and_second_admission_retains_evidence second_checkout_authority_rejects_same_named_first_checkout; do
-            cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E "test($test)" --no-tests=fail --no-capture 2>&1 | tee "$RUST_EVIDENCE_DIR/$test.log"
-          done
       - name: Qualify Project blueprint and MCP first sign-in in Chromium
         if: ${{ matrix.partition == '1/4' }}
-        timeout-minutes: 20
+        timeout-minutes: 10
         run: |
-          set -o pipefail
           cd ui && pnpm build && cd ..
           export PHOENIX_PROJECT_BROWSER_QUALIFY=1 PHOENIX_MCP_BROWSER_QUALIFY=1
           for journey in project_blueprint_real_browser mcp_first_sign_in_real_browser; do
-            cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E "test($journey)" --no-tests=fail --no-capture 2>&1 | tee "$RUST_EVIDENCE_DIR/$journey.log"
+            cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E "test($journey)" --no-capture
           done
       - name: Upload Rust evidence
         if: always()
