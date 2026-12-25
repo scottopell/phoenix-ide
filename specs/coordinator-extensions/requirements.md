@@ -224,6 +224,15 @@ freshly initialized session and a new selection; retired selections SHALL NOT
 dispatch. A new authorization, account replacement, revocation or loss of
 eligibility SHALL require operator review and repinning.
 
+WHERE an explicitly activated Ember pin refers to a native slot with
+[`enabled_tools`](../mcp/requirements.md), the pin's `tools` SHALL cover the
+entire configured set; otherwise the slot SHALL expose no tools to Ember. An
+eligible pin SHALL still use the same restricted catalog as the ordinary slot
+in the sense of name admission, with Ember's existing serving-catalog, schema,
+identity, and grant checks. The set does not activate or widen a pin. Enabled
+tools need no additional per-use approval. Named Coordinator pins SHALL retain
+their own tool selection within the native restriction.
+
 Activation of a reference is per persisted product identity. Two Coordinators
 SHALL NOT share one activation even when their references name the same native
 user slot; each requires its own operator-reviewed entry. One Coordinator's

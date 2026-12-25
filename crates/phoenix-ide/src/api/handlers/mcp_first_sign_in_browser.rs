@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 const SLOT: &str = "public-catalog";
 const OWNER: &str = "synthetic-mcp-browser-owner";
 const CLIENT: &str = "synthetic-public-client";
-const SCOPES: &str = "fixture.read fixture.write";
+const SCOPES: &str = "fixture.read";
 
 #[derive(Default)]
 struct Traffic {
@@ -152,7 +152,10 @@ async fn mcp(
             } else {
                 "public_preview"
             };
-            json!({"tools": [{"name": name, "inputSchema": {"type": "object"}}]})
+            json!({"tools": [
+                {"name": name, "inputSchema": {"type": "object"}},
+                {"name": "newly_advertised", "inputSchema": {"type": "object"}}
+            ]})
         }
         Some("tools/call") => {
             traffic.calls += 1;
@@ -302,7 +305,7 @@ async fn qualify() {
     let store = Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(db.clone()));
     manager.set_oauth_store(store.clone());
     manager.set_oauth_redirect_base(base.clone());
-    let config = format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{resource}'\n\
+    let config = format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{resource}'\nenabled_tools = ['fixture_read']\n\
         oauth = {{requireSignIn = true, clientId = '{CLIENT}', callbackUrl = '{redirect}', scopes = '{SCOPES}'}}\n");
     let path = state.runtime_env.user_config_path().unwrap();
     let config_dir = path.parent().unwrap();
@@ -338,6 +341,7 @@ async fn qualify() {
     let index = std::fs::read_to_string(dist.join("index.html")).unwrap();
     let caller = manager.clone();
     let invocation_db = db.clone();
+    let denied_caller = manager.clone();
     let routes = Router::new()
         .route(
             "/settings/mcp",
@@ -360,6 +364,18 @@ async fn qualify() {
                         {
                             StatusCode::UNAUTHORIZED
                         }
+                        _ => StatusCode::BAD_GATEWAY,
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/test/mcp/invoke-denied",
+            post(move |_: crate::api::auth::OwnerAuthenticated| {
+                let caller = denied_caller.clone();
+                async move {
+                    match caller.call_tool(SLOT, "newly_advertised", json!({})).await {
+                        Err(error) if error.contains("EUNAVAIL") => StatusCode::FORBIDDEN,
                         _ => StatusCode::BAD_GATEWAY,
                     }
                 }

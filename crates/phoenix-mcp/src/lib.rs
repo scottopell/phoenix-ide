@@ -944,8 +944,16 @@ impl ToolCatalog {
             .map_or(&[], |(_, tools)| tools.as_slice())
     }
 
+    fn current_ordinary(&self) -> Option<&[McpToolDef]> {
+        self.current(self.listing.as_ref())
+    }
+
     fn current_native(&self) -> Option<&[McpToolDef]> {
-        let (revision, tools) = self.native_listing.as_ref()?;
+        self.current(self.native_listing.as_ref())
+    }
+
+    fn current<'a>(&self, listing: Option<&'a (u64, Vec<McpToolDef>)>) -> Option<&'a [McpToolDef]> {
+        let (revision, tools) = listing?;
         (*revision == self.revision).then_some(tools.as_slice())
     }
 }
@@ -1286,7 +1294,7 @@ impl McpServer {
                     .cloned()
                     .unwrap_or(serde_json::json!({"type": "object"}));
 
-                if !name.is_empty() {
+                if !name.is_empty() && self.config.tool_is_enabled(&name) {
                     all_defs.push(McpToolDef {
                         name,
                         description,
@@ -1350,7 +1358,18 @@ impl McpServer {
     }
 
     fn tools(&self) -> Vec<McpToolDef> {
+        if self.config.enabled_tools().is_some() {
+            return self.restricted_ordinary_tools().unwrap_or_default();
+        }
         self.tools.read().unwrap().cached().to_vec()
+    }
+
+    fn restricted_ordinary_tools(&self) -> Option<Vec<McpToolDef>> {
+        self.tools
+            .read()
+            .unwrap()
+            .current_ordinary()
+            .map(<[_]>::to_vec)
     }
 
     fn matches_current_schema(&self, name: &str, schema: &Value) -> bool {
@@ -1584,21 +1603,30 @@ impl CallContext {
         expected_schema: Option<&Value>,
         guard: Option<&NativeDispatchGuard>,
     ) -> Result<String, McpRequestError> {
-        if let (Some(expected), None) = (expected_schema, guard) {
-            if self.tools_changed.load(Ordering::Acquire) {
-                return Err(McpRequestError::NotDispatched(
-                    "EUNAVAIL: MCP catalog changed before execution".into(),
-                ));
-            }
-            let tools = self
+        if !self.config.tool_is_enabled(tool_name) {
+            return Err(McpRequestError::NotDispatched(format!(
+                "EUNAVAIL: MCP tool '{tool_name}' is not enabled"
+            )));
+        }
+        if guard.is_none() && (expected_schema.is_some() || self.config.enabled_tools().is_some()) {
+            let catalog = self
                 .tools
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !tools
-                .cached()
-                .iter()
-                .any(|tool| tool.name == tool_name && tool.input_schema == *expected)
-            {
+            let tools = if self.config.enabled_tools().is_some() {
+                catalog.current_ordinary()
+            } else {
+                (!self.tools_changed.load(Ordering::Acquire)).then(|| catalog.cached())
+            };
+            let Some(tools) = tools else {
+                return Err(McpRequestError::NotDispatched(
+                    "EUNAVAIL: MCP catalog changed before execution".into(),
+                ));
+            };
+            if !tools.iter().any(|tool| {
+                tool.name == tool_name
+                    && expected_schema.is_none_or(|schema| tool.input_schema == *schema)
+            }) {
                 return Err(McpRequestError::NotDispatched(format!(
                     "EUNAVAIL: MCP tool '{tool_name}' schema changed or is unavailable"
                 )));
@@ -3335,6 +3363,12 @@ pub struct McpConnectionBinding {
 }
 
 impl McpConnectionBinding {
+    /// Explicit native tool set for this connection generation, if configured.
+    #[must_use]
+    pub fn enabled_tools(&self) -> Option<&HashSet<String>> {
+        self.config.enabled_tools()
+    }
+
     /// Identifies the connection generation behind an advertised native tool schema.
     #[must_use]
     pub fn catalog_generation(&self) -> String {
@@ -5585,6 +5619,11 @@ impl McpClientManager {
                 (
                     name.clone(),
                     match handle.snapshot().state {
+                        SupervisorState::Ready(server)
+                            if server.config.enabled_tools().is_some() =>
+                        {
+                            server.restricted_ordinary_tools()
+                        }
                         SupervisorState::Ready(server) => {
                             let tools = server.tools();
                             (!server.tools_changed.load(Ordering::Acquire)).then_some(tools)
@@ -5636,7 +5675,28 @@ impl McpClientManager {
             if self.disabled_servers.read().await.contains(&name) {
                 continue;
             }
-            if let Ok(tools) = outcome.result {
+            let handles = self.servers.read().await;
+            if !handles
+                .get(&name)
+                .is_some_and(|current| current.same_actor(&handle))
+            {
+                continue;
+            }
+            let snapshot = handle.snapshot();
+            let SupervisorState::Ready(server) = snapshot.state else {
+                continue;
+            };
+            if snapshot.epoch != outcome.epoch {
+                continue;
+            }
+            let tools = outcome.result.ok().and_then(|tools| {
+                if server.config.enabled_tools().is_some() {
+                    server.restricted_ordinary_tools()
+                } else {
+                    Some(tools)
+                }
+            });
+            if let Some(tools) = tools {
                 definitions.extend(
                     tools
                         .into_iter()
@@ -7879,7 +7939,32 @@ impl McpClientManager {
     }
 
     fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
+        if ["oauth", "auth"].iter().any(|key| {
+            entry
+                .get(*key)
+                .and_then(|value| value.get("enabled_tools"))
+                .is_some()
+        }) {
+            return None;
+        }
         let mut config = Self::classify_config_entry_inner(name, entry, true)?;
+        if let Some(value) = entry.get("enabled_tools") {
+            let McpServerConfig::Http {
+                auth: HttpAuth::OAuth(oauth),
+                ..
+            } = &mut config
+            else {
+                return None;
+            };
+            let mut enabled = HashSet::new();
+            for raw in value.as_array()? {
+                let tool = raw.as_str()?;
+                if !valid_native_tool_name(tool) || !enabled.insert(tool.to_owned()) {
+                    return None;
+                }
+            }
+            oauth.enabled_tools = Some(enabled);
+        }
         if let Some(value) = entry
             .get("oauth")
             .and_then(|oauth| oauth.get("requireSignIn"))
@@ -7989,6 +8074,10 @@ impl McpClientManager {
         cfg: &Value,
         native: bool,
     ) -> Option<McpServerConfig> {
+        if !native && cfg.get("enabled_tools").is_some() {
+            tracing::warn!(server = %name, "enabled_tools is only supported in native MCP config; skipping server");
+            return None;
+        }
         if !native
             && cfg
                 .get("oauth")
@@ -8278,6 +8367,15 @@ impl McpServerConfig {
 }
 
 impl McpServerConfig {
+    fn enabled_tools(&self) -> Option<&HashSet<String>> {
+        oauth_config(self)?.enabled_tools.as_ref()
+    }
+
+    fn tool_is_enabled(&self, tool: &str) -> bool {
+        self.enabled_tools()
+            .is_none_or(|tools| tools.contains(tool))
+    }
+
     fn transport_kind(&self) -> McpTransportKind {
         match self {
             Self::Stdio { .. } => McpTransportKind::Stdio,
@@ -8353,6 +8451,7 @@ pub struct OAuthConfig {
     pub scopes: Vec<String>,
     require_sign_in: bool,
     gmail_desktop: GmailDesktopMode,
+    enabled_tools: Option<HashSet<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -8365,6 +8464,16 @@ enum GmailDesktopMode {
 
 fn gmail_desktop_mode(config: &McpServerConfig) -> GmailDesktopMode {
     oauth_config(config).map_or(GmailDesktopMode::Off, |config| config.gmail_desktop)
+}
+
+/// Exact tool names accepted by native MCP opt-in and tool restrictions.
+#[must_use]
+pub fn valid_native_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
 fn ember_desktop_read_only_scopes(scopes: &[String]) -> bool {
@@ -8660,6 +8769,7 @@ mod tests {
             require_sign_in: true,
             gmail_desktop: GmailDesktopMode::Off,
             client_id: Some("public-app".into()),
+            enabled_tools: None,
             scopes: vec!["fixture.read".into(), "fixture.write".into()],
             callback: None,
         };
@@ -9523,6 +9633,115 @@ args = ["\u0000"]
         assert_eq!(
             notifications[0].get("method").and_then(Value::as_str),
             Some("notifications/initialized")
+        );
+    }
+
+    #[test]
+    fn native_enabled_tools_is_explicit_exact_and_oauth_only() {
+        let parse = |entry: Value| McpClientManager::classify_native_config_entry("slot", &entry);
+        let oauth = serde_json::json!({"type":"http", "url":"https://example.test/mcp", "oauth":{"clientId":"client"}});
+        assert!(parse(oauth.clone()).unwrap().enabled_tools().is_none());
+        for (selection, names) in [
+            (serde_json::json!([]), vec![]),
+            (
+                serde_json::json!(["Read", "list-labels"]),
+                vec!["Read", "list-labels"],
+            ),
+        ] {
+            let mut entry = oauth.clone();
+            entry["enabled_tools"] = selection;
+            let config = parse(entry).unwrap();
+            assert_eq!(
+                config
+                    .enabled_tools()
+                    .unwrap()
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<HashSet<_>>(),
+                names.into_iter().collect::<HashSet<_>>()
+            );
+            assert!(!config.tool_is_enabled("read"));
+        }
+        for selection in [
+            Value::Null,
+            serde_json::json!("read"),
+            serde_json::json!(["read", 1]),
+            serde_json::json!(["read", "read"]),
+            serde_json::json!(["read "]),
+            serde_json::json!([""]),
+        ] {
+            let mut entry = oauth.clone();
+            entry["enabled_tools"] = selection;
+            assert!(parse(entry).is_none());
+        }
+        assert!(parse(serde_json::json!({"command":"fixture", "enabled_tools":[]})).is_none());
+        assert!(parse(
+            serde_json::json!({"type":"http", "url":"https://example.test/mcp", "enabled_tools":[]})
+        )
+        .is_none());
+        assert!(parse(serde_json::json!({"type":"http", "url":"https://example.test/mcp", "oauth":{"clientId":"client", "enabled_tools":[]}})).is_none());
+        let config = "version=1\n[mcp_servers.slot]\ntype='http'\nurl='https://example.test/mcp'\noauth={clientId='client'}\nenabled_tools=['read', 'read']\n";
+        assert!(
+            McpClientManager::parse_native_mcp_config(config, Path::new("fixture.toml")).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn restricted_native_catalog_filters_pages_and_refuses_stale_direct_calls() {
+        let (mut server, requests, _) = fake_server(vec![
+            exchange(Ok(
+                serde_json::json!({"tools":[{"name":"denied"}], "nextCursor":"page-2"}),
+            )),
+            exchange(Ok(
+                serde_json::json!({"tools":[{"name":"read"},{"name":"new-tool"}]}),
+            )),
+            exchange(Ok(
+                serde_json::json!({"content":[{"type":"text", "text":"read result"}]}),
+            )),
+            exchange(Ok(serde_json::json!({"tools":[{"name":"new-tool"}]}))),
+        ]);
+        server.config = McpClientManager::classify_native_config_entry("slot", &serde_json::json!({
+            "type":"http", "url":"https://example.test/mcp", "oauth":{"clientId":"client"}, "enabled_tools":["read"]
+        })).unwrap();
+        let tools = server.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "read");
+        let call = server.call_context();
+        let cancel = CancellationToken::new();
+        for name in ["denied", "new-tool"] {
+            assert!(matches!(
+                call.call_tool_with_schema(name, serde_json::json!({}), &cancel, None, None)
+                    .await,
+                Err(McpRequestError::NotDispatched(_))
+            ));
+        }
+        assert_eq!(
+            call.call_tool_with_schema("read", serde_json::json!({}), &cancel, None, None)
+                .await
+                .unwrap(),
+            "read result"
+        );
+        server.tools.write().unwrap().invalidate();
+        assert!(server.restricted_ordinary_tools().is_none());
+        assert!(matches!(
+            call.call_tool_with_schema("read", serde_json::json!({}), &cancel, None, None)
+                .await,
+            Err(McpRequestError::NotDispatched(_))
+        ));
+        assert!(server.list_tools().await.unwrap().is_empty());
+        assert!(matches!(
+            call.call_tool_with_schema("read", serde_json::json!({}), &cancel, None, None)
+                .await,
+            Err(McpRequestError::NotDispatched(_))
+        ));
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(method, _, _)| method.as_str())
+                .collect::<Vec<_>>(),
+            ["tools/list", "tools/list", "tools/call", "tools/list"]
         );
     }
 

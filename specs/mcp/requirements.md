@@ -1068,3 +1068,29 @@ behavior.
 operator-owned local file, not in the portable MCP configuration or process
 environment. Fixed endpoints and exact opt-in prevent a special-purpose client
 from changing the trust behavior of other MCP servers.
+
+### REQ-MCP-024: Explicit Native OAuth Tool Set
+
+WHERE a native `config.toml` `[mcp_servers.<slot>]` entry for HTTP OAuth has
+`enabled_tools`, THE SYSTEM SHALL accept only a list of distinct exact names:
+1–64 ASCII letters, digits, underscores or hyphens per name, compared
+case-sensitively. An explicit empty list admits no tools. A malformed list or
+use in a non-HTTP-OAuth native entry or nested under `oauth` or `auth` SHALL
+reject the native MCP configuration load. The setting is not supported by
+compatibility JSON sources. Without the setting, existing admission is unchanged.
+
+WHERE a slot has an explicit set, THE SYSTEM SHALL advertise only enabled names
+present in its current serving catalog and SHALL reject any disabled or no longer
+advertised name before sending `tools/call`, even when called directly without an
+advertised schema. Discovery SHALL NOT automatically enable new provider names.
+IF the current catalog is invalidated, it SHALL NOT serve as evidence for
+restricted discovery or invocation until refreshed. Existing schema, active
+connection, and authorization checks still apply.
+
+WHEN an edit only changes this set, THE SYSTEM SHALL reconcile the serving slot
+without replacing or deleting its saved grant. Newly admitted calls SHALL obey
+the serving configuration; changes do not recall already-dispatched calls. This
+setting limits Phoenix tool names; it does not grant OAuth scopes, constrain tool
+arguments or attest to effects. See
+[REQ-CEXT-010](../coordinator-extensions/requirements.md) for Ember's explicit
+activation and binding.

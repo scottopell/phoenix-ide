@@ -5,6 +5,7 @@
 
 use crate::tools::mcp::{HttpAuth, McpClientManager, McpServerConfig};
 use phoenix_core::domain::product_conversation::ProductConversationId;
+pub(super) use phoenix_mcp::valid_native_tool_name as valid_tool_name;
 use phoenix_skills::external::is_valid_extension_name;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -204,14 +205,6 @@ fn parse_native_oauth(
         );
     }
     validated
-}
-
-pub(super) fn valid_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
 fn parse_server(name: &str, entry: &toml::Value) -> Result<McpServerConfig, String> {

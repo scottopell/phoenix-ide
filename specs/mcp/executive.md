@@ -34,6 +34,19 @@ scopes = "example.read"
 
 This is a public-client flow, not client-secret support or evidence of compatibility with a particular provider. Without the opt-in, discovery and authentication retain their existing behavior.
 
+### Restrict tools on an existing native OAuth slot
+
+Add `enabled_tools = ["example_read", "example_list"]` directly under
+`[mcp_servers.example]` in the native `config.toml` (before the `.oauth` table)
+and reload MCP configuration. Use exact names from that provider's catalog.
+Omit the field to retain existing behavior; `enabled_tools = []` disables all
+of the slot's tools without removing the connection or its login.
+
+An existing Ember pin for the same grant must cover the entire set. A missing
+or insufficient pin does not gain access, and a new OAuth grant still needs
+its own reviewed pin. See [Coordinator Extensions](../coordinator-extensions/executive.md).
+The setting does not restrict arguments or enlarge provider OAuth scopes.
+
 ### Google Gmail Desktop client
 
 Native Phoenix TOML can opt in with `[mcp_servers.<slot>.oauth]`, `gmailDesktop = true`, `requireSignIn = true`, an explicit Desktop `clientId`, a nonempty `scopes` set, and either a loopback `callbackUrl` or `callbackPort`. This selects only `https://gmailmcp.googleapis.com/mcp/v1`, the Google Accounts issuer and authorization endpoint, and `https://oauth2.googleapis.com/token`. Phoenix does not follow redirects, substitute endpoints, or fall back to DCR for this mode. Phoenix requests only the configured scopes and rejects widened grants at exchange, refresh, and restore. PKCE and explicit first sign-in remain required. This does not establish live interoperability.
@@ -84,6 +97,7 @@ A grant from this path is only eligible while its stored nonsecret binding match
 | REQ-MCP-021 | Explicit Environment for Stdio Servers | Implemented; local focused tests | `StdioTransport::spawn` builds its command with `env_clear`, the shared `phoenix_core::child_env::child_env` passthrough set, then the server's configured `env`. A spawn test asserts no test-process variable outside that set reaches the child and that configured entries do. Not yet deployed. ADR-310. |
 | REQ-MCP-022 | Owner Sign-In Again for a Ready Native OAuth Slot | Legacy path verified with a synthetic provider; bound replacement qualification pending | A direct credential-verified local owner confirms the exact saved predecessor for a bound login. Phoenix privately validates the candidate, rechecks the source before committing, then installs under the same supervisor. Status drops an exact stale attempt and distinguishes a temporary per-slot store failure. Synthetic coverage includes same-tab link recovery after a failed store read, a source change before callback, and a refused commit with the predecessor retained. ADR-388, ADR-396, ADR-399. |
 | REQ-MCP-023 | Opt-In Google Gmail Desktop OAuth Client | Implemented; synthetic macOS coverage; hosted qualification and live interoperability unverified | Native TOML opt-in, exact endpoints, protected fixed sibling sidecar, current-config/file-revision binding, broker exclusion; Ember eligibility is limited by ADR-394 to its generic exact pin and exact readonly scope set. |
+| REQ-MCP-024 | Explicit Native OAuth Tool Set | Implemented; hosted verification required | `classify_native_config_entry`, `ToolCatalog` and `CallContext::call_tool_with_schema`; synthetic parser, catalog, and real first-sign-in browser fixtures. |
 
 Explicit loopback callbacks support `oauth.callbackUrl` for preconfigured and
 dynamically registered public clients, including a root path. Dynamic

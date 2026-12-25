@@ -297,6 +297,10 @@ try {
     status: 'review_required',
     grant_id: firstReceipt.grantId,
   });
+  phase = 'native allowlist rejects an unlisted tool even by direct call';
+  assert.equal((await context.request.post('/api/test/mcp/invoke-denied', {
+    headers, timeout: 10000,
+  })).status(), 403);
   phase = 'authenticated invocation';
   assert.equal(await invoke(), 200);
   phase = 'failed call returns original rejection';

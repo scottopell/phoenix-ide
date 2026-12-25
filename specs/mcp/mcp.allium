@@ -1585,6 +1585,17 @@ invariant SchemaBoundInvocationsCannotRetarget {
     -- Callers without a schema retain their own invocation contracts.
 }
 
+invariant ExplicitNativeOAuthToolSetRestrictsCatalogAndDispatch {
+    -- REQ-MCP-024. A configured native HTTP OAuth tool set is exact and
+    -- case-sensitive. Only listed names in the serving catalog are eligible;
+    -- an explicit empty set admits none. An invalidated catalog cannot admit
+    -- discovery or dispatch, including calls without an expected schema.
+    -- Editing the set reconciles the serving connection without changing its
+    -- OAuth grant. Already-dispatched operations are not recalled.
+    -- REQ-CEXT-010. For an explicitly opted-in Ember reference the entire set
+    -- must be within its exact grant pin. Otherwise the reference is unavailable.
+}
+
 invariant RequiredPublicClientInvocationIsNotReplayed {
     -- REQ-MCP-012. A native requireSignIn slot dispatches only with a usable
     -- bearer at the configured resource endpoint. Any recovery after a failed

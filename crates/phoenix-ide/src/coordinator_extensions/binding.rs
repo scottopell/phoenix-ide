@@ -1,6 +1,7 @@
 //! The Coordinator-only binding between one effective policy and the shared
 //! extension connection pool.
 
+use super::config::valid_tool_name;
 use super::policy::{EffectiveExtensionPolicy, ExtensionSnapshot};
 use crate::tools::mcp::{McpClientManager, McpConnState};
 use phoenix_core::domain::product_conversation::ProductConversationId;
@@ -275,6 +276,13 @@ impl CoordinatorExtensions {
                 let Some(binding) = binding else {
                     continue;
                 };
+                if self.policy.is_ember()
+                    && binding
+                        .enabled_tools()
+                        .is_some_and(|enabled| enabled.iter().any(|tool| !pin.allows_tool(tool)))
+                {
+                    continue;
+                }
                 let Ok(tools) = manager.bound_tool_definitions(&binding).await else {
                     continue;
                 };
@@ -410,12 +418,4 @@ fn sanitize_error(raw: &str) -> String {
 #[cfg(test)]
 pub(super) fn sanitize_error_for_test(raw: &str) -> String {
     sanitize_error(raw)
-}
-
-fn valid_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
