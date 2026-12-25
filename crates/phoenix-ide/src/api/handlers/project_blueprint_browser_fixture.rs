@@ -8371,8 +8371,6 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     )
     .unwrap();
     if multi {
-        let trigger: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'project_capture_roots_immutable_update'")
-            .fetch_one(reopened_db.pool()).await.unwrap();
         sqlx::query("DROP TRIGGER project_capture_roots_immutable_update")
             .execute(reopened_db.pool())
             .await
@@ -8393,7 +8391,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         );
         sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
             .bind(second_source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(reopened_db.pool()).await.unwrap();
-        sqlx::query(&trigger)
+        sqlx::query("CREATE TRIGGER project_capture_roots_immutable_update BEFORE UPDATE ON product_creation_project_roots WHEN EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id IN (OLD.request_id, NEW.request_id) AND (p.expected_root_count IS NOT NULL OR EXISTS (SELECT 1 FROM project_parent_first_preparations f WHERE f.request_id = p.request_id))) BEGIN SELECT RAISE(ABORT, 'Project capture root is immutable'); END")
             .execute(reopened_db.pool())
             .await
             .unwrap();

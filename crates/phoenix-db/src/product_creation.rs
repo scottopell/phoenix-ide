@@ -9015,7 +9015,7 @@ mod product_creation_tests {
             }
             let runnable: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
             assert_eq!(runnable, 0);
-            let snapshot = input_custody::ReferenceSnapshot::read(&mut *tx)
+            let snapshot = input_custody::ReferenceSnapshot::read(&mut tx)
                 .await
                 .unwrap();
             for path in [&git0, &git1, &shared] {

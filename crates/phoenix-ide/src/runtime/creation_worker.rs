@@ -2699,10 +2699,13 @@ fn create_owned_project_checkout(
 }
 
 #[cfg(unix)]
+type BeforeProjectEffect = Box<dyn FnMut(i64, &str) + Send>;
+
+#[cfg(unix)]
 struct ProjectStageHooks {
     workspace_parent: Option<PathBuf>,
     before_git: Box<dyn FnOnce(&Path) + Send>,
-    before_effect: Box<dyn FnMut(i64, &str) + Send>,
+    before_effect: BeforeProjectEffect,
     after_settle: Box<dyn FnOnce() -> bool + Send>,
 }
 
