@@ -9670,7 +9670,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn managed_project_real_browser_first_response() {
     use std::os::unix::fs::DirBuilderExt;
@@ -9687,6 +9687,7 @@ async fn managed_project_real_browser_first_response() {
         .unwrap()
         .parent()
         .unwrap();
+    eprintln!("managed journey: initialize repositories");
     let temp = tempfile::tempdir().unwrap();
     let first = temp.path().join("first");
     let second = temp.path().join("second");
@@ -9728,6 +9729,7 @@ async fn managed_project_real_browser_first_response() {
             .unwrap()
             .success());
     }
+    eprintln!("managed journey: open database");
     let db = phoenix_db::Database::open(temp.path().join("journey.db").to_str().unwrap())
         .await
         .unwrap()
@@ -9739,6 +9741,7 @@ async fn managed_project_real_browser_first_response() {
         provider.clone(),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
+    eprintln!("managed journey: start workers");
     state.runtime.start_creation_worker().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();
     let app = project_fixture_router(&state, workspace, EditTasks::default(), parent.clone());
@@ -9752,6 +9755,7 @@ async fn managed_project_real_browser_first_response() {
         .await
         .unwrap();
     });
+    eprintln!("managed journey: launch browser");
     let mut child = tokio::process::Command::new("node")
         .arg(workspace.join("ui/scripts/managed-project-journey.mjs"))
         .current_dir(workspace.join("ui"))
@@ -9778,6 +9782,7 @@ async fn managed_project_real_browser_first_response() {
     .await
     .expect("first response timed out")
     .unwrap();
+    eprintln!("managed journey: first response received");
     let marker: serde_json::Value = serde_json::from_str(&line).expect("first response marker");
     assert_eq!(marker["phase"], "managed-first-response");
     let request_id = marker["requestId"].as_str().unwrap();
@@ -9822,6 +9827,7 @@ async fn managed_project_real_browser_first_response() {
     })
     .await
     .expect("first turn did not settle before cold reopen");
+    eprintln!("managed journey: evict and restart runtime");
     let handle = state
         .runtime
         .private_project_test_handle(runtime_id)
@@ -9877,6 +9883,7 @@ async fn managed_project_real_browser_first_response() {
         .await
         .unwrap();
     });
+    eprintln!("managed journey: resume browser after cold restart");
     child
         .stdin
         .take()
@@ -9925,5 +9932,6 @@ async fn managed_project_real_browser_first_response() {
     assert!(!first.join("created").exists());
     assert!(!second.join("created").exists());
     assert!(!shared.join("created").exists());
+    eprintln!("managed journey: verified, stopping servers");
     server.abort();
 }

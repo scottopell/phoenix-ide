@@ -454,7 +454,7 @@ jobs:
           for journey in project_blueprint_real_browser mcp_first_sign_in_real_browser; do
             cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E "test($journey)" --no-capture
           done
-          PHOENIX_MANAGED_PROJECTS=1 PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY=1 \
+          timeout --signal=TERM --kill-after=10s 420s env PHOENIX_MANAGED_PROJECTS=1 PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY=1 \
             cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json --cargo-metadata target/nextest/cargo-metadata.json -E 'test(managed_project_real_browser_first_response)' --no-tests=fail --no-capture
       - name: Upload Rust evidence
         if: always()
