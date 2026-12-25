@@ -54,10 +54,7 @@ impl ExtensionRuntime {
         manager: Arc<McpClientManager>,
     ) -> Arc<Self> {
         let runtime = Arc::get_mut(&mut self).expect("extension runtime is not yet shared");
-        let pins = runtime.snapshot.shared_ember_pins();
-        if !pins.is_empty() {
-            manager.install_shared_ember_pins(pins);
-        }
+        manager.install_shared_ember_pins(runtime.snapshot.shared_ember_pins());
         runtime.native = Some(manager);
         self
     }

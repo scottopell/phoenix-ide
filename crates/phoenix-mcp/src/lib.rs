@@ -3701,16 +3701,12 @@ impl McpClientManager {
         *self.native_oauth_config_reader.write().unwrap() = Some(reader);
     }
 
-    /// Install pins from the trusted policy of the provisioned Ember identity.
-    /// This is startup-only; editing the trusted policy requires a restart.
-    ///
-    /// # Panics
-    /// Panics if pins were already installed on this manager.
+    /// Install the startup policy of the provisioned Ember identity.
+    /// Subsequent attachments keep the first projection, even if it was empty.
     pub fn install_shared_ember_pins(&self, pins: BTreeMap<String, Arc<NativeOAuthToolPin>>) {
-        assert!(
-            self.shared_ember_pins.set(pins).is_ok(),
-            "Ember policy already installed"
-        );
+        if self.shared_ember_pins.set(pins).is_err() {
+            tracing::debug!("retaining installed shared Ember policy on manager attachment");
+        }
     }
 
     /// Install the user config path resolved at application startup. This does not
@@ -8864,6 +8860,31 @@ impl LoopbackCallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_ember_policy_keeps_first_projection_on_reattachment() {
+        let pin = |tool: &str| {
+            Arc::new(NativeOAuthToolPin {
+                endpoint: "https://oauth.example/mcp".into(),
+                grant_id: McpOAuthGrantId::generate(),
+                tools: BTreeSet::from([tool.to_owned()]),
+            })
+        };
+        let first = pin("read");
+        for original in [BTreeMap::new(), BTreeMap::from([("mail".into(), first)])] {
+            let manager = McpClientManager::new();
+            manager.install_shared_ember_pins(original.clone());
+            manager.install_shared_ember_pins(BTreeMap::from([
+                ("mail".into(), pin("write")),
+                ("new-slot".into(), pin("read")),
+            ]));
+            let installed = manager.shared_ember_pins.get().unwrap();
+            assert_eq!(installed.len(), original.len());
+            for (slot, pin) in original {
+                assert!(Arc::ptr_eq(&installed[&slot], &pin));
+            }
+        }
+    }
 
     #[test]
     fn ready_replacement_selects_its_retained_issuer_not_the_first_sibling() {

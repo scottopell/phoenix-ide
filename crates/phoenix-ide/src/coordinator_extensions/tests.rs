@@ -410,6 +410,7 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
+    let read_schema = || json!({"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"], "additionalProperties":false});
     let calls = Arc::new(AtomicUsize::new(0));
     let server_calls = calls.clone();
     let app = Router::new().route(
@@ -423,7 +424,7 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
                     {"name":"newly_advertised", "inputSchema":{"type":"object"}}
                 ]}),
                 "tools/list" => json!({"tools":[
-                    {"name":"read", "description":"Synthetic read", "inputSchema":{"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"], "additionalProperties":false}},
+                    {"name":"read", "description":"Synthetic read", "inputSchema":read_schema()},
                     {"name":"write", "description":"Synthetic write", "inputSchema":{"type":"object", "properties":{"payload":{"type":"string", "format":"byte"}}, "required":["payload"], "additionalProperties":false}}
                 ], "nextCursor":"page-2"}),
                 "tools/call" => {
@@ -527,14 +528,28 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
         ] {
             write_pin(identity, tools);
             let (manager, runtime) = start().await;
-            assert!(manager.tool_definitions().await.is_empty());
-            assert!(names(&executor_for(&runtime, ember_id.as_str()))
+            let executor = executor_for(&runtime, ember_id.as_str());
+            assert!(!manager
+                .tool_definitions()
                 .await
-                .is_empty());
+                .iter()
+                .any(|(slot, _)| slot == "ember-mail"));
+            assert!(!names(&executor)
+                .await
+                .iter()
+                .any(|name| name.starts_with("ember-mail__")));
+            let args = json!({"query":"synthetic"});
             assert!(manager
-                .call_tool("ember-mail", "read", json!({}))
+                .call_tool("ember-mail", "read", args.clone())
                 .await
-                .is_err());
+                .unwrap_err()
+                .contains("EUNAVAIL"));
+            assert!(
+                !call(&executor, "ember-mail__read", args, Some(read_schema()))
+                    .await
+                    .is_some_and(|result| result.is_success())
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
             manager.shutdown().await;
         }
     }
