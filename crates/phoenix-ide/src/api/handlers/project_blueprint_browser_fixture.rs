@@ -9553,6 +9553,7 @@ struct ManagedJourneyLlm {
 
 #[cfg(target_os = "linux")]
 #[async_trait::async_trait]
+#[allow(clippy::too_many_lines)]
 impl phoenix_llm::LlmService for ManagedJourneyLlm {
     async fn complete(
         &self,
@@ -9808,7 +9809,7 @@ async fn managed_project_real_browser_first_response() {
         })
         .unwrap()
         .exposure()
-        .to_owned();
+        .clone();
     eprintln!("managed journey: await settled first turn");
     let handle = state
         .runtime

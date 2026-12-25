@@ -3957,7 +3957,26 @@ impl ToolRegistryExecutor {
     ) -> bool {
         match &self.policy {
             ToolExecutionPolicy::PrivateProject(executor) => {
-                executor.current(turn_id, cwd).await.is_ok()
+                match executor.current(turn_id, cwd).await {
+                    Ok(_) => true,
+                    Err(error) => {
+                        let reason = match error.as_str() {
+                            "private Project binding mismatch" => "binding mismatch",
+                            "private Project attempt is no longer live" => {
+                                "attempt is no longer live"
+                            }
+                            "private Project active turn changed" => "active turn changed",
+                            "private Project durable marker missing" => "durable marker missing",
+                            "private Project execution was superseded by steering" => {
+                                "superseded by steering"
+                            }
+                            "private Project runtime changed" => "runtime changed",
+                            _ => "other authorization failure",
+                        };
+                        eprintln!("private Project fixture probe refused: {reason}");
+                        false
+                    }
+                }
             }
             _ => false,
         }
