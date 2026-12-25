@@ -7233,8 +7233,8 @@ static PRIVATE_WORKER_QUALIFICATION_LOCK: tokio::sync::Mutex<()> =
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_lines)]
 async fn run_existing_worker_managed_shared(multi: bool) {
-    let _qualification_guard = PRIVATE_WORKER_QUALIFICATION_LOCK.lock().await;
     use std::os::unix::fs::DirBuilderExt;
+    let _qualification_guard = PRIVATE_WORKER_QUALIFICATION_LOCK.lock().await;
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
         safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
