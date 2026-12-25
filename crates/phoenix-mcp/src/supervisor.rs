@@ -478,8 +478,12 @@ impl SupervisorHandle {
         bearer: OAuthBearer,
         config: McpServerConfig,
     ) -> Result<Option<u64>, String> {
-        self.oauth_recovery(epoch, bearer, OAuthRecoveryNext::Reconnect(config))
-            .await
+        self.oauth_recovery(
+            epoch,
+            bearer,
+            OAuthRecoveryNext::Reconnect(Box::new(config)),
+        )
+        .await
     }
 
     async fn oauth_recovery(
@@ -799,7 +803,7 @@ pub(crate) enum RecoveryClaim {
 
 enum OAuthRecoveryNext {
     Recovering,
-    Reconnect(McpServerConfig),
+    Reconnect(Box<McpServerConfig>),
 }
 
 #[derive(Clone, Copy)]
@@ -1699,7 +1703,7 @@ impl Actor {
                                 self.active_calls.clear();
                                 self.epoch = self.epoch.wrapping_add(1);
                                 self.recovery_from = None;
-                                self.snapshot.config = config;
+                                self.snapshot.config = *config;
                                 self.snapshot.recovery_target = RecoveryTarget::Configured;
                                 self.state = SupervisorState::Connecting;
                             }

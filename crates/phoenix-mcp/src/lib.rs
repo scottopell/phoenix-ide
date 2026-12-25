@@ -7938,7 +7938,7 @@ impl McpClientManager {
         }).collect()
     }
 
-    fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
+    fn apply_native_enabled_tools(entry: &Value, config: &mut McpServerConfig) -> Option<()> {
         if ["oauth", "auth"].iter().any(|key| {
             entry
                 .get(*key)
@@ -7947,12 +7947,11 @@ impl McpClientManager {
         }) {
             return None;
         }
-        let mut config = Self::classify_config_entry_inner(name, entry, true)?;
         if let Some(value) = entry.get("enabled_tools") {
             let McpServerConfig::Http {
                 auth: HttpAuth::OAuth(oauth),
                 ..
-            } = &mut config
+            } = config
             else {
                 return None;
             };
@@ -7963,8 +7962,14 @@ impl McpClientManager {
                     return None;
                 }
             }
-            oauth.enabled_tools = Some(enabled);
+            oauth.enabled_tools = Some(Arc::new(enabled));
         }
+        Some(())
+    }
+
+    fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
+        let mut config = Self::classify_config_entry_inner(name, entry, true)?;
+        Self::apply_native_enabled_tools(entry, &mut config)?;
         if let Some(value) = entry
             .get("oauth")
             .and_then(|oauth| oauth.get("requireSignIn"))
@@ -8368,7 +8373,7 @@ impl McpServerConfig {
 
 impl McpServerConfig {
     fn enabled_tools(&self) -> Option<&HashSet<String>> {
-        oauth_config(self)?.enabled_tools.as_ref()
+        oauth_config(self)?.enabled_tools.as_deref()
     }
 
     fn tool_is_enabled(&self, tool: &str) -> bool {
@@ -8451,7 +8456,7 @@ pub struct OAuthConfig {
     pub scopes: Vec<String>,
     require_sign_in: bool,
     gmail_desktop: GmailDesktopMode,
-    enabled_tools: Option<HashSet<String>>,
+    enabled_tools: Option<Arc<HashSet<String>>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
