@@ -9922,7 +9922,7 @@ mod product_creation_tests {
         .unwrap();
         for (ordinal, path) in paths.iter().enumerate() {
             sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('p', ?1, ?2, ?3)")
-                .bind(ordinal as i64).bind(if ordinal < 2 { "git_checkout" } else { "directory" }).bind(path.to_str().unwrap()).execute(db.pool()).await.unwrap();
+                .bind(i64::try_from(ordinal).unwrap()).bind(if ordinal < 2 { "git_checkout" } else { "directory" }).bind(path.to_str().unwrap()).execute(db.pool()).await.unwrap();
         }
         let project = db.get_project_blueprint("p").await.unwrap().unwrap();
         let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
