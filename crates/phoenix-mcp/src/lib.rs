@@ -520,7 +520,7 @@ pub enum McpAuthKind {
     Oauth,
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "ready_reauthorization_status", rename_all = "snake_case")]
 pub enum ReadyReauthorizationStatus {
     NoPendingAttempt,

@@ -1423,22 +1423,25 @@ async fn exercise_ready_desktop_replacement(change: ReplacementEvent, reply: Val
             );
             let state = query.get("state").unwrap().clone();
             if change == ReplacementEvent::BeforeCallback {
+                use crate::ReadyReauthorizationStatus::{NoPendingAttempt, Pending, Unavailable};
+
+                let pending = Pending {
+                    ready_reauthorization_attempt_id: start.attempt_id,
+                };
                 let status = manager.status_with_owner_replacement(true).await;
-                assert_eq!(
-                    status[0].ready_reauthorization_attempt_id,
-                    Some(start.attempt_id)
-                );
+                assert_eq!(status[0].ready_reauthorization, pending);
                 store
                     .fail_next_token_read
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 let unavailable = manager.status_with_owner_replacement(true).await;
-                assert!(unavailable[0].ready_reauthorization_attempt_id.is_none());
+                assert_eq!(unavailable[0].ready_reauthorization, Unavailable);
+                assert!(!unavailable[0].can_reauthorize);
                 let restored = manager.status_with_owner_replacement(true).await;
-                assert_eq!(restored[0].ready_reauthorization_attempt_id, Some(start.attempt_id));
+                assert_eq!(restored[0].ready_reauthorization, pending);
                 std::fs::remove_file(&sidecar).unwrap();
                 let status = manager.status_with_owner_replacement(true).await;
                 assert_eq!(status[0].state, crate::McpConnState::Ready);
-                assert!(status[0].ready_reauthorization_attempt_id.is_none());
+                assert_eq!(status[0].ready_reauthorization, NoPendingAttempt);
                 assert!(!manager.oauth.pending.lock().unwrap().contains_key("gmail"));
                 assert_eq!(
                     store.token("gmail").await.unwrap().unwrap().grant_id,

@@ -471,7 +471,9 @@ try {
   await refreshReplacementStatus.click();
   await replacementLink.waitFor();
   assert.equal(await replacementLink.getAttribute('href'), prepared.authorization_url);
-  assert.equal((await loadStatus()).ready_reauthorization_attempt_id, prepared.attempt_id);
+  const recovered = await loadStatus();
+  assert.equal(recovered.ready_reauthorization_status, 'pending');
+  assert.equal(recovered.ready_reauthorization_attempt_id, prepared.attempt_id);
 
   phase = 'explicit ready replacement yields a new exact receipt, not approval';
   const replacement = await callback('Authorization complete', undefined, replacementLink, true);
@@ -481,7 +483,9 @@ try {
   assert.equal(await invoke(), 200);
   await refreshReplacementStatus.click();
   await page.getByText('Sign-in is no longer pending. Check the provider tab for the result.').waitFor();
-  assert.equal((await loadStatus()).ready_reauthorization_status, 'no_pending_attempt');
+  const ended = await loadStatus();
+  assert.equal(ended.ready_reauthorization_status, 'no_pending_attempt');
+  assert.equal(ended.ready_reauthorization_attempt_id, undefined);
   assert.equal(await page.locator('a[href*="/authorize?"]').count(), 0);
 } catch {
   // Playwright errors can contain full OAuth URLs. Report only a fixed phase name.
