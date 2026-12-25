@@ -611,7 +611,7 @@ pub(crate) struct PrivateFollowupAdmission {
     handle: ConversationHandle,
     pub(crate) binding: phoenix_db::workflow::PrivateProjectFollowup,
     #[cfg(test)]
-    fixture_authority: PrivateProjectFixtureAuthority,
+    fixture_authority: Option<PrivateProjectFixtureAuthority>,
 }
 
 #[cfg(unix)]
@@ -623,7 +623,7 @@ struct PrivateFollowupDispatch {
     turn_id: u64,
     dispatched_authority: Option<phoenix_db::LocalAttemptAuthority>,
     #[cfg(test)]
-    fixture_authority: PrivateProjectFixtureAuthority,
+    fixture_authority: Option<PrivateProjectFixtureAuthority>,
 }
 
 #[cfg(unix)]
@@ -6508,8 +6508,6 @@ impl RuntimeManager {
         message_id: &str,
         fixture_authority: &PrivateProjectFixtureAuthority,
     ) -> Result<PrivateFollowupAdmission, String> {
-        self.require_no_private_project_recovery(conversation_id)
-            .await?;
         let verified_workspace = self
             .db
             .verify_published_managed_project_workspace(request_id)
@@ -6517,6 +6515,76 @@ impl RuntimeManager {
             .map_err(|error| error.to_string())?;
         fixture_authority
             .resolve(&self.db, request_id, &verified_workspace)
+            .await?;
+        self.prepare_project_followup(
+            conversation_id,
+            request_id,
+            message_id,
+            Some(fixture_authority.clone()),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn managed_member_request(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>, String> {
+        if !std::env::var_os("PHOENIX_MANAGED_PROJECTS").is_some_and(|value| value == "1") {
+            return Ok(None);
+        }
+        let Some(request_id) = self.project_mapping_request(conversation_id).await? else {
+            return Ok(None);
+        };
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+        )
+        .bind(&request_id)
+        .fetch_one(self.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if !admitted {
+            return Ok(None);
+        }
+        self.verify_private_project(conversation_id, &request_id)
+            .await?;
+        Ok(Some(request_id))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn prepare_managed_followup(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+    ) -> Result<PrivateFollowupAdmission, String> {
+        if self
+            .managed_member_request(conversation_id)
+            .await?
+            .as_deref()
+            != Some(request_id)
+        {
+            return Err("managed Project admission missing".into());
+        }
+        self.prepare_project_followup(
+            conversation_id,
+            request_id,
+            message_id,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn prepare_project_followup(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+        #[cfg(test)] fixture_authority: Option<PrivateProjectFixtureAuthority>,
+    ) -> Result<PrivateFollowupAdmission, String> {
+        self.require_no_private_project_recovery(conversation_id)
             .await?;
         if self
             .db
@@ -6568,7 +6636,7 @@ impl RuntimeManager {
             handle,
             binding,
             #[cfg(test)]
-            fixture_authority: fixture_authority.clone(),
+            fixture_authority,
         })
     }
 
@@ -6809,10 +6877,11 @@ impl RuntimeManager {
                     .verify_published_managed_project_workspace(&registration.request_id)
                     .await
                     .map_err(|error| error.to_string())?;
-                registration
-                    .fixture_authority
-                    .resolve(&self.db, &registration.request_id, &verified_workspace)
-                    .await?;
+                if let Some(fixture_authority) = &registration.fixture_authority {
+                    fixture_authority
+                        .resolve(&self.db, &registration.request_id, &verified_workspace)
+                        .await?;
+                }
             }
             self.require_private_followup_turn(
                 conversation_id,
@@ -8065,7 +8134,12 @@ impl RuntimeManager {
                 .await
                 .map_err(|error| error.to_string())?;
                 if managed {
-                    ToolRegistryExecutor::no_tools()
+                    ToolRegistryExecutor::managed_project(
+                        self,
+                        conversation_id.to_owned(),
+                        identity.clone(),
+                        agent_catalog.clone(),
+                    )
                 } else {
                     ToolRegistryExecutor::private_project(
                         self,
@@ -8075,7 +8149,26 @@ impl RuntimeManager {
                     )
                 }
             }
-            #[cfg(any(not(test), not(unix)))]
+            #[cfg(all(not(test), unix))]
+            {
+                let managed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+                )
+                .bind(private_project_request.as_deref())
+                .fetch_one(self.db().pool())
+                .await
+                .map_err(|error| error.to_string())?;
+                if managed {
+                    ToolRegistryExecutor::managed_project(
+                        self,
+                        conversation_id.to_owned(),
+                        identity.clone(),
+                    )
+                } else {
+                    ToolRegistryExecutor::no_tools()
+                }
+            }
+            #[cfg(not(unix))]
             {
                 ToolRegistryExecutor::no_tools()
             }

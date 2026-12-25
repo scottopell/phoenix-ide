@@ -33,7 +33,15 @@ try {
   const body = await accepted.json();
   assert.ok(body.request_id && body.product_conversation_id);
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).first().waitFor({ timeout: 120000 });
+  await page.locator('#message-input').waitFor({ state: 'visible', timeout: 120000 });
   console.log(JSON.stringify({ phase: 'managed-first-response', requestId: body.request_id, productId: body.product_conversation_id }));
+  await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
+  await page.reload();
+  await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).first().waitFor({ timeout: 120000 });
+  await page.locator('#message-input').fill('Read and create in checkout two.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor({ timeout: 120000 });
+  console.log(JSON.stringify({ phase: 'managed-cold-followup', requestId: body.request_id }));
   await context.close();
 } finally {
   await browser.close();

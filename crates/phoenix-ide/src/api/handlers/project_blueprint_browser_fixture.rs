@@ -9546,10 +9546,135 @@ async fn run_existing_worker_managed_shared(multi: bool) {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct ManagedJourneyLlm {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl phoenix_llm::LlmService for ManagedJourneyLlm {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage};
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let start = request
+            .messages
+            .iter()
+            .rposition(|message| {
+                message.role == MessageRole::User
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Text { .. }))
+            })
+            .expect("user turn");
+        let turn = &request.messages[start..];
+        let followup = turn[0].content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Read and create in checkout two."));
+        if !followup {
+            assert!(request.tool_availability.declarations().is_empty());
+            return phoenix_llm::LlmService::complete(
+                &ProjectQualificationLlm {
+                    allow_any_objective: true,
+                    gate: None,
+                },
+                request,
+            )
+            .await;
+        }
+        let names = request.tool_availability.callable_names();
+        assert_eq!(
+            names.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["managed_create", "managed_read"]
+        );
+        let results: Vec<_> = turn
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| {
+                if let ContentBlock::ToolResult {
+                    tool_use_id,
+                    is_error,
+                    content,
+                    ..
+                } = block
+                {
+                    Some((tool_use_id, *is_error, content))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let (name, id, input) = match results.len() {
+            0 => (
+                "managed_read",
+                "managed-read",
+                serde_json::json!({"name":"original"}),
+            ),
+            1 => {
+                assert_eq!(results[0].0, "managed-read");
+                assert!(!results[0].1);
+                assert_eq!(results[0].2, "original content");
+                (
+                    "managed_create",
+                    "managed-create",
+                    serde_json::json!({"name":"created", "content":"new managed content"}),
+                )
+            }
+            2 => {
+                assert_eq!(results[1].0, "managed-create");
+                assert!(results[1].1);
+                assert!(results[1].2.contains("creation refused"));
+                (
+                    "managed_create",
+                    "managed-no-clobber",
+                    serde_json::json!({"name":"original", "content":"overwrite"}),
+                )
+            }
+            3 => {
+                assert_eq!(results[2].0, "managed-no-clobber");
+                assert!(results[2].1);
+                (
+                    "managed_read",
+                    "managed-traversal",
+                    serde_json::json!({"name":"../original"}),
+                )
+            }
+            4 => {
+                assert_eq!(results[3].0, "managed-traversal");
+                assert!(results[3].1);
+                return Ok(phoenix_llm::LlmResponse::non_streaming(
+                    vec![ContentBlock::Text {
+                        text: "Managed follow-up complete; unsafe operations refused.".into(),
+                    }],
+                    true,
+                    Usage::default(),
+                ));
+            }
+            _ => panic!("unexpected managed tool results"),
+        };
+        Ok(phoenix_llm::LlmResponse::non_streaming(
+            vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+            }],
+            false,
+            Usage::default(),
+        ))
+    }
+    fn model_id(&self) -> &'static str {
+        "claude-sonnet-5-5"
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn managed_project_real_browser_first_response() {
     use std::os::unix::fs::DirBuilderExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     if std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
     }
@@ -9608,7 +9733,7 @@ async fn managed_project_real_browser_first_response() {
         .unwrap()
         .with_qualification_composition_parent(&parent)
         .unwrap();
-    let provider = std::sync::Arc::new(PrivateBrowserLlm::default());
+    let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
         provider.clone(),
@@ -9616,7 +9741,7 @@ async fn managed_project_real_browser_first_response() {
     crate::api::federation::gate::enable_test_federation(&mut state);
     state.runtime.start_creation_worker().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();
-    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent);
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -9627,32 +9752,159 @@ async fn managed_project_real_browser_first_response() {
         .await
         .unwrap();
     });
-    let output = phoenix_time::timer::timeout(
+    let mut child = tokio::process::Command::new("node")
+        .arg(workspace.join("ui/scripts/managed-project-journey.mjs"))
+        .current_dir(workspace.join("ui"))
+        .env("PHOENIX_PROJECT_BASE_URL", format!("http://{address}"))
+        .env(
+            "PHOENIX_PROJECT_PASSWORD",
+            crate::api::federation::gate::TEST_OWNER_PASSWORD,
+        )
+        .env("PHOENIX_PROJECT_GIT_ROOT", &first)
+        .env("PHOENIX_PROJECT_GIT_ROOT_TWO", &second)
+        .env("PHOENIX_PROJECT_SHARED_ROOT", &shared)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    phoenix_time::timer::timeout(
         std::time::Duration::from_secs(180),
-        tokio::process::Command::new("node")
-            .arg(workspace.join("ui/scripts/managed-project-journey.mjs"))
-            .current_dir(workspace.join("ui"))
-            .env("PHOENIX_PROJECT_BASE_URL", format!("http://{address}"))
-            .env(
-                "PHOENIX_PROJECT_PASSWORD",
-                crate::api::federation::gate::TEST_OWNER_PASSWORD,
-            )
-            .env("PHOENIX_PROJECT_GIT_ROOT", &first)
-            .env("PHOENIX_PROJECT_GIT_ROOT_TWO", &second)
-            .env("PHOENIX_PROJECT_SHARED_ROOT", &shared)
-            .output(),
+        stdout.read_line(&mut line),
     )
     .await
-    .expect("managed Project browser timed out")
+    .expect("first response timed out")
     .unwrap();
-    assert!(
-        output.status.success(),
-        "browser failed: {}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let marker: serde_json::Value = serde_json::from_str(&line).expect("first response marker");
+    assert_eq!(marker["phase"], "managed-first-response");
+    let request_id = marker["requestId"].as_str().unwrap();
+    let job = db
+        .get_product_creation_job(request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime_id = job.published_conversation_id.as_deref().unwrap();
+    let managed_root = db
+        .verify_published_managed_project_workspace(request_id)
+        .await
+        .unwrap();
+    let plan = db.managed_project_plan(request_id).await.unwrap();
+    let second_exposure = plan
+        .roots()
+        .iter()
+        .find(|root| {
+            matches!(
+                root,
+                phoenix_db::ManagedProjectRoot::Checkout { ordinal: 1, .. }
+            )
+        })
+        .unwrap()
+        .exposure()
+        .to_owned();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let active = db
+                .workflow_repository()
+                .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+                    runtime_id.to_owned(),
+                ))
+                .await
+                .unwrap();
+            let conversation = db.get_conversation(runtime_id).await.unwrap();
+            if active.is_none() && conversation.state == crate::state_machine::ConvState::Idle {
+                break;
+            }
+            phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("first turn did not settle before cold reopen");
+    let handle = state
+        .runtime
+        .private_project_test_handle(runtime_id)
+        .await
+        .unwrap();
+    state
+        .runtime
+        .evict_runtime(
+            runtime_id,
+            crate::runtime::EvictionReason::SteeringReconciliation,
+        )
+        .await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        .await
+        .expect("runtime did not stop");
+    drop(handle);
+    state.runtime.external_effect_shutdown().cancel();
+    state
+        .runtime
+        .signal_fatal_local_authority("managed_journey_cold_reopen");
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), db.pool().close())
+        .await
+        .expect("old database did not close");
+    drop(db);
+    let db = phoenix_db::Database::open(temp.path().join("journey.db").to_str().unwrap())
+        .await
+        .unwrap()
+        .with_qualification_composition_parent(&parent)
+        .unwrap();
+    assert_eq!(
+        db.verify_published_managed_project_workspace(request_id)
+            .await
+            .unwrap(),
+        managed_root
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("managed-first-response"));
-    assert!(provider.calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    let reopened_provider = std::sync::Arc::new(ManagedJourneyLlm::default());
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        reopened_provider.clone(),
+    );
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent);
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"ready\n")
+        .await
+        .unwrap();
+    let mut remaining = String::new();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        stdout.read_to_string(&mut remaining),
+    )
+    .await
+    .expect("follow-up timed out")
+    .unwrap();
+    let status = child.wait().await.unwrap();
+    assert!(status.success(), "browser failed: {status}; {remaining}");
+    assert!(remaining.contains("managed-cold-followup"));
+    assert!(
+        reopened_provider
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 5
+    );
+    assert!(!std::path::Path::new(&managed_root)
+        .join(&second_exposure)
+        .join("created")
+        .exists());
     assert_eq!(
         std::fs::read_to_string(first.join("original")).unwrap(),
         "original content"
@@ -9661,5 +9913,17 @@ async fn managed_project_real_browser_first_response() {
         std::fs::read_to_string(second.join("original")).unwrap(),
         "original content"
     );
+    assert_eq!(
+        std::fs::read_to_string(
+            std::path::Path::new(&managed_root)
+                .join(&second_exposure)
+                .join("original")
+        )
+        .unwrap(),
+        "original content"
+    );
+    assert!(!first.join("created").exists());
+    assert!(!second.join("created").exists());
+    assert!(!shared.join("created").exists());
     server.abort();
 }
