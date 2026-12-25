@@ -59,3 +59,15 @@ THE SYSTEM SHALL NOT assign behavior to REQ-PROJ-035
 ### REQ-PROJ-037: Reserved compatibility identifier
 
 THE SYSTEM SHALL NOT assign behavior to REQ-PROJ-037
+
+### REQ-PROJ-061: Default-off managed journey
+
+THE SYSTEM SHALL keep the managed Project journey disabled by default. WHILE the journey is enabled, THE SYSTEM SHALL accept its supported shape only when the named Project has two managed Git checkouts and one explicitly supplied shared folder, and SHALL report unsupported shapes as unavailable without substituting another workspace policy or creating a shared folder.
+
+### REQ-PROJ-062: Managed file authority
+
+WHEN a managed Project turn accesses a file using its scoped managed-file capability, THE SYSTEM SHALL resolve the named checkout from the durable Project mapping and verify its identity before access. THE SYSTEM SHALL refuse a substituted or unavailable checkout without falling back to an original source checkout or another root.
+
+### REQ-PROJ-063: No-clobber creation
+
+WHEN a managed Project turn creates a file using its scoped managed-file capability, THE SYSTEM SHALL create it without replacing an existing directory entry. IF creation succeeds but a subsequent write or synchronization fails, THEN THE SYSTEM SHALL report a partial effect requiring inspection before retry.
