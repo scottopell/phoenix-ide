@@ -1950,7 +1950,7 @@ async fn select_and_call_native_extension(
 
 async fn fixture_authorization_url(app: &Router) -> reqwest::Url {
     let response = request(app, "/api/mcp/status", Some(OWNER), Some(LOOPBACK), None).await;
-    assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let status = body(response).await;
     let authorize = status[0]["pending_oauth_url"]
         .as_str()

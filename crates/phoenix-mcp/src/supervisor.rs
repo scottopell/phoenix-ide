@@ -1236,7 +1236,12 @@ impl Actor {
                         .read()
                         .unwrap()
                         .as_ref()
-                        .is_some_and(|bearer| !bearer.rejected && bearer.is_unexpired())
+                        .is_some_and(|bearer| {
+                            !bearer.rejected
+                                && !bearer.suspended
+                                && bearer.is_unexpired()
+                                && bearer.can_dispatch()
+                        })
                 {
                     self.state = SupervisorState::Failed;
                     self.publish_snapshot(

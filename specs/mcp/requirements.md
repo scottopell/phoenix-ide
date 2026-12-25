@@ -425,7 +425,7 @@ configured scopes. WHERE neither configured nor challenge-required scopes are
 present, THE SYSTEM SHALL request the protected resource metadata's advertised
 scope set as the fallback. Any prior grants carried into re-authorization SHALL
 be unioned with that resulting set. Owner-requested replacement of a ready
-legacy login uses the narrower scope policy in REQ-MCP-022 instead.
+native login uses the narrower scope policy in REQ-MCP-022 instead.
 
 THE SYSTEM SHALL perform this flow natively, without delegating to an external
 process such as `mcp-remote`.
@@ -841,7 +841,7 @@ it by name in its own configuration.
 
 ---
 
-### REQ-MCP-022: Owner Sign-In Again for a Ready Legacy OAuth Slot
+### REQ-MCP-022: Owner Sign-In Again for a Ready Native OAuth Slot
 
 WHEN an enabled, ready, trusted native-user HTTP OAuth slot has a saved grant
 for its exact resource without the original authorization-code exchange target
@@ -855,12 +855,33 @@ qualify for this path. Retained expired grants SHALL NOT be sent on reconnect,
 influence ordinary startup challenge scopes, or become eligible for native
 references or broker dispatch because of retention.
 
+The system SHALL also offer replacement for an eligible ready grant with a
+recorded exchange target. In this case the exact predecessor must be installed,
+usable, and not rejected or suspended. The attempt SHALL preserve the exact
+exchange target and source binding and require a fresh refresh credential.
+Neither the predecessor's access token nor its refresh token SHALL be inherited.
+Gmail Desktop replacement SHALL use the same protected-file checks and exact
+scope set as REQ-MCP-023, including through validation, save and dispatch.
+
 Ordinary owner status SHALL expose `can_reauthorize: true` when available and
 `reauthorization_login_expired: true` if that eligible saved login is expired.
 `ready_reauthorization_attempt_id` SHALL be present only while the current ready
 slot has a pending attempt, differ from the OAuth state, and authorize no action.
-Status SHALL NOT expose the consent URL or the legacy grant ID.
+For a refresh-bound attempt, status SHALL revalidate the exact attempt against
+its source, slot, and saved predecessor, and discard that attempt if no longer
+current. Claiming the callback alone SHALL NOT hide the pending attempt.
+If the saved predecessor cannot be checked because the store is temporarily
+unavailable, status SHALL report `ready_reauthorization_status: "unavailable"`
+for that slot without exposing an attempt ID, offering another start, or
+discarding the pending attempt on that basis. Other slots SHALL retain their
+own status. Status SHALL NOT expose the consent URL or the legacy grant ID.
 `native_oauth_grant_unavailable` SHALL NOT itself be treated as eligibility.
+
+Only a credential-verified direct local owner SHALL see the eligible bound
+`replacement_predecessor` in a no-store status response and initiate that
+replacement, with `{"replace_predecessor":"…"}` naming that exact saved grant
+in a JSON POST for its exact slot. A bodyless request SHALL NOT initiate a
+bound replacement. Status never confers dispatch authority.
 
 Only the owner's explicit `POST /api/mcp/servers/{name}/reauthorize` for the
 exact slot SHALL start this flow, under the existing owner authentication and
@@ -871,10 +892,15 @@ registration, including the exact saved loopback registration when present. It
 SHALL refuse to proceed rather than create or overwrite a registration for the
 working login. When a provider advertises multiple issuers, the ready flow
 SHALL skip cached registrations that do not match the configured client and
-redirect. The conditional write SHALL reject a superseded client registration.
+redirect. A refresh-bound replacement SHALL select only the retained issuer
+from the advertised list, regardless of order, and refuse if it is absent.
+The conditional write SHALL reject a superseded client registration.
 Status, reload, ordinary calls and grant inspection SHALL NOT start this flow. Settings SHALL present
-**Sign in again** on the eligible row and warn before consent: use the intended
-account; Phoenix cannot verify that it is the same account. The provider may
+**Sign in again** on the eligible row. Before the owner prepares a replacement
+link, Settings SHALL state that this replaces the login used by ordinary
+conversations, Phoenix cannot compare provider accounts, the owner must choose
+the intended account, and existing grant-pinned approvals do not follow.
+The provider may
 independently revoke, rotate or supersede the old authorization or session
 before Phoenix saves a replacement, even if consent is canceled. Phoenix cannot
 restore provider-revoked credentials. The owner must review and explicitly
@@ -903,9 +929,12 @@ The callback SHALL use the fixed diagnostics in REQ-MCP-011, distinguishing a
 failed private handshake from a saved replacement whose connection is not ready.
 
 Before offering the consent link, Settings SHALL confirm its exact attempt ID
-with status requested after the start response. It SHALL stop offering the link
-if later status no longer reports that ID. A ready loopback attempt SHALL use
-the existing listener acceptance and completion grace in REQ-MCP-020.
+with status requested after the start response. If revalidation is unavailable,
+Settings SHALL keep the link in the original page's private memory but not offer
+or open it, or offer a new start for that slot. It SHALL offer the link again
+only after status confirms the same attempt, and SHALL discard it on expiry or
+when fresh status confirms the attempt ended or changed. A ready loopback attempt
+SHALL use the existing listener acceptance and completion grace in REQ-MCP-020.
 
 Settings SHALL show the sign-in step separately from connection health. If
 status confirms a pending attempt but this page lacks its link, Settings SHALL
@@ -928,7 +957,15 @@ serving supervisor SHALL recheck the attempt, Ready epoch, and exact installed
 or retained predecessor under the slot mutation fence, and serialize the conditional save, retirement
 and installation against recovery. **The replacement commits at the successful
 conditional saved-grant write**, which SHALL atomically match the eligible
-legacy predecessor and save the new grant ID and original exchange target.
+predecessor, including its scope set, exchange target, and applicable source
+binding, and save the new grant ID and actual exchange target. After the
+conditional update and before committing, Phoenix SHALL check the trusted source,
+attempt and candidate expiry, and that the installed refresh-bound predecessor
+bearer is unchanged and still usable. Phoenix SHALL roll back if any check
+fails. These are observations before SQLite commit, not an atomic update of
+the source file, live transport and database. The Desktop bearer SHALL retain its protected-source guard at
+publication and dispatch. A receipt SHALL identify only that exact confirmed
+save and SHALL NOT grant access.
 A refresh of the old grant SHALL NOT overwrite the replacement.
 
 Before that commit, THE SYSTEM SHALL leave the saved grant and serving
@@ -1006,8 +1043,8 @@ native slot's current config and the sidecar file revision used for authorizatio
 A grant is eligible for this path only while that recorded binding matches the
 configuration and file revision observed for the attempt. This requirement does
 not specify detection while Phoenix is stopped. Gmail Desktop grants SHALL NOT
-be eligible for the local MCP broker or ready legacy OAuth replacement
-(REQ-MCP-022). They MAY be eligible for the Coordinator reference in
+be eligible for the local MCP broker. They MAY use explicit ready replacement
+under REQ-MCP-022 and MAY be eligible for the Coordinator reference in
 REQ-CEXT-010 only when the exact Gmail readonly scope set is granted:
 `https://www.googleapis.com/auth/gmail.messages.readonly` and
 `https://www.googleapis.com/auth/gmail.labels.readonly`. No other Gmail scope

@@ -139,22 +139,28 @@ pub trait OAuthStore: Send + Sync {
         self.native_grant_candidate(server_name, resource).await
     }
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
-    /// Identify an exact legacy row for owner replacement only, regardless of expiry.
-    async fn legacy_replacement_grant(
+    /// Identify the exact row for owner replacement only, regardless of expiry.
+    async fn ready_replacement_grant(
         &self,
         _server_name: &str,
         _resource: &str,
+        _refresh_bound: bool,
     ) -> Result<Option<McpOAuthGrantId>, String> {
         Ok(None)
     }
 
-    async fn replace_legacy_token(
+    /// The synchronous guard runs at the final save boundary while the store
+    /// owns the write. It must not reenter the store.
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_ready_token(
         &self,
         _predecessor: McpOAuthGrantId,
         _expected_scopes: &[String],
+        _expected_target: Option<&McpOAuthRefreshTarget>,
         _registration: &OAuthRegistrationRecord,
         _replacement: McpOAuthGrantId,
         _token: &OAuthTokenWrite,
+        _can_commit: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool, String> {
         Err("Ready OAuth replacement is unsupported by this store".into())
     }
@@ -221,6 +227,9 @@ pub trait OAuthStore: Send + Sync {
     async fn complete_removal(&self, server_name: &str) -> Result<(), String>;
 }
 
+#[cfg(test)]
+type ReadyWriteProbe = Box<dyn FnOnce() + Send>;
+
 /// In-memory [`OAuthStore`]: the default for a manager constructed without a
 /// database, and the store the transport tests script against.
 #[derive(Default)]
@@ -230,7 +239,11 @@ pub struct MemoryOAuthStore {
     tokens: std::sync::Mutex<HashMap<String, OAuthTokenRecord>>,
     removals: std::sync::Mutex<std::collections::HashSet<String>>,
     #[cfg(test)]
+    pub(crate) fail_next_token_read: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     pub(crate) fail_next_refresh_write: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) before_ready_write_guard: std::sync::Mutex<Option<ReadyWriteProbe>>,
 }
 
 #[async_trait]
@@ -293,6 +306,13 @@ impl OAuthStore for MemoryOAuthStore {
     }
 
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String> {
+        #[cfg(test)]
+        if self
+            .fail_next_token_read
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("synthetic token read failure".into());
+        }
         Ok(self.tokens.lock().unwrap().get(server_name).cloned())
     }
 
@@ -357,10 +377,11 @@ impl OAuthStore for MemoryOAuthStore {
         Ok(grant_id)
     }
 
-    async fn legacy_replacement_grant(
+    async fn ready_replacement_grant(
         &self,
         server_name: &str,
         resource: &str,
+        refresh_bound: bool,
     ) -> Result<Option<McpOAuthGrantId>, String> {
         let removals = self.removals.lock().unwrap();
         let tokens = self.tokens.lock().unwrap();
@@ -370,33 +391,42 @@ impl OAuthStore for MemoryOAuthStore {
                 !removals.contains(server_name)
                     && record.token.resource == resource
                     && record.token.gmail_desktop_binding.is_none()
-                    && record.token.refresh_target.is_none()
+                    && record.token.refresh_target.is_some() == refresh_bound
             })
             .map(|record| record.grant_id))
     }
 
-    async fn replace_legacy_token(
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_ready_token(
         &self,
         predecessor: McpOAuthGrantId,
         expected_scopes: &[String],
+        expected_target: Option<&McpOAuthRefreshTarget>,
         registration: &OAuthRegistrationRecord,
         replacement: McpOAuthGrantId,
         token: &OAuthTokenWrite,
+        can_commit: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool, String> {
         let shared = self.registrations.lock().unwrap();
         let loopback = self.loopback.lock().unwrap();
-        let registration_current = match token.loopback_registration_id {
-            None => shared.get(&registration.auth_server) == Some(registration),
-            Some(id) => loopback
-                .values()
-                .any(|row| row.id == id && row.credentials == *registration),
-        };
+        let registration_current = token.gmail_desktop_binding.is_some()
+            || match token.loopback_registration_id {
+                None => shared.get(&registration.auth_server) == Some(registration),
+                Some(id) => loopback
+                    .values()
+                    .any(|row| row.id == id && row.credentials == *registration),
+            };
         let removals = self.removals.lock().unwrap();
         let mut tokens = self.tokens.lock().unwrap();
         let Some(old) = tokens.get_mut(&token.server_name) else {
             return Ok(false);
         };
+        let Some(target) = &token.refresh_target else {
+            return Ok(false);
+        };
         if !registration_current
+            || target.issuer != registration.auth_server
+            || target.client_id != registration.client_id
             || removals.contains(&token.server_name)
             || predecessor == replacement
             || old.grant_id != predecessor
@@ -408,13 +438,27 @@ impl OAuthStore for MemoryOAuthStore {
                 .scopes
                 .iter()
                 .all(|scope| expected_scopes.contains(scope))
-            || old.token.refresh_target.is_some()
-            || token.refresh_target.is_none()
-            || old.token.gmail_desktop_binding.is_some()
-            || token.gmail_desktop_binding.is_some()
+            || old.token.refresh_target.as_ref() != expected_target
+            || expected_target.is_some_and(|expected| {
+                token.refresh_target.as_ref() != Some(expected)
+                    || token
+                        .refresh_token
+                        .as_deref()
+                        .is_none_or(|token| token.trim().is_empty())
+            })
+            || old.token.gmail_desktop_binding != token.gmail_desktop_binding
+            || (token.gmail_desktop_binding.is_some()
+                && (expected_target.is_none() || token.loopback_registration_id.is_some()))
             || old.token.scopes != expected_scopes
             || expected_scopes.is_empty()
         {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if let Some(probe) = self.before_ready_write_guard.lock().unwrap().take() {
+            probe();
+        }
+        if !can_commit() {
             return Ok(false);
         }
         *old = OAuthTokenRecord {
@@ -821,6 +865,12 @@ fn auth_server_issuer_from_metadata(doc: &Value) -> Option<&str> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ResourceMetadataDiscovery {
+    AllowOriginFallback,
+    AdvertisedOnly,
+}
+
 /// Locate the Protected Resource Metadata for an MCP endpoint (REQ-MCP-009):
 /// the `resource_metadata` URI from the 401's challenge when present,
 /// otherwise the well-known locations.
@@ -833,6 +883,21 @@ pub async fn fetch_protected_resource_metadata(
     client: &reqwest::Client,
     mcp_url: &str,
     challenge: &HashMap<String, String>,
+) -> Result<ProtectedResourceMetadata, OAuthRequestError> {
+    discover_protected_resource_metadata(
+        client,
+        mcp_url,
+        challenge,
+        ResourceMetadataDiscovery::AllowOriginFallback,
+    )
+    .await
+}
+
+pub(super) async fn discover_protected_resource_metadata(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    challenge: &HashMap<String, String>,
+    discovery: ResourceMetadataDiscovery,
 ) -> Result<ProtectedResourceMetadata, OAuthRequestError> {
     let mut candidates = Vec::new();
     if let Some(from_challenge) = challenge.get("resource_metadata") {
@@ -869,7 +934,11 @@ pub async fn fetch_protected_resource_metadata(
     // issuer as the registration key under resource-advertised trust. This
     // keeps PRM-first behavior while unblocking servers like Atlassian's hosted
     // MCP endpoint.
-    if let Some(origin) = origin_from_url(mcp_url) {
+    let fallback_origin = match discovery {
+        ResourceMetadataDiscovery::AllowOriginFallback => origin_from_url(mcp_url),
+        ResourceMetadataDiscovery::AdvertisedOnly => None,
+    };
+    if let Some(origin) = fallback_origin {
         for candidate in as_metadata_candidates(&origin) {
             match fetch_json(client, &candidate).await {
                 Ok(doc) => {
@@ -1694,7 +1763,7 @@ fn gmail_desktop_token_endpoint() -> String {
 }
 
 #[cfg(test)]
-fn gmail_desktop_test_url(endpoint: &str) -> reqwest::Url {
+pub(super) fn gmail_desktop_test_url(endpoint: &str) -> reqwest::Url {
     let url = reqwest::Url::parse(endpoint).expect("valid synthetic Gmail Desktop URL");
     assert!(
         url.scheme() == "http"

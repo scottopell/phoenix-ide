@@ -211,15 +211,6 @@ impl HttpTransport {
         let exact_endpoint_client = exact_endpoint_client.build().map_err(|e| {
             format!("MCP server '{name}': failed to build exact-endpoint HTTP client: {e}")
         })?;
-        #[cfg(test)]
-        let test_url = DESKTOP_TEST_RESOURCE.try_with(Clone::clone).ok();
-        #[cfg(test)]
-        if test_url.is_some()
-            && (url != crate::gmail_desktop::RESOURCE
-                || !matches!(bearer_policy, BearerPolicy::GmailDesktop(_)))
-        {
-            return Err("Desktop test resource requires the canonical Desktop route".to_owned());
-        }
         Ok(Self {
             name: name.to_string(),
             client,
@@ -230,7 +221,7 @@ impl HttpTransport {
             #[cfg(not(test))]
             url: url.to_string(),
             #[cfg(test)]
-            url: test_url.unwrap_or_else(|| url.to_string()),
+            url: synthetic_transport_url(url, bearer_policy)?,
             base_headers,
             session_id: std::sync::Mutex::new(None),
             protocol_version: std::sync::Mutex::new(None),
@@ -1664,6 +1655,22 @@ tokio::task_local! {
 }
 
 #[cfg(test)]
+fn synthetic_transport_url(url: &str, policy: BearerPolicy) -> Result<String, String> {
+    match (policy, DESKTOP_TEST_RESOURCE.try_with(Clone::clone)) {
+        (BearerPolicy::GmailDesktop(_), Ok(endpoint)) => {
+            Ok(crate::oauth::gmail_desktop_test_url(&endpoint).to_string())
+        }
+        (BearerPolicy::GmailDesktop(_), Err(_)) => {
+            Err("Gmail Desktop transport tests must provide a synthetic endpoint".to_owned())
+        }
+        (BearerPolicy::Optional | BearerPolicy::Required, Ok(_)) => {
+            Err("Desktop test resource requires the canonical Desktop route".to_owned())
+        }
+        (BearerPolicy::Optional | BearerPolicy::Required, Err(_)) => Ok(url.to_owned()),
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::OAuthBearer;
@@ -2216,6 +2223,37 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    fn synthetic_desktop_transport(
+        server: &TestServer,
+        canonical: &str,
+        auth: &HttpAuth,
+        bearer: &SharedBearer,
+        sink: &Arc<dyn ServerMessageSink>,
+    ) -> HttpTransport {
+        let connect = |url| {
+            HttpTransport::connect(
+                "gmail",
+                url,
+                &HashMap::new(),
+                auth,
+                bearer.clone(),
+                sink.clone(),
+            )
+        };
+        assert!(
+            connect(canonical).is_err(),
+            "missing synthetic route must not fall back to the provider"
+        );
+        DESKTOP_TEST_RESOURCE.sync_scope(server.url.clone(), || {
+            assert!(
+                connect(&server.url).is_err(),
+                "unrelated destinations are rejected"
+            );
+            connect(canonical).unwrap()
+        })
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn gmail_desktop_transport_refuses_stale_or_ordinary_bearers() {
         let (dir, config, desktop) = crate::gmail_desktop::tests::bound_bearer_fixture().await;
@@ -2233,23 +2271,8 @@ pub(crate) mod tests {
         let cell: SharedBearer = Arc::default();
         *cell.write().unwrap() = Some(desktop);
         let sink = discard_sink();
-        let connect = |url| {
-            HttpTransport::connect(
-                "gmail",
-                url,
-                &HashMap::new(),
-                &auth,
-                cell.clone(),
-                sink.clone(),
-            )
-        };
-        assert!(
-            connect(&server.url).is_err(),
-            "unrelated destinations are rejected"
-        );
-        let mut transport = connect(&url).unwrap();
-        // Substitute loopback after checking the production constructor's exact destination.
-        transport.url.clone_from(&server.url);
+        let connect = || synthetic_desktop_transport(&server, &url, &auth, &cell, &sink);
+        let transport = connect();
         let timeout = Duration::from_secs(5);
         let params = serde_json::json!({});
         let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
@@ -2302,8 +2325,7 @@ pub(crate) mod tests {
                 Err(TransportError::Unauthorized { .. })
             ));
             assert!(stream.open(None).await.is_err());
-            let mut retiring = connect(&url).unwrap();
-            retiring.url.clone_from(&server.url);
+            let retiring = connect();
             *retiring.session_id.lock().unwrap() = Some("still-local".into());
             retiring.shutdown().await.unwrap();
             assert_eq!(server.recorded().len(), 3);
@@ -3706,6 +3728,105 @@ pub(crate) mod tests {
                 1,
                 "HTTP {status}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_replacement_requires_resource_advertisement_of_the_retained_issuer() {
+        use crate::oauth::OAuthRequestError;
+        use crate::{prepare_oauth_flow, RetainedOAuthRequest};
+
+        const AS_METADATA: &str = "/.well-known/oauth-authorization-server";
+        const LINKED_METADATA: &str = "/linked-metadata";
+        for advertises_retained in [None, Some(false), Some(true)] {
+            let server = TestServer::start(vec![]).await;
+            let origin = server.base();
+            install_oauth_discovery(&server, true);
+            for path in [
+                "/.well-known/oauth-protected-resource/mcp",
+                "/.well-known/oauth-protected-resource",
+            ] {
+                server.route(path, status_response(404, &[]));
+            }
+            let challenge = advertises_retained.map_or_else(
+                || "Bearer".to_owned(),
+                |includes_retained| {
+                    let mut issuers = vec![format!("{origin}/sibling")];
+                    if includes_retained {
+                        issuers.push(origin.clone());
+                    }
+                    server.route(
+                        LINKED_METADATA,
+                        json_doc(&serde_json::json!({ "authorization_servers": issuers })),
+                    );
+                    format!("Bearer resource_metadata=\"{origin}{LINKED_METADATA}\"")
+                },
+            );
+            server.route(
+                "/mcp",
+                status_response(401, &[("www-authenticate", &challenge)]),
+            );
+            let manager = McpClientManager::new();
+            manager.set_oauth_redirect_base(REDIRECT_BASE.into());
+            manager
+                .oauth
+                .store()
+                .upsert_registration(&none_registration(&origin))
+                .await
+                .unwrap();
+            let config = http_config(&server.url, HttpAuth::None);
+            let prepare = |retained| {
+                prepare_oauth_flow(&manager.oauth, "remote", &config, None, vec![], retained)
+            };
+            let retained = |issuer| RetainedOAuthRequest {
+                issuer,
+                scopes: vec!["mcp.read".into()],
+                loopback_registration_id: None,
+            };
+
+            assert!(prepare(None).await.is_ok(), "ordinary fallback");
+            assert!(
+                prepare(Some(retained(None))).await.is_ok(),
+                "legacy fallback"
+            );
+            assert!(server.recorded_for_path("/mcp").is_empty());
+            let as_requests = server.recorded_for_path(AS_METADATA).len();
+            assert!(as_requests > 0);
+
+            let result = prepare(Some(retained(Some(origin.clone())))).await;
+            match advertises_retained {
+                None => assert!(result.is_err(), "AS metadata alone is not advertisement"),
+                Some(false) => assert!(matches!(result, Err(OAuthRequestError::Rejected(_)))),
+                Some(true) => {
+                    let (flow, _) = result.expect("a genuinely advertised retained issuer works");
+                    assert_eq!(flow.issuer, origin);
+                }
+            }
+            let posts = server
+                .recorded()
+                .into_iter()
+                .filter(|(method, _)| method == "POST")
+                .map(|(_, rpc)| rpc)
+                .collect::<Vec<_>>();
+            assert_eq!(posts, ["initialize"]);
+            assert_eq!(
+                server.recorded_for_path(LINKED_METADATA).len(),
+                usize::from(advertises_retained.is_some())
+            );
+            assert_eq!(
+                server.recorded_for_path(AS_METADATA).len(),
+                as_requests + usize::from(advertises_retained == Some(true))
+            );
+            for path in [
+                "/.well-known/oauth-authorization-server/sibling",
+                "/.well-known/openid-configuration/sibling",
+                "/sibling/.well-known/openid-configuration",
+            ] {
+                assert!(
+                    server.recorded_for_path(path).is_empty(),
+                    "unexpected request to {path}"
+                );
+            }
         }
     }
 
