@@ -126,7 +126,9 @@ async fn create_member(
     super::AppError,
 > {
     use super::AppError;
-    enabled().map_err(|_| AppError::NotFound("managed Projects are disabled".into()))?;
+    if enabled().is_err() {
+        return Err(AppError::NotFound("managed Projects are disabled".into()));
+    }
     let existing = state
         .db
         .get_product_creation_job(&request.request_id)
@@ -154,7 +156,7 @@ async fn create_member(
             })
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?
-            .map_err(|error| AppError::BadRequest(error.to_string()))?,
+            .map_err(|error| AppError::BadRequest(error.clone()))?,
         )
     } else {
         None

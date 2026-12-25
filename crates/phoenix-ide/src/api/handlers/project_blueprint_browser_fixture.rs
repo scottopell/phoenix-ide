@@ -9544,3 +9544,122 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     temp.safe_to_remove
         .store(true, std::sync::atomic::Ordering::SeqCst);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn managed_project_real_browser_first_response() {
+    use std::os::unix::fs::DirBuilderExt;
+    if std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_none() {
+        return;
+    }
+    assert_eq!(
+        std::env::var("PHOENIX_MANAGED_PROJECTS").as_deref(),
+        Ok("1")
+    );
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    let shared = temp.path().join("shared");
+    let parent = temp.path().join("compositions");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    for root in [&first, &second] {
+        std::fs::create_dir(root).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q", "-b", "main"])
+            .arg(root)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(root.join("original"), "original content").unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["add", "original"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(phoenix_core::git::test_command(&[])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "initial"
+            ])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let db = phoenix_db::Database::open(temp.path().join("journey.db").to_str().unwrap())
+        .await
+        .unwrap()
+        .with_qualification_composition_parent(&parent)
+        .unwrap();
+    let provider = std::sync::Arc::new(PrivateBrowserLlm::default());
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_creation_worker().await.unwrap();
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let output = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        tokio::process::Command::new("node")
+            .arg(workspace.join("ui/scripts/managed-project-journey.mjs"))
+            .current_dir(workspace.join("ui"))
+            .env("PHOENIX_PROJECT_BASE_URL", format!("http://{address}"))
+            .env(
+                "PHOENIX_PROJECT_PASSWORD",
+                crate::api::federation::gate::TEST_OWNER_PASSWORD,
+            )
+            .env("PHOENIX_PROJECT_GIT_ROOT", &first)
+            .env("PHOENIX_PROJECT_GIT_ROOT_TWO", &second)
+            .env("PHOENIX_PROJECT_SHARED_ROOT", &shared)
+            .output(),
+    )
+    .await
+    .expect("managed Project browser timed out")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "browser failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("managed-first-response"));
+    assert!(provider.calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    assert_eq!(
+        std::fs::read_to_string(first.join("original")).unwrap(),
+        "original content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(second.join("original")).unwrap(),
+        "original content"
+    );
+    server.abort();
+}

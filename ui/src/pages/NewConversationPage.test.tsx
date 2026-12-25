@@ -96,6 +96,7 @@ function storedCreation(): unknown {
 
 describe('NewConversationPage', () => {
   beforeEach(() => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 404 }));
     vi.spyOn(console, 'error');
     localStorage.clear();
     localStorage.setItem('phoenix-last-cwd', '/home/user/projects');

@@ -247,7 +247,9 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const submitCreationRequest = useCallback(async (uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }>, surfaceExpansionError = false) => {
     const isCurrent = () => mountedRef.current && activeRequestRef.current === uncertain;
     try {
-      const response = await api.createProductConversation(uncertain.request, uncertain.managedProjectId);
+      const response = uncertain.managedProjectId
+        ? await api.createProductConversation(uncertain.request, uncertain.managedProjectId)
+        : await api.createProductConversation(uncertain.request);
       if (!isCurrent()) return;
       if (response.request_id !== uncertain.request.request_id) throw new Error('Creation acceptance did not match the submitted request.');
       const accepted: PendingCreationRequest = {
