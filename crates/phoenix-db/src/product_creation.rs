@@ -8973,7 +8973,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         sqlx::query(update).execute(&mut *connection).await.unwrap();
-        sqlx::query(&definition)
+        sqlx::query(sqlx::AssertSqlSafe(definition.as_str()))
             .execute(&mut *connection)
             .await
             .unwrap();
@@ -9081,7 +9081,7 @@ mod product_creation_tests {
                 .await
                 .unwrap();
                 definitions.push(definition);
-                sqlx::query(&format!("DROP TRIGGER {trigger}"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
                     .execute(&mut *tx)
                     .await
                     .unwrap();
@@ -9098,7 +9098,10 @@ mod product_creation_tests {
                 .await
                 .unwrap();
             for definition in definitions {
-                sqlx::query(&definition).execute(&mut *tx).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(definition.as_str()))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
             }
             let custody: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
             let binding: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
@@ -9120,7 +9123,7 @@ mod product_creation_tests {
             for value in [None, Some(" ")] {
                 let mut tx = db.pool().begin().await.unwrap();
                 let update = format!("UPDATE product_creation_project_roots SET {column} = ?1 WHERE request_id = 'multi-job' AND ordinal = 0");
-                assert!(sqlx::query(&update)
+                assert!(sqlx::query(sqlx::AssertSqlSafe(update.as_str()))
                     .bind(value)
                     .execute(&mut *tx)
                     .await
@@ -9138,18 +9141,21 @@ mod product_creation_tests {
                     .await
                     .unwrap();
                     definitions.push(definition);
-                    sqlx::query(&format!("DROP TRIGGER {trigger}"))
+                    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
                         .execute(&mut *tx)
                         .await
                         .unwrap();
                 }
-                sqlx::query(&update)
+                sqlx::query(sqlx::AssertSqlSafe(update.as_str()))
                     .bind(value)
                     .execute(&mut *tx)
                     .await
                     .unwrap();
                 for definition in definitions {
-                    sqlx::query(&definition).execute(&mut *tx).await.unwrap();
+                    sqlx::query(sqlx::AssertSqlSafe(definition.as_str()))
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
                 }
                 let custody: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
                 let binding: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
