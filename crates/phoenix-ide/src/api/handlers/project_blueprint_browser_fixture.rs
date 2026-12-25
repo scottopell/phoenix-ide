@@ -8111,14 +8111,31 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .unwrap()
         .success());
     if multi {
-        let generations: Vec<(i64, String)> = sqlx::query_as("SELECT generation, status FROM product_creation_resource_reservations WHERE request_id = ?1 ORDER BY resource_identity")
+        let provisioning_generation: i64 = sqlx::query_scalar(
+            "SELECT generation FROM project_parent_first_preparations WHERE request_id = ?1",
+        )
+        .bind(&request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(provisioning_generation > first.claim_generation);
+        assert!(job.claim_generation > provisioning_generation);
+        let reservations: Vec<(String, i64, String)> = sqlx::query_as("SELECT id, generation, status FROM product_creation_resource_reservations WHERE request_id = ?1 ORDER BY id")
             .bind(&request).fetch_all(db.pool()).await.unwrap();
-        assert_eq!(generations.len(), 2);
-        assert!(
-            generations
-                .iter()
-                .all(|(generation, status)| *generation == job.claim_generation
-                    && status == "present")
+        assert_eq!(
+            reservations,
+            vec![
+                (
+                    format!("{request}:project-root:0"),
+                    provisioning_generation,
+                    "present".into()
+                ),
+                (
+                    format!("{request}:project-root:1"),
+                    provisioning_generation,
+                    "present".into()
+                ),
+            ]
         );
     }
     assert!(job.claim_generation > first.claim_generation);
