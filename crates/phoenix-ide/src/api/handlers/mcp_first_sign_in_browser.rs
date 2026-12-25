@@ -478,7 +478,7 @@ async fn qualify() {
 
     // Use the grant created by the browser, not a token or pin injected into the manager.
     let ember = db
-        .get_or_create_coordinator(None, Default::default())
+        .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
         .await
         .unwrap();
     std::fs::write(&path, config("share_ember_tools = true")).unwrap();
@@ -498,10 +498,14 @@ async fn qualify() {
         },
         &PathTrust::anchored(&home, vec![home.metadata().unwrap().uid()]),
     );
-    let runtime = ExtensionRuntime::for_provisioned_coordinators(&db, snapshot, Default::default())
-        .await
-        .unwrap()
-        .with_native_manager(restarted.clone());
+    let runtime = ExtensionRuntime::for_provisioned_coordinators(
+        &db,
+        snapshot,
+        crate::named_coordinators::NamedCoordinators::default(),
+    )
+    .await
+    .unwrap()
+    .with_native_manager(restarted.clone());
     restarted.reload().await.unwrap();
     restarted.wait_for_servers_settled().await;
     let ordinary = restarted.tool_definitions().await;

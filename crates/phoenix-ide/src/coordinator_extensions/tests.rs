@@ -465,7 +465,7 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
         .await
         .unwrap();
     let ember_id = db
-        .get_or_create_coordinator(None, Default::default())
+        .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
         .await
         .unwrap()
         .product_conversation_id;
@@ -479,10 +479,13 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
         "version=1\n[mcp_servers.ember-mail]\ntype='http'\nurl='{endpoint}'\noauth={{clientId='synthetic'}}\n{sharing}\n"
     ));
     let write_pin = |identity: &str, tools: &str| {
-        f.policy_file(&f.user, &format!(
-        "version=1\n[extensions.{identity:?}.native_http_oauth.ember-mail]\nendpoint={endpoint:?}\ngrant_id={:?}\ntools={tools}\n",
-        grant.to_string(),
-    ))
+        f.policy_file(
+            &f.user,
+            &format!(
+                "version=1\n[extensions.{identity:?}.native_http_oauth.ember-mail]\nendpoint={endpoint:?}\ngrant_id={:?}\ntools={tools}\n",
+                grant.to_string(),
+            ),
+        );
     };
     let start = || {
         let db = db.clone();
@@ -503,11 +506,14 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
                 )
                 .ok()
             }));
-            let runtime =
-                ExtensionRuntime::for_provisioned_coordinators(&db, snapshot, Default::default())
-                    .await
-                    .unwrap()
-                    .with_native_manager(manager.clone());
+            let runtime = ExtensionRuntime::for_provisioned_coordinators(
+                &db,
+                snapshot,
+                crate::named_coordinators::NamedCoordinators::default(),
+            )
+            .await
+            .unwrap()
+            .with_native_manager(manager.clone());
             manager.reload().await.unwrap();
             manager.wait_for_servers_settled().await;
             (manager, runtime)
