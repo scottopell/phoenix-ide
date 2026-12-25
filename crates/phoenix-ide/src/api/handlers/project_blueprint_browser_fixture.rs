@@ -9809,30 +9809,37 @@ async fn managed_project_real_browser_first_response() {
         .unwrap()
         .exposure()
         .to_owned();
-    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let active = db
-                .workflow_repository()
-                .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
-                    runtime_id.to_owned(),
-                ))
-                .await
-                .unwrap();
-            let conversation = db.get_conversation(runtime_id).await.unwrap();
-            if active.is_none() && conversation.state == crate::state_machine::ConvState::Idle {
-                break;
-            }
-            phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("first turn did not settle before cold reopen");
-    eprintln!("managed journey: evict and restart runtime");
+    eprintln!("managed journey: await settled first turn");
     let handle = state
         .runtime
         .private_project_test_handle(runtime_id)
         .await
         .unwrap();
+    let mut phases = handle.state_rx.clone();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if phases.borrow_and_update().phase == crate::state_machine::ConvState::Idle {
+                break;
+            }
+            phases
+                .changed()
+                .await
+                .expect("first runtime ended before settling");
+        }
+    })
+    .await
+    .expect("first turn did not settle before cold reopen");
+    assert!(
+        db.workflow_repository()
+            .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+                runtime_id.to_owned()
+            ),)
+            .await
+            .unwrap()
+            .is_none(),
+        "idle runtime retained an active durable turn"
+    );
+    eprintln!("managed journey: evict and restart runtime");
     state
         .runtime
         .evict_runtime(

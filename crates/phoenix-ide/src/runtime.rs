@@ -6530,7 +6530,7 @@ impl RuntimeManager {
         &self,
         conversation_id: &str,
     ) -> Result<Option<String>, String> {
-        if !std::env::var_os("PHOENIX_MANAGED_PROJECTS").is_some_and(|value| value == "1") {
+        if std::env::var_os("PHOENIX_MANAGED_PROJECTS").is_none_or(|value| value != "1") {
             return Ok(None);
         }
         let Some(request_id) = self.project_mapping_request(conversation_id).await? else {
