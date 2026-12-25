@@ -262,6 +262,52 @@ mod tests {
     }
 
     #[test]
+    fn second_checkout_authority_rejects_same_named_first_checkout() {
+        let fixture = tempfile::tempdir().unwrap();
+        let first = fixture.path().join("0-managed");
+        let second = fixture.path().join("1-managed");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("keep"), "before").unwrap();
+        std::fs::write(second.join("keep"), "before").unwrap();
+        let meta = std::fs::metadata(&second).unwrap();
+        let identity = format!("{}:{}", meta.dev(), meta.ino());
+        let planner = Mutex::new(PatchPlanner::new());
+        assert!(super::apply(
+            &second,
+            &identity,
+            "1-managed/keep",
+            &input("0-managed/keep"),
+            &planner
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(first.join("keep")).unwrap(),
+            "before"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.join("keep")).unwrap(),
+            "before"
+        );
+        super::apply(
+            &second,
+            &identity,
+            "1-managed/keep",
+            &input("1-managed/keep"),
+            &planner,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(first.join("keep")).unwrap(),
+            "before"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.join("keep")).unwrap(),
+            "after"
+        );
+    }
+
+    #[test]
     fn private_patch_rejects_links_at_allowed_target() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("managed");

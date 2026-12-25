@@ -229,14 +229,18 @@ impl Database {
                 "workspace parent identity changed or creation uncertain".into(),
             ));
         }
-        let claimed = sqlx::query("UPDATE project_parent_first_preparations SET generation=?2,worker_id=?3,claim_token=?4 WHERE request_id=?1 AND directory_identity=?5 AND (shared_link_attempted=0 OR shared_link_identity IS NOT NULL) AND EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id=?1 AND j.status='claimed' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?6)")
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let claimed = sqlx::query("UPDATE project_parent_first_preparations SET generation=?2,worker_id=?3,claim_token=?4 WHERE request_id=?1 AND directory_identity=?5 AND (shared_link_attempted=0 OR shared_link_identity IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id=?1) AND EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id=?1 AND j.status='claimed' AND j.claim_generation=?2 AND j.claim_worker_id=?3 AND j.claim_token=?4 AND j.claim_lease_until_unix_micros>?6)")
             .bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
-            .bind(&row.2).bind(self.product_creation_fence_now()).execute(&self.pool).await?.rows_affected();
+            .bind(&row.2).bind(self.product_creation_fence_now()).execute(&mut *tx).await?.rows_affected();
         if claimed != 1 {
             return Err(DbError::Serialization(
                 "parent claim lost or shared link outcome uncertain".into(),
             ));
         }
+        sqlx::query("UPDATE product_creation_resource_reservations SET generation=?2, updated_at_unix_micros=?3 WHERE request_id=?1 AND status='present' AND id IN (SELECT reservation_id FROM product_creation_project_root_starts WHERE request_id=?1)")
+            .bind(request_id).bind(claim.generation).bind(self.product_creation_fence_now()).execute(&mut *tx).await?;
+        tx.commit().await?;
         require_live_lease(async { Ok(sqlx::query_scalar("SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE request_id=?1 AND status='claimed' AND claim_generation=?2 AND claim_worker_id=?3 AND claim_token=?4").bind(request_id).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token).fetch_optional(&self.pool).await?) }, || self.product_creation_fence_now()).await?;
         Ok(destination)
     }

@@ -14,6 +14,7 @@ pub(crate) struct PrivateWorkerQualification {
         std::sync::mpsc::Receiver<()>,
     )>,
     pub pause_effect: Option<(
+        i64,
         &'static str,
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
@@ -2701,7 +2702,7 @@ fn create_owned_project_checkout(
 struct ProjectStageHooks {
     workspace_parent: Option<PathBuf>,
     before_git: Box<dyn FnOnce(&Path) + Send>,
-    before_effect: Box<dyn FnMut(&str) + Send>,
+    before_effect: Box<dyn FnMut(i64, &str) + Send>,
     after_settle: Box<dyn FnOnce() -> bool + Send>,
 }
 
@@ -2729,12 +2730,14 @@ fn project_stage_hooks(request: &str) -> ProjectStageHooks {
                         std::fs::write(parent.join("foreign-sentinel"), "foreign").unwrap();
                     }
                 }),
-                before_effect: Box::new(move |phase| {
+                before_effect: Box::new(move |ordinal, phase| {
                     if effect_pause
                         .as_ref()
-                        .is_some_and(|(target, _, _)| *target == phase)
+                        .is_some_and(|(target_ordinal, target, _, _)| {
+                            *target_ordinal == ordinal && *target == phase
+                        })
                     {
-                        let (_, started, resume) = effect_pause.take().unwrap();
+                        let (_, _, started, resume) = effect_pause.take().unwrap();
                         let _ = started.send(());
                         let _ = resume.recv_timeout(Duration::from_secs(120));
                     }
@@ -2760,7 +2763,7 @@ fn project_stage_hooks(request: &str) -> ProjectStageHooks {
     ProjectStageHooks {
         workspace_parent: None,
         before_git: Box::new(|_| {}),
-        before_effect: Box::new(|_| {}),
+        before_effect: Box::new(|_, _| {}),
         after_settle: Box::new(|| false),
     }
 }
@@ -2918,7 +2921,7 @@ async fn stage_parent_first_project(
                 &expected,
                 before_git,
                 |phase| {
-                    before_effect(phase);
+                    before_effect(ordinal, phase);
                     let live = runtime
                         .block_on(fence_db.project_creation_effect_is_live(
                             &fence_request,
