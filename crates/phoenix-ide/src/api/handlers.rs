@@ -4,6 +4,7 @@
 //! REQ-API-001 through REQ-API-010
 
 mod exact_reads;
+mod managed_projects;
 mod recorded_router;
 pub(crate) use recorded_router::RecordedRouter;
 
@@ -162,6 +163,7 @@ pub(crate) fn create_router_with_inventory(
         .merge(super::goal_commands::routes())
         .merge(super::ember_recap::routes())
         .merge(exact_reads::routes())
+        .merge(managed_projects::routes())
         .route("/assets/{*path}", get(serve_static))
         // Preview: serves files from absolute paths so relative references work
         .route("/preview/{*filepath}", get(serve_preview_file))

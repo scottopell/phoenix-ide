@@ -3640,19 +3640,22 @@ enum ToolExecutionPolicy {
     NoTools,
     #[cfg(all(test, unix))]
     PrivateProject(Box<PrivateProjectToolExecutor>),
+    #[cfg(unix)]
+    ManagedProject(Box<PrivateProjectToolExecutor>),
     Registry(Box<RegistryToolExecutor>),
     Named(Box<NamedCoordinatorToolExecutor>),
 }
 
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 pub(super) struct PrivateProjectToolExecutor {
     manager: std::sync::Weak<super::RuntimeManager>,
     conversation_id: String,
     identity: Arc<()>,
+    #[cfg(test)]
     patch: RegistryToolExecutor,
 }
 
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 impl PrivateProjectToolExecutor {
     pub(super) async fn current(
         &self,
@@ -3675,6 +3678,19 @@ impl PrivateProjectToolExecutor {
             || turn_id.is_some_and(|id| id != registration.turn_id)
         {
             return Err("private Project binding mismatch".into());
+        }
+        let authority = registration
+            .dispatched_authority
+            .as_ref()
+            .ok_or("private Project attempt missing")?;
+        if !manager
+            .db()
+            .workflow_repository()
+            .local_attempt_authority_is_live(authority)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err("private Project attempt is no longer live".into());
         }
         manager
             .require_private_followup_turn(
@@ -3709,14 +3725,13 @@ impl PrivateProjectToolExecutor {
             .verify_private_project(&self.conversation_id, &registration.request_id)
             .await?;
         #[cfg(test)]
-        {
+        if let Some(fixture) = &registration.fixture_authority {
             let verified_workspace = manager
                 .db()
                 .verify_published_project_workspace_for_qualification(&registration.request_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            registration
-                .fixture_authority
+            fixture
                 .resolve(manager.db(), &registration.request_id, &verified_workspace)
                 .await?;
         }
@@ -3743,6 +3758,113 @@ impl PrivateProjectToolExecutor {
         }
         super::require_reusable_project_gate(handle.private_project_gate.as_ref())?;
         Ok(registration.request_id)
+    }
+}
+
+#[cfg(unix)]
+fn managed_definitions() -> Vec<phoenix_llm::ToolDefinition> {
+    [
+        ("managed_read", "Read a UTF-8 root-level file from managed checkout two.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false})),
+        ("managed_create", "Creation is unavailable: requests are refused without modifying files.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string"}},"required":["name","content"],"additionalProperties":false})),
+    ].into_iter().map(|(name, description, input_schema)| phoenix_llm::ToolDefinition { name: name.into(), description: description.into(), input_schema, defer_loading: false }).collect()
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedReadInput {
+    name: String,
+}
+
+#[cfg(unix)]
+fn managed_read_authorized(
+    expected: &phoenix_db::LocalAttemptAuthority,
+    observed: Option<&phoenix_db::LocalAttemptAuthority>,
+    live: bool,
+) -> bool {
+    observed == Some(expected) && live
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn managed_read_discards_stale_or_reclaimed_attempt() {
+    let old = phoenix_db::LocalAttemptAuthority {
+        workflow_id: phoenix_workflow::WorkflowId(1),
+        declared_workflow_version: phoenix_workflow::Version(2),
+        generation: phoenix_workflow::Generation(3),
+        effect_id: phoenix_workflow::EffectId(4),
+        attempt_id: phoenix_workflow::AttemptId(5),
+        process_incarnation: phoenix_workflow::ProcessIncarnation(6),
+    };
+    let mut reclaimed = old.clone();
+    reclaimed.attempt_id = phoenix_workflow::AttemptId(7);
+    assert!(managed_read_authorized(&old, Some(&old), true));
+    assert!(!managed_read_authorized(&old, Some(&old), false));
+    assert!(!managed_read_authorized(&old, Some(&reclaimed), true));
+    assert!(!managed_read_authorized(&old, None, true));
+}
+
+#[cfg(unix)]
+impl PrivateProjectToolExecutor {
+    async fn execute_managed(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
+        let (name, input, schema) = call.into_bound_parts();
+        let definition = managed_definitions()
+            .into_iter()
+            .find(|definition| definition.name == name)?;
+        if schema
+            .as_ref()
+            .is_some_and(|expected| expected != &definition.input_schema)
+        {
+            return None;
+        }
+        let turn = ctx.direct_turn_id()?;
+        if ctx.conversation_id != self.conversation_id {
+            return None;
+        }
+        let manager = self.manager.upgrade()?;
+        let _guard = manager.lock_message_acceptance(&self.conversation_id).await;
+        let result: Result<ToolOutput, String> = async {
+            if name == "managed_create" {
+                return Err("creation refused: safe authorization across reclaim is unavailable; no file was created".into());
+            }
+            let authority = manager.private_followup_dispatch.lock().await
+                .get(&self.conversation_id)
+                .and_then(|registration| registration.dispatched_authority.clone())
+                .ok_or("private Project attempt missing")?;
+            let request = self.current(Some(turn.0), Some(ctx.working_dir())).await?;
+            if manager.managed_member_request(&self.conversation_id).await?.as_deref() != Some(request.as_str()) {
+                return Err("managed member is no longer available".into());
+            }
+            let workspace = manager.db().verify_published_managed_project_workspace(&request).await.map_err(|error| error.to_string())?;
+            let plan = manager.db().managed_project_plan(&request).await.map_err(|error| error.to_string())?;
+            let root = plan.roots().iter().find(|root| matches!(root, phoenix_db::ManagedProjectRoot::Checkout { ordinal: 1, .. })).ok_or("checkout two is unavailable")?;
+            let expected = std::path::Path::new(&workspace).join(root.exposure());
+            let (path, identity): (String, String) = sqlx::query_as("SELECT r.resource_identity, e.checkout_identity FROM product_creation_project_root_starts s JOIN product_creation_resource_reservations r ON r.id=s.reservation_id AND r.request_id=s.request_id AND r.status='present' JOIN product_creation_project_physical_evidence e ON e.reservation_id=r.id WHERE s.request_id=?1 AND s.ordinal=1")
+                .bind(&request).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
+            if std::path::Path::new(&path) != expected { return Err("managed checkout mapping changed".into()); }
+            match name.as_str() {
+                "managed_read" => {
+                    let args: ManagedReadInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+                    let bytes = crate::tools::managed_project_files::read(&expected, &identity, &args.name).map_err(|error| format!("read refused: {error}"))?;
+                    let content = String::from_utf8(bytes).map_err(|_| "file is not UTF-8")?;
+                    let dispatch = manager.private_followup_dispatch.lock().await;
+                    let registration = dispatch.get(&self.conversation_id).ok_or("private Project binding missing")?;
+                    if registration.turn_id != turn.0
+                        || !Arc::ptr_eq(&self.identity, &registration.identity)
+                        || !managed_read_authorized(
+                            &authority,
+                            registration.dispatched_authority.as_ref(),
+                            manager.db().workflow_repository().local_attempt_authority_is_live(&authority).await.map_err(|error| error.to_string())?,
+                        )
+                    {
+                        return Err("private Project attempt was stopped or reclaimed; read result discarded".into());
+                    }
+                    Ok(ToolOutput::success(content))
+                }
+                _ => Err("unavailable managed tool".into()),
+            }
+        }.await;
+        Some(result.unwrap_or_else(ToolOutput::error))
     }
 }
 
@@ -3835,7 +3957,26 @@ impl ToolRegistryExecutor {
     ) -> bool {
         match &self.policy {
             ToolExecutionPolicy::PrivateProject(executor) => {
-                executor.current(turn_id, cwd).await.is_ok()
+                match executor.current(turn_id, cwd).await {
+                    Ok(_) => true,
+                    Err(error) => {
+                        let reason = match error.as_str() {
+                            "private Project binding mismatch" => "binding mismatch",
+                            "private Project attempt is no longer live" => {
+                                "attempt is no longer live"
+                            }
+                            "private Project active turn changed" => "active turn changed",
+                            "private Project durable marker missing" => "durable marker missing",
+                            "private Project execution was superseded by steering" => {
+                                "superseded by steering"
+                            }
+                            "private Project runtime changed" => "runtime changed",
+                            _ => "other authorization failure",
+                        };
+                        eprintln!("private Project fixture probe refused: {reason}");
+                        false
+                    }
+                }
             }
             _ => false,
         }
@@ -3853,6 +3994,31 @@ impl ToolRegistryExecutor {
                 manager: Arc::downgrade(manager),
                 conversation_id,
                 identity,
+                patch: RegistryToolExecutor::builtin_only(
+                    ToolRegistry::private_project_patch(
+                        std::path::PathBuf::new(),
+                        String::new(),
+                        String::new(),
+                    ),
+                    agent_catalog,
+                ),
+            })),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn managed_project(
+        manager: &Arc<super::RuntimeManager>,
+        conversation_id: String,
+        identity: Arc<()>,
+        #[cfg(test)] agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
+    ) -> Self {
+        Self {
+            policy: ToolExecutionPolicy::ManagedProject(Box::new(PrivateProjectToolExecutor {
+                manager: Arc::downgrade(manager),
+                conversation_id,
+                identity,
+                #[cfg(test)]
                 patch: RegistryToolExecutor::builtin_only(
                     ToolRegistry::private_project_patch(
                         std::path::PathBuf::new(),
@@ -3916,6 +4082,8 @@ impl ToolRegistryExecutor {
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => self,
             #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => self,
+            #[cfg(unix)]
+            ToolExecutionPolicy::ManagedProject(_) => self,
         }
     }
 
@@ -3954,6 +4122,10 @@ impl ToolRegistryExecutor {
 #[async_trait]
 impl ToolExecutor for ToolRegistryExecutor {
     fn permits_self_goal_tools(&self) -> bool {
+        #[cfg(unix)]
+        if matches!(&self.policy, ToolExecutionPolicy::ManagedProject(_)) {
+            return false;
+        }
         #[cfg(all(test, unix))]
         if matches!(&self.policy, ToolExecutionPolicy::PrivateProject(_)) {
             return false;
@@ -3966,6 +4138,8 @@ impl ToolExecutor for ToolRegistryExecutor {
             ToolExecutionPolicy::Registry(executor) => executor.foreground_execution(name),
             #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => crate::tools::ForegroundExecution::Serial,
+            #[cfg(unix)]
+            ToolExecutionPolicy::ManagedProject(_) => crate::tools::ForegroundExecution::Serial,
             // Named tools may have external side effects. Preserve call order.
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
                 crate::tools::ForegroundExecution::Serial
@@ -4000,6 +4174,7 @@ impl ToolExecutor for ToolRegistryExecutor {
                     .cloned()?;
                 let (ordinal, permitted_path) = registration
                     .fixture_authority
+                    .as_ref()?
                     .resolve(manager.db(), &request_id, ctx.working_dir().to_str()?)
                     .await
                     .ok()?;
@@ -4015,6 +4190,10 @@ impl ToolExecutor for ToolRegistryExecutor {
                     executor.patch.agent_catalog.clone(),
                 );
                 patch.execute(call, ctx).await
+            }
+            #[cfg(unix)]
+            ToolExecutionPolicy::ManagedProject(executor) => {
+                executor.execute_managed(call, ctx).await
             }
             ToolExecutionPolicy::Registry(executor) => executor.execute(call, ctx).await,
             ToolExecutionPolicy::Named(executor) => executor.execute(call, ctx).await,
@@ -4040,6 +4219,14 @@ impl ToolExecutor for ToolRegistryExecutor {
                     executor.patch.definitions_for_language(language).await
                 }
             }
+            #[cfg(unix)]
+            ToolExecutionPolicy::ManagedProject(executor) => {
+                if executor.current(None, None).await.is_ok() {
+                    managed_definitions()
+                } else {
+                    Vec::new()
+                }
+            }
             ToolExecutionPolicy::Registry(executor) => {
                 executor.definitions_for_language(language).await
             }
@@ -4052,6 +4239,8 @@ impl ToolExecutor for ToolRegistryExecutor {
             ToolExecutionPolicy::Registry(executor) => executor.clearable_tool_names(),
             #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => std::collections::HashSet::new(),
+            #[cfg(unix)]
+            ToolExecutionPolicy::ManagedProject(_) => std::collections::HashSet::new(),
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
                 std::collections::HashSet::new()
             }
@@ -4065,6 +4254,8 @@ impl ToolExecutor for ToolRegistryExecutor {
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_skill_catalog(),
             #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => None,
+            #[cfg(unix)]
+            ToolExecutionPolicy::ManagedProject(_) => None,
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
     }
@@ -4074,6 +4265,8 @@ impl ToolExecutor for ToolRegistryExecutor {
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_extension_prompt(),
             #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => None,
+            #[cfg(unix)]
+            ToolExecutionPolicy::ManagedProject(_) => None,
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
         }
     }
@@ -4086,6 +4279,10 @@ impl ToolExecutor for ToolRegistryExecutor {
             ToolExecutionPolicy::Named(executor) => executor.require_current().await,
             #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => {
+                Err("Named Coordinator requires a named tool executor".into())
+            }
+            #[cfg(unix)]
+            ToolExecutionPolicy::ManagedProject(_) => {
                 Err("Named Coordinator requires a named tool executor".into())
             }
         }

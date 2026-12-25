@@ -1847,8 +1847,12 @@ export const api = {
 
   async createProductConversation(
     request: CreateProductConversationRequest,
+    managedProjectId?: string,
   ): Promise<CreateProductConversationResponse> {
-    const resp = await fetch('/api/product-conversations/new', {
+    const endpoint = managedProjectId
+      ? `/api/managed-projects/${encodeURIComponent(managedProjectId)}/members`
+      : '/api/product-conversations/new';
+    const resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request),

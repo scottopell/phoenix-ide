@@ -6,7 +6,7 @@ const REQUEST_STORE = 'requests';
 const ACTIVE_REQUEST_KEY = 'phoenix-active-product-create-request';
 
 export type PendingCreationRequest =
-  | { readonly version: 3; readonly kind: 'uncertain'; readonly request: CreateProductConversationRequest }
+  | { readonly version: 3; readonly kind: 'uncertain'; readonly request: CreateProductConversationRequest; readonly managedProjectId?: string }
   | { readonly version: 3; readonly kind: 'accepted'; readonly requestId: string; readonly productConversationId: string };
 
 export function creationRequestId(pending: PendingCreationRequest): string {
@@ -34,8 +34,9 @@ export function parsePendingCreationRequest(value: unknown): PendingCreationRequ
   if (!value || typeof value !== 'object') return null;
   const stored = value as Record<string, unknown>;
   if (stored['version'] !== 3 || (stored['kind'] !== 'uncertain' && stored['kind'] !== 'accepted')) return null;
-  if (stored['kind'] === 'uncertain' && isCreateRequest(stored['request'])) {
-    return { version: 3, kind: 'uncertain', request: stored['request'] };
+  if (stored['kind'] === 'uncertain' && isCreateRequest(stored['request'])
+    && (stored['managedProjectId'] === undefined || (typeof stored['managedProjectId'] === 'string' && stored['managedProjectId'].length > 0))) {
+    return { version: 3, kind: 'uncertain', request: stored['request'], ...(stored['managedProjectId'] ? { managedProjectId: stored['managedProjectId'] as string } : {}) };
   }
   if (stored['kind'] === 'accepted'
     && typeof stored['requestId'] === 'string' && stored['requestId']

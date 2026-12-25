@@ -1910,6 +1910,110 @@ impl Database {
         }
     }
 
+    #[cfg(unix)]
+    pub async fn accept_managed_project_member_classified<F>(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
+        resolve: F,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
+    where
+        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+    {
+        use crate::workflow::LocalAuthorityResult::{
+            DurableFactEstablished, DurableFactUnclassified,
+        };
+        let (mut tx, custody) =
+            match input_custody::reservation_preflight(&self.pool, |reservations| {
+                input_custody::project_input_conflict(reservations, request_id, capture)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => return DurableFactEstablished(Err(error)),
+            };
+        let decision: DbResult<Option<ProductCreationAcceptOutcome>> = async {
+            if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
+                let owner: Option<(String, String)> = sqlx::query_as(
+                    "SELECT p.project_id, p.git_policy FROM product_creation_projects p JOIN managed_project_members m ON m.request_id = p.request_id WHERE p.request_id = ?1",
+                ).bind(request_id).fetch_optional(&mut *tx).await?;
+                let intent = resolve(ProductCreationResolution::Existing(&job))?;
+                return Ok(Some(if owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == "managed")
+                    && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
+                    && job.intent.matches_retry(&intent)
+                { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
+            }
+            if custody.map_err(DbError::Serialization)? {
+                return Err(DbError::Serialization("Project input is reserved for unpublished creation".into()));
+            }
+            let language: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'default_llm_language'")
+                .fetch_optional(&mut *tx).await?;
+            let intent = resolve(ProductCreationResolution::New {
+                default_llm_language: language.as_deref().map(LlmLanguage::parse_or_default).unwrap_or_default(),
+            })?;
+            normalize_product_creation_intent(&intent)?;
+            if intent.workspace != ProductCreationWorkspace::ManagedWorktree || !matches!(intent.origin, ProductCreationOrigin::UserApi) {
+                return Err(DbError::ProductCreationIntentInvalid("managed checkout required".into()));
+            }
+            let roots = capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?.roots();
+            let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM named_projects WHERE id = ?1 AND archived = 0)")
+                .bind(project_id).fetch_one(&mut *tx).await?;
+            let saved: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM named_project_roots WHERE project_id = ?1 ORDER BY ordinal")
+                .bind(project_id).fetch_all(&mut *tx).await?;
+            if roots.len() != 3 || roots[0].0 != "git_checkout" || roots[1].0 != "git_checkout" || roots[2].0 != "directory" {
+                return Err(DbError::ProductCreationIntentInvalid("managed roots must be two checkouts then a directory".into()));
+            }
+            if !active || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
+                return Err(DbError::Serialization("Project missing, archived, or changed during validation".into()));
+            }
+            let product_id = ProductConversationId::new();
+            if Self::insert_product_creation_job_on(&mut tx, request_id, &product_id, &intent, unix_micros_now()).await? != 1 {
+                return Err(DbError::Serialization("Project request identity conflict".into()));
+            }
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES (?1, ?2, 'managed', ?3)")
+                .bind(request_id).bind(project_id)
+                .bind(i64::try_from(roots.len()).map_err(|_| DbError::Serialization("too many roots".into()))?)
+                .execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO managed_project_members (request_id) VALUES (?1)").bind(request_id).execute(&mut *tx).await?;
+            for (ordinal, (kind, location, resolved, identity, directory_identity)) in roots.iter().enumerate() {
+                let ordinal = i64::try_from(ordinal).map_err(|_| DbError::Serialization("too many roots".into()))?;
+                sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+                    .bind(request_id).bind(ordinal).bind(kind).bind(location).bind(resolved)
+                    .bind(identity.as_ref().map(|i| &i.checkout)).bind(identity.as_ref().map(|i| &i.git_dir))
+                    .bind(identity.as_ref().map(|i| &i.common_dir)).bind(directory_identity).execute(&mut *tx).await?;
+            }
+            Ok(None)
+        }.await;
+        match decision {
+            Ok(None) => {
+                if tx.commit().await.is_err() {
+                    return DurableFactUnclassified;
+                }
+                DurableFactEstablished(
+                    self.get_product_creation_job(request_id)
+                        .await
+                        .and_then(|job| {
+                            job.ok_or_else(|| {
+                                DbError::Serialization("accepted Project job missing".into())
+                            })
+                        })
+                        .map(ProductCreationAcceptOutcome::Accepted),
+                )
+            }
+            other => {
+                if tx.rollback().await.is_err() {
+                    return DurableFactUnclassified;
+                }
+                DurableFactEstablished(other.and_then(|outcome| {
+                    outcome.ok_or_else(|| {
+                        DbError::Serialization("accepted Project branch missing".into())
+                    })
+                }))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn accept_product_creation_authorized<F>(
         &self,
@@ -9788,6 +9892,95 @@ mod product_creation_tests {
             .established()
             .unwrap()
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_member_admission_is_atomic_and_distinct_from_unbound_jobs() {
+        let db = Database::open_in_memory().await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = ["one", "two", "shared"]
+            .iter()
+            .map(|name| temp.path().join(name))
+            .collect();
+        for path in &paths {
+            std::fs::create_dir(path).unwrap();
+        }
+        for path in &paths[..2] {
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["init", "-q"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success());
+        }
+        sqlx::query(
+            "INSERT INTO named_projects (id, name, created_at_us) VALUES ('p', 'Project', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        for (ordinal, path) in paths.iter().enumerate() {
+            sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('p', ?1, ?2, ?3)")
+                .bind(i64::try_from(ordinal).unwrap()).bind(if ordinal < 2 { "git_checkout" } else { "directory" }).bind(path.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        }
+        let project = db.get_project_blueprint("p").await.unwrap().unwrap();
+        let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
+        let intent = intent("p", "inspect");
+        sqlx::query("CREATE TRIGGER reject_managed_marker BEFORE INSERT ON managed_project_members BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(db.pool()).await.unwrap();
+        assert!(db
+            .accept_managed_project_member_classified("failed", "p", Some(&capture), |_| Ok(
+                intent.clone()
+            ))
+            .await
+            .established()
+            .unwrap()
+            .is_err());
+        assert!(db
+            .load_product_creation_job("failed")
+            .await
+            .unwrap()
+            .is_none());
+        sqlx::query("DROP TRIGGER reject_managed_marker")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.accept_managed_project_member_classified("managed", "p", Some(&capture), |_| Ok(
+                intent.clone()
+            ))
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            db.accept_managed_project_member_classified("managed", "p", None, |_| Ok(
+                intent.clone()
+            ))
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Replayed(_)
+        ));
+        assert!(matches!(
+            db.accept_project_member("unbound", "p", &intent, Some(&capture))
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            db.accept_managed_project_member_classified("unbound", "p", None, |_| Ok(
+                intent.clone()
+            ))
+            .await
+            .established()
+            .unwrap()
+            .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
     }
 
     #[tokio::test]

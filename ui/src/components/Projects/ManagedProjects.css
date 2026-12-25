@@ -1,0 +1,9 @@
+.managed-projects { margin-bottom: 1rem; }
+.managed-projects h2 { font-size: 1rem; }
+
+.managed-projects form, .managed-projects label {
+  display: grid;
+  gap: .4rem;
+}
+
+.managed-projects form { margin-top: .5rem; }

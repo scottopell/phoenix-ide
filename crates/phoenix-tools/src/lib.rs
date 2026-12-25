@@ -8,6 +8,8 @@ pub mod bash_check;
 pub mod browser;
 mod external_skill;
 mod keyword_search;
+#[cfg(unix)]
+pub mod managed_project_files;
 pub mod mcp;
 pub mod patch;
 pub mod present_svg;
