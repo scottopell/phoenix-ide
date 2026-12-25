@@ -944,10 +944,6 @@ impl ToolCatalog {
             .map_or(&[], |(_, tools)| tools.as_slice())
     }
 
-    fn current_ordinary(&self) -> Option<&[McpToolDef]> {
-        self.current(self.listing.as_ref())
-    }
-
     fn current_native(&self) -> Option<&[McpToolDef]> {
         self.current(self.native_listing.as_ref())
     }
@@ -1361,11 +1357,11 @@ impl McpServer {
         self.tools.read().unwrap().cached().to_vec()
     }
 
-    fn current_ordinary_tools(&self) -> Option<Vec<McpToolDef>> {
+    fn current_native_tools(&self) -> Option<Vec<McpToolDef>> {
         self.tools
             .read()
             .unwrap()
-            .current_ordinary()
+            .current_native()
             .map(<[_]>::to_vec)
     }
 
@@ -5881,7 +5877,7 @@ impl McpClientManager {
             .verify_native_binding(&binding)
             .await
             .ok()?
-            .current_ordinary_tools()?;
+            .current_native_tools()?;
         tools.retain(|tool| pin.allows_tool(&tool.name));
         Some(tools)
     }
@@ -5967,13 +5963,9 @@ impl McpClientManager {
             }
         })?;
         let server = self.verify_native_binding(binding).await?;
-        let catalog = server.tools.read().unwrap();
-        catalog
-            .current_native()
-            .map(<[McpToolDef]>::to_vec)
-            .ok_or_else(|| {
-                McpOneShotError::NotDispatched("Verified MCP catalog is not current".into())
-            })
+        server.current_native_tools().ok_or_else(|| {
+            McpOneShotError::NotDispatched("Verified MCP catalog is not current".into())
+        })
     }
 
     async fn verify_native_binding(
@@ -10625,6 +10617,145 @@ args = ["\u0000"]
         assert_eq!(server.tools()[0].input_schema, old);
         assert!(server.matches_current_schema("report", &new));
         assert!(!server.matches_current_schema("report", &old));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn shared_ember_inspection_tracks_guarded_catalog_after_invalidation() {
+        const SLOT: &str = "shared-fixture";
+        const ENDPOINT: &str = "https://provider.invalid/mcp";
+
+        async fn assert_inspection(manager: &McpClientManager, expected: Option<&[&str]>) {
+            let statuses = manager.status_with_owner_replacement(false).await;
+            assert_eq!(statuses.len(), 1);
+            assert_eq!(statuses[0].name, SLOT);
+            assert_eq!(statuses[0].tools, expected.unwrap_or_default());
+            assert_eq!(statuses[0].tool_count, expected.unwrap_or_default().len());
+
+            let mut catalogs = manager.cached_tool_catalogs().await;
+            assert_eq!(catalogs.len(), 1);
+            let (name, tools) = catalogs.pop().unwrap();
+            assert_eq!(name, SLOT);
+            assert_eq!(
+                tools.as_ref().map(|tools| tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>()),
+                expected.map(<[_]>::to_vec)
+            );
+        }
+
+        let config = McpServerConfig::Http {
+            url: ENDPOINT.into(),
+            auth: HttpAuth::OAuth(OAuthConfig {
+                share_ember_tools: true,
+                ..OAuthConfig::default()
+            }),
+            headers: HashMap::new(),
+            tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
+        };
+        let list = |names: &[&str]| {
+            let tools: Vec<_> = names
+                .iter()
+                .map(|name| serde_json::json!({"name": name, "inputSchema": {"type": "object"}}))
+                .collect();
+            exchange(Ok(serde_json::json!({"tools": tools})))
+        };
+        let (mut server, requests, _) = fake_server_with_config(
+            vec![
+                list(&["read", "retired"]),
+                list(&["read", "retired"]),
+                list(&["read", "unselected"]),
+            ],
+            config.clone(),
+        );
+        server.name = SLOT.into();
+        server.list_tools().await.unwrap();
+        let sink = notification_sink(
+            SLOT,
+            &server.tools,
+            &server.tools_changed,
+            &server.session_reset,
+        );
+        let bearer = Arc::clone(&server.oauth_bearer);
+        let manager = Arc::new(McpClientManager::new());
+        let store = manager.oauth.store();
+        let grant = store
+            .replace_token(&OAuthTokenWrite {
+                server_name: SLOT.into(),
+                resource: ENDPOINT.into(),
+                access_token: "synthetic".into(),
+                expires_at: oauth::now_unix() + 3600,
+                refresh_token: None,
+                scopes: vec![],
+                refresh_target: Some(McpOAuthRefreshTarget {
+                    issuer: "https://provider.invalid".into(),
+                    token_endpoint: "https://provider.invalid/token".into(),
+                    client_id: "synthetic".into(),
+                }),
+                loopback_registration_id: None,
+                gmail_desktop_binding: None,
+            })
+            .await
+            .unwrap();
+        *bearer.write().unwrap() = Some(OAuthBearer::new("synthetic".into(), grant));
+        manager.set_native_oauth_config_reader(Arc::new(move || {
+            Some(HashMap::from([(SLOT.into(), config.clone())]))
+        }));
+        manager.install_shared_ember_pins(BTreeMap::from([(
+            SLOT.into(),
+            Arc::new(NativeOAuthToolPin {
+                endpoint: ENDPOINT.into(),
+                grant_id: grant,
+                tools: BTreeSet::from(["read".into(), "retired".into()]),
+            }),
+        )]));
+        let handle = SupervisorHandle::connected_from_source(server, true);
+        let epoch = handle.snapshot().epoch;
+        manager
+            .servers
+            .write()
+            .await
+            .insert(SLOT.into(), handle.clone());
+
+        assert_inspection(&manager, None).await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(manager.tool_definitions().await.len(), 2);
+        assert_inspection(&manager, Some(&["read", "retired"])).await;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        sink.on_message(serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/tools/list_changed"
+        }));
+        assert_inspection(&manager, None).await;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let definitions = manager.tool_definitions().await;
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].0, SLOT);
+        assert_eq!(definitions[0].1.name, "read");
+        assert_inspection(&manager, Some(&["read"])).await;
+        for denied in ["unselected", "retired"] {
+            assert!(manager
+                .call_tool(SLOT, denied, serde_json::json!({}))
+                .await
+                .unwrap_err()
+                .contains("EUNAVAIL"));
+        }
+        assert_eq!(requests.lock().unwrap().len(), 3);
+
+        let installed = bearer.write().unwrap().take();
+        assert_inspection(&manager, None).await;
+        assert_eq!(
+            handle.snapshot().epoch,
+            epoch,
+            "inspection must not claim recovery"
+        );
+        *bearer.write().unwrap() = installed;
+        store.delete_grant(SLOT, grant).await.unwrap();
+        assert_inspection(&manager, None).await;
+        assert_eq!(handle.snapshot().epoch, epoch);
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        manager.shutdown().await;
     }
 
     fn http_none_config(url: &str) -> McpServerConfig {
