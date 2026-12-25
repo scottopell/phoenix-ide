@@ -7,6 +7,7 @@ WHERE scope.environment_kind = 'unowned_cwd' AND scope.cwd = prep.destination AN
   AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id) = COALESCE(capture.expected_root_count, 2)
   AND (SELECT min(ordinal) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id) = 0
   AND (SELECT max(ordinal) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id) = COALESCE(capture.expected_root_count, 2) - 1
+  AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id AND r.kind = 'directory') = 1
   AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id AND r.kind = 'directory' AND r.directory_identity IS NOT NULL AND length(trim(r.directory_identity)) > 0) = 1
   AND EXISTS (SELECT 1 FROM product_creation_project_roots r WHERE r.request_id = capture.request_id AND r.kind = 'git_checkout')
   AND NOT EXISTS (SELECT 1 FROM product_creation_project_roots r WHERE r.request_id = capture.request_id AND r.kind NOT IN ('git_checkout', 'directory'))
@@ -14,7 +15,10 @@ WHERE scope.environment_kind = 'unowned_cwd' AND scope.cwd = prep.destination AN
   AND NOT EXISTS (
       SELECT 1 FROM product_creation_project_roots r
       WHERE r.request_id = capture.request_id AND r.kind = 'git_checkout'
-        AND NOT EXISTS (
+        AND ((capture.expected_root_count IS NOT NULL AND (coalesce(length(trim(r.checkout_identity)), 0) = 0
+          OR coalesce(length(trim(r.git_dir_identity)), 0) = 0
+          OR coalesce(length(trim(r.common_dir_identity)), 0) = 0))
+          OR NOT EXISTS (
             SELECT 1 FROM product_creation_project_root_starts st
             JOIN product_creation_resource_reservations q ON q.id = st.reservation_id AND q.request_id = r.request_id AND q.status IN ('present', 'cleanup_required')
             JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id
@@ -23,7 +27,7 @@ WHERE scope.environment_kind = 'unowned_cwd' AND scope.cwd = prep.destination AN
               AND q.resource_identity = prep.destination || '/' || r.ordinal || '-managed'
               AND e.common_identity = r.common_dir_identity
               AND length(trim(e.checkout_identity)) > 0 AND length(trim(e.registration_identity)) > 0
-        )
+        ))
   )
   AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts st LEFT JOIN product_creation_project_roots r ON r.request_id = st.request_id AND r.ordinal = st.ordinal AND r.kind = 'git_checkout' WHERE st.request_id = capture.request_id AND r.ordinal IS NULL)
   AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations q LEFT JOIN product_creation_project_root_starts st ON st.reservation_id = q.id AND st.request_id = q.request_id WHERE q.request_id = capture.request_id AND st.reservation_id IS NULL)
@@ -94,6 +98,7 @@ WHERE scope.environment_kind = 'unowned_cwd' AND scope.cwd = prep.destination AN
   AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id) = COALESCE(capture.expected_root_count, 2)
   AND (SELECT min(ordinal) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id) = 0
   AND (SELECT max(ordinal) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id) = COALESCE(capture.expected_root_count, 2) - 1
+  AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id AND r.kind = 'directory') = 1
   AND (SELECT count(*) FROM product_creation_project_roots r WHERE r.request_id = capture.request_id AND r.kind = 'directory' AND r.directory_identity IS NOT NULL AND length(trim(r.directory_identity)) > 0) = 1
   AND EXISTS (SELECT 1 FROM product_creation_project_roots r WHERE r.request_id = capture.request_id AND r.kind = 'git_checkout')
   AND NOT EXISTS (SELECT 1 FROM product_creation_project_roots r WHERE r.request_id = capture.request_id AND r.kind NOT IN ('git_checkout', 'directory'))
@@ -101,7 +106,10 @@ WHERE scope.environment_kind = 'unowned_cwd' AND scope.cwd = prep.destination AN
   AND NOT EXISTS (
       SELECT 1 FROM product_creation_project_roots r
       WHERE r.request_id = capture.request_id AND r.kind = 'git_checkout'
-        AND NOT EXISTS (
+        AND ((capture.expected_root_count IS NOT NULL AND (coalesce(length(trim(r.checkout_identity)), 0) = 0
+          OR coalesce(length(trim(r.git_dir_identity)), 0) = 0
+          OR coalesce(length(trim(r.common_dir_identity)), 0) = 0))
+          OR NOT EXISTS (
             SELECT 1 FROM product_creation_project_root_starts st
             JOIN product_creation_resource_reservations q ON q.id = st.reservation_id AND q.request_id = r.request_id AND q.status = 'present'
             JOIN product_creation_project_physical_evidence e ON e.reservation_id = q.id
@@ -110,7 +118,7 @@ WHERE scope.environment_kind = 'unowned_cwd' AND scope.cwd = prep.destination AN
               AND q.resource_identity = prep.destination || '/' || r.ordinal || '-managed'
               AND e.common_identity = r.common_dir_identity
               AND length(trim(e.checkout_identity)) > 0 AND length(trim(e.registration_identity)) > 0
-        )
+        ))
   )
   AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts st LEFT JOIN product_creation_project_roots r ON r.request_id = st.request_id AND r.ordinal = st.ordinal AND r.kind = 'git_checkout' WHERE st.request_id = capture.request_id AND r.ordinal IS NULL)
   AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations q LEFT JOIN product_creation_project_root_starts st ON st.reservation_id = q.id AND st.request_id = q.request_id WHERE q.request_id = capture.request_id AND st.reservation_id IS NULL)

@@ -8962,6 +8962,23 @@ mod product_creation_tests {
         assert_eq!(token.as_deref(), Some("disjoint"));
     }
 
+    async fn unbind_multiroot_for_snapshot(connection: &mut sqlx::SqliteConnection) {
+        sqlx::query("UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'multi-job'").execute(&mut *connection).await.unwrap();
+        sqlx::query("UPDATE product_creation_resource_reservations SET generation = (SELECT claim_generation FROM product_creation_jobs WHERE request_id = 'multi-job'), status = 'cleanup_required' WHERE request_id = 'multi-job'").execute(&mut *connection).await.unwrap();
+        let update = "UPDATE work_scopes SET project_mapping_request_id = NULL WHERE project_mapping_request_id = 'multi-job'";
+        assert!(sqlx::query(update).execute(&mut *connection).await.is_err());
+        let definition: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'work_scope_project_mapping_immutable'").fetch_one(&mut *connection).await.unwrap();
+        sqlx::query("DROP TRIGGER work_scope_project_mapping_immutable")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query(update).execute(&mut *connection).await.unwrap();
+        sqlx::query(&definition)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn multiroot_staged_custody_retains_inputs_without_runnable_binding() {
@@ -9017,6 +9034,132 @@ mod product_creation_tests {
         .await
         .unwrap();
         assert_eq!(staged_binding, 1);
+        let valid_custody: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(valid_custody, 1);
+        {
+            let mut tx = db.pool().begin().await.unwrap();
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_ok());
+            tx.rollback().await.unwrap();
+        }
+        {
+            let mut tx = db.pool().begin().await.unwrap();
+            unbind_multiroot_for_snapshot(&mut tx).await;
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_ok());
+            tx.rollback().await.unwrap();
+        }
+        for directory_identity in [None, Some(" ")] {
+            let mut tx = db.pool().begin().await.unwrap();
+            let update = "UPDATE product_creation_project_roots SET kind = 'directory', checkout_identity = NULL, git_dir_identity = NULL, common_dir_identity = NULL, directory_identity = ?1 WHERE request_id = 'multi-job' AND ordinal = 1";
+            assert!(sqlx::query(update)
+                .bind(directory_identity)
+                .execute(&mut *tx)
+                .await
+                .is_err());
+            let triggers = [
+                "project_capture_roots_immutable_update",
+                "project_capture_bound_update",
+                "parent_first_bound_evidence_delete",
+                "project_start_bound_delete",
+                "parent_first_bound_reservation_delete",
+            ];
+            let mut definitions = Vec::new();
+            for trigger in triggers {
+                let definition: String = sqlx::query_scalar(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                )
+                .bind(trigger)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                definitions.push(definition);
+                sqlx::query(&format!("DROP TRIGGER {trigger}"))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("DELETE FROM product_creation_project_physical_evidence WHERE reservation_id = 'multi-1'").execute(&mut *tx).await.unwrap();
+            sqlx::query("DELETE FROM product_creation_project_root_starts WHERE request_id = 'multi-job' AND ordinal = 1").execute(&mut *tx).await.unwrap();
+            sqlx::query("DELETE FROM product_creation_resource_reservations WHERE id = 'multi-1'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(update)
+                .bind(directory_identity)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            for definition in definitions {
+                sqlx::query(&definition).execute(&mut *tx).await.unwrap();
+            }
+            let custody: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+            let binding: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+            assert_eq!((custody, binding), (0, 0));
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_err());
+            unbind_multiroot_for_snapshot(&mut tx).await;
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_err());
+            tx.rollback().await.unwrap();
+        }
+        for column in [
+            "checkout_identity",
+            "git_dir_identity",
+            "common_dir_identity",
+        ] {
+            for value in [None, Some(" ")] {
+                let mut tx = db.pool().begin().await.unwrap();
+                let update = format!("UPDATE product_creation_project_roots SET {column} = ?1 WHERE request_id = 'multi-job' AND ordinal = 0");
+                assert!(sqlx::query(&update)
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await
+                    .is_err());
+                let mut definitions = Vec::new();
+                for trigger in [
+                    "project_capture_roots_immutable_update",
+                    "project_capture_bound_update",
+                ] {
+                    let definition: String = sqlx::query_scalar(
+                        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    )
+                    .bind(trigger)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                    definitions.push(definition);
+                    sqlx::query(&format!("DROP TRIGGER {trigger}"))
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                }
+                sqlx::query(&update)
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                for definition in definitions {
+                    sqlx::query(&definition).execute(&mut *tx).await.unwrap();
+                }
+                let custody: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+                let binding: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+                assert_eq!((custody, binding), (0, 0));
+                assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                    .await
+                    .is_err());
+                tx.rollback().await.unwrap();
+            }
+        }
         for status in ["delivery_failed", "cancelling"] {
             let mut tx = db.pool().begin().await.unwrap();
             if status == "delivery_failed" {
