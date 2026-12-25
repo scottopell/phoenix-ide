@@ -8985,8 +8985,13 @@ mod product_creation_tests {
         )
         .await
         .unwrap();
+        sqlx::query("UPDATE conversations SET archived = 1 WHERE id = 'multi-member'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE product_conversations SET ordinary_lifecycle = 'open' WHERE id = (SELECT product_conversation_id FROM conversations WHERE id = 'multi-member')").execute(db.pool()).await.unwrap();
         sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('multi-project', 'Project', 0);
-            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, published_product_id, published_conversation_id, accepted_at_unix_micros, updated_at_unix_micros, claim_generation) VALUES ('multi-job', (SELECT product_conversation_id FROM conversations WHERE id = 'multi-member'), 'multi-project', '', 'phoenix-native', 'published', (SELECT product_conversation_id FROM conversations WHERE id = 'multi-member'), 'multi-member', 0, 0, 1);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, published_product_id, published_conversation_id, accepted_at_unix_micros, updated_at_unix_micros, claim_generation) VALUES ('multi-job', (SELECT product_conversation_id FROM conversations WHERE id = 'multi-member'), 'multi-project', '', 'phoenix-native', 'delivery_pending', (SELECT product_conversation_id FROM conversations WHERE id = 'multi-member'), 'multi-member', 0, 0, 1);
             INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES ('multi-job', 'multi-project', 'managed', 3);
             UPDATE product_creation_jobs SET project_capture_required = 1 WHERE request_id = 'multi-job';")
             .execute(db.pool()).await.unwrap();
@@ -9005,13 +9010,20 @@ mod product_creation_tests {
                 .bind(&reservation).bind(common).execute(db.pool()).await.unwrap();
         }
         sqlx::query("UPDATE work_scopes SET project_mapping_request_id = 'multi-job' WHERE id = (SELECT work_scope_id FROM conversations WHERE id = 'multi-member')").execute(db.pool()).await.unwrap();
+        let staged_binding: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(staged_binding, 1);
         for status in ["delivery_failed", "cancelling"] {
             let mut tx = db.pool().begin().await.unwrap();
             if status == "delivery_failed" {
                 sqlx::query("UPDATE product_creation_jobs SET status = 'delivery_failed' WHERE request_id = 'multi-job'").execute(&mut *tx).await.unwrap();
             } else {
-                sqlx::query("UPDATE product_creation_jobs SET status = 'cancelling', published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'multi-job'").execute(&mut *tx).await.unwrap();
-                sqlx::query("UPDATE product_creation_resource_reservations SET status = 'cleanup_required' WHERE request_id = 'multi-job'").execute(&mut *tx).await.unwrap();
+                sqlx::query("UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'multi-job'").execute(&mut *tx).await.unwrap();
+                sqlx::query("UPDATE product_creation_resource_reservations SET generation = (SELECT claim_generation FROM product_creation_jobs WHERE request_id = 'multi-job'), status = 'cleanup_required' WHERE request_id = 'multi-job'").execute(&mut *tx).await.unwrap();
             }
             let runnable: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
             assert_eq!(runnable, 0);
