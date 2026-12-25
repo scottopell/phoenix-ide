@@ -111,6 +111,36 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn competing_creations_have_one_winner() {
+        let root = tempfile::tempdir().unwrap();
+        let metadata = std::fs::metadata(root.path()).unwrap();
+        let identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                create(root.path(), &identity, "target", b"first")
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                create(root.path(), &identity, "target", b"second")
+            });
+            barrier.wait();
+            let outcomes = [first.join().unwrap(), second.join().unwrap()];
+            assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|outcome| matches!(outcome, Err(CreateError::Refused(_))))
+                    .count(),
+                1
+            );
+        });
+        let bytes = std::fs::read(root.path().join("target")).unwrap();
+        assert!(bytes == b"first" || bytes == b"second");
+    }
+
+    #[test]
     fn managed_root_read_and_no_clobber_creation() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("managed");
