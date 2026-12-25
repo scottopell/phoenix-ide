@@ -3428,7 +3428,7 @@ pub struct McpClientManager {
     pending_oauth_urls: Arc<RwLock<HashMap<String, String>>>,
     removal_errors: Arc<RwLock<HashMap<String, String>>>,
     native_oauth_config_reader: Arc<std::sync::RwLock<Option<NativeOAuthConfigReader>>>,
-    shared_ember_pins: OnceLock<BTreeMap<String, Arc<NativeOAuthToolPin>>>,
+    shared_ember_pins: Arc<OnceLock<BTreeMap<String, Arc<NativeOAuthToolPin>>>>,
     #[cfg(test)]
     background_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// OAuth lifecycle state: the token/registration store, the local
@@ -3685,7 +3685,7 @@ impl McpClientManager {
             pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
             removal_errors: Arc::default(),
             native_oauth_config_reader: Arc::new(std::sync::RwLock::new(None)),
-            shared_ember_pins: OnceLock::new(),
+            shared_ember_pins: Arc::new(OnceLock::new()),
             #[cfg(test)]
             background_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             oauth: Arc::new(OAuthRuntime::default()),
@@ -5174,6 +5174,7 @@ impl McpClientManager {
         let pending_oauth_urls = Arc::clone(&self.pending_oauth_urls);
         let removal_errors = Arc::clone(&self.removal_errors);
         let native_oauth_config_reader = Arc::clone(&self.native_oauth_config_reader);
+        let shared_ember_pins = Arc::clone(&self.shared_ember_pins);
         let oauth = Arc::clone(&self.oauth);
         #[cfg(test)]
         let background_tasks = Arc::clone(&self.background_tasks);
@@ -5212,6 +5213,7 @@ impl McpClientManager {
                     pending_oauth_urls: pending_oauth_urls.clone(),
                     removal_errors: removal_errors.clone(),
                     native_oauth_config_reader: native_oauth_config_reader.clone(),
+                    shared_ember_pins: shared_ember_pins.clone(),
                     #[cfg(test)]
                     background_tasks: background_tasks.clone(),
                     oauth: oauth.clone(),

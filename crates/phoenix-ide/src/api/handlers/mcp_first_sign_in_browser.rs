@@ -316,10 +316,10 @@ async fn qualify() {
     let config_dir = path.parent().unwrap();
     std::fs::create_dir_all(config_dir).unwrap();
     std::fs::write(&path, config("")).unwrap();
-    let home = state.runtime_env.home();
+    let home = state.runtime_env.home().to_owned();
     let native_reader: phoenix_mcp::NativeOAuthConfigReader = {
         let path = path.clone();
-        let trust = PathTrust::anchored(home, vec![home.metadata().unwrap().uid()]);
+        let trust = PathTrust::anchored(&home, vec![home.metadata().unwrap().uid()]);
         Arc::new(move || {
             let directory = trust.resolve_dir(path.parent()?).ok()?;
             let contents = trust
@@ -496,7 +496,7 @@ async fn qualify() {
             system: None,
             user: Some(config_dir.to_owned()),
         },
-        &PathTrust::anchored(home, vec![home.metadata().unwrap().uid()]),
+        &PathTrust::anchored(&home, vec![home.metadata().unwrap().uid()]),
     );
     let runtime = ExtensionRuntime::for_provisioned_coordinators(&db, snapshot, Default::default())
         .await

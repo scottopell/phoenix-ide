@@ -713,7 +713,7 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
     let current_defs = definitions(&executor).await;
     let read = current_defs
         .iter()
-        .find(|tool| tool.name == "ember-mail__read")
+        .find(|tool| tool.name == full_name)
         .unwrap();
 
     // Replacing the persisted grant invalidates the discovered binding before dispatch.
