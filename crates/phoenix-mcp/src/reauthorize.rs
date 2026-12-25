@@ -97,44 +97,56 @@ where
 }
 
 impl McpClientManager {
-    pub(super) async fn ready_reauthorization_attempt_id(
+    pub(super) async fn ready_reauthorization_status(
         &self,
         name: &str,
         handle: &super::SupervisorHandle,
         epoch: u64,
-    ) -> Option<uuid::Uuid> {
+    ) -> super::ReadyReauthorizationStatus {
+        use super::ReadyReauthorizationStatus::{NoPendingAttempt, Pending, Unavailable};
+
         let (nonce, target) = {
             let pending = self.oauth.pending.lock().unwrap();
-            let flow = pending.get(name)?;
-            (
-                flow.state_nonce.clone(),
-                flow.ready_reauthorization.clone()?,
-            )
+            let Some(flow) = pending.get(name) else {
+                return NoPendingAttempt;
+            };
+            let Some(target) = flow.ready_reauthorization.clone() else {
+                return NoPendingAttempt;
+            };
+            (flow.state_nonce.clone(), target)
         };
-        let id = target.pending_id_on(handle, epoch)?;
+        let Some(id) = target.pending_id_on(handle, epoch) else {
+            return NoPendingAttempt;
+        };
         if target.refresh_target.is_none() {
-            return Some(id);
+            return Pending {
+                ready_reauthorization_attempt_id: id,
+            };
         }
-        match self.ready_attempt_current(name, &nonce, &target).await {
-            Ok(true) => {}
-            Ok(false) => {
-                target.invalidate();
-                let _ = self
-                    .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
-                    .await;
-                return None;
-            }
-            Err(NativeEligibilityStoreUnavailable) => return None,
+        let checked = self.ready_attempt_current(name, &nonce, &target).await;
+        if matches!(checked, Ok(false)) {
+            target.invalidate();
+            let _ = self
+                .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
+                .await;
+            return NoPendingAttempt;
         }
-        self.oauth
+        let current = self
+            .oauth
             .pending
             .lock()
             .unwrap()
             .get(name)
-            .filter(|flow| flow.state_nonce == nonce)?
-            .ready_reauthorization
-            .as_ref()?
-            .pending_id_on(handle, epoch)
+            .filter(|flow| flow.state_nonce == nonce)
+            .and_then(|flow| flow.ready_reauthorization.as_ref())
+            .and_then(|target| target.pending_id_on(handle, epoch));
+        match current {
+            None => NoPendingAttempt,
+            Some(_) if checked.is_err() => Unavailable,
+            Some(id) => Pending {
+                ready_reauthorization_attempt_id: id,
+            },
+        }
     }
 
     pub(super) async fn ready_reauthorization_target(

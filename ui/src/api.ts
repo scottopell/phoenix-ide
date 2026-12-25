@@ -1172,10 +1172,11 @@ export interface McpServerStatus {
   enabled: boolean;
   /** Set while awaiting the user to complete an OAuth flow (state = unauthorized). */
   pending_oauth_url?: string;
-  /** The owner can explicitly replace the ready server's legacy OAuth login. */
+  /** The owner can explicitly replace the ready server's saved OAuth login. */
   can_reauthorize?: boolean;
   replacement_predecessor?: string;
   reauthorization_login_expired?: boolean;
+  ready_reauthorization_status?: 'no_pending_attempt' | 'pending' | 'unavailable';
   ready_reauthorization_attempt_id?: string;
   /** Failure cause when state = failed; cleared on a successful reconnect. */
   last_error?: string;

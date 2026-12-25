@@ -439,6 +439,37 @@ describe('ready MCP reauthorization', () => {
     expect(fetchStub).toHaveBeenCalledOnce();
   });
 
+  it.each(['matches', 'ended', 'changed'] as const)('keeps an unavailable attempt private and revalidates only its slot when status %s', async outcome => {
+    const other = { ...eligible, name: 'other-slot' };
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await startSignIn();
+    expect(await screen.findByRole('link', continueToProvider)).toHaveAttribute('href', url);
+
+    getMcpStatus.mockResolvedValue([
+      { ...healthy, auth: 'oauth', ready_reauthorization_status: 'unavailable' }, other,
+    ]);
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    fireEvent.click(refresh);
+    const check = await screen.findByRole('button', { name: 'Check sign-in status' });
+    expect(screen.getByText(/Check status to recover the link/)).toBeVisible();
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Sign in again to other-slot' })).toBeEnabled();
+
+    const latest: McpServerStatus = outcome === 'ended'
+      ? { ...eligible, ready_reauthorization_status: 'no_pending_attempt' }
+      : { ...pending, ready_reauthorization_status: 'pending', ready_reauthorization_attempt_id: outcome === 'changed' ? 'another-attempt' : attemptId };
+    getMcpStatus.mockResolvedValue([latest, other]);
+    fireEvent.click(check);
+    if (outcome === 'matches') {
+      expect(await screen.findByRole('link', continueToProvider)).toHaveAttribute('href', url);
+    } else {
+      await screen.findByText(outcome === 'ended' ? /Sign-in ended/ : /This tab doesn’t have the sign-in link/);
+      expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    }
+    expect(fetchStub).toHaveBeenCalledOnce();
+  });
+
   it.each([['success', { ...healthy, auth: 'oauth' as const }], ['another tab starts', { ...pending, ready_reauthorization_attempt_id: 'another-attempt' }]])('retires its consent link when %s even if the row stays ready', async (_case, latest) => {
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
     await startSignIn();

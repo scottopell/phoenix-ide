@@ -426,19 +426,63 @@ try {
   assert.equal(start.status(), 200);
   assert.deepEqual(start.request().postDataJSON(), { replace_predecessor: secondReceipt.grantId });
   assert.equal(start.headers()['cache-control'], 'no-store');
+  const prepared = await start.json();
   const ready = await loadStatus();
   assert.equal(ready.state, 'ready');
-  assert.equal(ready.ready_reauthorization_attempt_id, (await start.json()).attempt_id);
+  assert.equal(ready.ready_reauthorization_status, 'pending');
+  assert.equal(ready.ready_reauthorization_attempt_id, prepared.attempt_id);
   assert.equal((await inspectGrant()).grant_id, secondReceipt.grantId);
   assert.equal(await invoke(), 200);
+  const replacementLink = page.getByRole('link', { name: /^Continue to .* for public-catalog/ });
+  await replacementLink.waitFor();
+  assert.equal(await replacementLink.getAttribute('href'), prepared.authorization_url);
+
+  phase = 'store outage hides the ready replacement link in the original tab';
+  const setTokenReadUnavailable = async unavailable => {
+    const response = await context.request.post('/api/test/mcp/token-read-unavailable', {
+      headers: { ...headers, 'content-type': 'application/json' }, data: JSON.stringify(unavailable),
+      timeout: 10000,
+    });
+    assert.equal(response.status(), 204);
+  };
+  await setTokenReadUnavailable(true);
+  const unavailable = await loadStatus();
+  assert.equal(unavailable.state, 'ready');
+  assert.equal(unavailable.ready_reauthorization_status, 'unavailable');
+  assert.equal(unavailable.ready_reauthorization_attempt_id, undefined);
+  assert.equal(unavailable.pending_oauth_url ?? null, null);
+  assert.equal(unavailable.replacement_predecessor, undefined);
+  assert.equal(unavailable.can_reauthorize ?? false, false);
+  const refreshReplacementStatus = page.getByRole('button', { name: 'Refresh status' });
+  await refreshReplacementStatus.click();
+  const checkSignIn = page.getByRole('button', { name: 'Check sign-in status' });
+  await checkSignIn.waitFor();
+  await checkSignIn.click();
+  await page.getByText('Couldn’t check this sign-in. Check status to recover the link.').waitFor();
+  assert.equal(await page.locator('a[href*="/authorize?"]').count(), 0);
+  assert.equal(await replacementLink.count(), 0);
+  assert.equal(await openConfirmation.count(), 0);
+  const refused = await context.request.post(startPath, { headers, data: confirmationBody });
+  assert.equal(refused.status(), 409);
+  assert.ok(!(await refused.text()).includes(prepared.authorization_url));
+
+  phase = 'store recovery revalidates the original link without starting over';
+  await setTokenReadUnavailable(false);
+  await refreshReplacementStatus.click();
+  await replacementLink.waitFor();
+  assert.equal(await replacementLink.getAttribute('href'), prepared.authorization_url);
+  assert.equal((await loadStatus()).ready_reauthorization_attempt_id, prepared.attempt_id);
 
   phase = 'explicit ready replacement yields a new exact receipt, not approval';
-  const replacementLink = page.getByRole('link', { name: /^Continue to .* for public-catalog/ });
   const replacement = await callback('Authorization complete', undefined, replacementLink, true);
   assert.ok(replacement);
   assert.notEqual(replacement.grantId, secondReceipt.grantId);
   assert.deepEqual(await inspectGrant(), { status: 'review_required', grant_id: replacement.grantId });
   assert.equal(await invoke(), 200);
+  await refreshReplacementStatus.click();
+  await page.getByText('Sign-in is no longer pending. Check the provider tab for the result.').waitFor();
+  assert.equal((await loadStatus()).ready_reauthorization_status, 'no_pending_attempt');
+  assert.equal(await page.locator('a[href*="/authorize?"]').count(), 0);
 } catch {
   // Playwright errors can contain full OAuth URLs. Report only a fixed phase name.
   console.error(`MCP first-sign-in journey failed at ${phase}`);

@@ -299,9 +299,8 @@ async fn qualify() {
         db.clone(),
         crate::api::auth::password_fingerprint(OWNER),
     );
-    manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
-        db.clone(),
-    )));
+    let store = Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(db.clone()));
+    manager.set_oauth_store(store.clone());
     manager.set_oauth_redirect_base(base.clone());
     let config = format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{resource}'\n\
         oauth = {{requireSignIn = true, clientId = '{CLIENT}', callbackUrl = '{redirect}', scopes = '{SCOPES}'}}\n");
@@ -365,6 +364,15 @@ async fn qualify() {
                     }
                 }
             }),
+        )
+        .route(
+            "/api/test/mcp/token-read-unavailable",
+            post(
+                move |_: crate::api::auth::OwnerAuthenticated, Json(unavailable): Json<bool>| {
+                    store.set_unavailable_token_read_slot(unavailable.then_some(SLOT));
+                    std::future::ready(StatusCode::NO_CONTENT)
+                },
+            ),
         )
         .nest_service(
             "/assets",

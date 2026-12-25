@@ -870,7 +870,11 @@ slot has a pending attempt, differ from the OAuth state, and authorize no action
 For a refresh-bound attempt, status SHALL revalidate the exact attempt against
 its source, slot, and saved predecessor, and discard that attempt if no longer
 current. Claiming the callback alone SHALL NOT hide the pending attempt.
-Status SHALL NOT expose the consent URL or the legacy grant ID.
+If the saved predecessor cannot be checked because the store is temporarily
+unavailable, status SHALL report `ready_reauthorization_status: "unavailable"`
+for that slot without exposing an attempt ID, offering another start, or
+discarding the pending attempt on that basis. Other slots SHALL retain their
+own status. Status SHALL NOT expose the consent URL or the legacy grant ID.
 `native_oauth_grant_unavailable` SHALL NOT itself be treated as eligibility.
 
 Only a credential-verified direct local owner SHALL see the eligible bound
@@ -925,9 +929,12 @@ The callback SHALL use the fixed diagnostics in REQ-MCP-011, distinguishing a
 failed private handshake from a saved replacement whose connection is not ready.
 
 Before offering the consent link, Settings SHALL confirm its exact attempt ID
-with status requested after the start response. It SHALL stop offering the link
-if later status no longer reports that ID. A ready loopback attempt SHALL use
-the existing listener acceptance and completion grace in REQ-MCP-020.
+with status requested after the start response. If revalidation is unavailable,
+Settings SHALL keep the link in the original page's private memory but not offer
+or open it, or offer a new start for that slot. It SHALL offer the link again
+only after status confirms the same attempt, and SHALL discard it on expiry or
+when fresh status confirms the attempt ended or changed. A ready loopback attempt
+SHALL use the existing listener acceptance and completion grace in REQ-MCP-020.
 
 Settings SHALL show the sign-in step separately from connection health. If
 status confirms a pending attempt but this page lacks its link, Settings SHALL

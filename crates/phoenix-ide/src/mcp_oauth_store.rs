@@ -22,6 +22,8 @@ type RotationSavedGate = (
 
 pub struct DbOAuthStore {
     db: Database,
+    #[cfg(all(test, unix))]
+    unavailable_token_read_slot: std::sync::Mutex<Option<String>>,
     #[cfg(all(test, target_os = "linux"))]
     broker_save_gate: std::sync::Mutex<Option<RotationSavedGate>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -34,6 +36,8 @@ impl DbOAuthStore {
     pub fn new(db: Database) -> Self {
         Self {
             db,
+            #[cfg(all(test, unix))]
+            unavailable_token_read_slot: std::sync::Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             broker_save_gate: std::sync::Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
@@ -41,6 +45,11 @@ impl DbOAuthStore {
             #[cfg(all(test, target_os = "linux"))]
             broker_proof_gate: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_unavailable_token_read_slot(&self, slot: Option<&str>) {
+        *self.unavailable_token_read_slot.lock().unwrap() = slot.map(str::to_owned);
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -193,6 +202,10 @@ impl OAuthStore for DbOAuthStore {
     }
 
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String> {
+        #[cfg(all(test, unix))]
+        if self.unavailable_token_read_slot.lock().unwrap().as_deref() == Some(server_name) {
+            return Err("synthetic OAuth token read unavailable".into());
+        }
         let row = self
             .db
             .get_mcp_oauth_token(server_name)

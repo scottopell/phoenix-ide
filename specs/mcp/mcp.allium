@@ -934,9 +934,12 @@ rule StartReadyReauthorization {
         -- slot, Settings warns about replacing the ordinary login, unverified
         -- account identity, provider revocation and nontransfer of approvals.
         -- Settings confirms the receipt with a status read started after the
-        -- start response and discards the link when fresh status no longer
-        -- matches. A pending receipt without a link gives wait/original-tab
-        -- guidance; checking status never starts another attempt.
+        -- start response and discards the link on expiry or confirmed mismatch.
+        -- If the saved predecessor cannot be revalidated, keep the attempt and
+        -- the original page's private link, without exposing the link or
+        -- allowing another start. Only matching revalidation offers it again.
+        -- A pending receipt without a link gives wait/original-tab guidance;
+        -- checking status never starts another attempt.
         -- Request the explicit saved scope set without provider defaults or
         -- challenge scopes. Refuse to publish a consent link if a query key on
         -- the endpoint already decodes to scope (ASCII case-insensitive).

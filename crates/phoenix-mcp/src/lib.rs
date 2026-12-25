@@ -520,6 +520,16 @@ pub enum McpAuthKind {
     Oauth,
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(tag = "ready_reauthorization_status", rename_all = "snake_case")]
+pub enum ReadyReauthorizationStatus {
+    NoPendingAttempt,
+    Pending {
+        ready_reauthorization_attempt_id: uuid::Uuid,
+    },
+    Unavailable,
+}
+
 /// Status of one MCP server (for API responses, REQ-MCP-013, REQ-MCP-018).
 /// A failed server is retained here with its error rather than vanishing, so a
 /// misconfiguration is distinguishable from a server merely awaiting auth.
@@ -538,8 +548,8 @@ pub struct McpServerStatus {
     pub replacement_predecessor: Option<McpOAuthGrantId>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reauthorization_login_expired: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ready_reauthorization_attempt_id: Option<uuid::Uuid>,
+    #[serde(flatten)]
+    pub ready_reauthorization: ReadyReauthorizationStatus,
     /// Set while the server is waiting for the user to complete an OAuth flow.
     pub pending_oauth_url: Option<String>,
     /// Latest failed attempt or actionable failure; cleared on readiness.
@@ -5502,18 +5512,21 @@ impl McpClientManager {
                 }
                 SupervisorState::Removed => continue,
             };
-            let ready_reauthorization_attempt_id = if state == McpConnState::Ready {
-                self.ready_reauthorization_attempt_id(&name, &handle, snapshot.epoch)
+            let ready_reauthorization = if state == McpConnState::Ready {
+                self.ready_reauthorization_status(&name, &handle, snapshot.epoch)
                     .await
+            } else {
+                ReadyReauthorizationStatus::NoPendingAttempt
+            };
+            let repair = if state == McpConnState::Ready
+                && matches!(
+                    ready_reauthorization,
+                    ReadyReauthorizationStatus::NoPendingAttempt
+                ) {
+                self.ready_reauthorization_target(&name, direct_owner).await
             } else {
                 None
             };
-            let repair =
-                if state == McpConnState::Ready && ready_reauthorization_attempt_id.is_none() {
-                    self.ready_reauthorization_target(&name, direct_owner).await
-                } else {
-                    None
-                };
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 state,
@@ -5531,7 +5544,7 @@ impl McpClientManager {
                     .as_ref()
                     .and_then(reauthorize::ReadyReauthorization::replacement_predecessor),
                 reauthorization_login_expired: repair.is_some_and(|attempt| attempt.login_expired),
-                ready_reauthorization_attempt_id,
+                ready_reauthorization,
                 pending_oauth_url: pending_url,
                 last_error,
                 next_retry_at: snapshot.next_retry_at,
@@ -5552,7 +5565,7 @@ impl McpClientManager {
                 can_reauthorize: false,
                 replacement_predecessor: None,
                 reauthorization_login_expired: false,
-                ready_reauthorization_attempt_id: None,
+                ready_reauthorization: ReadyReauthorizationStatus::NoPendingAttempt,
                 pending_oauth_url: None,
                 last_error: Some(error.clone()),
                 next_retry_at: None,

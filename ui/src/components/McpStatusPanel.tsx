@@ -83,7 +83,7 @@ type Reauthorization =
 
 type SignInStatus =
   | { kind: 'current'; canStart: boolean; loginExpired: boolean; predecessor: string | undefined; attemptId: string | undefined; requestedAt: number }
-  | { kind: 'checking' | 'stale'; attemptId: string | undefined };
+  | { kind: 'checking' | 'stale'; needsCheck: boolean };
 
 function McpReauthorization({ name, status, refreshStatus, showError }: {
   name: string;
@@ -229,7 +229,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   } else if (current?.attemptId !== undefined) {
     message = 'Sign-in is pending. This tab doesn’t have the sign-in link. Finish in the original tab, or wait for this request to expire (about 25 minutes).';
     action = 'check';
-  } else if (status.attemptId !== undefined && status.kind !== 'current') {
+  } else if (status.kind !== 'current' && status.needsCheck) {
     message = status.kind === 'checking' ? 'Checking sign-in status…' : 'Couldn’t check this sign-in. Check status again.';
     action = status.kind === 'stale' ? 'check' : undefined;
   } else if (state.kind === 'failed') {
@@ -507,8 +507,10 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
               {management && !readOnly && server.enabled && server.state === 'ready' && (
                 <McpReauthorization name={server.name} refreshStatus={checkReauthorization} showError={showError}
                   status={!reloading && status.kind === 'current'
-                    ? { kind: 'current', canStart: server.can_reauthorize === true, loginExpired: server.reauthorization_login_expired === true, predecessor: server.replacement_predecessor, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
-                    : { kind: status.kind === 'stale' ? 'stale' : 'checking', attemptId: server.ready_reauthorization_attempt_id }} />
+                    ? server.ready_reauthorization_status === 'unavailable'
+                      ? { kind: 'stale', needsCheck: true }
+                      : { kind: 'current', canStart: server.can_reauthorize === true, loginExpired: server.reauthorization_login_expired === true, predecessor: server.replacement_predecessor, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
+                    : { kind: status.kind === 'stale' ? 'stale' : 'checking', needsCheck: server.ready_reauthorization_attempt_id !== undefined || server.ready_reauthorization_status === 'unavailable' }} />
               )}
               {expandedServers.has(server.name) && (
                 server.state === 'failed' || server.state === 'connecting' || server.state === 'recovering' ? (
