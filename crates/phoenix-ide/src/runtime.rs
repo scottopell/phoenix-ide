@@ -516,6 +516,7 @@ pub(crate) struct PrivateProjectFixtureAuthority {
     fixture_root_path: std::path::PathBuf,
     managed_root: std::path::PathBuf,
     managed_identity: Arc<crate::project_root_observation::CheckoutIdentity>,
+    permitted_leaf: String,
 }
 
 #[cfg(all(test, unix))]
@@ -525,6 +526,7 @@ impl PrivateProjectFixtureAuthority {
         safe_to_remove: Arc<std::sync::atomic::AtomicBool>,
         managed_root: &std::path::Path,
         managed_identity: crate::project_root_observation::CheckoutIdentity,
+        permitted_leaf: &std::path::Path,
     ) -> Result<Self, String> {
         let fixture_root = PrivateProjectFixtureRoot {
             dir: Some(fixture_root),
@@ -541,12 +543,54 @@ impl PrivateProjectFixtureAuthority {
         if observed != managed_identity {
             return Err("fixture identity does not match its managed checkout".into());
         }
+        let components = permitted_leaf.components().collect::<Vec<_>>();
+        let [std::path::Component::Normal(leaf)] = components.as_slice() else {
+            return Err("fixture leaf must be one ordinary filename".into());
+        };
+        let permitted_leaf = leaf
+            .to_str()
+            .ok_or("fixture leaf must be UTF-8")?
+            .to_owned();
+        if permitted_leaf.eq_ignore_ascii_case(".git") {
+            return Err("Git metadata is not a fixture leaf".into());
+        }
         Ok(Self {
             _fixture_root: Arc::new(fixture_root),
             fixture_root_path,
             managed_root,
             managed_identity: Arc::new(managed_identity),
+            permitted_leaf,
         })
+    }
+
+    async fn resolve(
+        &self,
+        db: &phoenix_db::Database,
+        request: &str,
+        workspace: &str,
+    ) -> Result<(i64, String), String> {
+        let plan = db
+            .managed_project_plan(request)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut matches = plan.roots().iter().filter_map(|root| match root {
+            phoenix_db::ManagedProjectRoot::Checkout { ordinal, .. }
+                if self.authorizes(&std::path::Path::new(workspace).join(root.exposure())) =>
+            {
+                Some((
+                    *ordinal,
+                    format!("{}/{}", root.exposure(), self.permitted_leaf),
+                ))
+            }
+            _ => None,
+        });
+        let result = matches
+            .next()
+            .ok_or("fixture checkout is not in the verified Project plan")?;
+        if matches.next().is_some() {
+            return Err("fixture checkout mapping is ambiguous".into());
+        }
+        Ok(result)
     }
 
     fn authorizes(&self, managed_root: &std::path::Path) -> bool {
@@ -6471,10 +6515,9 @@ impl RuntimeManager {
             .verify_published_managed_project_workspace(request_id)
             .await
             .map_err(|error| error.to_string())?;
-        let managed_root = std::path::Path::new(&verified_workspace).join("0-managed");
-        if !fixture_authority.authorizes(&managed_root) {
-            return Err("fixture authority does not match the verified managed checkout".into());
-        }
+        fixture_authority
+            .resolve(&self.db, request_id, &verified_workspace)
+            .await?;
         if self
             .db
             .has_steering_entries(conversation_id)
@@ -6766,12 +6809,10 @@ impl RuntimeManager {
                     .verify_published_managed_project_workspace(&registration.request_id)
                     .await
                     .map_err(|error| error.to_string())?;
-                let managed_root = std::path::Path::new(&verified_workspace).join("0-managed");
-                if !registration.fixture_authority.authorizes(&managed_root) {
-                    return Err(
-                        "fixture authority no longer matches the verified managed checkout".into(),
-                    );
-                }
+                registration
+                    .fixture_authority
+                    .resolve(&self.db, &registration.request_id, &verified_workspace)
+                    .await?;
             }
             self.require_private_followup_turn(
                 conversation_id,

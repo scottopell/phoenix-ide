@@ -144,7 +144,12 @@ impl phoenix_llm::LlmService for PrivateBrowserLlm {
 #[cfg(unix)]
 const EDIT_TEXT: &str = "Edit the managed Project fixture file.";
 #[cfg(unix)]
+const WRONG_ORDINAL_TEXT: &str =
+    "Try to edit the first checkout while authorized for the second checkout.";
+#[cfg(unix)]
 const EDIT_TOOL_ID: &str = "project-qualification-managed-edit";
+#[cfg(unix)]
+const WRONG_ORDINAL_TOOL_ID: &str = "project-qualification-wrong-ordinal-edit";
 
 #[cfg(unix)]
 #[derive(Clone, Copy)]
@@ -198,7 +203,37 @@ struct ProjectEditLlm(
     std::sync::atomic::AtomicUsize,
     FixtureEdit,
     std::sync::OnceLock<(std::sync::Weak<crate::runtime::RuntimeManager>, String)>,
+    Option<String>,
 );
+
+#[cfg(unix)]
+fn assert_current_patch_result(
+    current_turn: &[phoenix_core::domain::llm_types::LlmMessage],
+    invocation_id: &str,
+    expect_error: bool,
+) {
+    use phoenix_core::domain::llm_types::ContentBlock;
+    let blocks = || current_turn.iter().flat_map(|message| &message.content);
+    let patch_attempts: Vec<_> = blocks()
+        .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+        .collect();
+    assert!(
+        matches!(patch_attempts.as_slice(), [ContentBlock::ToolUse { id, name, .. }] if id == invocation_id && name == "patch"),
+        "expected one current patch attempt: {patch_attempts:?}"
+    );
+    let results: Vec<_> = blocks()
+        .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+        .collect();
+    assert_eq!(
+        results.len(),
+        1,
+        "expected only the current patch result: {results:?}"
+    );
+    assert!(
+        matches!(results.as_slice(), [ContentBlock::ToolResult { tool_use_id, is_error, .. }] if tool_use_id == invocation_id && *is_error == expect_error),
+        "current patch result did not match invocation and expected outcome: {results:?}"
+    );
+}
 
 #[cfg(unix)]
 #[async_trait::async_trait]
@@ -207,13 +242,30 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
         &self,
         request: &phoenix_llm::LlmRequest,
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
-        use phoenix_core::domain::llm_types::{ContentBlock, Usage};
+        use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage};
         use std::sync::atomic::Ordering;
+        let turn_start = request.messages.iter().rposition(|message| {
+            message.role == MessageRole::User && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()))
+        }).expect("fixture request has no user text");
+        let current_turn = &request.messages[turn_start..];
+        let current_user_text = current_turn[0]
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+                _ => None,
+            });
+        assert!(
+            matches!(current_user_text, Some(text) if text == self.1.text() || text == WRONG_ORDINAL_TEXT)
+        );
+        let wrong_ordinal_attempt = current_user_text == Some(WRONG_ORDINAL_TEXT);
+        let invocation_id = if wrong_ordinal_attempt {
+            WRONG_ORDINAL_TOOL_ID
+        } else {
+            self.1.tool_id()
+        };
         assert!(request.messages.iter().any(|message| {
-            message
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::Text { text } if text == self.1.text()))
+            message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == self.1.text() || text == WRONG_ORDINAL_TEXT))
         }));
         if let Some((manager, conversation_id)) = self.2.get() {
             let manager = manager.upgrade().expect("private runtime manager");
@@ -241,28 +293,30 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
         let (content, end_turn) = match round % 2 {
             0 => (
                 vec![ContentBlock::ToolUse {
-                    id: self.1.tool_id().into(),
+                    id: invocation_id.into(),
                     name: "patch".into(),
-                    input: json!({"path":self.1.path(), "patches":[{"operation":"replace", "oldText":self.1.before(), "newText":self.1.after()}]}),
+                    input: json!({"path":if wrong_ordinal_attempt { "0-managed/keep" } else { self.3.as_deref().unwrap_or_else(|| self.1.path()) }, "patches":[{"operation":"replace", "oldText":self.1.before(), "newText":self.1.after()}]}),
                 }],
                 false,
             ),
             1 => {
-                let results: Vec<_> = request
-                    .messages
-                    .iter()
-                    .flat_map(|message| &message.content)
-                    .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
-                    .collect();
-                assert!(results.iter().any(
-                    |block| matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == self.1.tool_id())
-                ), "provider did not receive the successful patch result: {results:?}");
-                (
-                    vec![ContentBlock::Text {
-                        text: self.1.reply().into(),
-                    }],
-                    true,
-                )
+                assert_current_patch_result(current_turn, invocation_id, wrong_ordinal_attempt);
+                if wrong_ordinal_attempt {
+                    (
+                        vec![ContentBlock::Text {
+                            text: "The wrong-ordinal edit was refused; no fallback was attempted."
+                                .into(),
+                        }],
+                        true,
+                    )
+                } else {
+                    (
+                        vec![ContentBlock::Text {
+                            text: self.1.reply().into(),
+                        }],
+                        true,
+                    )
+                }
             }
             _ => panic!("unexpected Project edit provider round"),
         };
@@ -1758,6 +1812,7 @@ async fn edit_published_member_owned(
         std::sync::atomic::AtomicUsize::new(0),
         edit,
         std::sync::OnceLock::new(),
+        None,
     ));
     let isolated = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         state.db.clone(),
@@ -7153,7 +7208,33 @@ async fn product_cleanup_and_parent_first_custody_exclude_overlaps() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
+    Box::pin(run_existing_worker_managed_shared(false)).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn existing_worker_multiroot_managed_shared_cold_followup() {
+    Box::pin(run_existing_worker_managed_shared(true)).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn existing_worker_qualification_shared_process() {
+    let ((), ()) = tokio::join!(
+        Box::pin(run_existing_worker_managed_shared(false)),
+        Box::pin(run_existing_worker_managed_shared(true)),
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static PRIVATE_WORKER_QUALIFICATION_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_lines)]
+async fn run_existing_worker_managed_shared(multi: bool) {
     use std::os::unix::fs::DirBuilderExt;
+    let _qualification_guard = PRIVATE_WORKER_QUALIFICATION_LOCK.lock().await;
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
         safe_to_remove: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -7854,9 +7935,83 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         "foreign"
     );
 
+    let second_source = root.join("second-source");
+    let main_project = if multi {
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q", "-b", "main"])
+            .arg(&second_source)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(second_source.join("keep"), "git-content").unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["add", "keep"])
+            .current_dir(&second_source)
+            .status()
+            .unwrap()
+            .success());
+        assert!(phoenix_core::git::test_command(&[])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "initial"
+            ])
+            .current_dir(&second_source)
+            .status()
+            .unwrap()
+            .success());
+        let second_sibling = root.join("second-sibling-checkout");
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["worktree", "add", "--detach"])
+            .arg(&second_sibling)
+            .arg("HEAD")
+            .current_dir(&second_source)
+            .status()
+            .unwrap()
+            .success());
+        let second_project = uuid::Uuid::new_v4().to_string();
+        db.insert_project_blueprint(
+            &second_project,
+            "multi managed shared",
+            &[
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::GitCheckout,
+                    location: source.to_str().unwrap().into(),
+                },
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::GitCheckout,
+                    location: second_source.to_str().unwrap().into(),
+                },
+                ProjectBlueprintRoot {
+                    kind: ProjectRootKind::Directory,
+                    location: shared.to_str().unwrap().into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        second_project
+    } else {
+        project.clone()
+    };
+    let sibling = if multi {
+        root.join("second-sibling-checkout")
+    } else {
+        sibling
+    };
+    let second_index_before = if multi {
+        Some(std::fs::read(second_source.join(".git/index")).unwrap())
+    } else {
+        None
+    };
     let (status, _) = accept_member(
         State(state.clone()),
-        Path(project.clone()),
+        Path(main_project.clone()),
         Json(MemberInput {
             request_id: request.clone(),
             workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
@@ -7898,9 +8053,32 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .get_product_creation_resource_reservations(&request)
         .await
         .unwrap();
-    assert_eq!(reservations.len(), 1);
-    assert_eq!(reservations[0].status, "present");
-    let checkout = std::path::PathBuf::from(&reservations[0].resource_identity);
+    assert_eq!(reservations.len(), if multi { 2 } else { 1 });
+    if multi {
+        let first_id = format!("{request}:project-root:0");
+        let second_id = format!("{request}:project-root:1");
+        assert_eq!(
+            reservations
+                .iter()
+                .find(|r| r.id == first_id)
+                .unwrap()
+                .status,
+            "present"
+        );
+        assert_eq!(
+            reservations
+                .iter()
+                .find(|r| r.id == second_id)
+                .unwrap()
+                .status,
+            "reserved"
+        );
+        assert!(reservations
+            .iter()
+            .all(|r| r.generation == first.claim_generation));
+    }
+    let first_reservation = reservations.iter().find(|r| r.status == "present").unwrap();
+    let checkout = std::path::PathBuf::from(&first_reservation.resource_identity);
     let workspace = checkout.parent().unwrap();
     assert_eq!(workspace.parent().unwrap(), root.join("Developer/Phoenix"));
     assert_eq!(checkout.file_name().unwrap(), "0-managed");
@@ -7911,7 +8089,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::fs::canonicalize(&checkout).unwrap(),
         std::fs::canonicalize(&source).unwrap()
     );
-    assert!(reservations[0].ownership_token.is_some());
+    assert!(first_reservation.ownership_token.is_some());
     assert!(!phoenix_core::git::test_command(&[])
         .args(["symbolic-ref", "-q", "HEAD"])
         .current_dir(&checkout)
@@ -7924,7 +8102,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .status()
         .unwrap()
         .success());
-    let changed = sqlx::query(
+    let changed = phoenix_db::list_write::query(
         "UPDATE product_creation_jobs SET provisioning_stage = 'finalize_attachments', claim_lease_until_unix_micros = 1 WHERE request_id = ?1 AND status = 'claimed'",
     )
     .bind(&request)
@@ -7966,6 +8144,34 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .status()
         .unwrap()
         .success());
+    if multi {
+        let provisioning_generation: i64 = sqlx::query_scalar(
+            "SELECT generation FROM project_parent_first_preparations WHERE request_id = ?1",
+        )
+        .bind(&request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(provisioning_generation > first.claim_generation);
+        assert!(job.claim_generation > provisioning_generation);
+        let reservations: Vec<(String, i64, String)> = sqlx::query_as("SELECT id, generation, status FROM product_creation_resource_reservations WHERE request_id = ?1 ORDER BY id")
+            .bind(&request).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            reservations,
+            vec![
+                (
+                    format!("{request}:project-root:0"),
+                    provisioning_generation,
+                    "present".into()
+                ),
+                (
+                    format!("{request}:project-root:1"),
+                    provisioning_generation,
+                    "present".into()
+                ),
+            ]
+        );
+    }
     assert!(job.claim_generation > first.claim_generation);
     let id = job.published_conversation_id.unwrap();
     let conversation = db.get_conversation(&id).await.unwrap();
@@ -7975,18 +8181,37 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         workspace.file_name().unwrap(),
         conversation.product_conversation_id.as_str()
     );
-    let shared_exposure = workspace.join("1-shared");
+    let plan = db.managed_project_plan(&request).await.unwrap();
+    let target_root = plan
+        .roots()
+        .iter()
+        .find(|r| match r {
+            phoenix_db::ManagedProjectRoot::Checkout {
+                source: captured, ..
+            } => captured == if multi { &second_source } else { &source },
+            phoenix_db::ManagedProjectRoot::Shared { .. } => false,
+        })
+        .expect("captured target checkout identity");
+    let first_checkout = checkout.clone();
+    let checkout = workspace.join(target_root.exposure());
+    let target_leaf = std::path::Path::new("keep");
+    let target_path = format!("{}/{}", target_root.exposure(), target_leaf.display());
+    let shared_exposure = workspace.join(plan.shared().exposure());
     assert!(std::fs::symlink_metadata(&shared_exposure)
         .unwrap()
         .file_type()
         .is_symlink());
     assert_eq!(std::fs::read_link(&shared_exposure).unwrap(), shared);
     assert_eq!(
-        std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join("0-managed")).unwrap(),
+        std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join(target_root.exposure()))
+            .unwrap(),
         checkout
     );
     assert_eq!(
-        std::fs::canonicalize(std::path::Path::new(&conversation.cwd).join("1-shared")).unwrap(),
+        std::fs::canonicalize(
+            std::path::Path::new(&conversation.cwd).join(plan.shared().exposure())
+        )
+        .unwrap(),
         shared
     );
     phoenix_time::timer::timeout(std::time::Duration::from_secs(120), wake_rx)
@@ -8114,6 +8339,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::sync::atomic::AtomicUsize::new(0),
         FixtureEdit::Managed,
         std::sync::OnceLock::new(),
+        Some(target_path.clone()),
     ));
     let mut followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),
@@ -8152,6 +8378,16 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             ..
         }
     ));
+    let source_index_before = std::fs::read(source.join(".git/index")).unwrap();
+    let sibling_git_index = phoenix_core::git::test_command(&[])
+        .args(["rev-parse", "--git-path", "index"])
+        .current_dir(&sibling)
+        .output()
+        .unwrap();
+    assert!(sibling_git_index.status.success());
+    let sibling_index_path =
+        std::path::PathBuf::from(String::from_utf8(sibling_git_index.stdout).unwrap().trim());
+    let sibling_index_before = std::fs::read(&sibling_index_path).unwrap();
     let fixture_managed_root = std::fs::canonicalize(&checkout).unwrap();
     let fixture_managed_identity =
         crate::project_root_observation::checkout_identity(&fixture_managed_root).unwrap();
@@ -8164,8 +8400,117 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         temp.safe_to_remove.clone(),
         &fixture_managed_root,
         fixture_managed_identity,
+        target_leaf,
     )
     .unwrap();
+    if multi {
+        let trigger_names = [
+            "project_capture_roots_immutable_update",
+            "project_capture_bound_update",
+        ];
+        let mut trigger_sql = Vec::new();
+        for name in trigger_names {
+            let definition: String = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1",
+            )
+            .bind(name)
+            .fetch_one(reopened_db.pool())
+            .await
+            .unwrap();
+            trigger_sql.push(definition);
+        }
+        let original_path: String = sqlx::query_scalar("SELECT resolved_path FROM product_creation_project_roots WHERE request_id = ?1 AND ordinal = ?2")
+            .bind(&request).bind(target_root.ordinal()).fetch_one(reopened_db.pool()).await.unwrap();
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+            .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(reopened_db.pool()).await.is_err(), "published capture must be immutable before fault injection");
+        for (drop_sql, expected_error) in [
+            (
+                "DROP TRIGGER project_capture_roots_immutable_update",
+                "published project capture is immutable",
+            ),
+            (
+                "DROP TRIGGER project_capture_bound_update",
+                "Project capture root is immutable",
+            ),
+        ] {
+            let mut tx = reopened_db.pool().begin().await.unwrap();
+            sqlx::query(drop_sql).execute(&mut *tx).await.unwrap();
+            let error = sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+                .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(&mut *tx).await.unwrap_err();
+            assert!(
+                error.to_string().contains(expected_error),
+                "unexpected guard failure: {error}"
+            );
+            tx.rollback().await.unwrap();
+        }
+        {
+            let mut tx = reopened_db.pool().begin().await.unwrap();
+            for drop_sql in [
+                "DROP TRIGGER project_capture_roots_immutable_update",
+                "DROP TRIGGER project_capture_bound_update",
+            ] {
+                sqlx::query(drop_sql).execute(&mut *tx).await.unwrap();
+            }
+            sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+            .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(&mut *tx).await.unwrap();
+            let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM valid_project_workspace_bindings WHERE request_id = ?1)",
+        )
+        .bind(&request)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+            assert!(!valid, "substituted captured mapping must fail closed");
+            tx.rollback().await.unwrap();
+        }
+        let mut tx = reopened_db.pool().begin().await.unwrap();
+        for drop_sql in [
+            "DROP TRIGGER project_capture_roots_immutable_update",
+            "DROP TRIGGER project_capture_bound_update",
+        ] {
+            sqlx::query(drop_sql).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+            .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(reopened_db.pool()).await.unwrap();
+        assert!(followup_service
+            .send_private_project_followup(followup.clone(), &request, &fixture_authority)
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(first_checkout.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        let mut tx = reopened_db.pool().begin().await.unwrap();
+        sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+            .bind(&original_path).bind(&request).bind(target_root.ordinal()).execute(&mut *tx).await.unwrap();
+        for definition in &trigger_sql {
+            sqlx::query(sqlx::AssertSqlSafe(definition.as_str()))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let restored_path: String = sqlx::query_scalar("SELECT resolved_path FROM product_creation_project_roots WHERE request_id = ?1 AND ordinal = ?2")
+            .bind(&request).bind(target_root.ordinal()).fetch_one(reopened_db.pool()).await.unwrap();
+        assert_eq!(restored_path, original_path);
+        for (name, definition) in trigger_names.into_iter().zip(&trigger_sql) {
+            let restored: String = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1",
+            )
+            .bind(name)
+            .fetch_one(reopened_db.pool())
+            .await
+            .unwrap();
+            assert_eq!(&restored, definition);
+        }
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET resolved_path = ?1 WHERE request_id = ?2 AND ordinal = ?3")
+            .bind(source.to_str().unwrap()).bind(&request).bind(target_root.ordinal()).execute(reopened_db.pool()).await.is_err(), "restored guards must refuse substitution");
+    }
     assert!(followup_service
         .send_private_project_followup(
             followup.clone(),
@@ -8174,7 +8519,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         )
         .await
         .is_err());
-    sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
+    phoenix_db::list_write::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
         .bind(&id)
         .execute(reopened_db.pool())
         .await
@@ -8183,7 +8528,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .send_private_project_followup(followup.clone(), &request, &fixture_authority)
         .await
         .is_err());
-    sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
+    phoenix_db::list_write::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
         .bind(&id)
         .execute(reopened_db.pool())
         .await
@@ -8299,6 +8644,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::sync::atomic::AtomicUsize::new(0),
         FixtureEdit::Managed,
         std::sync::OnceLock::new(),
+        Some(target_path.clone()),
     ));
     followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),
@@ -8317,7 +8663,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         .start_direct_turn_worker()
         .await
         .unwrap();
-    let followup_service = crate::send_chat_service::SendChatApplicationService::new(
+    let mut followup_service = crate::send_chat_service::SendChatApplicationService::new(
         reopened_db.clone(),
         followup_state.runtime.clone(),
     );
@@ -8378,6 +8724,124 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     .unwrap();
     assert_eq!(failed_count, 1);
 
+    if multi {
+        let wrong_ordinal_path = first_checkout.join(target_leaf);
+        let first_checkout_before = std::fs::read(&wrong_ordinal_path).unwrap();
+        let mut wrong_ordinal = followup.clone();
+        wrong_ordinal.message_id = uuid::Uuid::new_v4().to_string();
+        wrong_ordinal.text = WRONG_ORDINAL_TEXT.into();
+        assert!(matches!(
+            followup_service
+                .send_private_project_followup(wrong_ordinal, &request, &fixture_authority)
+                .await
+                .unwrap(),
+            crate::send_chat_service::SendChatOutcome::Delivered
+        ));
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let messages = reopened_db.get_messages(&id).await.unwrap();
+                let done = messages.iter().any(|message| matches!(&message.content,
+                    phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+                    if blocks.iter().any(|block| matches!(block, phoenix_core::domain::llm_types::ContentBlock::Text { text } if text == "The wrong-ordinal edit was refused; no fallback was attempted."))));
+                let active = reopened_db.workflow_repository().load_active_runtime_turn(
+                    &phoenix_workflow::ConversationAuthority(id.clone()),
+                ).await.unwrap();
+                if done && active.is_none() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("wrong-ordinal refusal did not complete");
+        assert_eq!(
+            std::fs::read(&wrong_ordinal_path).unwrap(),
+            first_checkout_before
+        );
+        assert_eq!(
+            edit_provider.0.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "wrong-ordinal tool attempt must be refused without fallback"
+        );
+    }
+
+    if multi {
+        let history_before_fresh_edit =
+            serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
+        let wrong_ordinal_sentinel = std::fs::read(first_checkout.join(target_leaf)).unwrap();
+        followup_state
+            .runtime
+            .signal_fatal_local_authority("wrong-ordinal fixture runtime restart");
+        let prior_runtime = std::sync::Arc::downgrade(&followup_state.runtime);
+        drop(followup_service);
+        drop(followup_state);
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+            while prior_runtime.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("wrong-ordinal runtime did not shut down before fresh edit");
+        reopened_db.pool().close().await;
+        drop(reopened_db);
+        reopened_db =
+            phoenix_db::Database::open_migrated_for_test(root.join("db.sqlite").to_str().unwrap())
+                .await
+                .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            reopened_db = reopened_db
+                .with_qualification_composition_parent(&parent)
+                .unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            reopened_db = reopened_db
+                .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+                .unwrap();
+        }
+        assert_eq!(
+            serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
+            history_before_fresh_edit,
+            "database reopen must preserve the wrong-ordinal exchange history"
+        );
+        assert_eq!(
+            std::fs::read(first_checkout.join(target_leaf)).unwrap(),
+            wrong_ordinal_sentinel,
+            "wrong-ordinal checkout sentinel changed before the fresh edit"
+        );
+        edit_provider = std::sync::Arc::new(ProjectEditLlm(
+            std::sync::atomic::AtomicUsize::new(0),
+            FixtureEdit::Managed,
+            std::sync::OnceLock::new(),
+            Some(target_path.clone()),
+        ));
+        followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+            reopened_db.clone(),
+            edit_provider.clone(),
+        );
+        assert!(prior_runtime.upgrade().is_none());
+        assert!(edit_provider
+            .2
+            .set((
+                std::sync::Arc::downgrade(&followup_state.runtime),
+                id.clone(),
+            ))
+            .is_ok());
+        followup_state
+            .runtime
+            .start_direct_turn_worker()
+            .await
+            .unwrap();
+        followup_service = crate::send_chat_service::SendChatApplicationService::new(
+            reopened_db.clone(),
+            followup_state.runtime.clone(),
+        );
+        assert_eq!(
+            edit_provider.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "fresh runtime must not run before the positive edit"
+        );
+    }
+
     let outcome = followup_service
         .send_private_project_followup(followup.clone(), &request, &fixture_authority)
         .await
@@ -8423,6 +8887,28 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         std::fs::read_to_string(source.join("keep")).unwrap(),
         "git-content"
     );
+    assert_eq!(
+        std::fs::read(source.join(".git/index")).unwrap(),
+        source_index_before
+    );
+    assert_eq!(
+        std::fs::read(&sibling_index_path).unwrap(),
+        sibling_index_before
+    );
+    if multi {
+        assert_eq!(
+            std::fs::read_to_string(first_checkout.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second_source.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        assert_eq!(
+            std::fs::read(second_source.join(".git/index")).unwrap(),
+            second_index_before.clone().unwrap()
+        );
+    }
     assert_eq!(
         std::fs::read_to_string(sibling.join("keep")).unwrap(),
         "git-content"
@@ -8557,6 +9043,45 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
             .unwrap();
     }
+    if multi {
+        assert_eq!(
+            std::fs::read_to_string(first_checkout.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second_source.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        assert_eq!(
+            std::fs::read(second_source.join(".git/index")).unwrap(),
+            second_index_before.clone().unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(sibling.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        assert_eq!(
+            std::fs::read(&sibling_index_path).unwrap(),
+            sibling_index_before
+        );
+        assert_eq!(
+            std::fs::read(source.join(".git/index")).unwrap(),
+            source_index_before
+        );
+        assert_eq!(std::fs::read(shared.join("keep")).unwrap(), shared_before);
+        assert_eq!(
+            std::fs::read(shared.join("qualification-runtime-patch")).unwrap(),
+            shared_sentinel_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join(target_leaf)).unwrap(),
+            "git-content-edited-edited"
+        );
+        assert_eq!(
+            std::fs::read_to_string(source.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+    }
     let persisted = reopened_db.get_messages(&id).await.unwrap();
     assert_eq!(
         serde_json::to_value(&persisted).unwrap(),
@@ -8572,7 +9097,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
     let tool_use_count = persisted.iter().filter(|m| matches!(&m.content,
         phoenix_core::domain::db_schema::MessageContent::Agent(blocks) if blocks.iter().any(|b| matches!(b,
             phoenix_core::domain::llm_types::ContentBlock::ToolUse { id, name, input }
-            if id == FixtureEdit::Managed.tool_id() && name == "patch" && input["path"] == FixtureEdit::Managed.path())))).count();
+            if id == FixtureEdit::Managed.tool_id() && name == "patch" && input["path"] == target_path)))).count();
     assert_eq!(tool_use_count, 2);
     let canonical_followup_id: String = sqlx::query_scalar("SELECT canonical_message_id FROM durable_turns WHERE conversation_id=?1 AND client_turn_key=?2")
         .bind(&id).bind(&followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
@@ -8616,7 +9141,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .await
             .unwrap()[0]
             .resource_identity,
-        checkout.to_str().unwrap()
+        first_checkout.to_str().unwrap()
     );
     let selected = crate::runtime::creation_worker::select_published_project_qualification(
         &reopened_state.runtime,
@@ -8648,38 +9173,145 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         history_before_reopen
     );
     private.retire().await.unwrap();
-    // Simulate a published capture from before the expected-count migration.
-    let mut legacy = reopened_db.pool().acquire().await.unwrap();
-    sqlx::query("BEGIN").execute(&mut *legacy).await.unwrap();
-    sqlx::query("DROP TRIGGER project_identity_bound_update")
-        .execute(&mut *legacy)
-        .await
-        .unwrap();
-    sqlx::query("DROP TRIGGER project_capture_expected_root_count_immutable")
-        .execute(&mut *legacy)
-        .await
-        .unwrap();
-    let changed = sqlx::query(
-        "UPDATE product_creation_projects SET expected_root_count = NULL WHERE request_id = ?1",
-    )
-    .bind(&request)
-    .execute(&mut *legacy)
-    .await
-    .unwrap();
-    assert_eq!(changed.rows_affected(), 1);
-    sqlx::query("CREATE TRIGGER project_capture_expected_root_count_immutable BEFORE UPDATE OF expected_root_count ON product_creation_projects WHEN NEW.expected_root_count IS NOT OLD.expected_root_count BEGIN SELECT RAISE(ABORT, 'Project capture count is immutable'); END")
-        .execute(&mut *legacy).await.unwrap();
-    sqlx::query("CREATE TRIGGER project_identity_bound_update BEFORE UPDATE ON product_creation_projects WHEN EXISTS (SELECT 1 FROM work_scopes WHERE project_mapping_request_id = OLD.request_id) BEGIN SELECT RAISE(ABORT, 'published project identity is immutable'); END")
-        .execute(&mut *legacy).await.unwrap();
-    sqlx::query("COMMIT").execute(&mut *legacy).await.unwrap();
-    drop(legacy);
-    assert_eq!(
-        reopened_db
-            .verify_published_project_workspace_for_qualification(&request)
+    if !multi {
+        // Simulate a published capture from before the expected-count migration.
+        let mut legacy = reopened_db.pool().begin().await.unwrap();
+        sqlx::query("DROP TRIGGER project_identity_bound_update")
+            .execute(&mut *legacy)
             .await
-            .unwrap(),
-        expected_cwd
-    );
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_capture_expected_root_count_immutable")
+            .execute(&mut *legacy)
+            .await
+            .unwrap();
+        let changed = sqlx::query(
+            "UPDATE product_creation_projects SET expected_root_count = NULL WHERE request_id = ?1",
+        )
+        .bind(&request)
+        .execute(&mut *legacy)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        sqlx::query("CREATE TRIGGER project_capture_expected_root_count_immutable BEFORE UPDATE OF expected_root_count ON product_creation_projects WHEN NEW.expected_root_count IS NOT OLD.expected_root_count BEGIN SELECT RAISE(ABORT, 'Project capture count is immutable'); END")
+        .execute(&mut *legacy).await.unwrap();
+        sqlx::query("CREATE TRIGGER project_identity_bound_update BEFORE UPDATE ON product_creation_projects WHEN EXISTS (SELECT 1 FROM work_scopes WHERE project_mapping_request_id = OLD.request_id) BEGIN SELECT RAISE(ABORT, 'published project identity is immutable'); END")
+        .execute(&mut *legacy).await.unwrap();
+        legacy.commit().await.unwrap();
+        assert_eq!(
+            reopened_db
+                .verify_published_project_workspace_for_qualification(&request)
+                .await
+                .unwrap(),
+            expected_cwd
+        );
+    }
+    let mut partial_requests = Vec::new();
+    if multi {
+        for phase in ["checkout-directory", "registration"] {
+            let partial_request = uuid::Uuid::new_v4().to_string();
+            let (status, _) = accept_member(
+                State(reopened_state.clone()),
+                Path(main_project.clone()),
+                Json(MemberInput {
+                    request_id: partial_request.clone(),
+                    workspace:
+                        phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
+                    objective: None,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+            reopened_db.qualification_enable_worker_project(&partial_request);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
+                .lock()
+                .unwrap() = Some(
+                crate::runtime::creation_worker::PrivateWorkerQualification {
+                    request_id: partial_request.clone(),
+                    composition_parent: parent.clone(),
+                    interrupt_claim: None,
+                    delivery_wake: None,
+                    home: root.clone(),
+                    swap_workspace_before_git: false,
+                    pause_before_git: None,
+                    pause_effect: Some((1, phase, started_tx, resume_rx)),
+                },
+            );
+            let worker =
+                crate::runtime::creation_worker::drain_pending_jobs(&reopened_state.runtime);
+            tokio::pin!(worker);
+            tokio::select! {
+                result = &mut worker => panic!("worker finished before second effect pause: {result:?}"),
+                started = started_rx => started.unwrap(),
+            }
+            let partial_workspace: String = sqlx::query_scalar(
+                "SELECT destination FROM project_parent_first_preparations WHERE request_id=?1",
+            )
+            .bind(&partial_request)
+            .fetch_one(reopened_db.pool())
+            .await
+            .unwrap();
+            let partial_workspace = std::path::PathBuf::from(partial_workspace);
+            let second_checkout = partial_workspace.join("1-managed");
+            assert_eq!(second_checkout.exists(), phase == "registration");
+            assert_eq!(
+                std::fs::read_to_string(partial_workspace.join("0-managed").join(target_leaf))
+                    .unwrap(),
+                "git-content"
+            );
+            assert!(!partial_workspace.join("2-shared").exists());
+            let before: Vec<(String, String)> = sqlx::query_as("SELECT id, status FROM product_creation_resource_reservations WHERE request_id = ?1 ORDER BY id")
+                .bind(&partial_request).fetch_all(reopened_db.pool()).await.unwrap();
+            assert_eq!(
+                before,
+                vec![
+                    (
+                        format!("{partial_request}:project-root:0"),
+                        "present".into()
+                    ),
+                    (
+                        format!("{partial_request}:project-root:1"),
+                        "reserved".into()
+                    )
+                ]
+            );
+            let evidence_before: (i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM product_creation_project_roots WHERE request_id=?1), (SELECT count(*) FROM product_creation_project_root_starts WHERE request_id=?1), (SELECT count(*) FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id=e.reservation_id WHERE r.request_id=?1), (SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id=?1)")
+                .bind(&partial_request).fetch_one(reopened_db.pool()).await.unwrap();
+            assert_eq!(evidence_before, (3, 2, 1, 1));
+            assert!(reopened_db
+                .cancel_product_creation(&partial_request, phoenix_time::utc_now())
+                .await
+                .unwrap());
+            resume_tx.send(()).unwrap();
+            worker.await.unwrap();
+            assert_eq!(second_checkout.exists(), phase == "registration");
+            assert_eq!(
+                std::fs::read_to_string(partial_workspace.join("0-managed").join(target_leaf))
+                    .unwrap(),
+                "git-content"
+            );
+            assert!(!partial_workspace.join("2-shared").exists());
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM product_creation_jobs WHERE request_id=?1")
+                    .bind(&partial_request)
+                    .fetch_one(reopened_db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(status, "cleanup_ambiguous");
+            let retained: (i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM product_creation_project_roots WHERE request_id=?1), (SELECT count(*) FROM product_creation_project_root_starts WHERE request_id=?1), (SELECT count(*) FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id=e.reservation_id WHERE r.request_id=?1), (SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id=?1)")
+                .bind(&partial_request).fetch_one(reopened_db.pool()).await.unwrap();
+            assert_eq!(retained, evidence_before);
+            let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM product_creation_resource_reservations WHERE request_id=?1 ORDER BY id")
+                .bind(&partial_request).fetch_all(reopened_db.pool()).await.unwrap();
+            assert_eq!(statuses, ["cleanup_required", "cleanup_required"]);
+            partial_requests.push(partial_request);
+            *crate::runtime::creation_worker::PRIVATE_WORKER_QUALIFICATION
+                .lock()
+                .unwrap() = None;
+        }
+    }
     let mut previous_swap_request: Option<String> = None;
     let mut revoked_requests = Vec::new();
     for (swap, cancel, phase) in [
@@ -8723,7 +9355,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             let prior: (String, String, i64) = sqlx::query_as(
                 "SELECT j.cwd, j.status, p.expected_root_count FROM product_creation_jobs j JOIN product_creation_projects p ON p.request_id = j.request_id WHERE j.request_id = ?1",
             ).bind(previous).fetch_one(db.pool()).await.unwrap();
-            assert!(matches!(prior.1.as_str(), "claimed" | "cancelling"));
+            assert!(matches!(prior.1.as_str(), "claimed" | "cleanup_ambiguous"));
             assert_eq!(prior.2, 2);
             assert_eq!(prior.0, project);
             assert!(!std::path::Path::new(&prior.0).is_absolute());
@@ -8745,7 +9377,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
                 home: root.clone(),
                 swap_workspace_before_git: swap,
                 pause_before_git: None,
-                pause_effect: Some((phase, started_tx, resume_rx)),
+                pause_effect: Some((0, phase, started_tx, resume_rx)),
             },
         );
         let staging =
@@ -8761,7 +9393,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
                 .await
                 .unwrap());
         } else {
-            sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1")
+            phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = 1 WHERE request_id = ?1")
                 .bind(&swapped_request).execute(db.pool()).await.unwrap();
         }
         let competing = db
@@ -8824,7 +9456,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         assert!(swapped_job.published_conversation_id.is_none());
         assert!(swapped_job.published_product_id.is_none());
         if cancel {
-            assert_eq!(swapped_job.status, "cancelling");
+            assert_eq!(swapped_job.status, "cleanup_ambiguous");
             assert!(swapped_job.claim_generation > swapped.claim.generation);
             let reservations = db
                 .get_product_creation_resource_reservations(&swapped_request)
@@ -8852,7 +9484,7 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
             .lock()
             .unwrap() = None;
     }
-    sqlx::query(
+    phoenix_db::list_write::query(
         "UPDATE product_creation_jobs SET status = 'delivery_failed' WHERE request_id = ?1",
     )
     .bind(&request)
@@ -8895,6 +9527,17 @@ async fn existing_worker_managed_shared_settlement_replay_and_reopen() {
         let settled: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id = e.reservation_id WHERE r.request_id = ?1")
             .bind(&request).fetch_one(cold.pool()).await.unwrap();
         assert_eq!(settled, 0);
+    }
+    for request in partial_requests {
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM product_creation_jobs WHERE request_id=?1")
+                .bind(&request)
+                .fetch_one(cold.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "cleanup_ambiguous");
+        let retained: (i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM product_creation_project_roots WHERE request_id=?1), (SELECT count(*) FROM product_creation_project_root_starts WHERE request_id=?1), (SELECT count(*) FROM product_creation_project_physical_evidence e JOIN product_creation_resource_reservations r ON r.id=e.reservation_id WHERE r.request_id=?1), (SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id=?1)").bind(&request).fetch_one(cold.pool()).await.unwrap();
+        assert_eq!(retained, (3, 2, 1, 1));
     }
     cold.pool().close().await;
     drop(cold);

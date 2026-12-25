@@ -1021,9 +1021,17 @@ impl ExploreToolPolicy {
 impl ToolRegistry {
     #[cfg(unix)]
     #[must_use]
-    pub fn private_project_patch(root: std::path::PathBuf, identity: String) -> Self {
+    pub fn private_project_patch(
+        root: std::path::PathBuf,
+        identity: String,
+        permitted_path: String,
+    ) -> Self {
         Self {
-            tools: vec![Arc::new(PatchTool::for_private_project(root, identity))],
+            tools: vec![Arc::new(PatchTool::for_private_project(
+                root,
+                identity,
+                permitted_path,
+            ))],
         }
     }
 

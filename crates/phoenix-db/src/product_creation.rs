@@ -60,6 +60,63 @@ fn unix_micros_to_datetime(value: i64) -> Result<DateTime<Utc>, sqlx::Error> {
     })
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+pub enum ManagedProjectRoot {
+    Checkout {
+        ordinal: i64,
+        source: std::path::PathBuf,
+        identity: crate::project_root_observation::CheckoutIdentity,
+    },
+    Shared {
+        ordinal: i64,
+        source: std::path::PathBuf,
+        identity: String,
+    },
+}
+
+#[cfg(unix)]
+impl ManagedProjectRoot {
+    #[must_use]
+    pub fn ordinal(&self) -> i64 {
+        match self {
+            Self::Checkout { ordinal, .. } | Self::Shared { ordinal, .. } => *ordinal,
+        }
+    }
+
+    #[must_use]
+    pub fn exposure(&self) -> String {
+        match self {
+            Self::Checkout { ordinal, .. } => format!("{ordinal}-managed"),
+            Self::Shared { ordinal, .. } => format!("{ordinal}-shared"),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ManagedProjectPlan {
+    roots: Vec<ManagedProjectRoot>,
+}
+
+#[cfg(unix)]
+impl ManagedProjectPlan {
+    #[must_use]
+    pub fn roots(&self) -> &[ManagedProjectRoot] {
+        &self.roots
+    }
+
+    /// # Panics
+    /// Panics if the validated plan does not contain a shared root.
+    #[must_use]
+    pub fn shared(&self) -> &ManagedProjectRoot {
+        self.roots
+            .iter()
+            .find(|root| matches!(root, ManagedProjectRoot::Shared { .. }))
+            .expect("validated managed plan has one shared root")
+    }
+}
+
 pub struct ProductCreationAdmittedCleanupEvidence {
     pub source: Option<(String, crate::project_root_observation::CheckoutIdentity)>,
     pub target: Option<crate::project_root_observation::CheckoutIdentity>,
@@ -4118,6 +4175,12 @@ impl Database {
         .bind(request_id)
         .bind(now_micros)
         .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+        crate::list_write::query(
+            "UPDATE product_creation_jobs SET status = 'cleanup_ambiguous', last_error = 'parent-first checkout effect admitted; manual custody review required' WHERE request_id = ?1 AND status = 'cancelling' AND EXISTS (SELECT 1 FROM project_parent_first_preparations p WHERE p.request_id = product_creation_jobs.request_id) AND EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)",
+        )
+        .bind(request_id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -8897,6 +8960,302 @@ mod product_creation_tests {
         let token: Option<String> = sqlx::query_scalar("SELECT cleanup_effect_token FROM conversation_creation_resource_reservations WHERE id = 'published-disjoint'")
             .fetch_one(db.pool()).await.unwrap();
         assert_eq!(token.as_deref(), Some("disjoint"));
+    }
+
+    async fn unbind_multiroot_for_snapshot(connection: &mut sqlx::SqliteConnection) {
+        sqlx::query("UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'multi-job'").execute(&mut *connection).await.unwrap();
+        sqlx::query("UPDATE product_creation_resource_reservations SET generation = (SELECT claim_generation FROM product_creation_jobs WHERE request_id = 'multi-job'), status = 'cleanup_required' WHERE request_id = 'multi-job'").execute(&mut *connection).await.unwrap();
+        let update = "UPDATE work_scopes SET project_mapping_request_id = NULL WHERE project_mapping_request_id = 'multi-job'";
+        assert!(sqlx::query(update).execute(&mut *connection).await.is_err());
+        let definition: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'work_scope_project_mapping_immutable'").fetch_one(&mut *connection).await.unwrap();
+        sqlx::query("DROP TRIGGER work_scope_project_mapping_immutable")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query(update).execute(&mut *connection).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(definition.as_str()))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn multiroot_staged_custody_retains_inputs_without_runnable_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let git0 = root.path().join("git0");
+        let git1 = root.path().join("git1");
+        let shared = root.path().join("shared");
+        let disjoint = root.path().join("disjoint");
+        let destination = root.path().join("workspace");
+        for path in [&git0, &git1, &shared, &disjoint, &destination] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let db = Database::open_in_memory().await.unwrap();
+        db.create_conversation(
+            "multi-member",
+            "member",
+            destination.to_str().unwrap(),
+            true,
+            None,
+            Some("gpt-5"),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE conversations SET archived = 1 WHERE id = 'multi-member'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE product_conversations SET ordinary_lifecycle = 'open' WHERE id = (SELECT product_conversation_id FROM conversations WHERE id = 'multi-member')").execute(db.pool()).await.unwrap();
+        sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('multi-project', 'Project', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, published_product_id, published_conversation_id, accepted_at_unix_micros, updated_at_unix_micros, claim_generation) VALUES ('multi-job', (SELECT product_conversation_id FROM conversations WHERE id = 'multi-member'), 'multi-project', '', 'phoenix-native', 'delivery_pending', (SELECT product_conversation_id FROM conversations WHERE id = 'multi-member'), 'multi-member', 0, 0, 1);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES ('multi-job', 'multi-project', 'managed', 3);
+            UPDATE product_creation_jobs SET project_capture_required = 1 WHERE request_id = 'multi-job';")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES ('multi-job', 0, 'git_checkout', ?1, ?1, 'checkout0', 'git0', 'common0', NULL), ('multi-job', 1, 'git_checkout', ?2, ?2, 'checkout1', 'git1', 'common1', NULL), ('multi-job', 2, 'directory', ?3, ?3, NULL, NULL, NULL, 'shared')")
+            .bind(git0.to_str().unwrap()).bind(git1.to_str().unwrap()).bind(shared.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO project_parent_first_preparations (request_id, destination, parent_identity, directory_identity, shared_link_attempted, shared_link_identity, generation, worker_id, claim_token) VALUES ('multi-job', ?1, 'parent', 'directory', 1, 'link', 1, 'worker', 'token')")
+            .bind(destination.to_str().unwrap()).execute(db.pool()).await.unwrap();
+        for (ordinal, source, common) in [(0, &git0, "common0"), (1, &git1, "common1")] {
+            let reservation = format!("multi-{ordinal}");
+            let target = destination.join(format!("{ordinal}-managed"));
+            sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES (?1, 'multi-job', 1, ?2, ?3, 'present', 0, 0)")
+                .bind(&reservation).bind(source.to_str().unwrap()).bind(target.to_str().unwrap()).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO product_creation_project_root_starts (request_id, ordinal, exact_checkout_oid, logical_base, reservation_id) VALUES ('multi-job', ?1, '0123456789012345678901234567890123456789', 'main', ?2)")
+                .bind(ordinal).bind(&reservation).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity) VALUES (?1, 'checkout', 'registration', ?2)")
+                .bind(&reservation).bind(common).execute(db.pool()).await.unwrap();
+        }
+        sqlx::query("UPDATE work_scopes SET project_mapping_request_id = 'multi-job' WHERE id = (SELECT work_scope_id FROM conversations WHERE id = 'multi-member')").execute(db.pool()).await.unwrap();
+        let staged_binding: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(staged_binding, 1);
+        let valid_custody: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(valid_custody, 1);
+        {
+            let mut tx = db.pool().begin().await.unwrap();
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_ok());
+            tx.rollback().await.unwrap();
+        }
+        {
+            let mut tx = db.pool().begin().await.unwrap();
+            unbind_multiroot_for_snapshot(&mut tx).await;
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_ok());
+            tx.rollback().await.unwrap();
+        }
+        for directory_identity in [None, Some(" ")] {
+            let mut tx = db.pool().begin().await.unwrap();
+            let update = "UPDATE product_creation_project_roots SET kind = 'directory', checkout_identity = NULL, git_dir_identity = NULL, common_dir_identity = NULL, directory_identity = ?1 WHERE request_id = 'multi-job' AND ordinal = 1";
+            assert!(sqlx::query(update)
+                .bind(directory_identity)
+                .execute(&mut *tx)
+                .await
+                .is_err());
+            let triggers = [
+                "project_capture_roots_immutable_update",
+                "project_capture_bound_update",
+                "parent_first_bound_evidence_delete",
+                "project_start_bound_delete",
+                "parent_first_bound_reservation_delete",
+            ];
+            let mut definitions = Vec::new();
+            for trigger in triggers {
+                let definition: String = sqlx::query_scalar(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                )
+                .bind(trigger)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                definitions.push(definition);
+                sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("DELETE FROM product_creation_project_physical_evidence WHERE reservation_id = 'multi-1'").execute(&mut *tx).await.unwrap();
+            sqlx::query("DELETE FROM product_creation_project_root_starts WHERE request_id = 'multi-job' AND ordinal = 1").execute(&mut *tx).await.unwrap();
+            sqlx::query("DELETE FROM product_creation_resource_reservations WHERE id = 'multi-1'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(update)
+                .bind(directory_identity)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            for definition in definitions {
+                sqlx::query(sqlx::AssertSqlSafe(definition.as_str()))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            let custody: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+            let binding: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+            assert_eq!((custody, binding), (0, 0));
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_err());
+            unbind_multiroot_for_snapshot(&mut tx).await;
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_err());
+            tx.rollback().await.unwrap();
+        }
+        for column in [
+            "checkout_identity",
+            "git_dir_identity",
+            "common_dir_identity",
+        ] {
+            for value in [None, Some(" ")] {
+                let mut tx = db.pool().begin().await.unwrap();
+                let update = format!("UPDATE product_creation_project_roots SET {column} = ?1 WHERE request_id = 'multi-job' AND ordinal = 0");
+                assert!(sqlx::query(sqlx::AssertSqlSafe(update.as_str()))
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await
+                    .is_err());
+                let mut definitions = Vec::new();
+                for trigger in [
+                    "project_capture_roots_immutable_update",
+                    "project_capture_bound_update",
+                ] {
+                    let definition: String = sqlx::query_scalar(
+                        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    )
+                    .bind(trigger)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                    definitions.push(definition);
+                    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                }
+                sqlx::query(sqlx::AssertSqlSafe(update.as_str()))
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                for definition in definitions {
+                    sqlx::query(sqlx::AssertSqlSafe(definition.as_str()))
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                }
+                let custody: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+                let binding: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+                assert_eq!((custody, binding), (0, 0));
+                assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                    .await
+                    .is_err());
+                tx.rollback().await.unwrap();
+            }
+        }
+        for status in ["delivery_failed", "cancelling"] {
+            let mut tx = db.pool().begin().await.unwrap();
+            if status == "delivery_failed" {
+                sqlx::query("UPDATE product_creation_jobs SET status = 'delivery_failed' WHERE request_id = 'multi-job'").execute(&mut *tx).await.unwrap();
+            } else {
+                sqlx::query("UPDATE product_creation_jobs SET status = 'cancelling', claim_generation = claim_generation + 1, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL, retry_at_unix_micros = NULL, cleanup_worker_id = NULL, cleanup_token = NULL, cleanup_lease_until_unix_micros = NULL, last_error = NULL, cancelled_at_unix_micros = NULL, deletion_requested_at_unix_micros = NULL, published_product_id = NULL, published_conversation_id = NULL WHERE request_id = 'multi-job'").execute(&mut *tx).await.unwrap();
+                sqlx::query("UPDATE product_creation_resource_reservations SET generation = (SELECT claim_generation FROM product_creation_jobs WHERE request_id = 'multi-job'), status = 'cleanup_required' WHERE request_id = 'multi-job'").execute(&mut *tx).await.unwrap();
+            }
+            let runnable: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+            assert_eq!(runnable, 0);
+            let snapshot = input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .unwrap();
+            for path in [&git0, &git1, &shared] {
+                assert!(snapshot.conflicts("other", path).unwrap());
+            }
+            assert!(!snapshot.conflicts("other", &disjoint).unwrap());
+            assert_eq!(
+                snapshot
+                    .rows()
+                    .iter()
+                    .filter(|(kind, _, _, owner, _)| kind == "scope-project-root"
+                        && owner.as_deref() == Some("multi-job"))
+                    .count(),
+                3
+            );
+            tx.rollback().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cancelling_after_first_settlement_and_second_admission_retains_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let now = phoenix_time::utc_now();
+        db.accept_product_creation("partial-job", &intent(root.path().to_str().unwrap(), ""))
+            .await
+            .unwrap();
+        sqlx::raw_sql("INSERT INTO named_projects (id, name, created_at_us) VALUES ('partial-project', 'Project', 0);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES ('partial-job', 'partial-project', 'managed', 3);
+            UPDATE product_creation_jobs SET project_capture_required = 1 WHERE request_id = 'partial-job';
+            INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES ('partial-job', 0, 'git_checkout', '/partial/source0', '/partial/source0', 'checkout0', 'git0', 'common0', NULL), ('partial-job', 1, 'git_checkout', '/partial/source1', '/partial/source1', 'checkout1', 'git1', 'common1', NULL), ('partial-job', 2, 'directory', '/partial/shared', '/partial/shared', NULL, NULL, NULL, 'shared');")
+            .execute(db.pool()).await.unwrap();
+        let claimed = db
+            .claim_project_product_creation(
+                "partial-job",
+                "worker",
+                "claim",
+                now,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = claimed.claim;
+        sqlx::query("INSERT INTO project_parent_first_preparations (request_id, destination, parent_identity, directory_identity, shared_link_attempted, shared_link_identity, generation, worker_id, claim_token) VALUES ('partial-job', '/partial/workspace', 'parent', 'directory', 1, 'link', ?1, 'worker', 'claim')")
+            .bind(claim.generation).execute(db.pool()).await.unwrap();
+        for (ordinal, status) in [(0, "present"), (1, "reserved")] {
+            let reservation = format!("partial-{ordinal}");
+            sqlx::query("INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros) VALUES (?1, 'partial-job', ?2, ?3, ?4, ?5, 0, 0)")
+                .bind(&reservation).bind(claim.generation).bind(format!("/partial/source{ordinal}")).bind(format!("/partial/workspace/{ordinal}-managed")).bind(status).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO product_creation_project_root_starts (request_id, ordinal, exact_checkout_oid, logical_base, reservation_id) VALUES ('partial-job', ?1, '0123456789012345678901234567890123456789', 'main', ?2)")
+                .bind(ordinal).bind(&reservation).execute(db.pool()).await.unwrap();
+        }
+        sqlx::query("INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity) VALUES ('partial-0', 'checkout', 'registration', 'common0')").execute(db.pool()).await.unwrap();
+        assert!(db
+            .admit_project_creation_effect("partial-job", 1, &claim, "effect")
+            .await
+            .unwrap());
+        assert!(db
+            .cancel_product_creation("partial-job", now)
+            .await
+            .unwrap());
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM product_creation_jobs WHERE request_id='partial-job'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(status, "cleanup_ambiguous");
+        let retained: (i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM product_creation_project_roots WHERE request_id='partial-job'), (SELECT count(*) FROM product_creation_project_root_starts WHERE request_id='partial-job'), (SELECT count(*) FROM product_creation_project_physical_evidence WHERE reservation_id='partial-0'), (SELECT count(*) FROM product_creation_project_effect_admissions WHERE request_id='partial-job')")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(retained, (3, 2, 1, 1));
+        let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM product_creation_resource_reservations WHERE request_id='partial-job' ORDER BY id").fetch_all(db.pool()).await.unwrap();
+        assert_eq!(statuses, ["cleanup_required", "cleanup_required"]);
+        assert!(!db
+            .project_creation_effect_is_live("partial-job", 1, &claim, "effect")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

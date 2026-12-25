@@ -123,4 +123,5 @@ jobs:
                 or test(api::deployment::tests::pr_context_aggregate_does_not_claim_legacy_path_for_external_placement)
                 or test(runtime::creation_worker::shared_checkout_tests)
                 or test(existing_worker_managed_shared_settlement_replay_and_reopen)
+                or test(existing_worker_multiroot_managed_shared_cold_followup)
                 or test(product_cleanup_and_parent_first_custody_exclude_overlaps)))'

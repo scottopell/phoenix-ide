@@ -96,6 +96,7 @@ enum PatchScope {
     PrivateProject {
         root: PathBuf,
         identity: String,
+        permitted_path: String,
     },
     TaskProposalDraft {
         tasks_dir_name: String,
@@ -124,10 +125,14 @@ impl PatchTool {
 
     #[cfg(unix)]
     #[must_use]
-    pub fn for_private_project(root: PathBuf, identity: String) -> Self {
+    pub fn for_private_project(root: PathBuf, identity: String, permitted_path: String) -> Self {
         Self {
             planner: Mutex::new(PatchPlanner::new()),
-            scope: PatchScope::PrivateProject { root, identity },
+            scope: PatchScope::PrivateProject {
+                root,
+                identity,
+                permitted_path,
+            },
         }
     }
 
@@ -238,7 +243,7 @@ impl Tool for PatchTool {
     fn description(&self) -> String {
         #[cfg(unix)]
         if matches!(&self.scope, PatchScope::PrivateProject { .. }) {
-            return "Edit one existing regular file inside 0-managed using a safe relative path. Shared paths, Git metadata, symlinks, hard links, creation and clipboard operations are unavailable. Patch operations use the normal patch schema.".to_string();
+            return "Edit the fixture-authorized existing managed file using its exact relative path. Shared paths, Git metadata, symlinks, hard links, creation and clipboard operations are unavailable. Patch operations use the normal patch schema.".to_string();
         }
         r"File modification tool for precise text edits.
 
@@ -365,8 +370,19 @@ Size limit: each patch call must be less than 60 KB of input.".to_string()
         }
 
         #[cfg(unix)]
-        if let PatchScope::PrivateProject { root, identity } = &self.scope {
-            return private_project::run(root, identity, &patch_input, &self.planner);
+        if let PatchScope::PrivateProject {
+            root,
+            identity,
+            permitted_path,
+        } = &self.scope
+        {
+            return private_project::run(
+                root,
+                identity,
+                permitted_path,
+                &patch_input,
+                &self.planner,
+            );
         }
 
         // Resolve path

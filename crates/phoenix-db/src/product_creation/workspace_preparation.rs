@@ -198,6 +198,7 @@ impl ExternalCompositionParent {
         anchor: &std::path::Path,
         anchor_identity: &str,
         targets: &[std::path::PathBuf],
+        managed_plan: bool,
         relationship: impl Fn(
             &std::path::Path,
             &std::path::Path,
@@ -230,18 +231,24 @@ impl ExternalCompositionParent {
                 ));
             }
         }
-        if targets.len() != 3 || targets[0] == targets[1] || targets[1] == targets[2] {
+        if (managed_plan && targets.len() < 2)
+            || (!managed_plan
+                && (targets.len() != 3 || targets[0] == targets[1] || targets[1] == targets[2]))
+        {
             return Err(DbError::Serialization(
-                "qualification root shape changed".into(),
+                "qualification requires at least two Project roots".into(),
             ));
         }
-        let paths = [&self.path, &targets[0], &targets[1], &targets[2]];
+        let paths: Vec<&std::path::Path> = std::iter::once(self.path.as_path())
+            .chain(targets.iter().map(std::path::PathBuf::as_path))
+            .collect();
         for (i, left) in paths.iter().enumerate() {
             for (j, right) in paths.iter().enumerate().skip(i + 1) {
-                if i == 1 && j == 3 && left == right {
+                if !managed_plan && i == 1 && j == 3 && left == right {
                     continue;
                 }
-                if left.starts_with(right)
+                if left == right
+                    || left.starts_with(right)
                     || right.starts_with(left)
                     || relationship(left, right)
                         .map_err(DbError::Serialization)?
@@ -302,6 +309,30 @@ impl ExternalCompositionParent {
         Ok(fd)
     }
 
+    fn open_managed_plan_with_relationship(
+        &self,
+        targets: &[std::path::PathBuf],
+        relationship: impl Fn(
+            &std::path::Path,
+            &std::path::Path,
+        ) -> Result<Option<&'static str>, String>,
+    ) -> DbResult<std::os::fd::OwnedFd> {
+        #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+        if let Some((anchor, identity)) = &self.qualification_anchor {
+            if self.fixture.is_some() {
+                return self.open_with_relationship(targets, relationship);
+            }
+            return self.open_assuming_qualification_topology(
+                anchor,
+                identity,
+                targets,
+                true,
+                relationship,
+            );
+        }
+        self.open_with_relationship(targets, relationship)
+    }
+
     #[cfg(not(target_os = "linux"))]
     fn open_with_relationship(
         &self,
@@ -322,6 +353,7 @@ impl ExternalCompositionParent {
                 anchor,
                 identity,
                 targets,
+                false,
                 relationship,
             );
         }
