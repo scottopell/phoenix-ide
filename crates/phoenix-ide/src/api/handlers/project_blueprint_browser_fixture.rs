@@ -7218,8 +7218,22 @@ async fn existing_worker_multiroot_managed_shared_cold_followup() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn existing_worker_qualification_shared_process() {
+    let ((), ()) = tokio::join!(
+        Box::pin(run_existing_worker_managed_shared(false)),
+        Box::pin(run_existing_worker_managed_shared(true)),
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static PRIVATE_WORKER_QUALIFICATION_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_lines)]
 async fn run_existing_worker_managed_shared(multi: bool) {
+    let _qualification_guard = PRIVATE_WORKER_QUALIFICATION_LOCK.lock().await;
     use std::os::unix::fs::DirBuilderExt;
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
