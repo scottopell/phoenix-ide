@@ -35,22 +35,25 @@ final class TranscriptJumpTests: XCTestCase {
         MarkdownMessage.contents(AgentMessageView.texts(Self.target.content)).flatMap(\.rows).flatMap(\.texts)
     }
 
-    private func transcript(jump: MarkdownJump? = nil, messages: [Message]? = nil) throws -> (TranscriptCollectionController, UIWindow) {
+    private func transcript(jump: MarkdownJump? = nil, messages: [Message]? = nil, compact: Bool = false) throws -> (TranscriptCollectionController, UIWindow) {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
         let controller = TranscriptCollectionController()
         window.rootViewController = controller
         window.isHidden = false
-        update(controller, jump: jump, messages: messages)
+        update(controller, jump: jump, messages: messages, compact: compact)
         RunLoop.main.run(until: Date().addingTimeInterval(0.8))
         return (controller, window)
     }
 
-    private func update(_ controller: TranscriptCollectionController, jump: MarkdownJump?, messages: [Message]? = nil) {
+    private func update(
+        _ controller: TranscriptCollectionController, jump: MarkdownJump?, messages: [Message]? = nil, compact: Bool = false
+    ) {
+        let messages = messages ?? self.messages
         controller.update(
-            messages: messages ?? self.messages, toolIndex: [:], streamingText: "", streamingRequestId: nil,
-            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), jump: jump)
+            messages: messages, toolIndex: ConversationSession.toolUseIndex(messages), streamingText: "", streamingRequestId: nil,
+            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), compact: compact, jump: jump)
     }
 
     private func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
@@ -125,28 +128,36 @@ final class TranscriptJumpTests: XCTestCase {
     }
 
     /// A citation names a message, with an empty range in its first block. Its first line is
-    /// centred though the rows around it are measured only as the transcript comes to them.
+    /// centred though the rows around it are measured only as the transcript comes to them:
+    /// with an agent message and its results as one turn, as the app draws them by default,
+    /// and with a row for each message.
     func testACitationInALongConversationCentresTheMessagesFirstLine() throws {
         let messages = try Self.heavy(steps: 180..<233)
-        // Loaded when the transcript opened, and in the window of older messages that the
-        // citation itself paged in, which arrives with the jump.
-        for opened in [messages, Array(messages.suffix(50))] {
-            let paged = opened.count < messages.count
-            for step in [190, paged ? 208 : 222] {
-                let (controller, window) = try transcript(messages: opened)
-                defer { window.isHidden = true }
-                let scroll = try XCTUnwrap(controller.collectionView)
-                update(controller, jump: MarkdownJump(
-                    messageID: "agent-\(step)", blockIndex: 0, range: NSRange(location: 0, length: 0)), messages: messages)
-                RunLoop.main.run(until: Date().addingTimeInterval(1.2))
-                let view = all(scroll).compactMap { $0 as? MarkdownTextView }.first { $0.text.contains("agent step \(step).") }
-                guard let view else {
-                    XCTFail("step \(step), paged in \(paged): the cited row is not drawn, offset \(scroll.contentOffset.y)")
-                    continue
+        for compact in [true, false] {
+            // Loaded when the transcript opened, and in the window of older messages that the
+            // citation itself paged in.
+            for opened in [messages, Array(messages.suffix(50))] {
+                let paged = opened.count < messages.count
+                for step in [190, paged ? 208 : 222] {
+                    let name = "step \(step), turns \(compact), paged in \(paged)"
+                    let (controller, window) = try transcript(messages: opened, compact: compact)
+                    defer { window.isHidden = true }
+                    let scroll = try XCTUnwrap(controller.collectionView)
+                    update(controller, jump: MarkdownJump(
+                        messageID: "agent-\(step)", blockIndex: 0, range: NSRange(location: 0, length: 0)),
+                        messages: messages, compact: compact)
+                    RunLoop.main.run(until: Date().addingTimeInterval(1.2))
+                    XCTAssertTrue(controller.rowsForTesting.contains(.unit("agent-\(step)")), name)
+                    XCTAssertEqual(controller.rowsForTesting.contains(.unit("tool-\(step)")), !compact, "\(name): the result's own row")
+                    let view = all(scroll).compactMap { $0 as? MarkdownTextView }.first { $0.text.contains("agent step \(step).") }
+                    guard let view else {
+                        XCTFail("\(name): the cited row is not drawn, offset \(scroll.contentOffset.y)")
+                        continue
+                    }
+                    let off = offCentre(view.rect(of: NSRange(location: 0, length: 1)), in: view, scroll)
+                    XCTAssertLessThan(abs(off), 2, "\(name): the first line is \(off) pt from the middle")
+                    XCTAssertNil(controller.jumpTargetsForTesting.pendingForTesting, "\(name): the jump was taken")
                 }
-                let off = offCentre(view.rect(of: NSRange(location: 0, length: 1)), in: view, scroll)
-                XCTAssertLessThan(abs(off), 2, "step \(step), paged in \(paged): the first line is \(off) pt from the middle")
-                XCTAssertNil(controller.jumpTargetsForTesting.pendingForTesting, "step \(step), paged in \(paged): the jump was taken")
             }
         }
     }
