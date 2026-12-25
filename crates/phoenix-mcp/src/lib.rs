@@ -31,10 +31,10 @@ use oauth::{
 };
 pub use oauth::{McpOAuthGrantId, OAuthCallbackError, StandardTokenError, TokenHttpClass};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use supervisor::{
     CallOutcome, CallRecovery, DispatchEpoch, OAuthRetryPlan, RecoveryClaim, RecoveryPermit,
@@ -945,7 +945,11 @@ impl ToolCatalog {
     }
 
     fn current_native(&self) -> Option<&[McpToolDef]> {
-        let (revision, tools) = self.native_listing.as_ref()?;
+        self.current(self.native_listing.as_ref())
+    }
+
+    fn current<'a>(&self, listing: Option<&'a (u64, Vec<McpToolDef>)>) -> Option<&'a [McpToolDef]> {
+        let (revision, tools) = listing?;
         (*revision == self.revision).then_some(tools.as_slice())
     }
 }
@@ -1353,6 +1357,14 @@ impl McpServer {
         self.tools.read().unwrap().cached().to_vec()
     }
 
+    fn current_native_tools(&self) -> Option<Vec<McpToolDef>> {
+        self.tools
+            .read()
+            .unwrap()
+            .current_native()
+            .map(<[_]>::to_vec)
+    }
+
     fn matches_current_schema(&self, name: &str, schema: &Value) -> bool {
         self.tools
             .read()
@@ -1584,21 +1596,26 @@ impl CallContext {
         expected_schema: Option<&Value>,
         guard: Option<&NativeDispatchGuard>,
     ) -> Result<String, McpRequestError> {
-        if let (Some(expected), None) = (expected_schema, guard) {
-            if self.tools_changed.load(Ordering::Acquire) {
-                return Err(McpRequestError::NotDispatched(
-                    "EUNAVAIL: MCP catalog changed before execution".into(),
-                ));
-            }
-            let tools = self
+        if guard.is_none() && self.config.shares_ember_tools() {
+            return Err(McpRequestError::NotDispatched(
+                SHARED_EMBER_UNAVAILABLE.into(),
+            ));
+        }
+        if guard.is_none() && expected_schema.is_some() {
+            let catalog = self
                 .tools
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !tools
-                .cached()
-                .iter()
-                .any(|tool| tool.name == tool_name && tool.input_schema == *expected)
-            {
+            let tools = (!self.tools_changed.load(Ordering::Acquire)).then(|| catalog.cached());
+            let Some(tools) = tools else {
+                return Err(McpRequestError::NotDispatched(
+                    "EUNAVAIL: MCP catalog changed before execution".into(),
+                ));
+            };
+            if !tools.iter().any(|tool| {
+                tool.name == tool_name
+                    && expected_schema.is_none_or(|schema| tool.input_schema == *schema)
+            }) {
                 return Err(McpRequestError::NotDispatched(format!(
                     "EUNAVAIL: MCP tool '{tool_name}' schema changed or is unavailable"
                 )));
@@ -3324,6 +3341,23 @@ enum RefreshServerOutcome {
 // McpClientManager
 // ---------------------------------------------------------------------------
 
+/// An operator-owned selection for one exact native OAuth login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeOAuthToolPin {
+    pub endpoint: String,
+    pub grant_id: McpOAuthGrantId,
+    pub tools: BTreeSet<String>,
+}
+
+impl NativeOAuthToolPin {
+    #[must_use]
+    pub fn allows_tool(&self, tool: &str) -> bool {
+        self.tools.contains(tool)
+    }
+}
+
+const SHARED_EMBER_UNAVAILABLE: &str = "EUNAVAIL: shared Ember MCP tool or grant is not available";
+
 /// Opaque identity of one serving connection; credentials are never exposed.
 #[derive(Clone)]
 pub struct McpConnectionBinding {
@@ -3390,6 +3424,7 @@ pub struct McpClientManager {
     pending_oauth_urls: Arc<RwLock<HashMap<String, String>>>,
     removal_errors: Arc<RwLock<HashMap<String, String>>>,
     native_oauth_config_reader: Arc<std::sync::RwLock<Option<NativeOAuthConfigReader>>>,
+    shared_ember_pins: Arc<OnceLock<BTreeMap<String, Arc<NativeOAuthToolPin>>>>,
     #[cfg(test)]
     background_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// OAuth lifecycle state: the token/registration store, the local
@@ -3646,6 +3681,7 @@ impl McpClientManager {
             pending_oauth_urls: Arc::new(RwLock::new(HashMap::new())),
             removal_errors: Arc::default(),
             native_oauth_config_reader: Arc::new(std::sync::RwLock::new(None)),
+            shared_ember_pins: Arc::new(OnceLock::new()),
             #[cfg(test)]
             background_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             oauth: Arc::new(OAuthRuntime::default()),
@@ -3659,6 +3695,14 @@ impl McpClientManager {
     /// Panics if the reader lock is poisoned.
     pub fn set_native_oauth_config_reader(&self, reader: NativeOAuthConfigReader) {
         *self.native_oauth_config_reader.write().unwrap() = Some(reader);
+    }
+
+    /// Install the startup policy of the provisioned Ember identity.
+    /// Subsequent attachments keep the first projection, even if it was empty.
+    pub fn install_shared_ember_pins(&self, pins: BTreeMap<String, Arc<NativeOAuthToolPin>>) {
+        if self.shared_ember_pins.set(pins).is_err() {
+            tracing::debug!("retaining installed shared Ember policy on manager attachment");
+        }
     }
 
     /// Install the user config path resolved at application startup. This does not
@@ -5122,6 +5166,7 @@ impl McpClientManager {
         let pending_oauth_urls = Arc::clone(&self.pending_oauth_urls);
         let removal_errors = Arc::clone(&self.removal_errors);
         let native_oauth_config_reader = Arc::clone(&self.native_oauth_config_reader);
+        let shared_ember_pins = Arc::clone(&self.shared_ember_pins);
         let oauth = Arc::clone(&self.oauth);
         #[cfg(test)]
         let background_tasks = Arc::clone(&self.background_tasks);
@@ -5160,6 +5205,7 @@ impl McpClientManager {
                     pending_oauth_urls: pending_oauth_urls.clone(),
                     removal_errors: removal_errors.clone(),
                     native_oauth_config_reader: native_oauth_config_reader.clone(),
+                    shared_ember_pins: shared_ember_pins.clone(),
                     #[cfg(test)]
                     background_tasks: background_tasks.clone(),
                     oauth: oauth.clone(),
@@ -5484,6 +5530,10 @@ impl McpClientManager {
                 .clone()
                 .or_else(|| pending_urls.get(&name).cloned());
             let tools = match &snapshot.state {
+                SupervisorState::Ready(_) if snapshot.config.shares_ember_tools() => self
+                    .cached_shared_ember_tools(&name)
+                    .await
+                    .unwrap_or_default(),
                 SupervisorState::Ready(server) => server.tools(),
                 SupervisorState::Connecting
                 | SupervisorState::Recovering
@@ -5578,28 +5628,29 @@ impl McpClientManager {
     /// Read cached catalogs without I/O. None means unverified, including a
     /// ready connection whose catalog has been invalidated by a notification.
     pub async fn cached_tool_catalogs(&self) -> Vec<(String, Option<Vec<McpToolDef>>)> {
-        let handles = self.servers.read().await;
-        handles
-            .iter()
-            .map(|(name, handle)| {
-                (
-                    name.clone(),
-                    match handle.snapshot().state {
-                        SupervisorState::Ready(server) => {
-                            let tools = server.tools();
-                            (!server.tools_changed.load(Ordering::Acquire)).then_some(tools)
-                        }
-                        SupervisorState::Connecting
-                        | SupervisorState::Recovering
-                        | SupervisorState::Failed
-                        | SupervisorState::Removed => None,
-                    },
-                )
-            })
-            .collect()
+        let handles = self.servers.read().await.clone();
+        let mut catalogs = Vec::with_capacity(handles.len());
+        for (name, handle) in handles {
+            let snapshot = handle.snapshot();
+            let tools = match snapshot.state {
+                SupervisorState::Ready(_) if snapshot.config.shares_ember_tools() => {
+                    self.cached_shared_ember_tools(&name).await
+                }
+                SupervisorState::Ready(server) => {
+                    let tools = server.tools();
+                    (!server.tools_changed.load(Ordering::Acquire)).then_some(tools)
+                }
+                SupervisorState::Connecting
+                | SupervisorState::Recovering
+                | SupervisorState::Failed
+                | SupervisorState::Removed => None,
+            };
+            catalogs.push((name, tools));
+        }
+        catalogs
     }
 
-    pub async fn tool_definitions(&self) -> Vec<(String, McpToolDef)> {
+    pub async fn tool_definitions(self: &Arc<Self>) -> Vec<(String, McpToolDef)> {
         let handles: Vec<(String, SupervisorHandle)> = self
             .servers
             .read()
@@ -5610,6 +5661,12 @@ impl McpClientManager {
         let mut definitions = Vec::new();
         for (name, handle) in handles {
             if self.disabled_servers.read().await.contains(&name) {
+                continue;
+            }
+            if handle.snapshot().config.shares_ember_tools() {
+                if let Some(tools) = self.shared_ember_definitions(&name).await {
+                    definitions.extend(tools.into_iter().map(|tool| (name.clone(), tool)));
+                }
                 continue;
             }
             let Ok(mut outcome) = handle.inspect().await else {
@@ -5636,7 +5693,22 @@ impl McpClientManager {
             if self.disabled_servers.read().await.contains(&name) {
                 continue;
             }
-            if let Ok(tools) = outcome.result {
+            let handles = self.servers.read().await;
+            if !handles
+                .get(&name)
+                .is_some_and(|current| current.same_actor(&handle))
+            {
+                continue;
+            }
+            let snapshot = handle.snapshot();
+            if !matches!(snapshot.state, SupervisorState::Ready(_))
+                || snapshot.epoch != outcome.epoch
+                || snapshot.config.shares_ember_tools()
+            {
+                continue;
+            }
+            let tools = outcome.result.ok();
+            if let Some(tools) = tools {
                 definitions.extend(
                     tools
                         .into_iter()
@@ -5746,6 +5818,70 @@ impl McpClientManager {
             .await
     }
 
+    fn shared_ember_pin(&self, binding: &McpConnectionBinding) -> Option<&NativeOAuthToolPin> {
+        if !binding.config.shares_ember_tools() {
+            return None;
+        }
+        self.shared_ember_pins
+            .get()?
+            .get(&binding.server_name)
+            .map(Arc::as_ref)
+    }
+
+    async fn shared_ember_binding(
+        &self,
+        binding: McpConnectionBinding,
+        tool: Option<&str>,
+    ) -> Option<McpConnectionBinding> {
+        let pin = self.shared_ember_pin(&binding)?;
+        if tool.is_some_and(|name| !pin.allows_tool(name)) {
+            return None;
+        }
+        self.pin_native_oauth(
+            binding,
+            &pin.endpoint,
+            pin.grant_id,
+            NativeGrantAudience::Ember,
+        )
+        .await
+    }
+
+    async fn shared_ember_definitions(self: &Arc<Self>, name: &str) -> Option<Vec<McpToolDef>> {
+        let binding = self
+            .shared_ember_binding(self.bind_connection(name).await.ok()?, None)
+            .await?;
+        let mut tools = self.bound_tool_definitions(&binding).await.ok()?;
+        let pin = self.shared_ember_pin(&binding)?;
+        tools.retain(|tool| pin.allows_tool(&tool.name));
+        Some(tools)
+    }
+
+    async fn cached_shared_ember_tools(&self, name: &str) -> Option<Vec<McpToolDef>> {
+        let binding = self.bind_connection(name).await.ok()?;
+        let pin = self.shared_ember_pin(&binding)?;
+        // Status inspection cannot initiate provider recovery.
+        let McpServerConfig::Http { url, .. } = &binding.config else {
+            return None;
+        };
+        if *url != pin.endpoint {
+            return None;
+        }
+        let binding = McpConnectionBinding {
+            native_grant: Some(NativeGrantPin {
+                id: pin.grant_id,
+                audience: NativeGrantAudience::Ember,
+            }),
+            ..binding
+        };
+        let mut tools = self
+            .verify_native_binding(&binding)
+            .await
+            .ok()?
+            .current_native_tools()?;
+        tools.retain(|tool| pin.allows_tool(&tool.name));
+        Some(tools)
+    }
+
     async fn pin_native_oauth(
         &self,
         mut binding: McpConnectionBinding,
@@ -5827,13 +5963,9 @@ impl McpClientManager {
             }
         })?;
         let server = self.verify_native_binding(binding).await?;
-        let catalog = server.tools.read().unwrap();
-        catalog
-            .current_native()
-            .map(<[McpToolDef]>::to_vec)
-            .ok_or_else(|| {
-                McpOneShotError::NotDispatched("Verified MCP catalog is not current".into())
-            })
+        server.current_native_tools().ok_or_else(|| {
+            McpOneShotError::NotDispatched("Verified MCP catalog is not current".into())
+        })
     }
 
     async fn verify_native_binding(
@@ -6008,8 +6140,41 @@ impl McpClientManager {
         expected_schema: Value,
         cancel: CancellationToken,
     ) -> Result<String, McpOneShotError> {
-        let server_name = binding.server_name.as_str();
         let deadline = binding.config.tool_call_deadline()?;
+        self.dispatch_tool_once_bound(
+            binding,
+            tool_name,
+            arguments,
+            expected_schema,
+            cancel,
+            deadline,
+        )
+        .await
+    }
+
+    async fn dispatch_tool_once_bound(
+        self: &Arc<Self>,
+        binding: &McpConnectionBinding,
+        tool_name: &str,
+        arguments: Value,
+        expected_schema: Value,
+        cancel: CancellationToken,
+        deadline: phoenix_time::timer::Instant,
+    ) -> Result<String, McpOneShotError> {
+        let shared;
+        let server_name = binding.server_name.as_str();
+        let binding = if binding.config.shares_ember_tools() && binding.native_grant.is_none() {
+            shared = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                () = phoenix_time::timer::sleep_until(deadline) => None,
+                result = self.shared_ember_binding(binding.clone(), Some(tool_name)) => result,
+            }
+            .ok_or_else(|| McpOneShotError::NotDispatched(SHARED_EMBER_UNAVAILABLE.into()))?;
+            &shared
+        } else {
+            binding
+        };
         let preflight = async {
             if self.disabled_servers.read().await.contains(server_name)
                 || !self
@@ -6238,6 +6403,44 @@ impl McpClientManager {
         .await
     }
 
+    async fn call_shared_ember_tool(
+        self: &Arc<Self>,
+        binding: McpConnectionBinding,
+        tool: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+        expected_schema: Option<Value>,
+    ) -> Result<String, McpToolCallError> {
+        let deadline = binding
+            .config
+            .tool_call_deadline()
+            .map_err(|e| McpToolCallError::Failed(e.message().into()))?;
+        let preflight = async {
+            let binding = self.shared_ember_binding(binding, Some(tool)).await?;
+            let schema = if let Some(schema) = expected_schema {
+                schema
+            } else {
+                self.bound_tool_definitions(&binding)
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .find(|definition| definition.name == tool)?
+                    .input_schema
+            };
+            Some((binding, schema))
+        };
+        let (binding, schema) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(McpToolCallError::Cancelled),
+            () = phoenix_time::timer::sleep_until(deadline) => None,
+            result = preflight => result,
+        }
+        .ok_or_else(|| McpToolCallError::Failed(SHARED_EMBER_UNAVAILABLE.into()))?;
+        self.dispatch_tool_once_bound(&binding, tool, arguments, schema, cancel, deadline)
+            .await
+            .map_err(|e| McpToolCallError::Failed(e.message().into()))
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn call_tool_cancellable_bound(
         self: &Arc<Self>,
@@ -6262,6 +6465,18 @@ impl McpClientManager {
                 McpToolCallError::Failed(format!("MCP server '{server_name}' is not connected"))
             })?;
         let snapshot = handle.snapshot();
+        if snapshot.config.shares_ember_tools() {
+            let binding = McpConnectionBinding {
+                server_name: server_name.into(),
+                handle,
+                epoch: snapshot.epoch,
+                config: snapshot.config,
+                native_grant: None,
+            };
+            return self
+                .call_shared_ember_tool(binding, tool_name, arguments, cancel, expected_schema)
+                .await;
+        }
         let invocation_config = snapshot.config;
         let owner_grant_epoch = snapshot.owner_reauthorization_epoch;
         let budget = invocation_config.tool_call_timeout();
@@ -7878,8 +8093,31 @@ impl McpClientManager {
         }).collect()
     }
 
+    fn apply_native_ember_sharing(entry: &Value, config: &mut McpServerConfig) -> Option<()> {
+        if ["oauth", "auth"].iter().any(|key| {
+            entry
+                .get(*key)
+                .and_then(|value| value.get("share_ember_tools"))
+                .is_some()
+        }) {
+            return None;
+        }
+        if let Some(value) = entry.get("share_ember_tools") {
+            let McpServerConfig::Http {
+                auth: HttpAuth::OAuth(oauth),
+                ..
+            } = config
+            else {
+                return None;
+            };
+            oauth.share_ember_tools = value.as_bool()?;
+        }
+        Some(())
+    }
+
     fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
         let mut config = Self::classify_config_entry_inner(name, entry, true)?;
+        Self::apply_native_ember_sharing(entry, &mut config)?;
         if let Some(value) = entry
             .get("oauth")
             .and_then(|oauth| oauth.get("requireSignIn"))
@@ -7989,6 +8227,10 @@ impl McpClientManager {
         cfg: &Value,
         native: bool,
     ) -> Option<McpServerConfig> {
+        if !native && cfg.get("share_ember_tools").is_some() {
+            tracing::warn!(server = %name, "share_ember_tools is only supported in native MCP config; skipping server");
+            return None;
+        }
         if !native
             && cfg
                 .get("oauth")
@@ -8278,6 +8520,10 @@ impl McpServerConfig {
 }
 
 impl McpServerConfig {
+    fn shares_ember_tools(&self) -> bool {
+        oauth_config(self).is_some_and(|oauth| oauth.share_ember_tools)
+    }
+
     fn transport_kind(&self) -> McpTransportKind {
         match self {
             Self::Stdio { .. } => McpTransportKind::Stdio,
@@ -8353,6 +8599,7 @@ pub struct OAuthConfig {
     pub scopes: Vec<String>,
     require_sign_in: bool,
     gmail_desktop: GmailDesktopMode,
+    share_ember_tools: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -8365,6 +8612,16 @@ enum GmailDesktopMode {
 
 fn gmail_desktop_mode(config: &McpServerConfig) -> GmailDesktopMode {
     oauth_config(config).map_or(GmailDesktopMode::Off, |config| config.gmail_desktop)
+}
+
+/// Exact tool names accepted by native MCP opt-in and tool restrictions.
+#[must_use]
+pub fn valid_native_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
 fn ember_desktop_read_only_scopes(scopes: &[String]) -> bool {
@@ -8597,6 +8854,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_ember_policy_keeps_first_projection_on_reattachment() {
+        let pin = |tool: &str| {
+            Arc::new(NativeOAuthToolPin {
+                endpoint: "https://oauth.example/mcp".into(),
+                grant_id: McpOAuthGrantId::generate(),
+                tools: BTreeSet::from([tool.to_owned()]),
+            })
+        };
+        let first = pin("read");
+        for original in [BTreeMap::new(), BTreeMap::from([("mail".into(), first)])] {
+            let manager = McpClientManager::new();
+            manager.install_shared_ember_pins(original.clone());
+            manager.install_shared_ember_pins(BTreeMap::from([
+                ("mail".into(), pin("write")),
+                ("new-slot".into(), pin("read")),
+            ]));
+            let installed = manager.shared_ember_pins.get().unwrap();
+            assert_eq!(installed.len(), original.len());
+            for (slot, pin) in original {
+                assert!(Arc::ptr_eq(&installed[&slot], &pin));
+            }
+        }
+    }
+
+    #[test]
     fn ready_replacement_selects_its_retained_issuer_not_the_first_sibling() {
         let retained = Some("https://retained.example");
         let prm = oauth::ProtectedResourceMetadata {
@@ -8660,6 +8942,7 @@ mod tests {
             require_sign_in: true,
             gmail_desktop: GmailDesktopMode::Off,
             client_id: Some("public-app".into()),
+            share_ember_tools: false,
             scopes: vec!["fixture.read".into(), "fixture.write".into()],
             callback: None,
         };
@@ -9526,6 +9809,39 @@ args = ["\u0000"]
         );
     }
 
+    #[test]
+    fn native_ember_sharing_switch_is_explicit_and_oauth_only() {
+        let parse = |entry: Value| McpClientManager::classify_native_config_entry("slot", &entry);
+        let mut oauth = serde_json::json!({"type":"http", "url":"https://example.test/mcp", "oauth":{"clientId":"client"}});
+        assert!(!parse(oauth.clone()).unwrap().shares_ember_tools());
+        for enabled in [true, false] {
+            oauth["share_ember_tools"] = enabled.into();
+            assert_eq!(parse(oauth.clone()).unwrap().shares_ember_tools(), enabled);
+        }
+        oauth["share_ember_tools"] = serde_json::json!(["read"]);
+        assert!(parse(oauth).is_none());
+        assert!(
+            parse(serde_json::json!({"command":"fixture", "share_ember_tools":true})).is_none()
+        );
+        assert!(parse(serde_json::json!({"type":"http", "url":"https://example.test/mcp", "share_ember_tools":true})).is_none());
+        assert!(parse(serde_json::json!({"type":"http", "url":"https://example.test/mcp", "oauth":{"clientId":"client", "share_ember_tools":true}})).is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_ember_tool_cannot_dispatch_without_a_guard() {
+        let (mut server, requests, _) = fake_server(vec![]);
+        server.config = McpClientManager::classify_native_config_entry("slot", &serde_json::json!({
+            "type":"http", "url":"https://example.test/mcp", "oauth":{"clientId":"client"}, "share_ember_tools":true
+        })).unwrap();
+        assert!(matches!(
+            server
+                .call_tool("read", serde_json::json!({}), &CancellationToken::new())
+                .await,
+            Err(McpRequestError::NotDispatched(_))
+        ));
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn list_tools_follows_next_cursor_pagination() {
         let (server, requests, _) = fake_server(vec![
@@ -10301,6 +10617,145 @@ args = ["\u0000"]
         assert_eq!(server.tools()[0].input_schema, old);
         assert!(server.matches_current_schema("report", &new));
         assert!(!server.matches_current_schema("report", &old));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn shared_ember_inspection_tracks_guarded_catalog_after_invalidation() {
+        const SLOT: &str = "shared-fixture";
+        const ENDPOINT: &str = "https://provider.invalid/mcp";
+
+        async fn assert_inspection(manager: &McpClientManager, expected: Option<&[&str]>) {
+            let statuses = manager.status_with_owner_replacement(false).await;
+            assert_eq!(statuses.len(), 1);
+            assert_eq!(statuses[0].name, SLOT);
+            assert_eq!(statuses[0].tools, expected.unwrap_or_default());
+            assert_eq!(statuses[0].tool_count, expected.unwrap_or_default().len());
+
+            let mut catalogs = manager.cached_tool_catalogs().await;
+            assert_eq!(catalogs.len(), 1);
+            let (name, tools) = catalogs.pop().unwrap();
+            assert_eq!(name, SLOT);
+            assert_eq!(
+                tools.as_ref().map(|tools| tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>()),
+                expected.map(<[_]>::to_vec)
+            );
+        }
+
+        let config = McpServerConfig::Http {
+            url: ENDPOINT.into(),
+            auth: HttpAuth::OAuth(OAuthConfig {
+                share_ember_tools: true,
+                ..OAuthConfig::default()
+            }),
+            headers: HashMap::new(),
+            tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
+        };
+        let list = |names: &[&str]| {
+            let tools: Vec<_> = names
+                .iter()
+                .map(|name| serde_json::json!({"name": name, "inputSchema": {"type": "object"}}))
+                .collect();
+            exchange(Ok(serde_json::json!({"tools": tools})))
+        };
+        let (mut server, requests, _) = fake_server_with_config(
+            vec![
+                list(&["read", "retired"]),
+                list(&["read", "retired"]),
+                list(&["read", "unselected"]),
+            ],
+            config.clone(),
+        );
+        server.name = SLOT.into();
+        server.list_tools().await.unwrap();
+        let sink = notification_sink(
+            SLOT,
+            &server.tools,
+            &server.tools_changed,
+            &server.session_reset,
+        );
+        let bearer = Arc::clone(&server.oauth_bearer);
+        let manager = Arc::new(McpClientManager::new());
+        let store = manager.oauth.store();
+        let grant = store
+            .replace_token(&OAuthTokenWrite {
+                server_name: SLOT.into(),
+                resource: ENDPOINT.into(),
+                access_token: "synthetic".into(),
+                expires_at: oauth::now_unix() + 3600,
+                refresh_token: None,
+                scopes: vec![],
+                refresh_target: Some(McpOAuthRefreshTarget {
+                    issuer: "https://provider.invalid".into(),
+                    token_endpoint: "https://provider.invalid/token".into(),
+                    client_id: "synthetic".into(),
+                }),
+                loopback_registration_id: None,
+                gmail_desktop_binding: None,
+            })
+            .await
+            .unwrap();
+        *bearer.write().unwrap() = Some(OAuthBearer::new("synthetic".into(), grant));
+        manager.set_native_oauth_config_reader(Arc::new(move || {
+            Some(HashMap::from([(SLOT.into(), config.clone())]))
+        }));
+        manager.install_shared_ember_pins(BTreeMap::from([(
+            SLOT.into(),
+            Arc::new(NativeOAuthToolPin {
+                endpoint: ENDPOINT.into(),
+                grant_id: grant,
+                tools: BTreeSet::from(["read".into(), "retired".into()]),
+            }),
+        )]));
+        let handle = SupervisorHandle::connected_from_source(server, true);
+        let epoch = handle.snapshot().epoch;
+        manager
+            .servers
+            .write()
+            .await
+            .insert(SLOT.into(), handle.clone());
+
+        assert_inspection(&manager, None).await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(manager.tool_definitions().await.len(), 2);
+        assert_inspection(&manager, Some(&["read", "retired"])).await;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        sink.on_message(serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/tools/list_changed"
+        }));
+        assert_inspection(&manager, None).await;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let definitions = manager.tool_definitions().await;
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].0, SLOT);
+        assert_eq!(definitions[0].1.name, "read");
+        assert_inspection(&manager, Some(&["read"])).await;
+        for denied in ["unselected", "retired"] {
+            assert!(manager
+                .call_tool(SLOT, denied, serde_json::json!({}))
+                .await
+                .unwrap_err()
+                .contains("EUNAVAIL"));
+        }
+        assert_eq!(requests.lock().unwrap().len(), 3);
+
+        let installed = bearer.write().unwrap().take();
+        assert_inspection(&manager, None).await;
+        assert_eq!(
+            handle.snapshot().epoch,
+            epoch,
+            "inspection must not claim recovery"
+        );
+        *bearer.write().unwrap() = installed;
+        store.delete_grant(SLOT, grant).await.unwrap();
+        assert_inspection(&manager, None).await;
+        assert_eq!(handle.snapshot().epoch, epoch);
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        manager.shutdown().await;
     }
 
     fn http_none_config(url: &str) -> McpServerConfig {

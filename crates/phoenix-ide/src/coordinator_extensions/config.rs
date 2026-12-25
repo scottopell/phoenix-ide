@@ -5,6 +5,7 @@
 
 use crate::tools::mcp::{HttpAuth, McpClientManager, McpServerConfig};
 use phoenix_core::domain::product_conversation::ProductConversationId;
+pub(super) use phoenix_mcp::valid_native_tool_name as valid_tool_name;
 use phoenix_skills::external::is_valid_extension_name;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,19 +47,7 @@ struct RawNativeOAuthServer {
     tools: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeOAuthServer {
-    pub endpoint: String,
-    pub grant_id: phoenix_db::McpOAuthGrantId,
-    pub tools: BTreeSet<String>,
-}
-
-impl NativeOAuthServer {
-    #[must_use]
-    pub fn allows_tool(&self, tool: &str) -> bool {
-        self.tools.contains(tool)
-    }
-}
+pub type NativeOAuthServer = std::sync::Arc<phoenix_mcp::NativeOAuthToolPin>;
 
 /// One scope's explicit activation of definitions for one identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -196,22 +185,14 @@ fn parse_native_oauth(
         }
         validated.insert(
             name,
-            NativeOAuthServer {
+            std::sync::Arc::new(phoenix_mcp::NativeOAuthToolPin {
                 endpoint: server.endpoint,
                 grant_id: server.grant_id,
                 tools: server.tools.into_iter().collect(),
-            },
+            }),
         );
     }
     validated
-}
-
-pub(super) fn valid_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
 fn parse_server(name: &str, entry: &toml::Value) -> Result<McpServerConfig, String> {

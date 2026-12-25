@@ -235,3 +235,9 @@ quote or backtick and a line number. The runtime manager receives the extension
 snapshot at construction on the server path; the ordinary-only `drive_turn`
 runtime and test constructors default to an empty one and never serve a
 Coordinator. With named Coordinators enabled, startup waits at most five seconds for the isolated extension-defined pool before recovering turns. Pinned native OAuth slots connect through ordinary background discovery; they may not be ready when a turn recovers. Without named Coordinators, Ember's extension-defined pool also connects in the background. A server that has not connected does not expose tools.
+
+To share Ember's tool selection with ordinary conversations, add
+[`share_ember_tools = true`](../mcp/executive.md#share-one-tool-selection-with-ember)
+to that slot in native `config.toml`, then restart Phoenix. The existing Ember
+pin above is the only list; edit just `tools` and restart to add or remove names.
+The flag does not activate Ember, grant scopes or validate a tool's effects.

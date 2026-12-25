@@ -636,3 +636,5 @@ Configured compaction thresholds are absolute token counts that only lower the d
 Ready owner sign-in can replace an exact expired legacy OAuth predecessor without keeping its bearer installed: [396](396_keep-expired-legacy-native-login-for-owner-replacement.md), extending ADR-388 and affecting REQ-MCP-022.
 
 A direct credential-verified local owner can explicitly replace a bound native MCP login without removing the slot. The exact-save receipt is not account continuity or transferable approval: [399](399_explicit-owner-replacement-of-a-bound-native-mcp-login.md), extending ADR-388 and affecting REQ-MCP-022/023 and REQ-CEXT-010.
+
+An explicitly shared native OAuth slot uses Ember's trusted exact grant pin as the only tool selection: [401](401_share-embers-native-oauth-tool-selection.md), affecting REQ-MCP-024 and REQ-CEXT-010.
