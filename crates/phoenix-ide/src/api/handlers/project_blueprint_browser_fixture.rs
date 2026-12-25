@@ -207,6 +207,35 @@ struct ProjectEditLlm(
 );
 
 #[cfg(unix)]
+fn assert_current_patch_result(
+    current_turn: &[phoenix_core::domain::llm_types::LlmMessage],
+    invocation_id: &str,
+    expect_error: bool,
+) {
+    use phoenix_core::domain::llm_types::ContentBlock;
+    let blocks = || current_turn.iter().flat_map(|message| &message.content);
+    let patch_attempts: Vec<_> = blocks()
+        .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+        .collect();
+    assert!(
+        matches!(patch_attempts.as_slice(), [ContentBlock::ToolUse { id, name, .. }] if id == invocation_id && name == "patch"),
+        "expected one current patch attempt: {patch_attempts:?}"
+    );
+    let results: Vec<_> = blocks()
+        .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+        .collect();
+    assert_eq!(
+        results.len(),
+        1,
+        "expected only the current patch result: {results:?}"
+    );
+    assert!(
+        matches!(results.as_slice(), [ContentBlock::ToolResult { tool_use_id, is_error, .. }] if tool_use_id == invocation_id && *is_error == expect_error),
+        "current patch result did not match invocation and expected outcome: {results:?}"
+    );
+}
+
+#[cfg(unix)]
 #[async_trait::async_trait]
 impl phoenix_llm::LlmService for ProjectEditLlm {
     async fn complete(
@@ -271,39 +300,8 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
                 false,
             ),
             1 => {
-                let results: Vec<_> = current_turn
-                    .iter()
-                    .flat_map(|message| &message.content)
-                    .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
-                    .collect();
-                let patch_attempts: Vec<_> = current_turn
-                    .iter()
-                    .flat_map(|message| &message.content)
-                    .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
-                    .collect();
-                assert!(
-                    matches!(patch_attempts.as_slice(), [ContentBlock::ToolUse { id, name, .. }] if id == invocation_id && name == "patch"),
-                    "expected one current patch attempt: {patch_attempts:?}"
-                );
-                let correlated_results: Vec<_> = results.iter().filter(|block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == invocation_id)).collect();
-                assert_eq!(
-                    results.len(),
-                    1,
-                    "expected only the current patch result: {results:?}"
-                );
-                assert_eq!(
-                    correlated_results.len(),
-                    1,
-                    "expected one correlated result: {results:?}"
-                );
+                assert_current_patch_result(current_turn, invocation_id, wrong_ordinal_attempt);
                 if wrong_ordinal_attempt {
-                    assert!(
-                        matches!(
-                            correlated_results[0],
-                            ContentBlock::ToolResult { is_error: true, .. }
-                        ),
-                        "wrong-ordinal patch was not refused: {results:?}"
-                    );
                     (
                         vec![ContentBlock::Text {
                             text: "The wrong-ordinal edit was refused; no fallback was attempted."
@@ -312,16 +310,6 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
                         true,
                     )
                 } else {
-                    assert!(
-                        matches!(
-                            correlated_results[0],
-                            ContentBlock::ToolResult {
-                                is_error: false,
-                                ..
-                            }
-                        ),
-                        "provider did not receive the successful patch result: {results:?}"
-                    );
                     (
                         vec![ContentBlock::Text {
                             text: self.1.reply().into(),
