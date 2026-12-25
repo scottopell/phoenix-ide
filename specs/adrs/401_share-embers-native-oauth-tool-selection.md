@@ -11,6 +11,13 @@ and an explicitly opted-in Ember, with no per-use prompt. Keeping a native list
 and requiring Ember's trusted grant pin to cover it would reinforce the existing
 trust boundary but force the operator to edit two lists for every new tool.
 
+## Options considered
+
+- Keep a native allowlist and require the trusted Ember pin to cover it. This
+  preserves the trust boundary but requires two edits for one selection change.
+- Let an opted-in native slot reuse the trusted Ember pin. This preserves
+  independent Ember activation and keeps one authoritative list of names.
+
 ## Decision
 
 Keep the existing trusted Ember pin as the only source of names. An explicit

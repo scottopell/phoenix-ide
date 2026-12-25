@@ -399,7 +399,7 @@ async fn qualify() {
         .arg("scripts/mcp-first-sign-in-journey.mjs")
         .current_dir(workspace.join("ui"))
         .env("PHOENIX_MCP_FIXTURE_BASE", base)
-        .env("PHOENIX_MCP_FIXTURE_CALLBACK", redirect)
+        .env("PHOENIX_MCP_FIXTURE_CALLBACK", &redirect)
         .env("PHOENIX_MCP_FIXTURE_PROVIDER", provider_base)
         .env("PHOENIX_MCP_FIXTURE_PASSWORD", OWNER)
         .kill_on_drop(true);
