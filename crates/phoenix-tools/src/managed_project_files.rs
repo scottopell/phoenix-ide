@@ -111,6 +111,24 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn substituted_checkout_is_not_used() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        let moved = parent.path().join("moved");
+        std::fs::create_dir(&root).unwrap();
+        let metadata = std::fs::metadata(&root).unwrap();
+        let identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert!(matches!(
+            create(&root, &identity, "target", b"data"),
+            Err(CreateError::Refused(_))
+        ));
+        assert!(!root.join("target").exists());
+        assert!(!moved.join("target").exists());
+    }
+
+    #[test]
     fn competing_creations_have_one_winner() {
         let root = tempfile::tempdir().unwrap();
         let metadata = std::fs::metadata(root.path()).unwrap();
