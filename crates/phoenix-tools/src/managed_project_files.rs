@@ -159,6 +159,24 @@ mod tests {
     }
 
     #[test]
+    fn hard_link_to_external_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("managed");
+        std::fs::create_dir(&root).unwrap();
+        let external = tmp.path().join("external");
+        std::fs::write(&external, b"private").unwrap();
+        std::fs::hard_link(&external, root.join("linked")).unwrap();
+        let metadata = std::fs::metadata(&root).unwrap();
+        let identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        assert!(read(&root, &identity, "linked").is_err());
+        assert!(matches!(
+            create(&root, &identity, "linked", b"new"),
+            Err(CreateError::Refused(_))
+        ));
+        assert_eq!(std::fs::read(external).unwrap(), b"private");
+    }
+
+    #[test]
     fn managed_root_read_and_no_clobber_creation() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("managed");
