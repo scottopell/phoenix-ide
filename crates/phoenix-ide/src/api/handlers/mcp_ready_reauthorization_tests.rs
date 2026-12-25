@@ -435,7 +435,7 @@ async fn json_body(response: Response) -> Value {
 enum ReadyState<'a> {
     Eligible,
     ConsentPending(&'a str),
-    Reauthorized,
+    Reauthorized(McpOAuthGrantId),
 }
 
 async fn expect_ready(app: &Router, cookie: &str, expected: ReadyState<'_>) {
@@ -450,13 +450,26 @@ async fn expect_ready(app: &Router, cookie: &str, expected: ReadyState<'_>) {
     assert_eq!(row["state"], "ready");
     assert_eq!(
         row["can_reauthorize"].as_bool().unwrap_or(false),
-        matches!(expected, ReadyState::Eligible),
+        matches!(expected, ReadyState::Eligible | ReadyState::Reauthorized(_)),
         "{expected:?}"
     );
     let attempt_id = match expected {
         ReadyState::ConsentPending(attempt_id) => Some(attempt_id),
-        ReadyState::Eligible | ReadyState::Reauthorized => None,
+        ReadyState::Eligible | ReadyState::Reauthorized(_) => None,
     };
+    let predecessor = match expected {
+        ReadyState::Reauthorized(id) => json!(id),
+        _ => Value::Null,
+    };
+    assert_eq!(row["replacement_predecessor"], predecessor);
+    assert_eq!(
+        row["ready_reauthorization_status"],
+        if attempt_id.is_some() {
+            "pending"
+        } else {
+            "no_pending_attempt"
+        }
+    );
     assert_eq!(row["ready_reauthorization_attempt_id"].as_str(), attempt_id);
     assert!(row["pending_oauth_url"].is_null());
     assert_eq!(row["tool_count"], 2);
@@ -1059,8 +1072,13 @@ async fn journey(home: &Path, interrupt: bool) {
         }
     }
 
-    expect_ready(&app, &cookie, ReadyState::Reauthorized).await;
     let replacement = saved_grant(&db).await;
+    expect_ready(
+        &app,
+        &cookie,
+        ReadyState::Reauthorized(replacement.grant_id),
+    )
+    .await;
     assert_ne!(replacement.grant_id, legacy);
     assert_eq!(replacement.token.scopes, provider.scope);
     assert!(

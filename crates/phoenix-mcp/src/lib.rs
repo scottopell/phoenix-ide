@@ -520,6 +520,16 @@ pub enum McpAuthKind {
     Oauth,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "ready_reauthorization_status", rename_all = "snake_case")]
+pub enum ReadyReauthorizationStatus {
+    NoPendingAttempt,
+    Pending {
+        ready_reauthorization_attempt_id: uuid::Uuid,
+    },
+    Unavailable,
+}
+
 /// Status of one MCP server (for API responses, REQ-MCP-013, REQ-MCP-018).
 /// A failed server is retained here with its error rather than vanishing, so a
 /// misconfiguration is distinguishable from a server merely awaiting auth.
@@ -534,10 +544,12 @@ pub struct McpServerStatus {
     pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_reauthorize: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement_predecessor: Option<McpOAuthGrantId>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reauthorization_login_expired: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ready_reauthorization_attempt_id: Option<uuid::Uuid>,
+    #[serde(flatten)]
+    pub ready_reauthorization: ReadyReauthorizationStatus,
     /// Set while the server is waiting for the user to complete an OAuth flow.
     pub pending_oauth_url: Option<String>,
     /// Latest failed attempt or actionable failure; cleared on readiness.
@@ -1856,6 +1868,38 @@ enum OAuthCancellation<'a> {
 }
 
 impl FlowSnapshot {
+    fn refresh_target(&self) -> McpOAuthRefreshTarget {
+        McpOAuthRefreshTarget {
+            issuer: self.issuer.clone(),
+            token_endpoint: self.token_endpoint.clone(),
+            client_id: self.registration.credentials().client_id.clone(),
+        }
+    }
+
+    async fn exchange_for_slot(
+        &self,
+        oauth: &OAuthRuntime,
+        name: &str,
+        code: &str,
+    ) -> Result<(oauth::TokenResponse, Option<Arc<GmailDesktopDispatch>>), OAuthCallbackError> {
+        if !self.registration.is_gmail_desktop() {
+            return Ok((self.exchange_ordinary(code).await?, None));
+        }
+        let desktop = oauth
+            .gmail_desktop_dispatch(name, &self.config)
+            .ok_or(OAuthCallbackError::Superseded)?;
+        let credential = desktop.credential().ok_or(OAuthCallbackError::Superseded)?;
+        let response = oauth::exchange_gmail_desktop_code(
+            &self.registration.credentials().client_id,
+            credential.secret(),
+            &self.redirect_uri,
+            code,
+            &self.pkce_verifier,
+        )
+        .await?;
+        Ok((response, Some(desktop)))
+    }
+
     async fn exchange_ordinary(
         &self,
         code: &str,
@@ -2162,33 +2206,54 @@ impl Registration {
     }
 }
 
+#[derive(Clone, Copy)]
 enum RegistrationLookup<'a> {
     Shared,
     Loopback(&'a str),
     Bound(&'a LoopbackRegistration),
 }
 
-/// Resolve a usable authorization server from the resource's advertised list
-/// (REQ-MCP-009, REQ-MCP-010): the first issuer with both valid metadata and
-/// an existing client registration wins; otherwise the first with valid
-/// metadata (the DCR fallback). An advertised server that fails discovery
-/// (unreachable, no PKCE, malformed metadata) is skipped rather than failing
-/// the flow while a usable sibling remains.
+fn authorization_servers_for_lookup(
+    prm: &oauth::ProtectedResourceMetadata,
+    retained_issuer: Option<&str>,
+) -> Result<Vec<String>, oauth::OAuthRequestError> {
+    let Some(issuer) = retained_issuer else {
+        return Ok(prm.authorization_servers.clone());
+    };
+    if prm
+        .authorization_servers
+        .iter()
+        .any(|advertised| advertised.trim_end_matches('/') == issuer.trim_end_matches('/'))
+    {
+        Ok(vec![issuer.to_owned()])
+    } else {
+        Err(oauth::OAuthRequestError::Rejected(
+            "the retained authorization server is no longer advertised".into(),
+        ))
+    }
+}
+
 async fn resolve_authorization_server(
     oauth_rt: &OAuthRuntime,
     client: &reqwest::Client,
     prm: &oauth::ProtectedResourceMetadata,
     lookup: RegistrationLookup<'_>,
+    retained_issuer: Option<&str>,
     accept_registration: impl Fn(&Registration) -> bool,
 ) -> Result<(oauth::AuthServerMetadata, Option<Registration>), oauth::OAuthRequestError> {
     let store = oauth_rt.store();
+    let issuers = authorization_servers_for_lookup(prm, retained_issuer)?;
     let mut fallback: Option<oauth::AuthServerMetadata> = None;
     let mut errors = Vec::new();
-    for issuer in &prm.authorization_servers {
+    for issuer in issuers {
         let metadata = match oauth::fetch_auth_server_metadata(
             client,
-            issuer,
-            oauth::IssuerTrust::ResourceAdvertised,
+            &issuer,
+            if retained_issuer.is_some() {
+                oauth::IssuerTrust::Strict
+            } else {
+                oauth::IssuerTrust::ResourceAdvertised
+            },
         )
         .await
         {
@@ -2408,7 +2473,7 @@ async fn discover_refresh_target(
         .map_err(RefreshFailure::metadata)?;
     let lookup = bound.map_or(RegistrationLookup::Shared, RegistrationLookup::Bound);
     let (metadata, registration) =
-        resolve_authorization_server(oauth_rt, client, &prm, lookup, |_| true)
+        resolve_authorization_server(oauth_rt, client, &prm, lookup, None, |_| true)
             .await
             .map_err(|error| match error {
                 oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
@@ -2873,6 +2938,7 @@ async fn begin_oauth_flow(
 }
 
 struct RetainedOAuthRequest {
+    issuer: Option<String>,
     scopes: Vec<String>,
     loopback_registration_id: Option<i64>,
 }
@@ -2937,6 +3003,29 @@ async fn ready_resource_metadata_challenge(url: &str) -> Option<HashMap<String, 
     Some(HashMap::from([("resource_metadata".into(), metadata)]))
 }
 
+async fn discover_oauth_resource_metadata(
+    client: &reqwest::Client,
+    url: &str,
+    challenge: &HashMap<String, String>,
+    retained: Option<&RetainedOAuthRequest>,
+) -> Result<oauth::ProtectedResourceMetadata, oauth::OAuthRequestError> {
+    use oauth::ResourceMetadataDiscovery::{AdvertisedOnly, AllowOriginFallback};
+    let discovery = if retained.is_some_and(|request| request.issuer.is_some()) {
+        AdvertisedOnly
+    } else {
+        AllowOriginFallback
+    };
+    match oauth::discover_protected_resource_metadata(client, url, challenge, discovery).await {
+        Err(error) if retained.is_some() => {
+            let Some(discovered) = ready_resource_metadata_challenge(url).await else {
+                return Err(error);
+            };
+            oauth::discover_protected_resource_metadata(client, url, &discovered, discovery).await
+        }
+        result => result,
+    }
+}
+
 #[allow(clippy::too_many_lines)] // Authorization discovery and the matching flow record share one scope.
 async fn prepare_oauth_flow(
     oauth_rt: &OAuthRuntime,
@@ -2972,11 +3061,6 @@ async fn prepare_oauth_flow(
         .unwrap_or_default();
 
     let (metadata, registration, scopes) = if desktop {
-        if retained.is_some() {
-            return Err(oauth::OAuthRequestError::Permanent(
-                "Gmail Desktop is not eligible for legacy OAuth replacement".into(),
-            ));
-        }
         let unavailable = || {
             oauth::OAuthRequestError::Permanent("Gmail Desktop client is unavailable; check the protected user configuration and reload".into())
         };
@@ -2996,17 +3080,16 @@ async fn prepare_oauth_flow(
             token_endpoint_auth_method: "client_secret_post".into(),
             redirect_uri: None,
         });
-        (metadata, registration, scopes.to_vec())
+        (
+            metadata,
+            registration,
+            retained
+                .as_ref()
+                .map_or_else(|| scopes.to_vec(), |request| request.scopes.clone()),
+        )
     } else {
-        let prm = match oauth::fetch_protected_resource_metadata(&client, url, &challenge).await {
-            Err(error) if retained.is_some() => {
-                let Some(discovered) = ready_resource_metadata_challenge(url).await else {
-                    return Err(error);
-                };
-                oauth::fetch_protected_resource_metadata(&client, url, &discovered).await?
-            }
-            result => result?,
-        };
+        let prm =
+            discover_oauth_resource_metadata(&client, url, &challenge, retained.as_ref()).await?;
         let bound = if let Some(id) = retained
             .as_ref()
             .and_then(|request| request.loopback_registration_id)
@@ -3031,8 +3114,15 @@ async fn prepare_oauth_flow(
                 _ => RegistrationLookup::Shared,
             }
         };
-        let (metadata, cached_registration) =
-            resolve_authorization_server(oauth_rt, &client, &prm, lookup, |cached| {
+        let (metadata, cached_registration) = resolve_authorization_server(
+            oauth_rt,
+            &client,
+            &prm,
+            lookup,
+            retained
+                .as_ref()
+                .and_then(|request| request.issuer.as_deref()),
+            |cached| {
                 retained.as_ref().is_none_or(|retained| {
                     matches_retained_oauth_registration(
                         cached,
@@ -3041,8 +3131,9 @@ async fn prepare_oauth_flow(
                         &redirect_uri,
                     )
                 })
-            })
-            .await?;
+            },
+        )
+        .await?;
 
         let registration = if retained.is_some() {
             cached_registration.ok_or_else(|| {
@@ -3063,7 +3154,7 @@ async fn prepare_oauth_flow(
             .await
             .map_err(oauth::OAuthRequestError::Permanent)?
         };
-        let scopes = retained.map_or_else(
+        let scopes = retained.as_ref().map_or_else(
             || {
                 ordinary_oauth_scopes(
                     configured_oauth,
@@ -3072,7 +3163,7 @@ async fn prepare_oauth_flow(
                     &extra_scopes,
                 )
             },
-            |request| request.scopes,
+            |request| request.scopes.clone(),
         );
         (metadata, registration, scopes)
     };
@@ -3080,7 +3171,7 @@ async fn prepare_oauth_flow(
     let pkce = oauth::generate_pkce();
     let state_nonce = oauth::generate_state_nonce();
     let resource = oauth::canonical_resource(url);
-    let auth_url = oauth::build_authorization_url(
+    let mut auth_url = oauth::build_authorization_url(
         &metadata,
         registration.credentials(),
         &redirect_uri,
@@ -3091,6 +3182,15 @@ async fn prepare_oauth_flow(
     )
     .map_err(oauth::OAuthRequestError::Permanent)?;
 
+    if desktop && retained.is_some() {
+        let mut url = reqwest::Url::parse(&auth_url).map_err(|_| {
+            oauth::OAuthRequestError::Permanent("Invalid Desktop authorization URL".into())
+        })?;
+        url.query_pairs_mut()
+            .append_pair("access_type", "offline")
+            .append_pair("prompt", "consent select_account");
+        auth_url = url.to_string();
+    }
     let flow = PendingAuthFlow {
         www_authenticate: www_authenticate.map(str::to_owned),
         owner: None,
@@ -3311,6 +3411,7 @@ struct NativeSlotAccess {
 enum NativeGrantAudience {
     Ember,
     Named,
+    OwnerReplacement,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3340,27 +3441,6 @@ impl NativeSlotAccess {
             .await
             .ok()??;
         (candidate == NativeOAuthGrantCandidate::RefreshBound(pin.id)).then_some(snapshot)
-    }
-
-    async fn current_candidate(
-        &self,
-        name: &str,
-        config: &McpServerConfig,
-        incarnation: uuid::Uuid,
-        epoch: u64,
-        purpose: NativeSlotPurpose,
-    ) -> Option<(NativeOAuthGrantCandidate, supervisor::Snapshot)> {
-        self.current_candidate_checked(
-            name,
-            config,
-            incarnation,
-            epoch,
-            purpose,
-            NativeGrantAudience::Named,
-        )
-        .await
-        .ok()
-        .flatten()
     }
 
     async fn current_candidate_checked(
@@ -3395,11 +3475,16 @@ impl NativeSlotAccess {
                     store.native_maintenance_candidate(name, &resource).await
                 }
             },
-            (GmailDesktopMode::Bound(binding), NativeGrantAudience::Ember) => {
+            (
+                GmailDesktopMode::Bound(binding),
+                NativeGrantAudience::Ember | NativeGrantAudience::OwnerReplacement,
+            ) => {
                 let Some((client_id, _, scopes)) = configured_gmail_desktop(config) else {
                     return Ok(None);
                 };
-                if !ember_desktop_read_only_scopes(scopes) {
+                if matches!(audience, NativeGrantAudience::Ember)
+                    && !ember_desktop_read_only_scopes(scopes)
+                {
                     return Ok(None);
                 }
                 let target = McpOAuthRefreshTarget {
@@ -3424,6 +3509,34 @@ impl NativeSlotAccess {
             .map(|candidate| (candidate, snapshot)))
     }
 
+    fn native_source_matches(
+        &self,
+        oauth: &OAuthRuntime,
+        name: &str,
+        config: &McpServerConfig,
+    ) -> Option<impl Fn() -> bool + Send + Sync + 'static> {
+        let reader = self.config_reader.read().unwrap().clone()?;
+        let desktop_path = if matches!(gmail_desktop_mode(config), GmailDesktopMode::Bound(_)) {
+            Some(oauth.gmail_desktop_config_path.get()?.clone())
+        } else {
+            None
+        };
+        let name = name.to_owned();
+        let config = config.clone();
+        Some(move || {
+            let Some(mut current) = reader().and_then(|mut entries| entries.remove(&name)) else {
+                return false;
+            };
+            if let Some(path) = &desktop_path {
+                if gmail_desktop_mode(&current) != GmailDesktopMode::Unavailable {
+                    return false;
+                }
+                bind_native_gmail_desktop_slot(path, &name, &mut current);
+            }
+            current == config
+        })
+    }
+
     async fn current_native_snapshot(
         &self,
         oauth: &OAuthRuntime,
@@ -3432,32 +3545,11 @@ impl NativeSlotAccess {
         incarnation: uuid::Uuid,
         epoch: u64,
     ) -> Option<supervisor::Snapshot> {
-        let Some(reader) = self.config_reader.read().unwrap().clone() else {
-            return None;
-        };
-        let desktop_path = if matches!(gmail_desktop_mode(config), GmailDesktopMode::Bound(_)) {
-            let Some(path) = oauth.gmail_desktop_config_path.get().cloned() else {
-                return None;
-            };
-            Some(path)
-        } else {
-            None
-        };
-        let current = {
-            let name = name.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let mut current = reader()?.remove(&name)?;
-                if let Some(path) = desktop_path {
-                    if gmail_desktop_mode(&current) != GmailDesktopMode::Unavailable {
-                        return None;
-                    }
-                    bind_native_gmail_desktop_slot(&path, &name, &mut current);
-                }
-                Some(current)
-            })
+        let matches_source = self.native_source_matches(oauth, name, config)?;
+        if !tokio::task::spawn_blocking(matches_source)
             .await
-        };
-        if !current.is_ok_and(|current| current.as_ref() == Some(config)) {
+            .unwrap_or(false)
+        {
             return None;
         }
         if self.pending_urls.read().await.contains_key(name)
@@ -3817,28 +3909,7 @@ impl McpClientManager {
             (name.clone(), flow.snapshot())
         };
 
-        let desktop = if flow.registration.is_gmail_desktop() {
-            Some(
-                self.oauth
-                    .gmail_desktop_dispatch(&name, &flow.config)
-                    .ok_or(OAuthCallbackError::Superseded)?,
-            )
-        } else {
-            None
-        };
-        let response = if let Some(guard) = &desktop {
-            let credential = guard.credential().ok_or(OAuthCallbackError::Superseded)?;
-            oauth::exchange_gmail_desktop_code(
-                &flow.registration.credentials().client_id,
-                credential.secret(),
-                &flow.redirect_uri,
-                code,
-                &flow.pkce_verifier,
-            )
-            .await?
-        } else {
-            flow.exchange_ordinary(code).await?
-        };
+        let (response, desktop) = flow.exchange_for_slot(&self.oauth, &name, code).await?;
 
         // Resolve the flow BEFORE persisting -- and only if it is still the
         // one this callback authorized. A reload may have cancelled/replaced
@@ -5385,8 +5456,13 @@ impl McpClientManager {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     pub async fn status(&self) -> Vec<McpServerStatus> {
+        self.status_with_owner_replacement(false).await
+    }
+
+    /// Include refresh-bound confirmation data only for a verified direct local owner.
+    #[allow(clippy::too_many_lines)]
+    pub async fn status_with_owner_replacement(&self, direct_owner: bool) -> Vec<McpServerStatus> {
         self.expire_finished_oauth_listeners().await;
         let handles: Vec<(String, SupervisorHandle)> = self
             .servers
@@ -5436,15 +5512,21 @@ impl McpClientManager {
                 }
                 SupervisorState::Removed => continue,
             };
-            let ready_reauthorization_attempt_id = (state == McpConnState::Ready)
-                .then(|| self.ready_reauthorization_attempt_id(&name, &handle, snapshot.epoch))
-                .flatten();
-            let repair =
-                if state == McpConnState::Ready && ready_reauthorization_attempt_id.is_none() {
-                    self.ready_reauthorization_target(&name).await
-                } else {
-                    None
-                };
+            let ready_reauthorization = if state == McpConnState::Ready {
+                self.ready_reauthorization_status(&name, &handle, snapshot.epoch)
+                    .await
+            } else {
+                ReadyReauthorizationStatus::NoPendingAttempt
+            };
+            let repair = if state == McpConnState::Ready
+                && matches!(
+                    ready_reauthorization,
+                    ReadyReauthorizationStatus::NoPendingAttempt
+                ) {
+                self.ready_reauthorization_target(&name, direct_owner).await
+            } else {
+                None
+            };
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 state,
@@ -5458,8 +5540,11 @@ impl McpClientManager {
                 tools: tools.iter().map(|tool| tool.name.clone()).collect(),
                 enabled: !disabled.contains(&name),
                 can_reauthorize: repair.is_some(),
+                replacement_predecessor: repair
+                    .as_ref()
+                    .and_then(reauthorize::ReadyReauthorization::replacement_predecessor),
                 reauthorization_login_expired: repair.is_some_and(|attempt| attempt.login_expired),
-                ready_reauthorization_attempt_id,
+                ready_reauthorization,
                 pending_oauth_url: pending_url,
                 last_error,
                 next_retry_at: snapshot.next_retry_at,
@@ -5478,8 +5563,9 @@ impl McpClientManager {
                 tools: vec![],
                 enabled: !disabled.contains(name),
                 can_reauthorize: false,
+                replacement_predecessor: None,
                 reauthorization_login_expired: false,
-                ready_reauthorization_attempt_id: None,
+                ready_reauthorization: ReadyReauthorizationStatus::NoPendingAttempt,
                 pending_oauth_url: None,
                 last_error: Some(error.clone()),
                 next_retry_at: None,
@@ -8509,6 +8595,31 @@ impl LoopbackCallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_replacement_selects_its_retained_issuer_not_the_first_sibling() {
+        let retained = Some("https://retained.example");
+        let prm = oauth::ProtectedResourceMetadata {
+            authorization_servers: vec![
+                "https://actually-first.example".into(),
+                "https://retained.example/".into(),
+            ],
+            scopes_supported: vec!["narrow".into()],
+        };
+        assert_eq!(
+            authorization_servers_for_lookup(&prm, retained).unwrap(),
+            vec!["https://retained.example".to_owned()]
+        );
+
+        let no_retained_issuer = oauth::ProtectedResourceMetadata {
+            authorization_servers: vec!["https://actually-first.example".into()],
+            scopes_supported: vec!["narrow".into()],
+        };
+        assert!(matches!(
+            authorization_servers_for_lookup(&no_retained_issuer, retained),
+            Err(oauth::OAuthRequestError::Rejected(_))
+        ));
+    }
 
     #[test]
     fn first_sign_in_opt_in_is_native_http_public_client_only() {

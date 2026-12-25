@@ -22,6 +22,8 @@ type RotationSavedGate = (
 
 pub struct DbOAuthStore {
     db: Database,
+    #[cfg(all(test, unix))]
+    unavailable_token_read_slot: std::sync::Mutex<Option<String>>,
     #[cfg(all(test, target_os = "linux"))]
     broker_save_gate: std::sync::Mutex<Option<RotationSavedGate>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -34,6 +36,8 @@ impl DbOAuthStore {
     pub fn new(db: Database) -> Self {
         Self {
             db,
+            #[cfg(all(test, unix))]
+            unavailable_token_read_slot: std::sync::Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             broker_save_gate: std::sync::Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
@@ -41,6 +45,11 @@ impl DbOAuthStore {
             #[cfg(all(test, target_os = "linux"))]
             broker_proof_gate: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_unavailable_token_read_slot(&self, slot: Option<&str>) {
+        *self.unavailable_token_read_slot.lock().unwrap() = slot.map(str::to_owned);
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -193,6 +202,10 @@ impl OAuthStore for DbOAuthStore {
     }
 
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String> {
+        #[cfg(all(test, unix))]
+        if self.unavailable_token_read_slot.lock().unwrap().as_deref() == Some(server_name) {
+            return Err("synthetic OAuth token read unavailable".into());
+        }
         let row = self
             .db
             .get_mcp_oauth_token(server_name)
@@ -277,33 +290,39 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())
     }
 
-    async fn legacy_replacement_grant(
+    async fn ready_replacement_grant(
         &self,
         server_name: &str,
         resource: &str,
+        refresh_bound: bool,
     ) -> Result<Option<McpOAuthGrantId>, String> {
         self.db
-            .native_mcp_legacy_replacement_grant(server_name, resource)
+            .native_mcp_ready_replacement_grant(server_name, resource, refresh_bound)
             .await
             .map_err(|e| e.to_string())
     }
 
-    async fn replace_legacy_token(
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_ready_token(
         &self,
         predecessor: McpOAuthGrantId,
         expected_scopes: &[String],
+        expected_target: Option<&McpOAuthRefreshTarget>,
         registration: &OAuthRegistrationRecord,
         replacement: McpOAuthGrantId,
         record: &OAuthTokenWrite,
+        can_commit: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool, String> {
         self.db
-            .replace_legacy_mcp_oauth_token(
+            .replace_ready_mcp_oauth_token(
                 predecessor,
                 expected_scopes,
+                expected_target,
                 &registration_row(registration),
                 replacement,
                 &token_write(record),
                 phoenix_time::utc_now().timestamp(),
+                can_commit,
             )
             .await
             .map_err(|_| "could not save replacement OAuth grant".to_owned())

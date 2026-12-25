@@ -33,6 +33,7 @@ struct Traffic {
     calls: usize,
     code_requests: usize,
     refresh_requests: usize,
+    sibling_metadata_requests: usize,
     invalid_state_sent: bool,
     challenge: Option<String>,
 }
@@ -92,10 +93,11 @@ async fn token(
                 )
                     .into_response();
             }
-            if traffic.code_requests == 2 {
-                ("initial-access", "initial-refresh")
-            } else {
-                ("renewed-access", "renewed-refresh")
+            match traffic.code_requests {
+                2 => ("initial-access", "initial-refresh"),
+                3 => ("renewed-access", "renewed-refresh"),
+                4 => ("replacement-access", "replacement-refresh"),
+                _ => panic!("unexpected fixture code exchange"),
             }
         }
         "refresh_token" => {
@@ -132,7 +134,12 @@ async fn mcp(
         .and_then(|v| v.to_str().ok());
     match bearer {
         None => traffic.anonymous += 1,
-        Some("Bearer initial-access" | "Bearer rotated-access" | "Bearer renewed-access") => {}
+        Some(
+            "Bearer initial-access"
+            | "Bearer rotated-access"
+            | "Bearer renewed-access"
+            | "Bearer replacement-access",
+        ) => {}
         Some(_) => return StatusCode::UNAUTHORIZED.into_response(),
     }
     let result = match body["method"].as_str() {
@@ -155,7 +162,8 @@ async fn mcp(
             let expected = match traffic.calls {
                 1 => Some("Bearer initial-access"),
                 3 => Some("Bearer rotated-access"),
-                5 => Some("Bearer renewed-access"),
+                5 | 6 => Some("Bearer renewed-access"),
+                7 => Some("Bearer replacement-access"),
                 _ => None,
             };
             if bearer.is_none() || bearer != expected {
@@ -264,7 +272,16 @@ async fn qualify() {
         .route("/token", post(token))
         .route("/mcp", post(mcp).get(mcp_session).delete(mcp_session))
         .route("/.well-known/oauth-protected-resource/mcp", get(|State(p): State<Provider>| async move {
-            Json(json!({"resource": p.resource, "authorization_servers": [p.base]}))
+            let issuers = if p.traffic.lock().unwrap().code_requests >= 3 {
+                vec![format!("{}/sibling", p.base), p.base]
+            } else {
+                vec![p.base]
+            };
+            Json(json!({"resource": p.resource, "authorization_servers": issuers}))
+        }))
+        .route("/.well-known/oauth-authorization-server/sibling", get(|State(p): State<Provider>| async move {
+            p.traffic.lock().unwrap().sibling_metadata_requests += 1;
+            StatusCode::NOT_FOUND
         }))
         .route("/.well-known/oauth-authorization-server", get(|State(p): State<Provider>| async move {
             Json(json!({"issuer": p.base, "authorization_endpoint": format!("{}/authorize", p.base),
@@ -282,9 +299,8 @@ async fn qualify() {
         db.clone(),
         crate::api::auth::password_fingerprint(OWNER),
     );
-    manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
-        db.clone(),
-    )));
+    let store = Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(db.clone()));
+    manager.set_oauth_store(store.clone());
     manager.set_oauth_redirect_base(base.clone());
     let config = format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{resource}'\n\
         oauth = {{requireSignIn = true, clientId = '{CLIENT}', callbackUrl = '{redirect}', scopes = '{SCOPES}'}}\n");
@@ -349,6 +365,15 @@ async fn qualify() {
                 }
             }),
         )
+        .route(
+            "/api/test/mcp/token-read-unavailable",
+            post(
+                move |_: crate::api::auth::OwnerAuthenticated, Json(unavailable): Json<bool>| {
+                    store.set_unavailable_token_read_slot(unavailable.then_some(SLOT));
+                    std::future::ready(StatusCode::NO_CONTENT)
+                },
+            ),
+        )
         .nest_service(
             "/assets",
             tower_http::services::ServeDir::new(dist.join("assets")),
@@ -389,6 +414,8 @@ async fn qualify() {
         panic!("expected ready native OAuth grant to remain review_required");
     };
     assert_eq!(reviewed_grant, saved.grant_id);
+    assert!(saved.token.access_token == "replacement-access");
+    assert!(saved.token.refresh_token.as_deref() == Some("replacement-refresh"));
     let trace = std::fs::read_to_string(trace_file.path()).unwrap();
     assert!(trace.lines().any(|line| {
         line.contains("MCP OAuth callback rejected") && line.contains("state mismatch")
@@ -410,6 +437,8 @@ async fn qualify() {
         "rotated-refresh",
         "renewed-access",
         "renewed-refresh",
+        "replacement-access",
+        "replacement-refresh",
         OWNER,
     ] {
         assert!(!trace.contains(private), "synthetic OAuth value in trace");
@@ -417,11 +446,15 @@ async fn qualify() {
     {
         let t = traffic.lock().unwrap();
         assert_eq!(
-            t.code_requests, 3,
+            t.code_requests, 4,
             "only state-valid callbacks exchanged codes"
         );
         assert_eq!(t.refresh_requests, 2, "rotation and definitive rejection");
-        assert_eq!(t.calls, 5, "no failed tool call was replayed");
+        assert_eq!(
+            t.sibling_metadata_requests, 0,
+            "replacement uses only its retained issuer"
+        );
+        assert_eq!(t.calls, 7, "no failed tool call was replayed");
         assert!(
             t.lists >= 2,
             "authenticated catalog before and after refresh"

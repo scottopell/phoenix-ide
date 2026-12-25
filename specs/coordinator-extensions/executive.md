@@ -120,13 +120,15 @@ Compare its ID with `grant_id` from a fresh eligible inspection of the intended
 slot. Copy the ID into the pin only if they match. If the receipt is absent,
 expired, or does not match, do not adopt the inspected grant. Leave a working
 connection in place: removing its native slot and reloading deletes the saved
-grant, and adding the slot back does not restore it. A ready refresh-bound
-connection without **Sign in again** has no nondestructive way to get a fresh
-receipt for an older sign-in. Inspection does not attest an account, approve
-tools, or expose authorization URLs or credentials. When signing in, choose the
-intended account at the provider; Phoenix cannot confirm it from the receipt.
-Fresh consent may affect older credentials at the provider even if Phoenix has
-not replaced its saved grant. Do not share the full request URL, which contains the
+grant, and adding the slot back does not restore it. If the direct local owner
+sees **Sign in again**, use that exact slot's explicit replacement workflow for
+a fresh review. This changes the login ordinary conversations use and does not
+approve Ember tools. If this action is unavailable, do not remove a working slot
+to obtain a receipt. Inspection does not attest an account, approve tools, or
+expose authorization URLs or credentials. Choose the intended account at the
+provider; Phoenix cannot compare accounts. Fresh consent can affect the old
+credentials even if Phoenix does not replace its saved grant. Do not share the
+full request URL, which contains the
 server name, in diagnostics or logs; redact `ember_grant` values from captured
 URLs. The response is marked `Cache-Control: no-store`.
 
