@@ -1485,8 +1485,6 @@ impl Actor {
                         .unwrap()
                         .current_native()
                         .map(<[_]>::to_vec)
-                } else if server.config.enabled_tools().is_some() {
-                    server.restricted_ordinary_tools()
                 } else if !server
                     .tools_changed
                     .swap(false, std::sync::atomic::Ordering::AcqRel)

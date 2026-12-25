@@ -53,9 +53,12 @@ impl ExtensionRuntime {
         mut self: Arc<Self>,
         manager: Arc<McpClientManager>,
     ) -> Arc<Self> {
-        Arc::get_mut(&mut self)
-            .expect("extension runtime is not yet shared")
-            .native = Some(manager);
+        let runtime = Arc::get_mut(&mut self).expect("extension runtime is not yet shared");
+        let pins = runtime.snapshot.shared_ember_pins();
+        if !pins.is_empty() {
+            manager.install_shared_ember_pins(pins);
+        }
+        runtime.native = Some(manager);
         self
     }
 
@@ -276,13 +279,6 @@ impl CoordinatorExtensions {
                 let Some(binding) = binding else {
                     continue;
                 };
-                if self.policy.is_ember()
-                    && binding
-                        .enabled_tools()
-                        .is_some_and(|enabled| enabled.iter().any(|tool| !pin.allows_tool(tool)))
-                {
-                    continue;
-                }
                 let Ok(tools) = manager.bound_tool_definitions(&binding).await else {
                     continue;
                 };

@@ -637,4 +637,4 @@ Ready owner sign-in can replace an exact expired legacy OAuth predecessor withou
 
 A direct credential-verified local owner can explicitly replace a bound native MCP login without removing the slot. The exact-save receipt is not account continuity or transferable approval: [399](399_explicit-owner-replacement-of-a-bound-native-mcp-login.md), extending ADR-388 and affecting REQ-MCP-022/023 and REQ-CEXT-010.
 
-An explicit native OAuth tool set is shared with already opted-in Ember only when its exact pin covers the whole set: [400](400_share-native-oauth-tool-restriction-with-opted-in-ember.md), affecting REQ-MCP-024 and REQ-CEXT-010.
+An explicitly shared native OAuth slot uses Ember's trusted exact grant pin as the only tool selection: [401](401_share-embers-native-oauth-tool-selection.md), affecting REQ-MCP-024 and REQ-CEXT-010.

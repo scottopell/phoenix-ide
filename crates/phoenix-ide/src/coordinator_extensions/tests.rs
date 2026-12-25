@@ -200,7 +200,7 @@ impl Tool for NamedMarker {
     }
 }
 
-fn executor_for(runtime: &ExtensionRuntime, identity: &str) -> ToolRegistryExecutor {
+pub(crate) fn executor_for(runtime: &ExtensionRuntime, identity: &str) -> ToolRegistryExecutor {
     executor_with(
         runtime,
         identity,
@@ -223,7 +223,9 @@ fn executor_with(
         .with_coordinator_extensions(extensions)
 }
 
-async fn definitions(executor: &ToolRegistryExecutor) -> Vec<phoenix_llm::ToolDefinition> {
+pub(crate) async fn definitions(
+    executor: &ToolRegistryExecutor,
+) -> Vec<phoenix_llm::ToolDefinition> {
     executor.definitions().await
 }
 
@@ -237,7 +239,7 @@ async fn names(executor: &ToolRegistryExecutor) -> Vec<String> {
     names
 }
 
-async fn call(
+pub(crate) async fn call(
     executor: &ToolRegistryExecutor,
     name: &str,
     input: Value,
@@ -393,7 +395,7 @@ async fn ember_native_oauth_pin_discovers_and_dispatches_only_current_allowliste
 }
 
 #[tokio::test]
-async fn ember_and_ordinary_share_native_restriction_without_transferring_the_grant_pin() {
+async fn ember_and_ordinary_share_one_exact_grant_tool_selection() {
     exercise_ember_native_oauth_pin(true).await;
 }
 
@@ -417,15 +419,20 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
             let result = match method {
                 "initialize" => json!({"protocolVersion":"2025-03-26", "capabilities":{"tools":{}}, "serverInfo":{"name":"local", "version":"1"}}),
                 "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
-                "tools/list" => json!({"tools":[
-                    {"name":"read", "description":"Synthetic read", "inputSchema":{"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"], "additionalProperties":false}},
-                    {"name":"write", "description":"Synthetic write", "inputSchema":{"type":"object", "properties":{"payload":{"type":"string", "format":"byte"}}, "required":["payload"], "additionalProperties":false}},
+                "tools/list" if request["params"]["cursor"] == "page-2" => json!({"tools":[
                     {"name":"newly_advertised", "inputSchema":{"type":"object"}}
                 ]}),
+                "tools/list" => json!({"tools":[
+                    {"name":"read", "description":"Synthetic read", "inputSchema":{"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"], "additionalProperties":false}},
+                    {"name":"write", "description":"Synthetic write", "inputSchema":{"type":"object", "properties":{"payload":{"type":"string", "format":"byte"}}, "required":["payload"], "additionalProperties":false}}
+                ], "nextCursor":"page-2"}),
                 "tools/call" => {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(request["params"]["name"], "read");
-                    assert_eq!(request["params"]["arguments"], json!({"query":"synthetic"}));
+                    match request["params"]["name"].as_str() {
+                        Some("read") => assert_eq!(request["params"]["arguments"], json!({"query":"synthetic"})),
+                        Some("newly_advertised") => assert_eq!(request["params"]["arguments"], json!({})),
+                        other => panic!("unexpected synthetic tool: {other:?}"),
+                    }
                     json!({"content":[{"type":"text", "text":"synthetic Ember result"}]})
                 }
                 _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -457,27 +464,77 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
         })
         .await
         .unwrap();
-    let native_manager = Arc::new(phoenix_mcp::McpClientManager::new());
-    let config = |selection: &str| {
-        phoenix_mcp::McpClientManager::parse_native_mcp_config(
-            &format!("version=1\n[mcp_servers.ember-mail]\ntype='http'\nurl='{endpoint}'\noauth={{clientId='synthetic'}}\n{selection}\n"),
-            Path::new("synthetic-config.toml"),
-        ).unwrap()
-    };
-    let active = Arc::new(std::sync::RwLock::new(config(if restricted {
-        "enabled_tools=['read']"
+    let ember_id = db
+        .get_or_create_coordinator(None, Default::default())
+        .await
+        .unwrap()
+        .product_conversation_id;
+    let f = Fixture::new();
+    let sharing = if restricted {
+        "share_ember_tools=true"
     } else {
         ""
-    })));
-    let source = active.clone();
-    native_manager
-        .set_native_oauth_config_reader(Arc::new(move || Some(source.read().unwrap().clone())));
-    native_manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
-        db.clone(),
-    )));
-    native_manager.reload().await.unwrap();
-    native_manager.wait_for_servers_settled().await;
-
+    };
+    f.write(&f.user, "config.toml", &format!(
+        "version=1\n[mcp_servers.ember-mail]\ntype='http'\nurl='{endpoint}'\noauth={{clientId='synthetic'}}\n{sharing}\n"
+    ));
+    let write_pin = |identity: &str, tools: &str| {
+        f.policy_file(&f.user, &format!(
+        "version=1\n[extensions.{identity:?}.native_http_oauth.ember-mail]\nendpoint={endpoint:?}\ngrant_id={:?}\ntools={tools}\n",
+        grant.to_string(),
+    ))
+    };
+    let start = || {
+        let db = db.clone();
+        let snapshot = f.snapshot();
+        let trust = f.trust();
+        let root = f.user.clone();
+        async move {
+            let manager = Arc::new(phoenix_mcp::McpClientManager::new());
+            manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
+                db.clone(),
+            )));
+            manager.set_native_oauth_config_reader(Arc::new(move || {
+                let dir = trust.resolve_dir(&root).ok()?;
+                let text = trust.read_file(&dir, "config.toml", 1024 * 1024).ok()?;
+                phoenix_mcp::McpClientManager::parse_native_mcp_config(
+                    &text,
+                    &root.join("config.toml"),
+                )
+                .ok()
+            }));
+            let runtime =
+                ExtensionRuntime::for_provisioned_coordinators(&db, snapshot, Default::default())
+                    .await
+                    .unwrap()
+                    .with_native_manager(manager.clone());
+            manager.reload().await.unwrap();
+            manager.wait_for_servers_settled().await;
+            (manager, runtime)
+        }
+    };
+    if restricted {
+        for (identity, tools) in [
+            ("unapproved", "['read']"),
+            (ember_id.as_str(), "[]"),
+            (ember_id.as_str(), "'read'"),
+        ] {
+            write_pin(identity, tools);
+            let (manager, runtime) = start().await;
+            assert!(manager.tool_definitions().await.is_empty());
+            assert!(names(&executor_for(&runtime, ember_id.as_str()))
+                .await
+                .is_empty());
+            assert!(manager
+                .call_tool("ember-mail", "read", json!({}))
+                .await
+                .is_err());
+            manager.shutdown().await;
+        }
+    }
+    write_pin(ember_id.as_str(), "['read']");
+    let (native_manager, runtime) = start().await;
+    let executor = executor_for(&runtime, ember_id.as_str());
     let ordinary = native_manager.tool_definitions().await;
     assert_eq!(
         ordinary
@@ -502,13 +559,6 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
-    let f = Fixture::new();
-    f.policy_file(&f.user, &format!(
-        "version=1\n[extensions.\"ember\".native_http_oauth.ember-mail]\nendpoint={endpoint:?}\ngrant_id={:?}\ntools=['read']\n",
-        grant.to_string()
-    ));
-    let runtime = runtime_for(f.snapshot()).with_native_manager(native_manager.clone());
-    let executor = executor_for(&runtime, "ember");
     let wrong_identity = executor_for(&runtime, "unapproved");
     assert!(!names(&wrong_identity)
         .await
@@ -564,68 +614,102 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
         "unselected pin tool must not send HTTP"
     );
 
-    if restricted {
+    let (native_manager, executor) = if restricted {
         let ordinary_result = native_manager
             .call_tool("ember-mail", "read", json!({"query":"synthetic"}))
             .await
             .unwrap();
         assert_eq!(ordinary_result, "synthetic Ember result");
         assert_eq!(calls.load(Ordering::SeqCst), before + 1);
-        *active.write().unwrap() = config("enabled_tools=['read','newly_advertised']");
-        native_manager.reload().await.unwrap();
-        native_manager.wait_for_servers_settled().await;
         assert!(native_manager
-            .tool_definitions()
+            .call_tool_once(
+                "ember-mail",
+                "newly_advertised",
+                json!({}),
+                json!({"type":"object"})
+            )
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+
+        // A restart reloads just the trusted selection, using the same native config and saved grant.
+        write_pin(ember_id.as_str(), "['newly_advertised']");
+        assert!(!names(&executor)
             .await
             .iter()
-            .any(|(slot, tool)| slot == "ember-mail" && tool.name == "newly_advertised"));
-        assert!(
-            !names(&executor)
-                .await
-                .iter()
-                .any(|name| name.starts_with("ember-mail__")),
-            "an insufficient pin does not serve a partial set"
-        );
-        let stale = call(
-            &executor,
-            "ember-mail__read",
-            json!({"query":"synthetic"}),
-            Some(read.input_schema.clone()),
-        )
-        .await;
-        assert!(
-            !stale.is_some_and(|out| out.is_success()),
-            "the pre-reload Ember selection is stale"
-        );
-        *active.write().unwrap() = config("enabled_tools=[]");
-        native_manager.reload().await.unwrap();
-        native_manager.wait_for_servers_settled().await;
-        assert!(!native_manager
-            .tool_definitions()
+            .any(|name| name == "ember-mail__newly_advertised"));
+        native_manager.shutdown().await;
+        let (manager, runtime) = start().await;
+        let updated = executor_for(&runtime, ember_id.as_str());
+        let ordinary_defs = manager.tool_definitions().await;
+        assert!(!ordinary_defs
+            .iter()
+            .any(|(slot, tool)| slot == "ember-mail" && tool.name == "read"));
+        assert!(!names(&updated)
             .await
             .iter()
-            .any(|(slot, _)| slot == "ember-mail"));
-        assert!(native_manager
+            .any(|name| name == "ember-mail__read"));
+        assert!(manager
             .call_tool("ember-mail", "read", json!({}))
             .await
-            .unwrap_err()
-            .contains("EUNAVAIL"));
-        *active.write().unwrap() = config("enabled_tools=['read']");
-        native_manager.reload().await.unwrap();
-        native_manager.wait_for_servers_settled().await;
-        assert!(
-            names(&executor)
-                .await
-                .contains(&"ember-mail__read".to_owned()),
-            "editing only the tool set preserves the existing grant"
-        );
+            .is_err());
+        assert!(!call(
+            &updated,
+            "ember-mail__read",
+            json!({}),
+            Some(read.input_schema.clone())
+        )
+        .await
+        .is_some_and(|result| result.is_success()));
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        let selected = ordinary_defs
+            .iter()
+            .find(|(slot, tool)| slot == "ember-mail" && tool.name == "newly_advertised")
+            .unwrap();
+        manager
+            .call_tool_cancellable_with_schema(
+                "ember-mail",
+                "newly_advertised",
+                json!({}),
+                tokio_util::sync::CancellationToken::new(),
+                selected.1.input_schema.clone(),
+            )
+            .await
+            .unwrap();
+        let ember_defs = definitions(&updated).await;
+        let selected = ember_defs
+            .iter()
+            .find(|tool| tool.name == "ember-mail__newly_advertised")
+            .unwrap();
+        assert!(call(
+            &updated,
+            "ember-mail__newly_advertised",
+            json!({}),
+            Some(selected.input_schema.clone())
+        )
+        .await
+        .unwrap()
+        .is_success());
+        assert_eq!(calls.load(Ordering::SeqCst), before + 3);
         assert_eq!(
-            calls.load(Ordering::SeqCst),
-            before + 1,
-            "denied, empty and stale calls must not send HTTP"
+            db.get_mcp_oauth_token("ember-mail")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            grant
         );
-    }
+        (manager, updated)
+    } else {
+        (native_manager, executor)
+    };
     let before = calls.load(Ordering::SeqCst);
+    let tool = if restricted {
+        "newly_advertised"
+    } else {
+        "read"
+    };
+    let full_name = format!("ember-mail__{tool}");
     let current_defs = definitions(&executor).await;
     let read = current_defs
         .iter()
@@ -648,7 +732,7 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
     .unwrap();
     let stale = call(
         &executor,
-        "ember-mail__read",
+        &full_name,
         json!({"query":"stale"}),
         Some(read.input_schema.clone()),
     )
@@ -670,19 +754,12 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
                 .any(|name| name.starts_with("ember-mail__")),
             "replacement does not inherit the old Ember opt-in"
         );
-        *active.write().unwrap() = config("enabled_tools=['read','newly_advertised']");
-        native_manager.reload().await.unwrap();
-        native_manager.wait_for_servers_settled().await;
+        assert!(native_manager.tool_definitions().await.is_empty());
         assert!(native_manager
-            .call_tool("ember-mail", "write", json!({}))
+            .call_tool("ember-mail", tool, json!({"query":"stale"}))
             .await
             .is_err());
-        let result = native_manager
-            .call_tool("ember-mail", "read", json!({"query":"synthetic"}))
-            .await
-            .unwrap();
-        assert_eq!(result, "synthetic Ember result");
-        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        assert_eq!(calls.load(Ordering::SeqCst), before);
     }
     native_manager.shutdown().await;
     server_task.abort();

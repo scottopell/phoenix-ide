@@ -215,8 +215,7 @@ or does not match the eligible grant, the operator SHALL NOT enable a pin for
 that grant. For a working slot, use explicit owner replacement under
 REQ-MCP-022 when offered. Removing the slot and reloading can delete the saved
 grant; adding it back does not restore it. Ordinary refresh preserves the existing
-grant lineage and does not require a new sign-in or pin. This requirement does
-not affect ordinary use of the grant.
+grant lineage and does not require a new sign-in or pin.
 A pinned refresh SHALL use that recorded target without redirects or discovery
 from a rejection response and SHALL retain the saved grant identity. A rejected
 operation SHALL fail without replay. Following recovery, operations SHALL use a
@@ -224,20 +223,19 @@ freshly initialized session and a new selection; retired selections SHALL NOT
 dispatch. A new authorization, account replacement, revocation or loss of
 eligibility SHALL require operator review and repinning.
 
-WHERE an explicitly activated Ember pin refers to a native slot with
-[`enabled_tools`](../mcp/requirements.md), the pin's `tools` SHALL cover the
-entire configured set; otherwise the slot SHALL expose no tools to Ember. An
-eligible pin SHALL still use the same restricted catalog as the ordinary slot
-in the sense of name admission, with Ember's existing serving-catalog, schema,
-identity, and grant checks. The set does not activate or widen a pin. Enabled
-tools need no additional per-use approval. Named Coordinator pins SHALL retain
-their own tool selection within the native restriction.
+WHERE the native slot has `share_ember_tools = true` ([REQ-MCP-024](../mcp/requirements.md)),
+its eligible Ember pin’s `tools` SHALL be the only selection for Ember and
+ordinary use. The flag alone SHALL NOT activate, change, or widen any Ember
+reference. Both consumers SHALL require a matching endpoint, eligible saved grant,
+and current catalog on that connection. Selected tools need no additional per-use
+approval. Named Coordinator references retain their independent selections.
 
 Activation of a reference is per persisted product identity. Two Coordinators
 SHALL NOT share one activation even when their references name the same native
 user slot; each requires its own operator-reviewed entry. One Coordinator's
-reference SHALL NOT grant tools to Ember, another named Coordinator, an
-ordinary conversation or a sub-agent. Each retained selection SHALL be scoped to
+reference SHALL NOT grant tools to any other Coordinator or a sub-agent. It
+SHALL NOT grant tools to ordinary conversations except via the explicit shared
+selection above. Each retained selection SHALL be scoped to
 the individual Coordinator runtime and the transcript binding that advertised
 it, and to the serving session's epoch; a selection one runtime retained SHALL
 NOT admit a call in another runtime, another transcript of the same product, or

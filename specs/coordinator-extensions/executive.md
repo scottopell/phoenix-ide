@@ -236,8 +236,8 @@ snapshot at construction on the server path; the ordinary-only `drive_turn`
 runtime and test constructors default to an empty one and never serve a
 Coordinator. With named Coordinators enabled, startup waits at most five seconds for the isolated extension-defined pool before recovering turns. Pinned native OAuth slots connect through ordinary background discovery; they may not be ready when a turn recovers. Without named Coordinators, Ember's extension-defined pool also connects in the background. A server that has not connected does not expose tools.
 
-For a native slot with [`enabled_tools`](../mcp/executive.md#restrict-tools-on-an-existing-native-oauth-slot),
-Ember still uses the same exact-grant opt-in. The pin's `tools` list must cover
-the whole configured set. An insufficient pin makes the slot unavailable to
-Ember; it does not give Ember a different enabled set or access to extra names
-from the pin. Without `enabled_tools`, the pin keeps its existing semantics.
+To share Ember's tool selection with ordinary conversations, add
+[`share_ember_tools = true`](../mcp/executive.md#share-one-tool-selection-with-ember)
+to that slot in native `config.toml`, then restart Phoenix. The existing Ember
+pin above is the only list; edit just `tools` and restart to add or remove names.
+The flag does not activate Ember, grant scopes or validate a tool's effects.

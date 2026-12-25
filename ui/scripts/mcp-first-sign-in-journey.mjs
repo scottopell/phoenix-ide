@@ -278,14 +278,14 @@ try {
         if (!fixturePath(new URL(response.url()), '/api/mcp/status') || response.request().method() !== 'GET') return false;
         const slot = await readStatus(response);
         if (slot.state !== 'ready') return false;
-        assert.deepEqual(slot.tools, ['fixture_read']);
+        assert.deepEqual(slot.tools, ['fixture_read', 'newly_advertised']);
         return true;
       }, { timeout: 10000 }),
       page.getByRole('button', { name: 'Refresh status' }).click(),
     ]);
     if (reSignIn) phase = 're-sign-in catalog rendering';
-    await page.getByText('Connected · 1 tool', { exact: true }).waitFor();
-    assert.deepEqual((await loadStatus()).tools, ['fixture_read']);
+    await page.getByText('Connected · 2 tools', { exact: true }).waitFor();
+    assert.deepEqual((await loadStatus()).tools, ['fixture_read', 'newly_advertised']);
   };
   phase = 'valid OAuth callback';
   const firstReceipt = await callback('Authorization complete');
@@ -297,10 +297,6 @@ try {
     status: 'review_required',
     grant_id: firstReceipt.grantId,
   });
-  phase = 'native allowlist rejects an unlisted tool even by direct call';
-  assert.equal((await context.request.post('/api/test/mcp/invoke-denied', {
-    headers, timeout: 10000,
-  })).status(), 403);
   phase = 'authenticated invocation';
   assert.equal(await invoke(), 200);
   phase = 'failed call returns original rejection';
