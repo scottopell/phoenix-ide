@@ -8057,12 +8057,23 @@ impl RuntimeManager {
         let tool_executor = if private_project_request.is_some() {
             #[cfg(all(test, unix))]
             {
-                ToolRegistryExecutor::private_project(
-                    self,
-                    conversation_id.to_owned(),
-                    identity.clone(),
-                    agent_catalog.clone(),
+                let managed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
                 )
+                .bind(private_project_request.as_deref())
+                .fetch_one(self.db().pool())
+                .await
+                .map_err(|error| error.to_string())?;
+                if managed {
+                    ToolRegistryExecutor::no_tools()
+                } else {
+                    ToolRegistryExecutor::private_project(
+                        self,
+                        conversation_id.to_owned(),
+                        identity.clone(),
+                        agent_catalog.clone(),
+                    )
+                }
             }
             #[cfg(any(not(test), not(unix)))]
             {
@@ -9241,6 +9252,27 @@ impl RuntimeManager {
             .verify_published_direct_project_workspace(request_id)
             .await
             .map_err(|e| e.to_string())?;
+        self.wake_private_project_locked(conversation_id, request_id)
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn wake_managed_project(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<SteeringWakeOutcome, String> {
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+        )
+        .bind(request_id)
+        .fetch_one(self.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if !admitted {
+            return Err("managed Project admission missing".into());
+        }
+        let _acceptance_guard = self.lock_message_acceptance(conversation_id).await;
         self.wake_private_project_locked(conversation_id, request_id)
             .await
     }

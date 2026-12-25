@@ -527,7 +527,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
 
       <main className="new-conv-main" data-app-scroll-owner>
         <ProjectBlueprintQualification />
-        <ManagedProjects />
+        <ManagedProjects onSelect={conv.selectManagedProject} />
         {/* Desktop: workbench card */}
         <div className="new-conv-card desktop-only">
           {exactRecovery}

@@ -49,7 +49,12 @@ fn enabled() -> Result<(), StatusCode> {
 }
 
 pub(super) fn routes() -> RecordedRouter<AppState> {
-    RecordedRouter::new().route("/api/managed-projects", get(list).post(save))
+    RecordedRouter::new()
+        .route("/api/managed-projects", get(list).post(save))
+        .route(
+            "/api/managed-projects/{project_id}/members",
+            super::post(create_member),
+        )
 }
 
 async fn list(
@@ -105,4 +110,74 @@ async fn save(
         StatusCode::CREATED,
         Json(supported(project).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?),
     ))
+}
+
+#[cfg(unix)]
+async fn create_member(
+    _owner: OwnerAuthenticated,
+    State(state): State<AppState>,
+    axum::extract::Path(project_id): axum::extract::Path<String>,
+    Json(request): Json<crate::api::types::CreateProductConversationRequest>,
+) -> Result<
+    (
+        StatusCode,
+        Json<crate::api::types::ProductConversationCreateAcceptedResponse>,
+    ),
+    super::AppError,
+> {
+    use super::AppError;
+    enabled().map_err(|_| AppError::NotFound("managed Projects are disabled".into()))?;
+    let existing = state
+        .db
+        .get_product_creation_job(&request.request_id)
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?
+        .is_some();
+    let project = if existing {
+        None
+    } else {
+        state
+            .db
+            .get_project_blueprint(&project_id)
+            .await
+            .map_err(|error| AppError::Internal(error.to_string()))?
+    };
+    let capture = if let Some(project) = project {
+        if supported(project.clone()).is_none() || project.roots[0].location != request.cwd {
+            return Err(AppError::BadRequest(
+                "Project root does not match the creation request".into(),
+            ));
+        }
+        Some(
+            tokio::task::spawn_blocking(move || {
+                crate::project_root_observation::validate_project_capture(&project)
+            })
+            .await
+            .map_err(|error| AppError::Internal(error.to_string()))?
+            .map_err(|error| AppError::BadRequest(error.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let accepted = crate::conversation_actions::accept_managed_project_member(
+        state.runtime.as_ref(),
+        &project_id,
+        &request,
+        capture.as_ref(),
+    )
+    .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(
+            crate::api::types::ProductConversationCreateAcceptedResponse {
+                request_id: accepted.request_id,
+                product_conversation_id: accepted.product_conversation_id.to_string(),
+            },
+        ),
+    ))
+}
+
+#[cfg(not(unix))]
+async fn create_member() -> StatusCode {
+    StatusCode::NOT_FOUND
 }

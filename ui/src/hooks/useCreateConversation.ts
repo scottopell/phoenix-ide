@@ -89,6 +89,14 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const replayIntentRef = useRef<string | null>(null);
   const [homeDir, setHomeDir] = useState<string>('');
   const [cwd, setCwd] = useState(() => localStorage.getItem(LAST_CWD_KEY) || '');
+  const [managedProject, setManagedProject] = useState<{ id: string; checkoutOne: string } | null>(null);
+  const selectManagedProject = (project: { id: string; checkoutOne: string } | null) => {
+    setManagedProject(project);
+    if (project) {
+      setCwd(project.checkoutOne);
+      setSelectedWorkspace('managed_worktree');
+    }
+  };
   const [dirStatus, setDirStatus] = useState<DirStatus>(() =>
     localStorage.getItem(LAST_CWD_KEY) ? 'exists' : 'checking'
   );
@@ -239,7 +247,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const submitCreationRequest = useCallback(async (uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }>, surfaceExpansionError = false) => {
     const isCurrent = () => mountedRef.current && activeRequestRef.current === uncertain;
     try {
-      const response = await api.createProductConversation(uncertain.request);
+      const response = await api.createProductConversation(uncertain.request, uncertain.managedProjectId);
       if (!isCurrent()) return;
       if (response.request_id !== uncertain.request.request_id) throw new Error('Creation acceptance did not match the submitted request.');
       const accepted: PendingCreationRequest = {
@@ -445,7 +453,13 @@ export function useCreateConversation(navigate: (path: string) => void) {
         return;
       }
       const accessPlanOverride = createAccessPlanOverride(findModel(models, selectedModel), selectedAccessPlan);
-      const immutableIntent = immutableCreationIntent({
+      if (managedProject && (managedProject.checkoutOne !== cwd || workspace !== 'managed_worktree')) {
+        setError('Reselect the Project to restore its checkout and managed workspace, or deselect it.');
+        setCreating(false);
+        return;
+      }
+      const managedProjectId = managedProject?.id;
+      const immutableIntent = JSON.stringify([managedProjectId, immutableCreationIntent({
         cwd,
         objective: trimmed,
         model: selectedModel,
@@ -454,7 +468,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         workspace,
         llm_language: selectedLlmLanguage,
         images,
-      });
+      })]);
       let activeRequestId = requestId;
       if (replayIntentRef.current !== null && replayIntentRef.current !== immutableIntent) {
         activeRequestId = generateUUID();
@@ -472,7 +486,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         llm_language: selectedLlmLanguage,
         ...(images.length > 0 ? { images: images.map((image) => ({ ...image })) } : {}),
       };
-      const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest };
+      const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest, ...(managedProjectId ? { managedProjectId } : {}) };
       await storeProductCreationRequest(uncertain);
       if (!mountedRef.current) {
         try { await clearProductCreationRequest(activeRequestId); } catch { /* no request was submitted */ }
@@ -541,6 +555,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     cwd,
     setCwd,
     selectedLlmLanguage,
+    selectManagedProject,
     setSelectedLlmLanguage: (language: string) => {
       setSelectedLlmLanguage(language);
       try { localStorage.setItem(DRAFT_LLM_LANGUAGE_KEY, language); } catch { /* selection remains in memory */ }

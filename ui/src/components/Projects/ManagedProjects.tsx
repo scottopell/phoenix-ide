@@ -10,7 +10,7 @@ type ManagedProject = {
   shared_folder: string;
 };
 
-export function ManagedProjects() {
+export function ManagedProjects({ onSelect }: { onSelect: (project: { id: string; checkoutOne: string } | null) => void }) {
   const [projects, setProjects] = useState<ManagedProject[] | null>(null);
   const [selected, setSelected] = useState('');
   const [name, setName] = useState('');
@@ -47,6 +47,7 @@ export function ManagedProjects() {
       const project = await response.json() as ManagedProject;
       setProjects((previous) => [...(previous ?? []), project]);
       setSelected(project.id);
+      onSelect({ id: project.id, checkoutOne: project.checkout_one });
       setName(''); setCheckoutOne(''); setCheckoutTwo(''); setSharedFolder('');
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Project could not be saved.');
@@ -61,11 +62,16 @@ export function ManagedProjects() {
       {error && <p role="alert">{error}</p>}
       {projects && (
         <>
-          <label>Project <select value={selected} onChange={(event) => setSelected(event.target.value)}>
+          <label>Project <select value={selected} onChange={(event) => {
+            const id = event.target.value;
+            setSelected(id);
+            const project = projects.find((entry) => entry.id === id);
+            onSelect(project ? { id: project.id, checkoutOne: project.checkout_one } : null);
+          }}>
             <option value="">Select a Project</option>
             {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select></label>
-          {selected && <p>Starting a managed Project conversation is not available yet.</p>}
+          {selected && <p>Enter an objective below and send it to create a managed Project conversation.</p>}
           <details>
             <summary>Save a Project</summary>
             <form onSubmit={(event) => void save(event)}>

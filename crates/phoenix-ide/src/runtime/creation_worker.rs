@@ -189,23 +189,56 @@ async fn checkpoint_product_creation_stage(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectJobKind {
+    Standalone,
+    Unbound,
+    Managed,
+}
+
+async fn project_job_kind(
+    manager: &RuntimeManager,
+    request_id: &str,
+) -> Result<ProjectJobKind, String> {
+    let classified = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM managed_project_members m WHERE m.request_id = p.request_id) FROM product_creation_projects p WHERE p.request_id = ?1")
+        .bind(request_id)
+        .fetch_optional(manager.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(match classified {
+        None => ProjectJobKind::Standalone,
+        Some(false) => ProjectJobKind::Unbound,
+        Some(true) => ProjectJobKind::Managed,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 async fn process_claimed_product_creation(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
     use crate::db::ProductCreationProvisioningStage as Stage;
+    let project_kind = project_job_kind(manager, &claimed.job.request_id).await?;
+    if project_kind == ProjectJobKind::Unbound
+        && !manager
+            .db()
+            .is_private_worker_project(&claimed.job.request_id)
+    {
+        return Err("unbound Project creation requires private admission".into());
+    }
     #[cfg(not(unix))]
-    if manager
-        .db()
-        .is_private_worker_project(&claimed.job.request_id)
+    if project_kind == ProjectJobKind::Managed
+        || manager
+            .db()
+            .is_private_worker_project(&claimed.job.request_id)
     {
         return Err("private Project staging is unsupported on this platform".into());
     }
     #[cfg(unix)]
-    if manager
-        .db()
-        .is_private_worker_project(&claimed.job.request_id)
+    if project_kind == ProjectJobKind::Managed
+        || manager
+            .db()
+            .is_private_worker_project(&claimed.job.request_id)
     {
         let hooks = project_stage_hooks(&claimed.job.request_id);
         let result = Box::pin(stage_parent_first_project(manager, claimed, hooks)).await;
@@ -1269,6 +1302,34 @@ async fn deliver_product_creation_objective(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
+    let project_kind = project_job_kind(manager, &claimed.job.request_id).await?;
+    if project_kind == ProjectJobKind::Unbound
+        && !manager
+            .db()
+            .is_private_worker_project(&claimed.job.request_id)
+    {
+        return Err("unbound Project delivery requires private admission".into());
+    }
+    #[cfg(unix)]
+    if project_kind == ProjectJobKind::Managed {
+        return run_product_creation_until_closed(manager, claimed, async {
+            deliver_direct_project_objective(manager, claimed).await?;
+            let id = claimed
+                .job
+                .published_conversation_id
+                .as_deref()
+                .ok_or("missing staged conversation")?;
+            manager
+                .wake_managed_project(id, &claimed.job.request_id)
+                .await?;
+            Ok(())
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    if project_kind == ProjectJobKind::Managed {
+        return Err("managed Project delivery is unsupported on this platform".into());
+    }
     #[cfg(not(all(test, unix)))]
     if manager
         .db()
