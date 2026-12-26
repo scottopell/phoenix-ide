@@ -87,7 +87,6 @@ class MarkdownTextInput: UIView, UITextInput, UITextInteractionDelegate, UIEditM
         case .changed:
             extend(to: point)
         case .ended:
-            extend(to: point)
             pressWord = nil
             if !isFirstResponder { _ = becomeFirstResponder() }
             showMenu()
@@ -109,6 +108,9 @@ class MarkdownTextInput: UIView, UITextInput, UITextInteractionDelegate, UIEditM
         reportSelection(was: previous)
     }
 
+    /// What the dock last followed, which clearing the selection clears.
+    private var followed: MarkdownSelection?
+
     /// The note dock follows the reader's selection (REQ-IOS-025), and hears when it goes
     /// away. Not with VoiceOver.
     private func reportSelection(was previous: NSRange) {
@@ -116,24 +118,36 @@ class MarkdownTextInput: UIView, UITextInput, UITextInteractionDelegate, UIEditM
         selectionChanged()
         guard let notes, !UIAccessibility.isVoiceOverRunning, !texts.isEmpty else { return }
         if selection.length > 0 {
-            if let passage = passage(selection), !passage.isBlank { notes(.follow(passage)) }
-        } else if previous.length > 0, let passage = passage(previous) {
-            notes(.cleared(messageID: passage.messageID, blockIndex: UInt32(passage.start.block)))
+            if let passage = passage(selection), !passage.isBlank {
+                followed = passage
+                notes(.follow(passage))
+            }
+        } else if let followed {
+            self.followed = nil
+            notes(.cleared(messageID: followed.messageID, blockIndex: UInt32(followed.start.block)))
         }
     }
 
     func word(at point: CGPoint) -> NSRange? {
-        guard let position = closestPosition(to: point),
-              let word = tokenizer.rangeEnclosingPosition(position, with: .word, inDirection: .storage(.forward))
+        guard let position = closestPosition(to: point) else { return nil }
+        guard let word = tokenizer.rangeEnclosingPosition(position, with: .word, inDirection: .storage(.forward))
                 ?? tokenizer.rangeEnclosingPosition(position, with: .word, inDirection: .storage(.backward)),
               let range = (word as? MarkdownTextRange)?.range
-        else { return nil }
+        else { return character(at: point) }
         return range
     }
 
+    /// The character at a point, where there is no word, as in `}` or an emoji.
+    private func character(at point: CGPoint) -> NSRange? {
+        guard let text = text(at: point), text.length > 0 else { return nil }
+        let index = min(text.index(nearest: point), text.length - 1)
+        return document.rangeOfComposedCharacterSequence(at: text.start + index)
+    }
+
     func showMenu() {
-        guard selection.length > 0 else { return }
         let target = selectionBounds
+        // Nothing selected, or none of it in sight.
+        guard selection.length > 0, !target.isNull else { return }
         editMenu.presentEditMenu(with: UIEditMenuConfiguration(
             identifier: nil, sourcePoint: CGPoint(x: target.midX, y: target.minY)))
     }
@@ -274,7 +288,9 @@ class MarkdownTextInput: UIView, UITextInput, UITextInteractionDelegate, UIEditM
                 // was selected in, or the one it begins in.
                 let dragsAHandle = selection.length > 0
                     && (range.location == selection.location || NSMaxRange(range) == NSMaxRange(selection))
-                selection = clamp(range, to: textIndex(of: dragsAHandle ? selection.location : range.location))
+                let clamped = clamp(range, to: textIndex(of: dragsAHandle ? selection.location : range.location))
+                // What stands between two texts is not selected by itself.
+                if clamped.length == 0 || !parts(clamped).isEmpty { selection = clamped }
             } else {
                 selection = NSRange(location: min(selection.location, document.length), length: 0)
             }

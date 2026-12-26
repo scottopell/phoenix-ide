@@ -47,6 +47,8 @@ final class TranscriptSelectedText: MarkdownInputText {
     /// The scroll view a wide block is drawn in, which shows part of it.
     fileprivate(set) weak var window: UIScrollView?
     private weak var input: UIView?
+    /// Whether a view drew it when it was selected in: a block past what is drawn has none.
+    private let hadSource: Bool
 
     fileprivate init(_ block: MarkdownMessageText.Block, start: Int, source: (any MarkdownTextSource)?, input: UIView) {
         index = block.index
@@ -54,6 +56,7 @@ final class TranscriptSelectedText: MarkdownInputText {
         self.start = start
         length = block.string.utf16.count
         self.source = source
+        hadSource = source != nil
         self.input = input
         var ancestor = source?.superview
         while let view = ancestor, !(view is UICollectionView) {
@@ -70,7 +73,7 @@ final class TranscriptSelectedText: MarkdownInputText {
 
     /// Whether what is drawn is still this text, or its start.
     var isCurrent: Bool {
-        guard let source else { return true }
+        guard let source else { return !hadSource }
         guard source.window != nil, let (geometry, _) = source.geometry(ofBlock: index) else { return false }
         return (string as NSString).hasPrefix(geometry.storage.string)
     }
@@ -257,10 +260,23 @@ final class TranscriptSelectionView: MarkdownTextInput {
     /// Whether a touch at `point` is on a handle.
     func isOnHandle(_ point: CGPoint) -> Bool {
         guard selection.length > 0 else { return false }
-        return [selection.location, NSMaxRange(selection)].contains { offset in
-            caretRect(for: MarkdownTextPosition(offset))
-                .insetBy(dx: -Self.handleReach, dy: -Self.handleReach).contains(point)
+        return handles.contains {
+            $0.caret.insetBy(dx: -Self.handleReach, dy: -Self.handleReach).contains(point)
         }
+    }
+
+    /// The selection's ends where the system draws their handles: an end that is not in
+    /// sight has its handle at the edge of what is, and with nothing in sight there are none.
+    private var handles: [(offset: Int, caret: CGRect)] {
+        let rects = rects(selection)
+        guard let first = rects.first, let last = rects.last else { return [] }
+        func caret(_ offset: Int, by rect: CGRect, x: CGFloat) -> CGRect {
+            let caret = caretRect(for: MarkdownTextPosition(offset))
+            return caret.height > 0 && rect.insetBy(dx: -4, dy: -4).intersects(caret)
+                ? caret : CGRect(x: x, y: rect.minY, width: 2, height: rect.height)
+        }
+        let start = selection.location, end = NSMaxRange(selection)
+        return [(start, caret(start, by: first, x: first.minX)), (end, caret(end, by: last, x: last.maxX))]
     }
 
     func isOnSelection(_ point: CGPoint) -> Bool { rects(selection).contains { $0.contains(point) } }
@@ -287,16 +303,13 @@ final class TranscriptSelectionView: MarkdownTextInput {
     }
 
     func beginDrag(at point: CGPoint) {
-        guard selection.length > 0 else { return }
+        let handles = handles
+        guard handles.count == 2 else { return }
         hideMenu()
-        let start = selection.location, end = NSMaxRange(selection)
-        func distance(_ offset: Int) -> CGFloat {
-            let caret = caretRect(for: MarkdownTextPosition(offset))
-            return hypot(caret.midX - point.x, caret.midY - point.y)
-        }
-        let moving = distance(start) < distance(end) ? start : end
-        let caret = caretRect(for: MarkdownTextPosition(moving))
-        dragged = (moving == start ? end : start, CGPoint(x: caret.midX - point.x, y: caret.midY - point.y))
+        func distance(_ caret: CGRect) -> CGFloat { hypot(caret.midX - point.x, caret.midY - point.y) }
+        let movesStart = distance(handles[0].caret) < distance(handles[1].caret)
+        let caret = handles[movesStart ? 0 : 1].caret
+        dragged = (handles[movesStart ? 1 : 0].offset, CGPoint(x: caret.midX - point.x, y: caret.midY - point.y))
         loupe = UITextLoupeSession.begin(at: point, fromSelectionWidgetView: nil, in: self)
     }
 
@@ -338,6 +351,7 @@ extension TranscriptSelectionView: UITextSelectionDisplayInteractionDelegate {}
 @MainActor
 private final class TranscriptEdgeScroll {
     private static let edge: CGFloat = 56
+    private static let travel: CGFloat = 12
     /// Points a second at the edge itself.
     private static let speed: CGFloat = 700
 
@@ -346,12 +360,14 @@ private final class TranscriptEdgeScroll {
     private let reader: TranscriptSelection.Reader
     /// Where the finger is, in the window, which does not scroll.
     private var finger: CGPoint
+    private let start: CGPoint
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
     private var moves = false
 
     init(_ collectionView: UICollectionView, _ view: TranscriptSelectionView, _ reader: TranscriptSelection.Reader, finger: CGPoint) {
         (self.collectionView, self.view, self.reader, self.finger) = (collectionView, view, reader, finger)
+        start = finger
     }
 
     func move(to finger: CGPoint) {
@@ -370,10 +386,11 @@ private final class TranscriptEdgeScroll {
     }
 
     /// How far past the edge's beginning, from -1 to 1, and once past it, not too little
-    /// to see.
-    private static func pull(_ at: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
-        if at < low + edge { return min(max((at - low - edge) / edge, -1), -0.2) }
-        if at > high - edge { return max(min((at - high + edge) / edge, 1), 0.2) }
+    /// to see. Only for a finger that moved towards that edge: one that presses near it
+    /// selects what is there, also when the note dock comes up and brings the edge to it.
+    private static func pull(_ at: CGFloat, from start: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
+        if at < low + edge, start - at > travel { return min(max((at - low - edge) / edge, -1), -0.2) }
+        if at > high - edge, at - start > travel { return max(min((at - high + edge) / edge, 1), 0.2) }
         return 0
     }
 
@@ -383,7 +400,7 @@ private final class TranscriptEdgeScroll {
         let time = last == 0 ? 0 : min(link.timestamp - last, 0.05)
         let shown = collectionView.convert(
             collectionView.bounds.inset(by: collectionView.adjustedContentInset), to: nil)
-        let down = Self.pull(finger.y, shown.minY, shown.maxY) * Self.speed * time
+        let down = Self.pull(finger.y, from: start.y, shown.minY, shown.maxY) * Self.speed * time
         var scrolled = false
         if down != 0 {
             let low = -collectionView.adjustedContentInset.top
@@ -402,7 +419,7 @@ private final class TranscriptEdgeScroll {
         if let wide = view.wideBlock(at: view.convert(finger, from: nil)) {
             let shown = wide.convert(wide.bounds, to: nil)
             let across = shown.contains(finger)
-                ? Self.pull(finger.x, shown.minX, shown.maxX) * Self.speed * time : 0
+                ? Self.pull(finger.x, from: start.x, shown.minX, shown.maxX) * Self.speed * time : 0
             let target = min(max(wide.contentOffset.x + across, 0), max(0, wide.contentSize.width - wide.bounds.width))
             if across != 0, target != wide.contentOffset.x {
                 wide.contentOffset.x = target
@@ -416,7 +433,7 @@ private final class TranscriptEdgeScroll {
 /// Selecting in the transcript's agent messages (ADR-402): its gestures, and the one
 /// selection there is.
 @MainActor
-final class TranscriptSelection: NSObject, UIGestureRecognizerDelegate {
+final class TranscriptSelection: NSObject, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
     /// The content of a row's message, whether its tool calls are drawn apart from its
     /// text, and where its notes go; nil when it is not an agent message.
     struct Drawn {
@@ -438,6 +455,7 @@ final class TranscriptSelection: NSObject, UIGestureRecognizerDelegate {
     private(set) var current: TranscriptSelectionView?
     private lazy var press = UILongPressGestureRecognizer(target: self, action: #selector(pressed(_:)))
     private lazy var tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+    private lazy var linkTap = UITapGestureRecognizer(target: self, action: #selector(tappedLink(_:)))
     private lazy var doubleTap = UITapGestureRecognizer(target: self, action: #selector(tappedTwice(_:)))
     private lazy var tripleTap = UITapGestureRecognizer(target: self, action: #selector(tappedThrice(_:)))
 
@@ -448,12 +466,13 @@ final class TranscriptSelection: NSObject, UIGestureRecognizerDelegate {
         super.init()
         doubleTap.numberOfTapsRequired = 2
         tripleTap.numberOfTapsRequired = 3
-        for gesture in [press, tap, doubleTap, tripleTap] {
+        for gesture in [press, tap, linkTap, doubleTap, tripleTap] {
             gesture.delegate = self
             gesture.cancelsTouchesInView = gesture === press
             gesture.delaysTouchesEnded = false
             collectionView.addGestureRecognizer(gesture)
         }
+        collectionView.addInteraction(UIContextMenuInteraction(delegate: self))
     }
 
     /// After a layout pass or a change of the rows: the selection stays with its text, or
@@ -563,21 +582,37 @@ final class TranscriptSelection: NSObject, UIGestureRecognizerDelegate {
     // MARK: - Gestures
 
     func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-        if let current, current.isOnHandle(gesture.location(in: current)) { return false }
+        // A third tap is on the word the second selected, and so often on its handles.
+        if gesture !== tripleTap, let current, current.isOnHandle(gesture.location(in: current)) { return false }
         if gesture === tap { return current != nil }
+        if gesture === linkTap { return link(at: gesture.location(in: collectionView)) != nil }
         guard let (source, _, _) = source(at: gesture.location(in: collectionView)) else { return false }
         return !source.hasLink(at: gesture.location(in: source))
     }
 
-    /// Taps go to what is tapped too, such as a link or a button. A press does not begin
-    /// with a drag that scrolls.
+    /// Taps go to what is tapped too, such as a link or a button. A press is no tap when
+    /// it ends, and does not begin with a drag that scrolls.
     func gestureRecognizer(
         _ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
-    ) -> Bool { gesture !== press && !(other is UIPanGestureRecognizer) }
+    ) -> Bool { gesture !== press && other !== press && !(other is UIPanGestureRecognizer) }
+
+    private static let slop: CGFloat = 8
+    /// Where a press began, in the window, until it moves.
+    private var pressed: CGPoint?
 
     @objc private func pressed(_ press: UILongPressGestureRecognizer) {
-        if press.state == .began { _ = begin(at: press.location(in: collectionView)) }
+        let finger = press.location(in: nil)
+        if press.state == .began {
+            _ = begin(at: press.location(in: collectionView))
+            pressed = finger
+        }
         guard let current else { return }
+        // A finger that rests selects its word, also when the text moves under it, as it
+        // does when the note dock comes up.
+        if press.state == .changed, let start = pressed {
+            guard hypot(finger.x - start.x, finger.y - start.y) > Self.slop else { return }
+            pressed = nil
+        }
         let point = press.location(in: current)
         current.press(press.state, at: point)
         touchMoved(press.state == .began || press.state == .changed ? point : nil, in: current)
@@ -599,6 +634,54 @@ final class TranscriptSelection: NSObject, UIGestureRecognizerDelegate {
         guard let current else { return }
         if current.isOnSelection(tap.location(in: current)) { current.showMenu() } else { end() }
     }
+
+    // MARK: - Links
+
+    /// The link a text view draws at a point; a table handles its own.
+    private func link(at point: CGPoint) -> (view: MarkdownTextView, url: URL)? {
+        guard let view = source(at: point)?.source as? MarkdownTextView,
+              let url = view.geometry.link(at: view.convert(point, from: collectionView)) else { return nil }
+        return (view, url)
+    }
+
+    @objc private func tappedLink(_ tap: UITapGestureRecognizer) {
+        if let (view, url) = link(at: tap.location(in: collectionView)) { view.follow(url) }
+    }
+
+    /// The link whose menu is shown, lifted from its text.
+    private var lifted: UITargetedPreview?
+
+    /// A picture of the link's lines: lifting the text view itself would hide all its text.
+    private func lift(_ lines: [CGRect], of view: MarkdownTextView) -> UITargetedPreview? {
+        let bounds = lines.reduce(CGRect.null) { $0.union($1) }
+        guard let collectionView, !bounds.isNull,
+              let picture = view.resizableSnapshotView(from: bounds, afterScreenUpdates: false, withCapInsets: .zero)
+        else { return nil }
+        let parameters = UIPreviewParameters(textLineRects: lines.map {
+            NSValue(cgRect: $0.offsetBy(dx: -bounds.minX, dy: -bounds.minY))
+        })
+        let center = view.convert(CGPoint(x: bounds.midX, y: bounds.midY), to: collectionView)
+        return UITargetedPreview(
+            view: picture, parameters: parameters, target: UIPreviewTarget(container: collectionView, center: center))
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let (view, url) = link(at: location) else { return nil }
+        lifted = lift(view.geometry.linkRects(at: view.convert(location, from: collectionView)), of: view)
+        return MarkdownLinkMenu.configuration(for: url, in: view) { [weak view] in view?.follow(url) }
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration,
+        highlightPreviewForItemWithIdentifier identifier: any NSCopying
+    ) -> UITargetedPreview? { lifted }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration,
+        dismissalPreviewForItemWithIdentifier identifier: any NSCopying
+    ) -> UITargetedPreview? { lifted }
 
     @objc private func tappedTwice(_ tap: UITapGestureRecognizer) {
         if let view = begin(at: tap.location(in: collectionView)) { view.selectWord(at: tap.location(in: view)) }

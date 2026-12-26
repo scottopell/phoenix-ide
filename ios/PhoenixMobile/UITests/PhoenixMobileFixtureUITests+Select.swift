@@ -85,7 +85,35 @@ extension PhoenixMobileFixtureUITests {
         link.press(forDuration: 1.2)
         XCTAssertTrue(app.buttons["Copy Link"].appears(within: 10), "the link's menu is shown")
         attachScreenshot(named: "select-8-link")
-        XCTAssertFalse(element("noteDock").exists, "nothing is selected")
+        XCTAssertFalse(element("noteDock").appears(within: 1), "nothing is selected")
+    }
+
+    /// A press low on the screen selects its word and does not scroll, though the dock comes
+    /// up under the finger; a triple tap selects the block.
+    func testAPressNearTheEdgeSelectsItsWordAlone() {
+        launchSelecting()
+        pressTheLowestStep(staysInPlace: true)
+        // At the transcript's end, which stays in view above the dock.
+        app.swipeUp()
+        app.swipeUp()
+        pressTheLowestStep(staysInPlace: false)
+
+        for _ in 0..<6 where !block("Rollout").isHittable { app.swipeDown() }
+        block("Nobody deploys").tap(withNumberOfTaps: 3, numberOfTouches: 1)
+        attachScreenshot(named: "select-10-triple")
+        XCTAssertTrue(dockText().contains("Nobody deploys while the alarm is on."), dockText())
+    }
+
+    private func pressTheLowestStep(staysInPlace: Bool) {
+        let bottom = element("conversation.transcript").frame.maxY
+        let low = (1...12).map { block("Step \($0) waits") }.last { $0.exists && $0.frame.maxY < bottom - 12 && $0.isHittable }
+        guard let low else { return XCTFail("a step is shown") }
+        let before = low.frame.minY
+        beginning(low).press(forDuration: 1.5)
+        XCTAssertTrue(element("noteDock").appears(within: 5))
+        attachScreenshot(named: "select-9-low")
+        XCTAssertEqual(dockText(), "Note on: Step", "one word")
+        if staysInPlace { XCTAssertEqual(low.frame.minY, before, accuracy: 2, "nothing scrolled") }
     }
 
     /// A tap elsewhere ends the selection, and closes the blank dock.

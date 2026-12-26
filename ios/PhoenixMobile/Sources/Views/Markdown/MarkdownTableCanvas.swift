@@ -305,7 +305,13 @@ final class MarkdownTableCanvasView: MarkdownTextInput, MarkdownJumpTarget, Mark
     var messageID = ""
     var open: (URL) -> Void = { _ in }
 
-    private(set) var cells: [MarkdownTableCellText] = []
+    private(set) var cells: [MarkdownTableCellText] = [] {
+        didSet {
+            cellOfBlock = Dictionary(
+                cells.compactMap { cell in cell.text.blockIndex.map { (Int($0), cell) } }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+    private var cellOfBlock: [Int: MarkdownTableCellText] = [:]
     private var shownCells: [Cell] = []
     private var rows: [Row] = []
     private var rowViews: [MarkdownTableRowView] = []
@@ -408,7 +414,7 @@ final class MarkdownTableCanvasView: MarkdownTextInput, MarkdownJumpTarget, Mark
     var sourceMessageID: String? { isSelectedByTranscript ? messageID : nil }
 
     func geometry(ofBlock index: Int) -> (MarkdownTextGeometry, CGRect)? {
-        cells.first { $0.text.blockIndex.map(Int.init) == index }.map { ($0.geometry, $0.frame) }
+        cellOfBlock[index].map { ($0.geometry, $0.frame) }
     }
 
     func hasLink(at point: CGPoint) -> Bool { link(at: point) != nil }

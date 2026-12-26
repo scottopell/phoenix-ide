@@ -53,7 +53,9 @@ the web.
 The selection is a view laid over a message only while something is selected in it.
 The transcript's own gestures make and extend it, and the system draws its
 highlight, handles and menu. It takes touches on the handles alone, so scrolling,
-links and controls under it are untouched. With VoiceOver running each block's text
+links and controls under it are untouched. The text views take no touches in the
+transcript, which opens their links and shows their menus: a text view that does not
+select still has link gestures of its own, and they select the link. With VoiceOver running each block's text
 view selects by itself, because VoiceOver has its own way of selecting in one.
 
 ## Consequences

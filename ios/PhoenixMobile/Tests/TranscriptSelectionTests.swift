@@ -173,10 +173,57 @@ final class TranscriptSelectionTests: XCTestCase {
         XCTAssertTrue(all(TranscriptSelectionView.self).isEmpty)
     }
 
+    /// Between two blocks there is nothing to select: a handle dragged there stays, and the
+    /// dock is cleared by what it followed.
+    func testTheSpaceBetweenBlocksIsNotSelectedByItself() throws {
+        let (controller, selection) = try show([text(Self.plan)])
+        let view = try select("Plan", "Plan", controller, selection)
+        view.selectedTextRange = MarkdownTextRange(NSRange(location: 4, length: 2))
+        XCTAssertEqual(view.selectedText, "Plan")
+        view.selectedTextRange = nil
+        guard case .cleared("m-1", 0)? = requests.last else { return XCTFail("the dock is told") }
+    }
+
+    /// With its text scrolled out of a wide block, a selection takes no touches there.
+    func testAnEndOutOfSightHasNoHandle() throws {
+        let (controller, selection) = try show([text("```\nfirst \(String(repeating: "word ", count: 60))\n```")])
+        let view = try select("first", "first", controller, selection)
+        let caret = view.caretRect(for: MarkdownTextPosition(0))
+        XCTAssertTrue(view.isOnHandle(CGPoint(x: caret.midX, y: caret.midY)))
+        let scroll = try XCTUnwrap(view.wideBlock(at: CGPoint(x: caret.midX, y: caret.midY)))
+        scroll.contentOffset.x = 300
+        XCTAssertEqual(view.selectedText, "first")
+        let edge = view.caretRect(for: MarkdownTextPosition(0))
+        XCTAssertFalse(view.isOnHandle(CGPoint(x: edge.midX, y: edge.midY)))
+        XCTAssertTrue(view.selectionBounds.isNull)
+        view.showMenu()
+    }
+
+    func testAPressOnTextWithNoWordSelectsACharacter() throws {
+        let (controller, selection) = try show([text("```\n}\n```")])
+        XCTAssertEqual(try select("}", "}", controller, selection).selectedText, "}")
+    }
+
+    /// A selection whose text is no longer drawn goes at the next layout.
+    func testASelectionEndsWhenItsTextIsGone() throws {
+        let (controller, selection) = try show([text("One.\n\nTwo.")])
+        _ = try select("Two", "Two", controller, selection)
+        var values = EnvironmentValues()
+        values.markdownNotes = { _ in }
+        controller.update(
+            messages: [try message("m-1", [text("One.\n\nChanged.")])], toolIndex: [:], streamingText: "",
+            streamingRequestId: nil, environment: TranscriptRowEnvironment(values: values, model: nil))
+        spin(0.4)
+        controller.collectionView.setNeedsLayout()
+        spin()
+        XCTAssertNil(selection.current)
+    }
+
     /// The user's own messages are not selected in by the transcript.
     func testOnlyAgentTextIsSelectedByTheTranscript() throws {
         _ = try show([text("Words.")])
         XCTAssertEqual(all(MarkdownTextView.self).map(\.isSelectable), [false])
+        XCTAssertEqual(all(MarkdownTextView.self).map(\.isUserInteractionEnabled), [false], "its own link gestures are off")
         XCTAssertEqual(all(MarkdownTextView.self).compactMap(\.sourceMessageID), ["m-1"])
     }
 

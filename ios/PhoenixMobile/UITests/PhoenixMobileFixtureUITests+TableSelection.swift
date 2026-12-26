@@ -34,8 +34,18 @@ extension PhoenixMobileFixtureUITests {
         // "ready" begins the cell.
         onFirstLine(cell, 0.04).press(forDuration: 0.8)
         attachScreenshot(named: "table-select-press")
-        XCTAssertTrue(app.menuItems["Copy"].appears(within: 3), "the system's own items too")
         addNoteQuotes("ready")
+    }
+
+    func testTheMenuHasTheSystemsItems() {
+        let cell = launchWordsTable()
+        onFirstLine(cell, 0.04).press(forDuration: 0.8)
+        XCTAssertTrue(app.menuItems["Copy"].appears(within: 3))
+        // The rest of the menu.
+        app.buttons["Forward"].tap()
+        for item in ["Look Up", "Translate", "Share…"] {
+            XCTAssertTrue(app.buttons[item].appears(within: 3), item)
+        }
     }
 
     func testAPressThatMovesInATableCellSelectsWordByWord() {

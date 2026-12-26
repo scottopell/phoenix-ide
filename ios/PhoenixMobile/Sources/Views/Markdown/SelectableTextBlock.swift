@@ -345,18 +345,16 @@ final class MarkdownTextView: UITextView, MarkdownJumpTarget, MarkdownTextSource
     var opensLink: (URL) -> Void = { _ in }
     func follow(_ url: URL) { opensLink(url) }
 
-    /// The transcript selects in this text with the rest of its message, and this view
-    /// does not: it follows its links itself then, as a text view that does not select
-    /// has none.
+    /// The transcript selects in this text with the rest of its message, and handles its
+    /// links. This view takes no touches then: a text view's own link gestures stay, and
+    /// select the link, even when it does not select.
     var isSelectedByTranscript = false {
         didSet {
             guard isSelectedByTranscript != oldValue else { return }
             isSelectable = !isSelectedByTranscript
-            if isSelectedByTranscript, links == nil { links = MarkdownTextLinks(self) }
-            links?.isEnabled = isSelectedByTranscript
+            isUserInteractionEnabled = !isSelectedByTranscript
         }
     }
-    private var links: MarkdownTextLinks?
 
     var sourceMessageID: String? { isSelectedByTranscript ? block?.messageID : nil }
     var blockIndices: [Int] { block.map { [$0.index] } ?? [] }
@@ -574,49 +572,6 @@ final class MarkdownTextView: UITextView, MarkdownJumpTarget, MarkdownTextSource
         super.traitCollectionDidChange(previous)
         // Inline code boxes are drawn, so they do not follow the appearance.
         if traitCollection.hasDifferentColorAppearance(comparedTo: previous) { setNeedsDisplay() }
-    }
-}
-
-/// The links of a text view that does not select: a tap opens one, and a press shows its
-/// menu.
-@MainActor
-private final class MarkdownTextLinks: NSObject, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
-    private weak var view: MarkdownTextView?
-    private lazy var tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
-    private lazy var menu = UIContextMenuInteraction(delegate: self)
-
-    init(_ view: MarkdownTextView) {
-        self.view = view
-        super.init()
-        tap.delegate = self
-    }
-
-    var isEnabled = false {
-        didSet {
-            guard isEnabled != oldValue, let view else { return }
-            if isEnabled {
-                view.addGestureRecognizer(tap)
-                view.addInteraction(menu)
-            } else {
-                view.removeGestureRecognizer(tap)
-                view.removeInteraction(menu)
-            }
-        }
-    }
-
-    func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-        view.map { $0.hasLink(at: gesture.location(in: $0)) } ?? false
-    }
-
-    @objc private func tapped(_ tap: UITapGestureRecognizer) {
-        if let view, let url = view.geometry.link(at: tap.location(in: view)) { view.follow(url) }
-    }
-
-    func contextMenuInteraction(
-        _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        guard let view, let url = view.geometry.link(at: location) else { return nil }
-        return MarkdownLinkMenu.configuration(for: url, in: view) { [weak view] in view?.follow(url) }
     }
 }
 
