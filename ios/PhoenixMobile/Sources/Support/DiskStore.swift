@@ -165,7 +165,7 @@ enum DiskStore {
         var payload: T
     }
 
-    private struct LoadEnvelope<T: Decodable>: Decodable {
+    struct LoadEnvelope<T: Decodable>: Decodable {
         var schema_version: Int
         var payload: T
     }

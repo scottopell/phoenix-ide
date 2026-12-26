@@ -561,20 +561,44 @@ final class ConversationSession {
     /// unresolved submission, block by block.
     var annotationMarks: [MarkdownAnnotationMark] {
         let annotations = draft.annotations + (draft.submission?.annotations ?? [])
-        // Each message's text once, however many notes are on it.
-        let texts = Dictionary(uniqueKeysWithValues: Set(annotations.map(\.anchor.message_id)).map { ($0, agentText($0)) })
-        return annotations.flatMap { annotation in
-            let anchor = annotation.anchor
-            let pieces = texts[anchor.message_id]??
-                .pieces(from: anchor.start, to: anchor.end, quoting: anchor.quotation) ?? []
-            return pieces.enumerated().map { index, piece in
-                MarkdownAnnotationMark(
-                    messageID: annotation.anchor.message_id, blockIndex: piece.block, range: piece.range,
-                    number: annotation.number, note: annotation.note, quotation: piece.text,
-                    isEnd: index == pieces.count - 1)
+        guard !annotations.isEmpty else { return [] }
+        let noted = Set(annotations.map(\.anchor.message_id))
+        let contents = messages.reduce(into: [String: JSONValue]()) { contents, message in
+            if noted.contains(message.message_id), message.message_type == "agent" {
+                contents[message.message_id] = message.content
             }
         }
+        if let drawnMarks, drawnMarks.annotations == annotations, drawnMarks.contents == contents {
+            return drawnMarks.marks
+        }
+        #if DEBUG
+        marksMadeForTesting += 1
+        #endif
+        let texts = contents.mapValues { MarkdownMessageText(MarkdownMessage.contents(AgentMessageView.texts($0))) }
+        let marks = annotations.flatMap { annotation in
+            let anchor = annotation.anchor
+            let pieces = texts[anchor.message_id]?
+                .pieces(from: anchor.start, to: anchor.end, quoting: anchor.quotation) ?? []
+            // Its number is drawn after text that can be seen.
+            let end = pieces.lastIndex { !$0.text.allSatisfy(\.isWhitespace) }
+            return pieces.enumerated().map { index, piece in
+                MarkdownAnnotationMark(
+                    messageID: anchor.message_id, blockIndex: piece.block, range: piece.range,
+                    number: annotation.number, note: annotation.note, quotation: piece.text,
+                    isEnd: index == end)
+            }
+        }
+        drawnMarks = (annotations, contents, marks)
+        return marks
     }
+
+    /// The marks last made and what they were made from: a view asks for them at every
+    /// token of a reply and every character typed, which change neither.
+    @ObservationIgnored private var drawnMarks:
+        (annotations: [DraftAnnotation], contents: [String: JSONValue], marks: [MarkdownAnnotationMark])?
+    #if DEBUG
+    @ObservationIgnored private(set) var marksMadeForTesting = 0
+    #endif
 
     /// Hands the composer draft to the queue (ios_draft.allium): its contents
     /// become a recorded submission first, so a crash at any point leaves them

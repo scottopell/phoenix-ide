@@ -143,7 +143,16 @@ final class ComposerDraft {
         }
     }
 
-    static let version = 1
+    /// 2: a passage may end in another block than it starts in, where `utf16_end` is an
+    /// offset. Version 1 took it for one in `block_index`.
+    static let version = 2
+
+    static func load(name: String) -> DiskStore.VersionedLoad<StoredDraft> {
+        DiskStore.loadVersionedResult(StoredDraft.self, name: name, version: version) { _, data in
+            // An anchor with no end block is read as ending where it starts.
+            try? JSONDecoder().decode(DiskStore.LoadEnvelope<StoredDraft>.self, from: data).payload
+        }
+    }
     static let saveDelay: Duration = .seconds(1)
 
     let rowId: String
@@ -244,7 +253,7 @@ final class ComposerDraft {
             durability = .standIn
             return
         }
-        switch DiskStore.loadVersionedResult(StoredDraft.self, name: Self.fileName(rowId: rowId), version: Self.version) {
+        switch Self.load(name: Self.fileName(rowId: rowId)) {
         case .missing:
             stored = StoredDraft()
             durability = .saved

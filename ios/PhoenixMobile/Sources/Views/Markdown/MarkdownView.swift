@@ -645,7 +645,7 @@ struct MarkdownSummaryRow: View {
             }
             // The button speaks the summary, links or not, and so all its notes.
             .modifier(SpokenNotes(notes: !isLong ? MarkdownAnnotationMark.drawn(
-                marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string) : []))
+                marks, messageID: messageID, blockIndex: text.blockIndex, in: text.string).filter(\.isEnd) : []))
             VStack(alignment: .leading, spacing: 0) {
                 SelectableTextBlock(text: shown ?? text, role: role, whole: shown == nil ? nil : text, speaksOnlyLinks: !isLong)
                     .accessibilityHidden(textHidden)

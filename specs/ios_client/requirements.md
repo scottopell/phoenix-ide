@@ -1079,7 +1079,8 @@ THE SYSTEM SHALL give each annotation a stable number in creation order
 AND SHALL NOT renumber the others or reuse a number while the draft or its
 unresolved submission holds any annotation
 AND highlight each annotated passage in every text block it covers and show its
-number once, at its end, without changing the message text, restoring both when
+number once, after the last of its text that is not whitespace, where the
+transcript draws that text, without changing the message text, restoring both when
 the passage's row is rebuilt
 AND expose every number where several annotations begin on the same line
 

@@ -12,7 +12,8 @@ struct MarkdownMessageText {
     struct Block {
         var index: Int
         var string: String
-        fileprivate var row: MarkdownRow
+        /// It is the first text of a list's item, and not of the whole list.
+        fileprivate var continuesList: Bool
         /// Its row's place among the message's, and for a table's cell, its row and column.
         fileprivate var place: (row: Int, cell: (row: Int, column: Int)?)
         /// The disclosures that hold it, for whether it is shown.
@@ -37,9 +38,15 @@ struct MarkdownMessageText {
     init(_ contents: [MarkdownContent]) {
         var blocks: [Block] = []
         var place = 0
+        // The item begun since the last text: its marker's row may have no text of its own.
+        var begun: (depth: Int, opensList: Bool)?
         for content in contents {
             for row in content.rows {
                 defer { place += 1 }
+                begun = Self.begun(begun, in: row.containers)
+                let continuesList = begun.map { begun in
+                    !begun.opensList || row.containers.prefix(begun.depth).contains(where: \.isItem)
+                } ?? false
                 var disclosures: [Disclosure] = []
                 var summary = row.summary
                 while let position = summary {
@@ -51,7 +58,9 @@ struct MarkdownMessageText {
                 func add(_ text: MarkdownText, cell: (Int, Int)? = nil) {
                     guard let index = text.blockIndex else { return }
                     blocks.append(Block(
-                        index: Int(index), string: text.string, row: row, place: (place, cell), disclosures: disclosures))
+                        index: Int(index), string: text.string, continuesList: continuesList, place: (place, cell),
+                        disclosures: disclosures))
+                    begun = nil
                 }
                 if case .table(let table) = row.kind {
                     for (number, cells) in table.rows.enumerated() {
@@ -74,11 +83,21 @@ struct MarkdownMessageText {
                 ? String(repeating: "\t", count: max(to.column - from.column, 1))
                 : "\n" + String(repeating: "\t", count: to.column)
         }
-        guard let depth = b.row.containers.firstIndex(where: { if case .item(_, _, true, _) = $0 { true } else { false } }),
-              case .item(_, _, _, let opensList) = b.row.containers[depth]
-        else { return "\n\n" }
-        let isNested = b.row.containers.prefix(depth).contains { if case .item = $0 { true } else { false } }
-        return opensList && !isNested ? "\n\n" : "\n"
+        return b.continuesList ? "\n" : "\n\n"
+    }
+
+    /// The outermost item begun since the last text, once a row in `containers` follows.
+    private static func begun(
+        _ begun: (depth: Int, opensList: Bool)?, in containers: [MarkdownContainer]
+    ) -> (depth: Int, opensList: Bool)? {
+        let earlier = begun.flatMap { containers.indices.contains($0.depth) && containers[$0.depth].isItem ? $0 : nil }
+        for (depth, container) in containers.enumerated() {
+            guard case .item(_, _, true, let opensList) = container else { continue }
+            guard let earlier, earlier.depth <= depth else { return (depth, opensList) }
+            // The list's items before this one had no text.
+            return earlier.depth == depth ? (depth, opensList || earlier.opensList) : earlier
+        }
+        return earlier
     }
 
     /// The blocks from `start` to `end`, each with what the passage covers of it; nil when
@@ -116,27 +135,65 @@ struct MarkdownMessageText {
     }
 
     /// The pieces that `quotation` quotes from `start` to `end`; nil when the text there is
-    /// no longer the quotation. Text inside a disclosure may be left out of a quotation, as
-    /// it is when the disclosure was closed.
+    /// no longer the quotation. All text inside a disclosure may be left out of a
+    /// quotation, as it is when the disclosure was closed.
     func pieces(from start: MarkdownPoint, to end: MarkdownPoint, quoting quotation: String) -> [Piece]? {
         guard let covered = covered(start, end) else { return nil }
-        let quoted = quotation as NSString
-        var at = 0
-        var pieces: [Piece] = []
-        var previous: Block?
-        for (block, piece) in covered {
-            let expected = ((previous.map { Self.separator($0, block) } ?? "") + piece.text) as NSString
-            let range = NSRange(location: at, length: expected.length)
-            // Compared as code units: `==` takes canonically equivalent text for equal.
-            if NSMaxRange(range) <= quoted.length,
-               quoted.compare(expected as String, options: .literal, range: range) == .orderedSame {
+        var match = Match(covered: covered, quoted: quotation as NSString)
+        return match.pieces(from: 0, at: 0, after: nil, open: [])
+    }
+
+    /// Finds which disclosures were open when a passage was quoted: each is tried open,
+    /// then closed.
+    private struct Match {
+        struct Place: Hashable {
+            var block: Int
+            var at: Int
+            var open: Set<Int>
+        }
+
+        let covered: [(block: Block, piece: Piece)]
+        let quoted: NSString
+        /// Where the rest of the quotation is known not to be the rest of the blocks.
+        var failed: Set<Place> = []
+
+        mutating func pieces(from first: Int, at start: Int, after: Block?, open: Set<Int>) -> [Piece]? {
+            var at = start
+            var previous = after
+            var pieces: [Piece] = []
+            for index in first..<covered.count {
+                let (block, piece) = covered[index]
+                // The outermost is last.
+                if let undecided = block.disclosures.last(where: { !open.contains($0.number) })?.number {
+                    // What is open around it: the others are passed.
+                    let around = open.intersection(block.disclosures.map(\.number))
+                    let place = Place(block: index, at: at, open: around)
+                    guard !failed.contains(place) else { return nil }
+                    if let rest = self.pieces(from: index, at: at, after: previous, open: around.union([undecided])) {
+                        return pieces + rest
+                    }
+                    let past = covered[index...].firstIndex { covered in
+                        !covered.block.disclosures.contains { $0.number == undecided }
+                    } ?? covered.count
+                    if let rest = self.pieces(from: past, at: at, after: previous, open: around) { return pieces + rest }
+                    failed.insert(place)
+                    return nil
+                }
+                let expected = ((previous.map { MarkdownMessageText.separator($0, block) } ?? "") + piece.text) as NSString
+                let range = NSRange(location: at, length: expected.length)
+                // Compared as code units: `==` takes canonically equivalent text for equal.
+                guard NSMaxRange(range) <= quoted.length,
+                      quoted.compare(expected as String, options: .literal, range: range) == .orderedSame
+                else { return nil }
                 at = NSMaxRange(range)
                 pieces.append(piece)
                 previous = block
-            } else if block.disclosures.isEmpty {
-                return nil
             }
+            return at == quoted.length ? pieces : nil
         }
-        return at == quoted.length && !pieces.isEmpty ? pieces : nil
     }
+}
+
+extension MarkdownContainer {
+    fileprivate var isItem: Bool { if case .item = self { true } else { false } }
 }

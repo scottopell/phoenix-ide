@@ -44,7 +44,7 @@ that is drawn only in part is quoted whole when the selection runs over it. Both
 match what the web client's selection yields.
 
 A passage is highlighted in every block it covers, and its number is drawn once,
-at its end. When any of its text no longer matches, none of it is highlighted. A
+after the last of its text that can be seen. When any of its text no longer matches, none of it is highlighted. A
 jump goes to its beginning.
 
 A selection stays within one agent message and does not cross a tool call, as on
@@ -55,8 +55,10 @@ the web.
 - **Positive:** One note can cover what a reader reacts to, and copying does too.
 - **Negative:** Selection in the transcript is the client's own code over the
   system's text interaction, rather than a text view's.
-- **Neutral:** No server, wire or database change. An older build reading a newer
-  draft keeps such a note and its quotation, and does not highlight it.
+- **Neutral:** No server, wire or database change. The draft
+  store's version is raised, because an end offset may now be in another block: an
+  older build leaves a newer draft file alone, as REQ-IOS-014 has it, and drafts of
+  the version before are read.
 
 ## References
 

@@ -393,6 +393,67 @@ final class DraftAnnotationTests: XCTestCase {
         XCTAssertEqual(text.pieces(from: start, to: end, quoting: all)?.contains { $0.text == "Hidden." }, true)
     }
 
+    /// A closed disclosure's text is told from the same text after it.
+    func testAClosedDisclosuresTextIsNotTakenForWhatFollowsIt() throws {
+        for hidden in ["Done", "Done.", "Done.\n\nDone."] {
+            let text = text("Before.\n\n<details><summary>Log</summary>\n\n\(hidden)\n\n</details>\n\nDone.")
+            let (start, end) = try whole(text)
+            for quotation in [
+                try XCTUnwrap(text.quotation(from: start, to: end) { $0.disclosures.isEmpty }),
+                try XCTUnwrap(text.quotation(from: start, to: end)),
+            ] {
+                let pieces = try XCTUnwrap(text.pieces(from: start, to: end, quoting: quotation), hidden)
+                XCTAssertEqual(pieces.last?.block, end.block, hidden)
+            }
+        }
+        // Many alike, none of which match: found out without trying every combination.
+        let many = text("A" + String(repeating: "\n\n<details><summary>S</summary>\n\nS\n\n</details>", count: 40) + "\n\nB")
+        let (start, end) = try whole(many)
+        let closed = try XCTUnwrap(many.quotation(from: start, to: end) { $0.disclosures.isEmpty })
+        XCTAssertNotNil(many.pieces(from: start, to: end, quoting: closed))
+        XCTAssertNil(many.pieces(from: start, to: end, quoting: String(closed.dropLast()) + "C"))
+    }
+
+    /// An item whose marker's row has no text still begins at its first text.
+    func testAnItemThatBeginsWithoutTextIsSeparatedAsAnItem() throws {
+        for (source, quotation) in [
+            ("Steps:\n\n-\n- two", "Steps:\n\ntwo"),
+            ("- one\n- ***\n  two", "one\ntwo"),
+            ("- one\n\n  more\n- two\n  - in", "one\n\nmore\ntwo\nin"),
+        ] {
+            let text = text(source)
+            let (start, end) = try whole(text)
+            XCTAssertEqual(text.quotation(from: start, to: end), quotation, source)
+        }
+    }
+
+    /// A passage that ends in a line's indentation has its number after its last word.
+    func testThePassagesNumberIsAfterTextThatCanBeSeen() throws {
+        let session = session(messages: ##"{"message_id":"m-5","sequence_id":5,"message_type":"agent","content":[{"type":"text","text":"Run it.\n\n```\n    go\n```"}]}"##)
+        XCTAssertTrue(session.startNote(on: MarkdownSelection(
+            messageID: "m-5", start: MarkdownPoint(block: 0, offset: 0), end: MarkdownPoint(block: 1, offset: 2),
+            text: "Run it.\n\n  ")))
+        session.draft.editUnfinishedNote("How?")
+        XCTAssertEqual(session.draft.addUnfinishedNote(), 1)
+        XCTAssertEqual(session.annotationMarks.map(\.isEnd), [true, false])
+    }
+
+    /// Typing, and reading the marks again, makes none; a changed note does.
+    func testMarksAreMadeOnlyWhenANoteOrItsMessageChanges() throws {
+        let (session, _) = acrossSession()
+        session.draft.editUnfinishedNote("Thursday")
+        XCTAssertEqual(session.draft.addUnfinishedNote(), 1)
+        let marks = session.annotationMarks
+        let made = session.marksMadeForTesting
+        for word in ["a", "ab", "abc"] {
+            session.draft.text = word
+            XCTAssertEqual(session.annotationMarks, marks)
+        }
+        XCTAssertEqual(session.marksMadeForTesting, made)
+        session.draft.editAnnotation(number: 1, note: "Friday")
+        XCTAssertEqual(session.annotationMarks.map(\.note), ["Friday", "Friday", "Friday"])
+    }
+
     private func acrossSession() -> (ConversationSession, DraftTextAnchor) {
         let session = session(messages: ##"{"message_id":"m-5","sequence_id":5,"message_type":"agent","content":[{"type":"text","text":"# Plan\n\nShip it on Friday."},{"type":"text","text":"- one\n- two"}]}"##)
         XCTAssertTrue(session.startNote(on: MarkdownSelection(
