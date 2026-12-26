@@ -2,14 +2,47 @@ import Foundation
 import os
 import Observation
 
-/// Where an annotation points in a message (REQ-IOS-025).
+/// Where an annotation points in a message (REQ-IOS-025): from `utf16_start` in the block
+/// `block_index` to `utf16_end` in the block `end_block_index`.
 struct DraftTextAnchor: Codable, Equatable, Sendable {
     var message_id: String
     var sequence_id: Int64
     var block_index: Int
     var utf16_start: Int
+    var end_block_index: Int
     var utf16_end: Int
     var quotation: String
+
+    /// On a passage within one block, unless `end_block_index` names another.
+    init(
+        message_id: String, sequence_id: Int64, block_index: Int, utf16_start: Int,
+        end_block_index: Int? = nil, utf16_end: Int, quotation: String
+    ) {
+        self.message_id = message_id
+        self.sequence_id = sequence_id
+        self.block_index = block_index
+        self.utf16_start = utf16_start
+        self.end_block_index = end_block_index ?? block_index
+        self.utf16_end = utf16_end
+        self.quotation = quotation
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            message_id: values.decode(String.self, forKey: .message_id),
+            sequence_id: values.decode(Int64.self, forKey: .sequence_id),
+            block_index: values.decode(Int.self, forKey: .block_index),
+            utf16_start: values.decode(Int.self, forKey: .utf16_start),
+            // owned: a draft saved before passages could cross blocks has no end block, and
+            // its passages end in the block they start in; no migration owed.
+            end_block_index: values.decodeIfPresent(Int.self, forKey: .end_block_index),
+            utf16_end: values.decode(Int.self, forKey: .utf16_end),
+            quotation: values.decode(String.self, forKey: .quotation))
+    }
+
+    var start: MarkdownPoint { MarkdownPoint(block: block_index, offset: utf16_start) }
+    var end: MarkdownPoint { MarkdownPoint(block: end_block_index, offset: utf16_end) }
 }
 
 struct DraftAnnotation: Codable, Equatable, Sendable {

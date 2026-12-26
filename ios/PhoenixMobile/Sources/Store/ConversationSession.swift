@@ -494,8 +494,8 @@ final class ConversationSession {
         else { return nil }
         return DraftTextAnchor(
             message_id: message.message_id, sequence_id: message.sequence_id,
-            block_index: Int(selection.blockIndex), utf16_start: selection.range.location,
-            utf16_end: NSMaxRange(selection.range), quotation: selection.text)
+            block_index: selection.start.block, utf16_start: selection.start.offset,
+            end_block_index: selection.end.block, utf16_end: selection.end.offset, quotation: selection.text)
     }
 
     /// Opens the disclosures around an annotation's passage, so that a jump to it
@@ -503,23 +503,24 @@ final class ConversationSession {
     func revealPassage(_ anchor: DraftTextAnchor) {
         guard let message = messages.first(where: { $0.message_id == anchor.message_id }) else { return }
         MarkdownExpansion.shared.open(
-            around: UInt32(clamping: anchor.block_index), messageID: message.message_id,
+            around: UInt32(clamping: passagePieces(anchor)?.first?.block ?? anchor.block_index), messageID: message.message_id,
             in: MarkdownMessage.contents(AgentMessageView.texts(message.content)))
     }
 
     /// Where an annotation's passage is: drawn in the transcript, in a part of a table
     /// that the transcript does not draw at these metrics, or gone.
     func passagePlace(_ anchor: DraftTextAnchor, _ metrics: MarkdownMetrics) -> PassagePlace {
-        guard findsPassage(anchor),
+        guard let first = passagePieces(anchor)?.first,
               let message = messages.first(where: { $0.message_id == anchor.message_id })
         else { return .gone }
-        let index = UInt32(clamping: anchor.block_index)
+        let index = UInt32(clamping: first.block)
+        let upTo = NSMaxRange(Self.jumpRange(anchor, first))
         for content in MarkdownMessage.contents(AgentMessageView.texts(message.content)) {
             for row in content.rows {
                 guard case .table(let table) = row.kind,
                       table.rows.joined().contains(where: { $0.blockIndex == index })
                 else { continue }
-                return table.draws(blockIndex: index, upTo: anchor.utf16_end, metrics) ? .drawn : .notDrawn
+                return table.draws(blockIndex: index, upTo: upTo, metrics) ? .drawn : .notDrawn
             }
         }
         return .drawn
@@ -527,17 +528,52 @@ final class ConversationSession {
 
     /// Whether an annotation's passage is still in the transcript: its agent message is
     /// here, and the text at its anchor is its quotation.
-    func findsPassage(_ anchor: DraftTextAnchor) -> Bool {
-        guard let message = messages.first(where: { $0.message_id == anchor.message_id }),
-              message.message_type == "agent" else { return false }
-        let block = MarkdownMessage.contents(AgentMessageView.texts(message.content))
-            .lazy.flatMap { $0.rows.flatMap(\.texts) }
-            .first { $0.blockIndex == UInt32(clamping: anchor.block_index) }
-        guard let text = block?.string as NSString?,
-              anchor.utf16_start >= 0, anchor.utf16_end <= text.length, anchor.utf16_start < anchor.utf16_end
-        else { return false }
-        return text.substring(with: NSRange(location: anchor.utf16_start, length: anchor.utf16_end - anchor.utf16_start))
-            == anchor.quotation
+    func findsPassage(_ anchor: DraftTextAnchor) -> Bool { passagePieces(anchor) != nil }
+
+    /// What an annotation's passage covers of each block; nil when it is not found.
+    private func passagePieces(_ anchor: DraftTextAnchor) -> [MarkdownMessageText.Piece]? {
+        agentText(anchor.message_id)?.pieces(from: anchor.start, to: anchor.end, quoting: anchor.quotation)
+    }
+
+    /// The text of an agent message that is here.
+    private func agentText(_ messageID: String) -> MarkdownMessageText? {
+        guard let message = messages.first(where: { $0.message_id == messageID }),
+              message.message_type == "agent" else { return nil }
+        return MarkdownMessageText(MarkdownMessage.contents(AgentMessageView.texts(message.content)))
+    }
+
+    /// What a jump to a passage brings into view: all of it within one block, and the
+    /// beginning of one that runs on into others.
+    private static func jumpRange(_ anchor: DraftTextAnchor, _ first: MarkdownMessageText.Piece) -> NSRange {
+        guard anchor.end_block_index != anchor.block_index else { return first.range }
+        let character = (first.text as NSString).rangeOfComposedCharacterSequence(at: 0)
+        return NSRange(location: first.range.location, length: character.length)
+    }
+
+    /// The jump to an annotation's passage; nil when it is not found.
+    func passageJump(_ anchor: DraftTextAnchor) -> MarkdownJump? {
+        guard let first = passagePieces(anchor)?.first else { return nil }
+        return MarkdownJump(
+            messageID: anchor.message_id, blockIndex: first.block, range: Self.jumpRange(anchor, first))
+    }
+
+    /// The passages to draw as annotated: those of the draft's annotations and of its
+    /// unresolved submission, block by block.
+    var annotationMarks: [MarkdownAnnotationMark] {
+        let annotations = draft.annotations + (draft.submission?.annotations ?? [])
+        // Each message's text once, however many notes are on it.
+        let texts = Dictionary(uniqueKeysWithValues: Set(annotations.map(\.anchor.message_id)).map { ($0, agentText($0)) })
+        return annotations.flatMap { annotation in
+            let anchor = annotation.anchor
+            let pieces = texts[anchor.message_id]??
+                .pieces(from: anchor.start, to: anchor.end, quoting: anchor.quotation) ?? []
+            return pieces.enumerated().map { index, piece in
+                MarkdownAnnotationMark(
+                    messageID: annotation.anchor.message_id, blockIndex: piece.block, range: piece.range,
+                    number: annotation.number, note: annotation.note, quotation: piece.text,
+                    isEnd: index == pieces.count - 1)
+            }
+        }
     }
 
     /// Hands the composer draft to the queue (ios_draft.allium): its contents

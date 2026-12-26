@@ -638,3 +638,5 @@ Ready owner sign-in can replace an exact expired legacy OAuth predecessor withou
 A direct credential-verified local owner can explicitly replace a bound native MCP login without removing the slot. The exact-save receipt is not account continuity or transferable approval: [399](399_explicit-owner-replacement-of-a-bound-native-mcp-login.md), extending ADR-388 and affecting REQ-MCP-022/023 and REQ-CEXT-010.
 
 An explicitly shared native OAuth slot uses Ember's trusted exact grant pin as the only tool selection: [401](401_share-embers-native-oauth-tool-selection.md), affecting REQ-MCP-024 and REQ-CEXT-010.
+
+An iOS note's passage may run from one text block of an agent message to another, with one selection over the views that draw them: [402](402_ios-notes-span-the-text-blocks-of-a-message.md), extending ADR-309 and affecting REQ-IOS-010 and REQ-IOS-025.

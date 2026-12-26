@@ -1078,8 +1078,9 @@ AND SHALL NOT submit a message or focus the composer
 THE SYSTEM SHALL give each annotation a stable number in creation order
 AND SHALL NOT renumber the others or reuse a number while the draft or its
 unresolved submission holds any annotation
-AND highlight each annotated passage and show its number beside it without
-changing the message text, restoring both when the passage's row is rebuilt
+AND highlight each annotated passage in every text block it covers and show its
+number once, at its end, without changing the message text, restoring both when
+the passage's row is rebuilt
 AND expose every number where several annotations begin on the same line
 
 WHILE an annotation's sheet row has focus, it is open, or it was the target of a
@@ -1125,6 +1126,7 @@ no annotations remain, without scrolling the transcript
 WHEN the user requests a jump to a passage
 THE SYSTEM SHALL close the sheet only if the passage is found and the transcript
 draws it
+AND bring the beginning of a passage that covers several text blocks into view
 AND otherwise keep it open and explain why the passage is unavailable: that it
 is no longer in the conversation, or that it is in a part of a table that is not
 shown
@@ -1153,8 +1155,12 @@ AND send it through one ordinary queue entry together with any staged images,
 whether the conversation is idle, offline, or mid-turn
 AND accept annotations without draft text as a non-empty message
 
-An annotation's anchor is its message, block index, UTF-16 range within that
-block's rendered text, and quotation. The block index counts the message's
+An annotation's anchor is its message, its start and its end, each a block index
+and a UTF-16 offset within that block's rendered text, and its quotation. A
+quotation of several text blocks has a blank line between blocks, a line break
+between a list's items and between a table's rows, and a tab for each column
+between a table's cells. It leaves out text inside a closed disclosure, and has all
+of a block between its first and last, even one drawn only in part. The block index counts the message's
 selectable text blocks from zero in reading order, across all of its agent text
 content, and never restarts within a message. Each paragraph, heading, code block,
 table cell (header first, then row by row), disclosure summary and source block is

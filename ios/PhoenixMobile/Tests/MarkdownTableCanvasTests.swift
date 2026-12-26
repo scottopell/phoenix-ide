@@ -153,12 +153,13 @@ final class MarkdownTableCanvasTests: XCTestCase {
         canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 4))
         guard case .follow(let selection) = requests.last else { return XCTFail("\(requests)") }
         XCTAssertEqual(selection.text, "west")
-        XCTAssertEqual(selection.range, NSRange(location: ("Host 1 in the " as NSString).length, length: 4))
+        let from = ("Host 1 in the " as NSString).length
+        XCTAssertEqual([selection.start.offset, selection.end.offset], [from, from + 4])
         canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 11))
         guard case .follow(let moved) = requests.last else { return XCTFail("\(requests)") }
         XCTAssertEqual(moved.text, "west region", "a handle drag moves it")
         canvas.selectedTextRange = nil
-        XCTAssertEqual(requests.last, .cleared(messageID: "m-1", blockIndex: selection.blockIndex))
+        XCTAssertEqual(requests.last, .cleared(messageID: "m-1", blockIndex: UInt32(selection.start.block)))
         let count = requests.count
         canvas.selectedTextRange = nil
         XCTAssertEqual(requests.count, count, "nothing more when there was no selection")

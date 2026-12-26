@@ -334,4 +334,103 @@ final class DraftAnnotationTests: XCTestCase {
         }
         MarkdownExpansion.shared.removeAll()
     }
+
+    // MARK: - Passages across blocks
+
+    private func text(_ markdown: String) -> MarkdownMessageText {
+        MarkdownMessageText(MarkdownMessage.contents([(0, markdown)]))
+    }
+
+    private func whole(_ text: MarkdownMessageText) throws -> (MarkdownPoint, MarkdownPoint) {
+        let first = try XCTUnwrap(text.blocks.first), last = try XCTUnwrap(text.blocks.last)
+        return (MarkdownPoint(block: first.index, offset: 0), MarkdownPoint(block: last.index, offset: last.string.utf16.count))
+    }
+
+    /// A quotation across blocks reads as the message does: blank lines between blocks,
+    /// lines between a list's items and a table's rows, tabs between its cells.
+    func testAQuotationAcrossBlocksKeepsTheirShape() throws {
+        for (markdown, quotation) in [
+            ("# Plan\n\nShip **it**.\n\n- one\n- two\n\nDone.", "Plan\n\nShip it.\n\none\ntwo\n\nDone."),
+            ("- a\n  - b\n  - c\n- d", "a\nb\nc\nd"),
+            ("- a\n\n  more\n- b", "a\n\nmore\nb"),
+            ("> quoted\n\n```\nlet x = 1\n```", "quoted\n\nlet x = 1"),
+            ("| a | b | c |\n|---|---|---|\n| 1 |  | 3 |\n|  | 5 | 6 |\n\nEnd", "a\tb\tc\n1\t\t3\n\t5\t6\n\nEnd"),
+        ] {
+            let text = text(markdown)
+            let (start, end) = try whole(text)
+            XCTAssertEqual(text.quotation(from: start, to: end), quotation)
+            XCTAssertEqual(text.pieces(from: start, to: end, quoting: quotation)?.map(\.text), text.blocks.map(\.string))
+        }
+    }
+
+    func testAPassageAcrossBlocksCoversEachInPartAndIsGoneWhenAnyChanged() throws {
+        let text = text("# Plan\n\nShip it on Friday.\n\n- one\n- two\n- three")
+        let start = MarkdownPoint(block: 0, offset: 2), end = MarkdownPoint(block: 3, offset: 2)
+        let quotation = try XCTUnwrap(text.quotation(from: start, to: end))
+        XCTAssertEqual(quotation, "an\n\nShip it on Friday.\n\none\ntw")
+        XCTAssertEqual(text.pieces(from: start, to: end, quoting: quotation), [
+            .init(block: 0, range: NSRange(location: 2, length: 2), text: "an"),
+            .init(block: 1, range: NSRange(location: 0, length: 18), text: "Ship it on Friday."),
+            .init(block: 2, range: NSRange(location: 0, length: 3), text: "one"),
+            .init(block: 3, range: NSRange(location: 0, length: 2), text: "tw"),
+        ])
+        for other in ["an\n\nShip it on Monday.\n\none\ntw", quotation + "o", "an\n\none\ntw", ""] {
+            XCTAssertNil(text.pieces(from: start, to: end, quoting: other), other)
+        }
+        XCTAssertNil(text.pieces(from: end, to: start, quoting: quotation), "out of order")
+        XCTAssertNil(text.pieces(from: start, to: MarkdownPoint(block: 9, offset: 1), quoting: quotation), "no such block")
+        XCTAssertNil(text.pieces(from: start, to: MarkdownPoint(block: 3, offset: 40), quoting: quotation), "past its end")
+    }
+
+    /// Text in a closed disclosure is not quoted, and the passage around it is still found.
+    func testAPassageOverAClosedDisclosureLeavesItsTextOut() throws {
+        let text = text("Before.\n\n<details><summary>More</summary>\n\nHidden.\n\n</details>\n\nAfter.")
+        let (start, end) = try whole(text)
+        let quotation = try XCTUnwrap(text.quotation(from: start, to: end) { $0.disclosures.isEmpty })
+        XCTAssertFalse(quotation.contains("Hidden"), quotation)
+        XCTAssertEqual(text.pieces(from: start, to: end, quoting: quotation)?.contains { $0.text == "Hidden." }, false)
+        let all = try XCTUnwrap(text.quotation(from: start, to: end))
+        XCTAssertEqual(text.pieces(from: start, to: end, quoting: all)?.contains { $0.text == "Hidden." }, true)
+    }
+
+    private func acrossSession() -> (ConversationSession, DraftTextAnchor) {
+        let session = session(messages: ##"{"message_id":"m-5","sequence_id":5,"message_type":"agent","content":[{"type":"text","text":"# Plan\n\nShip it on Friday."},{"type":"text","text":"- one\n- two"}]}"##)
+        XCTAssertTrue(session.startNote(on: MarkdownSelection(
+            messageID: "m-5", start: MarkdownPoint(block: 0, offset: 0), end: MarkdownPoint(block: 2, offset: 3),
+            text: "Plan\n\nShip it on Friday.\n\none")))
+        return (session, session.draft.unfinishedNote!.anchor)
+    }
+
+    /// Each block of the passage is highlighted, its number is at the end alone, and a jump
+    /// goes to its beginning.
+    func testANoteAcrossBlocksIsMarkedInEachAndJumpedToAtItsStart() throws {
+        let (session, anchor) = acrossSession()
+        session.draft.editUnfinishedNote("Thursday")
+        XCTAssertEqual(session.draft.addUnfinishedNote(), 1)
+        let marks = session.annotationMarks
+        XCTAssertEqual(marks.map(\.blockIndex), [0, 1, 2])
+        XCTAssertEqual(marks.map(\.quotation), ["Plan", "Ship it on Friday.", "one"])
+        XCTAssertEqual(marks.map { MarkdownAnnotationBadge.badges(
+            [$0], messageID: "m-5", blockIndex: UInt32($0.blockIndex), in: $0.quotation).count }, [0, 0, 1])
+        XCTAssertEqual(session.passagePlace(anchor, MarkdownMetrics(.large, legibility: nil)), .drawn)
+        let jump = try XCTUnwrap(session.passageJump(anchor))
+        XCTAssertEqual(jump.blockIndex, 0)
+        XCTAssertEqual(jump.range, NSRange(location: 0, length: 1))
+        var gone = anchor
+        gone.quotation = "Plan\n\nShip it on Monday.\n\none"
+        XCTAssertNil(session.passageJump(gone))
+        XCTAssertFalse(session.findsPassage(gone))
+    }
+
+    /// A passage's end survives a save, and one saved before passages crossed blocks ends
+    /// where it started.
+    func testAnAnchorIsReadWithAndWithoutItsEndBlock() throws {
+        let anchor = acrossSession().1
+        XCTAssertEqual(anchor.end_block_index, 2)
+        XCTAssertEqual(try JSONDecoder().decode(DraftTextAnchor.self, from: JSONEncoder().encode(anchor)), anchor)
+        let old = #"{"message_id":"m","sequence_id":1,"block_index":3,"utf16_start":2,"utf16_end":6,"quotation":"four"}"#
+        XCTAssertEqual(
+            try JSONDecoder().decode(DraftTextAnchor.self, from: Data(old.utf8)),
+            DraftTextAnchor(message_id: "m", sequence_id: 1, block_index: 3, utf16_start: 2, end_block_index: 3, utf16_end: 6, quotation: "four"))
+    }
 }

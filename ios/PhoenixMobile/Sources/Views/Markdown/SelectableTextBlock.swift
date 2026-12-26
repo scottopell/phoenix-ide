@@ -79,10 +79,23 @@ enum MarkdownLayout {
 /// What a selection covers (REQ-IOS-025).
 struct MarkdownSelection: Equatable {
     var messageID: String
-    var blockIndex: UInt32
-    /// UTF-16 range within the block's rendered text.
-    var range: NSRange
+    var start: MarkdownPoint
+    var end: MarkdownPoint
     var text: String
+
+    init(messageID: String, start: MarkdownPoint, end: MarkdownPoint, text: String) {
+        self.messageID = messageID
+        self.start = start
+        self.end = end
+        self.text = text
+    }
+
+    /// Within one block, at a UTF-16 range of its rendered text.
+    init(messageID: String, blockIndex: UInt32, range: NSRange, text: String) {
+        self.init(
+            messageID: messageID, start: MarkdownPoint(block: Int(blockIndex), offset: range.location),
+            end: MarkdownPoint(block: Int(blockIndex), offset: NSMaxRange(range)), text: text)
+    }
 }
 
 extension MarkdownSelection {
@@ -122,6 +135,9 @@ struct MarkdownAnnotationMark: Equatable {
     var note: String
     /// The passage's text when the annotation was made.
     var quotation: String
+    /// Whether the passage ends here, where its number is drawn: one that runs on into
+    /// another block has a mark for each block.
+    var isEnd = true
 
     /// Whether the passage is still the text at its range of `block`: one that no
     /// longer matches is drawn nowhere, rather than on other text.
@@ -214,7 +230,8 @@ struct MarkdownAnnotationBadge: Equatable {
         }
         var byEnd: [Int: [MarkdownAnnotationMark]] = [:]
         var rightToLeft: Set<Int> = []
-        for mark in MarkdownAnnotationMark.drawn(marks, messageID: messageID, blockIndex: blockIndex, in: whole ?? string) {
+        for mark in MarkdownAnnotationMark.drawn(marks, messageID: messageID, blockIndex: blockIndex, in: whole ?? string)
+        where mark.isEnd {
             let range = NSIntersectionRange(mark.range, NSRange(location: 0, length: text.length))
             guard range.length > 0 else { continue }
             var end = NSMaxRange(range) - 1
