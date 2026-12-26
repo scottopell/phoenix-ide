@@ -2202,7 +2202,7 @@ final class AppModel {
         // returned to the draft, whatever the outbox holds.
         for name in DiskStore.names(withPrefix: "draft-") {
             let conversationId = String(name.dropFirst("draft-".count))
-            switch DiskStore.loadVersionedResult(StoredDraft.self, name: name, version: ComposerDraft.version) {
+            switch ComposerDraft.load(name: name) {
             case .missing:
                 continue
             case .value(let draft):

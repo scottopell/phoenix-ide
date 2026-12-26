@@ -132,9 +132,7 @@ struct ConversationView: View {
         guard place == .drawn else { return place }
         session.revealPassage(anchor)
         // Once the sheet has closed: a Show all sheet may have to open for it.
-        pendingJump = MarkdownJump(
-            messageID: anchor.message_id, blockIndex: anchor.block_index,
-            range: NSRange(location: anchor.utf16_start, length: anchor.utf16_end - anchor.utf16_start))
+        pendingJump = session.passageJump(anchor)
         emphasized = [number]
         showsNotes = false
         return .drawn
@@ -263,7 +261,7 @@ struct ConversationView: View {
                             session.draft.selectionCleared(messageID: messageID, blockIndex: Int(blockIndex))
                         }
                     } : nil)
-                    .environment(\.markdownAnnotationMarks, session.draft.annotationMarks)
+                    .environment(\.markdownAnnotationMarks, session.annotationMarks)
                     .environment(\.markdownEmphasized, emphasized)
                     .environment(\.questionSettlements, session.questionSettlements)
                 StateDetailView(session: session, availableHeight: availableHeight)
@@ -650,19 +648,6 @@ struct OutboxEntryBody: View {
             }
         case .reconciled, .dismissed:
             EmptyView()
-        }
-    }
-}
-
-extension ComposerDraft {
-    /// The passages to draw as annotated: the draft's annotations and those of its
-    /// unresolved submission.
-    var annotationMarks: [MarkdownAnnotationMark] {
-        (annotations + (submission?.annotations ?? [])).map {
-            MarkdownAnnotationMark(
-                messageID: $0.anchor.message_id, blockIndex: $0.anchor.block_index,
-                range: NSRange(location: $0.anchor.utf16_start, length: $0.anchor.utf16_end - $0.anchor.utf16_start),
-                number: $0.number, note: $0.note, quotation: $0.anchor.quotation)
         }
     }
 }
