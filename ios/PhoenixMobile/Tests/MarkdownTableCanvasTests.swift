@@ -150,12 +150,12 @@ final class MarkdownTableCanvasTests: XCTestCase {
         let canvas = try XCTUnwrap(canvases(root).first)
         let cell = try XCTUnwrap(canvas.cells.first { $0.string == "Host 1 in the west region" })
         let start = cell.start + ("Host 1 in the " as NSString).length
-        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 4))
+        canvas.selectedTextRange = MarkdownTextRange(NSRange(location: start, length: 4))
         guard case .follow(let selection) = requests.last else { return XCTFail("\(requests)") }
         XCTAssertEqual(selection.text, "west")
         let from = ("Host 1 in the " as NSString).length
         XCTAssertEqual([selection.start.offset, selection.end.offset], [from, from + 4])
-        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 11))
+        canvas.selectedTextRange = MarkdownTextRange(NSRange(location: start, length: 11))
         guard case .follow(let moved) = requests.last else { return XCTFail("\(requests)") }
         XCTAssertEqual(moved.text, "west region", "a handle drag moves it")
         canvas.selectedTextRange = nil
@@ -174,10 +174,10 @@ final class MarkdownTableCanvasTests: XCTestCase {
         let cell = try XCTUnwrap(canvas.cells.first { $0.string == "Host 1 in the west region" })
         // From "west" to well past the cell's end.
         let start = cell.start + ("Host 1 in the " as NSString).length
-        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 40))
+        canvas.selectedTextRange = MarkdownTextRange(NSRange(location: start, length: 40))
         XCTAssertEqual(canvas.selectedText, "west region")
         // A handle dragged past the cell's end keeps the selection in its cell.
-        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 60))
+        canvas.selectedTextRange = MarkdownTextRange(NSRange(location: start, length: 60))
         XCTAssertEqual(canvas.selectedText, "west region", "a handle drag stays in its cell")
         canvas.copy(nil)
         XCTAssertEqual(Clipboard.pasteboard.string, "west region")
@@ -281,14 +281,14 @@ final class MarkdownTableCanvasTests: XCTestCase {
     func testASelectionSurvivesTheTableGrowingButNotAnotherTable() throws {
         let canvas = try hosted(Self.small)
         let cell = try XCTUnwrap(canvas.cells.last)
-        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: cell.start, length: 5))
+        canvas.selectedTextRange = MarkdownTextRange(NSRange(location: cell.start, length: 5))
         XCTAssertEqual(canvas.selectedText, "ready")
         let grown = Self.small + "\n| two | waiting |"
         XCTAssertTrue(try hosted(grown) === canvas)
         XCTAssertEqual(canvas.selectedText, "ready", "a row arriving below keeps the selection")
 
         let next = try XCTUnwrap(canvas.cells.last)
-        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: next.start, length: 7))
+        canvas.selectedTextRange = MarkdownTextRange(NSRange(location: next.start, length: 7))
         XCTAssertEqual(canvas.selectedText, "waiting")
         XCTAssertTrue(try hosted("| Other | Table |\n| --- | --- |\n| x | waiting too |") === canvas)
         XCTAssertEqual(canvas.selectedText, "", "another table in the same view")
@@ -337,7 +337,7 @@ final class MarkdownTableCanvasTests: XCTestCase {
     func testSelectAllIsNotOfferedAndTheSelectionIsTheTextLookedUp() throws {
         let canvas = try hosted(Self.small)
         let cell = try XCTUnwrap(canvas.cells.last)
-        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: cell.start + 6, length: 5))
+        canvas.selectedTextRange = MarkdownTextRange(NSRange(location: cell.start + 6, length: 5))
         XCTAssertFalse(canvas.canPerformAction(#selector(UIResponderStandardEditActions.selectAll(_:)), withSender: nil))
         XCTAssertTrue(canvas.canPerformAction(#selector(UIResponderStandardEditActions.copy(_:)), withSender: nil))
         let range = try XCTUnwrap(canvas.selectedTextRange)
@@ -357,7 +357,7 @@ final class MarkdownTableCanvasTests: XCTestCase {
         XCTAssertGreaterThan(emoji.length, 1)
         XCTAssertGreaterThan(family.length, 1)
         // From inside the first emoji to inside the family: widened to both, whole.
-        canvas.selectedTextRange = MarkdownTableTextRange(
+        canvas.selectedTextRange = MarkdownTextRange(
             NSRange(location: cell.start + emoji.location + 1, length: family.location + 1 - emoji.location))
         XCTAssertEqual(canvas.selectedText, text.substring(with: NSUnionRange(emoji, family)))
         // The end of the text is a place of its own.
@@ -368,7 +368,7 @@ final class MarkdownTableCanvasTests: XCTestCase {
         })
         for x in stride(from: cell.frame.minX - 4, through: cell.frame.maxX + 4, by: 1) {
             let position = try XCTUnwrap(
-                canvas.closestPosition(to: CGPoint(x: x, y: cell.frame.midY)) as? MarkdownTableTextPosition)
+                canvas.closestPosition(to: CGPoint(x: x, y: cell.frame.midY)) as? MarkdownTextPosition)
             XCTAssertTrue(boundaries.contains(position.offset - cell.start), "x \(x): \(position.offset - cell.start)")
         }
     }
@@ -379,23 +379,23 @@ final class MarkdownTableCanvasTests: XCTestCase {
         let canvas = try hosted("| A |\n| --- |\n| שלום עולם |")
         let cell = try XCTUnwrap(canvas.cells.last)
         let drawn = cell.geometry.rect(of: NSRange(location: 0, length: cell.length))
-        let start = canvas.caretRect(for: MarkdownTableTextPosition(cell.start))
-        let end = canvas.caretRect(for: MarkdownTableTextPosition(cell.start + cell.length))
+        let start = canvas.caretRect(for: MarkdownTextPosition(cell.start))
+        let end = canvas.caretRect(for: MarkdownTextPosition(cell.start + cell.length))
         XCTAssertEqual(start.minX, drawn.maxX, accuracy: 2, "the start, on the right")
         XCTAssertEqual(end.minX, drawn.minX, accuracy: 2, "the end, on the left")
 
         let latin = try hosted("| A |\n| --- |\n| hello world |")
         let left = try XCTUnwrap(latin.cells.last)
         let ink = left.geometry.rect(of: NSRange(location: 0, length: left.length))
-        XCTAssertEqual(latin.caretRect(for: MarkdownTableTextPosition(left.start)).minX, ink.minX, accuracy: 2)
-        XCTAssertEqual(latin.caretRect(for: MarkdownTableTextPosition(left.start + left.length)).minX, ink.maxX, accuracy: 2)
+        XCTAssertEqual(latin.caretRect(for: MarkdownTextPosition(left.start)).minX, ink.minX, accuracy: 2)
+        XCTAssertEqual(latin.caretRect(for: MarkdownTextPosition(left.start + left.length)).minX, ink.maxX, accuracy: 2)
     }
 
     /// An arrow key moves the way the cell's text runs: in a right-to-left cell, left is
     /// forward; in a left-to-right one, backward.
     func testArrowKeysFollowTheCellsDirection() throws {
         func moved(_ canvas: MarkdownTableCanvasView, from offset: Int, _ direction: UITextLayoutDirection) -> Int? {
-            (canvas.position(from: MarkdownTableTextPosition(offset), in: direction, offset: 1) as? MarkdownTableTextPosition)?.offset
+            (canvas.position(from: MarkdownTextPosition(offset), in: direction, offset: 1) as? MarkdownTextPosition)?.offset
         }
         let hebrew = try hosted("| A |\n| --- |\n| שלום עולם |")
         let rtl = try XCTUnwrap(hebrew.cells.last)

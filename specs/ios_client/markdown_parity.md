@@ -63,7 +63,7 @@ MarkdownDetails, **PM** prepareMarkdown, **IN** markdown-disclosures/interpret.
 | Too many cells | extra cells are dropped | rendered | dropped, as on the web; copying the message keeps them | golden |
 | Pipe-less and quoted tables | tables | PM | same, but a pipe-less table directly after a line of text is a paragraph | golden |
 | Streaming | no table until the delimiter row is complete; then live and final markup are identical at every partial token | ST "preserves the actual ACL reply through cumulative partial table tokens and finalization" | same, with the same fixture `fixtures/assistantFinalization/acl-reply.md` | the ST cut points |
-| Selection across rows | browser selection | no test | within a cell; Copy table for more | delegate, pasteboard |
+| Selection across rows | browser selection | no test | across cells, and into the blocks around | delegate, pasteboard |
 | Copy | per message, as Markdown; none per table or code block | MC "copies finalized agent text blocks as markdown from the mobile copy button" | Copy table and Copy code are additions beyond the web | pasteboard |
 
 ## Disclosures (REQ-CONV-025)

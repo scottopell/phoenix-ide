@@ -341,9 +341,29 @@ extension EnvironmentValues {
 }
 
 /// A text view that only shows, selects and copies plain text.
-final class MarkdownTextView: UITextView, MarkdownJumpTarget {
+final class MarkdownTextView: UITextView, MarkdownJumpTarget, MarkdownTextSource {
     var opensLink: (URL) -> Void = { _ in }
     func follow(_ url: URL) { opensLink(url) }
+
+    /// The transcript selects in this text with the rest of its message, and handles its
+    /// links. This view takes no touches then: a text view's own link gestures stay, and
+    /// select the link, even when it does not select.
+    var isSelectedByTranscript = false {
+        didSet {
+            guard isSelectedByTranscript != oldValue else { return }
+            isSelectable = !isSelectedByTranscript
+            isUserInteractionEnabled = !isSelectedByTranscript
+        }
+    }
+
+    var sourceMessageID: String? { isSelectedByTranscript ? block?.messageID : nil }
+    var blockIndices: [Int] { block.map { [$0.index] } ?? [] }
+
+    func geometry(ofBlock index: Int) -> (MarkdownTextGeometry, CGRect)? {
+        block?.index == index ? (geometry, bounds) : nil
+    }
+
+    func hasLink(at point: CGPoint) -> Bool { geometry.link(at: point) != nil }
 
     /// Told when the view gives up being first responder: a tap elsewhere clears a
     /// selection that way, without a selection change.
@@ -592,6 +612,8 @@ struct SelectableTextBlock: UIViewRepresentable {
     @Environment(\.markdownJump) private var jump
     @Environment(\.markdownJumpTargets) private var jumpTargets
     @Environment(\.markdownNotes) private var notes
+    @Environment(\.transcriptSelects) private var transcriptSelects
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     private var metrics: MarkdownMetrics { MarkdownMetrics(size, legibility: legibility) }
 
@@ -653,6 +675,8 @@ struct SelectableTextBlock: UIViewRepresentable {
         view.emphasized = shown(drawn.filter { emphasized.contains($0.number) })
         view.emphasizedNumbers = emphasized
         view.block = text.blockIndex.map { (messageID, Int($0), whole != nil) }
+        // With VoiceOver, which selects by itself in a text view, each block's does.
+        view.isSelectedByTranscript = transcriptSelects && !voiceOver && view.block != nil && sizing != .scrolls
         if let jumpTargets, let block = view.block {
             jumpTargets.register(view, messageID: block.messageID, blockIndex: block.index)
         } else if let jump, !MarkdownJump.isHandled(jump), view.accept(jump, claim: { true }) {

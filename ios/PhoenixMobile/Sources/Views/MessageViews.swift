@@ -244,6 +244,8 @@ struct AgentMessageView: View {
     /// The tool calls are drawn by the turn's chips instead (REQ-IOS-030); `think` stays.
     var hidesToolCalls = false
 
+    @Environment(\.isInTranscript) private var isInTranscript
+
     /// The message's text blocks by their position in the content array.
     private var markdown: [Int: MarkdownContent] {
         Dictionary(uniqueKeysWithValues: MarkdownMessage.contents(Self.texts(content)).map {
@@ -309,8 +311,19 @@ struct AgentMessageView: View {
         }
     }
 
+    /// Whether a block of a message's content is drawn, text or not.
+    static func draws(_ block: JSONValue, hidesToolCalls: Bool) -> Bool {
+        switch block["type"]?.stringValue {
+        case "text": !(block["text"]?.stringValue ?? "").isEmpty
+        case "tool_use": !(hidesToolCalls && block["name"]?.stringValue != "think")
+        case "thinking", "redacted_thinking": false
+        default: true
+        }
+    }
+
     private func proseView(_ content: MarkdownContent) -> some View {
         MarkdownView(content: content).modifier(AgentBubble())
+            .environment(\.transcriptSelects, isInTranscript)
     }
 }
 

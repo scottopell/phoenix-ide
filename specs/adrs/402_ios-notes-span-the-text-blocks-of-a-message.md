@@ -50,6 +50,14 @@ jump goes to its beginning.
 A selection stays within one agent message and does not cross a tool call, as on
 the web.
 
+The selection is a view laid over a message only while something is selected in it.
+The transcript's own gestures make and extend it, and the system draws its
+highlight, handles and menu. It takes touches on the handles alone, so scrolling,
+links and controls under it are untouched. The text views take no touches in the
+transcript, which opens their links and shows their menus: a text view that does not
+select still has link gestures of its own, and they select the link. With VoiceOver running each block's text
+view selects by itself, because VoiceOver has its own way of selecting in one.
+
 ## Consequences
 
 - **Positive:** One note can cover what a reader reacts to, and copying does too.

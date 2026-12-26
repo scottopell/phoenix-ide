@@ -111,6 +111,19 @@ struct MarkdownTextGeometry {
             ?? storage.attribute(.markdownDrawnLink, at: index, effectiveRange: nil)) as? URL
     }
 
+    /// The lines of the link drawn at a point.
+    func linkRects(at point: CGPoint) -> [CGRect] {
+        guard let index = character(at: point) else { return [] }
+        let whole = NSRange(location: 0, length: storage.length)
+        for key in [NSAttributedString.Key.link, .markdownDrawnLink] {
+            var range = NSRange()
+            if storage.attribute(key, at: index, longestEffectiveRange: &range, in: whole) != nil {
+                return lineRects(of: range)
+            }
+        }
+        return []
+    }
+
     /// Whether the character at `index` is laid out right to left: its own direction,
     /// or for a neutral one such as a space, the last strong one before it, or the text's.
     private func isRightToLeft(_ index: Int) -> Bool {
