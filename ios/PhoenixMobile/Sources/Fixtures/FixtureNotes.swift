@@ -22,6 +22,32 @@ struct FixtureNotesScreen: View {
     /// list's second item, and one on a passage within the first note's.
     static let acrossFlag = "-fixture-notes-across"
 
+    /// A reply of every kind of block, longer than the screen, for selecting across them.
+    static let selectFlag = "-fixture-notes-select"
+
+    static let everyBlock = """
+        ## Rollout
+
+        Ship the release on Friday at noon, as [the plan](https://example.com/plan) says.
+
+        - Drain the old hosts first
+        - Watch the error rate for an hour
+
+        > Nobody deploys while the alarm is on.
+
+        ```
+        ./dev.py prod deploy --host east --wait-for-green --then-host west --and-notify everyone
+        ```
+
+        | Host | Region | State | Owner | Last checked |
+        | --- | --- | --- | --- | --- |
+        | alpha | the east region | ready after migration | the platform team | this morning |
+        | beta | the west region | waiting for staging | the storage team | yesterday |
+
+
+        """ + (1...12).map { "Step \($0) waits for the one before it to finish, and is reported when it does." }
+        .joined(separator: "\n\n")
+
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
 
@@ -76,6 +102,9 @@ struct FixtureNotesScreen: View {
         if across {
             messages[1].content = .array([.object(["type": .string("text"), "text": .string(
                 "## Rollout\n\nShip the release on Friday at noon, after the migration has run on staging.\n\n- Drain the old hosts first\n- Watch the error rate for an hour\n- Remove the old build")])])
+        }
+        if ProcessInfo.processInfo.arguments.contains(Self.selectFlag) {
+            messages[1].content = .array([.object(["type": .string("text"), "text": .string(Self.everyBlock)])])
         }
         session.receive(.initSnapshot(.init(
             conversation: conversation, messages: messages, agentWorking: false,

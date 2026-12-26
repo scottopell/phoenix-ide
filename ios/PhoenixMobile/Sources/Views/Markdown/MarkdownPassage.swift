@@ -123,7 +123,17 @@ struct MarkdownMessageText {
     /// The text from `start` to `end` as a note quotes it, leaving out the blocks that
     /// are not `shown`. Nil when it covers nothing.
     func quotation(from start: MarkdownPoint, to end: MarkdownPoint, shown: (Block) -> Bool = { _ in true }) -> String? {
-        guard let covered = covered(start, end)?.filter({ shown($0.block) }), !covered.isEmpty else { return nil }
+        passage(from: start, to: end, shown: shown)?.text
+    }
+
+    /// The same, with where the text it covers begins and ends: a point at the edge of a
+    /// block that it covers none of is moved to one that it does.
+    func passage(
+        from start: MarkdownPoint, to end: MarkdownPoint, shown: (Block) -> Bool = { _ in true }
+    ) -> (start: MarkdownPoint, end: MarkdownPoint, text: String)? {
+        guard let covered = covered(start, end)?.filter({ shown($0.block) }),
+              let first = covered.first?.piece, let last = covered.last?.piece
+        else { return nil }
         var text = ""
         var previous: Block?
         for (block, piece) in covered {
@@ -131,7 +141,9 @@ struct MarkdownMessageText {
             text += piece.text
             previous = block
         }
-        return text
+        return (
+            MarkdownPoint(block: first.block, offset: first.range.location),
+            MarkdownPoint(block: last.block, offset: NSMaxRange(last.range)), text)
     }
 
     /// The pieces that `quotation` quotes from `start` to `end`; nil when the text there is

@@ -390,8 +390,16 @@ left, and code always left to right
 AND SHALL NOT run scripts, load remote images, or render raw HTML
 
 WHEN agent text is finalized
-THE SYSTEM SHALL make the text of every block selectable with native selection
-handles, to any sub-range within that block, and copyable
+THE SYSTEM SHALL make its text selectable with the system's selection handles, to any
+range of one message, from one block into others, and copyable
+AND scroll what is shown while a selecting finger is held at its edge
+AND leave scrolling, links and controls outside the handles as they are without a
+selection
+AND end the selectable range at a tool call or other block drawn between two texts
+AND copy a range of several blocks as an annotation quotes it (REQ-IOS-025)
+
+WHEN VoiceOver is running
+THE SYSTEM SHALL make each block's text selectable by itself instead
 
 WHEN rendering a tool invocation or result
 THE SYSTEM SHALL dispatch on the tool name to a native renderer when one
@@ -1034,8 +1042,8 @@ The pull request badge SHALL show the number and, when not open, its state, and 
 
 ### REQ-IOS-025: Annotate Agent Messages
 
-WHEN the user selects non-empty text wholly within one text block of a finalized
-agent message
+WHEN the user selects non-empty text of a finalized agent message, in one text block
+or across several
 AND the conversation accepts chat
 THE SYSTEM SHALL offer Add note in the native edit menu beside the system
 selection actions

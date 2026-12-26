@@ -35,6 +35,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private var dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRow>!
 
     private var units: [String: TranscriptUnit] = [:]
+    /// Selecting in the agent messages.
+    private(set) var textSelection: TranscriptSelection?
     /// The units of the earlier contexts shown, by id.
     private var earlierUnits: [String: TranscriptUnit] = [:]
     private var earlier = EarlierContexts.none
@@ -140,6 +142,13 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         collectionView.accessibilityIdentifier = "conversation.transcript"
         view.addSubview(collectionView)
         self.collectionView = collectionView
+        textSelection = TranscriptSelection(collectionView, reader: .init(
+            began: { [weak self] in
+                guard let self else { return }
+                scrollViewWillBeginDragging(self.collectionView)
+            },
+            stopped: { [weak self] in self?.readerStopped() }
+        )) { [weak self] row, id in self?.drawn(row, messageID: id) }
 
         let registration = UICollectionView.CellRegistration<TranscriptHostingCell, TranscriptRow> { [weak self] cell, _, row in
             self?.configure(cell, row)
@@ -386,6 +395,23 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         layout.invalidateLayout()
     }
 
+    /// What the row draws of an agent message, for a selection in it. One of an earlier
+    /// context takes no notes.
+    private func drawn(_ row: TranscriptRow, messageID: String) -> TranscriptSelection.Drawn? {
+        let unit: TranscriptUnit?
+        let notes: ((MarkdownNoteRequest) -> Void)?
+        switch row {
+        case .unit(let id): (unit, notes) = (units[id], context.notesAction)
+        case .earlierUnit(let id): (unit, notes) = (earlierUnits[id], nil)
+        default: return nil
+        }
+        guard let unit, let message = unit.messages.first(where: { $0.message_id == messageID }),
+              message.message_type == "agent" else { return nil }
+        var hidesToolCalls = false
+        if case .agentTurn = unit { hidesToolCalls = true }
+        return TranscriptSelection.Drawn(content: message.content, hidesToolCalls: hidesToolCalls, notes: notes)
+    }
+
     private func configure(_ cell: TranscriptHostingCell, _ row: TranscriptRow) {
         #if DEBUG
         cellsConfigured += 1
@@ -581,6 +607,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
 
     /// After each layout pass.
     private func laidOut() {
+        textSelection?.follow()
         guard !rows.isEmpty, collectionView.bounds.height > 0 else { return }
         send(.layoutPassed(geometry))
     }
@@ -755,6 +782,7 @@ private struct ContextualRow<Content: View>: View {
             .environment(\.markdownAnnotationMarks, context.annotationMarks)
             .environment(\.markdownEmphasized, context.emphasized)
             .environment(\.markdownJumpTargets, context.jumpTargets)
+            .environment(\.isInTranscript, true)
             .environment(\.sourceServerURL, context.sourceServerURL)
             .environment(\.questionSettlements, context.questionSettlements)
             .environment(\.openURL, context.openURLAction)
@@ -771,6 +799,7 @@ private struct ReadOnlyRow<Content: View>: View {
 
     var body: some View {
         content(context)
+            .environment(\.isInTranscript, true)
             .environment(\.sourceServerURL, context.sourceServerURL)
             .environment(\.questionSettlements, context.questionSettlements)
             .environment(\.openURL, context.openURLAction)
@@ -805,6 +834,8 @@ private struct StreamingReplyRow: View {
 final class TranscriptHostingCell: UICollectionViewCell {
     private var hosting: UIHostingController<AnyView>?
     private var hostedRow: TranscriptRow?
+    /// The row it draws.
+    var row: TranscriptRow? { hostedRow }
     /// The row's height as last sized at this width, if it still holds.
     var knownHeight: () -> CGFloat? = { nil }
 

@@ -34,7 +34,7 @@ extension PhoenixMobileFixtureUITests {
         // "ready" begins the cell.
         onFirstLine(cell, 0.04).press(forDuration: 0.8)
         attachScreenshot(named: "table-select-press")
-        XCTAssertTrue(app.menuItems["Look Up"].appears(within: 3), "the system's own items too")
+        XCTAssertTrue(app.menuItems["Copy"].appears(within: 3), "the system's own items too")
         addNoteQuotes("ready")
     }
 
@@ -46,7 +46,7 @@ extension PhoenixMobileFixtureUITests {
         addNoteQuotes("ready after")
     }
 
-    func testAHandleDraggedPastTheCellStaysInIt() {
+    func testAHandleDraggedPastTheCellSelectsInTheNext() {
         let cell = launchWordsTable()
         // "migration", in the middle of the first line.
         onFirstLine(cell, 0.7).press(forDuration: 0.8)
@@ -56,7 +56,7 @@ extension PhoenixMobileFixtureUITests {
             forDuration: 0.1,
             thenDragTo: app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 20, dy: cell.frame.minY + 10)))
         attachScreenshot(named: "table-select-handle")
-        addNoteQuotes("ready after the migration")
+        addNoteQuotes("Host 1 in the west region\tready after the migration")
     }
 
     /// A drag that begins on a cell scrolls the transcript, and resting at its end

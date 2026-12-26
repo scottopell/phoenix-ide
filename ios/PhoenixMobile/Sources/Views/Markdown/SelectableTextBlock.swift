@@ -341,9 +341,31 @@ extension EnvironmentValues {
 }
 
 /// A text view that only shows, selects and copies plain text.
-final class MarkdownTextView: UITextView, MarkdownJumpTarget {
+final class MarkdownTextView: UITextView, MarkdownJumpTarget, MarkdownTextSource {
     var opensLink: (URL) -> Void = { _ in }
     func follow(_ url: URL) { opensLink(url) }
+
+    /// The transcript selects in this text with the rest of its message, and this view
+    /// does not: it follows its links itself then, as a text view that does not select
+    /// has none.
+    var isSelectedByTranscript = false {
+        didSet {
+            guard isSelectedByTranscript != oldValue else { return }
+            isSelectable = !isSelectedByTranscript
+            if isSelectedByTranscript, links == nil { links = MarkdownTextLinks(self) }
+            links?.isEnabled = isSelectedByTranscript
+        }
+    }
+    private var links: MarkdownTextLinks?
+
+    var sourceMessageID: String? { isSelectedByTranscript ? block?.messageID : nil }
+    var blockIndices: [Int] { block.map { [$0.index] } ?? [] }
+
+    func geometry(ofBlock index: Int) -> (MarkdownTextGeometry, CGRect)? {
+        block?.index == index ? (geometry, bounds) : nil
+    }
+
+    func hasLink(at point: CGPoint) -> Bool { geometry.link(at: point) != nil }
 
     /// Told when the view gives up being first responder: a tap elsewhere clears a
     /// selection that way, without a selection change.
@@ -555,6 +577,49 @@ final class MarkdownTextView: UITextView, MarkdownJumpTarget {
     }
 }
 
+/// The links of a text view that does not select: a tap opens one, and a press shows its
+/// menu.
+@MainActor
+private final class MarkdownTextLinks: NSObject, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
+    private weak var view: MarkdownTextView?
+    private lazy var tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+    private lazy var menu = UIContextMenuInteraction(delegate: self)
+
+    init(_ view: MarkdownTextView) {
+        self.view = view
+        super.init()
+        tap.delegate = self
+    }
+
+    var isEnabled = false {
+        didSet {
+            guard isEnabled != oldValue, let view else { return }
+            if isEnabled {
+                view.addGestureRecognizer(tap)
+                view.addInteraction(menu)
+            } else {
+                view.removeGestureRecognizer(tap)
+                view.removeInteraction(menu)
+            }
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+        view.map { $0.hasLink(at: gesture.location(in: $0)) } ?? false
+    }
+
+    @objc private func tapped(_ tap: UITapGestureRecognizer) {
+        if let view, let url = view.geometry.link(at: tap.location(in: view)) { view.follow(url) }
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let view, let url = view.geometry.link(at: location) else { return nil }
+        return MarkdownLinkMenu.configuration(for: url, in: view) { [weak view] in view?.follow(url) }
+    }
+}
+
 /// One selectable text, in a TextKit 1 view whose height comes from the cache.
 struct SelectableTextBlock: UIViewRepresentable {
     enum Sizing: Equatable {
@@ -592,6 +657,8 @@ struct SelectableTextBlock: UIViewRepresentable {
     @Environment(\.markdownJump) private var jump
     @Environment(\.markdownJumpTargets) private var jumpTargets
     @Environment(\.markdownNotes) private var notes
+    @Environment(\.transcriptSelects) private var transcriptSelects
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     private var metrics: MarkdownMetrics { MarkdownMetrics(size, legibility: legibility) }
 
@@ -653,6 +720,8 @@ struct SelectableTextBlock: UIViewRepresentable {
         view.emphasized = shown(drawn.filter { emphasized.contains($0.number) })
         view.emphasizedNumbers = emphasized
         view.block = text.blockIndex.map { (messageID, Int($0), whole != nil) }
+        // With VoiceOver, which selects by itself in a text view, each block's does.
+        view.isSelectedByTranscript = transcriptSelects && !voiceOver && view.block != nil && sizing != .scrolls
         if let jumpTargets, let block = view.block {
             jumpTargets.register(view, messageID: block.messageID, blockIndex: block.index)
         } else if let jump, !MarkdownJump.isHandled(jump), view.accept(jump, claim: { true }) {

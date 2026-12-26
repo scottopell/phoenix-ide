@@ -24,12 +24,15 @@ struct MarkdownTableCanvas: UIViewRepresentable {
     @Environment(\.markdownJump) private var jump
     @Environment(\.markdownJumpTargets) private var jumpTargets
     @Environment(\.markdownNotes) private var notes
+    @Environment(\.transcriptSelects) private var transcriptSelects
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     func makeUIView(context: Context) -> MarkdownTableCanvasView { MarkdownTableCanvasView() }
 
     func updateUIView(_ view: MarkdownTableCanvasView, context: Context) {
         view.messageID = messageID
         view.notes = notes
+        view.isSelectedByTranscript = transcriptSelects && !voiceOver
         let openURL = openURL
         view.open = { openURL($0) }
         view.update(rows: rows, cells: cells, line: 1 / max(displayScale, 1))
@@ -116,7 +119,7 @@ struct MarkdownTableCanvas: UIViewRepresentable {
 /// cell keeps this object while its text stays the same, so VoiceOver's elements keep
 /// their host.
 @MainActor
-final class MarkdownTableCellText: MarkdownSpokenHost {
+final class MarkdownTableCellText: MarkdownSpokenHost, MarkdownInputText {
     private(set) var content: SelectableTextBlock.Coordinator.Content
     private(set) var whole: MarkdownText?
     private(set) var label: String?
@@ -177,6 +180,11 @@ final class MarkdownTableCellText: MarkdownSpokenHost {
 
     var text: MarkdownText { content.text }
     var length: Int { geometry.length }
+    var drawnFrame: CGRect? { frame }
+    var isBaseRightToLeft: Bool { geometry.isBaseRightToLeft }
+    func lineRects(of range: NSRange) -> [CGRect] { geometry.lineRects(of: range) }
+    func caret(at index: Int) -> CGRect { geometry.caret(at: index) }
+    func index(nearest point: CGPoint) -> Int { geometry.index(nearest: point) }
     var string: String { geometry.storage.string }
     var badges: [MarkdownAnnotationBadge] { content.badges }
 
@@ -260,8 +268,8 @@ final class MarkdownTableRowView: UIView {
 
 /// A table's cells as one text, which the system selects as it does a text view's.
 /// A selection stays within the cell it begins in.
-final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UITextInteractionDelegate,
-    UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate, UIContextMenuInteractionDelegate
+final class MarkdownTableCanvasView: MarkdownTextInput, MarkdownJumpTarget, MarkdownTextSource,
+    UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate
 {
     struct Row: Equatable {
         /// On the pixel grid.
@@ -295,7 +303,6 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
     }
 
     var messageID = ""
-    var notes: ((MarkdownNoteRequest) -> Void)?
     var open: (URL) -> Void = { _ in }
 
     private(set) var cells: [MarkdownTableCellText] = []
@@ -304,19 +311,9 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
     private var rowViews: [MarkdownTableRowView] = []
     private var badgeLabels: [UILabel] = []
     private var emphasizedNumbers: Set<Int> = []
-    private var document = "" as NSString
-    private var selection = NSRange(location: 0, length: 0)
-
-    private lazy var editMenu = UIEditMenuInteraction(delegate: self)
-    private let textInteraction = UITextInteraction(for: .nonEditable)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .clear
-        textInteraction.textInput = self
-        textInteraction.delegate = self
-        addInteraction(textInteraction)
-        addInteraction(editMenu)
         addInteraction(UIContextMenuInteraction(delegate: self))
         let press = UILongPressGestureRecognizer(target: self, action: #selector(pressed(_:)))
         press.delegate = self
@@ -335,7 +332,7 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
         guard !same else { return }
         // The selection's cell and where in it, to keep it if that cell's text stays.
         let selected: (cell: MarkdownTableCellText, local: NSRange)? = selection.length > 0 && !self.cells.isEmpty
-            ? { let cell = self.cells[cellIndex(of: selection.location)]
+            ? { let cell = self.cells[textIndex(of: selection.location)]
                 return (cell, NSRange(location: selection.location - cell.start, length: selection.length)) }()
             : nil
         var kept: [Int: (MarkdownTableCellText, Cell)] = [:]
@@ -353,17 +350,14 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
             }
             return MarkdownTableCellText(cell, start: start, canvas: self)
         }
-        document = self.cells.map(\.string).joined(separator: "\n") as NSString
         // A selection in a cell whose text stays is kept, as each cell's text view kept its
         // own; any other is of text that is gone.
-        inputDelegate?.selectionWillChange(self)
+        var stays = NSRange(location: 0, length: 0)
         if let selected, self.cells.contains(where: { $0 === selected.cell }),
            NSMaxRange(selected.local) <= selected.cell.length {
-            selection = NSRange(location: selected.cell.start + selected.local.location, length: selected.local.length)
-        } else {
-            selection = NSRange(location: 0, length: 0)
+            stays = NSRange(location: selected.cell.start + selected.local.location, length: selected.local.length)
         }
-        inputDelegate?.selectionDidChange(self)
+        take(self.cells, document: self.cells.map(\.string).joined(separator: "\n"), selection: stays)
         while rowViews.count < rows.count {
             let view = MarkdownTableRowView()
             insertSubview(view, at: rowViews.count)
@@ -410,6 +404,14 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
 
     /// The blocks its cells draw.
     var blockIndices: [Int] { cells.compactMap { $0.text.blockIndex.map(Int.init) } }
+
+    var sourceMessageID: String? { isSelectedByTranscript ? messageID : nil }
+
+    func geometry(ofBlock index: Int) -> (MarkdownTextGeometry, CGRect)? {
+        cells.first { $0.text.blockIndex.map(Int.init) == index }.map { ($0.geometry, $0.frame) }
+    }
+
+    func hasLink(at point: CGPoint) -> Bool { link(at: point) != nil }
 
     /// A passage of a cell to bring into view at the next layout in a window.
     private var revealing: (jump: MarkdownJump, range: NSRange, claim: () -> Bool)?
@@ -481,22 +483,25 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
         _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
     ) -> UIContextMenuConfiguration? {
         guard let (url, cell) = link(at: location) else { return nil }
-        // No preview: a preview would load the page without being asked to.
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            MarkdownLinkMenu.menu(for: url, open: { self?.follow(url, in: cell) }, share: { self?.share(url) })
-        }
-    }
-
-    private func share(_ url: URL) {
-        guard let controller = window?.rootViewController else { return }
-        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        sheet.popoverPresentationController?.sourceView = self
-        (controller.presentedViewController ?? controller).present(sheet, animated: true)
+        return MarkdownLinkMenu.configuration(for: url, in: self) { [weak self] in self?.follow(url, in: cell) }
     }
 
     // MARK: - Selection
 
-    func interactionShouldBegin(_ interaction: UITextInteraction, at point: CGPoint) -> Bool {
+    /// A selection stays within the cell it begins in.
+    override var staysInOneText: Bool { true }
+
+    override func passage(_ range: NSRange) -> MarkdownSelection? {
+        guard !cells.isEmpty else { return nil }
+        let cell = cells[textIndex(of: range.location)]
+        guard let blockIndex = cell.text.blockIndex else { return nil }
+        let local = NSRange(location: range.location - cell.start, length: range.length)
+        return MarkdownSelection(
+            messageID: messageID, blockIndex: blockIndex, range: local,
+            text: (cell.string as NSString).substring(with: local))
+    }
+
+    override func interactionShouldBegin(_ interaction: UITextInteraction, at point: CGPoint) -> Bool {
         link(at: point) == nil
     }
 
@@ -507,7 +512,7 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
             return link(at: point) != nil
         }
         if gestureRecognizer is UILongPressGestureRecognizer, gestureRecognizer.delegate === self {
-            return link(at: point) == nil
+            return !isSelectedByTranscript && link(at: point) == nil
         }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
@@ -518,294 +523,27 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
         _ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool { other.view === self }
 
-    /// The word pressed, while a press selects by word.
-    private var pressWord: NSRange?
-    private var extending = false
-
-    /// A press selects the word under it, and as it moves, from that word to the one
-    /// under the finger, as a text view's does. The interaction places a caret meanwhile,
-    /// which is not the selection.
     @objc private func pressed(_ press: UILongPressGestureRecognizer) {
-        let point = press.location(in: self)
-        switch press.state {
-        case .began:
-            pressWord = word(at: point)
-            extend(to: point)
-        case .changed:
-            extend(to: point)
-        case .ended:
-            extend(to: point)
-            pressWord = nil
-            if !isFirstResponder { _ = becomeFirstResponder() }
-            showMenu()
-        default:
-            pressWord = nil
+        self.press(press.state, at: press.location(in: self))
+    }
+
+    /// The transcript selects in the cells with the rest of their message: the canvas
+    /// itself does not.
+    var isSelectedByTranscript = false {
+        didSet {
+            guard isSelectedByTranscript != oldValue else { return }
+            if isSelectedByTranscript {
+                removeInteraction(textInteraction)
+            } else {
+                addInteraction(textInteraction)
+            }
         }
     }
-
-    private func extend(to point: CGPoint) {
-        guard let first = pressWord, let current = word(at: point) else { return }
-        let lower = min(first.location, current.location)
-        let upper = max(NSMaxRange(first), NSMaxRange(current))
-        extending = true
-        let previous = selection
-        inputDelegate?.selectionWillChange(self)
-        selection = clamp(NSRange(location: lower, length: upper - lower), to: cellIndex(of: first.location))
-        inputDelegate?.selectionDidChange(self)
-        extending = false
-        reportSelection(was: previous)
-    }
-
-    /// The note dock follows the reader's selection in a cell, as it does a text block's
-    /// (REQ-IOS-025), and hears when it goes away. Not with VoiceOver.
-    private func reportSelection(was previous: NSRange) {
-        guard let notes, !UIAccessibility.isVoiceOverRunning, !cells.isEmpty, selection != previous else { return }
-        let current = selection.length > 0 ? selection : previous
-        let cell = cells[cellIndex(of: current.location)]
-        guard let blockIndex = cell.text.blockIndex else { return }
-        if selection.length > 0 {
-            let local = NSRange(location: selection.location - cell.start, length: selection.length)
-            let text = (cell.string as NSString).substring(with: local)
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            notes(.follow(MarkdownSelection(messageID: messageID, blockIndex: blockIndex, range: local, text: text)))
-        } else if previous.length > 0 {
-            notes(.cleared(messageID: messageID, blockIndex: blockIndex))
-        }
-    }
-
-    private func word(at point: CGPoint) -> NSRange? {
-        guard let position = closestPosition(to: point),
-              let word = tokenizer.rangeEnclosingPosition(position, with: .word, inDirection: .storage(.forward))
-                ?? tokenizer.rangeEnclosingPosition(position, with: .word, inDirection: .storage(.backward)),
-              let range = (word as? MarkdownTableTextRange)?.range
-        else { return nil }
-        return range
-    }
-
-    private func showMenu() {
-        guard selection.length > 0 else { return }
-        let target = selectionBounds
-        editMenu.presentEditMenu(with: UIEditMenuConfiguration(
-            identifier: nil, sourcePoint: CGPoint(x: target.midX, y: target.minY)))
-    }
-
-    private var selectionBounds: CGRect {
-        rects(selection).reduce(CGRect.null) { $0.union($1) }
-    }
-
-    func editMenuInteraction(
-        _ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
-        suggestedActions: [UIMenuElement]
-    ) -> UIMenu? {
-        editMenu(for: MarkdownTableTextRange(selection), suggestedActions: suggestedActions)
-    }
-
-    func editMenuInteraction(
-        _ interaction: UIEditMenuInteraction, targetRectFor configuration: UIEditMenuConfiguration
-    ) -> CGRect { selectionBounds }
-
-    func editMenu(for textRange: UITextRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
-        guard let range = (textRange as? MarkdownTableTextRange)?.range, range.length > 0, !cells.isEmpty
-        else { return nil }
-        let cell = cells[cellIndex(of: range.location)]
-        let local = NSRange(location: range.location - cell.start, length: range.length)
-        let text = (cell.string as NSString).substring(with: local)
-        guard let notes, let blockIndex = cell.text.blockIndex,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return UIMenu(children: suggestedActions) }
-        let selection = MarkdownSelection(messageID: messageID, blockIndex: blockIndex, range: local, text: text)
-        let item = UIAction(title: "Add note", image: UIImage(systemName: "text.bubble")) { [weak self] _ in
-            notes(.add(selection))
-            // The passage is now drawn as noted; the selection would hide that.
-            self?.selectedTextRange = nil
-        }
-        return UIMenu(children: [item] + suggestedActions)
-    }
-
-    override var canBecomeFirstResponder: Bool { true }
-
-    override func resignFirstResponder() -> Bool {
-        let resigned = super.resignFirstResponder()
-        if resigned, selection.length > 0 { selectedTextRange = nil }
-        return resigned
-    }
-
-    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(copy(_:)) { return selection.length > 0 }
-        if action == #selector(paste(_:)) || action == #selector(cut(_:)) || action == #selector(delete(_:))
-            || action == #selector(selectAll(_:)) { return false }
-        return super.canPerformAction(action, withSender: sender)
-    }
-
-    override func copy(_ sender: Any?) {
-        guard selection.length > 0 else { return }
-        Clipboard.pasteboard.string = document.substring(with: selection)
-    }
-
-    /// The selected text, for tests.
-    var selectedText: String { document.substring(with: selection) }
 
     // MARK: - Geometry
 
     /// The cell nearest `point`.
-    private func cell(at point: CGPoint) -> MarkdownTableCellText? {
-        cells.min { distance(point, $0.frame) < distance(point, $1.frame) }
-    }
-
-    private func distance(_ point: CGPoint, _ rect: CGRect) -> CGFloat {
-        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
-        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
-        return dx * dx + dy * dy
-    }
-
-    private func cellIndex(of offset: Int) -> Int {
-        cells.lastIndex { $0.start <= offset } ?? 0
-    }
-
-    /// `range` within one cell, and in whole composed characters.
-    private func clamp(_ range: NSRange, to index: Int) -> NSRange {
-        let cell = cells[index]
-        let lower = min(max(range.location, cell.start), cell.start + cell.length)
-        let upper = min(max(NSMaxRange(range), lower), cell.start + cell.length)
-        let local = cell.geometry.composed(NSRange(location: lower - cell.start, length: upper - lower))
-        return NSRange(location: local.location + cell.start, length: local.length)
-    }
-
-    private func rects(_ range: NSRange) -> [CGRect] {
-        guard !cells.isEmpty else { return [] }
-        let cell = cells[cellIndex(of: range.location)]
-        return cell.geometry.lineRects(of: NSRange(location: range.location - cell.start, length: range.length))
-    }
-
-    // MARK: - UITextInput
-
-    var inputDelegate: UITextInputDelegate?
-    lazy var tokenizer: UITextInputTokenizer = UITextInputStringTokenizer(textInput: self)
-    var markedTextStyle: [NSAttributedString.Key: Any]?
-    var markedTextRange: UITextRange? { nil }
-    var hasText: Bool { document.length > 0 }
-    var textInputView: UIView { self }
-
-    var selectedTextRange: UITextRange? {
-        get { MarkdownTableTextRange(selection) }
-        set {
-            if pressWord != nil, !extending { return }
-            let previous = selection
-            inputDelegate?.selectionWillChange(self)
-            if let range = (newValue as? MarkdownTableTextRange)?.range, !cells.isEmpty {
-                // A handle drag keeps one end of the selection where it was, and stays in its
-                // cell; any other range is a new selection, in the cell it begins in.
-                let dragsAHandle = selection.length > 0
-                    && (range.location == selection.location || NSMaxRange(range) == NSMaxRange(selection))
-                let anchor = dragsAHandle ? cellIndex(of: selection.location) : cellIndex(of: range.location)
-                selection = clamp(range, to: anchor)
-            } else {
-                selection = NSRange(location: min(selection.location, document.length), length: 0)
-            }
-            inputDelegate?.selectionDidChange(self)
-            if !extending { reportSelection(was: previous) }
-        }
-    }
-
-    func text(in range: UITextRange) -> String? {
-        guard let range = (range as? MarkdownTableTextRange)?.range else { return nil }
-        return document.substring(with: NSIntersectionRange(range, NSRange(location: 0, length: document.length)))
-    }
-
-    func replace(_ range: UITextRange, withText text: String) {}
-    func setMarkedText(_ markedText: String?, selectedRange: NSRange) {}
-    func unmarkText() {}
-    func insertText(_ text: String) {}
-    func deleteBackward() {}
-
-    var beginningOfDocument: UITextPosition { MarkdownTableTextPosition(0) }
-    var endOfDocument: UITextPosition { MarkdownTableTextPosition(document.length) }
-
-    func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
-        guard let a = (fromPosition as? MarkdownTableTextPosition)?.offset,
-              let b = (toPosition as? MarkdownTableTextPosition)?.offset else { return nil }
-        return MarkdownTableTextRange(NSRange(location: min(a, b), length: abs(b - a)))
-    }
-
-    func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
-        guard let base = (position as? MarkdownTableTextPosition)?.offset else { return nil }
-        let target = base + offset
-        return (0...document.length).contains(target) ? MarkdownTableTextPosition(target) : nil
-    }
-
-    /// Left is backward in a cell whose paragraph runs left to right and forward in one
-    /// that runs right to left. The cell's base direction decides, not the character at the
-    /// position, so repeated presses move one way through mixed-direction text. A move
-    /// stops at the cell's edges, as a selection stays in the cell it begins in.
-    func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
-        guard direction == .left || direction == .right else { return nil }
-        guard let at = (position as? MarkdownTableTextPosition)?.offset, !cells.isEmpty else {
-            return self.position(from: position, offset: direction == .left ? -offset : offset)
-        }
-        let cell = cells[cellIndex(of: at)]
-        let backward = (direction == .left) != cell.geometry.isBaseRightToLeft
-        let target = at + (backward ? -offset : offset)
-        return MarkdownTableTextPosition(min(max(target, cell.start), cell.start + cell.length))
-    }
-
-    func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
-        let a = (position as? MarkdownTableTextPosition)?.offset ?? 0
-        let b = (other as? MarkdownTableTextPosition)?.offset ?? 0
-        return a < b ? .orderedAscending : a > b ? .orderedDescending : .orderedSame
-    }
-
-    func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
-        ((toPosition as? MarkdownTableTextPosition)?.offset ?? 0) - ((from as? MarkdownTableTextPosition)?.offset ?? 0)
-    }
-
-    func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
-        direction == .left || direction == .up ? range.start : range.end
-    }
-
-    func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
-        textRange(from: position, to: direction == .left || direction == .up ? beginningOfDocument : endOfDocument)
-    }
-
-    func baseWritingDirection(for position: UITextPosition, in direction: UITextStorageDirection) -> NSWritingDirection {
-        .natural
-    }
-
-    func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
-
-    func firstRect(for range: UITextRange) -> CGRect {
-        guard let range = (range as? MarkdownTableTextRange)?.range else { return .null }
-        return rects(range).first ?? .null
-    }
-
-    func caretRect(for position: UITextPosition) -> CGRect {
-        guard let offset = (position as? MarkdownTableTextPosition)?.offset, !cells.isEmpty else { return .zero }
-        let cell = cells[cellIndex(of: offset)]
-        return cell.geometry.caret(at: min(max(offset - cell.start, 0), cell.length))
-    }
-
-    func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
-        guard let range = (range as? MarkdownTableTextRange)?.range else { return [] }
-        let all = rects(range)
-        return all.enumerated().map { index, rect in
-            MarkdownTableSelectionRect(rect, containsStart: index == 0, containsEnd: index == all.count - 1)
-        }
-    }
-
-    func closestPosition(to point: CGPoint) -> UITextPosition? {
-        guard let cell = cell(at: point) else { return nil }
-        return MarkdownTableTextPosition(cell.start + cell.geometry.index(nearest: point))
-    }
-
-    func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
-        guard let position = closestPosition(to: point) as? MarkdownTableTextPosition,
-              let range = (range as? MarkdownTableTextRange)?.range else { return nil }
-        return MarkdownTableTextPosition(min(max(position.offset, range.location), NSMaxRange(range)))
-    }
-
-    func characterRange(at point: CGPoint) -> UITextRange? {
-        guard let position = closestPosition(to: point) as? MarkdownTableTextPosition else { return nil }
-        return MarkdownTableTextRange(NSRange(location: position.offset, length: 0))
-    }
+    private func cell(at point: CGPoint) -> MarkdownTableCellText? { text(at: point) as? MarkdownTableCellText }
 
     // MARK: - Accessibility
 
@@ -818,35 +556,4 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
         get { cells.flatMap(\.spokenElements) }
         set {}
     }
-}
-
-final class MarkdownTableTextPosition: UITextPosition {
-    let offset: Int
-    init(_ offset: Int) { self.offset = offset }
-}
-
-final class MarkdownTableTextRange: UITextRange {
-    let range: NSRange
-    init(_ range: NSRange) { self.range = range }
-    override var start: UITextPosition { MarkdownTableTextPosition(range.location) }
-    override var end: UITextPosition { MarkdownTableTextPosition(NSMaxRange(range)) }
-    override var isEmpty: Bool { range.length == 0 }
-}
-
-final class MarkdownTableSelectionRect: UITextSelectionRect {
-    private let drawn: CGRect
-    private let isStart: Bool
-    private let isEnd: Bool
-
-    init(_ rect: CGRect, containsStart: Bool, containsEnd: Bool) {
-        drawn = rect
-        isStart = containsStart
-        isEnd = containsEnd
-    }
-
-    override var rect: CGRect { drawn }
-    override var writingDirection: NSWritingDirection { .natural }
-    override var containsStart: Bool { isStart }
-    override var containsEnd: Bool { isEnd }
-    override var isVertical: Bool { false }
 }
