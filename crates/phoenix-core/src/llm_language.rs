@@ -457,6 +457,31 @@ pub fn mermaid_rendering_hint(lang: LlmLanguage) -> &'static str {
     }
 }
 
+/// Appended to every system prompt: tells the agent which Markdown link shapes
+/// Phoenix navigates across Web, macOS Desktop, and iOS, and forbids `file://`
+/// and custom schemes that Phoenix rejects as non-navigable.
+#[must_use]
+pub fn link_formatting_hint(lang: LlmLanguage) -> &'static str {
+    match lang {
+        LlmLanguage::PhoenixNative | LlmLanguage::Adhd => {
+            "When emitting links in Phoenix messages: cite conversations with `@conv:<uuid>` (or \
+                `/c/<slug>`) and exact turns with `@transcript:<id>#message-<message_id>`; link \
+                workspace or Coordinator-home files with plain relative or server paths (e.g. \
+                `[design](evidence/example/design.md)`, `./notes.md`, or `src/main.rs:42`), which \
+                open in Phoenix's authorized in-app viewer across Web, macOS Desktop, and iOS; use \
+                `https://` for external and peer URLs. Never emit `file://` URLs or custom schemes \
+                (`phoenix://`, `vscode://`, `javascript:`) — Phoenix rejects them as non-navigable."
+        }
+        LlmLanguage::Caveman => {
+            "Phoenix links: cite chats with `@conv:<uuid>` or `/c/<slug>`, exact turn with \
+                `@transcript:<id>#message-<message_id>`. Link repo or home files with plain path \
+                like `[design](evidence/example/design.md)`, `./notes.md`, or `src/main.rs:42` \
+                (opens in Phoenix viewer on Web, Desktop, and iOS). Use `https://` for external \
+                links. Never write `file://` or custom schemes — Phoenix blocks them."
+        }
+    }
+}
+
 #[must_use]
 pub fn sub_agent_suffix(lang: LlmLanguage) -> &'static str {
     match lang {
@@ -1219,6 +1244,18 @@ mod tests {
         assert!(!caveman.to_lowercase().contains("push"));
         assert!(caveman.contains("thread_id"));
         assert!(caveman.contains("resolveReviewThread"));
+    }
+
+    #[test]
+    fn link_formatting_hint_covers_supported_forms_and_forbids_file_urls() {
+        for lang in LlmLanguage::ALL {
+            let hint = link_formatting_hint(*lang);
+            assert!(hint.contains("@conv:<uuid>"));
+            assert!(hint.contains("@transcript:<id>#message-<message_id>"));
+            assert!(hint.contains("evidence/example/design.md"));
+            assert!(hint.contains("file://"));
+            assert!(hint.contains("https://"));
+        }
     }
 
     #[test]

@@ -1,0 +1,34 @@
+# Phoenix Conversation Link Navigation Contract
+
+Shared fixture matrix: `fixtures/conversation-links/matrix.json`.
+
+## What Agents Should Emit
+
+- **Conversations (durable, follows continuations):** `[label](@conv:<uuid>)` or `[label](/c/<slug>)`
+- **Exact transcript / exact turn:** `[label](@transcript:<id>)` or `[label](@transcript:<id>#message-<message_id>)`
+- **Global Coordinator:** `[Ember](/global)`
+- **Workspace / Coordinator-home documents:** plain relative paths (`[design](evidence/example/design.md)`, `./notes.md`, `src/main.rs:42`, `evidence/example/design.md#L10-L24`) or allowlisted absolute server paths
+- **External & peer instance links:** `[label](https://...)` (never credential-bearing URLs)
+- **Never emit:** `file://` URLs, `javascript:`, `data:`, `tel:`, `phoenix://`, `vscode://`, `slack://`, or non-existent routes such as `/projects/...` or `/tasks/...`
+
+## Cross-Platform Behavior
+
+| Target class | Web SPA | macOS Desktop (`Phoenix.app`) | iOS / iPadOS |
+|---|---|---|---|
+| `@conv:<uuid>`, `/c/:ref`, `/product-conversations/:ref`, `/chains/:ref`, `/global`, `/global/:ref` | In-app React Router `<Link>` (preserves Coordinator return origin from `/global`; full reload from `/s/:token` to enforce auth) | Same in-app navigation in primary `WKWebView` (no popup) | In-app push on `NavigationStack` |
+| `@transcript:<id>[#message-<msg>]`, `/transcript?source_transcript=...` | In-app `<Link>`, fails closed if transcript is not a member, auto-paginates and highlights target message/tool | Same in-app navigation in primary `WKWebView` | In-app pinned `exactTranscript: true` push; searches across continuation segments and alerts if absent |
+| Exact configured same-origin absolute Phoenix conversation URL (`https://<this-host>/c/...`) | In-app React Router `<Link>` | Same in-app navigation in primary `WKWebView` | In-app navigation when scheme + host + port exactly match configured `serverURL` (explicit web escapes such as `SvgArtifact` "Open on the web" remain external; peer/unrelated origins always open externally) |
+| Allowlisted non-conversation SPA routes (`/`, `/new`, `/about`, `/usage`, `/terminal`, `/settings/*`, `/codex/login`, `/s/:token`) | In-app `<Link>` (matched before local file detection) | Same in-app navigation in primary `WKWebView` | Explicit same-origin Safari handoff confirmation (ADR-403; never silently opened, never forwards app credentials, never captures peer origins; unrecognized routes stay plain text) |
+| Server / worktree / Coordinator-home file paths (`evidence/example/design.md`, `./notes.md`, `src/main.rs:42`, `#L10-L24`) | Opens in authorized in-app `FileViewer` via `/api/files/read` (bounded by server root allowlist; jumps to line/range; inert in archived/shared views) | Same authorized in-app `FileViewer` in primary `WKWebView` | Opens on tap in a root-bound read-only document sheet (`DocumentSheetView`, ADR-403) via Bearer-authenticated `GET /api/files/read` within the confirmed active conversation root (supports sibling relative links and `:line`/`#Lline-Lend`; explicit unavailable state if archived, unconfirmed, offline, or outside root; never auto-fetched on render; full file browser/annotations remain deferred by ADR-309) |
+| Same-conversation `#message-<id>` | In-app hash jump in current conversation (no `target="_blank"`) | Same in-app jump (no popup) | In-app jump in current conversation (auto-pages older windows and continuation segments; alerts if absent) |
+| In-document `#heading` inside `FileViewer` | Scrolls to heading anchor within `FileViewer` | Same | N/A |
+| External `https://`, `http://`, `mailto:`, peer Phoenix instances | `<a target="_blank" rel="noopener noreferrer">` (credential-bearing URLs rejected) | Default browser via `NSWorkspace.shared.open` (no popup) | Safari / Mail via `.systemAction` (no credential forwarding) |
+| `file://` and unsupported / unsafe schemes (`javascript:`, `data:`, `tel:`, `phoenix://`, `vscode://`, `slack://`, malformed `@conv:`/`@transcript:`, unrecognized relative URLs) | Non-navigable `<span>` with explicit unsupported indication (`data-unsupported-link="true"`, never `<a href="">`) | Same in WebView, plus `WKWebView` cancels literal `file://` and custom schemes | Plain text (rejected by `phoenix-markdown`, never passed to `.systemAction`) |
+
+## Security Boundaries Preserved
+
+- Server paths are never equated with viewer-device local files. Client-side `RootBoundPathResolution` on iOS performs **lexical** containment against the confirmed active conversation root before issuing a request (it cannot resolve server-side symlinks). Server-side `GET /api/files/read` independently enforces Phoenix's **shared instance-wide canonical file-root allowlist** (conversation roots, Coordinator Home, and skill roots — not scoped to a single conversation's root); iOS validates non-redirected, exact same-origin JSON/image responses so proxy auth redirects and HTML sign-in pages are never treated as documents.
+- On Web, multi-segment absolute paths outside `/api/`, `/preview/`, `/assets/`, `/share/`, and allowlisted SPA routes (such as `/projects/demo`) remain server-checked file candidates per `REQ-CONV-002` and fail explicitly with 404 in `FileViewer` rather than silently redirecting; on iOS, unrecognized extensionless routes remain plain text.
+- Same-origin checks require exact scheme + host + effective port; peer and unrelated origins never receive internal routing or forwarded credentials.
+- `window.open('about:blank')` OAuth flows on macOS Desktop remain isolated in an auth popup titled `"Phoenix Sign In"` that hands off cross-origin OAuth navigation to the default browser and closes itself; non-auth same-origin child windows (e.g. `blob:` diagrams, `/preview/...`) use a separate non-auth child window role with document title syncing while retaining non-primary restrictions.
+- Share-page (`/s/:token`) links to owner routes force a full browser navigation so unauthenticated viewers cannot bypass `LoginPage`.
