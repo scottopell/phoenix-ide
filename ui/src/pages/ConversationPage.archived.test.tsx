@@ -17,6 +17,7 @@ import { FocusScopeProvider, useFocusScopeCommands } from '../hooks/useFocusScop
 import { cacheDB } from '../cache';
 
 const viewportFlags = vi.hoisted(() => ({ isDesktop: true, isWideDesktop: true }));
+const promptTests = vi.hoisted(() => ({ useRealNavStack: false, lastRefresh: undefined as (() => void) | undefined }));
 
 vi.mock('../api', async () => {
   const actual = await vi.importActual<typeof import('../api')>('../api');
@@ -45,7 +46,7 @@ vi.mock('../api', async () => {
       handoffCandidates: vi.fn(() => Promise.resolve([])),
       reviewHandoff: vi.fn(),
       triggerContinuation: vi.fn(() => Promise.resolve({ success: true })),
-      getSystemPrompt: vi.fn(() => Promise.resolve({ system_prompt: null })),
+      getSystemPrompt: vi.fn(() => Promise.resolve('')),
       getWorkScopeInventory: vi.fn(() => Promise.resolve({ bash: [], tmux: null, browser: null })),
       getConversationTaskCount: vi.fn(() => Promise.resolve({ active: 0, closed: 0, blocked: 0, current: false })),
       getConversationGitStatus: vi.fn(() => Promise.resolve({ kind: 'unavailable', reason: 'No git status in test' })),
@@ -124,15 +125,9 @@ vi.mock('../hooks', async () => {
   };
 });
 
-vi.mock('../components/ConversationNavStack', () => ({
-  ConversationNavStack: ({
-    messages,
-    hasOlderMessages,
-    onLoadOlderMessages,
-    loadingOlderMessages,
-    transcriptPositioning,
-    olderHistoryError,
-  }: {
+vi.mock('../components/ConversationNavStack', async () => {
+  const actual = await vi.importActual<typeof import('../components/ConversationNavStack')>('../components/ConversationNavStack');
+  return { ConversationNavStack: (props: {
     messages: Message[];
     hasOlderMessages?: boolean;
     onLoadOlderMessages?: () => void;
@@ -146,7 +141,13 @@ vi.mock('../components/ConversationNavStack', () => ({
       view?: { conversationId: string; generation: number; transcriptGeneration: number };
     };
     olderHistoryError?: string | null;
+    onSystemPromptExpand?: (() => void) | undefined;
   }) => {
+    if (promptTests.useRealNavStack) {
+      promptTests.lastRefresh = props.onSystemPromptExpand;
+      return <actual.ConversationNavStack {...props as React.ComponentProps<typeof actual.ConversationNavStack>} />;
+    }
+    const { messages, hasOlderMessages, onLoadOlderMessages, loadingOlderMessages, transcriptPositioning, olderHistoryError } = props;
     return (
       <div>
         <div data-testid="message-history">
@@ -175,8 +176,8 @@ vi.mock('../components/ConversationNavStack', () => ({
         {olderHistoryError && <div role="alert">{olderHistoryError}</div>}
       </div>
     );
-  },
-}));
+  } };
+});
 
 vi.mock('../components/TerminalPanel', () => ({
   TerminalPanel: () => <div data-testid="terminal-panel">terminal</div>,
@@ -343,6 +344,8 @@ beforeEach(() => {
 afterEach(() => {
   viewportFlags.isDesktop = true;
   viewportFlags.isWideDesktop = true;
+  promptTests.useRealNavStack = false;
+  promptTests.lastRefresh = undefined;
   authoritativeConversations.clear();
   authoritativeMessages.clear();
   vi.clearAllMocks();
@@ -486,6 +489,213 @@ describe('live work-scope load admission in DesktopLayout', () => {
     act(() => { archived.store.dispatch(slug, { type: 'sse_work_scope_update', sequenceId: 1, inventory: inventory(scopeKey) }); });
     await screen.findByText('keep this history visible');
     expect(loadRequests(fetchMock)).toHaveLength(0);
+  });
+});
+
+describe('ConversationPage system prompt preview', () => {
+  beforeEach(() => {
+    promptTests.useRealNavStack = true;
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network unavailable in test')));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.mocked(api.getSystemPrompt).mockReset().mockResolvedValue('');
+  });
+
+  it('loads initially and refreshes on every expansion without accepting older responses', async () => {
+    const older = deferred<string>();
+    const newer = deferred<string>();
+    vi.mocked(api.getSystemPrompt)
+      .mockResolvedValueOnce('initial preview')
+      .mockReturnValueOnce(older.promise)
+      .mockReturnValueOnce(newer.promise);
+    const { store, container } = renderPage(makeConversation());
+    await waitFor(() => expect(store.getSnapshot(slug).systemPrompt).toBe('initial preview'));
+    expect(api.getSystemPrompt).toHaveBeenCalledTimes(1);
+    const toggle = await screen.findByRole('button', { name: 'System prompt preview' });
+    const block = container.querySelector('.system-prompt-block');
+    fireEvent.click(toggle);
+    expect(screen.getByText('initial preview')).toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(api.getSystemPrompt).toHaveBeenCalledTimes(2);
+    fireEvent.click(toggle);
+    expect(api.getSystemPrompt).toHaveBeenCalledTimes(3);
+    await act(async () => newer.resolve('new preview'));
+    expect(screen.getByText('new preview')).toBeInTheDocument();
+    expect(container.querySelector('.system-prompt-block')).toBe(block);
+    await act(async () => older.resolve('obsolete preview'));
+    expect(store.getSnapshot(slug).systemPrompt).toBe('new preview');
+    expect(screen.queryByText('obsolete preview')).not.toBeInTheDocument();
+    expect(container.querySelector('.system-prompt-block')).toBe(block);
+  });
+
+  it('shows an initial failure and retries on expansion', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const retry = deferred<string>();
+    vi.mocked(api.getSystemPrompt)
+      .mockRejectedValueOnce(new Error('unavailable'))
+      .mockReturnValueOnce(retry.promise);
+    const { store, container } = renderPage(makeConversation());
+    await waitFor(() => expect(console.warn).toHaveBeenCalledWith('Failed to load system prompt:', expect.any(Error)));
+    expect(await screen.findByText('Could not load system prompt preview.')).toBeInTheDocument();
+    expect(store.getSnapshot(slug).systemPrompt).toBeNull();
+    const block = container.querySelector('.system-prompt-block');
+    fireEvent.click(screen.getByRole('button', { name: 'System prompt preview' }));
+    expect(screen.getByText('Loading system prompt preview…')).toHaveAttribute('role', 'status');
+    expect(screen.queryByText('Could not load system prompt preview.')).not.toBeInTheDocument();
+    expect(container.querySelector('.system-prompt-block')).toBe(block);
+    await act(async () => retry.resolve('recovered preview'));
+    expect(screen.getByText('recovered preview')).toBeInTheDocument();
+    expect(screen.queryByText('Could not load system prompt preview.')).not.toBeInTheDocument();
+    expect(container.querySelector('.system-prompt-block')).toBe(block);
+  });
+
+  it('keeps the last preview and rejects older results when a newer refresh fails', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const older = deferred<string>();
+    const newer = deferred<string>();
+    vi.mocked(api.getSystemPrompt)
+      .mockResolvedValueOnce('last preview')
+      .mockReturnValueOnce(older.promise)
+      .mockReturnValueOnce(newer.promise);
+    const { store } = renderPage(makeConversation());
+    await waitFor(() => expect(store.getSnapshot(slug).systemPrompt).toBe('last preview'));
+    const toggle = await screen.findByRole('button', { name: 'System prompt preview' });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await act(async () => newer.reject(new Error('refresh failed')));
+    expect(screen.getByText('Could not refresh system prompt preview; showing the last preview.')).toBeInTheDocument();
+    expect(screen.getByText('last preview')).toBeInTheDocument();
+    await act(async () => older.resolve('outdated preview'));
+    expect(store.getSnapshot(slug).systemPrompt).toBe('last preview');
+    expect(screen.queryByText('outdated preview')).not.toBeInTheDocument();
+    expect(screen.getByText('Could not refresh system prompt preview; showing the last preview.')).toBeInTheDocument();
+  });
+
+  it('times out hung initial and retry requests, then recovers on re-expansion', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const initial = deferred<string>();
+    const retry = deferred<string>();
+    const recovered = deferred<string>();
+    vi.mocked(api.getSystemPrompt)
+      .mockReturnValueOnce(initial.promise)
+      .mockReturnValueOnce(retry.promise)
+      .mockReturnValueOnce(recovered.promise);
+    const { store, unmount } = renderPage(makeConversation());
+    await act(async () => {});
+    const toggle = screen.getByRole('button', { name: 'System prompt preview' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByText('Loading system prompt preview…')).toHaveAttribute('role', 'status');
+    const firstSignal = vi.mocked(api.getSystemPrompt).mock.calls[0]![1]!;
+    act(() => vi.advanceTimersByTime(14_999));
+    expect(firstSignal.aborted).toBe(false);
+    act(() => vi.advanceTimersByTime(1));
+    expect(firstSignal.aborted).toBe(true);
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load system prompt preview. Show to retry.');
+    fireEvent.click(toggle);
+    const retrySignal = vi.mocked(api.getSystemPrompt).mock.calls[1]![1]!;
+    expect(screen.getByText('Loading system prompt preview…')).toHaveAttribute('role', 'status');
+    await act(async () => initial.resolve('late initial'));
+    expect(store.getSnapshot(slug).systemPrompt).toBeNull();
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(retrySignal.aborted).toBe(true);
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load system prompt preview. Hide and show to retry.');
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await act(async () => retry.resolve('late retry'));
+    expect(screen.getByText('Loading system prompt preview…')).toHaveAttribute('role', 'status');
+    await act(async () => recovered.resolve('recovered preview'));
+    expect(screen.getByText('recovered preview')).toBeInTheDocument();
+    expect(screen.queryByText('Loading system prompt preview…')).not.toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(console.warn).toHaveBeenCalledTimes(2);
+    unmount();
+  });
+
+  it('labels the last preview while refreshing and after a refresh times out', async () => {
+    vi.mocked(api.getSystemPrompt).mockResolvedValueOnce('last preview');
+    const { store, unmount } = renderPage(makeConversation());
+    await waitFor(() => expect(store.getSnapshot(slug).systemPrompt).toBe('last preview'));
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const older = deferred<string>();
+    const newer = deferred<string>();
+    vi.mocked(api.getSystemPrompt).mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    const toggle = screen.getByRole('button', { name: 'System prompt preview' });
+    fireEvent.click(toggle);
+    expect(screen.getByText('last preview')).toBeInTheDocument();
+    expect(screen.getByText('Refreshing system prompt preview; showing the last preview.')).toHaveAttribute('role', 'status');
+    const olderSignal = vi.mocked(api.getSystemPrompt).mock.calls[1]![1]!;
+    act(() => vi.advanceTimersByTime(10_000));
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    const newerSignal = vi.mocked(api.getSystemPrompt).mock.calls[2]![1]!;
+    expect(olderSignal.aborted).toBe(true);
+    await act(async () => older.reject(new DOMException('Aborted', 'AbortError')));
+    act(() => vi.advanceTimersByTime(5_000));
+    expect(newerSignal.aborted).toBe(false);
+    expect(screen.getByText('Refreshing system prompt preview; showing the last preview.')).toHaveAttribute('role', 'status');
+    expect(console.warn).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(newerSignal.aborted).toBe(true);
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not refresh system prompt preview; showing the last preview.');
+    expect(screen.getByText('last preview')).toBeInTheDocument();
+    await act(async () => newer.resolve('late preview'));
+    expect(store.getSnapshot(slug).systemPrompt).toBe('last preview');
+    unmount();
+  });
+
+  it('aborts and ignores in-flight work on unmount', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const pending = deferred<string>();
+    vi.mocked(api.getSystemPrompt).mockReturnValueOnce(pending.promise);
+    const { store, unmount } = renderPage(makeConversation());
+    await act(async () => {});
+    const signal = vi.mocked(api.getSystemPrompt).mock.calls[0]![1]!;
+    unmount();
+    expect(signal.aborted).toBe(true);
+    await act(async () => pending.reject(new DOMException('Aborted', 'AbortError')));
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(store.getSnapshot(slug).systemPrompt).toBeNull();
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  it('aborts and discards a response from a previous conversation', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const previous = deferred<string>();
+    const current = deferred<string>();
+    vi.mocked(api.getSystemPrompt)
+      .mockReturnValueOnce(previous.promise)
+      .mockReturnValueOnce(current.promise);
+    const { store, unmount } = renderPage(makeConversation());
+    await act(async () => {});
+    expect(api.getSystemPrompt).toHaveBeenCalledWith(conversationId, expect.any(AbortSignal));
+    const previousSignal = vi.mocked(api.getSystemPrompt).mock.calls[0]![1]!;
+    const previousRefresh = promptTests.lastRefresh;
+    expect(previousRefresh).toBeDefined();
+    const next = makeConversation({ id: 'conv-next' });
+    authoritativeConversations.set(next.id, next);
+    vi.mocked(api.getConversationRouteBySlug).mockResolvedValue({ id: next.id, slug });
+    act(() => store.dispatch(slug, {
+      type: 'set_initial_data', reset: true, conversationId: next.id, conversation: next,
+      messages: [], phase: { type: 'idle' }, contextWindow: { used: 0 }, transcriptGeneration: 1,
+    }));
+    await act(async () => {});
+    expect(api.getSystemPrompt).toHaveBeenCalledWith(next.id, expect.any(AbortSignal));
+    expect(previousSignal.aborted).toBe(true);
+    act(() => previousRefresh?.());
+    expect(api.getSystemPrompt).toHaveBeenCalledTimes(2);
+    await act(async () => current.resolve('current conversation preview'));
+    expect(store.getSnapshot(slug).systemPrompt).toBe('current conversation preview');
+    await act(async () => previous.resolve('previous conversation preview'));
+    expect(store.getSnapshot(slug).systemPrompt).toBe('current conversation preview');
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(console.warn).not.toHaveBeenCalled();
+    unmount();
   });
 });
 

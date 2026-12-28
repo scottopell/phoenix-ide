@@ -1271,7 +1271,12 @@ pub enum ConnectivityCheckResponse {
     NotConfigured,
 }
 
-/// Response containing the current system prompt for a conversation
+/// System-prompt inspection for a conversation.
+///
+/// Ordinary filesystem conversations get a fresh full-tool-surface preview
+/// built from current files, not the live turn snapshot or terminal grace
+/// request. Coordinator and Coordinator research use their own inspection
+/// paths.
 #[derive(Debug, Serialize)]
 pub struct SystemPromptResponse {
     pub system_prompt: String,

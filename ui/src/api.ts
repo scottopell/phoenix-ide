@@ -2397,8 +2397,8 @@ export const api = {
     if (!resp.ok) throw new Error('Failed to cancel steering message');
   },
 
-  async getSystemPrompt(convId: string): Promise<string> {
-    const resp = await fetch(`/api/conversations/${convId}/system-prompt`);
+  async getSystemPrompt(convId: string, signal?: AbortSignal): Promise<string> {
+    const resp = await fetch(`/api/conversations/${convId}/system-prompt`, signal ? { signal } : {});
     if (!resp.ok) throw new Error('Failed to fetch system prompt');
     return (await resp.json()).system_prompt;
   },

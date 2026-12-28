@@ -189,7 +189,7 @@ THE SYSTEM SHALL fetch and print the corresponding server projection:
 - `--diff`: worktree diff against the base branch
 - `--git-status`: git status snapshot
 - `--usage`: token usage totals
-- `--system-prompt`: resolved system prompt
+- `--system-prompt`: system-prompt inspection; for ordinary filesystem conversations, a fresh full-tool-surface preview based on current files, not necessarily the live turn or terminal grace request
 - `--tasks`: task files in the conversation's working directory
 
 WHEN an introspection flag is used without `--conversation`

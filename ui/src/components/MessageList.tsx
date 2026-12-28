@@ -99,6 +99,7 @@ import {
 } from '../conversation/transcriptPositioning';
 import { OwnedTouchTargets, type OwnedTouchStop } from './ownedTouchTarget';
 import { findConversationFragmentElement } from './viewer-find/conversationFragmentElement';
+import './MessageList.css';
 
 
 const ChevronRight = () => (
@@ -194,6 +195,9 @@ interface MessageListProps {
   onCancelSteering?: ((localId: string) => void) | undefined;
   onOpenFile: ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number) => void) | undefined;
   systemPrompt?: string | undefined;
+  systemPromptError?: boolean | undefined;
+  systemPromptLoading?: boolean | undefined;
+  onSystemPromptExpand?: (() => void) | undefined;
   conversationId?: string | undefined;
   slug?: string | undefined;
   filePathRootDir?: string | undefined;
@@ -509,7 +513,9 @@ function renderUnit(
 }
 
 interface SystemPromptHeaderProps {
-  systemPrompt: string;
+  systemPrompt: string | undefined;
+  error: boolean;
+  loading: boolean;
   expanded: boolean;
   onToggle: () => void;
   contentRef: React.RefObject<HTMLPreElement>;
@@ -518,6 +524,8 @@ interface SystemPromptHeaderProps {
 
 const SystemPromptHeader = memo(function SystemPromptHeader({
   systemPrompt,
+  error,
+  loading,
   expanded,
   onToggle,
   contentRef,
@@ -526,19 +534,29 @@ const SystemPromptHeader = memo(function SystemPromptHeader({
   return (
     <div className="virtual-transcript-row">
       <div className={`system-prompt-block${expanded ? ' expanded' : ''}`}>
-        <div className="system-prompt-header" onClick={onToggle}>
-          <span className="system-prompt-label">System prompt</span>
+        <button type="button" className="system-prompt-header" onClick={onToggle} aria-label="System prompt preview" aria-expanded={expanded}>
+          <span className="system-prompt-label">System prompt preview</span>
           <span className="system-prompt-toggle">
             {expanded ? <ChevronDown /> : <ChevronRight />}
             {expanded ? ' hide' : ' show'}
           </span>
-        </div>
-        {expanded && (
-          <pre ref={contentRef} className="system-prompt-content" data-fragment-id="system-prompt-text">
-            {activeHighlight
-              ? renderHighlightedText(systemPrompt, activeHighlight.start, activeHighlight.end)
-              : systemPrompt}
-          </pre>
+        </button>
+        {loading && <p className="system-prompt-note" role="status">{systemPrompt === undefined ? 'Loading system prompt preview…' : 'Refreshing system prompt preview; showing the last preview.'}</p>}
+        {error && (
+          <p className="system-prompt-note" role="alert">
+            <span>{systemPrompt === undefined ? 'Could not load system prompt preview.' : 'Could not refresh system prompt preview; showing the last preview.'}</span>{' '}
+            {expanded ? 'Hide and show to retry.' : 'Show to retry.'}
+          </p>
+        )}
+        {expanded && systemPrompt !== undefined && (
+          <>
+            <p className="system-prompt-note">This is an inspection-time preview. Live requests may differ after files change or during a sub-agent's final, restricted turn.</p>
+            <pre ref={contentRef} className="system-prompt-content" data-fragment-id="system-prompt-text">
+              {activeHighlight
+                ? renderHighlightedText(systemPrompt, activeHighlight.start, activeHighlight.end)
+                : systemPrompt}
+            </pre>
+          </>
         )}
       </div>
     </div>
@@ -571,6 +589,9 @@ function MessageListImpl({
   onCancelSteering,
   onOpenFile,
   systemPrompt,
+  systemPromptError = false,
+  systemPromptLoading = false,
+  onSystemPromptExpand,
   conversationId,
   slug,
   filePathRootDir,
@@ -1911,8 +1932,9 @@ function MessageListImpl({
   }, [onVisibleRangeChange, requestEarlierHistory]);
 
   const toggleSystemPrompt = useCallback(() => {
-    setSystemPromptExpanded((v) => !v);
-  }, []);
+    if (!systemPromptExpanded) onSystemPromptExpand?.();
+    setSystemPromptExpanded(!systemPromptExpanded);
+  }, [onSystemPromptExpand, systemPromptExpanded]);
 
 
   const itemContent = useCallback(
@@ -2015,9 +2037,11 @@ function MessageListImpl({
             onPinnedChange={handlePinnedStateChange}
             onTotalExtentChange={handleTotalListHeightChanged}
             onRangeChange={handleRangeChanged}
-            header={systemPrompt ? (
+            header={systemPrompt !== undefined || systemPromptError || systemPromptLoading ? (
               <SystemPromptHeader
                 systemPrompt={systemPrompt}
+                error={systemPromptError}
+                loading={systemPromptLoading}
                 expanded={systemPromptExpanded}
                 onToggle={toggleSystemPrompt}
                 contentRef={systemPromptRef}

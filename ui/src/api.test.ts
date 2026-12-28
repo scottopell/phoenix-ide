@@ -72,6 +72,23 @@ describe('canonical product-conversation naming', () => {
   });
 });
 
+describe('api.getSystemPrompt', () => {
+  it('passes the abort signal to fetch and returns the prompt', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ system_prompt: 'preview' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const controller = new AbortController();
+      await expect(api.getSystemPrompt('conv-1', controller.signal)).resolves.toBe('preview');
+      expect(fetchMock).toHaveBeenCalledWith('/api/conversations/conv-1/system-prompt', { signal: controller.signal });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe('api.continueConversation', () => {
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn());

@@ -1160,27 +1160,83 @@ describe('MessageList', () => {
     expect(container.querySelector('[data-render-unit-key="msg-1"] .message')).not.toHaveClass('jump-highlight');
   });
 
+  it('shows a pending prompt header even without a prompt or messages', () => {
+    const onExpand = vi.fn();
+    render(withConvContext(
+      <MessageList
+        streamingRequestId={null}
+        messages={[]}
+        pendingMessages={[]}
+        convState={idleState}
+        onRetry={vi.fn()}
+        onOpenFile={undefined}
+        conversationId="conv-preview"
+        systemPromptLoading
+        onSystemPromptExpand={onExpand}
+        transcriptPositioning={{ kind: 'idle', view: { conversationId: 'conv-preview', generation: 1, transcriptGeneration: 1 } }}
+      />,
+    ));
+
+    expect(screen.getByText('Loading system prompt preview…')).toHaveAttribute('role', 'status');
+    const toggle = screen.getByRole('button', { name: 'System prompt preview' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(onExpand).toHaveBeenCalledTimes(1);
+  });
+
+  it('labels the prompt as an inspection-time preview and refreshes on expansion only', () => {
+    const onExpand = vi.fn();
+    render(withConvContext(
+      <MessageList
+        streamingRequestId={null}
+        messages={[makeMessage(1, 'user')]}
+        pendingMessages={[]}
+        convState={idleState}
+        onRetry={vi.fn()}
+        onOpenFile={undefined}
+        conversationId="conv-preview"
+        systemPrompt="Preview contents"
+        onSystemPromptExpand={onExpand}
+        transcriptPositioning={{ kind: 'idle', view: { conversationId: 'conv-preview', generation: 1, transcriptGeneration: 1 } }}
+      />,
+    ));
+
+    const toggle = screen.getByRole('button', { name: 'System prompt preview' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('Preview contents')).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText("This is an inspection-time preview. Live requests may differ after files change or during a sub-agent's final, restricted turn.")).toBeInTheDocument();
+    expect(screen.getByText('Preview contents')).toBeInTheDocument();
+    expect(onExpand).toHaveBeenCalledTimes(1);
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('Preview contents')).not.toBeInTheDocument();
+    expect(onExpand).toHaveBeenCalledTimes(1);
+    fireEvent.click(toggle);
+    expect(onExpand).toHaveBeenCalledTimes(2);
+  });
+
   // Toggling the system prompt must not change the VirtualTranscript header's
   // component *type*, only its props. A type swap forces VirtualTranscript to
   // unmount/remount the slot and recompute total list height — a visible
   // scroll hitch. We prove the absence of a remount by stamping a marker on
   // the live header node and asserting it survives the expand toggle.
   it('keeps the system-prompt Header slot mounted across expansion toggles', () => {
-    const { container } = render(
-      withConvContext(
-        <MessageList
-          streamingRequestId={null}
-          messages={[makeMessage(1, 'user')]}
-          pendingMessages={[]}
-          convState={idleState}
-          onRetry={vi.fn()}
-          onOpenFile={undefined}
-          conversationId="conv-sysprompt"
-          systemPrompt="SENTINEL SYSTEM PROMPT"
-
-          transcriptPositioning={{ kind: 'idle', view: { conversationId: 'conv-under-test', generation: 1, transcriptGeneration: 1 } }}/>,
-      ),
+    const renderList = (prompt: string) => withConvContext(
+      <MessageList
+        streamingRequestId={null}
+        messages={[makeMessage(1, 'user')]}
+        pendingMessages={[]}
+        convState={idleState}
+        onRetry={vi.fn()}
+        onOpenFile={undefined}
+        conversationId="conv-sysprompt"
+        systemPrompt={prompt}
+        transcriptPositioning={{ kind: 'idle', view: { conversationId: 'conv-under-test', generation: 1, transcriptGeneration: 1 } }}/>,
     );
+    const { container, rerender } = render(renderList('SENTINEL SYSTEM PROMPT'));
 
     const block = container.querySelector<HTMLElement>('.system-prompt-block');
     expect(block).not.toBeNull();
@@ -1197,6 +1253,9 @@ describe('MessageList', () => {
     expect(container.querySelector('.system-prompt-content')).toHaveTextContent(
       'SENTINEL SYSTEM PROMPT',
     );
+    rerender(renderList('REFRESHED SYSTEM PROMPT'));
+    expect(container.querySelector('.system-prompt-block')).toBe(block);
+    expect(container.querySelector('.system-prompt-content')).toHaveTextContent('REFRESHED SYSTEM PROMPT');
   });
 });
 
