@@ -81,6 +81,8 @@ fn set_bound(config: &mut McpServerConfig, binding: GmailDesktopBinding) {
 
 fn token(binding: GmailDesktopBinding) -> OAuthTokenWrite {
     OAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         gmail_desktop_binding: Some(binding),
         server_name: "gmail".into(),
         refresh_target: Some(McpOAuthRefreshTarget {
@@ -125,6 +127,8 @@ pub(crate) async fn bound_bearer_fixture() -> (tempfile::TempDir, McpServerConfi
         .oauth
         .store()
         .replace_token(&OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             expires_at: i64::MAX,
             ..token(binding)
         })
@@ -160,7 +164,7 @@ async fn consent_scope_ceiling_ignores_metadata_challenge_and_prior_expansion() 
 fn ordinary_oauth_consent_scope_expansion_is_preserved() {
     let configured = crate::OAuthConfig::default();
     let challenge = std::collections::HashMap::from([("scope".into(), "challenge.scope".into())]);
-    let scopes = crate::ordinary_oauth_scopes(
+    let (scopes, _) = crate::ordinary_oauth_scopes(
         Some(&configured),
         &challenge,
         vec!["metadata.scope".into()],
@@ -497,6 +501,8 @@ async fn refresh_never_saves_a_broader_or_malformed_response_scope() {
     manager.set_gmail_desktop_config_path(config_path);
     let store = manager.oauth.store();
     let old = OAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         expires_at: i64::MAX,
         ..token(binding)
     };
@@ -552,6 +558,8 @@ async fn restore_discards_a_saved_broader_grant_without_refreshing() {
     manager.set_gmail_desktop_config_path(config_path);
     let store = manager.oauth.store();
     let mut saved = OAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         expires_at: i64::MAX,
         ..token(binding)
     };
@@ -718,6 +726,8 @@ async fn exercise_callback(reply: CallbackReply) {
     if matches!(reply, CallbackReply::AccessOnly) {
         assert!(saved.token.refresh_token.is_none());
         let expired = OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             expires_at: 1,
             ..saved.token
         };
@@ -1152,6 +1162,8 @@ async fn ember_gmail_desktop_pin_lists_and_calls_only_current_synthetic_grant() 
         panic!("trusted-source loading binds the synthetic credential");
     };
     let stored = OAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         expires_at: i64::MAX,
         ..token(binding_id)
     };
@@ -1348,6 +1360,8 @@ async fn exercise_ready_desktop_replacement(change: ReplacementEvent, reply: Val
     manager.set_oauth_store(store.clone());
     let predecessor = store
         .replace_token(&OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             expires_at: i64::MAX,
             ..token(binding)
         })
@@ -1511,6 +1525,8 @@ async fn exercise_ready_desktop_replacement(change: ReplacementEvent, reply: Val
             assert!(bearer.can_dispatch());
 
             let expired = OAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 expires_at: 1,
                 ..saved.token.clone()
             };
@@ -1625,6 +1641,8 @@ async fn ember_gmail_desktop_pin_refresh_and_reconnect_preserve_grant_and_reject
         panic!("trusted-source loading binds the synthetic credential");
     };
     let stored = OAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         expires_at: i64::MAX,
         ..token(binding_id)
     };

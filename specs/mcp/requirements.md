@@ -573,6 +573,29 @@ it must request the union of prior and challenged scopes, or fixing one
 scope-gated tool would silently drop another's access and bounce the user
 through repeated re-authorization.
 
+#### OAuth scope evidence
+
+WHEN saving a new OAuth grant from a code exchange, THE SYSTEM SHALL record
+bounded, versioned evidence of what the outgoing request contained: explicit
+scope, deliberate omission, or unproven. The evidence SHALL distinguish the
+inputs to scope selection from what the provider granted. An empty planned set
+alone SHALL NOT establish omission. Historical rows have unknown request evidence.
+
+WHEN saving an exchange or rotation, THE SYSTEM SHALL update issued scope
+evidence atomically with the grant write. A well-formed, unambiguous reported
+set is distinct from inherited permissions. An omitted scope MAY inherit the
+known explicit request on exchange or the immediate proven predecessor on a
+same-target refresh with unchanged scopes. Malformed, ambiguous, or unavailable
+evidence is unproven; a subsequent omission SHALL NOT recover earlier proof.
+Refresh SHALL NOT change original request evidence. Superseded writes SHALL NOT
+modify any evidence.
+
+Evidence is observational; it SHALL NOT change acceptance, dispatch, approval,
+provider syntax or account verification. Diagnostic summaries SHALL NOT expose
+raw scope values, authorization URLs, callback values or credentials. Model-facing
+operator SQL SHALL NOT expose the new exact request text. This does not change
+existing access to saved grant metadata.
+
 ---
 
 ### REQ-MCP-013: Authorization Status Surfaced to the UI

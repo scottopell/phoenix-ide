@@ -632,6 +632,8 @@ tools = {tools}
 
     fn token(&self, bearer: &str) -> McpOAuthTokenWrite {
         McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             server_name: SLOT.into(),
             resource_uri: self.upstream.endpoint.clone(),
@@ -1354,6 +1356,9 @@ mod renewal {
                 .unwrap();
             let grant = store
                 .replace_token(&OAuthTokenWrite {
+                    consent_request: None,
+                    scope_observation:
+                        phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                     server_name: SLOT.into(),
                     refresh_target: recorded_target.then(|| McpOAuthRefreshTarget {
                         issuer: issuer.into(),
@@ -1705,6 +1710,14 @@ mod renewal {
             let f = &run.fixture;
             let discovery = f.discover_with("initial").await;
             run.expire().await;
+            if !recorded_target {
+                // Startup served this short-lived grant. After expiry the row is
+                // still Ready, and has a refresh token but no verified target.
+                assert_eq!(run.manager.status().await[0].state, McpConnState::Ready);
+                f.assert_check_error(&discovery, CALENDAR, "reauth_required")
+                    .await;
+                assert_error(&f.discover().await, "reauth_required", "not_sent");
+            }
             let code = if recorded_target {
                 run.respond_to_refresh(SCOPES[0], None);
                 "denied"

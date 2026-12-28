@@ -1037,6 +1037,11 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthLoopbackRegistration
     }
 }
 
+use phoenix_core::domain::mcp_consent::{
+    ConsentRequestV1, ConsentSource, EffectiveScopeV1, IssuedScopeEvidence, ScopeObservation,
+    MAX_CONSENT_SCOPE_BYTES,
+};
+
 pub use phoenix_core::mcp_oauth_grant::{
     GmailDesktopBinding, McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
 };
@@ -1045,6 +1050,8 @@ pub use phoenix_core::mcp_oauth_grant::{
 /// `scopes` is space-separated; `expires_at` is Unix seconds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpOAuthTokenWrite {
+    pub consent_request: Option<ConsentRequestV1>,
+    pub scope_observation: ScopeObservation,
     pub server_name: String,
     pub refresh_target: Option<McpOAuthRefreshTarget>,
     pub loopback_registration_id: Option<i64>,
@@ -1054,6 +1061,68 @@ pub struct McpOAuthTokenWrite {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: i64,
+}
+
+/// Observational metadata for the exact current grant, with no credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpOAuthConsentEvidence {
+    pub request: Option<ConsentRequestV1>,
+    pub issued: IssuedScopeEvidence,
+}
+
+impl McpOAuthConsentEvidence {
+    /// Fixed guidance for owner diagnostics. It does not display scope values
+    /// or establish that the grant or a delegation is currently usable.
+    #[must_use]
+    pub const fn diagnostic(&self) -> &'static str {
+        if matches!(self.issued, IssuedScopeEvidence::Unproven) {
+            "Issued permissions are unproven. Do not use this evidence to approve access."
+        } else if matches!(
+            self.request,
+            None | Some(ConsentRequestV1 {
+                scope: EffectiveScopeV1::Unproven,
+                ..
+            })
+        ) {
+            "The original scope request is unproven. Do not reconstruct it from the grant."
+        } else {
+            "Scope evidence is recorded. Review the account and operation separately."
+        }
+    }
+}
+
+fn initial_scope_evidence(
+    token: &McpOAuthTokenWrite,
+) -> (Option<i64>, Option<&str>, Option<i64>, i64) {
+    let (mode, text, source) = match &token.consent_request {
+        None => (None, None, None),
+        Some(request) => {
+            let (mode, text) = match &request.scope {
+                EffectiveScopeV1::Omitted => (1, None),
+                EffectiveScopeV1::Explicit(text)
+                    if !text.is_empty() && text.len() <= MAX_CONSENT_SCOPE_BYTES =>
+                {
+                    (2, Some(text.as_str()))
+                }
+                EffectiveScopeV1::Explicit(_) | EffectiveScopeV1::Unproven => (0, None),
+            };
+            (Some(mode), text, Some(request.source.as_v1()))
+        }
+    };
+    let issued = match token.scope_observation {
+        ScopeObservation::Reported
+            if !token.scopes.is_empty() && token.scopes.len() <= MAX_CONSENT_SCOPE_BYTES =>
+        {
+            IssuedScopeEvidence::Reported
+        }
+        ScopeObservation::Omitted if text == Some(&token.scopes) => {
+            IssuedScopeEvidence::InheritedRequest
+        }
+        ScopeObservation::Unproven | ScopeObservation::Reported | ScopeObservation::Omitted => {
+            IssuedScopeEvidence::Unproven
+        }
+    };
+    (mode, text, source, issued as i64)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1077,6 +1146,8 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthTokenRow {
         Ok(Self {
             grant_id: decode_mcp_oauth_grant_id(row.try_get("grant_id")?)?,
             token: McpOAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 server_name: row.try_get("server_name")?,
                 loopback_registration_id: row.try_get("loopback_registration_id")?,
                 gmail_desktop_binding: row
@@ -4511,22 +4582,66 @@ impl Database {
         .await?)
     }
 
-    /// Save a completed authorization-code exchange with a fresh grant ID.
+    /// Read evidence for a specific current grant, without selecting credentials.
     ///
     /// # Errors
+    /// Returns a [`DbError`] for database or evidence-decoding failure.
+    pub async fn mcp_oauth_consent_evidence(
+        &self,
+        server_name: &str,
+        grant: McpOAuthGrantId,
+    ) -> DbResult<Option<McpOAuthConsentEvidence>> {
+        let row = sqlx::query(
+            "SELECT consent_scope_mode_v1, consent_scope_text_v1, consent_source_v1,
+                    issued_scope_evidence_v1 FROM mcp_oauth_tokens WHERE server_name = ?1 AND grant_id = ?2",
+        ).bind(server_name).bind(grant.as_bytes().as_slice()).fetch_optional(&self.pool).await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let request = row
+            .try_get::<Option<i64>, _>("consent_scope_mode_v1")?
+            .map(|mode| {
+                let scope = match mode {
+                    0 => EffectiveScopeV1::Unproven,
+                    1 => EffectiveScopeV1::Omitted,
+                    2 => EffectiveScopeV1::Explicit(row.try_get("consent_scope_text_v1")?),
+                    _ => {
+                        return Err(sqlx::Error::Protocol(
+                            "invalid consent scope evidence".into(),
+                        ))
+                    }
+                };
+                let source = ConsentSource::from_v1(row.try_get("consent_source_v1")?)
+                    .ok_or_else(|| sqlx::Error::Protocol("invalid consent source".into()))?;
+                Ok(ConsentRequestV1 { scope, source })
+            })
+            .transpose()?;
+        let issued = match row.try_get::<i64, _>("issued_scope_evidence_v1")? {
+            0 => IssuedScopeEvidence::Unproven,
+            1 => IssuedScopeEvidence::Reported,
+            2 => IssuedScopeEvidence::InheritedRequest,
+            3 => IssuedScopeEvidence::InheritedPredecessor,
+            _ => return Err(sqlx::Error::Protocol("invalid issued scope evidence".into()).into()),
+        };
+        Ok(Some(McpOAuthConsentEvidence { request, issued }))
+    }
+
+    /// Save a new grant and its evidence in the same database write.
     ///
-    /// Returns a [`DbError`] if the underlying database operation fails.
+    /// # Errors
+    /// Returns a [`DbError`] if `SQLite` cannot save the grant.
     pub async fn replace_mcp_oauth_token(
         &self,
         token: &McpOAuthTokenWrite,
     ) -> DbResult<McpOAuthGrantId> {
+        let (mode, scope, source, issued) = initial_scope_evidence(token);
         let grant_id = McpOAuthGrantId::generate();
         sqlx::query(
             "INSERT INTO mcp_oauth_tokens
              (server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
               loopback_registration_id, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id,
-              gmail_desktop_binding)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+              gmail_desktop_binding, consent_scope_mode_v1, consent_scope_text_v1, consent_source_v1, issued_scope_evidence_v1)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(server_name) DO UPDATE SET
                  resource_uri = excluded.resource_uri, scopes = excluded.scopes,
                  access_token = excluded.access_token, refresh_token = excluded.refresh_token,
@@ -4538,7 +4653,9 @@ impl Database {
                  refresh_client_id = excluded.refresh_client_id,
                  gmail_desktop_binding = excluded.gmail_desktop_binding,
                  broker_rotation_state = excluded.broker_rotation_state,
-                 broker_accepted_registration = NULL",
+                 broker_accepted_registration = NULL,
+                 consent_scope_mode_v1 = excluded.consent_scope_mode_v1, consent_scope_text_v1 = excluded.consent_scope_text_v1,
+                 consent_source_v1 = excluded.consent_source_v1, issued_scope_evidence_v1 = excluded.issued_scope_evidence_v1",
         )
         .bind(&token.server_name)
         .bind(&token.resource_uri)
@@ -4552,6 +4669,7 @@ impl Database {
         .bind(token.refresh_target.as_ref().map(|target| target.token_endpoint.as_str()))
         .bind(token.refresh_target.as_ref().map(|target| target.client_id.as_str()))
         .bind(token.gmail_desktop_binding.as_ref().map(|binding| binding.as_bytes().as_slice()))
+        .bind(mode).bind(scope).bind(source).bind(issued)
         .execute(&self.pool)
         .await?;
         Ok(grant_id)
@@ -4598,13 +4716,15 @@ impl Database {
         {
             return Ok(false);
         }
+        let (mode, scope, source, issued) = initial_scope_evidence(token);
         let mut tx = self.pool.begin().await?;
         let changed = sqlx::query(
             "UPDATE mcp_oauth_tokens
              SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
                  loopback_registration_id = ?7, grant_id = ?8,
                  gmail_desktop_binding = ?20, refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11,
-                 broker_rotation_state = 0, broker_accepted_registration = NULL
+                 broker_rotation_state = 0, broker_accepted_registration = NULL,
+                 consent_scope_mode_v1 = ?21, consent_scope_text_v1 = ?22, consent_source_v1 = ?23, issued_scope_evidence_v1 = ?24
              WHERE server_name = ?1 AND resource_uri = ?2
                  AND grant_id = ?12 AND scopes = ?13
                  AND refresh_issuer IS ?17 AND refresh_endpoint IS ?18 AND refresh_client_id IS ?19
@@ -4640,6 +4760,7 @@ impl Database {
         .bind(expected_target.map(|target| target.token_endpoint.as_str()))
         .bind(expected_target.map(|target| target.client_id.as_str()))
         .bind(token.gmail_desktop_binding.as_ref().map(|binding| binding.as_bytes().as_slice()))
+        .bind(mode).bind(scope).bind(source).bind(issued)
         .execute(&mut *tx)
         .await?;
         if changed.rows_affected() != 1 || !can_commit() {
@@ -4756,7 +4877,11 @@ impl Database {
         let Some(query) = bind_mcp_broker_exact_row(
             mcp_broker_exact_row!(
                 "UPDATE mcp_oauth_tokens SET scopes = ?15, access_token = ?16,
-                     refresh_token = ?17, expires_at = ?18, broker_rotation_state = ?19, broker_accepted_registration = NULL",
+                     refresh_token = ?17, expires_at = ?18, broker_rotation_state = ?19, broker_accepted_registration = NULL,
+                     issued_scope_evidence_v1 = CASE
+                       WHEN ?20 = 1 AND length(CAST(?15 AS BLOB)) BETWEEN 1 AND 16384 THEN 1
+                       WHEN ?20 = 2 AND issued_scope_evidence_v1 != 0 AND scopes = ?15 THEN 3
+                       ELSE 0 END",
                 "0, 2"
             ),
             &grant,
@@ -4772,6 +4897,7 @@ impl Database {
             .bind(&token.refresh_token)
             .bind(token.expires_at)
             .bind(pending)
+            .bind(token.scope_observation as i64)
             .execute(&self.pool)
             .await?;
         Ok(changed.rows_affected() == 1)
@@ -4880,7 +5006,13 @@ impl Database {
             "UPDATE mcp_oauth_tokens
              SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
                  refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11,
-                 broker_rotation_state = 0, broker_accepted_registration = NULL
+                 broker_rotation_state = 0, broker_accepted_registration = NULL,
+                 issued_scope_evidence_v1 = CASE
+                   WHEN ?13 = 1 AND length(CAST(?3 AS BLOB)) BETWEEN 1 AND 16384 THEN 1
+                   WHEN ?13 = 2 AND issued_scope_evidence_v1 != 0 AND scopes = ?3
+                        AND ?11 IS NOT NULL AND refresh_issuer IS ?9 AND refresh_endpoint IS ?10
+                        AND refresh_client_id IS ?11 THEN 3
+                   ELSE 0 END
              WHERE server_name = ?1 AND resource_uri = ?2 AND loopback_registration_id IS ?7
                  AND grant_id = ?8 AND gmail_desktop_binding IS ?12
                  AND (gmail_desktop_binding IS NULL OR
@@ -4913,6 +5045,7 @@ impl Database {
                 .map(|target| target.client_id.as_str()),
         )
         .bind(token.gmail_desktop_binding.as_ref().map(|binding| binding.as_bytes().as_slice()))
+        .bind(token.scope_observation as i64)
         .execute(&self.pool)
         .await?;
         Ok(changed.rows_affected() == 1)
@@ -20656,12 +20789,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oauth_consent_evidence_upgrades_and_reopens_without_inventing_legacy_intent() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("fixture.db");
+        let path = path.to_str().unwrap();
+        let previous = Database::open_prefix_for_test(path, 236).await.unwrap();
+        let old_id = McpOAuthGrantId::generate();
+        sqlx::query("INSERT INTO mcp_oauth_tokens (server_name, resource_uri, scopes, access_token, expires_at, grant_id)
+                     VALUES ('fixture', 'https://fixture.example', 'read', 'synthetic-old', 100, ?1)")
+            .bind(old_id.as_bytes().as_slice()).execute(previous.pool()).await.unwrap();
+        previous.pool().close().await;
+        let db = Database::open(path).await.unwrap();
+        run_pending_migrations(db.pool()).await.unwrap();
+        assert_eq!(
+            db.mcp_oauth_consent_evidence("fixture", old_id)
+                .await
+                .unwrap(),
+            Some(McpOAuthConsentEvidence {
+                request: None,
+                issued: IssuedScopeEvidence::Unproven,
+            })
+        );
+        let existing = db.get_mcp_oauth_token("fixture").await.unwrap().unwrap();
+        assert_eq!(existing.grant_id, old_id);
+        assert_eq!(existing.token.scopes, "read");
+        db.pool().close().await;
+        let reopened = Database::open(path).await.unwrap();
+        run_pending_migrations(reopened.pool()).await.unwrap();
+        assert_eq!(
+            reopened
+                .mcp_oauth_consent_evidence("fixture", old_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .request,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_consent_evidence_tracks_exchange_and_immediate_refresh_predecessor() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("fixture.db");
+        let path = path.to_str().unwrap();
+        let db = Database::open_migrated_for_test(path).await.unwrap();
+        let request = ConsentRequestV1 {
+            source: ConsentSource::SavedGrant,
+            scope: EffectiveScopeV1::Explicit("read write".into()),
+        };
+        let mut write = McpOAuthTokenWrite {
+            consent_request: Some(request.clone()),
+            scope_observation: ScopeObservation::Reported,
+            server_name: "fixture".into(),
+            resource_uri: "https://fixture.example".into(),
+            scopes: "read".into(),
+            access_token: "synthetic".into(),
+            expires_at: 100,
+            refresh_token: Some("synthetic-refresh".into()),
+            loopback_registration_id: None,
+            gmail_desktop_binding: None,
+            refresh_target: Some(McpOAuthRefreshTarget {
+                issuer: "https://fixture.example".into(),
+                token_endpoint: "https://fixture.example/token".into(),
+                client_id: "fixture".into(),
+            }),
+        };
+        let id = db.replace_mcp_oauth_token(&write).await.unwrap();
+        db.pool().close().await;
+        let db = Database::open(path).await.unwrap();
+        assert_eq!(
+            db.mcp_oauth_consent_evidence("fixture", id).await.unwrap(),
+            Some(McpOAuthConsentEvidence {
+                request: Some(request.clone()),
+                issued: IssuedScopeEvidence::Reported,
+            })
+        );
+        write.consent_request = None;
+        for (observation, expected) in [
+            (
+                ScopeObservation::Omitted,
+                IssuedScopeEvidence::InheritedPredecessor,
+            ),
+            (ScopeObservation::Unproven, IssuedScopeEvidence::Unproven),
+            (ScopeObservation::Omitted, IssuedScopeEvidence::Unproven),
+        ] {
+            write.scope_observation = observation;
+            assert!(db.refresh_mcp_oauth_token(id, &write).await.unwrap());
+            assert_eq!(
+                db.mcp_oauth_consent_evidence("fixture", id).await.unwrap(),
+                Some(McpOAuthConsentEvidence {
+                    request: Some(request.clone()),
+                    issued: expected,
+                })
+            );
+            assert_eq!(
+                db.get_mcp_oauth_token("fixture")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .token
+                    .scopes,
+                "read"
+            );
+        }
+        let replacement = db.replace_mcp_oauth_token(&write).await.unwrap();
+        assert_ne!(replacement, id);
+        assert!(!db.refresh_mcp_oauth_token(id, &write).await.unwrap());
+        assert!(db
+            .mcp_oauth_consent_evidence("fixture", id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.mcp_oauth_consent_evidence("fixture", replacement)
+                .await
+                .unwrap(),
+            Some(McpOAuthConsentEvidence {
+                request: None,
+                issued: IssuedScopeEvidence::Unproven,
+            })
+        );
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn ready_oauth_replacement_compares_the_exact_legacy_grant_and_scope() {
         let db = Database::open_in_memory().await.unwrap();
         let scope = format!("read,{},write", "a".repeat(130));
         let ceiling = [scope.clone()];
         let old = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: "ready".into(),
             resource_uri: "https://fixture.example/mcp".into(),
             scopes: scope,
@@ -20696,6 +20954,8 @@ mod tests {
             .is_none());
         let next = McpOAuthGrantId::generate();
         let new = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             access_token: "fixture-new".into(),
             refresh_target: Some(McpOAuthRefreshTarget {
                 issuer: "https://fixture.example".into(),
@@ -20841,6 +21101,8 @@ mod tests {
             .await
             .unwrap());
         let desktop = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             gmail_desktop_binding: Some(GmailDesktopBinding::from_bytes([0x5a; 32])),
             ..new.clone()
         };
@@ -20887,6 +21149,8 @@ mod tests {
             client_id: registration.client_id.clone(),
         };
         let old = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: "bound".into(),
             resource_uri: "https://fixture.example/mcp".into(),
             scopes: "read".into(),
@@ -20900,6 +21164,8 @@ mod tests {
         let predecessor = db.replace_mcp_oauth_token(&old).await.unwrap();
         let replacement = McpOAuthGrantId::generate();
         let new = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             access_token: "fixture-new-access".into(),
             refresh_token: Some("fixture-new-refresh".into()),
             expires_at: 120,
@@ -20910,14 +21176,20 @@ mod tests {
             ..target.clone()
         };
         let no_refresh = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_token: None,
             ..new.clone()
         };
         let whitespace_refresh = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_token: Some(" \t\n ".into()),
             ..new.clone()
         };
         let wrong_target = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: Some(other_target.clone()),
             ..new.clone()
         };
@@ -21038,6 +21310,8 @@ mod tests {
             .await
             .unwrap();
         let token = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             loopback_registration_id: None,
             gmail_desktop_binding: None,
@@ -21108,6 +21382,8 @@ mod tests {
             .await
             .unwrap();
         let token = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             server_name: "remote".into(),
             resource_uri: "https://mcp.example/mcp".into(),
@@ -21154,6 +21430,8 @@ mod tests {
         assert!(db.get_mcp_oauth_token("linear").await.unwrap().is_none());
 
         let token = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             loopback_registration_id: None,
             gmail_desktop_binding: None,
@@ -21170,6 +21448,8 @@ mod tests {
         assert!(saved.token == token);
 
         let rotated = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             access_token: "at-2".to_string(),
             refresh_token: Some("rt-2".to_string()),
             expires_at: token.expires_at + 100,
@@ -21220,6 +21500,8 @@ mod tests {
             client_id: "desktop-client".into(),
         };
         let token = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: "gmail-desktop".into(),
             refresh_target: Some(target.clone()),
             loopback_registration_id: None,
@@ -21288,6 +21570,8 @@ mod tests {
         db.cancel_mcp_oauth_removal("gmail-desktop").await.unwrap();
 
         let rotated = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             access_token: "rotated-access".into(),
             refresh_token: Some("rotated-refresh".into()),
             ..token.clone()
@@ -21297,6 +21581,8 @@ mod tests {
             .await
             .unwrap());
         let changed_target = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: Some(McpOAuthRefreshTarget {
                 client_id: "other-client".into(),
                 ..target.clone()
@@ -21308,6 +21594,8 @@ mod tests {
             .await
             .unwrap());
         let changed_binding = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             gmail_desktop_binding: Some(GmailDesktopBinding::from_bytes([0x6b; 32])),
             ..rotated
         };
@@ -21342,6 +21630,8 @@ mod tests {
             redirect_uri: Some("http://127.0.0.1:49173/callback".into()),
         };
         let previous = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: "calendar".into(),
             resource_uri: "https://mcp.example/mcp".into(),
             refresh_target: Some(McpOAuthRefreshTarget {
@@ -21357,6 +21647,8 @@ mod tests {
             gmail_desktop_binding: None,
         };
         let rotated = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             scopes: "events.read calendar.read".into(),
             access_token: "rotated-access".into(),
             refresh_token: Some("rotated-refresh".into()),
@@ -21373,7 +21665,12 @@ mod tests {
         let path = dir.path().join("oauth.db");
         let path = path.to_str().unwrap();
         let db = Database::open_migrated_for_test(path).await.unwrap();
-        let (registration, previous, rotated) = broker_rotation_tokens();
+        let (registration, mut previous, mut rotated) = broker_rotation_tokens();
+        previous.consent_request = Some(ConsentRequestV1 {
+            source: ConsentSource::SavedGrant,
+            scope: EffectiveScopeV1::Explicit("events.read calendar.read".into()),
+        });
+        rotated.scope_observation = ScopeObservation::Reported;
         let slot = &previous.server_name;
         db.upsert_mcp_oauth_registration(&registration)
             .await
@@ -21385,6 +21682,13 @@ mod tests {
             .unwrap());
         db.pool().close().await;
         let db = Database::open_migrated_for_test(path).await.unwrap();
+        assert_eq!(
+            db.mcp_oauth_consent_evidence(slot, id).await.unwrap(),
+            Some(McpOAuthConsentEvidence {
+                request: previous.consent_request.clone(),
+                issued: IssuedScopeEvidence::Reported,
+            })
+        );
         assert!(matches!(
             db.mcp_broker_grant(slot).await.unwrap(),
             McpBrokerGrantState::RotationPending(_)
@@ -21403,10 +21707,14 @@ mod tests {
             .unwrap());
 
         let reordered_scopes = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             scopes: "calendar.read events.read".into(),
             ..rotated.clone()
         };
         let changed_bearer = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             access_token: "other-access".into(),
             ..rotated.clone()
         };
@@ -21574,6 +21882,8 @@ mod tests {
     async fn mcp_broker_projections_report_the_exact_slot_and_honor_removal_and_disable() {
         let db = Database::open_in_memory().await.unwrap();
         let token = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             server_name: "calendar".into(),
             resource_uri: "https://mcp.example/mcp?tenant=demo".into(),
@@ -21656,6 +21966,8 @@ mod tests {
         let remaining = MCP_BROKER_SCOPE_MAX_BYTES - scopes.join(" ").len() - 1;
         scopes.push("w".repeat(remaining));
         let mut token = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             server_name: "calendar".into(),
             resource_uri: "https://mcp.example/mcp".into(),
@@ -21696,6 +22008,8 @@ mod tests {
     async fn mcp_broker_projections_distinguish_missing_invalid_and_failed_scope_reads() {
         let db = Database::open_in_memory().await.unwrap();
         let token = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             server_name: "calendar".into(),
             resource_uri: "https://mcp.example/mcp".into(),
@@ -21766,6 +22080,8 @@ mod tests {
     async fn mcp_broker_projections_do_not_read_unneeded_credential_columns() {
         let db = Database::open_in_memory().await.unwrap();
         let token = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             server_name: "calendar".into(),
             resource_uri: "https://mcp.example/mcp".into(),
@@ -22143,6 +22459,8 @@ mod tests {
         .unwrap();
 
         db.replace_mcp_oauth_token(&McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             server_name: "server".into(),
             resource_uri: "https://resource.invalid".into(),
