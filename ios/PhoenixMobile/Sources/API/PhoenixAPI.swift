@@ -14,6 +14,7 @@ enum APIError: Error, LocalizedError {
     case decoding(underlying: Error)
     case certificatePinMismatch
     case invalidURL
+    case unexpectedDocumentResponse(String)
 
     var errorDescription: String? {
         switch self {
@@ -25,6 +26,7 @@ enum APIError: Error, LocalizedError {
         case .certificatePinMismatch:
             return "The server certificate changed. Re-trust it in Settings before reconnecting."
         case .invalidURL: return "Invalid server URL"
+        case .unexpectedDocumentResponse(let detail): return detail
         }
     }
 
@@ -39,7 +41,7 @@ enum APIError: Error, LocalizedError {
             return true
         case .http(let status, _):
             return status == 408 || status == 429 || status >= 500
-        case .certificatePinMismatch, .invalidURL:
+        case .certificatePinMismatch, .invalidURL, .unexpectedDocumentResponse:
             return false
         }
     }
@@ -48,7 +50,7 @@ enum APIError: Error, LocalizedError {
         switch self {
         case .transport, .decoding:
             return true
-        case .http, .certificatePinMismatch, .invalidURL:
+        case .http, .certificatePinMismatch, .invalidURL, .unexpectedDocumentResponse:
             return false
         }
     }
@@ -191,6 +193,44 @@ final class ServerTrustDelegate: NSObject, URLSessionTaskDelegate {
               SecTrustSetAnchorCertificatesOnly(candidate, true) == errSecSuccess
         else { return false }
         return SecTrustEvaluateWithError(candidate, nil)
+    }
+}
+
+/// Delegate wrapper for read-only document requests that preserves the server's
+/// TLS/TOFU pin delegate while refusing HTTP redirects so proxy SSO redirects
+/// are never followed silently or treated as document responses.
+private final class RedirectRejectingTrustDelegate: NSObject, URLSessionTaskDelegate {
+    private let trustDelegate: ServerTrustDelegate
+
+    init(trustDelegate: ServerTrustDelegate) {
+        self.trustDelegate = trustDelegate
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        trustDelegate.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        trustDelegate.urlSession(session, task: task, didReceive: challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 
@@ -769,6 +809,183 @@ struct PhoenixAPI: Sendable {
             throw APIError.http(status: http.statusCode, body: "")
         }
         return bytes
+    }
+
+    /// Read one server-allowlisted workspace or Coordinator-home document via
+    /// `GET /api/files/read`. Called only on explicit user tap, never on render.
+    /// Rejects redirects, cross-origin responses, and non-JSON responses (such as
+    /// reverse-proxy HTML sign-in pages) so they are never treated as documents.
+    func readFile(path: String, cwd: String) async throws -> ReadFileResponse {
+        var req = try request(
+            path: "api/files/read",
+            query: [
+                URLQueryItem(name: "path", value: path),
+                URLQueryItem(name: "cwd", value: cwd),
+            ]
+        )
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, _) = try await sendDocumentRequest(
+            req,
+            expectedPathPrefix: "/api/files/read",
+            expectedContent: .json
+        )
+        do {
+            return try JSONDecoder().decode(ReadFileResponse.self, from: data)
+        } catch {
+            throw APIError.decoding(underlying: error)
+        }
+    }
+
+    /// Fetch authenticated preview image bytes returned by `ReadFileResponse.image`.
+    /// Accepts only server-relative `/preview/...` paths on the configured origin,
+    /// rejecting redirects, cross-origin responses, and non-image responses.
+    func readPreviewImageData(previewURL: String) async throws -> Data {
+        guard previewURL.hasPrefix("/preview/"),
+              !previewURL.hasPrefix("//"),
+              let parsed = URLComponents(string: previewURL),
+              parsed.scheme == nil,
+              parsed.host == nil,
+              parsed.percentEncodedPath.hasPrefix("/preview/")
+        else {
+            throw APIError.invalidURL
+        }
+        guard var base = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw APIError.invalidURL
+        }
+        let basePath = base.percentEncodedPath.hasSuffix("/")
+            ? String(base.percentEncodedPath.dropLast())
+            : base.percentEncodedPath
+        base.percentEncodedPath = basePath + parsed.percentEncodedPath
+        base.percentEncodedQuery = parsed.percentEncodedQuery
+        guard let url = base.url else { throw APIError.invalidURL }
+        var req = URLRequest(url: url)
+        req.setValue("image/*", forHTTPHeaderField: "Accept")
+        if let password, !password.isEmpty {
+            req.setValue("Bearer \(password)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, _) = try await sendDocumentRequest(
+            req,
+            expectedPathPrefix: "/preview/",
+            expectedContent: .image
+        )
+        guard data.count <= 10 * 1024 * 1024 else {
+            throw APIError.http(status: 413, body: "Image too large (max 10MB)")
+        }
+        return data
+    }
+
+    enum ExpectedDocumentContent {
+        case json
+        case image
+    }
+
+    private func sendDocumentRequest(
+        _ req: URLRequest,
+        expectedPathPrefix: String,
+        expectedContent: ExpectedDocumentContent
+    ) async throws -> (Data, HTTPURLResponse) {
+        let delegate = RedirectRejectingTrustDelegate(trustDelegate: trustDelegate)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req, delegate: delegate)
+        } catch {
+            if hasCertificatePinMismatch {
+                throw APIError.certificatePinMismatch
+            }
+            throw APIError.transport(underlying: error)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.transport(underlying: URLError(.badServerResponse))
+        }
+        try Self.validateDocumentResponse(
+            http,
+            bodyData: data,
+            expectedBaseURL: baseURL,
+            expectedPathPrefix: expectedPathPrefix,
+            expectedContent: expectedContent
+        )
+        return (data, http)
+    }
+
+    /// Verify that a document response came from the exact configured Phoenix origin
+    /// and route prefix, was not redirected, and carries the expected media type
+    /// (preventing proxy auth redirects or HTML sign-in pages from being treated
+    /// as document content).
+    static func validateDocumentResponse(
+        _ http: HTTPURLResponse,
+        bodyData: Data,
+        expectedBaseURL: URL,
+        expectedPathPrefix: String,
+        expectedContent: ExpectedDocumentContent
+    ) throws {
+        if (300..<400).contains(http.statusCode) {
+            throw APIError.unexpectedDocumentResponse(
+                "The server redirected this document request (HTTP \(http.statusCode)). Sign in through your proxy or check your server settings."
+            )
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(
+                status: http.statusCode,
+                body: String(data: bodyData, encoding: .utf8) ?? ""
+            )
+        }
+        guard let responseURL = http.url,
+              matchesExactOrigin(responseURL, expectedBaseURL),
+              matchesExpectedPath(responseURL, expectedBaseURL: expectedBaseURL, prefix: expectedPathPrefix)
+        else {
+            throw APIError.unexpectedDocumentResponse(
+                "The document response came from an unexpected origin or route and was rejected."
+            )
+        }
+        let mediaType = Self.mediaType(from: http)
+        switch expectedContent {
+        case .json:
+            guard let mediaType, mediaType == "application/json" || mediaType.hasSuffix("+json") else {
+                throw APIError.unexpectedDocumentResponse(
+                    "The server returned \(mediaType ?? "a non-JSON response") instead of a Phoenix document payload (for example, a proxy sign-in page)."
+                )
+            }
+        case .image:
+            guard let mediaType, mediaType.hasPrefix("image/") else {
+                throw APIError.unexpectedDocumentResponse(
+                    "The server returned \(mediaType ?? "a non-image response") instead of an image payload."
+                )
+            }
+        }
+    }
+
+    private static func mediaType(from http: HTTPURLResponse) -> String? {
+        guard let raw = http.value(forHTTPHeaderField: "Content-Type") else { return nil }
+        let typePart = raw.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return typePart?.isEmpty == false ? typePart : nil
+    }
+
+    private static func matchesExactOrigin(_ candidate: URL, _ expected: URL) -> Bool {
+        guard let candidateScheme = candidate.scheme?.lowercased(),
+              let expectedScheme = expected.scheme?.lowercased(),
+              candidateScheme == expectedScheme,
+              let candidateHost = candidate.host?.lowercased(),
+              let expectedHost = expected.host?.lowercased(),
+              !candidateHost.isEmpty,
+              candidateHost == expectedHost
+        else { return false }
+        let candidatePort = candidate.port ?? (candidateScheme == "https" ? 443 : 80)
+        let expectedPort = expected.port ?? (expectedScheme == "https" ? 443 : 80)
+        return candidatePort == expectedPort
+    }
+
+    private static func matchesExpectedPath(_ candidate: URL, expectedBaseURL: URL, prefix: String) -> Bool {
+        let baseRaw = URLComponents(url: expectedBaseURL, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+        let trimmedBase = baseRaw.hasSuffix("/") ? String(baseRaw.dropLast()) : baseRaw
+        let candidatePath = URLComponents(url: candidate, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+        let expectedPrefix = trimmedBase + prefix
+        if prefix.hasSuffix("/") {
+            return candidatePath.hasPrefix(expectedPrefix)
+        }
+        return candidatePath == expectedPrefix || candidatePath.hasPrefix(expectedPrefix + "/")
     }
 
     /// Open the conversation event stream. The caller consumes raw bytes via

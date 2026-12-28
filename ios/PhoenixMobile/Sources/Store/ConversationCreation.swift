@@ -277,7 +277,7 @@ final class ConversationCreation {
             return (400..<500).contains(status) && ![408, 425, 429].contains(status)
         case .certificatePinMismatch, .invalidURL:
             return !wasSent
-        case .transport, .decoding, nil:
+        case .transport, .decoding, .unexpectedDocumentResponse, nil:
             return false
         }
     }

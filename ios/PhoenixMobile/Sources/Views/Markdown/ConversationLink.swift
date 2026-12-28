@@ -12,6 +12,11 @@ struct ConversationLink: Equatable {
         case transcript(String)
         /// `/global` without a pinned transcript: the current coordinator.
         case coordinator
+        /// `#message-<id>`: jump within the currently viewed conversation.
+        case currentConversationMessage(String)
+        /// Exact allowlisted non-conversation Phoenix web-only SPA route, opened only
+        /// via an explicit user-confirmed same-origin web handoff (no credential synthesis).
+        case webOnlyRoute(String)
     }
 
     let destination: Destination
@@ -26,14 +31,41 @@ struct ConversationLink: Equatable {
         self.toolCallID = toolCallID
     }
 
-    /// Nil for a URL that is not one of the web's in-app paths. An absolute URL is never
-    /// one, even on this server: those are links meant for the web.
-    init?(url: URL) {
-        guard url.scheme == nil, url.host == nil,
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        else { return nil }
-        let path = components.percentEncodedPath
+    /// Nil for a URL that is not one of the supported in-app conversation paths.
+    /// Accepts relative Phoenix paths and absolute URLs whose scheme, host, effective
+    /// port, and optional base path exactly match `serverURL`. Peer and unrelated
+    /// origins, credential-bearing URLs, and non-conversation routes always return nil.
+    init?(url: URL, serverURL: URL? = nil) {
+        let components: URLComponents
+        let path: String
+        if url.scheme == nil && url.host == nil {
+            guard let parsed = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+            if parsed.percentEncodedPath.isEmpty, parsed.percentEncodedQuery == nil, let fragment = parsed.fragment {
+                let id = String(fragment.dropFirst("message-".count))
+                guard fragment.hasPrefix("message-"), Self.isOpaque(id) else { return nil }
+                destination = .currentConversationMessage(id)
+                messageID = id
+                toolCallID = nil
+                return
+            }
+            components = parsed
+            path = parsed.percentEncodedPath
+        } else {
+            guard let serverURL,
+                  Self.matchesExactOrigin(url, serverURL: serverURL),
+                  let parsed = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let stripped = Self.stripBasePath(from: parsed.percentEncodedPath, serverURL: serverURL)
+            else { return nil }
+            components = parsed
+            path = stripped
+        }
         guard path.hasPrefix("/"), !path.hasPrefix("//") else { return nil }
+        if let webRoute = Self.allowlistedWebOnlyRoute(path: path, components: components) {
+            destination = .webOnlyRoute(webRoute)
+            messageID = nil
+            toolCallID = nil
+            return
+        }
         var segments = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         if segments.count > 1, segments.last == "" { segments.removeLast() }
         let named = { (segment: String) -> String? in
@@ -80,6 +112,126 @@ struct ConversationLink: Equatable {
         } else {
             messageID = nil
         }
+    }
+
+    /// Whether a non-in-app URL is safe to hand to iOS `.systemAction`.
+    /// Rejects scheme-less URLs, `file://`, custom schemes, and credential-bearing URLs.
+    static func shouldOpenExternally(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              ["http", "https", "mailto"].contains(scheme),
+              url.user == nil, url.password == nil else { return false }
+        if scheme == "http" || scheme == "https" {
+            return url.host?.isEmpty == false
+        }
+        return true
+    }
+
+    /// Resolve a relative in-app Phoenix route (starting with `/`) against the
+    /// configured server URL (preserving any reverse-proxy base path prefix on
+    /// `serverURL`) for Copy/Share or explicit same-origin web handoff. Never
+    /// synthesizes credentials and never turns workspace file paths into web URLs.
+    static func shareableURL(for url: URL, serverURL: URL?) -> URL {
+        guard url.scheme == nil, url.host == nil,
+              let relative = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              relative.percentEncodedPath.hasPrefix("/")
+        else { return url }
+        return resolveRootRelativePath(relative, serverURL: serverURL) ?? url
+    }
+
+    /// Build the exact same-origin browser URL for an allowlisted web-only SPA route.
+    static func webHandoffURL(for route: String, serverURL: URL?) -> URL? {
+        guard route.hasPrefix("/"), !route.hasPrefix("//"),
+              let relative = URLComponents(string: route),
+              relative.scheme == nil, relative.host == nil
+        else { return nil }
+        return resolveRootRelativePath(relative, serverURL: serverURL)
+    }
+
+    private static func resolveRootRelativePath(_ relative: URLComponents, serverURL: URL?) -> URL? {
+        guard let serverURL,
+              serverURL.user == nil, serverURL.password == nil,
+              let scheme = serverURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              serverURL.host?.isEmpty == false,
+              var base = URLComponents(url: serverURL, resolvingAgainstBaseURL: false)
+        else { return nil }
+        let basePath = base.percentEncodedPath.hasSuffix("/")
+            ? String(base.percentEncodedPath.dropLast())
+            : base.percentEncodedPath
+        base.percentEncodedPath = basePath + relative.percentEncodedPath
+        base.percentEncodedQuery = relative.percentEncodedQuery
+        base.percentEncodedFragment = relative.percentEncodedFragment
+        return base.url
+    }
+
+    /// Exact allowlist of non-conversation Phoenix web-only SPA routes aligned with
+    /// `crates/phoenix-ide/src/api/spa_routes.rs` plus `/s/<token>`.
+    private static func allowlistedWebOnlyRoute(path: String, components: URLComponents) -> String? {
+        let canonicalPath: String
+        if path == "/" {
+            canonicalPath = "/"
+        } else {
+            var segments = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            if segments.count > 1, segments.last == "" { segments.removeLast() }
+            let isAllowed: Bool
+            switch segments {
+            case ["new"], ["terminal"], ["about"], ["usage"],
+                 ["codex", "login"],
+                 ["settings", "llm-language"], ["settings", "slack"], ["settings", "mcp"]:
+                isAllowed = true
+            case let parts where parts.count == 2 && parts[0] == "s":
+                if let decoded = parts[1].removingPercentEncoding,
+                   !decoded.isEmpty, decoded != ".", decoded != ".." {
+                    isAllowed = true
+                } else {
+                    isAllowed = false
+                }
+            default:
+                isAllowed = false
+            }
+            guard isAllowed else { return nil }
+            canonicalPath = "/" + segments.joined(separator: "/")
+        }
+        var out = canonicalPath
+        if let query = components.percentEncodedQuery {
+            out += "?\(query)"
+        }
+        if let fragment = components.percentEncodedFragment {
+            out += "#\(fragment)"
+        }
+        return out
+    }
+
+    private static func matchesExactOrigin(_ candidate: URL, serverURL: URL) -> Bool {
+        guard candidate.user == nil, candidate.password == nil,
+              let candidateScheme = candidate.scheme?.lowercased(),
+              let serverScheme = serverURL.scheme?.lowercased(),
+              (candidateScheme == "http" || candidateScheme == "https"),
+              candidateScheme == serverScheme,
+              let candidateHost = candidate.host?.lowercased(),
+              let serverHost = serverURL.host?.lowercased(),
+              !candidateHost.isEmpty,
+              candidateHost == serverHost else { return false }
+        return effectivePort(for: candidate, scheme: candidateScheme)
+            == effectivePort(for: serverURL, scheme: serverScheme)
+    }
+
+    private static func effectivePort(for url: URL, scheme: String) -> Int {
+        if let port = url.port { return port }
+        return scheme == "https" ? 443 : 80
+    }
+
+    private static func stripBasePath(from percentEncodedPath: String, serverURL: URL) -> String? {
+        let baseRaw = URLComponents(url: serverURL, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+        let trimmedBase = baseRaw.hasSuffix("/") ? String(baseRaw.dropLast()) : baseRaw
+        if trimmedBase.isEmpty {
+            return percentEncodedPath.isEmpty ? "/" : percentEncodedPath
+        }
+        guard percentEncodedPath == trimmedBase || percentEncodedPath.hasPrefix(trimmedBase + "/") else {
+            return nil
+        }
+        let remainder = String(percentEncodedPath.dropFirst(trimmedBase.count))
+        return remainder.isEmpty ? "/" : remainder
     }
 
     /// The web's `isOpaqueReferenceId`: not empty, with no space or `#`.

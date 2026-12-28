@@ -113,11 +113,11 @@ fn links_are_absolute_web_or_mail_only() {
         ("https:\\\\x.y", false),
         ("https:/x.y", false),
         ("/\\x.y", false),
-        // Allowed by scheme; the host is for the client to show or refuse.
-        ("https://user:pass@x.y", true),
+        // Credential-bearing URLs are rejected so links never forward credentials.
+        ("https://user:pass@x.y", false),
         ("https://xn--e1awd7f.com", true),
         ("https://еxample.com", true),
-        ("https://@", true),
+        ("https://@", false),
         ("https://:80", true),
         ("mailto:", true),
     ];
@@ -140,7 +140,7 @@ fn links_are_absolute_web_or_mail_only() {
 #[test]
 fn links_into_phoenix_take_the_webs_forms() {
     let uuid = "123e4567-e89b-12d3-A456-426614174000";
-    let cases: [(String, Option<String>); 25] = [
+    let cases: [(String, Option<String>); 43] = [
         ("/c/slug/".into(), Some("/c/slug/".into())),
         ("/global/".into(), Some("/global/".into())),
         ("/c/slug//".into(), None),
@@ -161,6 +161,9 @@ fn links_into_phoenix_take_the_webs_forms() {
         ("@transcript:row-1#message-".into(), None),
         ("@transcript:#message-m".into(), None),
         ("@transcript:row-1#message-a#b".into(), None),
+        ("#message-turn-4".into(), Some("#message-turn-4".into())),
+        ("#message-".into(), None),
+        ("#unknown-heading".into(), None),
         ("/c/slug".into(), Some("/c/slug".into())),
         (
             "/c/slug?source_transcript=r#message-m".into(),
@@ -175,7 +178,37 @@ fn links_into_phoenix_take_the_webs_forms() {
             "/transcript?source_transcript=r".into(),
             Some("/transcript?source_transcript=r".into()),
         ),
+        ("/transcript".into(), None),
+        (
+            "/transcript?source_transcript=a&source_transcript=b".into(),
+            None,
+        ),
+        ("/c/slug#section".into(), None),
+        ("/c/slug#message-".into(), None),
+        ("/c/slug?source_tool=a&source_tool=b".into(), None),
         ("/global/g".into(), Some("/global/g".into())),
+        ("/settings/mcp".into(), Some("/settings/mcp".into())),
+        (
+            "/settings/slack#slack-return-7".into(),
+            Some("/settings/slack#slack-return-7".into()),
+        ),
+        (
+            "evidence/example/design.md".into(),
+            Some("evidence/example/design.md".into()),
+        ),
+        ("./notes.md".into(), Some("./notes.md".into())),
+        ("src/main.rs:42".into(), Some("src/main.rs:42".into())),
+        ("notes.md:12".into(), Some("./notes.md:12".into())),
+        (
+            "evidence/example/design.md#L10-L24".into(),
+            Some("evidence/example/design.md#L10-L24".into()),
+        ),
+        (
+            "/Users/example/.phoenix-ide/coordinator/evidence/example/design.md".into(),
+            Some("/Users/example/.phoenix-ide/coordinator/evidence/example/design.md".into()),
+        ),
+        ("/api/files/read".into(), None),
+        ("/projects/demo".into(), None),
         ("/c/a/b".into(), None),
         ("/c/..".into(), None),
         ("//c/x".into(), None),
@@ -191,6 +224,63 @@ fn links_into_phoenix_take_the_webs_forms() {
         // An image is never a link into Phoenix.
         let document = parse(&format!("![t](<{url}>)"), 0);
         assert!(texts(&document.blocks)[0].spans.is_empty(), "{url}");
+    }
+}
+
+#[test]
+fn shared_conversation_link_matrix_matches_phoenix_markdown_contract() {
+    #[derive(serde::Deserialize)]
+    struct Matrix {
+        cases: Vec<MatrixCase>,
+    }
+    #[derive(serde::Deserialize)]
+    struct MatrixCase {
+        id: String,
+        label: String,
+        href: String,
+        phoenix_markdown_emits_link: bool,
+        phoenix_markdown_target: Option<String>,
+    }
+
+    let raw = include_str!("../../../fixtures/conversation-links/matrix.json");
+    let matrix: Matrix = serde_json::from_str(raw).expect("valid shared link matrix JSON");
+    for case in matrix.cases {
+        let direct = allowed_link(&case.href)
+            .map(str::to_owned)
+            .or_else(|| conversation_link(&case.href));
+        assert_eq!(
+            direct.is_some(),
+            case.phoenix_markdown_emits_link,
+            "direct case {}: href={}",
+            case.id,
+            case.href
+        );
+        if case.phoenix_markdown_emits_link {
+            assert_eq!(
+                direct.as_deref(),
+                case.phoenix_markdown_target.as_deref(),
+                "direct case {}: target mismatch",
+                case.id
+            );
+        }
+        let doc = parse(&format!("[{}](<{}>)", case.label, case.href), 0);
+        let text = texts(&doc.blocks)[0];
+        let emitted = text.spans.iter().find_map(|span| text.link(span));
+        assert_eq!(
+            emitted.is_some(),
+            case.phoenix_markdown_emits_link,
+            "case {}: href={}",
+            case.id,
+            case.href
+        );
+        if case.phoenix_markdown_emits_link {
+            assert_eq!(
+                emitted,
+                case.phoenix_markdown_target.as_deref(),
+                "case {}: target mismatch",
+                case.id
+            );
+        }
     }
 }
 

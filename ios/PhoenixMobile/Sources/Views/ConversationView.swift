@@ -6,10 +6,12 @@ struct ConversationView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.conversationRoute) private var route
+    @Environment(\.openURL) private var parentOpenURL
     let session: ConversationSession
 
     @State private var readCursor = ReadCursor()
     @State private var showsNotes = false
+    @State private var openedDocument: DocumentSheetRequest?
     @State private var jump: MarkdownJump?
     @State private var pendingJump: MarkdownJump?
     @State private var citedMessageNotLoaded = false
@@ -69,6 +71,42 @@ struct ConversationView: View {
                 jump: jumpToPassage, emphasized: $emphasized, close: { showsNotes = false })
                 .presentationDetents([.medium, .large])
         }
+        .sheet(item: $openedDocument) { documentRequest in
+            DocumentSheetView(request: documentRequest) { url in
+                parentOpenURL(url)
+            }
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            if let fileTarget = ConversationFileTarget(url: url) {
+                let confirmedRoot = session.showsLatest ? session.conversation?.activeFileRoot : nil
+                let unconfirmedReason: String?
+                if !session.showsLatest {
+                    unconfirmedReason = "Waiting for live server connection to confirm this conversation's active workspace root."
+                } else if confirmedRoot == nil {
+                    unconfirmedReason = "This conversation does not have an active server workspace root."
+                } else {
+                    unconfirmedReason = nil
+                }
+                openedDocument = DocumentSheetRequest(
+                    target: fileTarget,
+                    activeRoot: confirmedRoot,
+                    unconfirmedReason: unconfirmedReason
+                )
+                return .handled
+            }
+            if let link = ConversationLink(url: url, serverURL: URL(string: model.serverURLString)),
+               case .currentConversationMessage(let messageID) = link.destination {
+                let targetRoute = route ?? ConversationRoute(session.conversationId)
+                model.linkedMessage = LinkedMessage(
+                    route: targetRoute,
+                    messageID: messageID,
+                    toolCallID: link.toolCallID
+                )
+                return .handled
+            }
+            parentOpenURL(url)
+            return .handled
+        })
         .onChange(of: chipFocused) { _, focused in
             if !focused, !showsNotes { emphasized = [] }
         }
@@ -166,6 +204,21 @@ struct ConversationView: View {
                 citationSearch = (pages: search.pages + 1, startCount: search.startCount)
             }
         case .earlierThanLoaded:
+            if let segmentIndex = earlierSegments.firstIndex(where: { segment in
+                segment.messages.contains(where: { $0.message_id == linked.messageID })
+            }) {
+                // `earlierSegments` is oldest-first and `EarlierContexts.shown` takes `.suffix(loaded)`.
+                let needed = earlierSegments.count - segmentIndex
+                if earlierLoaded < needed {
+                    earlierLoaded = needed
+                }
+                model.linkedMessage = nil
+                citationSearch = nil
+                jump = MarkdownJump(
+                    messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0),
+                    toolCallID: linked.toolCallID)
+                return
+            }
             model.linkedMessage = nil
             citationSearch = nil
             citedMessageNotLoaded = true

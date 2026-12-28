@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Conversation list backed by the disk cache: renders instantly (and fully
 /// navigable) with no connectivity; pull-to-refresh or foregrounding
@@ -13,6 +14,14 @@ struct ConversationListView: View {
     init(path: [String] = []) { _navPath = State(initialValue: path.map { ConversationRoute($0) }) }
 
     @State private var openingCoordinator = false
+    @State private var pendingWebRouteHandoff: WebRouteHandoff?
+    @State private var documentUnavailableMessage: String?
+
+    private struct WebRouteHandoff: Identifiable, Equatable {
+        let id = UUID()
+        let route: String
+        let url: URL
+    }
     @State private var scope = ListScope.active
     @State private var query = ""
     @State private var renaming: Conversation?
@@ -235,10 +244,47 @@ struct ConversationListView: View {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
-            guard let link = ConversationLink(url: url) else { return .systemAction }
-            open(link)
-            return .handled
+            let serverURL = URL(string: model.serverURLString)
+            if let link = ConversationLink(url: url, serverURL: serverURL) {
+                open(link)
+                return .handled
+            }
+            if ConversationFileTarget(url: url) != nil {
+                documentUnavailableMessage = "Server workspace documents can only be opened from an active conversation with a confirmed workspace root."
+                return .handled
+            }
+            return ConversationLink.shouldOpenExternally(url) ? .systemAction : .discarded
         })
+        .alert(
+            "Open on Phoenix Web",
+            isPresented: Binding(
+                get: { pendingWebRouteHandoff != nil },
+                set: { if !$0 { pendingWebRouteHandoff = nil } })
+        ) {
+            Button("Open in Safari") {
+                if let url = pendingWebRouteHandoff?.url {
+                    UIApplication.shared.open(url)
+                }
+                pendingWebRouteHandoff = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingWebRouteHandoff = nil
+            }
+        } message: {
+            if let handoff = pendingWebRouteHandoff {
+                Text("\"\(handoff.route)\" is only available on the Phoenix web interface. Open \(handoff.url.host ?? "your Phoenix server") in Safari using your browser session? App credentials are not shared.")
+            }
+        }
+        .alert(
+            "Document unavailable",
+            isPresented: Binding(
+                get: { documentUnavailableMessage != nil },
+                set: { if !$0 { documentUnavailableMessage = nil } })
+        ) {
+            Button("OK") { documentUnavailableMessage = nil }
+        } message: {
+            Text(documentUnavailableMessage ?? "")
+        }
     }
 
     /// A link into Phoenix opens over the conversation it was followed from, so going
@@ -270,6 +316,20 @@ struct ConversationListView: View {
                 defer { openingCoordinator = false }
                 if let id = await model.openCoordinator() { show(ConversationRoute(id)) }
             }
+        case .currentConversationMessage(let messageID):
+            guard let currentRoute = navPath.last else { return }
+            model.linkedMessage = LinkedMessage(
+                route: currentRoute,
+                messageID: messageID,
+                toolCallID: link.toolCallID
+            )
+        case .webOnlyRoute(let route):
+            let serverURL = URL(string: model.serverURLString)
+            if let handoffURL = ConversationLink.webHandoffURL(for: route, serverURL: serverURL) {
+                pendingWebRouteHandoff = WebRouteHandoff(route: route, url: handoffURL)
+            } else {
+                documentUnavailableMessage = "\"\(route)\" is only available on the Phoenix web interface, and no valid server URL is configured."
+            }
         }
     }
 
@@ -280,12 +340,17 @@ struct ConversationListView: View {
     }
 
     /// The route a link opens: a view of the same transcript already in the path, unless
-    /// either shows an archived history; else the link's own.
+    /// either shows an archived history or an exact citation would downgrade to an unpinned
+    /// route that continuation could move off the cited transcript; else the link's own.
     static func route(
         _ route: ConversationRoute, in path: [ConversationRoute], showsHistory: (ConversationRoute) -> Bool
     ) -> ConversationRoute {
         guard !showsHistory(route) else { return route }
-        return path.last { $0.id == route.id && !showsHistory($0) } ?? route
+        return path.last {
+            $0.id == route.id
+                && !showsHistory($0)
+                && (!route.exactTranscript || $0.exactTranscript)
+        } ?? route
     }
 
     /// A conversation that continued is shown by its continuation, in the same place in the
@@ -719,14 +784,21 @@ private struct ProductHistoryView: View {
 
     /// The message a followed link names, once the history has it.
     private func showLinkedMessage(_ proxy: ScrollViewProxy, in cached: CachedProductHistory) {
-        guard let linked = model.linkedMessage, linked.route == (route ?? ConversationRoute(productConversationId)),
-              cached.snapshot.segments.contains(where: { $0.messages.contains { $0.message_id == linked.messageID } })
+        guard let linked = model.linkedMessage, linked.route == (route ?? ConversationRoute(productConversationId))
         else { return }
+        if cached.snapshot.segments.contains(where: { $0.messages.contains { $0.message_id == linked.messageID } }) {
+            model.linkedMessage = nil
+            // A collapsed input, such as a sub-agent's result or a handoff, opens to show it.
+            rowState.set(.collapsed(linked.messageID), open: true)
+            proxy.scrollTo(linked.messageID, anchor: .center)
+            return
+        }
+        guard loadCompleted else { return }
         model.linkedMessage = nil
-        // A collapsed input, such as a sub-agent's result or a handoff, opens to show it.
-        rowState.set(.collapsed(linked.messageID), open: true)
-        proxy.scrollTo(linked.messageID, anchor: .center)
+        citedMessageNotLoaded = true
     }
+    @State private var loadCompleted = false
+    @State private var citedMessageNotLoaded = false
     @State private var cached: CachedProductHistory?
     @State private var error: ProductHistoryLoadError?
     @State private var onlineRefreshSucceeded = false
@@ -782,6 +854,12 @@ private struct ProductHistoryView: View {
                         }
                         .onChange(of: model.linkedMessage, initial: true) { showLinkedMessage(proxy, in: cached) }
                         .onChange(of: cached) { showLinkedMessage(proxy, in: cached) }
+                        .onChange(of: loadCompleted) { showLinkedMessage(proxy, in: cached) }
+                        .alert("Cited message not loaded", isPresented: $citedMessageNotLoaded) {
+                            Button("OK") {}
+                        } message: {
+                            Text(LinkedMessage.earlierThanLoaded)
+                        }
                     }
                 } else if error == .notFound {
                     ContentUnavailableView(
@@ -808,6 +886,7 @@ private struct ProductHistoryView: View {
             if cached == nil {
                 cached = model.shownCachedProductHistory(productConversationId: productConversationId)
             }
+            loadCompleted = false
             readOthers()
             error = nil
             if !model.connectivity.isOnline {
@@ -817,6 +896,7 @@ private struct ProductHistoryView: View {
                 cached = try await model.loadProductHistory(productConversationId: productConversationId)
                 readOthers()
                 onlineRefreshSucceeded = model.connectivity.isOnline
+                loadCompleted = true
             } catch is CancellationError {
                 return
             } catch let loadError as ProductHistoryLoadError {
@@ -824,11 +904,13 @@ private struct ProductHistoryView: View {
                 if cached == nil || loadError == .notFound {
                     error = loadError
                 }
+                loadCompleted = true
             } catch {
                 onlineRefreshSucceeded = false
                 if cached == nil {
                     self.error = .emptyResponse
                 }
+                loadCompleted = true
             }
         }
     }

@@ -641,3 +641,5 @@ A direct credential-verified local owner can explicitly replace a bound native M
 An explicitly shared native OAuth slot uses Ember's trusted exact grant pin as the only tool selection: [401](401_share-embers-native-oauth-tool-selection.md), affecting REQ-MCP-024 and REQ-CEXT-010.
 
 An iOS note's passage may run from one text block of an agent message to another, with one selection over the views that draw them: [402](402_ios-notes-span-the-text-blocks-of-a-message.md), extending ADR-309 and affecting REQ-IOS-010 and REQ-IOS-025.
+
+iOS opens eligible in-conversation workspace and Coordinator-home document links on tap in a root-bound read-only sheet, jumps `#message-<id>` within the current conversation, and hands off exact allowlisted web-only SPA routes via explicit same-origin confirmation without building a file browser or overriding ADR-309's `REQ-IOS-019`–`021` deferral: [403](403_ios-tap-only-read-only-document-sheet-and-web-route-handoff.md), extending ADR-309 and affecting REQ-IOS-010.
