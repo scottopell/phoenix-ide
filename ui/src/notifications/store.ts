@@ -16,7 +16,7 @@ import {
   initialPolicyState,
   notificationPolicyReducer,
 } from './policy';
-import { isCoordinatorRoute } from '../components/desktopRouteReference';
+import { isCoordinatorRoute } from '../desktopRouteReference';
 
 const coordinatorConversationIds = new Set<string>();
 let activeConversationSlugOverride: string | null = null;

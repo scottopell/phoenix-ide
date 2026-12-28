@@ -291,7 +291,7 @@ function reconnectWhenOnline(): void {
   connect();
 }
 
-function getSnapshot(): ProductConversationListSnapshot {
+export function getProductConversationListSnapshot(): ProductConversationListSnapshot {
   return snapshot;
 }
 
@@ -314,7 +314,11 @@ export function useProductConversationHistory(wanted: boolean): void {
 
 /** The one product conversation list every surface renders from. */
 export function useProductConversationList(): ProductConversationListSnapshot {
-  return useSyncExternalStore(subscribeProductConversationList, getSnapshot, getSnapshot);
+  return useSyncExternalStore(
+    subscribeProductConversationList,
+    getProductConversationListSnapshot,
+    getProductConversationListSnapshot,
+  );
 }
 
 export const __testing = {

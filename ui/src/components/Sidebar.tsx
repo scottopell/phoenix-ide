@@ -10,6 +10,7 @@ import {
   useProductConversationHistory,
   useProductConversationList,
 } from '../conversation/productConversationList';
+import type { TrailChat } from '../conversation/conversationTrail';
 import { EmberEntry } from './EmberEntry';
 import { ListRefreshNotice } from './ListRefreshNotice';
 import { productConversationPresentationIndicator } from './ConversationList.presentation';
@@ -18,6 +19,7 @@ import {
   projectProductConversationHistory,
   useProductConversationActions,
 } from '../hooks/useProductConversationActions';
+import { ConversationTrailButtons } from './ConversationTrailButtons';
 import { SettingsDropdown } from './SettingsDropdown';
 import { LocalServicesPanel } from './LocalServicesPanel';
 import { useTheme } from '../hooks';
@@ -208,6 +210,12 @@ export function Sidebar({
     [navigate],
   );
 
+  const trailChatName = useCallback((chat: TrailChat) => (
+    chat.kind === 'ember'
+      ? 'Ember'
+      : productConversations.find((row) => productRowMatchesRoute(row, chat.reference))?.presentation.display_name ?? null
+  ), [productConversations]);
+
   const handleToggleArchived = useCallback(() => {
     setHistoryRevealed(false);
     setShowArchived((prev) => !prev);
@@ -228,6 +236,7 @@ export function Sidebar({
         <button className="sidebar-icon-btn" onClick={() => navigate('/')} title="Phoenix">
           <img src="/phoenix.svg" alt="Phoenix" className="sidebar-logo-icon" />
         </button>
+        <ConversationTrailButtons nameOf={trailChatName} />
         <button
           className={`sidebar-icon-btn sidebar-new-btn ${isOnNewPage ? 'disabled' : ''}`}
           onClick={handleNewClick}
@@ -301,6 +310,7 @@ export function Sidebar({
           <img src="/phoenix.svg" alt="Phoenix" className="sidebar-logo" />
           <span className="sidebar-brand-text">Phoenix</span>
         </button>
+        <ConversationTrailButtons nameOf={trailChatName} />
         <button
           className={`btn-primary sidebar-new-btn ${isOnNewPage ? 'disabled' : ''}`}
           onClick={handleNewClick}

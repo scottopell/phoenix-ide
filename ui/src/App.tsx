@@ -6,6 +6,7 @@ import { decodedRouteReference, transcriptSelector } from './transcriptReference
 import { DesktopLayout } from './components/DesktopLayout';
 import { ShortcutHelpPanel } from './components/ShortcutHelpPanel';
 import { useGlobalKeyboardShortcuts, FocusScopeProvider } from './hooks';
+import { useConversationTrailRouting } from './hooks/useConversationTrailRouting';
 import { ThemeProvider } from './components/ThemeProvider';
 import { DensityProvider } from './components/DensityProvider';
 import { ConversationProvider } from './conversation';
@@ -78,6 +79,7 @@ type AuthState =
 // Wrapper component to use hooks inside router context
 function AppRoutes() {
   useGlobalKeyboardShortcuts();
+  useConversationTrailRouting();
   const [showHelp, setShowHelp] = useState(false);
 
   useEffect(() => {
