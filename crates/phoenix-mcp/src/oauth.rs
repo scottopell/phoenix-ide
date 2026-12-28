@@ -12,7 +12,7 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use phoenix_core::domain::mcp_consent::{
-    ConsentRequestV1, ScopeObservation, MAX_CONSENT_SCOPE_BYTES,
+    exact_scope_tokens_v1, ConsentRequestV1, ScopeObservation,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1595,11 +1595,7 @@ enum TokenResponsePolicy {
 }
 
 pub(super) fn exact_scope_evidence(scope: &str) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    scope.len() <= MAX_CONSENT_SCOPE_BYTES
-        && scope
-            .split(' ')
-            .all(|token| is_exact_scope_token(token) && seen.insert(token))
+    exact_scope_tokens_v1(scope).is_some()
 }
 
 fn observe_response_scope(body: &[u8], scope: Option<&Value>) -> ScopeObservation {

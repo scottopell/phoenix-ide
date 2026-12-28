@@ -13,6 +13,8 @@ pub enum ConsentSource {
     },
     SavedGrant,
     DesktopConfiguration,
+    /// Reserved persisted source for explicit owner review; no producer until
+    /// that flow ships. Keep the v1 discriminants and migration stable.
     OwnerReviewedFreshRequest,
 }
 
@@ -95,4 +97,25 @@ pub enum IssuedScopeEvidence {
     Reported = 1,
     InheritedRequest = 2,
     InheritedPredecessor = 3,
+}
+
+/// Parse version-one evidence, not the older flow's compatibility decoder.
+/// Commas are literal; only ASCII spaces separate tokens.
+#[must_use]
+pub fn exact_scope_tokens_v1(text: &str) -> Option<std::collections::BTreeSet<&str>> {
+    if text.len() > MAX_CONSENT_SCOPE_BYTES {
+        return None;
+    }
+    let mut tokens = std::collections::BTreeSet::new();
+    for token in text.split(' ') {
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| matches!(b, b'!' | b'#'..=b'[' | b']'..=b'~'))
+            || !tokens.insert(token)
+        {
+            return None;
+        }
+    }
+    Some(tokens)
 }

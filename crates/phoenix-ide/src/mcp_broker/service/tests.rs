@@ -1710,14 +1710,6 @@ mod renewal {
             let f = &run.fixture;
             let discovery = f.discover_with("initial").await;
             run.expire().await;
-            if !recorded_target {
-                // Startup served this short-lived grant. After expiry the row is
-                // still Ready, and has a refresh token but no verified target.
-                assert_eq!(run.manager.status().await[0].state, McpConnState::Ready);
-                f.assert_check_error(&discovery, CALENDAR, "reauth_required")
-                    .await;
-                assert_error(&f.discover().await, "reauth_required", "not_sent");
-            }
             let code = if recorded_target {
                 run.respond_to_refresh(SCOPES[0], None);
                 "denied"

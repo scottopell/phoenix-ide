@@ -1038,8 +1038,8 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthLoopbackRegistration
 }
 
 use phoenix_core::domain::mcp_consent::{
-    ConsentRequestV1, ConsentSource, EffectiveScopeV1, IssuedScopeEvidence, ScopeObservation,
-    MAX_CONSENT_SCOPE_BYTES,
+    exact_scope_tokens_v1, ConsentRequestV1, ConsentSource, EffectiveScopeV1, IssuedScopeEvidence,
+    ScopeObservation,
 };
 
 pub use phoenix_core::mcp_oauth_grant::{
@@ -1091,6 +1091,16 @@ impl McpOAuthConsentEvidence {
     }
 }
 
+fn validated_scope_observation(token: &McpOAuthTokenWrite) -> ScopeObservation {
+    if token.scope_observation == ScopeObservation::Unproven
+        || exact_scope_tokens_v1(&token.scopes).is_none()
+    {
+        ScopeObservation::Unproven
+    } else {
+        token.scope_observation
+    }
+}
+
 fn initial_scope_evidence(
     token: &McpOAuthTokenWrite,
 ) -> (Option<i64>, Option<&str>, Option<i64>, i64) {
@@ -1099,9 +1109,7 @@ fn initial_scope_evidence(
         Some(request) => {
             let (mode, text) = match &request.scope {
                 EffectiveScopeV1::Omitted => (1, None),
-                EffectiveScopeV1::Explicit(text)
-                    if !text.is_empty() && text.len() <= MAX_CONSENT_SCOPE_BYTES =>
-                {
+                EffectiveScopeV1::Explicit(text) if exact_scope_tokens_v1(text).is_some() => {
                     (2, Some(text.as_str()))
                 }
                 EffectiveScopeV1::Explicit(_) | EffectiveScopeV1::Unproven => (0, None),
@@ -1109,18 +1117,12 @@ fn initial_scope_evidence(
             (Some(mode), text, Some(request.source.as_v1()))
         }
     };
-    let issued = match token.scope_observation {
-        ScopeObservation::Reported
-            if !token.scopes.is_empty() && token.scopes.len() <= MAX_CONSENT_SCOPE_BYTES =>
-        {
-            IssuedScopeEvidence::Reported
-        }
+    let issued = match validated_scope_observation(token) {
+        ScopeObservation::Reported => IssuedScopeEvidence::Reported,
         ScopeObservation::Omitted if text == Some(&token.scopes) => {
             IssuedScopeEvidence::InheritedRequest
         }
-        ScopeObservation::Unproven | ScopeObservation::Reported | ScopeObservation::Omitted => {
-            IssuedScopeEvidence::Unproven
-        }
+        ScopeObservation::Unproven | ScopeObservation::Omitted => IssuedScopeEvidence::Unproven,
     };
     (mode, text, source, issued as i64)
 }
@@ -4879,7 +4881,7 @@ impl Database {
                 "UPDATE mcp_oauth_tokens SET scopes = ?15, access_token = ?16,
                      refresh_token = ?17, expires_at = ?18, broker_rotation_state = ?19, broker_accepted_registration = NULL,
                      issued_scope_evidence_v1 = CASE
-                       WHEN ?20 = 1 AND length(CAST(?15 AS BLOB)) BETWEEN 1 AND 16384 THEN 1
+                       WHEN ?20 = 1 THEN 1
                        WHEN ?20 = 2 AND issued_scope_evidence_v1 != 0 AND scopes = ?15 THEN 3
                        ELSE 0 END",
                 "0, 2"
@@ -4897,7 +4899,7 @@ impl Database {
             .bind(&token.refresh_token)
             .bind(token.expires_at)
             .bind(pending)
-            .bind(token.scope_observation as i64)
+            .bind(validated_scope_observation(token) as i64)
             .execute(&self.pool)
             .await?;
         Ok(changed.rows_affected() == 1)
@@ -5008,7 +5010,7 @@ impl Database {
                  refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11,
                  broker_rotation_state = 0, broker_accepted_registration = NULL,
                  issued_scope_evidence_v1 = CASE
-                   WHEN ?13 = 1 AND length(CAST(?3 AS BLOB)) BETWEEN 1 AND 16384 THEN 1
+                   WHEN ?13 = 1 THEN 1
                    WHEN ?13 = 2 AND issued_scope_evidence_v1 != 0 AND scopes = ?3
                         AND ?11 IS NOT NULL AND refresh_issuer IS ?9 AND refresh_endpoint IS ?10
                         AND refresh_client_id IS ?11 THEN 3
@@ -5045,7 +5047,7 @@ impl Database {
                 .map(|target| target.client_id.as_str()),
         )
         .bind(token.gmail_desktop_binding.as_ref().map(|binding| binding.as_bytes().as_slice()))
-        .bind(token.scope_observation as i64)
+        .bind(validated_scope_observation(token) as i64)
         .execute(&self.pool)
         .await?;
         Ok(changed.rows_affected() == 1)
@@ -20824,6 +20826,45 @@ mod tests {
                 .unwrap()
                 .request,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_consent_evidence_write_does_not_prove_malformed_scopes() {
+        let db = Database::open_in_memory().await.unwrap();
+        let (_, mut prior, mut response) = broker_rotation_tokens();
+        let request = ConsentRequestV1 {
+            source: ConsentSource::SavedGrant,
+            scope: EffectiveScopeV1::Explicit("read read".into()),
+        };
+        prior.scopes = "read read".into();
+        prior.scope_observation = ScopeObservation::Omitted;
+        prior.consent_request = Some(request);
+        let id = db.replace_mcp_oauth_token(&prior).await.unwrap();
+        let evidence = db
+            .mcp_oauth_consent_evidence(&prior.server_name, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(evidence.request.unwrap().scope, EffectiveScopeV1::Unproven);
+        assert_eq!(evidence.issued, IssuedScopeEvidence::Unproven);
+        response.scopes = "read\u{a0}write".into();
+        response.scope_observation = ScopeObservation::Reported;
+        assert!(db.refresh_mcp_oauth_token(id, &response).await.unwrap());
+        let evidence = db
+            .mcp_oauth_consent_evidence(&prior.server_name, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(evidence.issued, IssuedScopeEvidence::Unproven);
+        assert_eq!(
+            db.get_mcp_oauth_token(&prior.server_name)
+                .await
+                .unwrap()
+                .unwrap()
+                .token
+                .scopes,
+            response.scopes
         );
     }
 
