@@ -16,8 +16,8 @@ use "../skills/skills.allium" as skills
 
 -- A built-in skill is content compiled into the phoenix binary as part of
 -- an embedded directory tree. At server startup the tree is materialized
--- to a real on-disk directory. Ordinary invocation uses that extracted tree;
--- privileged Coordinator invocation authenticates and reads embedded bytes.
+-- to a real on-disk directory. Ordinary discovery checks the extracted tree;
+-- ordinary and privileged Coordinator invocation read embedded bytes.
 external entity BuiltinSkillAsset {
     relative_path: String   -- path within the embedded tree, e.g. "spears/SKILL.md"
     content: String         -- file content; underlying type is &'static [u8] in Rust
@@ -132,6 +132,10 @@ rule ScanBuiltinExtractDir {
         -- src/system_prompt.rs, called from discover_skills_with_options
         -- after the walk-up + children + $HOME scans.
 }
+
+-- The embedded-byte comparison above applies to ordinary discovery. Ordinary
+-- built-in invocation reads the embedded body, not the extracted file, and
+-- returns an ordinary tool result rather than a trusted Coordinator result.
 
 rule DiscoverCoordinatorBuiltin {
     when: CoordinatorBuiltinCatalogRequested(runtime)

@@ -5495,8 +5495,6 @@ async fn legacy_system_prompt(
     } else {
         None
     };
-    // Mirror the mode context the live request uses (worktree boundaries,
-    // Explore guidance) so the inspected prompt matches what the model sees.
     let mode_context = crate::runtime::conv_mode_to_context(&conversation.conv_mode);
     let resource_authority =
         crate::resource_authority::resolve_resource_authority(state.runtime.db(), conversation)
@@ -5536,6 +5534,15 @@ async fn legacy_system_prompt(
         let tasks_dir_name = taskmd_core::discover::discover_or_default(&cwd)
             .to_string_lossy()
             .into_owned();
+        let has_skill = if is_sub_agent {
+            crate::runtime::sub_agent_registry_for_authority(
+                resource_authority.authority,
+                crate::tools::ExploreToolPolicy::from_platform(&state.platform),
+            )
+            .has_conversation_skill()
+        } else {
+            crate::tools::ToolRegistry::direct(vec![]).has_conversation_skill()
+        };
         let mut prompt = crate::system_prompt::build_system_prompt(
             &cwd,
             &tasks_dir_name,
@@ -5544,6 +5551,7 @@ async fn legacy_system_prompt(
             conversation.llm_language,
             persona.as_deref(),
             explore_bash,
+            has_skill,
         );
         if !is_sub_agent {
             append_delegated_authority(state, id, &mut prompt).await?;
@@ -5637,6 +5645,91 @@ mod coordinator_authority_inspection_tests {
     }
 
     #[tokio::test]
+    async fn ordinary_live_inspection_refreshes_skills_and_delegated_authority() {
+        let state = hard_delete_cascade_tests::make_test_state().await;
+        let cwd = tempfile::tempdir().unwrap();
+        let skill = cwd.path().join(".agents/skills/inspection/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(
+            &skill,
+            "---\nname: inspection\ndescription: first metadata\n---\nbody",
+        )
+        .unwrap();
+        let parent = state
+            .db
+            .create_conversation(
+                "ordinary-live-inspection",
+                "parent",
+                cwd.path().to_str().unwrap(),
+                true,
+                None,
+                Some("claude-sonnet-5-5"),
+            )
+            .await
+            .unwrap();
+        let coordinator = state
+            .db
+            .get_or_create_coordinator(None, LlmLanguage::default())
+            .await
+            .unwrap();
+        state
+            .db
+            .watch_product_conversation(&parent.product_conversation_id)
+            .await
+            .unwrap();
+        let authority =
+            CoordinatorAuthority::try_from("First delegated permission".to_owned()).unwrap();
+        state
+            .db
+            .set_coordinator_authority(&coordinator.id, &authority)
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let _handle = phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(30),
+            state.runtime.get_or_create(&parent.id),
+        )
+        .await
+        .expect("parent runtime started")
+        .unwrap();
+        let Json(first) = get_system_prompt(State(state.clone()), Path(parent.id.clone()))
+            .await
+            .unwrap();
+        assert!(first.system_prompt.contains("first metadata"));
+        assert!(first.system_prompt.contains("First delegated permission"));
+        std::fs::write(
+            &skill,
+            "---\nname: inspection\ndescription: updated metadata\n---\nbody",
+        )
+        .unwrap();
+        let authority =
+            CoordinatorAuthority::try_from("Updated delegated permission".to_owned()).unwrap();
+        state
+            .db
+            .set_coordinator_authority(&coordinator.id, &authority)
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let Json(second) = get_system_prompt(State(state.clone()), Path(parent.id))
+            .await
+            .unwrap();
+        assert!(second.system_prompt.contains("updated metadata"));
+        assert!(second
+            .system_prompt
+            .contains("Updated delegated permission"));
+        assert!(!second.system_prompt.contains("First delegated permission"));
+        state.runtime.begin_process_shutdown();
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(30),
+            state.runtime.drain_process_shutdown(),
+        )
+        .await
+        .expect("parent runtime stopped");
+    }
+
+    #[tokio::test]
     async fn coordinator_authority_inspector_surfaces_invalid_saved_document_without_affecting_ordinary_prompt(
     ) {
         let state = hard_delete_cascade_tests::make_test_state().await;
@@ -5714,6 +5807,77 @@ mod coordinator_research_prompt_inspection_tests {
         state.password = Some(
             phoenix_core::domain::instance_identity::OwnerPassword::parse(PASSWORD.into()).unwrap(),
         );
+    }
+
+    #[tokio::test]
+    async fn ordinary_child_inspection_uses_its_cwd_without_starting_a_runtime() {
+        let mut state = hard_delete_cascade_tests::make_test_state().await;
+        authenticate(&mut state);
+        let directory = tempfile::tempdir().unwrap();
+        let child_cwd = directory.path().join("child");
+        std::fs::create_dir(&child_cwd).unwrap();
+        let skill = child_cwd.join(".agents/skills/inspection");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: inspection-child-skill\ndescription: Child inspection\n---\nbody",
+        )
+        .unwrap();
+        let parent = state
+            .db
+            .create_conversation(
+                "inspection-parent",
+                "parent",
+                directory.path().to_str().unwrap(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .create_subagent_conversation(
+                "inspection-child",
+                "child",
+                child_cwd.to_str().unwrap(),
+                &parent.id,
+                "test-model",
+                &crate::db::ConvMode::Explore {
+                    worktree_path: None,
+                    next_taskmd_id_hint: None,
+                },
+                LlmLanguage::default(),
+                parent.attached_work_scope_id.as_ref(),
+                phoenix_db::SubAgentExecution {
+                    connection: "mock",
+                    effort: None,
+                    persona: None,
+                },
+            )
+            .await
+            .unwrap();
+        let handles_before = state.runtime.materialized_handle_count_snapshot().await;
+        let scopes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_scopes")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            inspect(&state, "inspection-child", false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let inspected = prompt(inspect(&state, "inspection-child", true).await).await;
+        assert!(inspected.contains("**inspection-child-skill**"));
+        assert!(inspected.contains(&skill.join("SKILL.md").display().to_string()));
+        assert_eq!(
+            state.runtime.materialized_handle_count_snapshot().await,
+            handles_before
+        );
+        let scopes_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_scopes")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(scopes_before, scopes_after);
     }
 
     struct ResearchCapture {

@@ -211,12 +211,14 @@ rule NoSlashToken {
 -- Rules: Invocation — LLM Tool Call
 ------------------------------------------------------------
 
--- When the LLM calls the `skill` tool, the skill body is returned as a tool
+-- When an ordinary LLM calls the `skill` tool, the skill body is returned as a tool
 -- result. This is intentional: a user typing /skill-name is issuing a directive
 -- (user-role is correct); the LLM calling the skill tool is autonomously fetching
 -- instructions mid-task (tool result is correct — the model asked and received).
 -- REQ-SK-002 captures this split. REQ-SK-005 ensures the expanded body content
--- is identical across both paths regardless of delivery wrapper.
+-- is identical across both ordinary paths regardless of delivery wrapper.
+-- Coordinator invocation follows builtin-skills.allium instead: authenticated
+-- embedded bytes and a trusted result, not ordinary filesystem expansion.
 
 rule LlmCallsSkillTool {
     when: LlmToolCall(tool, skill_name, args, working_dir)
@@ -226,6 +228,7 @@ rule LlmCallsSkillTool {
     let skill = find_skill(catalog, skill_name)
 
     requires: tool = "skill"
+    requires: audience = "conversation"
     requires: exists skill
     -- caller_audience: black box returning the audience bound to this Skill tool
 
@@ -248,6 +251,7 @@ rule LlmCallsSkillToolNotFound {
     let skill = find_skill(catalog, skill_name)
 
     requires: tool = "skill"
+    requires: audience = "conversation"
     requires: not exists skill
 
     let available = skill_names_joined(catalog)
@@ -260,8 +264,11 @@ rule LlmCallsSkillToolNotFound {
 }
 
 ------------------------------------------------------------
--- Rules: Skill Expansion (shared between both invocation paths)
+-- Rules: Skill Expansion (shared between ordinary invocation paths)
 ------------------------------------------------------------
+
+-- expand_skill reads a selected filesystem body at invocation. For an ordinary
+-- built-in, it expands embedded bytes after discovery verifies the extract.
 
 rule ExpandSkill {
     when: SkillExpansionRequested(skill, arguments)
@@ -269,7 +276,10 @@ rule ExpandSkill {
     let header = "Base directory for this skill: " + path_to_string(skill.base_dir)
     -- path_to_string: black box converting Path to its string representation
 
-    let body = substitute_arguments(skill.body, arguments)
+    let current_body = invocation_body(skill)
+    -- invocation_body: frontmatter-stripped current filesystem content, or the
+    -- embedded body for a selected ordinary built-in.
+    let body = substitute_arguments(current_body, arguments)
 
     ensures: SkillInvocation.created(
         name: skill.name,
@@ -384,10 +394,10 @@ rule StripFrontmatter {
 ------------------------------------------------------------
 
 rule InjectSkillCatalog {
-    when: SystemPromptBuilt(working_dir, audience, is_sub_agent)
+    when: SystemPromptBuilt(working_dir, audience, native_skill_available)
 
     requires: audience = "conversation"
-    requires: is_sub_agent = false
+    requires: native_skill_available = true
 
     let catalog = advertised_catalog(working_dir, audience: audience)
     -- advertised_catalog: metadata-only catalog selected for prompt construction.
@@ -399,8 +409,12 @@ rule InjectSkillCatalog {
     -- and stale authoritative replays retain it. A reconstructed
     -- executor discovers afresh, not from a persisted snapshot. REQ-SK-009.
     -- Coordinator audience: separate authenticated embedded catalog, REQ-SK-008.
-    -- Invocation rules above still use current collect_skills and current bodies;
-    -- same-name shadowing follows current precedence and reports its base_dir.
+    -- Invocation rules above use the invoking conversation's working_dir and
+    -- current collect_skills. Filesystem bodies are read at invocation; ordinary
+    -- built-in bodies come from embedded bytes after extraction verification.
+    -- Shadowing follows current precedence and reports its base_dir. A request
+    -- without native skill omits the catalog but
+    -- does not replace the turn snapshot or grant any execution authority.
 
     requires: catalog.count > 0
 
@@ -428,7 +442,7 @@ rule InjectSkillCatalog {
 -- coordinator_skill_catalog(catalog): Coordinator-only embedded skill names and
 -- descriptions with native invocation instructions, without filesystem paths.
 rule InjectCoordinatorSkillCatalog {
-    when: SystemPromptBuilt(working_dir, audience, is_sub_agent)
+    when: SystemPromptBuilt(working_dir, audience, native_skill_available)
 
     requires: audience = "global-coordinator"
     let catalog = advertised_catalog(working_dir, audience: audience)
@@ -437,18 +451,20 @@ rule InjectCoordinatorSkillCatalog {
     ensures: system_added_skill_catalog(system_prompt) = coordinator_skill_catalog(catalog)
 }
 
-rule OmitOrdinaryChildSkillCatalog {
-    when: SystemPromptBuilt(working_dir, audience, is_sub_agent)
+rule OmitUnavailableOrdinarySkillCatalog {
+    when: SystemPromptBuilt(working_dir, audience, native_skill_available)
 
     requires: audience = "conversation"
-    requires: is_sub_agent = true
+    requires: native_skill_available = false
 
     ensures: system_added_skill_catalog(system_prompt) = ""
 
     @guidance
-        -- Ordinary children lack the native skill tool. Repository guidance is
-        -- retained independently, even if it mentions skills. The helper selects
-        -- only the system-added catalog, not arbitrary guidance text.
+        -- native_skill_available is derived from the live native conversation
+        -- SkillTool and this request's callable surface, including deferred tools.
+        -- Retained provider declarations do not establish availability. Terminal
+        -- grace excludes skill. Repository guidance remains independent. The helper
+        -- selects only the system-added catalog, not arbitrary guidance text.
 }
 
 ------------------------------------------------------------
@@ -479,4 +495,4 @@ invariant SkillNamesUnique {
 -- sub-agent lifecycle.
 
 -- REQ-SK-002 delivery split: resolved. User slash path → user-role message.
--- LLM tool path → tool result. Both are intentional; see rule comment above.
+-- Ordinary LLM tool path → ordinary tool result. See rule comment above.

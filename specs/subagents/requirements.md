@@ -76,6 +76,14 @@ They share ordinary
 sub-agent isolation, bounds, cancellation, terminal delivery, and fan-in.
 Ordinary conversation children retain their inherited workspace capability.
 
+WHEN an ordinary filesystem Explore or Work child runs
+THE SYSTEM SHALL provide the native conversation-audience `skill` tool and discover its catalog from that child's working directory
+AND SHALL deliver an invocation as an ordinary tool result without granting write, tool, or other authority
+AND SHALL keep live tool admission and the child's inherited execution authority in force
+
+Coordinator research children SHALL NOT acquire this ordinary skill capability from their parentage or execution selection. Named Coordinators SHALL NOT spawn children.
+Prompt inspection SHALL preview the ordinary full tool surface without starting a runtime or granting access; it SHALL NOT claim to show the active grace or turn snapshot.
+
 WHEN an owner inspects an inline Coordinator research child's system prompt
 THE SYSTEM SHALL select its research instructions from its durable parent identity
 AND SHALL use the child's persisted language and the effective persona captured by its live runtime, when one exists
@@ -340,6 +348,7 @@ REQ-SA-003, REQ-SA-004, and `specs/bedrock/requirements.md`.
 
 WHEN any sub-agent receives its turn-limit grace request
 THE SYSTEM SHALL expose only `submit_result`, `submit_partial`, and `submit_error` as callable tools
+AND SHALL NOT advertise the ordinary skill catalog or its invocation instructions
 AND SHALL preserve completed ordinary-tool history as context for the answer
 AND SHALL instruct the child to submit a result for completed work, a partial report for unfinished work, or an error for an unrecoverable blocker
 AND SHALL include Work guidance to report edits, validation, and remaining work and Explore guidance to report findings and remaining questions

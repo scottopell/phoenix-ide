@@ -1663,6 +1663,484 @@ async fn research_inspection_parent(
     (runtime, spawn_rx, outcomes)
 }
 
+struct OrdinarySkillJourney {
+    requests: std::sync::Mutex<Vec<phoenix_llm::LlmRequest>>,
+    grace_started: tokio::sync::Notify,
+    release_grace: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl phoenix_llm::LlmService for OrdinarySkillJourney {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        let number = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request.clone());
+            requests.len()
+        };
+        let call = match number {
+            1 => ContentBlock::tool_use(
+                "skill-call",
+                "skill",
+                serde_json::json!({"skill_name": "journey-fixture", "args": "example"}),
+            ),
+            2 => {
+                self.grace_started.notify_one();
+                phoenix_time::timer::timeout(
+                    Duration::from_secs(30),
+                    self.release_grace.notified(),
+                )
+                .await
+                .expect("test released the grace response");
+                ContentBlock::tool_use(
+                    "partial-call",
+                    "submit_partial",
+                    serde_json::json!({"report": "paused"}),
+                )
+            }
+            3 => ContentBlock::tool_use(
+                "continued-skill-call",
+                "skill",
+                serde_json::json!({"skill_name": "journey-fixture", "args": "again"}),
+            ),
+            4 => ContentBlock::tool_use(
+                "patch-call",
+                "patch",
+                serde_json::json!({
+                    "path": "journey-effect.txt",
+                    "patches": [{"operation": "overwrite", "newText": "work effect"}],
+                }),
+            ),
+            5 => ContentBlock::tool_use(
+                "done-call",
+                "submit_result",
+                serde_json::json!({"result": "verified"}),
+            ),
+            _ => panic!("unexpected child request {number}"),
+        };
+        Ok(phoenix_llm::LlmResponse::non_streaming(
+            vec![call],
+            false,
+            phoenix_llm::Usage::default(),
+        ))
+    }
+
+    fn model_id(&self) -> &'static str {
+        "claude-sonnet-5-5"
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
+    use crate::work_scope::{ResourceAuthority, ResourceScopeKey};
+    use futures::FutureExt as _;
+    use phoenix_core::domain::sm_state::ContinueSubagentInput;
+    use tower::ServiceExt as _;
+
+    for mode in [SubAgentMode::Explore, SubAgentMode::Work] {
+        let root = tempfile::tempdir().unwrap();
+        let child_dir = root.path().join("child");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        let child_dir = child_dir.canonicalize().unwrap();
+        let parent_skill = root.path().join(".agents/skills/journey/SKILL.md");
+        std::fs::create_dir_all(parent_skill.parent().unwrap()).unwrap();
+        std::fs::write(
+            &parent_skill,
+            "---\nname: journey-fixture\ndescription: parent metadata\n---\nparent body $ARGUMENTS",
+        )
+        .unwrap();
+        let skill = child_dir.join(".agents/skills/journey/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "---\nname: journey-fixture\ndescription: original child metadata\n---\noriginal child body $ARGUMENTS").unwrap();
+        let capture = Arc::new(OrdinarySkillJourney {
+            requests: std::sync::Mutex::new(Vec::new()),
+            grace_started: tokio::sync::Notify::new(),
+            release_grace: tokio::sync::Notify::new(),
+        });
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let parent_mode = match mode {
+            SubAgentMode::Explore => crate::db::ConvMode::Explore {
+                worktree_path: None,
+                next_taskmd_id_hint: None,
+            },
+            SubAgentMode::Work => crate::db::ConvMode::Explore {
+                worktree_path: Some(
+                    phoenix_core::domain::db_schema::NonEmptyString::new(
+                        root.path().to_str().unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                next_taskmd_id_hint: None,
+            },
+        };
+        let parent = db
+            .create_conversation_with_project(
+                "ordinary-journey-parent",
+                "parent",
+                root.path().to_str().unwrap(),
+                true,
+                None,
+                Some("claude-sonnet-5-5"),
+                None,
+                &parent_mode,
+                None,
+                None,
+                None,
+                phoenix_core::llm_language::LlmLanguage::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        if mode == SubAgentMode::Work {
+            db.persist_approved_task_authority(
+                &parent.id,
+                &crate::resource_authority::tests::approval(),
+            )
+            .await
+            .unwrap();
+        }
+        let mut app =
+            crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+                db,
+                capture.clone(),
+            );
+        const PASSWORD: &str = "ordinary-journey-password";
+        app.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse(PASSWORD.into()).unwrap(),
+        );
+        let manager = Arc::clone(&app.runtime);
+        let mut spawned_child = None;
+        let result = std::panic::AssertUnwindSafe(async {
+        phoenix_time::timer::timeout(Duration::from_secs(120), async {
+        let scope = parent.attached_work_scope_id.clone().unwrap();
+        let authority =
+            crate::resource_authority::resolve_resource_authority(manager.db(), &parent)
+                .await
+                .unwrap()
+                .authority;
+        assert_eq!(
+            authority,
+            if mode == SubAgentMode::Work {
+                ResourceAuthority::Work
+            } else {
+                ResourceAuthority::Restricted
+            }
+        );
+        let spawn = ToolCall::new(
+            "ordinary-spawn",
+            ToolInput::SpawnAgents(SpawnAgentsInput {
+                tasks: vec![SubAgentTask {
+                    task: "Read the skill".into(),
+                    cwd: Some("child".into()),
+                    mode: Some(mode),
+                    execution: None,
+                    max_turns: Some(1),
+                    agent_type: None,
+                }],
+            }),
+        );
+        let (mut caller, mut spawn_rx, mut outcomes) = research_inspection_parent(
+            &manager,
+            &parent.id,
+            &spawn,
+            "ordinary-spawn-assistant",
+            phoenix_agents::AgentConfig::default(),
+        )
+        .await;
+        let mut context = ConvContext::new(
+            &parent.id,
+            root.path().into(),
+            "claude-sonnet-5-5",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
+        context.resource_scope = ResourceScopeKey::Work(scope.clone());
+        context.resource_authority = authority;
+        context.mode_context = Some(crate::runtime::conv_mode_to_context(&parent_mode));
+        caller.context = context;
+        if mode == SubAgentMode::Explore {
+            let rejected = ToolCall::new(
+                "write-rejected",
+                ToolInput::SpawnAgents(SpawnAgentsInput {
+                    tasks: vec![SubAgentTask {
+                        task: "write".into(),
+                        cwd: None,
+                        mode: Some(SubAgentMode::Work),
+                        execution: None,
+                        max_turns: Some(1),
+                        agent_type: None,
+                    }],
+                }),
+            );
+            assert!(
+                matches!(caller.start_spawn_agents_tool_from_selection(&rejected, &caller.context.clone(), "ordinary-spawn-assistant").unwrap(), Some(Event::ToolComplete { ref result, .. }) if result.is_error())
+            );
+            assert!(matches!(spawn_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sub_agent_runs")
+                .fetch_one(manager.db().pool()).await.unwrap();
+            assert_eq!(runs, 0);
+        }
+        assert!(caller.start_spawn_agents_tool(&spawn).unwrap().is_none());
+        let request = spawn_rx.try_recv().unwrap();
+        let child_id = spawn_request_specs(&request)[0].agent_id.clone();
+        spawned_child = Some(child_id.clone());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn({
+            let manager = Arc::clone(&manager);
+            async move { manager.handle_spawn_request(request).await }
+        });
+        let observed = phoenix_time::timer::timeout(Duration::from_secs(30), caller.observe_native_spawn())
+            .await.expect("spawn admission receipt");
+        let admitted = caller
+            .native_spawn_observed(observed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(admitted, Event::SpawnAgentsComplete { .. }), "spawn rejected: {admitted:?}");
+        caller.process_event(admitted).await.unwrap();
+        phoenix_time::timer::timeout(Duration::from_secs(30), tasks.join_next()).await.expect("spawn activation").unwrap().unwrap();
+        phoenix_time::timer::timeout(Duration::from_secs(30), capture.grace_started.notified())
+            .await
+            .expect("child reached grace");
+        let child = manager.db().get_conversation(&child_id).await.unwrap();
+        assert_eq!(std::path::Path::new(&child.cwd), child_dir);
+        assert_eq!(child.parent_conversation_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(child.attached_work_scope_id.as_ref(), Some(&scope));
+        assert_eq!(
+            crate::resource_authority::resolve_resource_authority(manager.db(), &child)
+                .await
+                .unwrap()
+                .authority,
+            authority
+        );
+        let saved = manager.db().get_messages(&child_id).await.unwrap();
+        let skill_result = saved.iter().find_map(|message| match &message.content {
+            crate::db::MessageContent::Tool(result) if result.tool_use_id == "skill-call" => Some(result),
+            _ => None,
+        }).expect("initial skill result persisted");
+        assert!(!skill_result.is_error);
+        assert_eq!(skill_result.content(), format!("Base directory for this skill: {}\n\noriginal child body example", skill.parent().unwrap().display()));
+        assert!(!skill_result.content().contains("trusted_builtin_skill"));
+        let requests = capture.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].system[0].text.contains("original child metadata"));
+        assert!(!requests[0].system[0].text.contains("parent metadata"));
+        assert!(requests[0].tool_availability.is_callable("skill"));
+        assert!(!requests[1].tool_availability.is_callable("skill"));
+        assert!(!requests[1].system[0].text.contains("<available_skills>"));
+        for request in &requests {
+            for denied in [
+                "external_skill",
+                "query_database",
+                "spawn_agents",
+                "ask_user_question",
+            ] {
+                assert!(!request.tool_availability.is_callable(denied), "{denied}");
+            }
+        }
+        assert_eq!(
+            requests[0].tool_availability.is_callable("patch"),
+            mode == SubAgentMode::Work
+        );
+        assert!(requests[1].messages.iter().flat_map(|message| &message.content).any(|block|
+            matches!(block, ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
+                if tool_use_id == "skill-call" && content == skill_result.content() && !content.contains("trusted_builtin_skill"))));
+        std::fs::write(
+            &skill,
+            "---\nname: journey-fixture\ndescription: changed child metadata\n---\nchanged child body $ARGUMENTS",
+        )
+        .unwrap();
+        let response = crate::api::handlers::create_router(app.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/conversations/{child_id}/system-prompt"))
+                    .header("authorization", format!("Bearer {PASSWORD}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let preview = body["system_prompt"].as_str().unwrap();
+        assert!(preview.contains("<available_skills>"));
+        assert!(preview.contains("changed child metadata"));
+        assert!(!preview.contains("original child metadata"));
+        assert!(!preview.contains("parent metadata"));
+        capture.release_grace.notify_one();
+        let terminal = phoenix_time::timer::timeout(Duration::from_secs(30), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &terminal,
+            Event::SubAgentResult {
+                outcome: SubAgentOutcome::BudgetExhausted { report: Some(report) },
+                agent_id,
+            } if agent_id == &child_id && report == "paused"
+        ));
+        caller.process_event(terminal).await.unwrap();
+        let parent_messages = manager.db().get_messages(&parent.id).await.unwrap();
+        let answer_id = phoenix_core::domain::tool_result_identity::tool_result_message_id(
+            "ordinary-spawn-assistant", "ordinary-spawn",
+        );
+        assert!(parent_messages.iter().any(|message| message.message_id == answer_id
+            && matches!(&message.content, crate::db::MessageContent::Tool(result) if result.content().contains("paused"))));
+        assert!(manager
+            .db()
+            .sub_agent_terminal_is_accepted(&child_id)
+            .await
+            .unwrap());
+
+        assert!(manager.db().is_sub_agent_continuation_parent(&parent.id, &child_id).await.unwrap(), "mode {mode:?}");
+        let input = ContinueSubagentInput {
+            child_id: child_id.clone(),
+            after_run_id: child_id.clone(),
+            additional_turns: 4,
+            instruction: Some("Continue".into()),
+        };
+        let followup = ToolCall::new("follow-up", ToolInput::ContinueSubagent(input.clone()));
+        let (mut caller, mut followup_rx, mut outcomes) = research_inspection_parent(
+            &manager,
+            &parent.id,
+            &followup,
+            "ordinary-followup-assistant",
+            phoenix_agents::AgentConfig::default(),
+        )
+        .await;
+        let mut context = ConvContext::new(
+            &parent.id,
+            root.path().into(),
+            "claude-sonnet-5-5",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
+        context.resource_scope = ResourceScopeKey::Work(scope.clone());
+        context.resource_authority = authority;
+        context.mode_context = Some(crate::runtime::conv_mode_to_context(&parent_mode));
+        caller.context = context.clone();
+        assert!(caller
+            .enqueue_sub_agent_admission(
+                &followup,
+                &context,
+                "ordinary-followup-assistant",
+                crate::runtime::SubAgentAdmissionKind::Continue(input),
+                vec![],
+                false
+            )
+            .unwrap()
+            .is_none());
+        let request = followup_rx.try_recv().unwrap();
+        let run_id = request.invocation.batch_id.clone();
+        tasks.spawn({
+            let manager = Arc::clone(&manager);
+            async move { manager.handle_spawn_request(request).await }
+        });
+        let observed = phoenix_time::timer::timeout(Duration::from_secs(30), caller.observe_native_spawn())
+            .await.expect("continuation admission receipt");
+        let admitted = caller
+            .native_spawn_observed(observed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(admitted, Event::SpawnAgentsComplete { .. }), "continuation rejected: {admitted:?}");
+        caller.process_event(admitted).await.unwrap();
+        phoenix_time::timer::timeout(Duration::from_secs(30), tasks.join_next()).await.expect("continuation activation").unwrap().unwrap();
+        let terminal = phoenix_time::timer::timeout(Duration::from_secs(30), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&terminal, Event::SubAgentResult { agent_id, outcome: SubAgentOutcome::Success { result } } if agent_id == &run_id && result == "verified")
+        );
+        caller.process_event(terminal).await.unwrap();
+        assert!(manager
+            .db()
+            .sub_agent_terminal_is_accepted(&run_id)
+            .await
+            .unwrap());
+        let parent_messages = manager.db().get_messages(&parent.id).await.unwrap();
+        let answer_id = phoenix_core::domain::tool_result_identity::tool_result_message_id(
+            "ordinary-followup-assistant", "follow-up",
+        );
+        assert!(parent_messages.iter().any(|message| message.message_id == answer_id
+            && matches!(&message.content, crate::db::MessageContent::Tool(result) if result.content().contains("verified"))));
+        let saved = manager.db().get_messages(&child_id).await.unwrap();
+        let continued_skill = saved.iter().find_map(|message| match &message.content {
+            crate::db::MessageContent::Tool(result) if result.tool_use_id == "continued-skill-call" => Some(result),
+            _ => None,
+        }).expect("continued skill result persisted");
+        assert!(!continued_skill.is_error);
+        assert_eq!(continued_skill.content(), format!("Base directory for this skill: {}\n\nchanged child body again", skill.parent().unwrap().display()));
+        let patch_result = saved.iter().find_map(|message| match &message.content {
+            crate::db::MessageContent::Tool(result) if result.tool_use_id == "patch-call" => Some(result),
+            _ => None,
+        }).expect("patch result persisted");
+        assert_eq!(patch_result.is_error, mode == SubAgentMode::Explore);
+        if mode == SubAgentMode::Work {
+            assert_eq!(std::fs::read_to_string(child_dir.join("journey-effect.txt")).unwrap(), "work effect");
+        } else {
+            assert!(patch_result.content().contains("EUNAVAIL"), "{}", patch_result.content());
+            assert!(!child_dir.join("journey-effect.txt").exists());
+        }
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2].telemetry.as_ref().unwrap().conversation_id,
+            child_id
+        );
+        assert!(requests[2].system[0].text.contains("changed child metadata"));
+        assert!(!requests[2].system[0].text.contains("parent metadata"));
+        assert!(requests[2].tool_availability.is_callable("skill"));
+        assert_eq!(
+            requests[2].tool_availability.is_callable("patch"),
+            mode == SubAgentMode::Work
+        );
+        assert!(requests[2].messages.iter().flat_map(|message| &message.content).any(|block|
+            matches!(block, ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
+                if tool_use_id == "skill-call" && content.contains("original child body example"))));
+        assert!(requests[3].messages.iter().flat_map(|message| &message.content).any(|block|
+            matches!(block, ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
+                if tool_use_id == "continued-skill-call" && content == continued_skill.content() && !content.contains("trusted_builtin_skill"))));
+        drop(requests);
+        }).await.expect("ordinary skill journey timed out");
+        }).catch_unwind().await;
+        capture.release_grace.notify_one();
+        let child_handle = if let Some(child_id) = spawned_child {
+            phoenix_time::timer::timeout(Duration::from_secs(30), manager.try_get_handle(&child_id))
+                .await
+        } else {
+            Ok(None)
+        };
+        manager.begin_process_shutdown();
+        let drained =
+            phoenix_time::timer::timeout(Duration::from_secs(30), manager.drain_process_shutdown())
+                .await;
+        let stopped = if let Ok(Some(handle)) = &child_handle {
+            phoenix_time::timer::timeout(Duration::from_secs(30), handle.event_tx.closed()).await
+        } else {
+            Ok(())
+        };
+        if let Err(panic) = result {
+            if child_handle.is_err() || drained.is_err() || stopped.is_err() {
+                eprintln!("cleanup did not finish after journey failure");
+            }
+            std::panic::resume_unwind(panic);
+        }
+        child_handle.expect("lookup child for cleanup");
+        drained.expect("drain runtime on shutdown");
+        stopped.expect("child runtime stopped");
+    }
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn admitted_named_research_prompt_survives_ember_rotation_and_child_continuation() {

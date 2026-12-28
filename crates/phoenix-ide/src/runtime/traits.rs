@@ -865,6 +865,10 @@ use crate::tools::ToolContext;
 /// Executor for tools
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
+    fn has_conversation_skill(&self) -> bool {
+        false
+    }
+
     fn permits_self_goal_tools(&self) -> bool {
         true
     }
@@ -1851,6 +1855,10 @@ impl<T: LlmClient + ?Sized> LlmClient for Arc<T> {
 
 #[async_trait]
 impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
+    fn has_conversation_skill(&self) -> bool {
+        (**self).has_conversation_skill()
+    }
+
     fn permits_self_goal_tools(&self) -> bool {
         (**self).permits_self_goal_tools()
     }
@@ -3953,6 +3961,13 @@ impl ToolRegistryExecutor {
 
 #[async_trait]
 impl ToolExecutor for ToolRegistryExecutor {
+    fn has_conversation_skill(&self) -> bool {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(executor) => executor.has_conversation_skill(),
+            _ => false,
+        }
+    }
+
     fn permits_self_goal_tools(&self) -> bool {
         #[cfg(all(test, unix))]
         if matches!(&self.policy, ToolExecutionPolicy::PrivateProject(_)) {
@@ -4200,6 +4215,13 @@ impl RegistryToolExecutor {
 
 #[async_trait]
 impl ToolExecutor for RegistryToolExecutor {
+    fn has_conversation_skill(&self) -> bool {
+        self.registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_conversation_skill()
+    }
+
     fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
         let registered = self
             .registry
