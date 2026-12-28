@@ -88,6 +88,13 @@ function renderClassifiedAnchor(
       );
     }
 
+    case 'footnote_anchor':
+      return (
+        <a {...rest} className={[rest.className, INLINE_LINK_CLASS].filter(Boolean).join(' ')} href={classified.hash}>
+          {children}
+        </a>
+      );
+
     case 'viewer_heading': {
       const className = [rest.className, INLINE_LINK_CLASS].filter(Boolean).join(' ');
       return (

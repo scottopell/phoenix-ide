@@ -2179,8 +2179,10 @@ describe('conversation markdown links', () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByRole('link', { name: 'section' })).toHaveAttribute('href', '#details');
-    expect(screen.getByRole('link', { name: 'settings' })).toHaveAttribute('href', 'settings/profile');
+    expect(screen.queryByRole('link', { name: 'section' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'settings' })).not.toBeInTheDocument();
+    expect(screen.getByText('section')).toHaveAttribute('data-unsupported-link', 'true');
+    expect(screen.getByText('settings')).toHaveAttribute('data-unsupported-link', 'true');
     expect(screen.queryByRole('button', { name: /section|settings/ })).not.toBeInTheDocument();
   });
   it('keeps finalized app-local conversation citations in the current browsing context', () => {
