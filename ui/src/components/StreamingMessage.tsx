@@ -12,22 +12,32 @@ import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './convers
 import { ConversationMarkdownTable } from './conversationMarkdownTable';
 import { inlineCodeTokenKind } from './conversationMarkdownTableSemantics';
 import { CONVERSATION_MARKDOWN_URL_TRANSFORM, resolveConversationMarkdownImageSrc } from './conversationMarkdownImages';
+import { linkifyText } from '../utils/linkify';
 import { MermaidDiagram } from './MermaidDiagram';
 import { formatMessageTime } from './MessageComponents';
 import { AssistantMessageChrome, AssistantMessageMetadata } from './AssistantMessageChrome';
 
 type StreamingMarkdownComponentsContext = {
   rootDir?: string | undefined;
-  onFileClick?: ((filePath: string) => void) | undefined;
+  onFileClick?: ((filePath: string, line?: number, endLine?: number) => void) | undefined;
 };
 
 function createStreamingMarkdownComponents({ rootDir, onFileClick }: StreamingMarkdownComponentsContext) {
+  const filePathCopyContext = rootDir ? { rootDir } : undefined;
+  const processChildren = (nodes: React.ReactNode): React.ReactNode[] =>
+    React.Children.toArray(nodes).flatMap((child) =>
+      typeof child === 'string'
+        ? linkifyText(child, onFileClick, filePathCopyContext)
+        : child,
+    );
   return {
+    p: ({ children }: { children?: React.ReactNode }) => <p>{processChildren(children)}</p>,
+    li: ({ children }: { children?: React.ReactNode }) => <li>{processChildren(children)}</li>,
     a: (props: React.ComponentPropsWithoutRef<'a'> & { node?: unknown }) => (
       <ConversationMarkdownAnchor
         {...props}
         onFileClick={onFileClick}
-        filePathCopyContext={rootDir ? { rootDir } : undefined}
+        filePathCopyContext={filePathCopyContext}
       />
     ),
     code: ({ children, node, ...props }: React.ComponentPropsWithoutRef<'code'> & ExtraProps) => {
@@ -36,6 +46,11 @@ function createStreamingMarkdownComponents({ rootDir, onFileClick }: StreamingMa
       if (typeof complete === 'boolean') return <StreamingCode content={String(children).replace(/\n$/, '')} lang={String(node?.properties['data-streaming-lang'] ?? '')} complete={complete} />;
       if (language?.toLowerCase() === 'mermaid') return <MemoMermaid code={String(children)} />;
       if (language) return <DisclosureCode language={language}>{String(children)}</DisclosureCode>;
+      const text = String(children);
+      const linkified = linkifyText(text, onFileClick, filePathCopyContext);
+      if (linkified !== text && onFileClick) {
+        return <>{linkified}</>;
+      }
       return <code {...props} data-token-kind={inlineCodeTokenKind(children)}>{children}</code>;
     },
     pre: ({ children, node, ...props }) => {
@@ -79,7 +94,7 @@ export function StreamingMessage({
   requestId: string;
   isFirstInTurn: boolean;
   rootDir?: string | undefined;
-  onOpenFile?: ((filePath: string) => void) | undefined;
+  onOpenFile?: ((filePath: string, line?: number, endLine?: number) => void) | undefined;
 }) {
   const buffer = useStreamingBuffer(slug);
   return <StreamingMessageView buffer={buffer?.requestId === requestId ? buffer : null} isFirstInTurn={isFirstInTurn} rootDir={rootDir} onOpenFile={onOpenFile} />;
@@ -92,7 +107,7 @@ interface StreamingMessageViewProps {
   // (shifting content down) on finalize. Defaults true for tests/standalone use.
   isFirstInTurn?: boolean;
   rootDir?: string | undefined;
-  onOpenFile?: ((filePath: string) => void) | undefined;
+  onOpenFile?: ((filePath: string, line?: number, endLine?: number) => void) | undefined;
 }
 
 /**
@@ -141,7 +156,7 @@ export function StreamingBlocks({
 }: {
   text: string;
   rootDir?: string | undefined;
-  onOpenFile?: ((filePath: string) => void) | undefined;
+  onOpenFile?: ((filePath: string, line?: number, endLine?: number) => void) | undefined;
 }) {
   const { theme } = useTheme();
   const syntaxStyle = theme === 'light' ? oneLight : oneDark;

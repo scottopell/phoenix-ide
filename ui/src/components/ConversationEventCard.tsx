@@ -4,6 +4,7 @@ import type { EventPresentation } from '../generated/EventPresentation';
 import type { ConversationHighlight } from './MessageComponents';
 import { CopyButton } from './CopyButton';
 import { coordinatorConversationLinkState } from './conversationReturnOrigin';
+import { safeNavigation } from './coordinatorToolSummary';
 import './ConversationEventCard.css';
 
 // eslint-disable-next-line react-refresh/only-export-components
@@ -88,8 +89,9 @@ export function ConversationEventCard({ presentation, eventId, originalText, act
   const fragments = eventCardFragments(presentation, eventId);
   const available = presentation?.status === 'available' ? presentation : null;
   const href = available ? `/c/${encodeURIComponent(available.product_conversation_id)}` : null;
-  const remoteHref = presentation?.status === 'federated_fact' && presentation.navigation.status === 'available'
-    ? presentation.navigation.stable_url : null;
+  const remoteNav = presentation?.status === 'federated_fact' && presentation.navigation.status === 'available'
+    ? safeNavigation(presentation.navigation.stable_url, false) : null;
+  const remoteHref = remoteNav?.kind === 'external' ? remoteNav.href : null;
   const timeUs = available?.occurred_at_us ?? (presentation?.status === 'federated_fact' ? presentation.occurred_at_us
     : presentation?.status === 'federated_gap' ? presentation.failed_at_us : null);
   useLayoutEffect(() => {
@@ -108,7 +110,7 @@ export function ConversationEventCard({ presentation, eventId, originalText, act
     <section className="conversation-event-card" aria-label="Conversation event">
       <div className="conversation-event-summary">
         {href ? <RouterLink className="conversation-event-title" to={href} state={coordinatorConversationLinkState(`${location.pathname}${location.search}${location.hash}`, href)}>{fragment('event-title', fragments.title)}</RouterLink>
-          : remoteHref ? <a className="conversation-event-title" href={remoteHref}>{fragment('event-title', fragments.title)}</a>
+          : remoteHref ? <a className="conversation-event-title" href={remoteHref} target="_blank" rel="noopener noreferrer">{fragment('event-title', fragments.title)}</a>
             : fragment('event-title', fragments.title)}
         <span className={(available && (available.outcome.kind === 'failed' || available.outcome.kind === 'cleanup_failed')) || presentation?.status === 'federated_gap' || (presentation?.status === 'federated_fact' && presentation.outcome === 'failed') ? 'conversation-event-outcome failure' : 'conversation-event-outcome'}>{fragment('event-outcome', fragments.outcome)}</span>
         {timeUs !== null && <time dateTime={new Date(timeUs / 1000).toISOString()} aria-label={fragments.time}>{fragment('event-time', fragments.time)}</time>}

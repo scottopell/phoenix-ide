@@ -19,11 +19,19 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { ConfirmDialog } from './ConfirmDialog';
 import { useRegisterFocusScope } from '../hooks/useFocusScope';
 import { formatShortcut } from '../utils';
 import type { QuestionPanelActions } from './questionPanelActions';
+import {
+  CONVERSATION_MARKDOWN_COMPONENTS,
+  CONVERSATION_MARKDOWN_URL_TRANSFORM,
+  remarkConversationTranscriptLinks,
+} from './conversationMarkdownImages';
 import './QuestionPanel.css';
+
+const QUESTION_REMARK_PLUGINS = [remarkGfm, remarkConversationTranscriptLinks];
 
 export interface QuestionPanelProps {
   questions: UserQuestion[];
@@ -933,7 +941,13 @@ function QuestionItem({
     <div className="question-item" aria-readonly={readOnly}>
       <span className="question-header">{q.header}</span>
       <div className="question-text">
-        <ReactMarkdown>{q.question}</ReactMarkdown>
+        <ReactMarkdown
+          remarkPlugins={QUESTION_REMARK_PLUGINS}
+          components={CONVERSATION_MARKDOWN_COMPONENTS}
+          urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+        >
+          {q.question}
+        </ReactMarkdown>
       </div>
 
       {isPreviewMode ? (

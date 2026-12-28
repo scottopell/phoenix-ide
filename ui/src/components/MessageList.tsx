@@ -192,7 +192,7 @@ interface MessageListProps {
   convState: ConversationState;
   onRetry: (localId: string) => void;
   onCancelSteering?: ((localId: string) => void) | undefined;
-  onOpenFile: ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number) => void) | undefined;
+  onOpenFile: ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number, focusEndLine?: number) => void) | undefined;
   systemPrompt?: string | undefined;
   conversationId?: string | undefined;
   slug?: string | undefined;
@@ -268,7 +268,7 @@ function SkillFileChips({
   );
 }
 
-type OnOpenFile = ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number) => void) | undefined;
+type OnOpenFile = ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number, focusEndLine?: number) => void) | undefined;
 
 function LiveAgentTurn({ slug, message, ...props }: Omit<React.ComponentProps<typeof AgentMessage>, 'liveBashProgress' | 'message'> & { slug: string | null; message: Message }) {
   const toolUseIds = useMemo(
@@ -455,7 +455,9 @@ function renderTailUnit(
             requestId={unit.key}
             isFirstInTurn={unit.isFirstInTurn}
             rootDir={filePathRootDir}
-            onOpenFile={onOpenFile ? (filePath) => onOpenFile(filePath, new Set(), 0) : undefined}
+            onOpenFile={onOpenFile
+              ? (filePath, line, endLine) => onOpenFile(filePath, new Set(), line ?? 0, endLine)
+              : undefined}
           />
         </RenderProfiler>
       );

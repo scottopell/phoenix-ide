@@ -19,6 +19,8 @@ import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { SyntaxHighlighter, oneDark } from '../utils/syntaxHighlighter';
 import { MermaidDiagram } from './MermaidDiagram';
+import { ConversationMarkdownAnchor } from './conversationMarkdown';
+import { CONVERSATION_MARKDOWN_URL_TRANSFORM, remarkConversationTranscriptLinks } from './conversationMarkdownImages';
 import './TaskApprovalReader.css';
 import { generateUUID } from '../utils/uuid';
 import type { TaskApprovalHandoff } from '../api';
@@ -638,7 +640,8 @@ export function TaskApprovalReader({
 
     return (
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkConversationTranscriptLinks]}
+        urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
         components={
           {
             p: annotatable('p', 'paragraph'),
@@ -652,6 +655,7 @@ export function TaskApprovalReader({
             th: annotatable('th', 'tableCell'),
             li: annotatable('li'),
             blockquote: annotatable('blockquote', undefined, false),
+            a: ConversationMarkdownAnchor,
             code: ({
               className,
               children,

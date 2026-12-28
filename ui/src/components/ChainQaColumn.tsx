@@ -4,8 +4,13 @@ import remarkGfm from 'remark-gfm';
 import type { ChainView, ChainQaRow } from '../api';
 import type { InflightQa } from '../chain';
 import { formatShortDateTime } from '../utils';
+import {
+  CONVERSATION_MARKDOWN_COMPONENTS,
+  CONVERSATION_MARKDOWN_URL_TRANSFORM,
+  remarkConversationTranscriptLinks,
+} from './conversationMarkdownImages';
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkConversationTranscriptLinks];
 
 interface ChainQaColumnProps {
   chain: ChainView;
@@ -244,7 +249,11 @@ const InflightPairCard = memo(function InflightPairCard({ inflightEntry, onReask
             <div className="chain-qa-answer chain-qa-answer--failed">
               {inflightEntry.answer.length > 0 && (
                 <div className="chain-qa-partial chain-qa-markdown">
-                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
+                  <ReactMarkdown
+                    remarkPlugins={REMARK_PLUGINS}
+                    components={CONVERSATION_MARKDOWN_COMPONENTS}
+                    urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+                  >
                     {inflightEntry.answer}
                   </ReactMarkdown>
                 </div>
@@ -277,7 +286,11 @@ const InflightPairCard = memo(function InflightPairCard({ inflightEntry, onReask
               className="chain-qa-answer chain-qa-answer--streaming chain-qa-markdown"
               aria-live="polite"
             >
-              <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
+              <ReactMarkdown
+                remarkPlugins={REMARK_PLUGINS}
+                components={CONVERSATION_MARKDOWN_COMPONENTS}
+                urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+              >
                 {inflightEntry.answer}
               </ReactMarkdown>
               <span className="chain-qa-cursor" aria-hidden="true">
@@ -323,7 +336,11 @@ function renderPersistedAnswer(
   if (row.status === 'completed') {
     return (
       <div className="chain-qa-answer chain-qa-markdown">
-        <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          components={CONVERSATION_MARKDOWN_COMPONENTS}
+          urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+        >
           {row.answer ?? ''}
         </ReactMarkdown>
       </div>
@@ -344,7 +361,11 @@ function renderPersistedAnswer(
       <div className="chain-qa-answer chain-qa-answer--failed">
         {row.answer && row.answer.length > 0 ? (
           <div className="chain-qa-partial chain-qa-markdown">
-            <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
+            <ReactMarkdown
+              remarkPlugins={REMARK_PLUGINS}
+              components={CONVERSATION_MARKDOWN_COMPONENTS}
+              urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+            >
               {row.answer}
             </ReactMarkdown>
           </div>

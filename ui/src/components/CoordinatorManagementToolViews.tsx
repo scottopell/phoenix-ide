@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { CopyButton } from './CopyButton';
 import { safePrefix } from '../utils/textBounds';
+import { coordinatorConversationLinkState } from './conversationReturnOrigin';
 import './CoordinatorManagementToolViews.css';
 import {
   clip,
@@ -43,6 +44,18 @@ function canonicalTargetLink(target: string | undefined, conversationId: string 
   return transcript ? `/c/${encodeURIComponent(transcript)}?source_transcript=${encodeURIComponent(transcript)}` : null;
 }
 
+function CoordinatorConversationLink({ to, children }: { to: string; children: ReactNode }) {
+  const location = useLocation();
+  return (
+    <Link
+      to={to}
+      state={coordinatorConversationLinkState(`${location.pathname}${location.search}${location.hash}`, to)}
+    >
+      {children}
+    </Link>
+  );
+}
+
 export function SendConversationMessageView({ response }: { response: SendConversationOutcome }) {
   const link = canonicalTargetLink(response.target, response.conversation_id);
   const label = response.outcome === 'queued_as_steering'
@@ -55,9 +68,9 @@ export function SendConversationMessageView({ response }: { response: SendConver
       <div className="coordinator-result-heading"><strong>{label}</strong></div>
       <div className="coordinator-result-row">
         <span>Recipient</span>
-        {link ? <Link to={link}>{response.display_name ?? 'Open conversation'}</Link> : <code>{response.target ?? 'Unresolved'}</code>}
+        {link ? <CoordinatorConversationLink to={link}>{response.display_name ?? 'Open conversation'}</CoordinatorConversationLink> : <code>{response.target ?? 'Unresolved'}</code>}
       </div>
-      {response.conversation_id && <div className="coordinator-result-row"><span>Transcript</span><Link to={`/c/${encodeURIComponent(response.conversation_id)}?source_transcript=${encodeURIComponent(response.conversation_id)}`}>{response.outcome === 'rejected' ? 'Open target transcript' : 'Open receiving transcript'}</Link></div>}
+      {response.conversation_id && <div className="coordinator-result-row"><span>Transcript</span><CoordinatorConversationLink to={`/c/${encodeURIComponent(response.conversation_id)}?source_transcript=${encodeURIComponent(response.conversation_id)}`}>{response.outcome === 'rejected' ? 'Open target transcript' : 'Open receiving transcript'}</CoordinatorConversationLink></div>}
       <details><summary>IDs</summary><code>{response.target ?? 'Unresolved'}</code>{response.conversation_id && <code>{response.conversation_id}</code>}<code>{response.message_id}</code>{response.reason_code && <code>{response.reason_code}</code>}</details>
       {response.outcome !== 'rejected' && <p className="coordinator-result-note">Accepted by Phoenix; recipient understanding or completion is not implied.</p>}
       {response.outcome === 'rejected' && <p className="coordinator-result-error">{response.message ?? response.reason_code ?? 'Message rejected'}</p>}
@@ -68,8 +81,8 @@ export function SendConversationMessageView({ response }: { response: SendConver
 function WatchLink({ watch }: { watch: WatchSnapshot }) {
   return (
     <li className="coordinator-watch-row">
-      <Link to={`/c/${encodeURIComponent(watch.product_conversation_id)}`}>{watch.display_name ?? 'Open conversation'}</Link>
-      <Link to={`/c/${encodeURIComponent(watch.current_transcript_id)}?source_transcript=${encodeURIComponent(watch.current_transcript_id)}`}>current transcript</Link>
+      <CoordinatorConversationLink to={`/c/${encodeURIComponent(watch.product_conversation_id)}`}>{watch.display_name ?? 'Open conversation'}</CoordinatorConversationLink>
+      <CoordinatorConversationLink to={`/c/${encodeURIComponent(watch.current_transcript_id)}?source_transcript=${encodeURIComponent(watch.current_transcript_id)}`}>current transcript</CoordinatorConversationLink>
       <span>{watch.current_state?.type ?? 'active'}</span>
       {watch.project_path && <code>{watch.project_path}</code>}
       <details><summary>IDs</summary><code>{watch.product_conversation_id}</code><code>{watch.current_transcript_id}</code></details>
@@ -81,7 +94,7 @@ export function UnwatchResultView({ response }: { response: UnwatchOutcome }) {
   return (
     <div className="coordinator-result-card">
       <strong>{response.ended ? 'Watch ended' : 'Watch not found'}</strong>
-      <Link to={`/c/${encodeURIComponent(response.product_conversation_id)}`}>@conv:{response.product_conversation_id}</Link>
+      <CoordinatorConversationLink to={`/c/${encodeURIComponent(response.product_conversation_id)}`}>@conv:{response.product_conversation_id}</CoordinatorConversationLink>
     </div>
   );
 }
@@ -149,7 +162,7 @@ function PeerNavigation({ nav, children }: { nav: RemoteNavigation | null; child
 
 function LocalConversationLink({ id, label }: { id: string; label: string }) {
   const target = safeNavigation(`/c/${encodeURIComponent(id)}`, true);
-  return target?.kind === 'internal' ? <Link to={target.to}>{label}</Link> : <code>{id}</code>;
+  return target?.kind === 'internal' ? <CoordinatorConversationLink to={target.to}>{label}</CoordinatorConversationLink> : <code>{id}</code>;
 }
 
 // ---------------------------------------------------------------------------

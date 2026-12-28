@@ -392,7 +392,7 @@ function InputSender({ origin }: { origin: InputOrigin | undefined }) {
   }
   return (
     <span className="message-sender">
-      From conversation ID {origin.product_conversation_id} · <ConversationMarkdownAnchor href={`/c/${origin.transcript_id}${origin.source_call ? `?source_transcript=${encodeURIComponent(origin.transcript_id)}&source_tool=${encodeURIComponent(origin.source_call.tool_use_id)}#message-${encodeURIComponent(origin.source_call.message_id)}` : `?source_transcript=${encodeURIComponent(origin.transcript_id)}`}`} title={origin.source_call ? "Open originating send call" : "Original send call unavailable (not recorded)"}>{origin.source_call ? `transcript ID ${origin.transcript_id} · source call` : `transcript ID ${origin.transcript_id} · source call unavailable`}</ConversationMarkdownAnchor>
+      From conversation ID {origin.product_conversation_id} · <ConversationMarkdownAnchor href={`/c/${encodeURIComponent(origin.transcript_id)}${origin.source_call ? `?source_transcript=${encodeURIComponent(origin.transcript_id)}&source_tool=${encodeURIComponent(origin.source_call.tool_use_id)}#message-${encodeURIComponent(origin.source_call.message_id)}` : `?source_transcript=${encodeURIComponent(origin.transcript_id)}`}`} title={origin.source_call ? "Open originating send call" : "Original send call unavailable (not recorded)"}>{origin.source_call ? `transcript ID ${origin.transcript_id} · source call` : `transcript ID ${origin.transcript_id} · source call unavailable`}</ConversationMarkdownAnchor>
     </span>
   );
 }
@@ -1278,7 +1278,13 @@ function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFi
     // One handler shared by every code/paragraph/list node, instead of a fresh
     // closure (and Set) allocated per node on every render.
     const fileClickHandler = onOpenFile
-      ? (filePath: string) => onOpenFile(filePath, EMPTY_LINE_SET, 0)
+      ? (filePath: string, line?: number, endLine?: number) => {
+          if (line !== undefined && line > 0) {
+            onOpenFile(filePath, EMPTY_LINE_SET, line, endLine);
+          } else {
+            onOpenFile(filePath, EMPTY_LINE_SET, 0);
+          }
+        }
       : undefined;
     const processChildren = (nodes: React.ReactNode): React.ReactNode[] => {
       return React.Children.toArray(nodes).flatMap((child) => {
@@ -3571,7 +3577,7 @@ export async function navigateToSubAgent(
 ): Promise<'ok' | 'missing'> {
   const cached = await cacheDB.getConversation(agentId);
   if (cached?.slug) {
-    navigate(`/c/${cached.slug}`);
+    navigate(`/c/${encodeURIComponent(cached.slug)}`);
     return 'ok';
   }
   // Cache miss: ask the server. `getConversationSlug` returns null only for
@@ -3579,7 +3585,7 @@ export async function navigateToSubAgent(
   // button. Transient failures throw and leave the button in place.
   const slug = await api.getConversationSlug(agentId);
   if (slug) {
-    navigate(`/c/${slug}`);
+    navigate(`/c/${encodeURIComponent(slug)}`);
     return 'ok';
   }
   return 'missing';
