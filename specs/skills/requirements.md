@@ -159,8 +159,9 @@ AND SHALL treat a live deferred native skill tool as discoverable
 AND SHALL omit the catalog from a sub-agent's terminal-only grace request
 
 WHEN an owner inspects an ordinary system prompt
-THE SYSTEM SHALL provide a fresh preview based on the ordinary full tool surface and current files, without starting a runtime
-AND SHALL NOT present the preview as the active request's grace or turn snapshot
+THE SYSTEM SHALL provide a fresh preview based on current files and the full native registry for the conversation's authority, without starting a runtime
+AND SHALL NOT present the preview as the active request's grace or turn snapshot.
+The preview MAY omit live-only instructions, including shared-worktree precautions and approved Explore directions, and MAY differ from a live turn or terminal grace request.
 
 THE SYSTEM SHALL reserve argument hints for UI autocomplete
 

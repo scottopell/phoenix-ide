@@ -1160,33 +1160,7 @@ describe('MessageList', () => {
     expect(container.querySelector('[data-render-unit-key="msg-1"] .message')).not.toHaveClass('jump-highlight');
   });
 
-  it('shows a pending prompt header even without a prompt or messages', () => {
-    const onExpand = vi.fn();
-    render(withConvContext(
-      <MessageList
-        streamingRequestId={null}
-        messages={[]}
-        pendingMessages={[]}
-        convState={idleState}
-        onRetry={vi.fn()}
-        onOpenFile={undefined}
-        conversationId="conv-preview"
-        systemPromptLoading
-        onSystemPromptExpand={onExpand}
-        transcriptPositioning={{ kind: 'idle', view: { conversationId: 'conv-preview', generation: 1, transcriptGeneration: 1 } }}
-      />,
-    ));
-
-    expect(screen.getByText('Loading system prompt preview…')).toHaveAttribute('role', 'status');
-    const toggle = screen.getByRole('button', { name: 'System prompt preview' });
-    expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    expect(onExpand).toHaveBeenCalledTimes(1);
-  });
-
-  it('labels the prompt as an inspection-time preview and refreshes on expansion only', () => {
-    const onExpand = vi.fn();
+  it('labels the captured prompt and expands or hides it with a button', () => {
     render(withConvContext(
       <MessageList
         streamingRequestId={null}
@@ -1197,7 +1171,6 @@ describe('MessageList', () => {
         onOpenFile={undefined}
         conversationId="conv-preview"
         systemPrompt="Preview contents"
-        onSystemPromptExpand={onExpand}
         transcriptPositioning={{ kind: 'idle', view: { conversationId: 'conv-preview', generation: 1, transcriptGeneration: 1 } }}
       />,
     ));
@@ -1207,15 +1180,14 @@ describe('MessageList', () => {
     expect(screen.queryByText('Preview contents')).not.toBeInTheDocument();
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByText("This is an inspection-time preview. Live requests may differ after files change or during a sub-agent's final, restricted turn.")).toBeInTheDocument();
+    expect(screen.getByText('Preview captured when this conversation was opened. Reload to refresh. Live requests may differ.')).toBeInTheDocument();
     expect(screen.getByText('Preview contents')).toBeInTheDocument();
-    expect(onExpand).toHaveBeenCalledTimes(1);
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByText('Preview contents')).not.toBeInTheDocument();
-    expect(onExpand).toHaveBeenCalledTimes(1);
     fireEvent.click(toggle);
-    expect(onExpand).toHaveBeenCalledTimes(2);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('Preview contents')).toBeInTheDocument();
   });
 
   // Toggling the system prompt must not change the VirtualTranscript header's

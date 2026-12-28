@@ -1733,9 +1733,6 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
           onOpenFile={currentLatestProjection?.onOpenFile}
           filePathRootDir={currentLatestProjection?.filePathRootDir}
           systemPrompt={currentLatestProjection?.systemPrompt}
-          systemPromptError={currentLatestProjection?.systemPromptError}
-          systemPromptLoading={currentLatestProjection?.systemPromptLoading}
-          onSystemPromptExpand={currentLatestProjection?.onSystemPromptExpand}
           enableMessageSidepanel
           enableMessageFullscreen
           reactionScopeKey={snapshot.product_conversation_id}

@@ -195,9 +195,6 @@ interface MessageListProps {
   onCancelSteering?: ((localId: string) => void) | undefined;
   onOpenFile: ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number) => void) | undefined;
   systemPrompt?: string | undefined;
-  systemPromptError?: boolean | undefined;
-  systemPromptLoading?: boolean | undefined;
-  onSystemPromptExpand?: (() => void) | undefined;
   conversationId?: string | undefined;
   slug?: string | undefined;
   filePathRootDir?: string | undefined;
@@ -513,9 +510,7 @@ function renderUnit(
 }
 
 interface SystemPromptHeaderProps {
-  systemPrompt: string | undefined;
-  error: boolean;
-  loading: boolean;
+  systemPrompt: string;
   expanded: boolean;
   onToggle: () => void;
   contentRef: React.RefObject<HTMLPreElement>;
@@ -524,8 +519,6 @@ interface SystemPromptHeaderProps {
 
 const SystemPromptHeader = memo(function SystemPromptHeader({
   systemPrompt,
-  error,
-  loading,
   expanded,
   onToggle,
   contentRef,
@@ -541,16 +534,9 @@ const SystemPromptHeader = memo(function SystemPromptHeader({
             {expanded ? ' hide' : ' show'}
           </span>
         </button>
-        {loading && <p className="system-prompt-note" role="status">{systemPrompt === undefined ? 'Loading system prompt preview…' : 'Refreshing system prompt preview; showing the last preview.'}</p>}
-        {error && (
-          <p className="system-prompt-note" role="alert">
-            <span>{systemPrompt === undefined ? 'Could not load system prompt preview.' : 'Could not refresh system prompt preview; showing the last preview.'}</span>{' '}
-            {expanded ? 'Hide and show to retry.' : 'Show to retry.'}
-          </p>
-        )}
-        {expanded && systemPrompt !== undefined && (
+        {expanded && (
           <>
-            <p className="system-prompt-note">This is an inspection-time preview. Live requests may differ after files change or during a sub-agent's final, restricted turn.</p>
+            <p className="system-prompt-note">Preview captured when this conversation was opened. Reload to refresh. Live requests may differ.</p>
             <pre ref={contentRef} className="system-prompt-content" data-fragment-id="system-prompt-text">
               {activeHighlight
                 ? renderHighlightedText(systemPrompt, activeHighlight.start, activeHighlight.end)
@@ -589,9 +575,6 @@ function MessageListImpl({
   onCancelSteering,
   onOpenFile,
   systemPrompt,
-  systemPromptError = false,
-  systemPromptLoading = false,
-  onSystemPromptExpand,
   conversationId,
   slug,
   filePathRootDir,
@@ -1932,9 +1915,8 @@ function MessageListImpl({
   }, [onVisibleRangeChange, requestEarlierHistory]);
 
   const toggleSystemPrompt = useCallback(() => {
-    if (!systemPromptExpanded) onSystemPromptExpand?.();
-    setSystemPromptExpanded(!systemPromptExpanded);
-  }, [onSystemPromptExpand, systemPromptExpanded]);
+    setSystemPromptExpanded((v) => !v);
+  }, []);
 
 
   const itemContent = useCallback(
@@ -2037,11 +2019,9 @@ function MessageListImpl({
             onPinnedChange={handlePinnedStateChange}
             onTotalExtentChange={handleTotalListHeightChanged}
             onRangeChange={handleRangeChanged}
-            header={systemPrompt !== undefined || systemPromptError || systemPromptLoading ? (
+            header={systemPrompt ? (
               <SystemPromptHeader
                 systemPrompt={systemPrompt}
-                error={systemPromptError}
-                loading={systemPromptLoading}
                 expanded={systemPromptExpanded}
                 onToggle={toggleSystemPrompt}
                 contentRef={systemPromptRef}

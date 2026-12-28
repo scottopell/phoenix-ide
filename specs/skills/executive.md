@@ -33,9 +33,13 @@ the Skill tool returns the same expanded content as an ordinary tool result.
 Additional turn-boundary requirements and their qualification are described below.
 
 The ordinary prompt inspector builds a fresh preview from current files and the
-ordinary full tool surface. It is not the active turn snapshot or grace request;
-a live grace request omits the catalog. Restricted qualification surfaces are
-tracked separately in task 41032.
+full native registry for the conversation's authority. It may omit live-only
+instructions, including shared-worktree precautions and approved Explore
+directions, and may differ from a live turn or grace request. A grace request
+omits the catalog.
+The UI fetches the preview when the conversation opens, not on expansion; reload
+to refresh it. Restricted qualification surfaces are tracked separately in task
+41032.
 
 ## Cross-Spec References
 

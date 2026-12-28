@@ -3202,8 +3202,7 @@ describe('ProductConversationPage', () => {
       }));
     renderPage();
     await waitForPageReady();
-    const refreshSystemPrompt = vi.fn();
-    emitLatestProjection({ conversation: {}, systemPromptLoading: true, onSystemPromptExpand: refreshSystemPrompt });
+    emitLatestProjection({ conversation: {} });
     fireEvent.click(screen.getByRole('button', { name: 'load older with anchor' }));
     await waitFor(() => expect(conversationNavStackSpy.mock.lastCall?.[0]?.['transcriptPositioning']).toEqual(expect.objectContaining({
       kind: 'positioning',
@@ -3216,12 +3215,7 @@ describe('ProductConversationPage', () => {
     })));
     expect(conversationNavStackSpy.mock.lastCall?.[0]?.['filePathRootDir']).toBe('/tmp/latest-root');
     expect(conversationNavStackSpy.mock.lastCall?.[0]?.['systemPrompt']).toBe('Preserve this system prompt');
-    expect(conversationNavStackSpy.mock.lastCall?.[0]?.['systemPromptLoading']).toBe(true);
-    expect(conversationNavStackSpy.mock.lastCall?.[0]?.['onSystemPromptExpand']).toBe(refreshSystemPrompt);
     expect(conversationNavStackSpy.mock.lastCall?.[0]?.['workScopeKey']).toBeUndefined();
-    emitLatestProjection({ conversation: {}, systemPromptError: true, systemPromptLoading: false, onSystemPromptExpand: refreshSystemPrompt });
-    await waitFor(() => expect(conversationNavStackSpy.mock.lastCall?.[0]?.['systemPromptError']).toBe(true));
-    expect(conversationNavStackSpy.mock.lastCall?.[0]?.['systemPromptLoading']).toBe(false);
   });
 
   it('keeps Recall collapsed with no Q&A load, subscription, timers, or autofocus side effects', async () => {

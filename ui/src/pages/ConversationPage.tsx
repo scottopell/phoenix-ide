@@ -177,9 +177,6 @@ export interface EmbeddedConversationProjection {
   canAnnotate: boolean;
   filePathRootDir: string;
   systemPrompt?: string | undefined;
-  systemPromptError?: boolean | undefined;
-  systemPromptLoading?: boolean | undefined;
-  onSystemPromptExpand?: (() => void) | undefined;
   modelContextWindow?: number | undefined;
   continuationThreshold?: number | undefined;
 }
@@ -1230,69 +1227,20 @@ function ConversationPageContent({
     });
   }, [historyExpansion.pendingCommand]);
 
-  const systemPromptRequestRef = useRef(0);
-  const systemPromptActiveRef = useRef<{ controller: AbortController; timeout: ReturnType<typeof setTimeout> } | null>(null);
-  const systemPromptOwnerRef = useRef<{ conversationId: string | undefined; dispatch: typeof dispatch } | null>(null);
-  const cancelSystemPromptRequest = useCallback(() => {
-    systemPromptRequestRef.current++;
-    const active = systemPromptActiveRef.current;
-    systemPromptActiveRef.current = null;
-    if (active) {
-      clearTimeout(active.timeout);
-      active.controller.abort();
-    }
-  }, []);
-  useLayoutEffect(() => {
-    const ownerRef = systemPromptOwnerRef;
-    ownerRef.current = { conversationId, dispatch };
-    return () => {
-      ownerRef.current = null;
-      cancelSystemPromptRequest();
-    };
-  }, [conversationId, dispatch, cancelSystemPromptRequest]);
-  const [systemPromptState, setSystemPromptState] = useState<{
-    conversationId: string; status: 'loading' | 'loaded' | 'error';
-  } | null>(null);
-  const refreshSystemPrompt = useCallback(() => {
-    const owner = systemPromptOwnerRef.current;
-    if (!conversationId || owner?.conversationId !== conversationId || owner.dispatch !== dispatch) return;
-    cancelSystemPromptRequest();
-    const request = ++systemPromptRequestRef.current;
-    const controller = new AbortController();
-    const finish = () => {
-      if (request !== systemPromptRequestRef.current || systemPromptOwnerRef.current !== owner) return false;
-      const active = systemPromptActiveRef.current;
-      if (!active || active.controller !== controller) return false;
-      clearTimeout(active.timeout);
-      systemPromptActiveRef.current = null;
-      return true;
-    };
-    const timeout = setTimeout(() => {
-      if (!finish()) return;
-      systemPromptRequestRef.current++;
-      controller.abort();
-      setSystemPromptState({ conversationId, status: 'error' });
-      console.warn('Failed to load system prompt:', new Error('System prompt preview timed out'));
-    }, 15_000);
-    systemPromptActiveRef.current = { controller, timeout };
-    setSystemPromptState({ conversationId, status: 'loading' });
-    api.getSystemPrompt(conversationId, controller.signal)
-      .then((systemPrompt) => {
-        if (!finish()) return;
-        setSystemPromptState({ conversationId, status: 'loaded' });
-        dispatch({ type: 'set_system_prompt', systemPrompt, expectedConversationId: conversationId });
+  // Fetch system prompt once when conversationId is known
+  useEffect(() => {
+    if (!conversationId) return;
+    let active = true;
+    api
+      .getSystemPrompt(conversationId)
+      .then((sp) => {
+        if (active) dispatch({ type: 'set_system_prompt', systemPrompt: sp, expectedConversationId: conversationId });
       })
       .catch((err) => {
-        if (!finish()) return;
-        setSystemPromptState({ conversationId, status: 'error' });
-        console.warn('Failed to load system prompt:', err);
+        if (active) console.warn('Failed to load system prompt:', err);
       });
-  }, [conversationId, dispatch, cancelSystemPromptRequest]);
-  useEffect(() => {
-    refreshSystemPrompt();
-  }, [refreshSystemPrompt]);
-  const systemPromptLoading = !!conversationId && (systemPromptState?.conversationId !== conversationId || systemPromptState.status === 'loading');
-  const systemPromptError = !!conversationId && systemPromptState?.conversationId === conversationId && systemPromptState.status === 'error';
+    return () => { active = false; };
+  }, [conversationId, dispatch]);
 
   // availableModels is populated by the shared useModels() poller above.
 
@@ -1921,9 +1869,6 @@ function ConversationPageContent({
         : {}),
       filePathRootDir: conversation?.worktree_path ?? conversation?.cwd ?? '/',
       systemPrompt: atom.systemPrompt ?? undefined,
-      systemPromptError,
-      systemPromptLoading,
-      onSystemPromptExpand: refreshSystemPrompt,
       ...(actualModelContextWindow ? { modelContextWindow: actualModelContextWindow } : {}),
       ...(continuationThreshold ? { continuationThreshold } : {}),
     });
@@ -1949,9 +1894,6 @@ function ConversationPageContent({
     conversation?.worktree_path,
     conversation?.cwd,
     atom.systemPrompt,
-    systemPromptError,
-    systemPromptLoading,
-    refreshSystemPrompt,
     actualModelContextWindow,
     continuationThreshold,
   ]);
@@ -2343,9 +2285,6 @@ function ConversationPageContent({
             conversationId={conversationId}
             slug={slug}
             systemPrompt={atom.systemPrompt ?? undefined}
-            systemPromptError={systemPromptError}
-            systemPromptLoading={systemPromptLoading}
-            onSystemPromptExpand={refreshSystemPrompt}
             hasOlderMessages={historyExpansion.coverage === 'tail'}
             onLoadOlderMessages={loadOlderMessages}
             onUpdateOlderMessagesRestore={updateOlderMessagesRestore}
