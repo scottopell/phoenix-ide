@@ -585,6 +585,159 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(png, Data([0x89, 0x50, 0x4E, 0x47]))
     }
 
+    func testCanceledOrStaleDocumentRequestNeverPublishesErrorState() {
+        let first = UUID()
+        let second = UUID()
+
+        XCTAssertTrue(
+            DocumentSheetView.shouldPublishLoadResult(
+                requestedEntryID: first, currentEntryID: first, isCancelled: false
+            )
+        )
+        XCTAssertTrue(
+            DocumentSheetView.shouldPublishLoadResult(
+                requestedEntryID: first, currentEntryID: first, isCancelled: false,
+                error: APIError.transport(underlying: URLError(.notConnectedToInternet))
+            )
+        )
+        // Pressing Back cancels the in-flight sibling request or switches current.id.
+        XCTAssertFalse(
+            DocumentSheetView.shouldPublishLoadResult(
+                requestedEntryID: first, currentEntryID: first, isCancelled: true
+            )
+        )
+        XCTAssertFalse(
+            DocumentSheetView.shouldPublishLoadResult(
+                requestedEntryID: first, currentEntryID: second, isCancelled: false
+            )
+        )
+        XCTAssertFalse(
+            DocumentSheetView.shouldPublishLoadResult(
+                requestedEntryID: first, currentEntryID: first, isCancelled: false,
+                error: CancellationError()
+            )
+        )
+        XCTAssertFalse(
+            DocumentSheetView.shouldPublishLoadResult(
+                requestedEntryID: first, currentEntryID: first, isCancelled: false,
+                error: URLError(.cancelled)
+            )
+        )
+        XCTAssertFalse(
+            DocumentSheetView.shouldPublishLoadResult(
+                requestedEntryID: first, currentEntryID: first, isCancelled: false,
+                error: APIError.transport(underlying: URLError(.cancelled))
+            )
+        )
+    }
+
+    func testEarlierContextActionLoadsContinuationHistoryBeforeRejectingAnchor() {
+        let seg0 = ProductConversationSegment(
+            segment_ordinal: 0,
+            transcript_row_id: "row-0",
+            slug: nil,
+            title: nil,
+            messages: [
+                Message(
+                    message_id: "msg-oldest",
+                    conversation_id: "row-0",
+                    sequence_id: 1,
+                    message_type: "user",
+                    content: .object(["text": .string("oldest")]),
+                    display_data: nil,
+                    created_at: nil
+                )
+            ],
+            handoff: nil
+        )
+        let seg1 = ProductConversationSegment(
+            segment_ordinal: 1,
+            transcript_row_id: "row-1",
+            slug: nil,
+            title: nil,
+            messages: [
+                Message(
+                    message_id: "msg-mid",
+                    conversation_id: "row-1",
+                    sequence_id: 2,
+                    message_type: "agent",
+                    content: .object(["text": .string("mid")]),
+                    display_data: nil,
+                    created_at: nil
+                )
+            ],
+            handoff: nil
+        )
+
+        // When earlierSegments starts empty on a continued conversation, fetch history first instead of rejecting.
+        XCTAssertEqual(
+            LinkedMessage.earlierContextAction(
+                messageID: "msg-oldest",
+                segments: [],
+                canLoadEarlierHistory: true,
+                isLoadingEarlier: false,
+                hasCheckedEarlierHistory: false
+            ),
+            .loadEarlierHistory
+        )
+
+        // While the continuation history fetch is in flight, wait without clearing or alerting.
+        XCTAssertEqual(
+            LinkedMessage.earlierContextAction(
+                messageID: "msg-oldest",
+                segments: [],
+                canLoadEarlierHistory: true,
+                isLoadingEarlier: true,
+                hasCheckedEarlierHistory: false
+            ),
+            .wait
+        )
+
+        // Once segments load, reveal enough newest segments to reach the cited message (oldest-first).
+        XCTAssertEqual(
+            LinkedMessage.earlierContextAction(
+                messageID: "msg-oldest",
+                segments: [seg0, seg1],
+                canLoadEarlierHistory: true,
+                isLoadingEarlier: false,
+                hasCheckedEarlierHistory: true
+            ),
+            .revealAndJump(neededLoaded: 2)
+        )
+        XCTAssertEqual(
+            LinkedMessage.earlierContextAction(
+                messageID: "msg-mid",
+                segments: [seg0, seg1],
+                canLoadEarlierHistory: true,
+                isLoadingEarlier: false,
+                hasCheckedEarlierHistory: true
+            ),
+            .revealAndJump(neededLoaded: 1)
+        )
+
+        // Only after checking continuation history (or when none can exist) report notFound.
+        XCTAssertEqual(
+            LinkedMessage.earlierContextAction(
+                messageID: "msg-missing",
+                segments: [seg0, seg1],
+                canLoadEarlierHistory: true,
+                isLoadingEarlier: false,
+                hasCheckedEarlierHistory: true
+            ),
+            .notFound
+        )
+        XCTAssertEqual(
+            LinkedMessage.earlierContextAction(
+                messageID: "msg-missing",
+                segments: [],
+                canLoadEarlierHistory: false,
+                isLoadingEarlier: false,
+                hasCheckedEarlierHistory: false
+            ),
+            .notFound
+        )
+    }
+
     func testShouldOpenExternallyRejectsFileCustomCredentialAndSchemelessURLs() throws {
         for allowed in [
             "https://example.com/docs",

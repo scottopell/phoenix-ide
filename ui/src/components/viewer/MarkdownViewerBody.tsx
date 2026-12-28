@@ -28,11 +28,13 @@ function textFromChildren(node: React.ReactNode): string {
 
 function headingSlug(text: string): string {
   return text
+    .normalize('NFC')
     .trim()
     .toLowerCase()
-    .replace(/[^\w\s-]/g, '')
+    .replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, '')
     .replace(/\s+/g, '-')
-    .replace(/-+/g, '-');
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
 }
 
 function decorateMarkdownFindChildren(
@@ -104,8 +106,13 @@ export function MarkdownViewerBody({
     } catch {
       // Keep raw fragment if malformed percent-encoding.
     }
-    const target = Array.from(containerRef.current.querySelectorAll<HTMLElement>('[id]'))
-      .find((el) => el.id === decoded || el.id === rawId);
+    const normalizedDecoded = decoded.normalize('NFC');
+    const normalizedLower = normalizedDecoded.toLowerCase();
+    const candidates = Array.from(containerRef.current.querySelectorAll<HTMLElement>('[id]'));
+    const target = candidates.find((el) => {
+      const normalizedId = el.id.normalize('NFC');
+      return normalizedId === normalizedDecoded || el.id === rawId;
+    }) ?? candidates.find((el) => el.id.normalize('NFC').toLowerCase() === normalizedLower);
     target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, []);
 

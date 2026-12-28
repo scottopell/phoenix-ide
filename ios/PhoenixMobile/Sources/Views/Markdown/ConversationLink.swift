@@ -292,6 +292,41 @@ struct LinkedMessage: Equatable {
         }
     }
 
+    /// Next action when a cited message is not in the live transcript's loaded window
+    /// and older pages of the live transcript are exhausted.
+    enum EarlierContextAction: Equatable {
+        /// Found in `segments[segmentIndex]`; reveal `neededLoaded` newest earlier segments and jump.
+        case revealAndJump(neededLoaded: Int)
+        /// Earlier continuation segments have not been fetched yet; load product history before rejecting.
+        case loadEarlierHistory
+        /// A continuation history fetch is already in flight; wait for it to settle.
+        case wait
+        /// Continuation history was already consulted (or none can exist) and the message is absent.
+        case notFound
+    }
+
+    static func earlierContextAction(
+        messageID: String,
+        segments: [ProductConversationSegment],
+        canLoadEarlierHistory: Bool,
+        isLoadingEarlier: Bool,
+        hasCheckedEarlierHistory: Bool
+    ) -> EarlierContextAction {
+        if let segmentIndex = segments.firstIndex(where: { segment in
+            segment.messages.contains(where: { $0.message_id == messageID })
+        }) {
+            // `segments` is oldest-first and `EarlierContexts.shown` takes `.suffix(loaded)`.
+            return .revealAndJump(neededLoaded: segments.count - segmentIndex)
+        }
+        if isLoadingEarlier {
+            return .wait
+        }
+        if segments.isEmpty && canLoadEarlierHistory && !hasCheckedEarlierHistory {
+            return .loadEarlierHistory
+        }
+        return .notFound
+    }
+
     static func place(_ messageID: String, in messages: [Message], live: Bool) -> Place {
         if messages.contains(where: { $0.message_id == messageID }) { return .loaded }
         return live ? .earlierThanLoaded : .notYet

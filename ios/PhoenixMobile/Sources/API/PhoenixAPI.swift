@@ -890,6 +890,9 @@ struct PhoenixAPI: Sendable {
         do {
             (data, response) = try await session.data(for: req, delegate: delegate)
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
             if hasCertificatePinMismatch {
                 throw APIError.certificatePinMismatch
             }

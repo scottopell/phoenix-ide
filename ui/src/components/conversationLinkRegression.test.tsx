@@ -232,6 +232,109 @@ describe('Reported desktop file:// symptom & authorized document opening', () =>
     expect(screen.getByText(/Coordinator evidence stays contained/i)).toBeInTheDocument();
     expect(fetchSpy).toHaveBeenCalledWith(`/api/files/read?path=${encodeURIComponent(permissionsPath)}`);
   });
+
+  it('preserves Unicode heading anchors in FileViewer Markdown and scrolls on both raw and percent-encoded hash clicks', async () => {
+    const unicodeDocPath = '/Users/example/.phoenix-ide/coordinator/evidence/example/unicode.md';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `/api/files/read?path=${encodeURIComponent(unicodeDocPath)}`) {
+        return new Response(
+          JSON.stringify({
+            kind: 'text',
+            content: [
+              'Jump to [概要へ](#概要) or [Résumé](#r%C3%A9sum%C3%A9) or [Mixed Case](#R%C3%A9sum%C3%A9).',
+              '',
+              '## 概要',
+              '',
+              '日本語セクション。',
+              '',
+              '## Résumé',
+              '',
+              'Accented section.',
+            ].join('\n'),
+            encoding: 'utf-8',
+            category: 'markdown',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ error: 'File does not exist' }), { status: 404 });
+    });
+
+    const scrolledIds: string[] = [];
+    const scrollSpy = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(function (this: HTMLElement) {
+      scrolledIds.push(this.id);
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/global/coordinator']}>
+        <ReviewNotesProvider scopeKey="unicode-heading-test">
+          <ViewerSlotProvider browserSessionActive={false}>
+            <FileExplorerProvider>
+              <ActiveFileViewerHost
+                markdown="Open [Unicode doc](evidence/example/unicode.md)."
+                rootDir={MATRIX.coordinator_root}
+              />
+            </FileExplorerProvider>
+          </ViewerSlotProvider>
+        </ReviewNotesProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unicode doc' }));
+
+    const cjkHeading = await screen.findByRole('heading', { name: '概要' });
+    const accentedHeading = screen.getByRole('heading', { name: 'Résumé' });
+    expect(cjkHeading).toHaveAttribute('id', '概要');
+    expect(accentedHeading).toHaveAttribute('id', 'résumé');
+
+    fireEvent.click(screen.getByRole('link', { name: '概要へ' }));
+    fireEvent.click(screen.getByRole('link', { name: 'Résumé' }));
+    fireEvent.click(screen.getByRole('link', { name: 'Mixed Case' }));
+
+    expect(scrollSpy).toHaveBeenCalledTimes(3);
+    expect(scrolledIds).toEqual(['概要', 'résumé', 'résumé']);
+  });
+
+  it('preserves GFM footnote forward and back reference anchors pointing to real DOM targets without target="_blank"', () => {
+    const markdown = [
+      'Phoenix supports footnotes[^design] while rejecting [unknown fragments](#unknown-heading).',
+      '',
+      '[^design]: Grounded design note.',
+    ].join('\n');
+
+    render(
+      <MemoryRouter initialEntries={['/global/coordinator']}>
+        <MarkdownRenderer
+          mode="conversation"
+          components={createConversationMarkdownComponents({})}
+          urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+        >
+          {markdown}
+        </MarkdownRenderer>
+      </MemoryRouter>,
+    );
+
+    const forwardLink = document.querySelector<HTMLAnchorElement>('a[data-footnote-ref]');
+    const backLink = document.querySelector<HTMLAnchorElement>('a[data-footnote-backref]');
+    expect(forwardLink).not.toBeNull();
+    expect(backLink).not.toBeNull();
+
+    const forwardHref = forwardLink!.getAttribute('href');
+    const backHref = backLink!.getAttribute('href');
+    expect(forwardHref).toMatch(/^#user-content-fn-/);
+    expect(backHref).toMatch(/^#user-content-fnref-/);
+    expect(forwardLink).not.toHaveAttribute('target');
+    expect(backLink).not.toHaveAttribute('target');
+
+    // Both forward and back hrefs resolve to real element IDs in the rendered document.
+    expect(document.getElementById(forwardHref!.slice(1))).not.toBeNull();
+    expect(document.getElementById(backHref!.slice(1))).not.toBeNull();
+
+    // Non-footnote unknown fragments remain non-navigable unsupported spans.
+    expect(screen.queryByRole('link', { name: 'unknown fragments' })).not.toBeInTheDocument();
+    expect(screen.getByText('unknown fragments')).toHaveAttribute('data-unsupported-link', 'true');
+  });
 });
 
 describe('Secondary Markdown surfaces, SPA route precedence, and security boundaries', () => {

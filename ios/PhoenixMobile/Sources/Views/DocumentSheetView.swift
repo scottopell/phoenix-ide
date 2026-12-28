@@ -187,9 +187,31 @@ struct DocumentSheetView: View {
         return ConversationLink.shouldOpenExternally(url) ? .systemAction : .discarded
     }
 
+    /// Whether an async load completion or error belongs to the still-active document entry
+    /// and was not produced by task/URLSession cancellation (for example, when the user hits
+    /// Back while a sibling document is still loading).
+    nonisolated static func shouldPublishLoadResult(
+        requestedEntryID: UUID,
+        currentEntryID: UUID,
+        isCancelled: Bool,
+        error: Error? = nil
+    ) -> Bool {
+        guard !isCancelled, requestedEntryID == currentEntryID else { return false }
+        if let error {
+            if error is CancellationError { return false }
+            if (error as? URLError)?.code == .cancelled { return false }
+            if case .transport(let underlying) = error as? APIError,
+               underlying is CancellationError || (underlying as? URLError)?.code == .cancelled {
+                return false
+            }
+        }
+        return true
+    }
+
     private func loadCurrentDocument() async {
-        showMarkdownSource = current.target.line != nil
-        switch current.resolution {
+        let requestedEntry = current
+        showMarkdownSource = requestedEntry.target.line != nil
+        switch requestedEntry.resolution {
         case .unavailable(let title, let message):
             loadState = .unavailable(title: title, message: message)
             return
@@ -220,14 +242,22 @@ struct DocumentSheetView: View {
             loadState = .loading
             do {
                 let response = try await api.readFile(path: absolutePath, cwd: normalizedRoot)
-                guard !Task.isCancelled else { return }
+                guard Self.shouldPublishLoadResult(
+                    requestedEntryID: requestedEntry.id,
+                    currentEntryID: current.id,
+                    isCancelled: Task.isCancelled
+                ) else { return }
                 switch response {
                 case .text(let content, _, let category):
-                    showMarkdownSource = (category == "markdown" && current.target.line != nil)
+                    showMarkdownSource = (category == "markdown" && requestedEntry.target.line != nil)
                     loadState = .text(content: content, category: category)
                 case .image(_, let previewURL):
                     let data = try await api.readPreviewImageData(previewURL: previewURL)
-                    guard !Task.isCancelled else { return }
+                    guard Self.shouldPublishLoadResult(
+                        requestedEntryID: requestedEntry.id,
+                        currentEntryID: current.id,
+                        isCancelled: Task.isCancelled
+                    ) else { return }
                     if let uiImage = UIImage(data: data) {
                         loadState = .image(uiImage)
                     } else {
@@ -237,11 +267,21 @@ struct DocumentSheetView: View {
                         )
                     }
                 }
-            } catch is CancellationError {
-                return
             } catch let error as APIError {
+                guard Self.shouldPublishLoadResult(
+                    requestedEntryID: requestedEntry.id,
+                    currentEntryID: current.id,
+                    isCancelled: Task.isCancelled,
+                    error: error
+                ) else { return }
                 loadState = Self.mapAPIError(error)
             } catch {
+                guard Self.shouldPublishLoadResult(
+                    requestedEntryID: requestedEntry.id,
+                    currentEntryID: current.id,
+                    isCancelled: Task.isCancelled,
+                    error: error
+                ) else { return }
                 loadState = .unavailable(
                     title: "Unable to load document",
                     message: error.localizedDescription

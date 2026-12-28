@@ -17,6 +17,8 @@ struct ConversationView: View {
     @State private var citedMessageNotLoaded = false
     /// The windows a citation has loaded looking for its message, and the count before them.
     @State private var citationSearch: (pages: Int, startCount: Int)?
+    @State private var citationCheckedEarlier = false
+    @State private var citationEarlierFetchInFlight = false
     /// What the transcript's tables are drawn at, which decides how much of one is drawn.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.legibilityWeight) private var legibilityWeight
@@ -46,11 +48,15 @@ struct ConversationView: View {
         content
             .onChange(of: model.linkedMessage, initial: true) {
                 citationSearch = nil
+                citationCheckedEarlier = false
+                citationEarlierFetchInFlight = false
                 showLinkedMessage()
             }
             .onChange(of: session.messages.count) { showLinkedMessage() }
             .onChange(of: session.showsLatest) { showLinkedMessage() }
             .onChange(of: session.olderMessages) { showLinkedMessage() }
+            .onChange(of: earlierSegments.count) { showLinkedMessage() }
+            .onChange(of: earlierStatus) { showLinkedMessage() }
             .alert("Cited message not loaded", isPresented: $citedMessageNotLoaded) {
                 Button("OK") {}
             } message: {
@@ -204,26 +210,78 @@ struct ConversationView: View {
                 citationSearch = (pages: search.pages + 1, startCount: search.startCount)
             }
         case .earlierThanLoaded:
-            if let segmentIndex = earlierSegments.firstIndex(where: { segment in
-                segment.messages.contains(where: { $0.message_id == linked.messageID })
-            }) {
-                // `earlierSegments` is oldest-first and `EarlierContexts.shown` takes `.suffix(loaded)`.
-                let needed = earlierSegments.count - segmentIndex
+            switch LinkedMessage.earlierContextAction(
+                messageID: linked.messageID,
+                segments: earlierSegments,
+                canLoadEarlierHistory: productConversationId != nil,
+                isLoadingEarlier: citationEarlierFetchInFlight || earlierStatus == .loading,
+                hasCheckedEarlierHistory: citationCheckedEarlier
+            ) {
+            case .revealAndJump(let needed):
                 if earlierLoaded < needed {
                     earlierLoaded = needed
                 }
                 model.linkedMessage = nil
                 citationSearch = nil
+                citationCheckedEarlier = false
+                citationEarlierFetchInFlight = false
                 jump = MarkdownJump(
                     messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0),
                     toolCallID: linked.toolCallID)
-                return
+            case .loadEarlierHistory:
+                loadEarlierHistoryForCitation(linked)
+            case .wait:
+                break
+            case .notFound:
+                model.linkedMessage = nil
+                citationSearch = nil
+                citationCheckedEarlier = false
+                citationEarlierFetchInFlight = false
+                citedMessageNotLoaded = true
             }
-            model.linkedMessage = nil
-            citationSearch = nil
-            citedMessageNotLoaded = true
         case .wait:
             break
+        }
+    }
+
+    /// Loads earlier continuation segments from Product History (cached first, then live
+    /// server if needed) before concluding that a cited `#message-` anchor is missing.
+    private func loadEarlierHistoryForCitation(_ linked: LinkedMessage) {
+        guard let productConversationId else {
+            citationCheckedEarlier = true
+            showLinkedMessage()
+            return
+        }
+        if earlierSegments.isEmpty,
+           let cached = model.shownCachedProductHistory(productConversationId: productConversationId),
+           let found = EarlierContexts.loaded(from: cached.snapshot.segments, currentRowId: session.conversationId) {
+            earlierSegments = found
+            earlierStatus = .ready
+            citationCheckedEarlier = true
+            showLinkedMessage()
+            return
+        }
+        citationEarlierFetchInFlight = true
+        let hadKnownEarlier = earlier.exist
+        if hadKnownEarlier { earlierStatus = .loading }
+        Task {
+            do {
+                let history = try await model.loadProductHistory(productConversationId: productConversationId)
+                guard !Task.isCancelled else { return }
+                if let found = EarlierContexts.loaded(from: history.snapshot.segments, currentRowId: session.conversationId) {
+                    earlierSegments = found
+                    earlierStatus = .ready
+                } else if hadKnownEarlier {
+                    earlierStatus = .unavailable
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if hadKnownEarlier { earlierStatus = .unavailable }
+            }
+            guard model.linkedMessage == linked else { return }
+            citationEarlierFetchInFlight = false
+            citationCheckedEarlier = true
+            showLinkedMessage()
         }
     }
 
