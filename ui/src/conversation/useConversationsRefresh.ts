@@ -13,7 +13,12 @@ import {
   notifyProductConversationListMayHaveChanged,
   notifyProductConversationSnapshotChanged,
 } from '../notifications';
-import { subscribeProductConversationList, subscribeTranscriptRowsMayHaveChanged } from './productConversationList';
+import {
+  getProductConversationListSnapshot,
+  subscribeProductConversationList,
+  subscribeTranscriptRowsMayHaveChanged,
+} from './productConversationList';
+import { forgetTrailReferences } from './conversationTrail';
 
 const TRANSCRIPT_RETRY_FIRST_MS = 1_000;
 const TRANSCRIPT_RETRY_MAX_MS = 30_000;
@@ -313,6 +318,12 @@ export function useConversationsRefreshDriver(): void {
           deletedConversationIds.add(conversation.id);
         }
       }
+      const trailReferences = new Set([detail.conversationId, ...deletedConversationIds]);
+      for (const row of getProductConversationListSnapshot().rows) {
+        if (row.product_conversation_id === detail.conversationId && row.canonical_root.slug) {
+          trailReferences.add(row.canonical_root.slug);
+        }
+      }
       notifyProductConversationDeleted(detail.conversationId, [...deletedConversationIds]);
       localStorage.removeItem(`phoenix:product-conversation-draft:${detail.conversationId}`);
       const productDraftScope = `product:${detail.conversationId}`;
@@ -321,12 +332,14 @@ export function useConversationsRefreshDriver(): void {
       for (const conversationId of deletedConversationIds) {
         const removedSlugs = store.removeByConversationId(conversationId);
         for (const slug of removedSlugs) {
+          trailReferences.add(slug);
           clearLastViewer(slug);
           clearTerminalPaneStorage(slug);
           draftStore.remove(slug);
         }
         clearDraftStorage(conversationId);
       }
+      forgetTrailReferences(trailReferences);
       // Always reread — the deleted row may have been part of a chain
       // whose other members' counts are now stale.
       void refreshRef.current();

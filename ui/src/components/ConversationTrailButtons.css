@@ -1,0 +1,33 @@
+.conversation-trail-buttons {
+  display: flex;
+  flex-shrink: 0;
+}
+
+.sidebar .conversation-trail-buttons .sidebar-icon-btn {
+  width: 24px;
+  height: 32px;
+}
+
+.conversation-trail-buttons .sidebar-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+  background: none;
+  color: var(--text-muted);
+}
+
+@container sidebar (width < 220px) {
+  .sidebar .sidebar-header .conversation-trail-buttons {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (any-pointer: coarse) {
+  .sidebar .conversation-trail-buttons .sidebar-icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .sidebar-collapsed .conversation-trail-buttons {
+    flex-direction: column;
+  }
+}

@@ -44,7 +44,14 @@ scoping rules.
 WHILE any focus scope is active
 THE SYSTEM SHALL allow global shortcuts to pass through without being consumed
 AND global shortcuts include: Ctrl+P / Cmd+P (command palette), `?` (help
-panel)
+panel), Ctrl+[ / Cmd+[ and Ctrl+] / Cmd+] (back and forward between
+conversations, REQ-CONV-028 in `specs/conversation-ui/requirements.md`)
+
+WHILE a modal dialog is open
+THE SYSTEM SHALL NOT navigate between conversations by shortcut
+
+WHILE a terminal has focus on a platform whose shortcut modifier is Ctrl
+THE SYSTEM SHALL leave Ctrl+[ and Ctrl+] to the terminal
 
 IF a global shortcut conflicts with a scope-local key
 THE SYSTEM SHALL give priority to the global shortcut when a modifier key

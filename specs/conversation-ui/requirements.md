@@ -931,3 +931,33 @@ Read state SHALL be stored by the server per ProductConversation so every client
 
 A closed conversation SHALL never be shown as unread or offer to be marked unread.
 
+---
+
+### REQ-CONV-028: Back and Forward Between Conversations
+
+WHEN the user goes back
+THE SYSTEM SHALL return to the conversation visited immediately before the current one, at the location last held there
+AND SHALL replay every earlier visit in order on repeated use, including repeated visits to the same conversation
+
+WHEN the user goes forward after going back
+THE SYSTEM SHALL retrace those visits in the opposite order
+
+WHEN the user opens a different conversation by any other means after going back
+THE SYSTEM SHALL discard the visits that were ahead
+
+THE SYSTEM SHALL count ordinary conversations and Ember as visits
+AND SHALL NOT count other pages, navigation within one conversation, or a redirect to a conversation's canonical route
+
+WHEN the user goes back from a page that is not a conversation
+THE SYSTEM SHALL return to the conversation most recently left
+
+THE SYSTEM SHALL offer both directions as sidebar buttons that name their destination when it is known and are disabled when there is none
+AND SHALL offer them as the global shortcuts of REQ-KB-002, including while the user is typing
+
+THE SYSTEM SHALL keep the visits per browser tab or app window across page reloads
+AND SHALL NOT share them between tabs or windows
+
+WHEN a conversation is deleted
+THE SYSTEM SHALL remove its visits
+
+**Rationale:** A native app window has no browser back control, and browser history also records movement within a conversation, so it cannot answer "take me to the last chat". Navigation inside a conversation remains governed by REQ-CONV-026.

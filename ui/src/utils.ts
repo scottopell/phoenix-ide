@@ -14,10 +14,13 @@ import { getErrorPresentation } from './errorPresentation';
 import { unresolvedTools } from './conversation/toolActivity';
 import type { ErrorKind } from './generated/ErrorKind';
 
+export function isApplePlatform(): boolean {
+  return typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+}
+
 /** Format a keyboard shortcut for the current platform (Cmd on macOS, Ctrl elsewhere) */
 export function formatShortcut(shortcut: string): string {
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
-  return shortcut.replace(/Ctrl/g, isMac ? 'Cmd' : 'Ctrl');
+  return shortcut.replace(/Ctrl/g, isApplePlatform() ? 'Cmd' : 'Ctrl');
 }
 
 export function formatGitShaForDisplay(gitSha: string): string {
