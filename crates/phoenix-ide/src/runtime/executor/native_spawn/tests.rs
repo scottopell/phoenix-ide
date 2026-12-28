@@ -1807,14 +1807,15 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
                 db,
                 capture.clone(),
             );
-        const PASSWORD: &str = "ordinary-journey-password";
+        let password_text = "ordinary-journey-password";
         app.password = Some(
-            phoenix_core::domain::instance_identity::OwnerPassword::parse(PASSWORD.into()).unwrap(),
+            phoenix_core::domain::instance_identity::OwnerPassword::parse(password_text.into())
+                .unwrap(),
         );
         let manager = Arc::clone(&app.runtime);
         let mut spawned_child = None;
-        let result = std::panic::AssertUnwindSafe(async {
-        phoenix_time::timer::timeout(Duration::from_secs(120), async {
+        let result = Box::pin(std::panic::AssertUnwindSafe(async {
+        Box::pin(phoenix_time::timer::timeout(Duration::from_secs(120), async {
         let scope = parent.attached_work_scope_id.clone().unwrap();
         let authority =
             crate::resource_authority::resolve_resource_authority(manager.db(), &parent)
@@ -1958,7 +1959,7 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
             .oneshot(
                 axum::http::Request::builder()
                     .uri(format!("/api/conversations/{child_id}/system-prompt"))
-                    .header("authorization", format!("Bearer {PASSWORD}"))
+                    .header("authorization", format!("Bearer {password_text}"))
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -2111,8 +2112,8 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
             matches!(block, ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
                 if tool_use_id == "continued-skill-call" && content == continued_skill.content() && !content.contains("trusted_builtin_skill"))));
         drop(requests);
-        }).await.expect("ordinary skill journey timed out");
-        }).catch_unwind().await;
+        })).await.expect("ordinary skill journey timed out");
+        }).catch_unwind()).await;
         capture.release_grace.notify_one();
         let child_handle = if let Some(child_id) = spawned_child {
             phoenix_time::timer::timeout(Duration::from_secs(30), manager.try_get_handle(&child_id))
