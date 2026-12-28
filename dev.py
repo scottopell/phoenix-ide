@@ -2566,11 +2566,44 @@ def cmd_seed(
     def _next_message_sequence(conn: sqlite3.Connection, conversation_id: str) -> int:
         return int(
             conn.execute(
-                "SELECT COALESCE(MAX(sequence_id), -1) + 1 FROM messages "
+                "SELECT COALESCE(MAX(sequence_id), 0) + 1 FROM messages "
                 "WHERE conversation_id = ?",
                 (conversation_id,),
             ).fetchone()[0]
         )
+
+    def _repair_zero_based_sequences(conn: sqlite3.Connection) -> int:
+        """Renumber conversations whose messages start at sequence 0 to start at 1.
+
+        The server reads a tail of 0 as "no messages", so a conversation whose
+        only message has sequence 0 cannot be opened.
+        """
+        affected = [
+            row[0]
+            for row in conn.execute(
+                "SELECT conversation_id FROM messages WHERE sequence_id = 0"
+            )
+        ]
+        for conversation_id in affected:
+            # Two steps through negative values: (conversation_id, sequence_id)
+            # is unique, so a direct +1 collides with the next row.
+            conn.execute(
+                "UPDATE messages SET sequence_id = -2 - sequence_id"
+                " WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            conn.execute(
+                "UPDATE messages SET sequence_id = -1 - sequence_id"
+                " WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            conn.execute(
+                "UPDATE conversations SET clear_watermark ="
+                " CASE WHEN clear_watermark > 0 THEN clear_watermark + 1 ELSE 0 END,"
+                " transcript_generation = transcript_generation + 1 WHERE id = ?",
+                (conversation_id,),
+            )
+        return len(affected)
 
     def _delete_fixture_conversation(
         conn: sqlite3.Connection,
@@ -2679,7 +2712,7 @@ def cmd_seed(
             "INSERT INTO messages ("
             " message_id, conversation_id, sequence_id, message_type,"
             " content, created_at"
-            ") VALUES (?, ?, 0, 'user', ?, ?)",
+            ") VALUES (?, ?, 1, 'user', ?, ?)",
             (
                 msg_id,
                 conv_id,
@@ -2840,7 +2873,7 @@ def cmd_seed(
             "INSERT INTO messages ("
             " message_id, conversation_id, sequence_id, message_type,"
             " content, created_at"
-            ") VALUES (?, ?, 0, 'user', ?, ?)",
+            ") VALUES (?, ?, 1, 'user', ?, ?)",
             (
                 msg_id,
                 conv_id,
@@ -2887,7 +2920,7 @@ def cmd_seed(
             "INSERT INTO messages ("
             " message_id, conversation_id, sequence_id, message_type,"
             " content, created_at"
-            ") VALUES (?, ?, 0, 'user', ?, ?)",
+            ") VALUES (?, ?, 1, 'user', ?, ?)",
             (msg_id, conv_id, user_content, now),
         )
         return conv_id, slug
@@ -3045,7 +3078,7 @@ def cmd_seed(
                 " message_id, conversation_id, sequence_id, message_type,"
                 " content, created_at"
                 ") VALUES (?, ?, ?, ?, ?, ?)",
-                (msg_id, conv_id, seq, message_type, json.dumps(content), now),
+                (msg_id, conv_id, seq + 1, message_type, json.dumps(content), now),
             )
         return True
 
@@ -3128,7 +3161,7 @@ def cmd_seed(
                 (
                     str(_uuid.uuid4()),
                     conv_id,
-                    seq,
+                    seq + 1,
                     message_type,
                     json.dumps(content),
                     json.dumps(display_data) if display_data is not None else None,
@@ -3250,6 +3283,7 @@ def cmd_seed(
         project_id = _find_or_create_project(conn, str(ROOT))
 
         if _existing_active_count(conn) > 0:
+            renumbered = _repair_zero_based_sequences(conn)
             created_fixture = _ensure_conversation_load_fixture(
                 conn,
                 project_id=project_id,
@@ -3271,6 +3305,8 @@ def cmd_seed(
             if not quiet_if_populated:
                 count = _existing_active_count(conn)
                 suffixes = []
+                if renumbered:
+                    suffixes.append(f"renumbered messages in {renumbered} conversations")
                 if created_fixture:
                     suffixes.append("repaired perf fixture")
                 if created_heavy_fixture:

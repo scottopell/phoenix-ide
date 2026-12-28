@@ -65,6 +65,7 @@ class ModernSeedTest(unittest.TestCase):
             ):
                 self.dev.cmd_seed(build=False)
                 with sqlite3.connect(db_path) as conn:
+                    self._assert_sequences_start_at_one(conn)
                     columns = {
                         row[1] for row in conn.execute("PRAGMA table_info(conversations)")
                     }
@@ -199,6 +200,51 @@ class ModernSeedTest(unittest.TestCase):
                         ).fetchone()[0],
                         "allocated_worktree",
                     )
+
+    def test_reseed_renumbers_zero_based_messages(self):
+        with tempfile.TemporaryDirectory(prefix="phoenix-zero-seed-") as directory:
+            db_path = Path(directory) / "seed.db"
+            with (
+                mock.patch.object(self.dev, "get_db_path", return_value=db_path),
+                mock.patch.object(self.dev, "get_pid", return_value=None),
+                mock.patch.object(
+                    self.dev, "SEED_WORKTREE_ROOT", Path(directory) / "seed-worktrees"
+                ),
+            ):
+                self.dev.cmd_seed(build=False)
+                order_sql = (
+                    "SELECT conversation_id, message_id FROM messages"
+                    " ORDER BY conversation_id, sequence_id"
+                )
+                with sqlite3.connect(db_path) as conn:
+                    expected_order = conn.execute(order_sql).fetchall()
+                    conn.execute("UPDATE messages SET sequence_id = -sequence_id")
+                    conn.execute("UPDATE messages SET sequence_id = -1 - sequence_id")
+                    self.assertEqual(
+                        conn.execute("SELECT MIN(sequence_id) FROM messages").fetchone()[0],
+                        0,
+                    )
+                    conn.commit()
+
+                self.dev.cmd_seed(build=False)
+
+                with sqlite3.connect(db_path) as conn:
+                    self._assert_sequences_start_at_one(conn)
+                    self.assertEqual(conn.execute(order_sql).fetchall(), expected_order)
+                    self.assertEqual(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM conversations WHERE clear_watermark != 0"
+                        ).fetchone()[0],
+                        0,
+                    )
+
+    def _assert_sequences_start_at_one(self, conn):
+        ranges = conn.execute(
+            "SELECT MIN(sequence_id), MAX(sequence_id) - COUNT(*)"
+            " FROM messages GROUP BY conversation_id"
+        ).fetchall()
+        self.assertTrue(ranges)
+        self.assertEqual({(1, 0)}, set(ranges))
 
 
 if __name__ == "__main__":
