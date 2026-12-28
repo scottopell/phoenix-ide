@@ -15,18 +15,18 @@ Single Python file with PEP 723 inline dependencies (httpx, click), runnable via
 | **REQ-CLI-001:** Single-Shot Execution | ✅ Complete | Send, poll, print, exit |
 | **REQ-CLI-002:** Conversation Management | ✅ Complete | Create new or continue by ID/slug |
 | **REQ-CLI-003:** Image Support | ✅ Complete | Base64 encoding with media type |
-| **REQ-CLI-004:** Output Format | ✅ Complete | === USER ===, === AGENT ===, --- TOOL --- |
+| **REQ-CLI-004:** Output Format | ⚠️ Partial | Authenticated HTTP errors report status only; unauthenticated JSON diagnostics are bounded and sanitized. A non-idempotent custom HTTPX stream can emit an unraisable close exception. |
 | **REQ-CLI-005:** Polling Behavior | ✅ Complete | Polls until idle/error with timeout |
 | **REQ-CLI-006:** Configuration | ✅ Complete | Explicit PHOENIX_API_URL or --api-url, -c, -d; no implicit server selection |
 | **REQ-CLI-007:** Single File Distribution | ✅ Complete | PEP 723 inline deps, uv run |
 | **REQ-CLI-008:** Model Selection | ✅ Complete | --model and --access-plan for create, --list-models shows models and their access plans |
-| **REQ-CLI-009:** Interaction | ✅ Complete | --respond, --dismiss-question, --dismiss-error, --cancel-steer, --continue; buffered 409 messages redact bearer passwords; failed SSE requests report status without reading the body |
+| **REQ-CLI-009:** Interaction | ✅ Complete | Authenticated conflict details are suppressed; failed SSE requests report status without reading the body |
 | **REQ-CLI-010:** Introspection | ✅ Complete | --diff, --git-status, --usage, --system-prompt, --tasks |
 | **REQ-CLI-011:** Discovery | ✅ Complete | --list-conversations, --search-conversations |
 | **REQ-CLI-012:** Platform & Config | ✅ Complete | --version, --deployment, --env, --mcp-status, --usage-overview, --trajectory-export |
-| **REQ-CLI-013:** TLS and credential transport | ✅ Complete | Verified HTTPS by default, per-invocation CA selection, explicit insecure opt-in, and no passwords over HTTP; local TLS integration tests cover requests and SSE |
+| **REQ-CLI-013:** TLS and credential transport | ✅ Complete | Verified HTTPS by default, per-invocation CA selection, explicit insecure opt-in, no passwords over HTTP, and no cookie sessions; local HTTP and TLS tests cover requests, reauthentication, and SSE |
 
-**Progress:** 13 of 13 complete
+**Progress:** 12 of 13 complete
 
 ## Connecting securely
 
@@ -47,7 +47,7 @@ Set `PHOENIX_API_URL` or pass `--api-url` for every invocation. The flag overrid
 
 For a disposable development server only, `PHOENIX_TLS_INSECURE=1` disables certificate **and hostname** checks and prints a warning. It can expose passwords and traffic to an impostor. Unset `PHOENIX_TLS_CA_FILE` and omit `--ca-cert` when using it. `PHOENIX_TLS_INSECURE=0` keeps verification enabled; other nonempty values are errors.
 
-Password authentication is refused over HTTP, even on loopback. An uncredentialed HTTP server remains usable, but HTTP exposes all request and response content. To authenticate, use HTTPS with a trusted certificate.
+Password authentication is refused over HTTP, even on loopback. An uncredentialed HTTP server remains usable, but HTTP exposes all request and response content. To authenticate, use HTTPS with a trusted certificate. The client sends the password as a bearer credential and ignores cookies on ordinary requests, reauthentication, and SSE.
 
 ## Deferred: lifecycle operations
 

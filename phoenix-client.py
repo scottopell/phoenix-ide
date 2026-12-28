@@ -32,6 +32,7 @@ import re
 import ssl
 import sys
 import time
+from http.cookiejar import CookieJar
 from pathlib import Path
 from urllib.parse import quote
 
@@ -45,8 +46,107 @@ class PhoenixError(Exception):
     pass
 
 
+class _NoCookies(CookieJar):
+    """The client authenticates with a bearer token, never a cookie session."""
+
+    def extract_cookies(self, response, request):
+        pass
+
+    def add_cookie_header(self, request):
+        pass
+
+    def set_cookie(self, cookie):
+        pass
+
+
 class _StreamHTTPStatusError(httpx.HTTPStatusError):
     """An HTTP failure from an SSE request, whose body is not inspected."""
+
+
+class _BufferedHTTPStatusError(httpx.HTTPStatusError):
+    def __init__(self, response: httpx.Response, safe_message: str | None):
+        super().__init__(f'HTTP {response.status_code}', request=response.request, response=response)
+        self.safe_message = safe_message
+
+
+def _buffer_error_response(response: httpx.Response) -> None:
+    if response.is_success:
+        return
+    message = None
+    try:
+        if 'authorization' not in response.request.headers:
+            body = _bounded_error_body(response)
+            if body is not None:
+                message = _safe_error_message(body)
+    except Exception:
+        pass
+    _close_error_response(response)
+    raise _BufferedHTTPStatusError(response, message) from None
+
+
+def _bounded_error_body(response: httpx.Response) -> bytes | None:
+    if response.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
+        return None
+    if response.headers.get('content-encoding', 'identity').strip().lower() != 'identity':
+        return None
+    if response.headers.get('transfer-encoding', 'identity').strip().lower() != 'identity':
+        return None
+    length = response.headers.get('content-length', '').strip()
+    if not length.isascii() or not length.isdigit():
+        return None
+    significant = length.lstrip('0')
+    if len(significant) > 5:
+        return None
+    expected = int(significant or '0')
+    if expected > _MAX_ERROR_BODY_BYTES:
+        return None
+    if response.is_stream_consumed:
+        body = response.content
+        return body if len(body) == expected else None
+    if not expected:
+        return b''
+
+    # HTTPX's documented timeout extension bounds individual socket reads. The
+    # deadline additionally stops streams which yield a succession of small chunks.
+    timeouts = response.request.extensions.get('timeout')
+    if isinstance(timeouts, dict):
+        previous_read = timeouts.get('read')
+        timeouts['read'] = (min(previous_read, _ERROR_READ_TIMEOUT_SECONDS)
+                            if previous_read is not None else _ERROR_READ_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + _ERROR_BODY_DEADLINE_SECONDS
+    body = bytearray()
+    raw = response.iter_raw()
+    try:
+        for chunk in raw:
+            if time.monotonic() > deadline or len(chunk) > expected - len(body):
+                return None
+            body.extend(chunk)
+            if len(body) == expected:
+                return bytes(body)
+        return None
+    finally:
+        # Close the transport first; HTTPX's nested iterators can close it again
+        # when the raw iterator is finalized.
+        _close_error_response(response)
+        try:
+            raw.close()
+        except Exception:
+            pass
+
+
+def _close_error_response(response: httpx.Response) -> None:
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
+def _check_sse_status(response: httpx.Response) -> None:
+    if not response.is_success:
+        _close_error_response(response)
+        raise _StreamHTTPStatusError(
+            f'HTTP {response.status_code}', request=response.request, response=response,
+        )
 
 
 def _state_kind(state: object) -> str:
@@ -154,10 +254,11 @@ class PhoenixClient:
         self.verify = _tls_verify(ca_file)
         self.http = self._new_http_client(timeout=30.0)
 
-    def _new_http_client(self, timeout: float | httpx.Timeout) -> httpx.Client:
+    def _new_http_client(self, timeout: float | httpx.Timeout, *, for_sse: bool = False) -> httpx.Client:
         return httpx.Client(
-            timeout=timeout, headers=self._auth_headers(), verify=self.verify,
-            follow_redirects=False, trust_env=False,
+            timeout=timeout, headers={'Accept-Encoding': 'identity', **self._auth_headers()}, verify=self.verify,
+            follow_redirects=False, trust_env=False, cookies=_NoCookies(),
+            event_hooks={'response': [_check_sse_status if for_sse else _buffer_error_response]},
         )
 
     def _require_password_transport(self):
@@ -216,9 +317,14 @@ class PhoenixClient:
         # (slug not found); let other errors — connection failures, 5xx,
         # malformed JSON — propagate so the caller sees the real cause
         # instead of a misleading "not found" from the ID path.
-        resp = self.http.get(
-            f"{self.base_url}/api/conversations/by-slug/{encoded}"
-        )
+        try:
+            resp = self.http.get(
+                f"{self.base_url}/api/conversations/by-slug/{encoded}"
+            )
+        except _BufferedHTTPStatusError as e:
+            if e.response.status_code != 404:
+                raise
+            resp = e.response
         if resp.status_code == 200:
             return resp.json()['conversation']
         if resp.status_code != 404:
@@ -467,7 +573,7 @@ class PhoenixClient:
             pool=10.0,
         )
 
-        with self._new_http_client(timeout=sse_timeout) as client:
+        with self._new_http_client(timeout=sse_timeout, for_sse=True) as client:
             with connect_sse(client, "GET", url) as event_source:
                 try:
                     event_source.response.raise_for_status()
@@ -1386,47 +1492,31 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
     print(format_response(result))
 
 
-_MAX_CONFLICT_BODY_BYTES = 16 * 1024
-_MAX_CONFLICT_MESSAGE_CHARS = 1024
+_MAX_ERROR_BODY_BYTES = 16 * 1024
+_MAX_ERROR_MESSAGE_CHARS = 1024
+_ERROR_BODY_DEADLINE_SECONDS = 1.0
+_ERROR_READ_TIMEOUT_SECONDS = 0.5
 
 
-def _safe_conflict_message(response: httpx.Response) -> str | None:
-    """Decode a buffered Phoenix conflict without exposing transport errors."""
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError('Invalid JSON constant')
+
+
+def _safe_error_message(body: bytes) -> str | None:
     try:
-        request = response.request
-        authorization = request.headers.get('Authorization')
-        secret = None
-        if authorization is not None:
-            if authorization[:7].lower() != 'bearer ' or len(authorization) <= 7:
-                return None
-            secret = authorization[7:]
-
-        if response.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
-            return None
-        if not response.is_stream_consumed:
-            return None
-        body = response.content
-        if len(body) > _MAX_CONFLICT_BODY_BYTES:
-            return None
-
-        envelope = json.loads(body.decode('utf-8'))
+        envelope = json.loads(body.decode('utf-8'), parse_constant=_reject_json_constant)
         if not isinstance(envelope, dict):
             return None
-        message, error_type = envelope.get('error'), envelope.get('error_type')
-        if (not isinstance(message, str) or not message.strip()
-                or not isinstance(error_type, str) or not error_type.strip()):
+        message = envelope.get('error')
+        if not isinstance(message, str):
             return None
-        if secret:
-            message = message.replace(secret, '[redacted]')
         message = ''.join(char if char.isprintable() else ' ' for char in message).strip()
         if not message:
             return None
-        if len(message) > _MAX_CONFLICT_MESSAGE_CHARS:
-            message = message[:_MAX_CONFLICT_MESSAGE_CHARS] + '…'
-        if secret and secret in message:
-            return None
+        if len(message) > _MAX_ERROR_MESSAGE_CHARS:
+            message = message[:_MAX_ERROR_MESSAGE_CHARS] + '…'
         return message
-    except (httpx.HTTPError, OSError, RuntimeError, ValueError, RecursionError):
+    except (UnicodeError, ValueError, RecursionError):
         return None
 
 
@@ -1467,9 +1557,10 @@ def main_with_error_handling():
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     except httpx.HTTPStatusError as e:
-        message = (_safe_conflict_message(e.response)
-                   if e.response.status_code == 409 and not isinstance(e, _StreamHTTPStatusError)
-                   else None)
+        if isinstance(e, _BufferedHTTPStatusError):
+            message = e.safe_message
+        else:
+            message = None
         _report_http_error(e.response.status_code, message)
         sys.exit(1)
     except httpx.ConnectError as e:

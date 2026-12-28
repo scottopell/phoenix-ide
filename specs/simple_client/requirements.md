@@ -61,6 +61,14 @@ THE SYSTEM SHALL format output for LLM comprehension:
 WHEN displaying errors
 THE SYSTEM SHALL print to stderr with clear error indication
 
+WHEN an HTTP request receives an unsuccessful response
+THE SYSTEM SHALL report its status and exit non-zero, even if reading, decoding, or closing the response fails.
+If the request has an `Authorization` header, the client SHALL NOT inspect the response body or response headers, or print server-controlled details or exception text. It MAY add fixed guidance based only on the local operation and status. In particular, authenticated conflict details are suppressed because a server message can encode credentials in arbitrary ways.
+For an unauthenticated non-SSE response, the client SHALL inspect a body only when its media type is `application/json`, its content and transfer encodings are identity, and a valid `Content-Length` is at most 16 KiB. It SHALL reject other bodies without reading or decompressing them.
+The client SHALL read eligible bodies as raw bytes, stopping at the declared length and rejecting a chunk that exceeds the remaining allowance. It SHALL close the response and raw iterator without displaying close errors. It SHALL use a short per-read timeout and an overall deadline checked between chunks; a synchronous transport that does not yield or honor its read timeout cannot be interrupted by this deadline.
+WHEN an eligible body is a valid JSON object with a non-empty `error` string, THE SYSTEM SHALL include the string, whether or not `error_type` is present. It SHALL reject JSON containing `NaN`, `Infinity`, or `-Infinity`, replace non-printable characters with spaces, and limit the displayed message to 1024 characters plus a truncation marker.
+The client SHALL NOT print response headers, raw non-JSON bodies, or transport exception details, and SHALL NOT follow redirects.
+
 **Rationale:** Output must be easily parsed by LLM agents reading the response.
 
 ---
@@ -165,13 +173,10 @@ WHEN any interaction flag is used without `--conversation`
 THE SYSTEM SHALL exit with a usage error before contacting the server
 
 WHEN the conversation is not in the required state
-THE SYSTEM SHALL surface the server's valid conflict message and exit non-zero.
-Conflict messages SHALL be length-limited, stripped of terminal control characters, and have the request's bearer password redacted after JSON decoding.
-WHEN a conflict message cannot be safely read or validated, THE SYSTEM SHALL report the HTTP status instead.
+THE SYSTEM SHALL exit non-zero and report the HTTP conflict status. It SHALL suppress authenticated server conflict details and MAY display an eligible unauthenticated JSON message as specified in REQ-CLI-004.
 
 WHEN an SSE request receives an unsuccessful HTTP response
 THE SYSTEM SHALL report its status and exit non-zero without reading the response body.
-The client SHALL NOT print transport exception details.
 
 **Rationale:** An agent driving Phoenix needs to resolve the states that pause a conversation — questions, resumable errors, queued steering messages, and context exhaustion — not just send messages. Task approval flows are out of scope for this requirement (see `executive.md` for the deferral note).
 
@@ -250,6 +255,8 @@ THE SYSTEM SHALL refuse a supplied password before any request
 AND SHALL refuse to prompt for a password if the server requires authentication.
 The client SHALL permit HTTP requests without credentials.
 
+WHEN authenticating with a password, THE SYSTEM SHALL send it in an `Authorization: Bearer` header, not a cookie session.
+It SHALL ignore response cookies without parsing or storing them and SHALL NOT send `Cookie` headers.
 The same transport and credential policy SHALL apply to ordinary requests, authentication retries, and SSE.
 The client SHALL reject URL-embedded credentials, query strings and fragments, SHALL NOT follow redirects,
 and SHALL NOT use ambient proxy settings for these connections.

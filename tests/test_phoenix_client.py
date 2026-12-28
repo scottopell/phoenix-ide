@@ -1,4 +1,6 @@
+import base64
 import contextlib
+import gc
 import importlib.util
 import io
 import json
@@ -12,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -179,119 +182,365 @@ class PhoenixClientEndpointSafetyTests(unittest.TestCase):
                 if error_type is None:
                     self.assertIn('HTTP 401', output)
 
-    def run_interaction_conflict(self, body, content_type='application/json', secret='conflict-secret', status=409):
+    def test_unknown_model_400_shows_available_models(self):
+        message = "Model 'missing' is not available. Available models: model-a, model-b"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.server.requests.append((self.command, self.path))
+                self.send_json(200, {'auth_required': False, 'authenticated': True})
+
+            def do_POST(self):
+                self.server.requests.append((self.command, self.path))
+                self.server.payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                self.send_json(400, {'error': message})
+
+            def send_json(self, status, value):
+                body = json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.requests = []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            output = self.run_cli(['--api-url', f'http://127.0.0.1:{server.server_port}',
+                                   '--model', 'missing', 'hello'])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        self.assertEqual(server.requests, [('GET', '/api/auth/status'), ('POST', '/api/conversations/new')])
+        self.assertEqual(server.payload['model'], 'missing')
+        self.assertIn(f'API error: HTTP 400 - {message}', output)
+
+    def test_authenticated_errors_never_read_body_or_response_headers(self):
         httpx = phoenix_client.httpx
+        real_client = httpx.Client
+        secret = 'p%41ssword'
+        variants = (secret, 'p%41ss&#119;ord',
+                    json.dumps({'nested': secret}), base64.b64encode(secret.encode()).decode())
+
+        class Unreadable(httpx.SyncByteStream):
+            def __init__(self, body):
+                self.body, self.reads, self.closed = body, 0, False
+
+            def __iter__(self):
+                self.reads += 1
+                raise AssertionError('authenticated body was consumed')
+                yield self.body
+
+            def close(self):
+                self.closed = True
+
+        for status in (400, 409, 500):
+            for variant in variants:
+                body = json.dumps({'error': f'failure: {variant}'}).encode()
+                stream = Unreadable(body)
+                def handler(request):
+                    self.assertEqual(request.headers['Authorization'], f'Bearer {secret}')
+                    return httpx.Response(status, headers={'content-type': 'application/json',
+                        'content-length': str(len(body)), 'x-error': secret}, stream=stream)
+                transport = httpx.MockTransport(handler)
+                with self.subTest(status=status, variant=variant), \
+                     patch.object(httpx, 'Client', side_effect=lambda **kw: real_client(transport=transport, **kw)), \
+                     patch.object(phoenix_client, '_bounded_error_body') as body_reader:
+                    output = self.run_cli(['--api-url', 'https://example.test', '--password', secret, '--version'])
+                    body_reader.assert_not_called()
+                self.assertEqual(output.strip(), f'=== VERSION ===\nAPI error: HTTP {status}')
+                self.assertNotIn(secret, output)
+                self.assertNotIn(variant, output)
+                self.assertEqual(stream.reads, 0)
+                self.assertTrue(stream.closed)
+
+    def test_any_actual_authorization_header_suppresses_diagnostics(self):
+        httpx = phoenix_client.httpx
+        for authorization in ('', 'Basic password', 'Bearer actual-secret'):
+            stream = Mock(spec=httpx.SyncByteStream)
+            stream.__iter__ = Mock(side_effect=AssertionError('body read'))
+            transport = httpx.MockTransport(lambda request: httpx.Response(409, stream=stream))
+            with self.subTest(authorization=authorization), httpx.Client(
+                transport=transport, event_hooks={'response': [phoenix_client._buffer_error_response]}
+            ) as client, patch.object(phoenix_client, 'main', side_effect=lambda **kw: client.get(
+                'https://example.test', headers={'Authorization': authorization})):
+                self.assertEqual(self.run_cli([]).strip(), 'API error: HTTP 409')
+                stream.__iter__.assert_not_called()
+
+    def test_unauthenticated_json_diagnostics_use_the_real_hook(self):
+        httpx = phoenix_client.httpx
+        real_client = httpx.Client
+        message = 'bad\x1b[31m\nnext\x00line ' + 'X' * 1100
+        body = json.dumps({'error': message}).encode()
+        transport = httpx.MockTransport(lambda request: httpx.Response(400,
+            headers={'content-type': 'Application/JSON; charset=utf-8', 'content-length': str(len(body)),
+                     'x-error': 'never-display-this-header'}, stream=httpx.ByteStream(body)))
+        with patch.object(httpx, 'Client', side_effect=lambda **kw: real_client(transport=transport, **kw)):
+            output = self.run_cli(['--api-url', 'http://example.test', '--version'])
+        shown = output.strip().removeprefix('=== VERSION ===\nAPI error: HTTP 400 - ')
+        self.assertEqual(shown, ('bad [31m next line ' + 'X' * 1100)[:1024] + '…')
+        self.assertNotIn('never-display-this-header', output)
+
+    def test_unauthenticated_error_bounds_and_invalid_bodies(self):
+        httpx = phoenix_client.httpx
+        limit = phoenix_client._MAX_ERROR_BODY_BYTES
+        prefix = b'{"error":"use a valid model"}'
+        class Stream(httpx.SyncByteStream):
+            def __init__(self, chunks):
+                self.chunks, self.reads, self.closed = chunks, 0, False
+            def __iter__(self):
+                for chunk in self.chunks:
+                    self.reads += 1
+                    yield chunk
+            def close(self):
+                self.closed = True
+        cases = (
+            ({'content-type': 'application/json', 'content-length': str(limit)}, [prefix + b' ' * (limit-len(prefix))], 1, ' - use a valid model'),
+            ({'content-type': 'application/json', 'content-length': str(limit+1)}, [prefix], 0, ''),
+            ({'content-type': 'application/json', 'content-length': '2'}, [b'XXX'], 1, ''),
+            ({'content-type': 'application/json', 'content-length': '2'}, [b'{}', b'XXX'], 1, ''),
+            ({'content-type': 'application/json', 'content-length': '2'}, [b'\xff\xff'], 1, ''),
+            ({'content-type': 'application/json', 'content-length': '10'}, [b'{'], 1, ''),
+            ({'content-type': 'text/html', 'content-length': '2'}, [b'{}'], 0, ''),
+            ({'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': '2'}, [b'{}'], 0, ''),
+            ({'content-type': 'application/json', 'transfer-encoding': 'chunked', 'content-length': '2'}, [b'{}'], 0, ''),
+            ({'content-type': 'application/json'}, [b'{}'], 0, ''),
+            ({'content-type': 'application/json', 'content-length': 'bad'}, [b'{}'], 0, ''),
+        )
+        for headers, chunks, reads, suffix in cases:
+            stream = Stream(chunks)
+            transport = httpx.MockTransport(lambda request: httpx.Response(409, headers=headers, stream=stream))
+            with self.subTest(headers=headers, chunks=len(chunks)), httpx.Client(transport=transport,
+                event_hooks={'response': [phoenix_client._buffer_error_response]}) as client, \
+                patch.object(phoenix_client, 'main', side_effect=lambda **kw: client.get('http://example.test')):
+                self.assertEqual(self.run_cli([]).strip(), 'API error: HTTP 409' + suffix)
+                self.assertEqual(stream.reads, reads)
+                self.assertTrue(stream.closed)
+        for body in (b'{"error":"hello", "nested":[NaN]}', b'{"error":" "}', b'[]', b'[' * 2000):
+            self.assertIsNone(phoenix_client._safe_error_message(body))
+
+    def test_error_status_survives_read_and_close_failures(self):
+        httpx = phoenix_client.httpx
+        class BrokenRead(httpx.SyncByteStream):
+            def __iter__(self):
+                raise OSError('private read exception')
+                yield b''
+            def close(self):
+                raise OSError('private close exception')
+        headers = {'content-type': 'application/json', 'content-length': '10'}
+        for hook in (phoenix_client._buffer_error_response, phoenix_client._check_sse_status):
+            transport = httpx.MockTransport(lambda request: httpx.Response(503, headers=headers, stream=BrokenRead()))
+            with self.subTest(hook=hook.__name__), httpx.Client(transport=transport,
+                event_hooks={'response': [hook]}) as client, \
+                patch.object(phoenix_client, 'main', side_effect=lambda **kw: client.get('http://example.test')):
+                self.assertEqual(self.run_cli([]).strip(), 'API error: HTTP 503')
+
+    def test_idempotent_iterator_cleanup_failure_is_not_unraisable(self):
+        httpx = phoenix_client.httpx
+        class BrokenClose(httpx.SyncByteStream):
+            def __init__(self):
+                self.closed = False
+            def __iter__(self):
+                try:
+                    yield b'{"error":"conflict"}'
+                except BaseException:
+                    self.close()
+                    raise
+            def close(self):
+                if not self.closed:
+                    self.closed = True
+                    raise OSError('private close exception')
+        for length in (20, 19):
+            stream = BrokenClose()
+            transport = httpx.MockTransport(lambda request: httpx.Response(409,
+                headers={'content-type': 'application/json', 'content-length': str(length)}, stream=stream))
+            unraisable = []
+            with self.subTest(length=length), patch.object(sys, 'unraisablehook', side_effect=unraisable.append), \
+                httpx.Client(transport=transport, event_hooks={'response': [phoenix_client._buffer_error_response]}) as client, \
+                patch.object(phoenix_client, 'main', side_effect=lambda **kw: client.get('http://example.test')):
+                self.assertTrue(self.run_cli([]).startswith('API error: HTTP 409'))
+                gc.collect()
+                self.assertEqual(unraisable, [])
+
+    def test_authenticated_interaction_conflict_shows_only_status(self):
+        httpx = phoenix_client.httpx
+        real_client = httpx.Client
+        calls = []
+        class Unreadable(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError('conflict body read')
+                yield b''
+        def handler(request):
+            calls.append(request.url.path)
+            if request.url.path.endswith('/auth/status'):
+                return httpx.Response(200, json={'auth_required': True, 'authenticated': True})
+            if '/by-slug/' in request.url.path:
+                return httpx.Response(200, json={'conversation': {'id': 'c', 'slug': 'c'}})
+            return httpx.Response(409, headers={'content-type': 'application/json',
+                'content-length': '10', 'x-conflict': 'sensitive'}, stream=Unreadable())
+        transport = httpx.MockTransport(handler)
+        with patch.object(httpx, 'Client', side_effect=lambda **kw: real_client(transport=transport, **kw)):
+            output = self.run_cli(['--api-url', 'https://example.test', '--password', 'password',
+                                   '-c', 'c', '--continue', 'handoff'])
+        self.assertEqual(output.strip(), 'API error: HTTP 409')
+        self.assertEqual(calls, ['/api/auth/status', '/api/conversations/by-slug/c', '/api/conversations/c/continue'])
+
+    def test_slug_404_fallback_preserves_status_and_never_reads_authenticated_body(self):
+        httpx = phoenix_client.httpx
+        real_client = httpx.Client
+        calls = []
+        class Unreadable(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError('404 body read')
+                yield b''
+        def handler(request):
+            calls.append(request.url.path)
+            if '/by-slug/' in request.url.path:
+                return httpx.Response(404, stream=Unreadable())
+            return httpx.Response(200, json={'conversation': {'id': 'id'}})
+        transport = httpx.MockTransport(handler)
+        with patch.object(httpx, 'Client', side_effect=lambda **kw: real_client(transport=transport, **kw)):
+            client = phoenix_client.PhoenixClient('https://example.test', password='password')
+            try:
+                self.assertEqual(client.get_conversation('id'), {'id': 'id'})
+            finally:
+                client.http.close()
+        self.assertEqual(calls, ['/api/conversations/by-slug/id', '/api/conversations/id'])
+
+    def test_slug_non_404_does_not_fall_back(self):
+        httpx = phoenix_client.httpx
+        real_client = httpx.Client
+        calls = []
+        def handler(request):
+            calls.append(request.url.path)
+            return httpx.Response(500, stream=httpx.ByteStream(b'failure'))
+        transport = httpx.MockTransport(handler)
+        with patch.object(httpx, 'Client', side_effect=lambda **kw: real_client(transport=transport, **kw)):
+            client = phoenix_client.PhoenixClient('https://example.test', password='password')
+            try:
+                with self.assertRaises(httpx.HTTPStatusError) as error:
+                    client.get_conversation('id')
+                self.assertEqual(error.exception.response.status_code, 500)
+            finally:
+                client.http.close()
+        self.assertEqual(calls, ['/api/conversations/by-slug/id'])
+
+    def test_plain_http_status_exceptions_never_display_authenticated_details(self):
+        httpx = phoenix_client.httpx
+        request = httpx.Request('GET', 'https://example.test', headers={'Authorization': 'Bearer secret'})
+        response = httpx.Response(409, request=request, json={'error': 'secret'})
+        with patch.object(phoenix_client, 'main', side_effect=lambda **kw: response.raise_for_status()):
+            self.assertEqual(self.run_cli([]).strip(), 'API error: HTTP 409')
+
+    def test_error_hook_limits_real_slow_trickle_and_stalled_read(self):
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(409)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', '1000')
+                self.end_headers()
+                try:
+                    for _ in range(50):
+                        self.wfile.write(b'x')
+                        self.wfile.flush()
+                        time.sleep(self.server.interval)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        for interval in (0.05, 0.8):
+            server = ThreadingHTTPServer(('127.0.0.1', 0), SlowHandler)
+            server.daemon_threads = True
+            server.interval = interval
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                start = time.monotonic()
+                output = self.run_cli(['--api-url', f'http://127.0.0.1:{server.server_port}', '--version'])
+                elapsed = time.monotonic() - start
+                self.assertEqual(output.strip(), '=== VERSION ===\nAPI error: HTTP 409')
+                self.assertLess(elapsed, 2.0)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+    def test_redirect_with_invalid_location_reports_status_without_following(self):
+        httpx = phoenix_client.httpx
+        real_client = httpx.Client
         calls = []
 
         def handler(request):
-            calls.append((request.method, request.url.path))
-            if request.url.path == '/api/auth/status':
-                return httpx.Response(200, json={'auth_required': True, 'authenticated': True})
-            if request.url.path == '/api/conversations/by-slug/c':
-                return httpx.Response(200, json={'conversation': {'id': 'c', 'slug': 'c'}})
-            return httpx.Response(status, headers={'content-type': content_type}, content=body)
+            calls.append(str(request.url))
+            return httpx.Response(302, headers={'location': 'https://other.test:invalid/redirect'},
+                                  json={'error': 'no redirect'})
 
         transport = httpx.MockTransport(handler)
-        def new_client(client, timeout):
-            return httpx.Client(transport=transport, headers=client._auth_headers(), follow_redirects=False)
+        with patch.object(httpx, 'Client', side_effect=lambda **kwargs: real_client(transport=transport, **kwargs)):
+            output = self.run_cli(['--api-url', 'http://example.test', '--version'])
+        self.assertEqual(output.strip(), '=== VERSION ===\nAPI error: HTTP 302 - no redirect')
+        self.assertEqual(calls, ['http://example.test/api/version'])
 
-        with patch.object(phoenix_client.PhoenixClient, '_new_http_client', new_client):
-            output = self.run_cli(['--api-url', 'https://example.test', '--password', secret,
-                                   '-c', 'c', '--continue', 'handoff'])
-        self.assertEqual(calls, [('GET', '/api/auth/status'), ('GET', '/api/conversations/by-slug/c'),
-                                 ('POST', '/api/conversations/c/continue')])
-        self.assertNotIn('Traceback', output)
-        return output
-
-    def test_interaction_conflict_shows_phoenix_error(self):
-        body = json.dumps({'error': 'Conversation is not context-exhausted',
-                           'error_type': 'not_context_exhausted', 'continuation_id': 'c2'}).encode()
-        output = self.run_interaction_conflict(body)
-        self.assertIn('API error: HTTP 409 - Conversation is not context-exhausted', output)
-        self.assertNotIn('conflict-secret', output)
-        self.assertNotIn('not_context_exhausted', output)
-
-    def test_conflict_redacts_bearer_password_after_json_decoding(self):
-        for secret in ('conflict-secret', 'se"c\\ret', ' leading\tsecret'):
-            encoded_secret = ''.join(f'\\u{ord(char):04x}' for char in secret)
-            direct = json.dumps({'error': f'Conflict for Bearer {secret}; password {secret}',
-                                 'error_type': 'conflict'}).encode()
-            escaped = ('{"error":"Conflict for Bearer ' + encoded_secret
-                       + '; password ' + encoded_secret + '","error_type":"conflict"}').encode()
-            for body in (direct, escaped):
-                with self.subTest(secret=repr(secret), escaped=body == escaped):
-                    output = self.run_interaction_conflict(body, secret=secret)
-                    self.assertIn('API error: HTTP 409 - Conflict for Bearer [redacted]; password [redacted]', output)
-                    self.assertNotIn(secret, output)
-                    self.assertNotIn(encoded_secret, output)
-
-    def test_invalid_or_unsafe_conflicts_fall_back_to_status(self):
-        invalid = (
-            (b'not json conflict-secret', 'application/json'),
-            (b'{"error":"conflict-secret"}', 'application/json'),
-            (b'{"error":"conflict-secret","error_type":null}', 'application/json'),
-            (b'{"error":" ","error_type":"conflict"}', 'application/json'),
-            (b'{"error":["conflict-secret"],"error_type":"conflict"}', 'application/json'),
-            (b'["conflict-secret"]', 'application/json'),
-            (b'{"error":"conflict-secret","error_type":"conflict"}', 'text/plain'),
-            (b'{"error":"conflict-secret","error_type":"conflict"}' + b' ' * 17000, 'application/json'),
-            (b'{"error":"\xff","error_type":"conflict"}', 'application/json'),
-            (b'[' * 2000 + b']' * 2000, 'application/json'),
-        )
-        for body, content_type in invalid:
-            with self.subTest(body_length=len(body), content_type=content_type):
-                output = self.run_interaction_conflict(body, content_type)
-                self.assertEqual(output.strip(), 'API error: HTTP 409')
-                self.assertNotIn('conflict-secret', output)
-        body = json.dumps({'error': 'conflict-secret', 'error_type': 'conflict'}).encode()
-        self.assertEqual(self.run_interaction_conflict(body, status=500).strip(), 'API error: HTTP 500')
-
-    def test_conflict_falls_back_if_sanitization_or_redaction_recreates_secret(self):
-        for secret, message in (('redacted', 'redacted'), ('a b', 'a\nb')):
-            with self.subTest(secret=secret):
-                body = json.dumps({'error': message, 'error_type': 'conflict'}).encode()
-                output = self.run_interaction_conflict(body, secret=secret)
-                self.assertEqual(output.strip(), 'API error: HTTP 409')
-                self.assertNotIn(secret, output)
-
-    def test_conflict_requires_safe_request_authorization(self):
+    def test_sse_client_never_buffers_error_bodies_and_still_streams_success(self):
         httpx = phoenix_client.httpx
-        body = {'error': 'Server conflict', 'error_type': 'conflict'}
-        missing_request = httpx.Response(409, json=body)
-        self.assertIsNone(phoenix_client._safe_conflict_message(missing_request))
-        for header, expected in ((None, 'Server conflict'), ('Basic password', None),
-                                 ('Bearer ', None), ('bEaReR password', 'Server conflict')):
-            with self.subTest(header=header):
-                headers = {} if header is None else {'Authorization': header}
-                request = httpx.Request('GET', 'https://example.test', headers=headers)
-                response = httpx.Response(409, json=body, request=request)
-                self.assertEqual(phoenix_client._safe_conflict_message(response), expected)
+        real_client = httpx.Client
+        secret = 'sse-transport-secret'
+        valid_event = b'event: init\ndata: {"conversation":{"state":"awaiting_user_response"},"messages":[]}\n\n'
 
-    def test_conflict_message_does_not_read_an_unbuffered_response(self):
-        httpx = phoenix_client.httpx
+        class TrackedStream(httpx.SyncByteStream):
+            def __init__(self, body, unreadable=False):
+                self.body = body
+                self.unreadable = unreadable
+                self.reads = 0
+                self.closed = False
 
-        class Unreadable(httpx.SyncByteStream):
             def __iter__(self):
-                raise AssertionError('conflict body must not be read')
+                self.reads += 1
+                if self.unreadable:
+                    raise AssertionError('SSE error body was read')
+                yield self.body
 
-        response = httpx.Response(
-            409, request=httpx.Request('POST', 'https://example.test'),
-            headers={'content-type': 'application/json', 'content-length': '10'}, stream=Unreadable(),
-        )
-        self.assertIsNone(phoenix_client._safe_conflict_message(response))
+            def close(self):
+                self.closed = True
 
-    def test_conflict_message_is_sanitized_bounded_and_redacted_before_truncation(self):
-        message = ('A' * 1015 + 'conflict-secret' + '\x1b[31m\n' + 'X' * 2000)
-        body = json.dumps({'error': message, 'error_type': 'conflict'}).encode()
-        output = self.run_interaction_conflict(body)
-        shown = output.removeprefix('API error: HTTP 409 - ').rstrip('\n')
-        self.assertLessEqual(len(shown), phoenix_client._MAX_CONFLICT_MESSAGE_CHARS + 1)
-        self.assertTrue(shown.endswith('…'))
-        self.assertNotIn('conflict-secret', output)
-        self.assertNotIn('conflict-', output)
-        body = json.dumps({'error': 'bad\x1b[31m\nnext\x00line', 'error_type': 'conflict'}).encode()
-        output = self.run_interaction_conflict(body)
-        self.assertEqual(output.strip(), 'API error: HTTP 409 - bad [31m next line')
+        for status in (302, 400, 200):
+            calls = []
+            stream = TrackedStream(valid_event, unreadable=status != 200)
+            def handler(request):
+                calls.append((str(request.url), request.headers.get('Accept'), request.headers.get('Authorization')))
+                headers = {'content-type': 'text/event-stream', 'location': 'https://other.test:invalid/redirect'}
+                if status != 200:
+                    headers['content-encoding'] = 'gzip'
+                return httpx.Response(status, headers=headers, stream=stream)
+
+            transport = httpx.MockTransport(handler)
+            with self.subTest(status=status), patch.object(
+                httpx, 'Client', side_effect=lambda **kwargs: real_client(transport=transport, **kwargs)
+            ):
+                client = phoenix_client.PhoenixClient('https://example.test', password=secret)
+                try:
+                    if status == 200:
+                        result = client.stream_until_complete('c', 1)
+                        self.assertEqual(result['conversation']['state'], 'awaiting_user_response')
+                    else:
+                        with patch.object(phoenix_client, 'main', side_effect=lambda **kwargs: client.stream_until_complete('c', 1)):
+                            output = self.run_cli([])
+                        self.assertEqual(output.strip(), f'API error: HTTP {status}')
+                        self.assertNotIn(secret, output)
+                finally:
+                    client.http.close()
+            self.assertEqual(calls, [('https://example.test/api/conversations/c/stream',
+                                      'text/event-stream', f'Bearer {secret}')])
+            self.assertEqual(stream.reads, 1 if status == 200 else 0)
+            self.assertTrue(stream.closed)
 
     def test_sse_http_errors_do_not_read_slow_trickle_bodies(self):
         httpx = phoenix_client.httpx
@@ -312,7 +561,7 @@ class PhoenixClientEndpointSafetyTests(unittest.TestCase):
             def close(self):
                 self.closed = True
 
-        for status in (409, 302, 401):
+        for status in (302, 400, 401, 403, 404, 409, 500):
             stream, calls = SlowTrickle(), []
 
             def handler(request):
@@ -328,7 +577,7 @@ class PhoenixClientEndpointSafetyTests(unittest.TestCase):
                 return httpx.Response(status, headers=headers, stream=stream)
 
             transport = httpx.MockTransport(handler)
-            def new_client(client, timeout):
+            def new_client(client, timeout, *, for_sse=False):
                 return httpx.Client(transport=transport, headers=client._auth_headers(), follow_redirects=False)
 
             with self.subTest(status=status), patch.object(phoenix_client.PhoenixClient, '_new_http_client', new_client):
@@ -381,16 +630,17 @@ class PhoenixClientEndpointSafetyTests(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 1.0)
             self.assertEqual(output.strip(), 'API error: HTTP 409')
 
-    def test_sse_buffered_conflict_reports_status_only(self):
+    def test_sse_buffered_errors_report_status_only(self):
         httpx = phoenix_client.httpx
         client = phoenix_client.PhoenixClient('https://example.test', password='sse-secret')
         self.addCleanup(client.http.close)
-        transport = httpx.MockTransport(lambda request: httpx.Response(
-            409, json={'error': 'Busy: sse-secret', 'error_type': 'agent_busy'}))
-        with patch.object(client, '_new_http_client', side_effect=lambda timeout: httpx.Client(
-                 transport=transport, headers=client._auth_headers())), \
-             patch.object(phoenix_client, 'main', side_effect=lambda **kwargs: client.stream_until_complete('c', 1)):
-            self.assertEqual(self.run_cli([]).strip(), 'API error: HTTP 409')
+        for status in (400, 401, 403, 404, 409, 500):
+            transport = httpx.MockTransport(lambda request: httpx.Response(
+                status, json={'error': 'Busy: sse-secret', 'error_type': 'agent_busy'}))
+            with self.subTest(status=status), patch.object(client, '_new_http_client', side_effect=lambda timeout, *, for_sse=False: httpx.Client(
+                     transport=transport, headers=client._auth_headers())), \
+                 patch.object(phoenix_client, 'main', side_effect=lambda **kwargs: client.stream_until_complete('c', 1)):
+                self.assertEqual(self.run_cli([]).strip(), f'API error: HTTP {status}')
 
     def test_sse_requires_successful_status_and_reports_non_sse(self):
         httpx = phoenix_client.httpx
@@ -404,7 +654,7 @@ class PhoenixClientEndpointSafetyTests(unittest.TestCase):
                 seen.append(request.headers['Authorization'])
                 return httpx.Response(status, headers={'content-type': content_type}, text=valid_event)
             transport = httpx.MockTransport(handler)
-            def new_client(timeout):
+            def new_client(timeout, *, for_sse=False):
                 return httpx.Client(transport=transport, headers=client._auth_headers(), follow_redirects=False)
             with self.subTest(status=status, content_type=content_type), \
                  patch.object(client, '_new_http_client', new_client), \
@@ -416,9 +666,57 @@ class PhoenixClientEndpointSafetyTests(unittest.TestCase):
                 self.assertIn(f'HTTP {status}' if status != 200 else 'did not return an event stream', output)
         transport = httpx.MockTransport(lambda request: httpx.Response(
             200, headers={'content-type': 'text/event-stream'}, text=valid_event))
-        with patch.object(client, '_new_http_client', side_effect=lambda timeout: httpx.Client(transport=transport)):
+        with patch.object(client, '_new_http_client', side_effect=lambda timeout, *, for_sse=False: httpx.Client(transport=transport)):
             result = client.stream_until_complete('c', 1)
         self.assertEqual(result['conversation']['state'], 'awaiting_user_response')
+
+
+class _CookieHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.respond()
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        self.respond()
+
+    def respond(self):
+        authorization = self.headers.get('Authorization')
+        self.server.requests.append((self.command, self.path, authorization, self.headers.get('Cookie')))
+        authenticated = authorization == 'Bearer test-password'
+        if self.path == '/api/auth/status':
+            status, body, content_type = 200, json.dumps({
+                'auth_required': self.server.auth_required, 'authenticated': authenticated,
+            }).encode(), 'application/json'
+        elif (self.server.auth_required and not authenticated) or self.path == '/api/version':
+            status, body, content_type = 401, b'{"error":"test-password cookie-secret"}', 'application/json'
+        elif self.path == '/api/conversations/by-slug/id':
+            status, body, content_type = 404, b'{"error":"test-password cookie-secret"}', 'application/json'
+        elif self.path == '/api/conversations/id':
+            status, body, content_type = 200, b'{"conversation":{"id":"id","slug":"id"}}', 'application/json'
+        elif self.path == '/api/conversations/id/diff':
+            status, body, content_type = 200, b'{"files":[],"comparator":"main"}', 'application/json'
+        elif self.path == '/api/conversations/id/chat':
+            status, body, content_type = 200, b'{}', 'application/json'
+        elif self.path == '/api/conversations/id/stream':
+            status = self.server.stream_status
+            body = (b'event: init\ndata: {"conversation":{"state":"awaiting_user_response"},'
+                    b'"messages":[]}\n\n') if status == 200 else b'{"error":"test-password cookie-secret"}'
+            content_type = 'text/event-stream' if status == 200 else 'application/json'
+        else:
+            status, body, content_type = 500, b'{}', 'application/json'
+        self.send_response(status)
+        if cookie := self.server.cookies.get(self.path):
+            self.send_header('Set-Cookie', cookie)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+            pass
+
+    def log_message(self, format, *args):
+        pass
 
 
 class PhoenixClientTlsTests(unittest.TestCase):
@@ -568,6 +866,151 @@ class PhoenixClientTlsTests(unittest.TestCase):
             [sys.executable, str(Path(__file__).parents[1] / "phoenix-client.py"), *args],
             env=child_env, capture_output=True, text=True, timeout=10,
         )
+
+    def cookie_server(self, *, tls=True):
+        server = _PhoenixServer(('127.0.0.1', 0), _CookieHandler)
+        server.requests = []
+        server.cookies = {}
+        server.auth_required = True
+        server.stream_status = 200
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(self.root / 'valid.pem', self.root / 'valid.key')
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        scheme, host = ('https', 'localhost') if tls else ('http', '127.0.0.1')
+        return server, f'{scheme}://{host}:{server.server_port}'
+
+    def test_malformed_cookies_cannot_break_401_or_slug_fallback(self):
+        server, url = self.cookie_server()
+        malformed = ('session=cookie-secret; Max-Age', 'session=cookie-secret-é; Path=/')
+        for cookie in malformed:
+            with self.subTest(cookie=cookie):
+                server.requests.clear()
+                server.cookies = {'/api/version': cookie}
+                result = self.cli('--api-url', url, '--ca-cert', str(self.ca), '--password',
+                                  'test-password', '--version', PYTHONWARNINGS='always')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stderr.strip(), 'API error: HTTP 401')
+                self.assertEqual(server.requests, [('GET', '/api/version', 'Bearer test-password', None)])
+                self.assertNotIn('test-password', result.stdout + result.stderr)
+                self.assertNotIn('cookie-secret', result.stdout + result.stderr)
+
+                server.requests.clear()
+                server.cookies = {
+                    '/api/auth/status': 'session=valid-cookie; Path=/',
+                    '/api/conversations/by-slug/id': cookie,
+                    '/api/conversations/id': 'session=valid-cookie; Path=/',
+                }
+                result = self.cli('--api-url', url, '--ca-cert', str(self.ca), '--password',
+                                  'test-password', '-c', 'id', '--diff', PYTHONWARNINGS='always')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertIn('=== DIFF', result.stdout)
+                self.assertEqual(server.requests, [
+                    ('GET', '/api/auth/status', 'Bearer test-password', None),
+                    ('GET', '/api/conversations/by-slug/id', 'Bearer test-password', None),
+                    ('GET', '/api/conversations/id', 'Bearer test-password', None),
+                    ('GET', '/api/conversations/id/diff', 'Bearer test-password', None),
+                ])
+                self.assertNotIn('test-password', result.stdout + result.stderr)
+                self.assertNotIn('cookie-secret', result.stdout + result.stderr)
+
+    def test_malformed_cookies_cannot_break_sse_error(self):
+        server, url = self.cookie_server()
+        server.stream_status = 401
+        for cookie in ('session=cookie-secret; Max-Age', 'session=cookie-secret-é; Path=/'):
+            with self.subTest(cookie=cookie):
+                server.requests.clear()
+                server.cookies = {'/api/auth/status': 'session=valid-cookie; Path=/',
+                                  '/api/conversations/id/stream': cookie}
+                result = self.cli('--api-url', url, '--ca-cert', str(self.ca), '--password',
+                                  'test-password', '-c', 'id', '--timeout', '2', 'hello',
+                                  PYTHONWARNINGS='always')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stderr.splitlines(), [
+                    'Continuing conversation: id', 'Sending message...', 'Streaming response...',
+                    'API error: HTTP 401',
+                ])
+                self.assertEqual(server.requests, [
+                    ('GET', '/api/auth/status', 'Bearer test-password', None),
+                    ('GET', '/api/conversations/by-slug/id', 'Bearer test-password', None),
+                    ('GET', '/api/conversations/id', 'Bearer test-password', None),
+                    ('POST', '/api/conversations/id/chat', 'Bearer test-password', None),
+                    ('GET', '/api/conversations/id/stream', 'Bearer test-password', None),
+                ])
+                self.assertNotIn('test-password', result.stdout + result.stderr)
+                self.assertNotIn('cookie-secret', result.stdout + result.stderr)
+
+    def test_uncredentialed_http_ignores_cookies_on_fallback_and_sse(self):
+        server, url = self.cookie_server(tls=False)
+        server.auth_required = False
+        server.cookies = {
+            '/api/auth/status': 'session=cookie-secret; Max-Age',
+            '/api/conversations/by-slug/id': 'session=cookie-secret-é; Path=/',
+            '/api/conversations/id': 'session=valid-cookie; Path=/',
+            '/api/conversations/id/stream': 'session=cookie-secret; Max-Age',
+        }
+        client = self.client(url)
+        stderr = io.StringIO()
+        with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stderr(stderr):
+            warnings.simplefilter('always')
+            client.ensure_authenticated()
+            self.assertEqual(client.get_conversation('id')['id'], 'id')
+            result = client.stream_until_complete('id', 2)
+            self.assertEqual(result['conversation']['state'], 'awaiting_user_response')
+        self.assertEqual(caught, [])
+        self.assertEqual(stderr.getvalue(), '')
+        self.assertEqual(list(client.http.cookies.jar), [])
+        self.assertEqual(server.requests, [
+            ('GET', '/api/auth/status', None, None),
+            ('GET', '/api/conversations/by-slug/id', None, None),
+            ('GET', '/api/conversations/id', None, None),
+            ('GET', '/api/conversations/id/stream', None, None),
+        ])
+
+    def test_reauthentication_and_sse_use_fresh_cookie_free_jars(self):
+        server, url = self.cookie_server()
+        server.cookies = {
+            '/api/auth/status': 'session=valid-cookie; Path=/',
+            '/api/conversations/id/stream': 'session=cookie-secret; Max-Age',
+        }
+        client = self.client(url, ca_file=str(self.ca))
+        initial_jar = client.http.cookies.jar
+        stderr = io.StringIO()
+        with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stderr(stderr), \
+             patch('getpass.getpass', return_value='test-password'):
+            warnings.simplefilter('always')
+            client.ensure_authenticated()
+            authenticated_jar = client.http.cookies.jar
+            self.assertIsNot(initial_jar, authenticated_jar)
+            self.assertEqual(list(initial_jar), [])
+            self.assertEqual(list(authenticated_jar), [])
+            client.http.cookies.set('session', 'manually-added')
+            self.assertEqual(list(authenticated_jar), [])
+            jars = []
+            original = client._new_http_client
+            def capture_jar(*args, **kwargs):
+                http = original(*args, **kwargs)
+                jars.append(http.cookies.jar)
+                return http
+            with patch.object(client, '_new_http_client', side_effect=capture_jar):
+                result = client.stream_until_complete('id', 2)
+            self.assertEqual(result['conversation']['state'], 'awaiting_user_response')
+            self.assertEqual(len(jars), 1)
+            self.assertIsNot(jars[0], authenticated_jar)
+            self.assertEqual(list(jars[0]), [])
+        self.assertEqual(caught, [])
+        self.assertEqual(stderr.getvalue(), '')
+        self.assertEqual(server.requests, [
+            ('GET', '/api/auth/status', None, None),
+            ('GET', '/api/auth/status', 'Bearer test-password', None),
+            ('GET', '/api/conversations/id/stream', 'Bearer test-password', None),
+        ])
 
     def test_verification_error_detection_finds_wrapped_ssl_errors(self):
         error = phoenix_client.httpx.ConnectError("connection failed")
