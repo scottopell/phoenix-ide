@@ -21,24 +21,132 @@ REQ-CLI-009: Interaction (--respond, --dismiss-question, --dismiss-error, --canc
 REQ-CLI-010: Introspection (--diff, --git-status, --usage, --system-prompt, --tasks)
 REQ-CLI-011: Discovery (--list-conversations, --search-conversations)
 REQ-CLI-012: Platform & Config (--version, --deployment, --env, --mcp-status, --usage-overview, --trajectory-export)
+REQ-CLI-013: Verified TLS and credential transport
 """
 
 import base64
 import json
+import math
 import os
+import re
+import ssl
 import sys
 import time
+from http.cookiejar import CookieJar
 from pathlib import Path
 from urllib.parse import quote
 
 import click
 import httpx
-from httpx_sse import connect_sse
+from httpx_sse import SSEError, connect_sse
 
 
 class PhoenixError(Exception):
     """Phoenix API error."""
     pass
+
+
+class _NoCookies(CookieJar):
+    """The client authenticates with a bearer token, never a cookie session."""
+
+    def extract_cookies(self, response, request):
+        pass
+
+    def add_cookie_header(self, request):
+        pass
+
+    def set_cookie(self, cookie):
+        pass
+
+
+class _StreamHTTPStatusError(httpx.HTTPStatusError):
+    """An HTTP failure from an SSE request, whose body is not inspected."""
+
+
+class _BufferedHTTPStatusError(httpx.HTTPStatusError):
+    def __init__(self, response: httpx.Response, safe_message: str | None):
+        super().__init__(f'HTTP {response.status_code}', request=response.request, response=response)
+        self.safe_message = safe_message
+
+
+def _buffer_error_response(response: httpx.Response) -> None:
+    if response.is_success:
+        return
+    message = None
+    try:
+        if 'authorization' not in response.request.headers:
+            body = _bounded_error_body(response)
+            if body is not None:
+                message = _safe_error_message(body)
+    except Exception:
+        pass
+    _close_error_response(response)
+    raise _BufferedHTTPStatusError(response, message) from None
+
+
+def _bounded_error_body(response: httpx.Response) -> bytes | None:
+    if response.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
+        return None
+    if response.headers.get('content-encoding', 'identity').strip().lower() != 'identity':
+        return None
+    if response.headers.get('transfer-encoding', 'identity').strip().lower() != 'identity':
+        return None
+    length = response.headers.get('content-length', '').strip()
+    if not length.isascii() or not length.isdigit():
+        return None
+    significant = length.lstrip('0')
+    if len(significant) > 5:
+        return None
+    expected = int(significant or '0')
+    if expected > _MAX_ERROR_BODY_BYTES:
+        return None
+    if response.is_stream_consumed:
+        body = response.content
+        return body if len(body) == expected else None
+    if not expected:
+        return b''
+
+    # HTTPX's documented timeout extension bounds individual socket reads. The
+    # deadline additionally stops streams which yield a succession of small chunks.
+    timeouts = response.request.extensions.get('timeout')
+    if isinstance(timeouts, dict):
+        previous_read = timeouts.get('read')
+        timeouts['read'] = (min(previous_read, _ERROR_READ_TIMEOUT_SECONDS)
+                            if previous_read is not None else _ERROR_READ_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + _ERROR_BODY_DEADLINE_SECONDS
+    body = bytearray()
+    raw = response.iter_raw()
+    try:
+        for chunk in raw:
+            if time.monotonic() > deadline or len(chunk) > expected - len(body):
+                return None
+            body.extend(chunk)
+            if len(body) == expected:
+                return bytes(body)
+        return None
+    finally:
+        # Close the transport first; HTTPX's nested iterators can close it again
+        # when the raw iterator is finalized.
+        _close_error_response(response)
+        try:
+            raw.close()
+        except Exception:
+            pass
+
+
+def _close_error_response(response: httpx.Response) -> None:
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
+def _check_sse_status(response: httpx.Response) -> None:
+    if not response.is_success:
+        _close_error_response(response)
+        raise _StreamHTTPStatusError(
+            f'HTTP {response.status_code}', request=response.request, response=response,
+        )
 
 
 def _state_kind(state: object) -> str:
@@ -66,75 +174,96 @@ def _question_request_identity(request_id: str | None) -> dict:
     return {"request_id": request_id}
 
 
-def _detect_api_url() -> str:
-    """Detect API URL from environment or dev.py conventions.
-
-    Priority: PHOENIX_API_URL env var > dev.py status `URL:` line (carries the
-    correct scheme — dev serves https with a self-signed cert) > dev.py port
-    (http fallback) > default 8000.
-    """
+def _resolve_api_url(api_url: str | None) -> str:
+    if api_url is not None:
+        return api_url
     env_url = os.environ.get('PHOENIX_API_URL')
     if env_url:
         return env_url
-
-    # Try to detect from dev.py status output (worktree-specific port)
-    try:
-        import subprocess
-        result = subprocess.run(
-            ['./dev.py', 'status'],
-            capture_output=True, text=True, timeout=5,
-            cwd=Path(__file__).parent,
-        )
-        port = None
-        for line in result.stdout.splitlines():
-            stripped = line.strip()
-            # Prefer the authoritative "URL: https://localhost:8034" line —
-            # it carries the scheme. dev now serves TLS, so rebuilding
-            # "http://localhost:<port>" from the port line sends plaintext to
-            # an https socket ("illegal request line").
-            if stripped.startswith('URL:'):
-                return stripped.split('URL:', 1)[1].strip()
-            if 'Phoenix=' in line:
-                # Parse "Default ports: Phoenix=8033, Vite=8042"
-                for part in line.split(','):
-                    if 'Phoenix=' in part:
-                        port = part.split('Phoenix=')[1].strip().rstrip(',')
-        if port:
-            return f"http://localhost:{port}"
-    except Exception:
-        pass
-
-    return "http://localhost:8000"
+    raise PhoenixError('Specify the server with --api-url or PHOENIX_API_URL; no server is selected automatically.')
 
 
-# Hosts whose TLS we don't verify by default: dev/prod here serve self-signed
-# (or local-CA) certs the script's python env doesn't trust. PHOENIX_TLS_INSECURE
-# forces it off for any host; otherwise localhost / 127.0.0.1 / *.local are
-# treated as trusted-by-locality. Returns the value to pass as httpx `verify`.
-def _tls_verify(url: str) -> bool:
-    if os.environ.get('PHOENIX_TLS_INSECURE'):
+def _tls_verify(ca_file: str | None) -> bool | ssl.SSLContext:
+    insecure = os.environ.get('PHOENIX_TLS_INSECURE', '')
+    if insecure not in ('', '0', '1'):
+        raise PhoenixError("PHOENIX_TLS_INSECURE must be 1 to disable TLS verification, or 0 to verify.")
+    if ca_file is None:
+        ca_file = os.environ.get('PHOENIX_TLS_CA_FILE') or None
+    elif not ca_file:
+        raise PhoenixError("--ca-cert must not be empty.")
+    if insecure == '1':
+        if ca_file:
+            raise PhoenixError("Choose a CA file or PHOENIX_TLS_INSECURE=1, not both.")
         return False
     try:
-        from urllib.parse import urlparse
-        host = (urlparse(url).hostname or '').lower()
-    except Exception:
-        return True
-    if host in ('localhost', '127.0.0.1', '::1') or host.endswith('.local'):
-        return False
-    return True
+        context = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
+        for name in ('VERIFY_X509_STRICT', 'VERIFY_X509_PARTIAL_CHAIN'):
+            context.verify_flags |= getattr(ssl, name, 0)
+        return context
+    except (OSError, ssl.SSLError, ValueError) as e:
+        source = f"CA file {ca_file!r}" if ca_file else "system trust"
+        raise PhoenixError(f"Cannot load TLS {source}: {e}") from e
+
+
+def _validate_url_authority(base_url: str) -> None:
+    match = re.match(r'^https?://([^/?#]*)', base_url, re.IGNORECASE)
+    if not match:
+        raise PhoenixError("API URL must be an HTTP(S) URL with a host.")
+    authority = match.group(1)
+    if '@' in authority:
+        raise PhoenixError("API URL must not contain credentials.")
+    if authority.startswith('['):
+        closing = authority.find(']')
+        if closing < 0:
+            raise PhoenixError("Invalid API URL authority.")
+        suffix = authority[closing + 1:]
+        if suffix and not suffix.startswith(':'):
+            raise PhoenixError("Invalid API URL authority.")
+        port = suffix[1:] if suffix else None
+    else:
+        port = authority.rsplit(':', 1)[1] if ':' in authority else None
+    if port is not None:
+        if not port or not port.isascii() or not port.isdigit():
+            raise PhoenixError("API URL port must be a number between 1 and 65535.")
+        significant = port.lstrip('0')
+        if not significant:
+            raise PhoenixError("API URL port 0 is not allowed; use a port between 1 and 65535.")
+        if len(significant) > 5 or int(significant) > 65535:
+            raise PhoenixError("API URL port must be between 1 and 65535.")
+
+
+def _validate_password_header(password: str) -> None:
+    if (password and (password[-1] in ' \t' or
+            any(not (char == '\t' or ' ' <= char <= '~') for char in password))):
+        raise PhoenixError("Password contains characters that cannot be sent in an HTTP Authorization header.")
 
 
 class PhoenixClient:
-    def __init__(self, base_url: str, password: str | None = None):
-        self.base_url = base_url.rstrip('/')
+    def __init__(self, base_url: str, password: str | None = None, ca_file: str | None = None):
+        _validate_url_authority(base_url)
+        try:
+            url = httpx.URL(base_url)
+        except (httpx.InvalidURL, ValueError) as e:
+            raise PhoenixError("Invalid API URL.") from e
+        if (url.scheme not in ('http', 'https') or not url.host or url.userinfo
+                or '?' in base_url or '#' in base_url):
+            raise PhoenixError("API URL must be an HTTP(S) URL without credentials, query, or fragment.")
+        self.base_url = str(url).rstrip('/')
+        self.scheme = url.scheme
         self.password = password
-        # Self-signed dev/prod TLS: don't verify for localhost/*.local (or when
-        # PHOENIX_TLS_INSECURE is set). Stored so every client this instance
-        # builds (re-auth, SSE) uses the same policy.
-        self.verify = _tls_verify(self.base_url)
-        self.http = httpx.Client(
-            timeout=30.0, headers=self._auth_headers(), verify=self.verify
+        self.verify = _tls_verify(ca_file)
+        self.http = self._new_http_client(timeout=30.0)
+
+    def _new_http_client(self, timeout: float | httpx.Timeout, *, for_sse: bool = False) -> httpx.Client:
+        return httpx.Client(
+            timeout=timeout, headers={'Accept-Encoding': 'identity', **self._auth_headers()}, verify=self.verify,
+            follow_redirects=False, trust_env=False, cookies=_NoCookies(),
+            event_hooks={'response': [_check_sse_status if for_sse else _buffer_error_response]},
         )
+
+    def _require_password_transport(self):
+        if self.scheme != 'https':
+            raise PhoenixError("Refusing to send a password over HTTP, even to localhost. Use HTTPS.")
 
     def _auth_headers(self) -> dict:
         """Auth headers for API clients. The server authenticates non-browser
@@ -142,7 +271,11 @@ class PhoenixClient:
         holds an opaque server-minted session token, not the password, so it is
         not a usable client credential. Empty when no password is configured,
         preserving the auth-disabled/dev case."""
-        return {"Authorization": f"Bearer {self.password}"} if self.password else {}
+        if not self.password:
+            return {}
+        self._require_password_transport()
+        _validate_password_header(self.password)
+        return {"Authorization": f"Bearer {self.password}"}
 
     def check_auth(self) -> dict:
         """Check auth status. Returns { auth_required, authenticated }."""
@@ -166,12 +299,12 @@ class PhoenixClient:
                 "Check PHOENIX_PASSWORD or --password value."
             )
         # No password provided -- prompt
+        self._require_password_transport()
         import getpass
         pw = getpass.getpass("Phoenix password: ")
         self.password = pw
-        self.http = httpx.Client(
-            timeout=30.0, headers=self._auth_headers(), verify=self.verify
-        )
+        self.http.close()
+        self.http = self._new_http_client(timeout=30.0)
         # Verify
         status = self.check_auth()
         if not status.get('authenticated', False):
@@ -184,9 +317,14 @@ class PhoenixClient:
         # (slug not found); let other errors — connection failures, 5xx,
         # malformed JSON — propagate so the caller sees the real cause
         # instead of a misleading "not found" from the ID path.
-        resp = self.http.get(
-            f"{self.base_url}/api/conversations/by-slug/{encoded}"
-        )
+        try:
+            resp = self.http.get(
+                f"{self.base_url}/api/conversations/by-slug/{encoded}"
+            )
+        except _BufferedHTTPStatusError as e:
+            if e.response.status_code != 404:
+                raise
+            resp = e.response
         if resp.status_code == 200:
             return resp.json()['conversation']
         if resp.status_code != 404:
@@ -217,6 +355,8 @@ class PhoenixClient:
 
     def search_conversations(self, query: str, limit: int | None = None) -> list[dict]:
         """Search conversation contents; returns hits with slug, snippet, score."""
+        if limit is not None and limit < 0:
+            raise PhoenixError("Search limit must be non-negative.")
         params: dict = {"q": query}
         if limit is not None:
             params["limit"] = limit
@@ -433,10 +573,14 @@ class PhoenixClient:
             pool=10.0,
         )
 
-        with httpx.Client(
-            timeout=sse_timeout, headers=self._auth_headers(), verify=self.verify
-        ) as client:
+        with self._new_http_client(timeout=sse_timeout, for_sse=True) as client:
             with connect_sse(client, "GET", url) as event_source:
+                try:
+                    event_source.response.raise_for_status()
+                except httpx.HTTPStatusError as e:
+                    raise _StreamHTTPStatusError(
+                        f'HTTP {e.response.status_code}', request=e.request, response=e.response,
+                    ) from None
                 for event in event_source.iter_sse():
                     # Check overall timeout
                     elapsed = time.monotonic() - start_time
@@ -592,7 +736,10 @@ def encode_image(path: str) -> dict:
     if not media_type:
         raise click.ClickException(f"Unsupported image format: {suffix}")
 
-    data = p.read_bytes()
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        raise click.ClickException(f"Cannot read image {path!r}: {e}") from e
     encoded = base64.b64encode(data).decode('ascii')
 
     return {
@@ -958,19 +1105,26 @@ def format_model_access_plans(model: dict) -> str:
 @click.option('--trajectory-export', is_flag=True,
               help='Print full trajectory export for --conversation and exit')
 @click.option('--api-url', default=None,
-              help='API endpoint URL (default: auto-detect from dev.py or PHOENIX_API_URL)')
+              help='Required server URL (or set PHOENIX_API_URL); no automatic discovery')
 @click.option('--timeout', default=600, help='Timeout in seconds')
 @click.option('--poll-interval', default=1.0, help='Polling interval in seconds (with --poll)')
 @click.option('--poll', is_flag=True, help='Use polling instead of SSE streaming')
 @click.option('--password', envvar='PHOENIX_PASSWORD', default=None,
-              help='Password for authenticated access (or set PHOENIX_PASSWORD)')
-def main(message, conversation, directory, images, model, access_plan, list_models, list_projects, list_conversations, search_conversations, search_limit, respond, respond_json, dismiss_question, dismiss_error, cancel_steer, continue_conv, diff, git_status, usage, system_prompt, tasks, show_version, deployment, show_env, mcp_status, usage_overview, trajectory_export, api_url, timeout, poll_interval, poll, password):
+              help='Password for authenticated HTTPS access (or set PHOENIX_PASSWORD)')
+@click.option('--ca-cert', 'ca_file', envvar='PHOENIX_TLS_CA_FILE', default=None,
+              metavar='FILE', help='Trust only this CA bundle (or set PHOENIX_TLS_CA_FILE); HTTPS still verifies hostnames')
+def main(message, conversation, directory, images, model, access_plan, list_models, list_projects, list_conversations, search_conversations, search_limit, respond, respond_json, dismiss_question, dismiss_error, cancel_steer, continue_conv, diff, git_status, usage, system_prompt, tasks, show_version, deployment, show_env, mcp_status, usage_overview, trajectory_export, api_url, timeout, poll_interval, poll, password, ca_file):
     """Send a message to Phoenix IDE and wait for response.
 
     Uses SSE (Server-Sent Events) for real-time streaming by default.
     Use --poll for polling fallback mode.
 
-    Examples:
+    HTTPS verifies certificates and hostnames, including localhost and .local.
+    Select a private CA with --ca-cert or PHOENIX_TLS_CA_FILE. For disposable
+    development only, PHOENIX_TLS_INSECURE=1 disables certificate and hostname
+    checks, exposing traffic to impostors. Passwords are refused over HTTP.
+
+    Examples (set PHOENIX_API_URL or pass --api-url for each invocation):
 
         # List available models
         phoenix-client.py --list-models
@@ -993,8 +1147,6 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
         # Use polling instead of SSE
         phoenix-client.py --poll "Hello"
     """
-    resolved_url = api_url or _detect_api_url()
-
     # Validate conversation-required flags before contacting the server.
     # Otherwise a missing -c with an unreachable server reports a connection
     # error instead of the usage error the contract requires.
@@ -1014,8 +1166,6 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
     )
     if needs_conv and not conversation:
         raise click.UsageError("this option requires --conversation.")
-
-    client = PhoenixClient(resolved_url, password=password)
 
     # Validate cross-family flag conflicts before any dispatch. Platform
     # flags and conversation-scoped flags are mutually exclusive (one runs
@@ -1075,6 +1225,8 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
         raise click.UsageError(
             "--search-limit requires --search-conversations."
         )
+    if search_limit is not None and search_limit < 0:
+        raise click.UsageError("--search-limit must be non-negative.")
     # A positional MESSAGE combined with any early-return mode (other than
     # --continue, which consumes it) is silently dropped. Reject.
     if message and not continue_conv and (
@@ -1113,6 +1265,52 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
             f"Conflicting flags: {', '.join(discovery_selected)} cannot be combined "
             f"with {', '.join(platform_selected)}."
         )
+
+    answers = None
+    if respond_json is not None:
+        try:
+            answers = json.loads(respond_json)
+        except json.JSONDecodeError as e:
+            raise click.UsageError(f"--respond-json is not valid JSON: {e}") from e
+        if not isinstance(answers, dict):
+            raise click.UsageError("--respond-json must be a JSON object {question: answer}.")
+        if any(not isinstance(value, str) for value in answers.values()):
+            raise click.UsageError("--respond-json answers must be strings.")
+    elif respond:
+        answers = parse_kv_pairs(respond)
+    if answers is not None:
+        blank = [key for key, value in answers.items() if not value]
+        if blank:
+            raise click.UsageError(
+                f"Blank answer(s) for: {', '.join(repr(key) for key in blank)}. "
+                "Every answer must be a non-empty string."
+            )
+    if timeout <= 0:
+        raise click.UsageError("--timeout must be greater than zero.")
+    if not math.isfinite(poll_interval) or poll_interval < 0:
+        raise click.UsageError("--poll-interval must be a finite, non-negative number.")
+    if cancel_steer is not None and not cancel_steer:
+        raise click.UsageError("--cancel-steer requires a non-empty message id.")
+
+    handoff = None
+    if continue_conv:
+        handoff = message
+        if not handoff and not sys.stdin.isatty():
+            handoff = sys.stdin.read().strip()
+        if not handoff:
+            raise click.UsageError("--continue needs a handoff as MESSAGE or piped on stdin.")
+    elif not message and not (conv_selected or platform_selected or discovery_selected or legacy_selected):
+        raise click.UsageError(
+            "Missing argument 'MESSAGE' (required unless using an info flag "
+            "like --list-models, --list-conversations, --version, --diff, ...)."
+        )
+
+    image_data = [encode_image(path) for path in images]
+
+    resolved_url = _resolve_api_url(api_url)
+    client = PhoenixClient(resolved_url, password=password, ca_file=ca_file)
+    if client.verify is False:
+        click.echo("Warning: TLS certificate and hostname verification disabled by PHOENIX_TLS_INSECURE=1.", err=True)
 
     # /api/version is auth-exempt (api/auth.rs::is_exempt_path), so --version
     # can run before the auth gate — useful for credential-less connection/
@@ -1188,18 +1386,7 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
     # (validation and conflict checks already done above, before auth.)
     if respond or respond_json is not None or dismiss_question or dismiss_error or cancel_steer is not None:
         conv = client.get_conversation(conversation)
-        if respond or respond_json:
-            if respond and respond_json:
-                raise click.UsageError("--respond and --respond-json are mutually exclusive.")
-            if respond_json:
-                try:
-                    answers = json.loads(respond_json)
-                except json.JSONDecodeError as e:
-                    raise click.UsageError(f"--respond-json is not valid JSON: {e}")
-                if not isinstance(answers, dict):
-                    raise click.UsageError("--respond-json must be a JSON object {question: answer}.")
-            else:
-                answers = parse_kv_pairs(respond)
+        if answers is not None:
             # Validate keys against the pending questions: the server's
             # answers.get(&q.question) silently drops unknown keys and
             # resumes the model anyway, reporting success. Catch mistyped
@@ -1217,16 +1404,6 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
                     raise click.UsageError(
                         f"Unknown question key(s): {', '.join(repr(k) for k in unknown)}. "
                         f"Pending questions: {', '.join(repr(q) for q in sorted(pending_texts))}"
-                    )
-                # The server's answers.get(&q.question) accepts empty-string
-                # values, irreversibly resuming with a meaningless answer.
-                # Reject blank answers before dispatch (matches the UI's
-                # allAnswered behavior).
-                blank = [k for k, v in answers.items() if k in pending_texts and not v]
-                if blank:
-                    raise click.UsageError(
-                        f"Blank answer(s) for: {', '.join(repr(k) for k in blank)}. "
-                        f"Every answer must be a non-empty string."
                     )
                 unanswered = [q for q in pending_texts if q not in answers]
                 if unanswered:
@@ -1250,21 +1427,12 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
             click.echo(f"Dismissed error for {conv.get('slug', conv['id'])}.")
             return
         if cancel_steer is not None:
-            if not cancel_steer:
-                raise click.UsageError("--cancel-steer requires a non-empty message id.")
             client.cancel_steering(conv['id'], cancel_steer)
             click.echo(f"Cancelled steering message {cancel_steer}.")
             return
 
     if continue_conv:
         conv = client.get_conversation(conversation)
-        handoff = message
-        if not handoff and not sys.stdin.isatty():
-            handoff = sys.stdin.read().strip()
-        if not handoff:
-            raise click.UsageError(
-                "--continue needs a handoff as MESSAGE or piped on stdin."
-            )
         result = client.continue_conversation(conv['id'], handoff)
         slug = result.get('slug') or result.get('conversation_id')
         status = result.get('status', 'unknown')
@@ -1299,15 +1467,6 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
         conv = client.get_conversation(conversation)
         print_tasks(client.get_tasks(conv['id']).get('tasks', []))
         return
-    if not message:
-        raise click.UsageError(
-            "Missing argument 'MESSAGE' (required unless using an info flag "
-            "like --list-models, --list-conversations, --version, --diff, ...)."
-        )
-
-    # Prepare images
-    image_data = [encode_image(path) for path in images]
-
     if conversation:
         conv = client.get_conversation(conversation)
         mode_label = conv.get('conv_mode_label', '')
@@ -1333,6 +1492,56 @@ def main(message, conversation, directory, images, model, access_plan, list_mode
     print(format_response(result))
 
 
+_MAX_ERROR_BODY_BYTES = 16 * 1024
+_MAX_ERROR_MESSAGE_CHARS = 1024
+_ERROR_BODY_DEADLINE_SECONDS = 1.0
+_ERROR_READ_TIMEOUT_SECONDS = 0.5
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError('Invalid JSON constant')
+
+
+def _safe_error_message(body: bytes) -> str | None:
+    try:
+        envelope = json.loads(body.decode('utf-8'), parse_constant=_reject_json_constant)
+        if not isinstance(envelope, dict):
+            return None
+        message = envelope.get('error')
+        if not isinstance(message, str):
+            return None
+        message = ''.join(char if char.isprintable() else ' ' for char in message).strip()
+        if not message:
+            return None
+        if len(message) > _MAX_ERROR_MESSAGE_CHARS:
+            message = message[:_MAX_ERROR_MESSAGE_CHARS] + '…'
+        return message
+    except (UnicodeError, ValueError, RecursionError):
+        return None
+
+
+def _report_http_error(status: int, message: str | None = None) -> None:
+    suffix = f' - {message}' if message else ''
+    click.echo(f'API error: HTTP {status}{suffix}', err=True)
+
+
+def _is_tls_verification_error(error: BaseException) -> bool:
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        message = str(current).upper()
+        if (isinstance(current, ssl.SSLCertVerificationError)
+                or 'CERTIFICATE_VERIFY_FAILED' in message
+                or 'CERTIFICATE VERIFY FAILED' in message):
+            return True
+        pending.extend(cause for cause in (current.__cause__, current.__context__) if cause is not None)
+    return False
+
+
 def main_with_error_handling():
     try:
         main(standalone_mode=False)
@@ -1348,31 +1557,31 @@ def main_with_error_handling():
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     except httpx.HTTPStatusError as e:
-        click.echo(f"API error: {e.response.status_code} - {e.response.text}", err=True)
+        if isinstance(e, _BufferedHTTPStatusError):
+            message = e.safe_message
+        else:
+            message = None
+        _report_http_error(e.response.status_code, message)
         sys.exit(1)
     except httpx.ConnectError as e:
-        # A TLS verify failure surfaces as ConnectError wrapping an SSLError;
-        # don't collapse it into the generic "is it running?" message (which
-        # hides the real cause — see task 60409).
-        msg = str(e)
-        if 'SSL' in msg or 'CERTIFICATE' in msg.upper():
+        if _is_tls_verification_error(e):
             click.echo(
-                f"Error: TLS verification failed connecting to the server: {e}\n"
-                "If this is a self-signed dev/prod cert, set PHOENIX_TLS_INSECURE=1 "
-                "(localhost/*.local are already trusted by locality).",
+                "Error: TLS verification failed. "
+                "Check the server hostname and certificate; select its CA with --ca-cert FILE "
+                "or PHOENIX_TLS_CA_FILE. Verification is never retried insecurely.",
                 err=True,
             )
         else:
-            click.echo(
-                f"Error: cannot connect to Phoenix server ({e}). Is it running? (./dev.py up)",
-                err=True,
-            )
+            click.echo("Error: cannot connect to Phoenix server. Is it running? (./dev.py up)", err=True)
         sys.exit(1)
-    except (httpx.ReadTimeout, httpx.ConnectTimeout) as e:
-        click.echo(f"Error: connection timed out ({e})", err=True)
+    except (httpx.ReadTimeout, httpx.ConnectTimeout):
+        click.echo("Error: connection timed out", err=True)
         sys.exit(1)
-    except httpx.HTTPError as e:
-        click.echo(f"HTTP error: {e}", err=True)
+    except SSEError:
+        click.echo("Error: server did not return an event stream.", err=True)
+        sys.exit(1)
+    except httpx.HTTPError:
+        click.echo("HTTP error: request failed", err=True)
         sys.exit(1)
     except KeyboardInterrupt:
         click.echo("\nInterrupted", err=True)

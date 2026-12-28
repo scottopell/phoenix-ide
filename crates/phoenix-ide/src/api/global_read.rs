@@ -1105,14 +1105,19 @@ impl GlobalReadService {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) async fn search(&self, query: &str) -> Result<String, String> {
-        let hits = self.search_hits(query).await?;
+    pub(crate) async fn search(
+        &self,
+        query: &str,
+        excluded_conversation_id: Option<&str>,
+    ) -> Result<String, String> {
+        let hits = self.search_hits(query, excluded_conversation_id).await?;
         self.format_search_hits(&hits).await
     }
 
     pub(crate) async fn search_hits(
         &self,
         query: &str,
+        excluded_conversation_id: Option<&str>,
     ) -> Result<Vec<crate::db::RetrievedChunk>, String> {
         let query = query.trim();
         if query.is_empty() {
@@ -1127,7 +1132,7 @@ impl GlobalReadService {
         }
         let hits = self
             .message_retriever
-            .retrieve(Self::search_request(query))
+            .retrieve(Self::search_request(query, excluded_conversation_id))
             .await
             .map_err(|e| format!("search failed: {e}"))?;
         Ok(hits)
@@ -1146,10 +1151,15 @@ impl GlobalReadService {
         }
     }
 
-    pub(crate) fn search_request(query: &str) -> RetrievalRequest {
+    pub(crate) fn search_request(
+        query: &str,
+        excluded_conversation_id: Option<&str>,
+    ) -> RetrievalRequest {
         RetrievalRequest::natural_language(
             query,
-            RetrievalScope::GlobalExcludingCoordinators,
+            RetrievalScope::GlobalExcludingCoordinators {
+                excluded_conversation_id: excluded_conversation_id.map(str::to_owned),
+            },
             SEARCH_TOP_K,
         )
     }
@@ -4262,7 +4272,8 @@ mod tests {
             .unwrap()
             .aggregate
             .latest_transcript_row_id;
-        let request = GlobalReadService::search_request("fixtureword");
+        let request = GlobalReadService::search_request("fixtureword", None);
+        let filtered_request = GlobalReadService::search_request("fixtureword", Some("caller"));
         db.update_conversation_state(
             &root,
             &ConvState::ContextExhausted {
@@ -4326,9 +4337,11 @@ mod tests {
                 .len(),
             2
         );
-        let filtered = retriever.retrieve(request).await.unwrap();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].conversation_id, ordinary.id);
+        for request in [request, filtered_request] {
+            let filtered = retriever.retrieve(request).await.unwrap();
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].conversation_id, ordinary.id);
+        }
     }
 
     #[tokio::test]

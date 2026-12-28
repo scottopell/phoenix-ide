@@ -9,9 +9,10 @@ The first consumer is a read-only **agentic** Q&A loop (chains'
 REQ-CHN-009): the primitive is exposed to that agent as a search tool,
 alongside a scope-bound read-content tool, so the agent can search,
 read full conversations, and iterate within its scope. The scope is
-bound by the host at tool-construction time, never chosen by the model,
-so the same agent becomes chain Q&A or global Q&A purely by which scope
-it is handed — and cannot escape it.
+bound by the host, so the same agent becomes chain Q&A or global Q&A
+purely by which boundary it is handed — and cannot escape it. Global search
+also offers an opt-in exclusion of the exact executing transcript, resolved
+from tool context rather than a model-supplied ID.
 
 This primitive exists so that recall over conversation content scales
 with the **specificity of the question**, not with the size of the
@@ -100,7 +101,7 @@ ADR-051, including restricted planning parents.
 | **REQ-RET-005:** Retrieval Backend Is Swappable | ✅ Complete | FTS5/BM25 behind the `MessageRetriever` trait; vector/hybrid drop in behind it |
 | **REQ-RET-006:** Results Carry Provenance | ✅ Complete | `RetrievedChunk` carries conversation/message/type/timestamp |
 | **REQ-RET-007:** Scope Is Applied In-Query, Not Post-Hoc | ✅ Complete | Scope is a query predicate so `top_k` is honored after scoping |
-| **REQ-RET-008:** Scope Is Host-Bound When Retrieval Is a Tool | ✅ Complete | Agent supplies query only; host fixes scope at tool construction (`chain_qa.rs` `qa_tools` / `execute_tool`) |
+| **REQ-RET-008:** Scope Is Host-Bound When Retrieval Is a Tool | Implemented; focused local tests passed | Global search optionally omits the exact transcript from trusted tool context before ranking. DB and tool tests cover crowded self-hits, omitted/false, siblings and predecessors, and the live Coordinator exclusion; no end-to-end runtime/provider journey was run. |
 | **REQ-RET-009:** Continuing Agents Can Discover and Inspect Predecessor Transcripts | ✅ Complete | `PreviousTranscriptsBinding`, `GlobalReadService::previous_transcripts`, and `ToolRegistryExecutor` lifecycle coverage |
 
 ## Predecessor Recall Delivery

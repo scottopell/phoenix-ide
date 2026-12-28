@@ -517,6 +517,8 @@ pub struct SubAgentContinuationOrigin {
 
 const CONTINUATION_INSTRUCTION: &str = "Continue the prior assignment.";
 
+pub const CONTINUATION_RUN_REFUSAL: &str = "Cannot continue: the child may be unavailable to the current parent, or the run may not be the latest run or may not have been accepted by the parent. Re-read the latest owned result, if available, and use its child_id and after_run_id.";
+
 const CONTINUATION_ADMISSION_LOOKUP: &str = "
     SELECT r.run_id, r.child_conversation_id, r.predecessor_run_id, r.max_turns,
            r.execution_authority, r.instruction_supplied, m.content
@@ -937,9 +939,7 @@ impl Database {
         .bind(&invocation.parent_conversation_id)
         .fetch_optional(&mut **tx)
         .await?
-        .ok_or_else(|| {
-            lifecycle_conflict("continuation needs the owning parent and its latest accepted run")
-        })?;
+        .ok_or_else(|| lifecycle_conflict(CONTINUATION_RUN_REFUSAL))?;
         let actual_parent_scope: Option<String> = record.try_get("parent_scope")?;
         if actual_parent_scope.as_deref() != parent_scope.map(WorkScopeId::as_str) {
             return Err(lifecycle_conflict(
@@ -1832,19 +1832,28 @@ impl Database {
         .map_err(Into::into)
     }
 
-    pub async fn sub_agent_dispatch_config(&self, run_id: &str) -> DbResult<(u32, u64)> {
-        let (max_turns, timeout_millis): (i64, i64) = sqlx::query_as(
-            "SELECT max_turns, timeout_millis FROM sub_agent_runs WHERE run_id = ?1",
+    pub async fn sub_agent_continuation_dispatch_config(
+        &self,
+        child_id: &str,
+        run_id: &str,
+    ) -> DbResult<Option<(u32, u64)>> {
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT max_turns, timeout_millis FROM sub_agent_runs
+             WHERE child_conversation_id = ?1 AND run_id = ?2",
         )
+        .bind(child_id)
         .bind(run_id)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok((
-            u32::try_from(max_turns)
-                .map_err(|_| lifecycle_conflict("invalid persisted max turns"))?,
-            u64::try_from(timeout_millis)
-                .map_err(|_| lifecycle_conflict("invalid persisted timeout"))?,
-        ))
+        row.map(|(max_turns, timeout_millis)| {
+            Ok((
+                u32::try_from(max_turns)
+                    .map_err(|_| lifecycle_conflict("invalid persisted max turns"))?,
+                u64::try_from(timeout_millis)
+                    .map_err(|_| lifecycle_conflict("invalid persisted timeout"))?,
+            ))
+        })
+        .transpose()
     }
 
     pub async fn claim_sub_agent_initial_dispatch(
@@ -3580,6 +3589,94 @@ mod tests {
             child.parent_conversation_id.as_deref(),
             Some(coordinator.id.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn continuation_dispatch_lookup_is_exact_and_propagates_database_errors() {
+        let db = Database::open_in_memory().await.unwrap();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let (invocation, scope) = continuation_fixture(&db, input.clone()).await;
+        assert_eq!(
+            db.sub_agent_continuation_dispatch_config("child", "child")
+                .await
+                .unwrap(),
+            Some((10, 1000))
+        );
+        for (child, run) in [("child", "missing"), ("other", "child")] {
+            assert_eq!(
+                db.sub_agent_continuation_dispatch_config(child, run)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        admit_fixture_continuation(&db, &invocation, &input, scope.as_ref(), 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.sub_agent_continuation_dispatch_config("child", "child")
+                .await
+                .unwrap(),
+            Some((10, 1000))
+        );
+        assert_eq!(
+            db.sub_agent_continuation_dispatch_config("child", "second-run")
+                .await
+                .unwrap(),
+            Some((15, 1000))
+        );
+        let fresh_call = SubAgentSpawnInvocation {
+            assistant_message_id: "fresh-assistant".into(),
+            tool_use_id: "fresh-call".into(),
+            batch_id: "third-run".into(),
+            ..invocation.clone()
+        };
+        let error = db
+            .admit_sub_agent_continuation(
+                &fresh_call,
+                &input,
+                scope.as_ref(),
+                false,
+                1000,
+                phoenix_time::utc_now(),
+                3,
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, DbError::SubAgentLifecycleConflict(ref text) if text == CONTINUATION_RUN_REFUSAL)
+        );
+        let replay = db
+            .admit_sub_agent_continuation(
+                &invocation,
+                &input,
+                scope.as_ref(),
+                false,
+                1000,
+                phoenix_time::utc_now(),
+                3,
+            )
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.run_id, "second-run");
+        assert_eq!(db.get_messages("child").await.unwrap().len(), 2);
+
+        db.pool().close().await;
+        assert!(matches!(
+            db.sub_agent_continuation_dispatch_config("child", "child")
+                .await,
+            Err(DbError::Sqlx(_))
+        ));
     }
 
     #[tokio::test]

@@ -141,6 +141,7 @@ impl Session {
             turn_trigger: runtime.turn_trigger_slot(),
             broadcast_tx: broadcast,
             identity: Arc::new(()),
+            effective_persona: Arc::new(None),
             private_project_request: None,
             private_project_gate: None,
             state_rx,
@@ -1358,7 +1359,7 @@ async fn foreground_memory_qualification() {
             }
         } else {
             for id in ["post-review-quiet", "contextual-hidden"] {
-                let case = prepare_case(&output, id, registry.clone(), &config).await;
+                let case = Box::pin(prepare_case(&output, id, registry.clone(), &config)).await;
                 manifest["cases"].as_array_mut().unwrap().push(case);
                 save_json(&output.join("manifest.json"), &manifest);
             }
@@ -1393,7 +1394,7 @@ async fn foreground_memory_qualification() {
         let mut calls = 0usize;
         let mut bytes = 0u64;
         for case in prepared["cases"].as_array().unwrap() {
-            let result = run_case(case, &output, registry.clone(), &config).await;
+            let result = Box::pin(run_case(case, &output, registry.clone(), &config)).await;
             calls += usize::try_from(result["provider_requests"].as_u64().unwrap()).unwrap();
             bytes += result["request_debug_bytes"].as_u64().unwrap();
             manifest["cases"].as_array_mut().unwrap().push(result);

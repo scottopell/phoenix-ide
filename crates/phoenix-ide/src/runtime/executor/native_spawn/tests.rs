@@ -1557,3 +1557,382 @@ async fn assert_continuation_cutoff_joins_controller(
     assert!(db.sub_agent_terminal_is_accepted(run_id).await.unwrap());
     assert!(registry.reserve_spawn(&owner).await.is_ok());
 }
+
+struct ResearchPromptCapture {
+    requests: std::sync::Mutex<Vec<phoenix_llm::LlmRequest>>,
+}
+
+#[async_trait::async_trait]
+impl phoenix_llm::LlmService for ResearchPromptCapture {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        let turn = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request.clone());
+            requests.len()
+        };
+        Ok(phoenix_llm::LlmResponse::non_streaming(
+            vec![ContentBlock::tool_use(
+                format!("submit-research-result-{turn}"),
+                "submit_result",
+                serde_json::json!({"result": "Research complete."}),
+            )],
+            false,
+            phoenix_llm::Usage::default(),
+        ))
+    }
+
+    fn model_id(&self) -> &'static str {
+        "claude-sonnet-5-5"
+    }
+}
+
+async fn research_inspection_parent(
+    manager: &Arc<RuntimeManager>,
+    parent_id: &str,
+    tool: &ToolCall,
+    assistant_id: &str,
+    agent_config: phoenix_agents::AgentConfig,
+) -> (
+    TestRuntime,
+    mpsc::Receiver<SubAgentSpawnRequest>,
+    mpsc::Receiver<Event>,
+) {
+    let state = ConvState::ToolExecuting {
+        current_tool: tool.clone(),
+        remaining_tools: vec![],
+        completed_results: vec![],
+        pending_sub_agents: vec![],
+        assistant_message: AssistantMessage::new(
+            assistant_id.into(),
+            vec![ContentBlock::tool_use(
+                &tool.id,
+                tool.name(),
+                tool.input.to_value(),
+            )],
+            None,
+            None,
+        ),
+    };
+    manager
+        .db()
+        .update_conversation_state(parent_id, &state)
+        .await
+        .unwrap();
+    let outcomes = manager
+        .inject_handle_with_event_capture_for_test(parent_id, state.clone())
+        .await;
+    let mut context = ConvContext::coordinator(
+        parent_id,
+        "claude-sonnet-5-5",
+        200_000,
+        16_384,
+        Some("anthropic".into()),
+    );
+    context.resource_scope = crate::work_scope::ResourceScopeKey::Work(
+        manager
+            .db()
+            .get_conversation(parent_id)
+            .await
+            .unwrap()
+            .attached_work_scope_id
+            .unwrap(),
+    );
+    let (event_tx, event_rx) = mpsc::channel(32);
+    let (spawn_tx, spawn_rx) = mpsc::channel(1);
+    let (cancel_tx, _) = mpsc::channel(1);
+    let runtime = ConversationRuntime::new(
+        context,
+        state,
+        DatabaseStorage::new(manager.db().clone()),
+        Arc::new(MockLlmClient::new("claude-sonnet-5-5")),
+        Arc::new(MockToolExecutor::new()),
+        Arc::new(BrowserSessionManager::default()),
+        Arc::clone(&manager.bash_handles),
+        Arc::new(crate::tools::TmuxRegistry::new()),
+        Arc::clone(&manager.llm_registry),
+        crate::terminal::ActiveTerminals::new(),
+        event_rx,
+        event_tx,
+        SseBroadcaster::new(128, 0),
+    )
+    .with_agent_config(agent_config)
+    .with_spawn_channels(spawn_tx, cancel_tx);
+    (runtime, spawn_rx, outcomes)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn admitted_named_research_prompt_survives_ember_rotation_and_child_continuation() {
+    use phoenix_core::domain::sm_state::ContinueSubagentInput;
+    use phoenix_core::llm_language::LlmLanguage;
+    use tower::ServiceExt as _;
+
+    const PERSONA: &str = "Check the evidence as a named research specialist.";
+    const PASSWORD: &str = "research-rotation-password";
+    let capture = Arc::new(ResearchPromptCapture {
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let db = crate::db::Database::open_in_memory().await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    db.initialize_coordinator_work_scope(home.path().canonicalize().unwrap().to_str().unwrap())
+        .await
+        .unwrap();
+    let parent = db
+        .get_or_create_coordinator(Some("claude-sonnet-5-5"), LlmLanguage::Caveman)
+        .await
+        .unwrap();
+    let mut app = crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db,
+        capture.clone(),
+    );
+    app.password = Some(
+        phoenix_core::domain::instance_identity::OwnerPassword::parse(PASSWORD.into()).unwrap(),
+    );
+    let manager = Arc::clone(&app.runtime);
+    let config = phoenix_agents::parse_config(
+        "version = 1\n[agents.researcher]\ndescription = 'Research specialist'\ninstructions = 'Check the evidence as a named research specialist.'\n",
+    ).unwrap();
+    let spawn = ToolCall::new(
+        "named-research-spawn",
+        ToolInput::SpawnAgents(SpawnAgentsInput {
+            tasks: vec![SubAgentTask {
+                task: "Research the fixture.".into(),
+                cwd: None,
+                mode: Some(SubAgentMode::Explore),
+                execution: None,
+                max_turns: Some(2),
+                agent_type: Some("researcher".into()),
+            }],
+        }),
+    );
+    let (mut parent_runtime, mut spawn_rx, mut outcomes) = research_inspection_parent(
+        &manager,
+        &parent.id,
+        &spawn,
+        "research-spawn-assistant",
+        config,
+    )
+    .await;
+    assert!(parent_runtime
+        .start_spawn_agents_tool(&spawn)
+        .unwrap()
+        .is_none());
+    let request = spawn_rx.try_recv().unwrap();
+    let spec = &spawn_request_specs(&request)[0];
+    assert_eq!(spec.agent_name.as_deref(), Some("researcher"));
+    assert_eq!(spec.persona.as_deref(), Some(PERSONA));
+    assert_eq!(
+        spec.environment,
+        ConversationExecutionEnvironment::NoFilesystem
+    );
+    let child_id = spec.agent_id.clone();
+    let manager_task = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        async move { manager.handle_spawn_request(request).await }
+    });
+    let observation = parent_runtime.observe_native_spawn().await;
+    let admitted = parent_runtime
+        .native_spawn_observed(observation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(admitted, Event::SpawnAgentsComplete { .. }),
+        "{admitted:?}"
+    );
+    parent_runtime.process_event(admitted).await.unwrap();
+    manager_task.await.unwrap();
+    let terminal = phoenix_time::timer::timeout(Duration::from_secs(30), outcomes.recv())
+        .await
+        .expect("research child finishes")
+        .unwrap();
+    assert!(
+        matches!(&terminal, Event::SubAgentResult { agent_id, outcome: SubAgentOutcome::Success { .. } } if agent_id == &child_id)
+    );
+    parent_runtime.process_event(terminal).await.unwrap();
+    assert!(manager
+        .db()
+        .sub_agent_terminal_is_accepted(&child_id)
+        .await
+        .unwrap());
+    let first = capture.requests.lock().unwrap()[0].clone();
+    assert_eq!(first.telemetry.as_ref().unwrap().conversation_id, child_id);
+    assert_eq!(first.system.len(), 1);
+    let original_prompt = first.system[0].text.clone();
+    assert_eq!(
+        original_prompt,
+        crate::system_prompt::build_coordinator_research_prompt(
+            LlmLanguage::Caveman,
+            Some(PERSONA)
+        )
+    );
+    let child = manager.db().get_conversation(&child_id).await.unwrap();
+    assert_eq!(
+        child.parent_conversation_id.as_deref(),
+        Some(parent.id.as_str())
+    );
+    assert_eq!(child.llm_language, LlmLanguage::Caveman);
+    assert!(child.cwd.is_empty());
+    assert!(child.attached_work_scope_id.is_none());
+    assert_eq!(
+        manager
+            .db()
+            .get_sub_agent_persona(&child_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(PERSONA)
+    );
+
+    manager
+        .db()
+        .update_conversation_state(
+            &parent.id,
+            &ConvState::ContextExhausted {
+                summary: "handoff".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (crate::db::ContinueOutcome::Created(successor), _) = manager
+        .db()
+        .continue_conversation_with_intent(
+            &parent.id,
+            crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+                phoenix_workflow::ClientTurnKey::new("named-research-rotation").unwrap(),
+                "handoff".into(),
+            ),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Ember successor")
+    };
+    assert_ne!(successor.id, parent.id);
+    assert_eq!(
+        successor.product_conversation_id,
+        parent.product_conversation_id
+    );
+    assert_eq!(
+        manager
+            .db()
+            .coordinator_conversation_id()
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(successor.id.as_str())
+    );
+    let request = axum::http::Request::builder()
+        .uri(format!("/api/conversations/{child_id}/system-prompt"))
+        .header("authorization", format!("Bearer {PASSWORD}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = crate::api::handlers::create_router(app)
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["system_prompt"].as_str(),
+        Some(original_prompt.as_str())
+    );
+
+    let input = ContinueSubagentInput {
+        child_id: child_id.clone(),
+        after_run_id: child_id.clone(),
+        additional_turns: 2,
+        instruction: Some("Verify the result.".into()),
+    };
+    let followup = ToolCall::new(
+        "research-followup",
+        ToolInput::ContinueSubagent(input.clone()),
+    );
+    let (mut successor_runtime, mut followup_rx, mut followup_outcomes) =
+        research_inspection_parent(
+            &manager,
+            &successor.id,
+            &followup,
+            "research-followup-assistant",
+            phoenix_agents::AgentConfig::default(),
+        )
+        .await;
+    let context = successor_runtime.context.clone();
+    assert!(successor_runtime
+        .enqueue_sub_agent_admission(
+            &followup,
+            &context,
+            "research-followup-assistant",
+            crate::runtime::SubAgentAdmissionKind::Continue(input),
+            vec![],
+            false,
+        )
+        .unwrap()
+        .is_none());
+    let request = followup_rx.try_recv().unwrap();
+    let run_id = request.invocation.batch_id.clone();
+    let manager_task = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        async move { manager.handle_spawn_request(request).await }
+    });
+    let observation = successor_runtime.observe_native_spawn().await;
+    let admitted = successor_runtime
+        .native_spawn_observed(observation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(admitted, Event::SpawnAgentsComplete { .. }),
+        "{admitted:?}"
+    );
+    successor_runtime.process_event(admitted).await.unwrap();
+    manager_task.await.unwrap();
+    let terminal = phoenix_time::timer::timeout(Duration::from_secs(30), followup_outcomes.recv())
+        .await
+        .expect("continued research child finishes")
+        .unwrap();
+    assert!(
+        matches!(&terminal, Event::SubAgentResult { agent_id, outcome: SubAgentOutcome::Success { .. } } if agent_id == &run_id)
+    );
+    successor_runtime.process_event(terminal).await.unwrap();
+    assert_ne!(run_id, child_id);
+    assert!(manager
+        .db()
+        .sub_agent_terminal_is_accepted(&run_id)
+        .await
+        .unwrap());
+    assert_eq!(
+        manager
+            .db()
+            .sub_agent_parent_conversation_id(&run_id)
+            .await
+            .unwrap(),
+        successor.id
+    );
+    let child_after = manager.db().get_conversation(&child_id).await.unwrap();
+    assert_eq!(
+        child_after.parent_conversation_id.as_deref(),
+        Some(parent.id.as_str())
+    );
+    assert!(child_after.cwd.is_empty());
+    assert!(child_after.attached_work_scope_id.is_none());
+    {
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].telemetry.as_ref().unwrap().conversation_id,
+            child_id
+        );
+        assert_eq!(requests[1].system.len(), 1);
+        assert_eq!(requests[1].system[0].text, original_prompt);
+        assert!(format!("{:?}", requests[1].messages).contains("Verify the result."));
+    }
+    manager.begin_process_shutdown();
+    manager.drain_process_shutdown().await;
+}

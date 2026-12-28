@@ -68,6 +68,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
+| [403](403_simple-client-verifies-local-tls.md) | The simple client verifies local TLS | Accepted | REQ-CLI-006, REQ-CLI-013 |
 | [390](390_constrain-gmail-desktop-ancestor-acls-and-consent.md) | Constrain Gmail Desktop ancestor ACLs and consent | Accepted; amends ADR-389 | REQ-MCP-023 |
 | [389](389_opt-in-gmail-desktop-oauth-for-native-mcp.md) | Opt in to Gmail Desktop OAuth for native MCP | Accepted for disabled-by-default implementation | REQ-MCP-010/011/012/020/023 |
 | [388](388_replace-a-ready-legacy-mcp-login-after-private-validation.md) | Replace a ready legacy MCP login after private validation | Accepted | REQ-MCP-005, REQ-MCP-007, REQ-MCP-011–014, REQ-MCP-022 |

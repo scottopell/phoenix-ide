@@ -76,6 +76,13 @@ They share ordinary
 sub-agent isolation, bounds, cancellation, terminal delivery, and fan-in.
 Ordinary conversation children retain their inherited workspace capability.
 
+WHEN an owner inspects an inline Coordinator research child's system prompt
+THE SYSTEM SHALL select its research instructions from its durable parent identity
+AND SHALL use the child's persisted language and the effective persona captured by its live runtime, when one exists
+AND otherwise SHALL reconstruct its persona from persistence, using the same persona-read fallback as runtime recreation
+AND SHALL recheck for a live runtime after the persisted persona read and prefer its persona if one appeared
+AND SHALL NOT create a runtime or WorkScope as a side effect of inspection.
+
 ---
 
 ### REQ-SA-003: Result Submission
