@@ -275,8 +275,125 @@ final class ConfigurationTests: XCTestCase {
         )
         XCTAssertEqual(
             PhoenixNavigationResponsePolicy.decide(role: .authPopup, responseURL: expected.url(path: "/export"), canShowMIMEType: false, expectedOrigin: expected),
+            .cancel
+        )
+        XCTAssertEqual(
+            PhoenixNavigationResponsePolicy.decide(role: .childWindow, responseURL: expected.url(path: "/export"), canShowMIMEType: false, expectedOrigin: expected),
+            .cancel
+        )
+        XCTAssertEqual(
+            PhoenixNavigationResponsePolicy.decide(role: .primary, responseURL: expected.url(path: "/export"), canShowMIMEType: false, expectedOrigin: expected),
             .download
         )
+        XCTAssertEqual(
+            PhoenixNavigationResponsePolicy.decide(role: .childWindow, responseURL: oauth, canShowMIMEType: true, expectedOrigin: expected),
+            .externalize(oauth)
+        )
+    }
+
+    func testChildWindowRoleProtectsOAuthPopupAndAvoidsMislabelingGeneralSameOriginWindows() throws {
+        let expected = try PhoenixOrigin("https://phoenix.example.test:8031")
+
+        XCTAssertEqual(
+            PhoenixWebViewPolicy.childWindowRole(
+                requestURL: URL(string: "about:blank"),
+                expectedOrigin: expected
+            ),
+            .authPopup
+        )
+        XCTAssertEqual(BrowserSurfaceRole.authPopup.initialWindowTitle, "Phoenix Sign In")
+        XCTAssertEqual(
+            PhoenixWebViewPolicy.childWindowRole(
+                requestURL: URL(string: "https://phoenix.example.test:8031/codex/login"),
+                expectedOrigin: expected
+            ),
+            .authPopup
+        )
+        XCTAssertEqual(
+            PhoenixWebViewPolicy.childWindowRole(
+                requestURL: URL(string: "https://phoenix.example.test:8031/api/mcp/oauth/start"),
+                expectedOrigin: expected
+            ),
+            .authPopup
+        )
+        XCTAssertEqual(
+            PhoenixWebViewPolicy.childWindowRole(
+                requestURL: URL(string: "https://phoenix.example.test:8031/preview/Users/example/doc.html"),
+                expectedOrigin: expected
+            ),
+            .childWindow
+        )
+        XCTAssertEqual(
+            PhoenixWebViewPolicy.childWindowRole(
+                requestURL: URL(string: "blob:https://phoenix.example.test:8031/58cff20d-81c3-4655-b9d8-61fe615bda28"),
+                expectedOrigin: expected
+            ),
+            .childWindow
+        )
+        XCTAssertEqual(
+            PhoenixWebViewPolicy.childWindowRole(
+                requestURL: URL(string: "https://phoenix.example.test:8031/c/alpha"),
+                expectedOrigin: expected
+            ),
+            .childWindow
+        )
+        XCTAssertEqual(BrowserSurfaceRole.childWindow.initialWindowTitle, "Phoenix")
+    }
+
+    func testPopupAndExternalizePoliciesRejectFileCustomCredentialAndSchemelessURLs() throws {
+        let expected = try PhoenixOrigin("https://phoenix.example.test:8031")
+        let source = URL(string: "https://phoenix.example.test:8031/global/coordinator")!
+
+        let blocked = [
+            "file:///Users/example/.phoenix-ide/coordinator/evidence/example/design.md",
+            "file:///Users/example/.phoenix-ide/coordinator/evidence/example/permissions.md",
+            "javascript:alert(1)",
+            "data:text/html,unsafe",
+            "phoenix://conversation/58cff20d-81c3-4655-b9d8-61fe615bda28",
+            "vscode://file/workspace/src/main.rs",
+            "https://user:secret@example.com/private",
+            "/relative/without/scheme",
+        ]
+        for raw in blocked {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(PhoenixWebViewPolicy.safeToExternalize(url), "expected not externalizable: \(raw)")
+            XCTAssertEqual(
+                PhoenixWebViewPolicy.popupDecision(requestURL: url, sourceURL: source, expectedOrigin: expected),
+                .cancel,
+                "expected popup cancel: \(raw)"
+            )
+            XCTAssertEqual(
+                PhoenixWebViewPolicy.popupNavigationDecision(url, expectedOrigin: expected),
+                .cancel,
+                "expected popup navigation cancel: \(raw)"
+            )
+        }
+
+        let peer = try XCTUnwrap(URL(string: "https://peer.example.test:8031/c/alpha"))
+        XCTAssertEqual(
+            PhoenixWebViewPolicy.popupDecision(requestURL: peer, sourceURL: source, expectedOrigin: expected),
+            .externalize
+        )
+    }
+
+    func testCanDownloadAllowsExactOriginAndTrustedBlobOnly() throws {
+        let expected = try PhoenixOrigin("https://phoenix.example.test:8031")
+        XCTAssertTrue(PhoenixWebViewPolicy.canDownload(
+            URL(string: "https://phoenix.example.test:8031/api/conversations/1/svg-artifacts/2/download")!,
+            expectedOrigin: expected
+        ))
+        XCTAssertTrue(PhoenixWebViewPolicy.canDownload(
+            URL(string: "blob:https://phoenix.example.test:8031/58cff20d-81c3-4655-b9d8-61fe615bda28")!,
+            expectedOrigin: expected
+        ))
+        XCTAssertFalse(PhoenixWebViewPolicy.canDownload(
+            URL(string: "blob:https://other.example.test:8031/58cff20d-81c3-4655-b9d8-61fe615bda28")!,
+            expectedOrigin: expected
+        ))
+        XCTAssertFalse(PhoenixWebViewPolicy.canDownload(
+            URL(string: "file:///Users/example/.phoenix-ide/coordinator/evidence/example/design.md")!,
+            expectedOrigin: expected
+        ))
     }
 
     func testDownloadPolicyAcceptsOnlyUnshowableResponsesFromExactConfiguredOrigin() throws {

@@ -901,6 +901,20 @@ enum SettingsPersistenceError: LocalizedError {
 enum BrowserSurfaceRole: Equatable {
     case primary
     case authPopup
+    case childWindow
+
+    var isManagedChild: Bool {
+        self != .primary
+    }
+
+    var initialWindowTitle: String {
+        switch self {
+        case .primary, .childWindow:
+            return "Phoenix"
+        case .authPopup:
+            return "Phoenix Sign In"
+        }
+    }
 }
 
 struct PhoenixWebViewPolicy {
@@ -962,6 +976,30 @@ struct PhoenixWebViewPolicy {
         return expectedOrigin.exactlyMatches(creator)
     }
 
+    static func childWindowRole(
+        requestURL: URL?,
+        expectedOrigin: PhoenixOrigin
+    ) -> BrowserSurfaceRole {
+        guard let requestURL else { return .childWindow }
+        if requestURL.absoluteString == "about:blank" {
+            return .authPopup
+        }
+        if expectedOrigin.exactlyMatches(requestURL) {
+            let path = requestURL.path.lowercased()
+            if path == "/codex/login"
+                || path.hasPrefix("/codex/login/")
+                || path.hasPrefix("/api/mcp/oauth")
+                || path.hasPrefix("/auth/") {
+                return .authPopup
+            }
+        }
+        return .childWindow
+    }
+
+    static func canDownload(_ url: URL, expectedOrigin: PhoenixOrigin) -> Bool {
+        expectedOrigin.exactlyMatches(url) || trustedBlobURL(url, expectedOrigin: expectedOrigin)
+    }
+
     static func popupDecision(
         requestURL: URL?,
         sourceURL: URL?,
@@ -975,15 +1013,13 @@ struct PhoenixWebViewPolicy {
             return .allowManagedChild
         }
         if expectedOrigin.exactlyMatches(requestURL) { return .allowManagedChild }
-        if requestURL.scheme?.lowercased() == nil {
-            return .allowManagedChild
-        }
         if safeToExternalize(requestURL) { return .externalize }
         return .cancel
     }
 
     static func safeToExternalize(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
+        if url.user != nil || url.password != nil { return false }
         return ["http", "https", "mailto", "tel"].contains(scheme)
     }
 
@@ -994,11 +1030,10 @@ struct PhoenixWebViewPolicy {
         if trustedBlobURL(url, expectedOrigin: expectedOrigin) {
             return .allowManagedChild
         }
-        guard let scheme = url.scheme?.lowercased() else { return .cancel }
-        switch scheme {
-        case "http", "https", "mailto", "tel": return .externalize
-        default: return .cancel
+        if safeToExternalize(url) {
+            return .externalize
         }
+        return .cancel
     }
 }
 
@@ -1019,15 +1054,18 @@ enum PhoenixNavigationResponsePolicy {
     ) -> PhoenixNavigationResponseDecision {
         guard let responseURL else { return .cancel }
         if PhoenixWebViewPolicy.trustedBlobURL(responseURL, expectedOrigin: expectedOrigin) {
-            return .allow
+            return canShowMIMEType ? .allow : (role == .primary ? .download : .cancel)
         }
         guard expectedOrigin.exactlyMatches(responseURL) else {
-            if (role == .authPopup || userActivated), PhoenixWebViewPolicy.safeToExternalize(responseURL) {
+            if (role.isManagedChild || userActivated), PhoenixWebViewPolicy.safeToExternalize(responseURL) {
                 return .externalize(responseURL)
             }
             return .cancel
         }
-        return canShowMIMEType ? .allow : .download
+        if canShowMIMEType {
+            return .allow
+        }
+        return role == .primary ? .download : .cancel
     }
 }
 
