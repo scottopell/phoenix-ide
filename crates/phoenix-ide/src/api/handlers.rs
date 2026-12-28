@@ -10616,19 +10616,40 @@ async fn mcp_consumer_status(state: &AppState, query: McpStatusQuery) -> Respons
     let ordinary = compare(Consumer::Ordinary, None, facts, &tool, now);
     let Some(product) = query.consumer_product else {
         use phoenix_mcp::CachedOrdinaryAccess;
-        let status = match state
+        let (status, expiry) = match state
             .mcp_manager
-            .observe_cached_ordinary_tool(&slot, &tool, saved.as_ref().map(|row| row.grant_id))
+            .observe_cached_ordinary_tool(
+                &slot,
+                &tool,
+                saved
+                    .as_ref()
+                    .map(|row| (row.grant_id, row.resource_uri.as_str())),
+            )
             .await
         {
-            CachedOrdinaryAccess::Selected if ordinary.saved_expiry == SavedExpiry::Expired => {
-                ConsumerStatus::CachedOrdinaryToolLoginExpired
+            CachedOrdinaryAccess::Selected {
+                saved_grant_matches,
+            } => {
+                let expiry = if saved_grant_matches {
+                    ordinary.saved_expiry
+                } else {
+                    SavedExpiry::Unknown
+                };
+                let status = if expiry == SavedExpiry::Expired {
+                    ConsumerStatus::CachedOrdinaryToolLoginExpired
+                } else {
+                    ConsumerStatus::CachedOrdinaryToolAvailable
+                };
+                (status, expiry)
             }
-            CachedOrdinaryAccess::Selected => ConsumerStatus::CachedOrdinaryToolAvailable,
-            CachedOrdinaryAccess::SharedReviewRequired => ConsumerStatus::ReviewAccess,
-            CachedOrdinaryAccess::Unavailable => ConsumerStatus::Unavailable,
+            CachedOrdinaryAccess::SharedReviewRequired => {
+                (ConsumerStatus::ReviewAccess, SavedExpiry::Unknown)
+            }
+            CachedOrdinaryAccess::Unavailable => {
+                (ConsumerStatus::Unavailable, SavedExpiry::Unknown)
+            }
         };
-        return reply(status, ordinary.saved_expiry);
+        return reply(status, expiry);
     };
     let Ok(CoordinatorIdentity::Named { name }) = state.db.coordinator_identity(&product).await
     else {

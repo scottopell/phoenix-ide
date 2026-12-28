@@ -533,7 +533,7 @@ pub enum ReadyReauthorizationStatus {
 
 /// Passive observation of one ordinary tool, not an admission result.
 pub enum CachedOrdinaryAccess {
-    Selected,
+    Selected { saved_grant_matches: bool },
     SharedReviewRequired,
     Unavailable,
 }
@@ -1352,6 +1352,19 @@ impl McpServer {
                 }
                 None => self.legacy_without_bearer == Some(predecessor),
             }
+    }
+
+    fn matches_ordinary_saved_status(&self, grant: McpOAuthGrantId, resource: &str) -> bool {
+        let McpServerConfig::Http {
+            url,
+            auth: HttpAuth::None | HttpAuth::OAuth(_),
+            ..
+        } = &self.config
+        else {
+            return false;
+        };
+        oauth::canonical_resource(url) == resource
+            && (self.installed_grant() == Some(grant) || self.legacy_without_bearer == Some(grant))
     }
 
     fn installed_grant(&self) -> Option<McpOAuthGrantId> {
@@ -5916,7 +5929,7 @@ impl McpClientManager {
         &self,
         slot: &str,
         tool: &str,
-        saved: Option<McpOAuthGrantId>,
+        saved: Option<(McpOAuthGrantId, &str)>,
     ) -> CachedOrdinaryAccess {
         use CachedOrdinaryAccess::{Selected, SharedReviewRequired, Unavailable};
         let Ok(binding) = self.bind_connection(slot).await else {
@@ -5929,7 +5942,7 @@ impl McpClientManager {
             let endpoint_matches = matches!(&binding.config, McpServerConfig::Http { url, .. } if url == &pin.endpoint);
             if !endpoint_matches
                 || !pin.allows_tool(tool)
-                || saved.is_some_and(|id| id != pin.grant_id)
+                || saved.is_some_and(|(id, _)| id != pin.grant_id)
             {
                 return SharedReviewRequired;
             }
@@ -5938,7 +5951,11 @@ impl McpClientManager {
                 .await
                 .is_some_and(|tools| tools.iter().any(|candidate| candidate.name == tool))
             {
-                Selected
+                Selected {
+                    saved_grant_matches: saved.is_some_and(|(id, resource)| {
+                        id == pin.grant_id && oauth::canonical_resource(&pin.endpoint) == resource
+                    }),
+                }
             } else {
                 Unavailable
             };
@@ -5957,7 +5974,11 @@ impl McpClientManager {
                 .current(catalog.listing.as_ref())
                 .is_some_and(|tools| tools.iter().any(|candidate| candidate.name == tool))
         {
-            Selected
+            Selected {
+                saved_grant_matches: saved.is_some_and(|(id, resource)| {
+                    server.matches_ordinary_saved_status(id, resource)
+                }),
+            }
         } else {
             Unavailable
         }
@@ -11085,6 +11106,42 @@ args = ["\u0000"]
             .1 = oauth::now_unix();
         assert_eq!(manager.native_oauth_completion(original), None);
         assert_eq!(manager.native_oauth_completion(next), Some(replacement));
+    }
+
+    #[tokio::test]
+    async fn cached_ordinary_status_does_not_attach_an_unrelated_saved_expiry() {
+        let slot = "fixture";
+        let endpoint = "https://provider.invalid/mcp";
+        let config = McpServerConfig::Http {
+            url: endpoint.into(),
+            auth: HttpAuth::None,
+            headers: HashMap::new(),
+            tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
+        };
+        let (mut server, _, _) = fake_server_with_config(
+            vec![exchange(Ok(serde_json::json!({
+                "tools":[{"name":"read", "inputSchema":{"type":"object"}}],
+            })))],
+            config,
+        );
+        server.name = slot.into();
+        server.list_tools().await.unwrap();
+        let handle = SupervisorHandle::connecting(server.config.clone());
+        assert!(handle.publish(handle.snapshot().epoch, server).await);
+        let manager = McpClientManager::new();
+        manager.servers.write().await.insert(slot.into(), handle);
+        assert!(matches!(
+            manager
+                .observe_cached_ordinary_tool(
+                    slot,
+                    "read",
+                    Some((McpOAuthGrantId::generate(), endpoint))
+                )
+                .await,
+            CachedOrdinaryAccess::Selected {
+                saved_grant_matches: false
+            }
+        ));
     }
 
     #[tokio::test]
