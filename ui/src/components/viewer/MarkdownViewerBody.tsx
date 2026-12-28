@@ -14,6 +14,7 @@ import { ConversationMarkdownAnchor, ConversationMarkdownImage, type MarkdownAnc
 import { CONVERSATION_MARKDOWN_URL_TRANSFORM, remarkConversationTranscriptLinks, resolveConversationMarkdownImageSrc } from '../conversationMarkdownImages';
 import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
 import { resolveFilePathAgainstRoot } from '../../utils/filePathTarget';
+import { useScopedFootnoteProps } from '../../utils/footnoteScope';
 
 // Stable plugin reference — a fresh array each render defeats ReactMarkdown's
 // internal memoization and forces a full re-parse.
@@ -93,6 +94,7 @@ export function MarkdownViewerBody({
   const { theme } = useTheme();
   const syntaxStyle = theme === 'light' ? oneLight : oneDark;
   const fileExplorer = useContext(FileExplorerContext);
+  const scopedFootnotes = useScopedFootnoteProps();
   const containerRef = useRef<HTMLDivElement>(null);
   const linkCtxRef = useRef({ fileExplorer, rootDir, baseFilePath });
   linkCtxRef.current = { fileExplorer, rootDir, baseFilePath };
@@ -233,6 +235,8 @@ export function MarkdownViewerBody({
     <div className="viewer-markdown" ref={containerRef}>
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
+        remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
+        rehypePlugins={scopedFootnotes.rehypePlugins}
         components={components}
         urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
       >

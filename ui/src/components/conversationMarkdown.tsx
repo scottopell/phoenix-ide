@@ -21,7 +21,7 @@ export type MarkdownImageProps = React.ComponentPropsWithoutRef<'img'> & { node?
 
 function renderClassifiedAnchor(
   props: MarkdownAnchorProps,
-  location: { pathname: string; search: string; hash: string } | null,
+  location: { pathname: string; search: string; hash: string; state?: unknown } | null,
 ) {
   const {
     node,
@@ -81,6 +81,7 @@ function renderClassifiedAnchor(
         <Link
           {...rest}
           to={`${location.pathname}${location.search}${classified.hash}`}
+          state={location.state}
           className={className}
         >
           {children}

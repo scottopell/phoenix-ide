@@ -17,6 +17,7 @@ import { ChainQaColumn } from './ChainQaColumn';
 import { ConversationEventCard } from './ConversationEventCard';
 import { ConversationReturnBreadcrumb } from './ConversationReturnBreadcrumb';
 import { ConversationTrailButtons } from './ConversationTrailButtons';
+import { AgentMessage } from './MessageComponents';
 import { StreamingBlocks } from './StreamingMessage';
 import { useConversationTrailRouting } from '../hooks/useConversationTrailRouting';
 import { resetConversationTrailForTests } from '../conversation/conversationTrail';
@@ -322,8 +323,8 @@ describe('Reported desktop file:// symptom & authorized document opening', () =>
 
     const forwardHref = forwardLink!.getAttribute('href');
     const backHref = backLink!.getAttribute('href');
-    expect(forwardHref).toMatch(/^#user-content-fn-/);
-    expect(backHref).toMatch(/^#user-content-fnref-/);
+    expect(forwardHref).toMatch(/^#user-content-md-[a-z0-9_-]+-fn-/);
+    expect(backHref).toMatch(/^#user-content-md-[a-z0-9_-]+-fnref-/);
     expect(forwardLink).not.toHaveAttribute('target');
     expect(backLink).not.toHaveAttribute('target');
 
@@ -334,6 +335,177 @@ describe('Reported desktop file:// symptom & authorized document opening', () =>
     // Non-footnote unknown fragments remain non-navigable unsupported spans.
     expect(screen.queryByRole('link', { name: 'unknown fragments' })).not.toBeInTheDocument();
     expect(screen.getByText('unknown fragments')).toHaveAttribute('data-unsupported-link', 'true');
+  });
+
+  it('scopes GFM footnote IDs, hrefs, backrefs, and aria-describedby per rendered Markdown block across multiple finalized and streaming messages', async () => {
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    const msg1: Message = {
+      message_id: 'msg-footnote-1',
+      sequence_id: 1,
+      conversation_id: 'conv-footnotes',
+      message_type: 'agent',
+      content: [{ type: 'text', text: 'First claim[^1].\n\n[^1]: Footnote belonging to message one.' }],
+      created_at: '2026-12-28T00:00:00Z',
+      event_presentation: null,
+    };
+    const msg2: Message = {
+      message_id: 'msg-footnote-2',
+      sequence_id: 2,
+      conversation_id: 'conv-footnotes',
+      message_type: 'agent',
+      content: [{ type: 'text', text: 'Second claim[^1].\n\n[^1]: Footnote belonging to message two.' }],
+      created_at: '2026-12-28T00:01:00Z',
+      event_presentation: null,
+    };
+
+    render(
+      <MemoryRouter initialEntries={['/c/conv-footnotes']}>
+        <div data-testid="msg-1-wrap">
+          <AgentMessage message={msg1} toolResults={new Map()} />
+        </div>
+        <div data-testid="msg-2-wrap">
+          <AgentMessage message={msg2} toolResults={new Map()} />
+        </div>
+        <div data-testid="streaming-wrap">
+          <StreamingBlocks text={'Streaming claim[^1].\n\n[^1]: Footnote belonging to streaming message.'} />
+        </div>
+      </MemoryRouter>,
+    );
+
+    const streamingWrap = screen.getByTestId('streaming-wrap');
+    await screen.findByText(/Footnote belonging to streaming message\./);
+
+    // Every generated ID across all three concurrent Markdown blocks must be globally unique.
+    const allIds = [...document.querySelectorAll('[id]')].map((node) => node.id);
+    expect(new Set(allIds).size).toBe(allIds.length);
+
+    const cases = [
+      { wrap: screen.getByTestId('msg-1-wrap'), expectedText: 'Footnote belonging to message one.' },
+      { wrap: screen.getByTestId('msg-2-wrap'), expectedText: 'Footnote belonging to message two.' },
+      { wrap: streamingWrap, expectedText: 'Footnote belonging to streaming message.' },
+    ];
+
+    const seenForwardHrefs = new Set<string>();
+    const seenBackHrefs = new Set<string>();
+    const seenLabelIds = new Set<string>();
+
+    for (const { wrap, expectedText } of cases) {
+      const forwardRef = wrap.querySelector<HTMLAnchorElement>('a[data-footnote-ref]');
+      const backRef = wrap.querySelector<HTMLAnchorElement>('a[data-footnote-backref]');
+      expect(forwardRef).not.toBeNull();
+      expect(backRef).not.toBeNull();
+
+      const forwardHref = forwardRef!.getAttribute('href')!;
+      const backHref = backRef!.getAttribute('href')!;
+      const describedBy = forwardRef!.getAttribute('aria-describedby')!;
+
+      expect(forwardRef).not.toHaveAttribute('target');
+      expect(backRef).not.toHaveAttribute('target');
+
+      // document.getElementById must resolve inside THIS message's DOM subtree, never message 1's.
+      const footnoteDef = document.getElementById(forwardHref.slice(1));
+      expect(footnoteDef).not.toBeNull();
+      expect(wrap.contains(footnoteDef)).toBe(true);
+      expect(footnoteDef!.textContent).toContain(expectedText);
+
+      const backTarget = document.getElementById(backHref.slice(1));
+      expect(backTarget).toBe(forwardRef);
+      expect(wrap.contains(backTarget)).toBe(true);
+
+      const labelHeading = document.getElementById(describedBy);
+      expect(labelHeading).not.toBeNull();
+      expect(wrap.contains(labelHeading)).toBe(true);
+      expect(labelHeading!.textContent).toBe('Footnotes');
+
+      seenForwardHrefs.add(forwardHref);
+      seenBackHrefs.add(backHref);
+      seenLabelIds.add(describedBy);
+    }
+
+    expect(seenForwardHrefs.size).toBe(3);
+    expect(seenBackHrefs.size).toBe(3);
+    expect(seenLabelIds.size).toBe(3);
+  });
+
+  it('opens bare root-level filename-and-line links (README.md:10-24, main.rs:42) in FileViewer at the requested lines', async () => {
+    const readmePath = '/Users/example/.phoenix-ide/coordinator/README.md';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `/api/files/read?path=${encodeURIComponent(readmePath)}`) {
+        return new Response(
+          JSON.stringify({
+            kind: 'text',
+            content: Array.from({ length: 30 }, (_, i) => `Line ${i + 1} of root README`).join('\n'),
+            encoding: 'utf-8',
+            category: 'markdown',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ error: 'File does not exist' }), { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/global/coordinator']}>
+        <ReviewNotesProvider scopeKey="bare-filename-test">
+          <ViewerSlotProvider browserSessionActive={false}>
+            <FileExplorerProvider>
+              <ActiveFileViewerHost
+                markdown="Inspect [Root README](README.md:10-24) and [Entry](main.rs:42)."
+                rootDir={MATRIX.coordinator_root}
+              />
+            </FileExplorerProvider>
+          </ViewerSlotProvider>
+        </ReviewNotesProvider>
+      </MemoryRouter>,
+    );
+
+    const readmeBtn = screen.getByRole('button', { name: 'Root README' });
+    expect(readmeBtn).toHaveAttribute('data-file-path', 'README.md');
+    expect(readmeBtn).toHaveAttribute('data-file-line', '10');
+    expect(readmeBtn).toHaveAttribute('data-file-end-line', '24');
+
+    const mainBtn = screen.getByRole('button', { name: 'Entry' });
+    expect(mainBtn).toHaveAttribute('data-file-path', 'main.rs');
+    expect(mainBtn).toHaveAttribute('data-file-line', '42');
+
+    fireEvent.click(readmeBtn);
+    const focusBanner = await screen.findByText(/Showing the current file focused on lines/i);
+    expect(focusBanner).toHaveTextContent('10–24');
+    expect(screen.getByRole('region', { name: 'File viewer: README.md' })).toBeInTheDocument();
+    expect(screen.getByTestId('location')).toHaveTextContent('line=10&endLine=24');
+    expect(fetchSpy).toHaveBeenCalledWith(`/api/files/read?path=${encodeURIComponent(readmePath)}`);
+  });
+
+  it('preserves conversationReturnOrigin breadcrumb state when jumping via a same-conversation #message- anchor', () => {
+    render(
+      <MemoryRouter
+        initialEntries={[{
+          pathname: '/c/child',
+          state: { conversationReturnOrigin: { kind: 'coordinator', href: '/global?viewer=inspect' } },
+        }]}
+      >
+        <ConversationReturnBreadcrumb />
+        <MarkdownRenderer
+          mode="conversation"
+          components={createConversationMarkdownComponents({})}
+          urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+        >
+          {'Jump to [Earlier turn](#message-turn-4).'}
+        </MarkdownRenderer>
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole('link', { name: '← from: Ember' })).toHaveAttribute('href', '/global?viewer=inspect');
+
+    fireEvent.click(screen.getByRole('link', { name: 'Earlier turn' }));
+    expect(screen.getByTestId('location')).toHaveTextContent('/c/child#message-turn-4');
+    expect(screen.getByRole('link', { name: '← from: Ember' })).toHaveAttribute('href', '/global?viewer=inspect');
   });
 });
 

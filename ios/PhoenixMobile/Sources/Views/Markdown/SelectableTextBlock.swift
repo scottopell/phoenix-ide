@@ -278,6 +278,9 @@ struct MarkdownJump: Equatable {
     var range: NSRange
     /// A call of the message to open, as a link to it names.
     var toolCallID: String?
+    /// Exact historical continuation segment (`transcript_row_id`) when the jump targets
+    /// an earlier-context row rather than the live transcript.
+    var segmentRowID: String? = nil
     var token = UUID()
 }
 

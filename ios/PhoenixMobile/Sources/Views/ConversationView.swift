@@ -19,6 +19,7 @@ struct ConversationView: View {
     @State private var citationSearch: (pages: Int, startCount: Int)?
     @State private var citationCheckedEarlier = false
     @State private var citationEarlierFetchInFlight = false
+    @State private var citationEarlierTask: Task<Void, Never>?
     /// What the transcript's tables are drawn at, which decides how much of one is drawn.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.legibilityWeight) private var legibilityWeight
@@ -47,9 +48,9 @@ struct ConversationView: View {
     private func followingCitations(_ content: some View) -> some View {
         content
             .onChange(of: model.linkedMessage, initial: true) {
+                cancelCitationEarlierFetch()
                 citationSearch = nil
                 citationCheckedEarlier = false
-                citationEarlierFetchInFlight = false
                 showLinkedMessage()
             }
             .onChange(of: session.messages.count) { showLinkedMessage() }
@@ -144,6 +145,7 @@ struct ConversationView: View {
             keyboardShown = false
         }
         .onDisappear {
+            cancelCitationEarlierFetch()
             readCursor.disappeared()
             session.closeView()
             Task { await session.draft.saveNow() }
@@ -214,10 +216,11 @@ struct ConversationView: View {
                 messageID: linked.messageID,
                 segments: earlierSegments,
                 canLoadEarlierHistory: productConversationId != nil,
+                canRevealEarlierRows: !session.olderMessages.available,
                 isLoadingEarlier: citationEarlierFetchInFlight || earlierStatus == .loading,
                 hasCheckedEarlierHistory: citationCheckedEarlier
             ) {
-            case .revealAndJump(let needed):
+            case .revealAndJump(let needed, let segmentRowID):
                 if earlierLoaded < needed {
                     earlierLoaded = needed
                 }
@@ -227,7 +230,7 @@ struct ConversationView: View {
                 citationEarlierFetchInFlight = false
                 jump = MarkdownJump(
                     messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0),
-                    toolCallID: linked.toolCallID)
+                    toolCallID: linked.toolCallID, segmentRowID: segmentRowID)
             case .loadEarlierHistory:
                 loadEarlierHistoryForCitation(linked)
             case .wait:
@@ -241,6 +244,19 @@ struct ConversationView: View {
             }
         case .wait:
             break
+        }
+    }
+
+    /// Cancels an in-flight citation-triggered continuation history fetch and resets
+    /// `earlierStatus` back to `.ready` if this citation fetch was the one holding `.loading`.
+    private func cancelCitationEarlierFetch() {
+        citationEarlierTask?.cancel()
+        citationEarlierTask = nil
+        if citationEarlierFetchInFlight {
+            citationEarlierFetchInFlight = false
+            if earlierStatus == .loading {
+                earlierStatus = .ready
+            }
         }
     }
 
@@ -261,10 +277,11 @@ struct ConversationView: View {
             showLinkedMessage()
             return
         }
+        citationEarlierTask?.cancel()
         citationEarlierFetchInFlight = true
         let hadKnownEarlier = earlier.exist
         if hadKnownEarlier { earlierStatus = .loading }
-        Task {
+        citationEarlierTask = Task {
             do {
                 let history = try await model.loadProductHistory(productConversationId: productConversationId)
                 guard !Task.isCancelled else { return }
@@ -278,7 +295,8 @@ struct ConversationView: View {
                 guard !Task.isCancelled else { return }
                 if hadKnownEarlier { earlierStatus = .unavailable }
             }
-            guard model.linkedMessage == linked else { return }
+            guard !Task.isCancelled, model.linkedMessage == linked else { return }
+            citationEarlierTask = nil
             citationEarlierFetchInFlight = false
             citationCheckedEarlier = true
             showLinkedMessage()
@@ -356,6 +374,14 @@ struct ConversationView: View {
                     outboxSession: session,
                     streamStartSequence: session.streamStartSequence,
                     jump: jump,
+                    onJumpFailed: { failed in
+                        Task { @MainActor in
+                            if jump?.token == failed.token {
+                                jump = nil
+                                citedMessageNotLoaded = true
+                            }
+                        }
+                    },
                     earlier: earlier,
                     loadEarlier: loadEarlierContext,
                     older: session.olderMessages,
@@ -534,6 +560,7 @@ struct ConversationTranscriptView: View {
     /// A passage to bring into view: its message's row is brought in here, and the
     /// passage's text centres it.
     var jump: MarkdownJump?
+    var onJumpFailed: (MarkdownJump) -> Void = { _ in }
     /// The earlier contexts offered above the live one, and what loads the next.
     var earlier = EarlierContexts.none
     var loadEarlier: () -> Void = {}
@@ -574,7 +601,8 @@ struct ConversationTranscriptView: View {
         CollectionTranscript(
             messages: messages, toolIndex: toolIndex, streamingText: streamingText,
             streamingRequestId: streamingRequestId, outboxSession: outboxSession,
-            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier,
+            streamStartSequence: streamStartSequence, jump: jump, onJumpFailed: onJumpFailed,
+            earlier: earlier, loadEarlier: loadEarlier,
             older: older, loadOlder: loadOlder)
     }
 }

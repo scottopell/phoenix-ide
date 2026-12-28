@@ -89,6 +89,18 @@
       "ios_action": "in_app_document_sheet"
     },
     {
+      "id": "bare-filename-with-line-range",
+      "label": "Root README range",
+      "href": "README.md:10-24",
+      "web_kind": "file_path",
+      "web_file_path": "README.md",
+      "web_line": 10,
+      "web_end_line": 24,
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "./README.md:10-24",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
       "id": "typed-conv-uuid",
       "label": "Product conversation",
       "href": "@conv:58cff20d-81c3-4655-b9d8-61fe615bda28",

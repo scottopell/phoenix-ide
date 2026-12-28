@@ -1329,9 +1329,15 @@ function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFi
         );
       },
       // Custom paragraph rendering with clickable file paths
-      p: ({ children }: { children?: React.ReactNode }) => <p>{processChildren(children)}</p>,
-      // Custom list item rendering with clickable file paths
-      li: ({ children }: { children?: React.ReactNode }) => <li>{processChildren(children)}</li>,
+      p: ({ children, node, ...props }: React.ComponentPropsWithoutRef<'p'> & { node?: unknown }) => {
+        void node;
+        return <p {...props}>{processChildren(children)}</p>;
+      },
+      // Custom list item rendering with clickable file paths (preserves footnote <li id=...>)
+      li: ({ children, node, ...props }: React.ComponentPropsWithoutRef<'li'> & { node?: unknown }) => {
+        void node;
+        return <li {...props}>{processChildren(children)}</li>;
+      },
       a: (props) => (
         <ConversationMarkdownAnchor
           {...props}

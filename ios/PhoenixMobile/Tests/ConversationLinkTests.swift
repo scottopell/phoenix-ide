@@ -693,26 +693,43 @@ final class ConversationLinkTests: XCTestCase {
             .wait
         )
 
-        // Once segments load, reveal enough newest segments to reach the cited message (oldest-first).
+        // Once segments load, reveal enough newest segments to reach the cited message (oldest-first)
+        // and carry the exact segmentRowID so TranscriptCollection scrolls to that historical row.
         XCTAssertEqual(
             LinkedMessage.earlierContextAction(
                 messageID: "msg-oldest",
                 segments: [seg0, seg1],
                 canLoadEarlierHistory: true,
+                canRevealEarlierRows: true,
                 isLoadingEarlier: false,
                 hasCheckedEarlierHistory: true
             ),
-            .revealAndJump(neededLoaded: 2)
+            .revealAndJump(neededLoaded: 2, segmentRowID: "row-0")
         )
         XCTAssertEqual(
             LinkedMessage.earlierContextAction(
                 messageID: "msg-mid",
                 segments: [seg0, seg1],
                 canLoadEarlierHistory: true,
+                canRevealEarlierRows: true,
                 isLoadingEarlier: false,
                 hasCheckedEarlierHistory: true
             ),
-            .revealAndJump(neededLoaded: 1)
+            .revealAndJump(neededLoaded: 1, segmentRowID: "row-1")
+        )
+
+        // When older live pages remain unloaded, TranscriptCollection hides earlier rows behind
+        // `.loadOlder`, so earlierContextAction fails closed instead of issuing an unresolvable jump.
+        XCTAssertEqual(
+            LinkedMessage.earlierContextAction(
+                messageID: "msg-oldest",
+                segments: [seg0, seg1],
+                canLoadEarlierHistory: true,
+                canRevealEarlierRows: false,
+                isLoadingEarlier: false,
+                hasCheckedEarlierHistory: true
+            ),
+            .notFound
         )
 
         // Only after checking continuation history (or when none can exist) report notFound.

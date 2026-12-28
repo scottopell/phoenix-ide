@@ -32,7 +32,7 @@ function renderedText(source: string): string {
   const { container } = render(
     <MarkdownRenderer mode="conversation" urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}>{source}</MarkdownRenderer>,
   );
-  container.querySelectorAll('#footnote-label, [data-footnote-backref]').forEach(node => node.remove());
+  container.querySelectorAll('#footnote-label, [data-footnote-label], [data-footnote-backref]').forEach(node => node.remove());
   container.querySelectorAll('img').forEach(image => image.replaceWith(image.alt || 'Image'));
   return container.textContent ?? '';
 }

@@ -36,16 +36,20 @@ export const FILE_PATH_REGEX = new RegExp(
   'g',
 );
 
+const BARE_FILENAME_PATTERN = `[\\w-]+(?:\\.[\\w-]+)*\\.(?:${FILE_EXTENSIONS})`;
+
 const WHOLE_FILE_PATH_REGEX = new RegExp(
-  `^(${FILE_PATH_CORE_PATTERN})(?:${FILE_LINE_SUFFIX_PATTERN})?$`,
+  `^(${FILE_PATH_CORE_PATTERN}|${BARE_FILENAME_PATTERN})(?:${FILE_LINE_SUFFIX_PATTERN})?$`,
+  'i',
 );
 
 const DOCUMENT_RELATIVE_FILE_REGEX = new RegExp(
   `^((?:\\.{1,2}\\/)?[\\w.-]+(?:\\/[\\w.-]+)*\\.(?:${FILE_EXTENSIONS}))(?:${FILE_LINE_SUFFIX_PATTERN})?$`,
+  'i',
 );
 
 export const BARE_FILENAME_LINE_REGEX = new RegExp(
-  `^[\\w.-]+\\.(?:${FILE_EXTENSIONS}):\\d+(?::\\d+|-\\d+)?$`,
+  `^${BARE_FILENAME_PATTERN}:\\d+(?::\\d+|-\\d+)?$`,
   'i',
 );
 
@@ -86,6 +90,7 @@ export function parseFilePathTarget(value: string): ParsedFilePathTarget | null 
   const match = WHOLE_FILE_PATH_REGEX.exec(value);
   if (!match?.[1]) return null;
   const filePath = match[1];
+  if (filePath === '.' || filePath === '..') return null;
   if (isExcludedServerHttpPath(filePath)) return null;
   const lines = parseLineNumbers(match[2], match[3], match[4], match[5]);
   return {

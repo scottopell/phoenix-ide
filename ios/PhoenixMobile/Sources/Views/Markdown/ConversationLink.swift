@@ -295,13 +295,15 @@ struct LinkedMessage: Equatable {
     /// Next action when a cited message is not in the live transcript's loaded window
     /// and older pages of the live transcript are exhausted.
     enum EarlierContextAction: Equatable {
-        /// Found in `segments[segmentIndex]`; reveal `neededLoaded` newest earlier segments and jump.
-        case revealAndJump(neededLoaded: Int)
+        /// Found in `segments[segmentIndex]`; reveal `neededLoaded` newest earlier segments
+        /// and jump to that exact historical segment.
+        case revealAndJump(neededLoaded: Int, segmentRowID: String)
         /// Earlier continuation segments have not been fetched yet; load product history before rejecting.
         case loadEarlierHistory
         /// A continuation history fetch is already in flight; wait for it to settle.
         case wait
-        /// Continuation history was already consulted (or none can exist) and the message is absent.
+        /// Continuation history was already consulted (or cannot be revealed / none can exist)
+        /// and the message is unavailable.
         case notFound
     }
 
@@ -309,14 +311,19 @@ struct LinkedMessage: Equatable {
         messageID: String,
         segments: [ProductConversationSegment],
         canLoadEarlierHistory: Bool,
+        canRevealEarlierRows: Bool = true,
         isLoadingEarlier: Bool,
         hasCheckedEarlierHistory: Bool
     ) -> EarlierContextAction {
+        guard canRevealEarlierRows else { return .notFound }
         if let segmentIndex = segments.firstIndex(where: { segment in
             segment.messages.contains(where: { $0.message_id == messageID })
         }) {
             // `segments` is oldest-first and `EarlierContexts.shown` takes `.suffix(loaded)`.
-            return .revealAndJump(neededLoaded: segments.count - segmentIndex)
+            return .revealAndJump(
+                neededLoaded: segments.count - segmentIndex,
+                segmentRowID: segments[segmentIndex].transcript_row_id
+            )
         }
         if isLoadingEarlier {
             return .wait

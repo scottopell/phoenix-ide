@@ -52,7 +52,7 @@ const PHOENIX_NON_CONVERSATION_SPA_ROUTE_RE =
   /^\/(?:(?:new|terminal|about|usage|codex\/login|settings\/(?:llm-language|slack|mcp)|s\/[^/]+)\/?)?$/;
 
 const SAME_CONVERSATION_MESSAGE_HASH_RE = /^#message-[^\s#]+$/u;
-const GFM_FOOTNOTE_HASH_RE = /^#user-content-fn(?:ref)?-[^\s#]+$/u;
+const GFM_FOOTNOTE_HASH_RE = /^#user-content-(?:md-[a-z0-9_-]+-)?fn(?:ref)?-[^\s#]+$/u;
 
 // eslint-disable-next-line no-control-regex -- rejecting control and hidden characters is intentional
 const CONTROL_OR_HIDDEN_CHAR_RE = /[\u0000-\u001f\u007f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufdd0-\ufdef\ufeff]/;
