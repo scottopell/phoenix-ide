@@ -9503,7 +9503,7 @@ mod tests {
             work_scope_worktree: None,
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
-            persona: None,
+            persona: std::sync::Arc::new(None),
             profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         };
 
@@ -9878,7 +9878,7 @@ mod tests {
             work_scope_worktree: None,
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
-            persona: None,
+            persona: std::sync::Arc::new(None),
             profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         }
     }
@@ -10267,7 +10267,7 @@ mod tests {
             work_scope_worktree: None,
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
-            persona: None,
+            persona: std::sync::Arc::new(None),
             profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         };
 
@@ -10500,7 +10500,7 @@ mod tests {
             work_scope_worktree: None,
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
-            persona: None,
+            persona: std::sync::Arc::new(None),
             profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         };
 
@@ -10570,7 +10570,7 @@ mod tests {
             work_scope_worktree: None,
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
-            persona: None,
+            persona: std::sync::Arc::new(None),
             profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         };
 
@@ -10647,7 +10647,7 @@ mod tests {
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             resource_authority: phoenix_core::work_scope::ResourceAuthority::Restricted,
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
-            persona: None,
+            persona: std::sync::Arc::new(None),
             profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
             work_scope_worktree: None,
         };

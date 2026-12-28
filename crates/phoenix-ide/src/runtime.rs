@@ -1329,6 +1329,7 @@ pub struct ConversationHandle {
     /// handle share the same pointer so `Arc::ptr_eq` is a reliable identity
     /// check even across cheap clones.
     identity: Arc<()>,
+    effective_persona: Arc<Option<String>>,
     private_project_request: Option<String>,
     private_project_gate: Option<SharedPrivateProjectGate>,
     /// Live-state observer. The executor writes to the paired sender on every
@@ -8048,7 +8049,7 @@ impl RuntimeManager {
         // turns even if the global default changes mid-conversation.
         context.llm_language = conv.llm_language;
         if is_sub_agent {
-            context.persona = restored_sub_agent_persona(&self.db, conversation_id).await;
+            context.persona = Arc::new(restored_sub_agent_persona(&self.db, conversation_id).await);
         }
         let (event_tx, event_rx) = mpsc::channel(32);
         let (acknowledged_event_tx, acknowledged_event_rx) = mpsc::channel(1);
@@ -8084,6 +8085,7 @@ impl RuntimeManager {
         let agent_catalog: Arc<[phoenix_agents::AgentDefinition]> =
             Arc::from(agent_config.agents.clone());
         let identity = Arc::new(());
+        let effective_persona = Arc::clone(&context.persona);
         let tool_executor = if private_project_request.is_some() {
             #[cfg(all(test, unix))]
             {
@@ -8612,6 +8614,7 @@ impl RuntimeManager {
             turn_trigger: turn_trigger.clone(),
             broadcast_tx: broadcaster.clone(),
             identity: identity.clone(),
+            effective_persona: Arc::clone(&effective_persona),
             private_project_request: private_project_request.clone(),
             private_project_gate: private_project_gate.clone(),
             state_rx: state_rx.clone(),
@@ -8664,6 +8667,7 @@ impl RuntimeManager {
                         turn_trigger,
                         broadcast_tx: broadcaster,
                         identity,
+                        effective_persona,
                         private_project_request: private_project_request.clone(),
                         private_project_gate: private_project_gate.clone(),
                         state_rx,
@@ -8832,6 +8836,7 @@ impl RuntimeManager {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                effective_persona: Arc::new(None),
                 private_project_request: None,
                 private_project_gate: None,
                 state_rx,
@@ -8864,6 +8869,7 @@ impl RuntimeManager {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                effective_persona: Arc::new(None),
                 private_project_request: None,
                 private_project_gate: None,
                 state_rx,
@@ -9864,6 +9870,47 @@ impl RuntimeManager {
     ) -> Result<broadcast::Receiver<SseEvent>, String> {
         let handle = self.get_or_create(conversation_id).await?;
         Ok(handle.broadcast_tx.subscribe())
+    }
+
+    async fn live_research_persona(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<Arc<Option<String>>>, String> {
+        self.require_ordinary_runtime(conversation_id).await?;
+        let runtimes = self.runtimes.read().await;
+        match runtimes.get(conversation_id) {
+            Some(handle) if handle.private_project_request.is_some() => {
+                Err("Project workspace requires private admission".into())
+            }
+            Some(handle) => Ok(Some(Arc::clone(&handle.effective_persona))),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn research_persona_for_inspection(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Arc<Option<String>>, String> {
+        self.research_persona_for_inspection_with(
+            conversation_id,
+            restored_sub_agent_persona(&self.db, conversation_id),
+        )
+        .await
+    }
+
+    async fn research_persona_for_inspection_with(
+        &self,
+        conversation_id: &str,
+        read_persisted: impl std::future::Future<Output = Option<String>>,
+    ) -> Result<Arc<Option<String>>, String> {
+        if let Some(persona) = self.live_research_persona(conversation_id).await? {
+            return Ok(persona);
+        }
+        let persisted = read_persisted.await;
+        Ok(self
+            .live_research_persona(conversation_id)
+            .await?
+            .unwrap_or_else(|| Arc::new(persisted)))
     }
 
     /// Peek at the runtime handle for a conversation without starting one.
@@ -13360,12 +13407,68 @@ mod scope_liveness_tests {
             turn_trigger: TurnTriggerSlot::default(),
             broadcast_tx,
             identity: Arc::new(()),
+            effective_persona: Arc::new(None),
             private_project_request: None,
             private_project_gate: None,
             state_rx,
             startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
             sub_agent_run,
         }
+    }
+
+    #[tokio::test]
+    async fn research_persona_rechecks_live_handle_after_persisted_read() {
+        let manager = Arc::new(test_manager().await);
+        let (started_tx, started_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let inspection = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .research_persona_for_inspection_with("racing-child", async move {
+                        started_tx.send(()).unwrap();
+                        resume_rx.await.unwrap();
+                        Some("stale persisted persona".into())
+                    })
+                    .await
+                    .unwrap()
+            }
+        });
+        started_rx.await.unwrap();
+        let mut handle = activity_test_handle(
+            ConvState::Idle,
+            SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
+            None,
+        );
+        handle.effective_persona = Arc::new(None);
+        let live = Arc::clone(&handle.effective_persona);
+        manager
+            .runtimes
+            .write()
+            .await
+            .insert("racing-child".into(), handle);
+        resume_tx.send(()).unwrap();
+        let selected = inspection.await.unwrap();
+        assert!(Arc::ptr_eq(&selected, &live));
+        assert_eq!(selected.as_ref(), &None);
+    }
+
+    #[tokio::test]
+    async fn research_persona_propagates_authority_errors_after_persisted_read() {
+        let manager = test_manager().await;
+        let result = manager
+            .research_persona_for_inspection_with("authority-error-child", async {
+                sqlx::query("ALTER TABLE work_scopes RENAME TO unavailable_work_scopes")
+                    .execute(manager.db().pool())
+                    .await
+                    .unwrap();
+                Some("persisted persona".to_string())
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "authority error must not become a no-live fallback"
+        );
     }
 
     fn activity_test_run(id: &str, child_id: &str) -> LiveSubAgentRun {
@@ -13503,6 +13606,7 @@ mod scope_liveness_tests {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                effective_persona: Arc::new(None),
                 private_project_request: None,
                 private_project_gate: None,
                 state_rx,
@@ -14957,6 +15061,7 @@ mod scope_liveness_tests {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                effective_persona: Arc::new(None),
                 private_project_request: None,
                 private_project_gate: None,
                 state_rx,
@@ -15415,6 +15520,7 @@ mod scope_liveness_tests {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                effective_persona: Arc::new(None),
                 private_project_request: None,
                 private_project_gate: None,
                 state_rx,
@@ -15647,6 +15753,7 @@ mod scope_liveness_tests {
                         &manager.fatal_local_authority_fence,
                     )),
                 identity: Arc::new(()),
+                effective_persona: Arc::new(None),
                 private_project_request: None,
                 private_project_gate: None,
                 state_rx,
@@ -17011,6 +17118,7 @@ mod scope_liveness_tests {
                 turn_trigger: TurnTriggerSlot::default(),
                 broadcast_tx: SseBroadcaster::new(SSE_BROADCAST_CAPACITY, 0),
                 identity: Arc::new(()),
+                effective_persona: Arc::new(None),
                 private_project_request: None,
                 private_project_gate: None,
                 state_rx,

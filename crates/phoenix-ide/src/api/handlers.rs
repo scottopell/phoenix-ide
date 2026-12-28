@@ -5479,17 +5479,22 @@ async fn legacy_system_prompt(
         crate::runtime::is_coordinator_research_child(state.runtime.db(), conversation)
             .await
             .map_err(AppError::Internal)?;
+    if is_coordinator_research {
+        let persona = state
+            .runtime
+            .research_persona_for_inspection(id)
+            .await
+            .map_err(AppError::Internal)?;
+        return Ok(crate::system_prompt::build_coordinator_research_prompt(
+            conversation.llm_language,
+            persona.as_ref().as_deref(),
+        ));
+    }
     let persona = if is_sub_agent {
         crate::runtime::restored_sub_agent_persona(state.runtime.db(), id).await
     } else {
         None
     };
-    if is_coordinator_research {
-        return Ok(crate::system_prompt::build_coordinator_research_prompt(
-            conversation.llm_language,
-            persona.as_deref(),
-        ));
-    }
     // Mirror the mode context the live request uses (worktree boundaries,
     // Explore guidance) so the inspected prompt matches what the model sees.
     let mode_context = crate::runtime::conv_mode_to_context(&conversation.conv_mode);
@@ -5525,36 +5530,7 @@ async fn legacy_system_prompt(
         crate::tools::ExploreToolPolicy::from_platform(&state.platform).bash(),
     );
     let system_prompt = if is_coordinator {
-        let catalog = crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(None);
-        let authority = state
-            .runtime
-            .db()
-            .coordinator_authority()
-            .await
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "Failed to read current Coordinator Authority: {error}"
-                ))
-            })?;
-        let mut prompt = crate::system_prompt::build_coordinator_system_prompt(
-            conversation.llm_language,
-            catalog.as_ref(),
-            &authority,
-        );
-        state.runtime.append_coordinator_extension_prompt(
-            &conversation.product_conversation_id,
-            &mut prompt,
-        );
-        crate::coordinator_home::append_context(
-            &mut prompt,
-            state
-                .runtime
-                .db()
-                .coordinator_work_scope()
-                .await
-                .map_err(|error| error.to_string()),
-        );
-        prompt
+        coordinator_system_prompt_for_inspection(state, conversation).await?
     } else {
         let cwd = std::path::PathBuf::from(&conversation.cwd);
         let tasks_dir_name = taskmd_core::discover::discover_or_default(&cwd)
@@ -5576,6 +5552,41 @@ async fn legacy_system_prompt(
     };
 
     Ok(system_prompt)
+}
+
+async fn coordinator_system_prompt_for_inspection(
+    state: &AppState,
+    conversation: &crate::db::Conversation,
+) -> Result<String, AppError> {
+    let catalog = crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(None);
+    let authority = state
+        .runtime
+        .db()
+        .coordinator_authority()
+        .await
+        .map_err(|error| {
+            AppError::Internal(format!(
+                "Failed to read current Coordinator Authority: {error}"
+            ))
+        })?;
+    let mut prompt = crate::system_prompt::build_coordinator_system_prompt(
+        conversation.llm_language,
+        catalog.as_ref(),
+        &authority,
+    );
+    state
+        .runtime
+        .append_coordinator_extension_prompt(&conversation.product_conversation_id, &mut prompt);
+    crate::coordinator_home::append_context(
+        &mut prompt,
+        state
+            .runtime
+            .db()
+            .coordinator_work_scope()
+            .await
+            .map_err(|error| error.to_string()),
+    );
+    Ok(prompt)
 }
 
 #[cfg(test)]
@@ -5734,7 +5745,12 @@ mod coordinator_research_prompt_inspection_tests {
             } else {
                 *self.child_request.lock().unwrap() = Some(request.clone());
                 self.seen.notify_one();
-                self.release.notified().await;
+                phoenix_time::timer::timeout(
+                    std::time::Duration::from_secs(60),
+                    self.release.notified(),
+                )
+                .await
+                .expect("inspection releases the child provider request");
                 ContentBlock::tool_use(
                     "finish-inspection-child",
                     "submit_result",
@@ -5872,7 +5888,12 @@ mod coordinator_research_prompt_inspection_tests {
                 match turn {
                     0 => {
                         self.child_started.notify_one();
-                        self.release_child.notified().await;
+                        phoenix_time::timer::timeout(
+                            std::time::Duration::from_secs(60),
+                            self.release_child.notified(),
+                        )
+                        .await
+                        .expect("inspection releases the child search request");
                         ContentBlock::tool_use(
                             "search-default",
                             "search_conversations",
@@ -6116,6 +6137,250 @@ mod coordinator_research_prompt_inspection_tests {
             )
             .await
             .unwrap()
+    }
+
+    struct PersonaCapture(tokio::sync::mpsc::UnboundedSender<phoenix_llm::LlmRequest>);
+
+    #[async_trait::async_trait]
+    impl phoenix_llm::LlmService for PersonaCapture {
+        async fn complete(
+            &self,
+            request: &phoenix_llm::LlmRequest,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            self.0.send(request.clone()).unwrap();
+            std::future::pending().await
+        }
+
+        fn model_id(&self) -> &'static str {
+            "claude-sonnet-5-5"
+        }
+    }
+
+    async fn set_personas_unavailable(db: &crate::db::Database, unavailable: bool) {
+        let sql = if unavailable {
+            "ALTER TABLE sub_agent_personas RENAME TO unavailable_personas"
+        } else {
+            "ALTER TABLE unavailable_personas RENAME TO sub_agent_personas"
+        };
+        sqlx::query(sql).execute(db.pool()).await.unwrap();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn assert_live_persona_survives_database_change(unreadable_at_start: bool) {
+        use phoenix_core::domain::sm_state::ConversationExecutionEnvironment;
+        use phoenix_db::{
+            AtomicSubAgentBatchAdmission, SubAgentChildAdmission, SubAgentExecutionAuthority,
+            SubAgentRunAdmission,
+        };
+        const PERSONA: &str = "Follow the named research persona.";
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        db.initialize_coordinator_work_scope(home.path().canonicalize().unwrap().to_str().unwrap())
+            .await
+            .unwrap();
+        let parent = db
+            .get_or_create_coordinator(Some("claude-sonnet-5-5"), LlmLanguage::Adhd)
+            .await
+            .unwrap();
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+            db,
+            Arc::new(PersonaCapture(tx)),
+        );
+        authenticate(&mut state);
+        let child_id = "live-persona-child";
+        let connection = state
+            .llm_registry
+            .default_plan_for("claude-sonnet-5-5")
+            .unwrap();
+        state
+            .db
+            .admit_sub_agent_batch_atomically(&AtomicSubAgentBatchAdmission {
+                batch_id: "live-persona-batch".into(),
+                parent_conversation_id: parent.id.clone(),
+                parent_scope: parent.attached_work_scope_id.clone(),
+                parallel_work_qualified: false,
+                children: [child_id, "recreated-persona-child"]
+                    .into_iter()
+                    .map(|id| SubAgentChildAdmission {
+                        run: SubAgentRunAdmission {
+                            child_conversation_id: id.into(),
+                            execution_authority: SubAgentExecutionAuthority::ReadOnly,
+                        },
+                        slug: id.into(),
+                        environment: ConversationExecutionEnvironment::NoFilesystem,
+                        model: "claude-sonnet-5-5".into(),
+                        conv_mode: crate::db::ConvMode::Explore {
+                            worktree_path: None,
+                            next_taskmd_id_hint: None,
+                        },
+                        llm_language: LlmLanguage::Adhd,
+                        connection: connection.to_string(),
+                        effort: None,
+                        persona: Some(PERSONA.into()),
+                        initial_message_id: format!("{id}-message"),
+                        initial_task: "Research this fixture".into(),
+                        max_turns: 10,
+                        timeout_millis: 60_000,
+                    })
+                    .collect(),
+            })
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let child = state.db.get_conversation(child_id).await.unwrap();
+        if unreadable_at_start {
+            set_personas_unavailable(&state.db, true).await;
+        }
+        state.runtime.get_or_create(&child.id).await.unwrap();
+        state
+            .runtime
+            .get_or_create("recreated-persona-child")
+            .await
+            .unwrap();
+        if unreadable_at_start {
+            set_personas_unavailable(&state.db, false).await;
+        } else {
+            set_personas_unavailable(&state.db, true).await;
+        }
+        let run_id = state.db.sub_agent_run_for_child(&child.id).await.unwrap().0;
+        assert!(matches!(
+            state
+                .db
+                .claim_sub_agent_initial_dispatch(&run_id, phoenix_time::utc_now())
+                .await,
+            phoenix_db::SubAgentInitialDispatchAuthority::Established(dispatch)
+                if dispatch.outcome == phoenix_db::SubAgentInitialDispatchOutcome::Claimed
+        ));
+        state
+            .runtime
+            .send_event(&child.id, Event::PersistedSubAgentBootstrap)
+            .await
+            .unwrap();
+        let request =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(30), requests.recv())
+                .await
+                .expect("child provider request timed out")
+                .unwrap();
+        let live_persona = if unreadable_at_start {
+            None
+        } else {
+            Some(PERSONA)
+        };
+        let expected = crate::system_prompt::build_coordinator_research_prompt(
+            LlmLanguage::Adhd,
+            live_persona,
+        );
+        assert_eq!(
+            request.telemetry.as_ref().unwrap().conversation_id,
+            child.id
+        );
+        assert_eq!(request.system[0].text, expected);
+        let handles_before = state.runtime.materialized_handle_count_snapshot().await;
+        let scopes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_scopes")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            prompt(inspect(&state, &child.id, true).await).await,
+            request.system[0].text
+        );
+        assert_eq!(
+            handles_before,
+            state.runtime.materialized_handle_count_snapshot().await
+        );
+        let scopes_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_scopes")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(scopes_before, scopes_after);
+        let recreated_id = "recreated-persona-child";
+        state
+            .runtime
+            .evict_runtime(
+                recreated_id,
+                crate::runtime::EvictionReason::RecoveryReconciliation,
+            )
+            .await;
+        let reconstructed_persona = if unreadable_at_start {
+            Some(PERSONA)
+        } else {
+            None
+        };
+        let reconstructed = crate::system_prompt::build_coordinator_research_prompt(
+            LlmLanguage::Adhd,
+            reconstructed_persona,
+        );
+        let handles_before_fallback = state.runtime.materialized_handle_count_snapshot().await;
+        assert_eq!(
+            prompt(inspect(&state, recreated_id, true).await).await,
+            reconstructed
+        );
+        assert!(state.runtime.try_get_handle(recreated_id).await.is_none());
+        assert_eq!(
+            state.runtime.materialized_handle_count_snapshot().await,
+            handles_before_fallback
+        );
+        let scopes_after_fallback: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_scopes")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(scopes_after_fallback, scopes_before);
+        state.runtime.get_or_create(recreated_id).await.unwrap();
+        set_personas_unavailable(&state.db, unreadable_at_start).await;
+        let run_id = state
+            .db
+            .sub_agent_run_for_child(recreated_id)
+            .await
+            .unwrap()
+            .0;
+        assert!(matches!(
+            state
+                .db
+                .claim_sub_agent_initial_dispatch(&run_id, phoenix_time::utc_now())
+                .await,
+            phoenix_db::SubAgentInitialDispatchAuthority::Established(dispatch)
+                if dispatch.outcome == phoenix_db::SubAgentInitialDispatchOutcome::Claimed
+        ));
+        state
+            .runtime
+            .send_event(recreated_id, Event::PersistedSubAgentBootstrap)
+            .await
+            .unwrap();
+        let recreated_request =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(30), requests.recv())
+                .await
+                .expect("recreated child provider request timed out")
+                .unwrap();
+        assert_eq!(
+            recreated_request
+                .telemetry
+                .as_ref()
+                .unwrap()
+                .conversation_id,
+            recreated_id
+        );
+        assert_eq!(recreated_request.system[0].text, reconstructed);
+        assert_eq!(
+            prompt(inspect(&state, recreated_id, true).await).await,
+            recreated_request.system[0].text
+        );
+        if unreadable_at_start {
+            set_personas_unavailable(&state.db, false).await;
+        }
+        state.runtime.begin_process_shutdown();
+        state.runtime.drain_process_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_named_research_persona_survives_database_failure_and_recreation() {
+        assert_live_persona_survives_database_change(false).await;
+    }
+
+    #[tokio::test]
+    async fn live_generic_research_persona_survives_database_recovery_and_recreation() {
+        assert_live_persona_survives_database_change(true).await;
     }
 
     #[tokio::test]

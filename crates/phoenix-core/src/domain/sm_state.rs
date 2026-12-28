@@ -3129,7 +3129,7 @@ pub struct ConvContext {
     /// Named-agent persona for this conversation, when spawned from a named
     /// agent (see `specs/agents/`). Replaces the base preamble in the system
     /// prompt (REQ-AG-006). Only ever set for sub-agents.
-    pub persona: Option<String>,
+    pub persona: std::sync::Arc<Option<String>>,
     pub profile: RuntimeProfile,
 }
 
@@ -3192,7 +3192,7 @@ impl ConvContext {
             work_scope_worktree: None,
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: crate::llm_language::LlmLanguage::default(),
-            persona: None,
+            persona: std::sync::Arc::new(None),
             profile: RuntimeProfile::Ordinary,
         }
     }
@@ -3362,7 +3362,7 @@ impl ConvContext {
             work_scope_worktree: None,
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: crate::llm_language::LlmLanguage::default(),
-            persona: None,
+            persona: std::sync::Arc::new(None),
             profile: RuntimeProfile::Ordinary,
         }
     }

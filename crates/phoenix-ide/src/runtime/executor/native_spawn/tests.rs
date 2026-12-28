@@ -1922,16 +1922,17 @@ async fn admitted_named_research_prompt_survives_ember_rotation_and_child_contin
     );
     assert!(child_after.cwd.is_empty());
     assert!(child_after.attached_work_scope_id.is_none());
-    let requests = capture.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(
-        requests[1].telemetry.as_ref().unwrap().conversation_id,
-        child_id
-    );
-    assert_eq!(requests[1].system.len(), 1);
-    assert_eq!(requests[1].system[0].text, original_prompt);
-    assert!(format!("{:?}", requests[1].messages).contains("Verify the result."));
-    drop(requests);
+    {
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].telemetry.as_ref().unwrap().conversation_id,
+            child_id
+        );
+        assert_eq!(requests[1].system.len(), 1);
+        assert_eq!(requests[1].system[0].text, original_prompt);
+        assert!(format!("{:?}", requests[1].messages).contains("Verify the result."));
+    }
     manager.begin_process_shutdown();
     manager.drain_process_shutdown().await;
 }

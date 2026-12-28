@@ -107,11 +107,13 @@ only the architectural seams.
   children reject cwd and Work requests; their typed environment persists no
   directory, and durable parent identity selects their builtin-only research
   registry on materialization and recreation. See ADR-227, superseding ADR-226.
-  Prompt inspection uses the same persisted-parent selection and persona fallback.
-  Focused tests compare an admitted research child's authenticated inspection to
-  its captured provider request, and cover head rotation, missing or broken parent
-  identity, named restrictions, and ordinary children. This does not establish
-  prompt parity for other roles or every live request.
+  Prompt inspection selects by persisted parent and uses the live runtime's
+  shared persona snapshot, or the persisted persona fallback when no runtime exists.
+  Focused tests compare provider requests and inspection across persona-read
+  failures, recovery, and runtime recreation, and cover the fallback-read race,
+  head rotation, missing or broken parent identity, named restrictions, and
+  ordinary children. This does not establish prompt parity for other roles or
+  every live request.
 - **Wake retirement** removes REQ-SA-009's wake binding and delivery obligations
   under ADR-098. Ordinary durable terminal evidence and parent fan-in remain.
 - **Named workers** supply persona and execution preferences, never mode or tools.
