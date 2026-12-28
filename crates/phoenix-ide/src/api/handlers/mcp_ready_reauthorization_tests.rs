@@ -33,6 +33,15 @@ use std::{
 };
 use tower::ServiceExt;
 
+const CUTOVER_INTERRUPTED: &str = "ready-reauthorization-cutover-interrupted";
+
+fn write_phase_marker(marker: &str) {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "\n{marker}").unwrap();
+    stdout.flush().unwrap();
+}
+
 const SLOT: &str = "ready-reauthorization-fixture";
 const START: &str = "/api/mcp/servers/ready-reauthorization-fixture/reauthorize";
 const INSPECT: &str = "/api/mcp/status?ember_grant=ready-reauthorization-fixture";
@@ -846,7 +855,7 @@ async fn journey(home: &Path, interrupt: bool) {
             2,
             "one completed and one interrupted operation, with no replay before process stops"
         );
-        println!("ready-reauthorization-cutover-interrupted");
+        write_phase_marker(CUTOVER_INTERRUPTED);
         std::process::exit(0);
     }
 
@@ -1404,11 +1413,7 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
         for (home, phase, marker) in [
             (&home, "normal", COMPLETE),
             (&expired_home, "expired", COMPLETE),
-            (
-                &restart_home,
-                "interrupt",
-                "ready-reauthorization-cutover-interrupted",
-            ),
+            (&restart_home, "interrupt", CUTOVER_INTERRUPTED),
             (&restart_home, "restart", COMPLETE),
         ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1458,5 +1463,5 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
             .await
             .expect("synthetic ready reauthorization journey completed before deadline");
         });
-    println!("\n{COMPLETE}");
+    write_phase_marker(COMPLETE);
 }
