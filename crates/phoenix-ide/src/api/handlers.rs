@@ -5474,22 +5474,22 @@ async fn legacy_system_prompt(
 ) -> Result<String, AppError> {
     let id = &conversation.id;
     let is_coordinator = conversation.runtime_role == crate::work_scope::RuntimeRole::Coordinator;
-    // Reflect the real prompt for named sub-agents: a sub-agent (one with a
-    // parent) gets the sub-agent suffix, and its persona replaces the base
-    // preamble (REQ-AG-006). Without this the inspection endpoint shows a
-    // generic prompt exactly for the named-agent feature.
     let is_sub_agent = conversation.parent_conversation_id.is_some();
-    let persona = if is_sub_agent {
-        state
-            .runtime
-            .db()
-            .get_sub_agent_persona(id)
+    let is_coordinator_research =
+        crate::runtime::is_coordinator_research_child(state.runtime.db(), conversation)
             .await
-            .ok()
-            .flatten()
+            .map_err(AppError::Internal)?;
+    let persona = if is_sub_agent {
+        crate::runtime::restored_sub_agent_persona(state.runtime.db(), id).await
     } else {
         None
     };
+    if is_coordinator_research {
+        return Ok(crate::system_prompt::build_coordinator_research_prompt(
+            conversation.llm_language,
+            persona.as_deref(),
+        ));
+    }
     // Mirror the mode context the live request uses (worktree boundaries,
     // Explore guidance) so the inspected prompt matches what the model sees.
     let mode_context = crate::runtime::conv_mode_to_context(&conversation.conv_mode);
@@ -5663,6 +5663,720 @@ mod coordinator_authority_inspection_tests {
         assert!(!inspected
             .system_prompt
             .contains("Current Coordinator Authority"));
+    }
+}
+
+#[cfg(test)]
+mod coordinator_research_prompt_inspection_tests {
+    use super::*;
+    use phoenix_core::llm_language::LlmLanguage;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tower::ServiceExt as _;
+
+    const PASSWORD: &str = "inspection-test-password";
+
+    async fn inspect(state: &AppState, id: &str, authenticated: bool) -> Response {
+        let mut request =
+            axum::http::Request::builder().uri(format!("/api/conversations/{id}/system-prompt"));
+        if authenticated {
+            request = request.header("authorization", format!("Bearer {PASSWORD}"));
+        }
+        create_router(state.clone())
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn prompt(response: Response) -> String {
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["system_prompt"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn authenticate(state: &mut AppState) {
+        state.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse(PASSWORD.into()).unwrap(),
+        );
+    }
+
+    struct ResearchCapture {
+        parent: String,
+        parent_requests: AtomicUsize,
+        child_request: Mutex<Option<phoenix_llm::LlmRequest>>,
+        seen: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl phoenix_llm::LlmService for ResearchCapture {
+        async fn complete(
+            &self,
+            request: &phoenix_llm::LlmRequest,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            use phoenix_llm::ContentBlock;
+            let id = &request.telemetry.as_ref().unwrap().conversation_id;
+            let content = if id == &self.parent {
+                if self.parent_requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ContentBlock::tool_use(
+                        "spawn-inspection-child",
+                        "spawn_agents",
+                        serde_json::json!({"tasks": [{"task": "Research the fixture."}]}),
+                    )
+                } else {
+                    ContentBlock::text("Finished")
+                }
+            } else {
+                *self.child_request.lock().unwrap() = Some(request.clone());
+                self.seen.notify_one();
+                self.release.notified().await;
+                ContentBlock::tool_use(
+                    "finish-inspection-child",
+                    "submit_result",
+                    serde_json::json!({"result": "Finished research."}),
+                )
+            };
+            let end_turn = matches!(content, ContentBlock::Text { .. });
+            Ok(phoenix_llm::LlmResponse::non_streaming(
+                vec![content],
+                end_turn,
+                phoenix_llm::Usage::default(),
+            ))
+        }
+
+        fn model_id(&self) -> &'static str {
+            "claude-sonnet-5-5"
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_research_child_authenticated_inspection_matches_provider() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        db.initialize_coordinator_work_scope(home.path().canonicalize().unwrap().to_str().unwrap())
+            .await
+            .unwrap();
+        let parent = db
+            .get_or_create_coordinator(Some("claude-sonnet-5-5"), LlmLanguage::Caveman)
+            .await
+            .unwrap();
+        let capture = Arc::new(ResearchCapture {
+            parent: parent.id.clone(),
+            parent_requests: AtomicUsize::new(0),
+            child_request: Mutex::new(None),
+            seen: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let mut state =
+            hard_delete_cascade_tests::make_test_state_with_db_and_llm(db, capture.clone());
+        authenticate(&mut state);
+        state.runtime.start_sub_agent_handler().await;
+        state.runtime.get_or_create(&parent.id).await.unwrap();
+        state
+            .runtime
+            .send_event(
+                &parent.id,
+                Event::UserMessage {
+                    text: "Delegate research".into(),
+                    llm_text: None,
+                    images: vec![],
+                    files: vec![],
+                    message_id: "inspection-parent-message".into(),
+                    user_agent: None,
+                    skill_invocation: None,
+                },
+            )
+            .await
+            .unwrap();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), capture.seen.notified())
+            .await
+            .expect("child request reached provider");
+        let request = capture.child_request.lock().unwrap().clone().unwrap();
+        let child_id = request.telemetry.as_ref().unwrap().conversation_id.clone();
+        let child = state.db.get_conversation(&child_id).await.unwrap();
+        assert_eq!(
+            child.parent_conversation_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert!(child.cwd.is_empty());
+        assert!(child.attached_work_scope_id.is_none());
+        assert_eq!(
+            inspect(&state, &child_id, false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let scopes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_scopes")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        let handles_before = state.runtime.materialized_handle_count_snapshot().await;
+        assert!(handles_before >= 2, "parent and child must be live");
+        let inspected = prompt(inspect(&state, &child_id, true).await).await;
+        assert_eq!(inspected, request.system[0].text);
+        assert_eq!(
+            inspected,
+            crate::system_prompt::build_coordinator_research_prompt(LlmLanguage::Caveman, None)
+        );
+        assert_eq!(
+            state.runtime.materialized_handle_count_snapshot().await,
+            handles_before
+        );
+        let scopes_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_scopes")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(scopes_after, scopes_before);
+        capture.release.notify_one();
+        state.runtime.begin_process_shutdown();
+        state.runtime.drain_process_shutdown().await;
+    }
+
+    struct ResearchSearchCapture {
+        parent: String,
+        parent_requests: AtomicUsize,
+        child_requests: Mutex<Vec<phoenix_llm::LlmRequest>>,
+        child_started: tokio::sync::Notify,
+        release_child: tokio::sync::Notify,
+        search_complete: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl phoenix_llm::LlmService for ResearchSearchCapture {
+        async fn complete(
+            &self,
+            request: &phoenix_llm::LlmRequest,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            use phoenix_llm::ContentBlock;
+            let id = &request.telemetry.as_ref().unwrap().conversation_id;
+            let content = if id == &self.parent {
+                if self.parent_requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ContentBlock::tool_use(
+                        "delegate-search",
+                        "spawn_agents",
+                        serde_json::json!({"tasks": [{"task": "Research runtimeexclusionproof runtimeexclusionproof runtimeexclusionproof."}]}),
+                    )
+                } else {
+                    ContentBlock::text("Finished")
+                }
+            } else {
+                let turn = {
+                    let mut requests = self.child_requests.lock().unwrap();
+                    let turn = requests.len();
+                    requests.push(request.clone());
+                    turn
+                };
+                match turn {
+                    0 => {
+                        self.child_started.notify_one();
+                        self.release_child.notified().await;
+                        ContentBlock::tool_use(
+                            "search-default",
+                            "search_conversations",
+                            serde_json::json!({"query":"runtimeexclusionproof"}),
+                        )
+                    }
+                    1 => ContentBlock::tool_use(
+                        "search-excluded",
+                        "search_conversations",
+                        serde_json::json!({"query":"runtimeexclusionproof", "exclude_current_transcript":true}),
+                    ),
+                    2 => {
+                        self.search_complete.notify_one();
+                        ContentBlock::tool_use(
+                            "finish-search-child",
+                            "submit_result",
+                            serde_json::json!({"result":"Finished research."}),
+                        )
+                    }
+                    _ => panic!("unexpected child provider request"),
+                }
+            };
+            let end_turn = matches!(content, ContentBlock::Text { .. });
+            Ok(phoenix_llm::LlmResponse::non_streaming(
+                vec![content],
+                end_turn,
+                phoenix_llm::Usage::default(),
+            ))
+        }
+
+        fn model_id(&self) -> &'static str {
+            "claude-sonnet-5-5"
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn admitted_research_child_search_excludes_its_own_transcript() {
+        use crate::db::{MessageContent, MessageRetriever, RetrievalRequest, RetrievalScope};
+        use phoenix_llm::ContentBlock;
+
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        db.initialize_coordinator_work_scope(home.path().canonicalize().unwrap().to_str().unwrap())
+            .await
+            .unwrap();
+        let parent = db
+            .get_or_create_coordinator(Some("claude-sonnet-5-5"), LlmLanguage::default())
+            .await
+            .unwrap();
+        let independent = db
+            .create_conversation(
+                "independent-search",
+                "independent",
+                "/tmp",
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        for (id, conversation, text) in [
+            (
+                "independent-search-hit",
+                &independent.id,
+                "runtimeexclusionproof independent",
+            ),
+            (
+                "coordinator-search-hit",
+                &parent.id,
+                "runtimeexclusionproof coordinator",
+            ),
+        ] {
+            db.add_message(id, conversation, &MessageContent::user(text), None, None)
+                .await
+                .unwrap();
+        }
+        let capture = Arc::new(ResearchSearchCapture {
+            parent: parent.id.clone(),
+            parent_requests: AtomicUsize::new(0),
+            child_requests: Mutex::new(Vec::new()),
+            child_started: tokio::sync::Notify::new(),
+            release_child: tokio::sync::Notify::new(),
+            search_complete: tokio::sync::Notify::new(),
+        });
+        let mut state =
+            hard_delete_cascade_tests::make_test_state_with_db_and_llm(db, capture.clone());
+        let retriever = Arc::new(state.db.fts_retriever());
+        state.message_retriever = retriever.clone();
+        state.runtime = Arc::new(
+            crate::runtime::RuntimeManager::new_with_message_retriever_and_runtime_env(
+                state.db.clone(),
+                state.llm_registry.clone(),
+                retriever.clone(),
+                state.platform.clone(),
+                state.mcp_manager.clone(),
+                None,
+                &state.runtime_env,
+            ),
+        );
+        state.runtime.start_sub_agent_handler().await;
+        state.runtime.get_or_create(&parent.id).await.unwrap();
+        state
+            .runtime
+            .send_event(
+                &parent.id,
+                Event::UserMessage {
+                    text: "Delegate research".into(),
+                    llm_text: None,
+                    images: vec![],
+                    files: vec![],
+                    message_id: "search-parent-message".into(),
+                    user_agent: None,
+                    skill_invocation: None,
+                },
+            )
+            .await
+            .unwrap();
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(30),
+            capture.child_started.notified(),
+        )
+        .await
+        .expect("admitted child reached provider");
+        let child_id = capture.child_requests.lock().unwrap()[0]
+            .telemetry
+            .as_ref()
+            .unwrap()
+            .conversation_id
+            .clone();
+        let child = state.db.get_conversation(&child_id).await.unwrap();
+        assert_eq!(
+            child.parent_conversation_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert!(child.cwd.is_empty());
+        retriever.reconcile().await.unwrap();
+        assert!(retriever.index_reconciled());
+        assert!(state.message_retriever.index_reconciled());
+        let indexed = retriever
+            .retrieve(RetrievalRequest::natural_language(
+                "runtimeexclusionproof",
+                RetrievalScope::Global,
+                100,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            indexed.iter().any(|hit| hit.conversation_id == child_id),
+            "missing indexed child task: {indexed:?}"
+        );
+        for id in ["independent-search-hit", "coordinator-search-hit"] {
+            assert!(
+                indexed.iter().any(|hit| hit.message_id == id),
+                "missing indexed fixture {id}: {indexed:?}"
+            );
+        }
+        capture.release_child.notify_one();
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(30),
+            capture.search_complete.notified(),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "child completed both searches: {error}; requests: {:#?}",
+                capture.child_requests.lock().unwrap()
+            )
+        });
+        let requests = capture.child_requests.lock().unwrap().clone();
+        state.runtime.begin_process_shutdown();
+        state.runtime.drain_process_shutdown().await;
+
+        assert_eq!(requests.len(), 3);
+        let result = |id: &str| -> (String, bool) {
+            requests[2]
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        ..
+                    } if tool_use_id == id => Some((content.clone(), *is_error)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing result {id}: {:#?}", requests[2]))
+        };
+        let (default, default_error) = result("search-default");
+        let (excluded, excluded_error) = result("search-excluded");
+        assert!(!default_error, "{default}");
+        assert!(!excluded_error, "{excluded}");
+        assert!(
+            default.contains(&format!("@transcript:{child_id}#message-")),
+            "{default}"
+        );
+        assert!(default.contains("independent-search-hit"), "{default}");
+        assert!(
+            !default.contains(&format!("@transcript:{}#message-", parent.id)),
+            "{default}"
+        );
+        assert!(
+            !excluded.contains(&format!("@transcript:{child_id}#message-")),
+            "{excluded}"
+        );
+        assert!(excluded.contains("independent-search-hit"), "{excluded}");
+        assert!(
+            !excluded.contains(&format!("@transcript:{}#message-", parent.id)),
+            "{excluded}"
+        );
+    }
+
+    async fn fixture_child(
+        state: &AppState,
+        parent: &crate::db::Conversation,
+        id: &str,
+        cwd: &str,
+        persona: Option<&str>,
+    ) -> crate::db::Conversation {
+        state
+            .db
+            .create_subagent_conversation(
+                id,
+                id,
+                cwd,
+                &parent.id,
+                "claude-sonnet-5-5",
+                &crate::db::ConvMode::Explore {
+                    worktree_path: None,
+                    next_taskmd_id_hint: None,
+                },
+                LlmLanguage::Adhd,
+                parent.attached_work_scope_id.as_ref(),
+                phoenix_db::SubAgentExecution {
+                    connection: "mock",
+                    effort: None,
+                    persona,
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn persisted_research_parent_survives_head_rotation_and_persona_failure() {
+        let mut state = hard_delete_cascade_tests::make_test_state().await;
+        authenticate(&mut state);
+        let parent = state
+            .db
+            .get_or_create_coordinator(None, LlmLanguage::Adhd)
+            .await
+            .unwrap();
+        let child = fixture_child(
+            &state,
+            &parent,
+            "research-persona",
+            "",
+            Some("Preserve this persona."),
+        )
+        .await;
+        let expected = crate::system_prompt::build_coordinator_research_prompt(
+            LlmLanguage::Adhd,
+            Some("Preserve this persona."),
+        );
+        assert!(state.runtime.try_get_handle(&child.id).await.is_none());
+        assert_eq!(
+            prompt(inspect(&state, &child.id, true).await).await,
+            expected
+        );
+        assert!(state.runtime.try_get_handle(&child.id).await.is_none());
+        state
+            .db
+            .update_conversation_state(
+                &parent.id,
+                &ConvState::ContextExhausted {
+                    summary: "handoff".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let (crate::db::ContinueOutcome::Created(successor), _) = state
+            .db
+            .continue_conversation_with_intent(
+                &parent.id,
+                crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+                    phoenix_workflow::ClientTurnKey::new("research-rotation").unwrap(),
+                    "handoff".into(),
+                ),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Coordinator successor")
+        };
+        assert_ne!(successor.id, parent.id);
+        assert_eq!(
+            state
+                .db
+                .coordinator_conversation_id()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(successor.id.as_str())
+        );
+        assert_eq!(
+            prompt(inspect(&state, &child.id, true).await).await,
+            expected
+        );
+        sqlx::query("ALTER TABLE sub_agent_personas RENAME TO unavailable_personas")
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let fallback = prompt(inspect(&state, &child.id, true).await).await;
+        assert_eq!(
+            fallback,
+            crate::system_prompt::build_coordinator_research_prompt(LlmLanguage::Adhd, None)
+        );
+        sqlx::query("ALTER TABLE unavailable_personas RENAME TO sub_agent_personas")
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        assert!(state.runtime.try_get_handle(&child.id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn named_prompt_inspection_keeps_auth_configuration_and_head_guards() {
+        use crate::coordinator_extensions::ExtensionRuntime;
+        let mut state = hard_delete_cascade_tests::make_test_state().await;
+        let named = crate::named_coordinators::NamedCoordinators::parse(
+            "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = \"Synthetic instructions only.\"",
+        ).unwrap();
+        named
+            .provision(&state.db, &state.llm_registry)
+            .await
+            .unwrap();
+        let product = state
+            .db
+            .coordinator_product_id_by_name("helper")
+            .await
+            .unwrap()
+            .unwrap();
+        let id = state
+            .db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        state.runtime = Arc::new(
+            crate::runtime::RuntimeManager::new_with_coordinator_extensions(
+                state.db.clone(),
+                state.llm_registry.clone(),
+                state.message_retriever.clone(),
+                state.platform.clone(),
+                state.mcp_manager.clone(),
+                None,
+                &state.runtime_env,
+                ExtensionRuntime::with_named_instructions_for_test(named),
+            ),
+        );
+        assert_eq!(
+            inspect(&state, &id, false).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        authenticate(&mut state);
+        assert_eq!(
+            inspect(&state, &id, false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(prompt(inspect(&state, &id, true).await)
+            .await
+            .contains("Synthetic instructions only."));
+        state
+            .db
+            .update_conversation_state(
+                &id,
+                &ConvState::ContextExhausted {
+                    summary: "handoff".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let (crate::db::ContinueOutcome::Created(successor), _) = state
+            .db
+            .continue_conversation_with_intent(
+                &id,
+                crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+                    phoenix_workflow::ClientTurnKey::new("named-inspection-rotation").unwrap(),
+                    "handoff".into(),
+                ),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected named successor")
+        };
+        assert_eq!(
+            inspect(&state, &id, true).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(prompt(inspect(&state, &successor.id, true).await)
+            .await
+            .contains("Synthetic instructions only."));
+    }
+
+    #[tokio::test]
+    async fn ordinary_child_and_broken_or_named_parent_do_not_inherit_research_prompt() {
+        let mut state = hard_delete_cascade_tests::make_test_state().await;
+        authenticate(&mut state);
+        let parent = state
+            .db
+            .create_conversation(
+                "ordinary-parent-inspection",
+                "parent",
+                "/tmp",
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let child = fixture_child(
+            &state,
+            &parent,
+            "ordinary-child-inspection",
+            "",
+            Some("Ordinary worker persona"),
+        )
+        .await;
+        let ordinary = prompt(inspect(&state, &child.id, true).await).await;
+        assert!(ordinary.contains("Ordinary worker persona"));
+        assert!(!ordinary.contains("inline research agent for Phoenix Coordinator"));
+        let mut connection = state.db.pool().acquire().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER conversations_validate_product_parent_on_update")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE conversations SET parent_conversation_id = 'missing-parent' WHERE id = ?1",
+        )
+        .bind(&child.id)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        drop(connection);
+        assert!(matches!(
+            get_system_prompt(State(state.clone()), Path(child.id.clone())).await,
+            Err(AppError::Internal(_))
+        ));
+        sqlx::query("UPDATE conversations SET parent_conversation_id = ?1 WHERE id = ?2")
+            .bind(&parent.id)
+            .bind(&child.id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let product = state
+            .db
+            .provision_named_coordinator(
+                "helper",
+                "claude-sonnet-5-5",
+                LlmLanguage::default(),
+                "mock",
+            )
+            .await
+            .unwrap();
+        let named_id = state
+            .db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let mut named_child = child.clone();
+        named_child.parent_conversation_id = Some(named_id.clone());
+        assert!(matches!(legacy_system_prompt(&state, &named_child).await,
+            Err(AppError::Internal(message)) if message.contains("Named Coordinators cannot have sub-agents")));
+        assert_eq!(
+            inspect(&state, &named_id, false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            inspect(&state, &named_id, true).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query("DROP TRIGGER coordinator_identities_immutable_delete")
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM coordinator_identities WHERE name = 'helper'")
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        assert!(matches!(legacy_system_prompt(&state, &named_child).await,
+            Err(AppError::Internal(message)) if message.contains("no identity binding")));
     }
 }
 

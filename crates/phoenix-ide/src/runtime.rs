@@ -69,6 +69,46 @@ use phoenix_db::named_coordinators::CoordinatorIdentity;
 pub type ProductionRuntime =
     ConversationRuntime<DatabaseStorage, RegistryLlmClient, ToolRegistryExecutor>;
 
+pub(crate) async fn is_coordinator_research_child(
+    db: &Database,
+    conversation: &crate::db::Conversation,
+) -> Result<bool, String> {
+    let Some(parent_id) = &conversation.parent_conversation_id else {
+        return Ok(false);
+    };
+    let parent = db
+        .get_conversation(parent_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    match coordinator_identity_for_runtime(db, &parent)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        Some(CoordinatorIdentity::Ember) => Ok(true),
+        Some(CoordinatorIdentity::Named { .. }) => {
+            Err("Named Coordinators cannot have sub-agents".into())
+        }
+        None => Ok(false),
+    }
+}
+
+pub(crate) async fn restored_sub_agent_persona(
+    db: &Database,
+    conversation_id: &str,
+) -> Option<String> {
+    match db.get_sub_agent_persona(conversation_id).await {
+        Ok(persona) => persona,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                conv_id = %conversation_id,
+                "Failed to read sub-agent persona on resume; falling back to the generic prompt"
+            );
+            None
+        }
+    }
+}
+
 async fn retire_inline_child_bash_controller(registry: &Arc<BashHandleRegistry>, child_id: &str) {
     match registry.retire_unattached_controller(child_id).await {
         Ok(report) if report.has_failures() => {
@@ -3098,6 +3138,11 @@ impl RuntimeManager {
             .and_then(|runtimes| u64::try_from(runtimes.len()).ok())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn materialized_handle_count_snapshot(&self) -> usize {
+        self.runtimes.read().await.len()
+    }
+
     pub fn new(
         db: Database,
         llm_registry: Arc<ModelRegistry>,
@@ -5562,17 +5607,31 @@ impl RuntimeManager {
             return Ok(replay);
         }
         let _gate = self.subagent_dispatch.lock(&input.child_id).await;
+        if let Some(replay) = self
+            .db
+            .sub_agent_continuation_replay(invocation, input)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(replay);
+        }
         self.validate_continued_child_environment(
             &invocation.parent_conversation_id,
             &input.child_id,
             parent_scope,
         )
         .await?;
-        let (_, timeout_millis) = self
+        let config = self
             .db
-            .sub_agent_dispatch_config(&input.after_run_id)
+            .sub_agent_continuation_dispatch_config(&input.child_id, &input.after_run_id)
             .await
             .map_err(|error| error.to_string())?;
+        let (_, timeout_millis) = config.ok_or_else(|| {
+            phoenix_db::DbError::SubAgentLifecycleConflict(
+                phoenix_db::CONTINUATION_RUN_REFUSAL.into(),
+            )
+            .to_string()
+        })?;
         let broadcaster = self.conversation_broadcaster(&input.child_id).await;
         let sequence_floor = self
             .db
@@ -7764,25 +7823,7 @@ impl RuntimeManager {
 
         let cleanup_conversation = conv.clone();
 
-        let is_coordinator_research = if let Some(parent_id) = &conv.parent_conversation_id {
-            let parent = self
-                .db
-                .get_conversation(parent_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            match coordinator_identity_for_runtime(&self.db, &parent)
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                Some(CoordinatorIdentity::Ember) => true,
-                Some(CoordinatorIdentity::Named { .. }) => {
-                    return Err("Named Coordinators cannot have sub-agents".into());
-                }
-                None => false,
-            }
-        } else {
-            false
-        };
+        let is_coordinator_research = is_coordinator_research_child(&self.db, &conv).await?;
         let conv_cwd = if is_ember || is_coordinator_research || named.is_some() {
             None
         } else {
@@ -8006,19 +8047,8 @@ impl RuntimeManager {
         // the system prompt and tool descriptions stay consistent across all
         // turns even if the global default changes mid-conversation.
         context.llm_language = conv.llm_language;
-        // Restore a named-agent persona (REQ-AG-006) on the resume path: it is
-        // set at spawn on the fresh ConvContext, but a runtime recreated mid-run
-        // (e.g. model-upgrade eviction) rebuilds the context from the DB, so the
-        // persona must be re-read here or remaining turns lose it.
         if is_sub_agent {
-            match self.db.get_sub_agent_persona(conversation_id).await {
-                Ok(persona) => context.persona = persona,
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    conv_id = %conversation_id,
-                    "Failed to read sub-agent persona on resume; falling back to the generic prompt"
-                ),
-            }
+            context.persona = restored_sub_agent_persona(&self.db, conversation_id).await;
         }
         let (event_tx, event_rx) = mpsc::channel(32);
         let (acknowledged_event_tx, acknowledged_event_rx) = mpsc::channel(1);
@@ -11835,6 +11865,497 @@ mod scope_liveness_tests {
             Arc::new(McpClientManager::new()),
             None,
         )
+    }
+
+    mod continuation_refusal_tests;
+
+    async fn continuation_test_child(manager: &RuntimeManager, parent_id: &str, child_id: &str) {
+        let db = manager.db();
+        let parent = db.get_conversation(parent_id).await.unwrap();
+        let batch = phoenix_db::AtomicSubAgentBatchAdmission {
+            batch_id: format!("batch-{child_id}"),
+            parent_conversation_id: parent_id.into(),
+            parent_scope: parent.attached_work_scope_id,
+            parallel_work_qualified: false,
+            children: vec![phoenix_db::SubAgentChildAdmission {
+                run: phoenix_db::SubAgentRunAdmission {
+                    child_conversation_id: child_id.into(),
+                    execution_authority: phoenix_db::SubAgentExecutionAuthority::ReadOnly,
+                },
+                slug: child_id.into(),
+                environment:
+                    phoenix_core::domain::sm_state::ConversationExecutionEnvironment::Filesystem {
+                        working_dir: "/tmp".into(),
+                    },
+                model: "gpt-6-luna".into(),
+                conv_mode: ConvMode::Explore {
+                    worktree_path: None,
+                    next_taskmd_id_hint: None,
+                },
+                llm_language: phoenix_core::llm_language::LlmLanguage::PhoenixNative,
+                connection: "codex".into(),
+                effort: None,
+                persona: None,
+                initial_message_id: format!("initial-{child_id}"),
+                initial_task: "original assignment".into(),
+                max_turns: 10,
+                timeout_millis: 1000,
+            }],
+        };
+        db.admit_sub_agent_batch_atomically(&batch)
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let now = phoenix_time::utc_now();
+        db.update_child_state_and_record_sub_agent_terminal(
+            child_id,
+            &ConvState::Failed {
+                error: String::new(),
+                error_kind: crate::db::ErrorKind::TurnLimitExhausted,
+            },
+            now,
+            phoenix_db::SubAgentTerminalCause::TurnLimit,
+            now,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        db.accept_sub_agent_terminal(child_id, now).await.unwrap();
+    }
+
+    async fn continuation_test_select(
+        manager: &RuntimeManager,
+        invocation: &phoenix_db::SubAgentSpawnInvocation,
+        input: &ContinueSubagentInput,
+    ) {
+        use phoenix_core::domain::sm_state::{AssistantMessage, ToolCall, ToolInput};
+        let tool = ToolCall::new(
+            &invocation.tool_use_id,
+            ToolInput::ContinueSubagent(input.clone()),
+        );
+        manager
+            .db()
+            .update_conversation_state(
+                &invocation.parent_conversation_id,
+                &ConvState::ToolExecuting {
+                    assistant_message: AssistantMessage::new(
+                        invocation.assistant_message_id.clone(),
+                        vec![phoenix_llm::ContentBlock::tool_use(
+                            &tool.id,
+                            tool.name(),
+                            tool.input.to_value(),
+                        )],
+                        None,
+                        None,
+                    ),
+                    current_tool: tool,
+                    remaining_tools: vec![],
+                    completed_results: vec![],
+                    pending_sub_agents: vec![],
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct ContinuationTestSnapshot {
+        states: Vec<(String, String)>,
+        runs: Vec<String>,
+        batches: Vec<String>,
+        messages: Vec<String>,
+        startup_actions: Vec<String>,
+    }
+
+    async fn continuation_test_table(db: &phoenix_db::Database, table: &str) -> Vec<String> {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+                .bind(table)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        let fields = columns
+            .iter()
+            .map(|name| format!("quote(\"{}\")", name.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "SELECT json_array({fields}) FROM \"{}\" ORDER BY rowid",
+            table.replace('"', "\"\"")
+        );
+        sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn continuation_test_snapshot(db: &phoenix_db::Database) -> ContinuationTestSnapshot {
+        ContinuationTestSnapshot {
+            states: sqlx::query_as("SELECT id, state FROM conversations ORDER BY id")
+                .fetch_all(db.pool())
+                .await
+                .unwrap(),
+            runs: continuation_test_table(db, "sub_agent_runs").await,
+            batches: continuation_test_table(db, "sub_agent_batches").await,
+            messages: continuation_test_table(db, "messages").await,
+            startup_actions: continuation_test_table(db, "startup_parent_actions").await,
+        }
+    }
+
+    async fn continuation_test_request(
+        manager: &Arc<RuntimeManager>,
+        invocation: phoenix_db::SubAgentSpawnInvocation,
+        input: ContinueSubagentInput,
+        scope: Option<WorkScopeId>,
+    ) -> SubAgentAdmissionResponse {
+        let (response_tx, response_rx) = oneshot::channel();
+        let (_activation_tx, activation_rx) = oneshot::channel();
+        let control = NativeSpawnControl::test_for_batch(
+            &invocation.parent_conversation_id,
+            &invocation.batch_id,
+        );
+        manager
+            .handle_spawn_request(SubAgentSpawnRequest {
+                invocation,
+                kind: SubAgentAdmissionKind::Continue(input),
+                parent_scope: scope,
+                parallel_work_qualified: false,
+                parent_turn_link: opentelemetry::trace::SpanContext::NONE,
+                response_tx,
+                activation_rx,
+                control,
+            })
+            .await;
+        response_rx.await.unwrap().outcome
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn continuation_refuses_unknown_foreign_mismatched_and_stale_runs_without_leaks() {
+        let manager = Arc::new(test_manager().await);
+        let db = manager.db();
+        let parent = db
+            .create_conversation("parent", "parent", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        db.create_conversation("other-parent", "other-parent", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        for (parent_id, child_id) in [
+            ("parent", "child"),
+            ("parent", "sibling"),
+            ("other-parent", "foreign"),
+        ] {
+            continuation_test_child(&manager, parent_id, child_id).await;
+        }
+        let scope = parent.attached_work_scope_id.clone();
+        let broadcaster = manager.conversation_broadcaster("child").await;
+        let mut events = broadcaster.subscribe();
+        let input = ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 15,
+            instruction: None,
+        };
+        let expected = phoenix_db::DbError::SubAgentLifecycleConflict(
+            phoenix_db::CONTINUATION_RUN_REFUSAL.into(),
+        )
+        .to_string();
+        for (index, run_id) in ["unknown", "foreign", "sibling"].into_iter().enumerate() {
+            let invalid = ContinueSubagentInput {
+                after_run_id: run_id.into(),
+                ..input.clone()
+            };
+            let invocation = phoenix_db::SubAgentSpawnInvocation {
+                parent_conversation_id: parent.id.clone(),
+                assistant_message_id: format!("invalid-assistant-{index}"),
+                tool_use_id: format!("invalid-call-{index}"),
+                batch_id: format!("invalid-batch-{index}"),
+            };
+            continuation_test_select(&manager, &invocation, &invalid).await;
+            let before = continuation_test_snapshot(db).await;
+            let response =
+                continuation_test_request(&manager, invocation, invalid, scope.clone()).await;
+            assert!(
+                matches!(response, SubAgentAdmissionResponse::Rejected(ref error) if error == &expected)
+            );
+            assert_eq!(continuation_test_snapshot(db).await, before);
+        }
+
+        for child_id in ["foreign", "missing-child"] {
+            let invalid = ContinueSubagentInput {
+                child_id: child_id.into(),
+                ..input.clone()
+            };
+            let invocation = phoenix_db::SubAgentSpawnInvocation {
+                parent_conversation_id: parent.id.clone(),
+                assistant_message_id: format!("child-assistant-{child_id}"),
+                tool_use_id: format!("child-call-{child_id}"),
+                batch_id: format!("child-batch-{child_id}"),
+            };
+            continuation_test_select(&manager, &invocation, &invalid).await;
+            let before = continuation_test_snapshot(db).await;
+            let response =
+                continuation_test_request(&manager, invocation, invalid, scope.clone()).await;
+            assert!(
+                matches!(response, SubAgentAdmissionResponse::Rejected(ref error) if error == "Sub-agent is not available to this parent")
+            );
+            assert_eq!(continuation_test_snapshot(db).await, before);
+        }
+
+        let invocation = phoenix_db::SubAgentSpawnInvocation {
+            parent_conversation_id: parent.id.clone(),
+            assistant_message_id: "valid-assistant".into(),
+            tool_use_id: "valid-call".into(),
+            batch_id: "valid-run".into(),
+        };
+        continuation_test_select(&manager, &invocation, &input).await;
+        let mut lifecycle = native_spawn::NativeSpawnLifecycleOwner::new(
+            NativeSpawnControl::test_for_batch(&parent.id, &invocation.batch_id),
+        );
+        let admission = manager
+            .admit_sub_agent_continuation(
+                &invocation,
+                &input,
+                scope.as_ref(),
+                false,
+                &mut lifecycle,
+            )
+            .await
+            .unwrap();
+        assert_eq!(admission.run_id, "valid-run");
+        assert!(!admission.replayed);
+        assert!(matches!(events.try_recv(), Ok(SseEvent::Message { .. })));
+        let stale_call = phoenix_db::SubAgentSpawnInvocation {
+            assistant_message_id: "stale-assistant".into(),
+            tool_use_id: "stale-call".into(),
+            batch_id: "stale-run".into(),
+            ..invocation.clone()
+        };
+        continuation_test_select(&manager, &stale_call, &input).await;
+        let before = continuation_test_snapshot(db).await;
+        let response =
+            continuation_test_request(&manager, stale_call, input.clone(), scope.clone()).await;
+        assert!(
+            matches!(response, SubAgentAdmissionResponse::Rejected(ref error) if error == &expected)
+        );
+        assert_eq!(continuation_test_snapshot(db).await, before);
+
+        let replay =
+            continuation_test_request(&manager, invocation.clone(), input.clone(), scope.clone())
+                .await;
+        assert!(
+            matches!(replay, SubAgentAdmissionResponse::Continued { ref run_id, replayed: true, .. } if run_id == "valid-run")
+        );
+        let changed = ContinueSubagentInput {
+            additional_turns: 16,
+            ..input
+        };
+        let response = continuation_test_request(&manager, invocation, changed, scope).await;
+        assert!(
+            matches!(response, SubAgentAdmissionResponse::Rejected(ref error) if error.contains("different arguments"))
+        );
+        assert_eq!(continuation_test_snapshot(db).await, before);
+    }
+
+    #[tokio::test]
+    async fn continuation_dispatch_database_failure_is_not_a_bad_id() {
+        let manager = Arc::new(test_manager().await);
+        let db = manager.db();
+        let parent = db
+            .create_conversation("error-parent", "error-parent", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        continuation_test_child(&manager, &parent.id, "error-child").await;
+        let input = ContinueSubagentInput {
+            child_id: "error-child".into(),
+            after_run_id: "error-child".into(),
+            additional_turns: 10,
+            instruction: None,
+        };
+        let invocation = phoenix_db::SubAgentSpawnInvocation {
+            parent_conversation_id: parent.id.clone(),
+            assistant_message_id: "error-assistant".into(),
+            tool_use_id: "error-call".into(),
+            batch_id: "error-run".into(),
+        };
+        continuation_test_select(&manager, &invocation, &input).await;
+        let before = continuation_test_snapshot(db).await;
+        sqlx::query(
+            "ALTER TABLE sub_agent_runs RENAME COLUMN timeout_millis TO unavailable_timeout",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let response =
+            continuation_test_request(&manager, invocation, input, parent.attached_work_scope_id)
+                .await;
+        assert!(
+            matches!(response, SubAgentAdmissionResponse::Rejected(ref error)
+            if error.contains("timeout_millis") && !error.contains(phoenix_db::CONTINUATION_RUN_REFUSAL))
+        );
+        sqlx::query(
+            "ALTER TABLE sub_agent_runs RENAME COLUMN unavailable_timeout TO timeout_millis",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(continuation_test_snapshot(db).await, before);
+    }
+
+    #[tokio::test]
+    async fn continuation_replay_waiting_for_child_gate_precedes_stale_check() {
+        let manager = Arc::new(test_manager().await);
+        let db = manager.db();
+        let parent = db
+            .create_conversation("replay-parent", "replay-parent", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        continuation_test_child(&manager, &parent.id, "replay-child").await;
+        let scope = parent.attached_work_scope_id.clone();
+        let input = ContinueSubagentInput {
+            child_id: "replay-child".into(),
+            after_run_id: "replay-child".into(),
+            additional_turns: 10,
+            instruction: None,
+        };
+        let invocation = phoenix_db::SubAgentSpawnInvocation {
+            parent_conversation_id: parent.id.clone(),
+            assistant_message_id: "replay-assistant".into(),
+            tool_use_id: "replay-call".into(),
+            batch_id: "replay-run".into(),
+        };
+        continuation_test_select(&manager, &invocation, &input).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        *manager.native_admission_prewrite_barrier.lock().await = Some(Arc::clone(&barrier));
+        let first = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            let input = input.clone();
+            let invocation = invocation.clone();
+            let scope = scope.clone();
+            async move {
+                let mut lifecycle = native_spawn::NativeSpawnLifecycleOwner::new(
+                    NativeSpawnControl::test_for_batch(
+                        &invocation.parent_conversation_id,
+                        &invocation.batch_id,
+                    ),
+                );
+                manager
+                    .admit_sub_agent_continuation(
+                        &invocation,
+                        &input,
+                        scope.as_ref(),
+                        false,
+                        &mut lifecycle,
+                    )
+                    .await
+            }
+        });
+        barrier.wait().await;
+        let gate = manager.subagent_dispatch.gate_for("replay-child").await;
+        let pending = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            let input = input.clone();
+            let invocation = invocation.clone();
+            let changed_scope = Some(WorkScopeId::new());
+            async move { continuation_test_request(&manager, invocation, input, changed_scope).await }
+        });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
+            while Arc::strong_count(&gate) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replay reached the held child gate");
+        barrier.wait().await;
+        let admission = first.await.unwrap().unwrap();
+        assert!(!admission.replayed);
+        assert_eq!(admission.run_id, "replay-run");
+        let response = pending.await.unwrap();
+        assert!(
+            matches!(response, SubAgentAdmissionResponse::Continued { ref run_id, replayed: true, .. } if run_id == "replay-run")
+        );
+        assert_eq!(db.get_messages("replay-child").await.unwrap().len(), 2);
+        let run_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sub_agent_runs WHERE child_conversation_id = 'replay-child'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(run_count, 2);
+    }
+
+    #[tokio::test]
+    async fn continuation_stale_after_preflight_preserves_committed_state() {
+        let manager = Arc::new(test_manager().await);
+        let db = manager.db();
+        let parent = db
+            .create_conversation("race-parent", "race-parent", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        continuation_test_child(&manager, &parent.id, "race-child").await;
+        let scope = parent.attached_work_scope_id.clone();
+        let input = ContinueSubagentInput {
+            child_id: "race-child".into(),
+            after_run_id: "race-child".into(),
+            additional_turns: 10,
+            instruction: None,
+        };
+        let invocation = phoenix_db::SubAgentSpawnInvocation {
+            parent_conversation_id: parent.id.clone(),
+            assistant_message_id: "race-assistant".into(),
+            tool_use_id: "race-call".into(),
+            batch_id: "race-run".into(),
+        };
+        continuation_test_select(&manager, &invocation, &input).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        *manager.native_admission_prewrite_barrier.lock().await = Some(Arc::clone(&barrier));
+        let pending = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            let input = input.clone();
+            let invocation = invocation.clone();
+            let scope = scope.clone();
+            async move { continuation_test_request(&manager, invocation, input, scope).await }
+        });
+        barrier.wait().await;
+        let winner = phoenix_db::SubAgentSpawnInvocation {
+            assistant_message_id: "winner-assistant".into(),
+            tool_use_id: "winner-call".into(),
+            batch_id: "winner-run".into(),
+            ..invocation.clone()
+        };
+        continuation_test_select(&manager, &winner, &input).await;
+        let other_manager = RuntimeManager::new(
+            db.clone(),
+            Arc::new(ModelRegistry::new_empty()),
+            PlatformCapability::None {
+                details: "test".into(),
+            },
+            Arc::new(McpClientManager::new()),
+            None,
+        );
+        let mut lifecycle = native_spawn::NativeSpawnLifecycleOwner::new(
+            NativeSpawnControl::test_for_batch(&parent.id, &winner.batch_id),
+        );
+        let admission = other_manager
+            .admit_sub_agent_continuation(&winner, &input, scope.as_ref(), false, &mut lifecycle)
+            .await
+            .unwrap();
+        assert_eq!(admission.run_id, "winner-run");
+        continuation_test_select(&manager, &invocation, &input).await;
+        let before = continuation_test_snapshot(db).await;
+        barrier.wait().await;
+        let response = pending.await.unwrap();
+        let expected = phoenix_db::DbError::SubAgentLifecycleConflict(
+            phoenix_db::CONTINUATION_RUN_REFUSAL.into(),
+        )
+        .to_string();
+        assert!(
+            matches!(response, SubAgentAdmissionResponse::Rejected(ref error) if error == &expected)
+        );
+        assert_eq!(continuation_test_snapshot(db).await, before);
     }
 
     #[tokio::test]

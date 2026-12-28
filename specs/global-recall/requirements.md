@@ -121,6 +121,12 @@ THE SYSTEM SHALL reject the entire operation before mutating any chain member
 WHILE a write-capable ordinary ProductConversation or the Coordinator is answering a user request
 THE SYSTEM MAY provide host-bound tools for global message search across Phoenix's own ProductConversation/transcript/message corpus, bounded transcript reads, bounded read-only database queries, and singular cross-conversation messaging
 
+WHEN global `search_conversations` receives `exclude_current_transcript: true`
+THE SYSTEM SHALL exclude the exact requesting transcript using trusted tool context, before ranking and limiting, in addition to the live Coordinator exclusion under `../conversation-retrieval/requirements.md` REQ-RET-008
+AND SHALL keep predecessor and sibling transcripts eligible under the ordinary scope
+WHEN the option is omitted or false THE SYSTEM SHALL preserve ordinary global search behavior
+THE tool SHALL NOT accept caller-supplied transcript IDs or a remote instance selector for this option
+
 WHILE a restricted planning conversation or a sub-agent of an ordinary conversation is running
 THE SYSTEM SHALL NOT provide Phoenix-wide history search, global conversation reads, database queries, global reference resolution, or cross-conversation messaging tools
 
