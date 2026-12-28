@@ -146,9 +146,12 @@ different paths (common with symlinked skill directories).
 
 ### REQ-SK-007: Skill Metadata in System Prompt
 
-THE SYSTEM SHALL include a catalog of discovered skill names, descriptions,
-and source locations in the system prompt so the LLM knows which skills are
-available
+WHEN an ordinary parent conversation has discovered skills
+THE SYSTEM SHALL include their names, descriptions, and source locations in its system prompt
+
+WHEN an ordinary sub-agent executes without the native `skill` tool
+THE SYSTEM SHALL NOT add the ordinary skill catalog or its tool-invocation instructions to the system prompt
+AND SHALL retain repository guidance independently of the catalog
 
 THE SYSTEM SHALL reserve argument hints for UI autocomplete
 
@@ -193,20 +196,20 @@ THE SYSTEM SHALL omit the Coordinator skill catalog and SHALL NOT refer to a mis
 
 ### REQ-SK-009: Turn-scoped Ordinary Catalog Advertisement
 
-WHEN the first model request of a new ordinary conversation turn is constructed
+WHEN the first model request of a new ordinary parent conversation turn is constructed
 THE SYSTEM SHALL resolve and retain one metadata-only skill catalog for that turn
 AND SHALL reuse its exact advertised names, descriptions, and source locations throughout model calls, tool calls, retries, and mid-turn steering drains.
 
-WHEN a new input and its resulting turn state are successfully persisted, including ordinary user input, task-approval feedback, question answers, an automatic goal-continuation input, or a queued batch starting from Idle
+WHEN a new ordinary parent input and its resulting turn state are successfully persisted, including ordinary user input, task-approval feedback, question answers, an automatic goal-continuation input, or a queued batch starting from Idle
 THE SYSTEM SHALL refresh the advertised catalog before that turn's first model request.
 A queued batch added to an already-running turn SHALL NOT refresh the catalog.
 Rejected input, failed input or turn-state persistence, and stale authoritative-input replay SHALL NOT refresh it.
 
-THE SYSTEM SHALL retain ordinary catalog authority in the system prompt.
+THE SYSTEM SHALL retain ordinary parent catalog authority in the system prompt.
 A boundary refresh MAY rebuild that prefix and incur a provider cache miss; no appended provider update is required.
 This contract SHALL NOT imply that other system-prompt content is frozen or that all prior provider history is append-only.
 
-WHEN an executor is reconstructed, including after process restart
+WHEN an ordinary parent executor is reconstructed, including after process restart
 THE SYSTEM SHALL resolve a fresh catalog for its first model request
 AND SHALL NOT claim to restore the prior executor's advertised snapshot.
 In-process retries SHALL reuse the existing snapshot.
@@ -224,9 +227,9 @@ THE SYSTEM SHALL preserve the Global Coordinator's separate authenticated embedd
 
 WHEN an ordinary executor dispatches the first model request of a new turn
 THE SYSTEM SHALL capture the ordered repository/ancestor guidance source paths and contents using the existing discovery precedence and deduplication
-AND SHALL retain them with the advertised skill metadata throughout that live turn's model/tool rounds and retries.
+AND SHALL retain them throughout that live turn's model/tool rounds and retries, alongside skill metadata where advertised.
 
-Guidance SHALL refresh at the same committed new-input boundaries specified by REQ-SK-009, not mid-turn steering or rejected/failed input.
+For every ordinary executor, including sub-agents, guidance SHALL refresh at the same types of committed new-input boundaries specified by REQ-SK-009, not mid-turn steering or rejected/failed input.
 
 WHEN an executor is reconstructed after a process restart, including resumption of an interrupted turn,
 OR a successor executor is constructed by Continue after context exhaustion,

@@ -94,16 +94,16 @@ async fn remote_coordinator_answers_a_reported_question_once_and_only_the_curren
     let first_id = first.request_id().unwrap().to_string();
     waiting(&b, "ask-target", first).await;
 
-    let output = answer(
-        &a,
-        &coordinator,
-        "call-1",
-        &b_id,
-        "ask-target",
-        &first_id,
-        "SQLite",
-    )
-    .await;
+    let answer_input = json!({
+        "instance": b_id,
+        "transcript_id": "ask-target",
+        "request_id": first_id,
+        "answers": {QUESTION: "SQLite"},
+        "notes": {QUESTION: "after CI"},
+    });
+    let output = tool(&a, "answer_conversation_question")
+        .run(answer_input.clone(), context(&coordinator, "call-1"))
+        .await;
     assert!(output.is_success(), "{}", output.output());
     assert_eq!(parsed(&output)["outcome"], "answered");
     let state = b
@@ -121,21 +121,22 @@ async fn remote_coordinator_answers_a_reported_question_once_and_only_the_curren
         .expect("answer persisted under the call-derived id");
     assert!(matches!(
         &answered.origin,
-        InputOrigin::RemoteCoordinator { instance_id, .. } if *instance_id == a_id
+        InputOrigin::RemoteCoordinator { instance_id, transcript_id, source_call: Some(call), .. }
+            if *instance_id == a_id && transcript_id == &coordinator
+                && call.message_id == "coordinator-assistant" && call.tool_use_id == "call-1"
     ));
+    assert_eq!(
+        answered.content,
+        phoenix_core::domain::db_schema::MessageContent::user(
+            "The Coordinator answered your questions for the user:\n\"Which database?\" = \"SQLite\" notes: after CI"
+        )
+    );
 
     // The exact call again replays; nothing is redone.
     let before = b.state.db.get_messages("ask-target").await.unwrap().len();
-    let output = answer(
-        &a,
-        &coordinator,
-        "call-1",
-        &b_id,
-        "ask-target",
-        &first_id,
-        "SQLite",
-    )
-    .await;
+    let output = tool(&a, "answer_conversation_question")
+        .run(answer_input, context(&coordinator, "call-1"))
+        .await;
     assert_eq!(
         parsed(&output)["outcome"],
         "replayed",

@@ -244,7 +244,7 @@ pub struct QuestionOption {
     pub preview: Option<String>,
 }
 
-/// Annotations the user can attach to an answer
+/// Annotations attached to an answer
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnnotation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,7 +254,7 @@ pub struct QuestionAnnotation {
 }
 
 /// Render answers to structured questions as the agent reads them, in question
-/// order: `"question" = "answer"`, then any selected preview and user notes.
+/// order: `"question" = "answer"`, then any selected preview and notes.
 /// Questions without an answer are left out.
 #[must_use]
 pub fn render_question_answers<S: std::hash::BuildHasher>(
@@ -275,13 +275,20 @@ pub fn render_question_answers<S: std::hash::BuildHasher>(
             if let Some(preview) = selected_preview {
                 parts.push(format!("selected preview:\n{preview}"));
             }
+            let mut rendered = parts.join(" ");
             if let Some(notes) = annotations
                 .and_then(|annotations| annotations.get(question.question.as_str()))
                 .and_then(|annotation| annotation.notes.as_ref())
             {
-                parts.push(format!("user notes: {notes}"));
+                rendered.push(if selected_preview.is_some() {
+                    '\n'
+                } else {
+                    ' '
+                });
+                rendered.push_str("notes: ");
+                rendered.push_str(notes);
             }
-            Some(parts.join(" "))
+            Some(rendered)
         })
         .collect::<Vec<_>>()
         .join("\n")

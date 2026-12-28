@@ -165,12 +165,16 @@ AND SHALL retain the original target and exact intent across uncertain outcomes,
 AND SHALL freshly read the relevant target state before acting, verify both the HTTP response and the resulting Phoenix state, and distinguish request acceptance from observed execution
 AND SHALL NOT use private handlers or database writes to bypass public API enforcement
 
-WHEN the Coordinator submits answers to a pending structured question through the public API
-THE instructions SHALL permit exact user-provided answers or decisions made within explicit delegated decision scope for every question, with exact full question-text keys and exact option labels or authorized custom text
+WHEN the Coordinator answers a pending structured question
+THE instructions SHALL prefer native `answer_conversation_question` when eligible and require it for any Coordinator decision within explicit delegated decision scope, with Coordinator provenance and the watched-question handover eligibility in `../coordinator-authority/requirements.md` REQ-AUTH-009 and `../federation/requirements.md` REQ-FED-031
+AND SHALL permit the public `/respond` API only to relay exact user-provided answers and optional exact user-provided notes, with accurate `UserApi` attribution, which identifies the API channel rather than proving human authorship
+AND SHALL NOT use the public route to submit a Coordinator decision as a user answer or bypass native handover eligibility for such a decision
 AND SHALL NOT treat a generic instruction to inspect or unblock work as decision authority, fabricate approvals, or extend delegation
 AND SHALL require the exact current opaque question request identity, distinct from provider tool-use identity, under `../ask-user-question/requirements.md` REQ-AUQ-009
-AND SHALL require complete answers without claiming server-enforced completeness
-AND SHALL direct one POST followed by a fresh read of the original target, treating the question request identity as a freshness guard rather than an idempotency key
+AND SHALL require complete answers keyed by exact full question text with exact option labels or authorized custom text, without claiming the public API enforces completeness
+
+WHEN the Coordinator relays exact user-provided answers through the public API
+THE instructions SHALL direct one POST followed by a fresh read of the original target, treating the question request identity as a freshness guard rather than an idempotency key
 AND SHALL NOT transplant answers to a new identity, automatically replay an uncertain submission, or treat a conflict as success
 
 THE host-bound capabilities SHALL NOT become ambient prompt memory or autonomous background behavior. Explicit Global Coordinator subscriptions follow REQ-GR-015; the bounded runtime reconciliation and its declaration tool follow REQ-GR-025–028.
@@ -218,8 +222,11 @@ AND SHALL NOT thereby grant a server-verified approval capability, semantic acti
 
 THE cross-conversation message capability SHALL NOT accept images, files, skills, filesystem references, user-agent metadata, lifecycle commands, or batch targets
 
-THE SYSTEM SHALL NOT provide writable filesystem tools to the Coordinator other than the singleton Coordinator's explicitly WorkScope-targeted Bash capability
-AND SHALL NOT provide browser, MCP, task drafting, task approval, project, workspace, source-scoped retrieval for another conversation's private follow-up surface, or dedicated lifecycle mutation tools other than the bounded creation, naming, generated-continuation, automatic-continuation preference, and Goal metadata capabilities defined below to the Coordinator
+THE SYSTEM SHALL NOT provide native writable filesystem tools to the Coordinator other than the singleton Coordinator's explicitly WorkScope-targeted Bash capability
+AND SHALL NOT provide native browser, task drafting, project, workspace, or source-scoped retrieval for another conversation's private follow-up surface to the Coordinator
+AND SHALL NOT provide dedicated native lifecycle mutation tools other than the bounded creation, naming, generated-continuation, automatic-continuation preference, and Goal metadata capabilities defined below, watched-question answering under REQ-AUTH-009 and REQ-FED-031, and guarded task-proposal decisions under `../task-approval-tools/requirements.md` REQ-TAT-001–007
+
+Coordinator MCP extensions and pinned native-user OAuth references SHALL follow `../coordinator-extensions/requirements.md` REQ-CEXT-003–004 and REQ-CEXT-009–010; this requirement grants no additional MCP capability.
 
 WHILE the persisted singleton Global Coordinator is the executing current transcript
 THE SYSTEM MAY provide dedicated conversation creation and naming tools through the same application actions used by public conversation operations

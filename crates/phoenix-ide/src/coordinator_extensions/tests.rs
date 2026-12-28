@@ -1013,6 +1013,13 @@ async fn skills_follow_the_same_source_binding_and_are_not_trusted_instructions(
         .any(|l| l.contains("skill 'tidy'")));
     let runtime = runtime_for(snapshot);
     let executor = executor_for(&runtime, "ember");
+    assert!(names(&executor)
+        .await
+        .contains(&"external_skill".to_string()));
+    assert!(executor
+        .coordinator_extension_prompt()
+        .unwrap()
+        .contains("External skills (read one with `external_skill`"));
     let out = call(
         &executor,
         "external_skill",
