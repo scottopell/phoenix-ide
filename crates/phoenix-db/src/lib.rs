@@ -1039,7 +1039,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthLoopbackRegistration
 
 use phoenix_core::domain::mcp_consent::{
     exact_scope_tokens_v1, ConsentRequestV1, ConsentSource, EffectiveScopeV1, IssuedScopeEvidence,
-    ScopeObservation,
+    LegacyScopeSnapshot, ScopeObservation, MAX_CONSENT_SCOPE_BYTES,
 };
 
 pub use phoenix_core::mcp_oauth_grant::{
@@ -1061,6 +1061,14 @@ pub struct McpOAuthTokenWrite {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: i64,
+}
+
+/// Saved OAuth metadata only, without reading bearer or refresh credentials.
+pub struct McpOAuthSavedStatus {
+    pub grant_id: McpOAuthGrantId,
+    pub resource_uri: String,
+    pub expires_at: i64,
+    pub renewal_details_recorded: bool,
 }
 
 /// Observational metadata for the exact current grant, with no credentials.
@@ -1085,6 +1093,14 @@ impl McpOAuthConsentEvidence {
             })
         ) {
             "The original scope request is unproven. Do not reconstruct it from the grant."
+        } else if matches!(
+            self.request,
+            Some(ConsentRequestV1 {
+                source: ConsentSource::SavedGrant,
+                ..
+            })
+        ) {
+            "The request was built from the previous grant. It does not establish original consent for replay."
         } else {
             "Scope evidence is recorded. Review the account and operation separately."
         }
@@ -4582,6 +4598,61 @@ impl Database {
         .bind(server_name)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    /// Read the exact bounded scope text for one current legacy grant. This
+    /// does not select a credential or confer broker or native admission.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if reading the grant fails.
+    pub async fn mcp_oauth_legacy_scope_snapshot(
+        &self,
+        server_name: &str,
+        resource: &str,
+        grant: McpOAuthGrantId,
+    ) -> DbResult<Option<LegacyScopeSnapshot>> {
+        Ok(sqlx::query_as::<_, (String, i64, Option<i64>)>(
+            "SELECT scopes, expires_at, loopback_registration_id FROM mcp_oauth_tokens
+             WHERE server_name = ?1 AND resource_uri = ?2 AND grant_id = ?3
+               AND refresh_client_id IS NULL AND gmail_desktop_binding IS NULL AND broker_rotation_state = 0
+               AND length(CAST(scopes AS BLOB)) BETWEEN 1 AND ?4
+               AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
+               AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)",
+        ).bind(server_name).bind(resource).bind(grant.as_bytes().as_slice())
+          .bind(i64::try_from(MAX_CONSENT_SCOPE_BYTES).unwrap_or(0))
+          .fetch_optional(&self.pool).await?.map(|(scopes, expires_at, loopback_registration_id)| LegacyScopeSnapshot { scopes, expires_at, loopback_registration_id }))
+    }
+
+    /// Read saved metadata for a read-only owner status. This is not admission.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] for database or grant ID decoding failure.
+    pub async fn mcp_oauth_saved_status(
+        &self,
+        server_name: &str,
+    ) -> DbResult<Option<McpOAuthSavedStatus>> {
+        let row = sqlx::query(
+            "SELECT grant_id, resource_uri, expires_at,
+                    (refresh_token IS NOT NULL AND refresh_token != ''
+                     AND refresh_issuer IS NOT NULL AND refresh_endpoint IS NOT NULL
+                     AND refresh_client_id IS NOT NULL) AS renewable
+             FROM mcp_oauth_tokens WHERE server_name = ?1 AND broker_rotation_state != 1
+               AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
+               AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)",
+        )
+        .bind(server_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| -> DbResult<_> {
+            let id: Vec<u8> = row.try_get("grant_id")?;
+            Ok(McpOAuthSavedStatus {
+                grant_id: decode_mcp_oauth_grant_id(&id)?,
+                resource_uri: row.try_get("resource_uri")?,
+                expires_at: row.try_get("expires_at")?,
+                renewal_details_recorded: row.try_get("renewable")?,
+            })
+        })
+        .transpose()
     }
 
     /// Read evidence for a specific current grant, without selecting credentials.
@@ -21697,6 +21768,34 @@ mod tests {
             ..previous.clone()
         };
         (registration, previous, rotated)
+    }
+
+    #[tokio::test]
+    async fn owner_legacy_scope_read_preserves_raw_text_and_is_bounded_to_the_grant() {
+        let db = Database::open_in_memory().await.unwrap();
+        let (_, mut old, _) = broker_rotation_tokens();
+        old.refresh_target = None;
+        old.refresh_token = None;
+        old.expires_at = 1;
+        old.scopes = "fixture.read,fixture.write\u{a0}fixture.other".into();
+        let grant = db.replace_mcp_oauth_token(&old).await.unwrap();
+        let read = |id| db.mcp_oauth_legacy_scope_snapshot(&old.server_name, &old.resource_uri, id);
+        assert_eq!(
+            read(grant)
+                .await
+                .unwrap()
+                .as_ref()
+                .map(|row| row.scopes.as_str()),
+            Some(old.scopes.as_str())
+        );
+        assert!(read(McpOAuthGrantId::generate()).await.unwrap().is_none());
+        let mut oversized = old.clone();
+        oversized.scopes = " ".repeat(MAX_CONSENT_SCOPE_BYTES + 1);
+        assert!(db.refresh_mcp_oauth_token(grant, &oversized).await.unwrap());
+        assert!(read(grant).await.unwrap().is_none());
+        assert!(db.refresh_mcp_oauth_token(grant, &old).await.unwrap());
+        db.disable_mcp_server(&old.server_name).await.unwrap();
+        assert!(read(grant).await.unwrap().is_none());
     }
 
     #[tokio::test]

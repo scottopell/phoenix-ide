@@ -12,7 +12,7 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use phoenix_core::domain::mcp_consent::{
-    exact_scope_tokens_v1, ConsentRequestV1, ScopeObservation,
+    exact_scope_tokens_v1, ConsentRequestV1, LegacyScopeSnapshot, ScopeObservation,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -144,6 +144,16 @@ pub trait OAuthStore: Send + Sync {
         self.native_grant_candidate(server_name, resource).await
     }
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
+    /// Raw, bounded legacy scope text; stores without exact evidence fail closed.
+    async fn legacy_scope_snapshot(
+        &self,
+        _name: &str,
+        _resource: &str,
+        _grant: McpOAuthGrantId,
+    ) -> Result<Option<LegacyScopeSnapshot>, String> {
+        Ok(None)
+    }
+
     /// Identify the exact row for owner replacement only, regardless of expiry.
     async fn ready_replacement_grant(
         &self,

@@ -10483,8 +10483,13 @@ fn version_json_reports_runtime_socket_activation() {
 
 #[derive(Deserialize)]
 struct McpStatusQuery {
+    fresh_scope_slot: Option<String>,
+    fresh_scope_predecessor: Option<phoenix_core::mcp_oauth_grant::McpOAuthGrantId>,
     broker_grant: Option<String>,
     ember_grant: Option<String>,
+    consumer_slot: Option<String>,
+    consumer_tool: Option<String>,
+    consumer_product: Option<phoenix_core::domain::product_conversation::ProductConversationId>,
 }
 
 enum McpGrantInspection {
@@ -10502,8 +10507,14 @@ async fn mcp_review_response(
         .get::<axum::extract::MatchedPath>()
         .is_some_and(|path| path.as_str() == MCP_OAUTH_RECEIPT_PATH);
     let inspection = request.uri().path() == MCP_STATUS_PATH
-        && Query::<McpStatusQuery>::try_from_uri(request.uri())
-            .map_or(true, |Query(query)| query.ember_grant.is_some());
+        && Query::<McpStatusQuery>::try_from_uri(request.uri()).map_or(true, |Query(query)| {
+            query.ember_grant.is_some()
+                || query.fresh_scope_slot.is_some()
+                || query.fresh_scope_predecessor.is_some()
+                || query.consumer_slot.is_some()
+                || query.consumer_tool.is_some()
+                || query.consumer_product.is_some()
+        });
     let denied = if (receipt || inspection) && state.password.is_none() {
         super::auth::reject_disallowed_passwordless_review_origin(
             &request,
@@ -10548,6 +10559,164 @@ fn mcp_direct_owner_local(
 }
 
 /// Return ordinary status, or a local owner's exact-slot grant projection.
+#[allow(clippy::too_many_lines)]
+async fn mcp_consumer_status(state: &AppState, query: McpStatusQuery) -> Response {
+    use phoenix_core::domain::{
+        mcp_consent::IssuedScopeEvidence,
+        mcp_consumer_status::{consumer_status, ConsumerStatus, LocalCheck, RecoveryStatus},
+        mcp_permission_comparison::{
+            compare, Consumer, GrantBinding, RenewalEvidence, Review, ReviewComparison,
+            SavedExpiry, SavedFacts, ToolReference,
+        },
+    };
+    use phoenix_db::named_coordinators::CoordinatorIdentity;
+    let (Some(slot), Some(tool)) = (query.consumer_slot, query.consumer_tool) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if query.broker_grant.is_some()
+        || query.ember_grant.is_some()
+        || !phoenix_skills::external::is_valid_extension_name(&slot)
+        || tool.is_empty()
+        || tool.len() > 256
+        || tool.chars().any(char::is_control)
+        || query
+            .consumer_product
+            .as_ref()
+            .is_some_and(|id| id.as_str().len() > 256 || id.as_str().chars().any(char::is_control))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let reply = |status: ConsumerStatus, expiry: SavedExpiry| {
+        let expiry = match expiry {
+            SavedExpiry::Unknown => "unknown",
+            SavedExpiry::NotExpired => "not_expired",
+            SavedExpiry::Expired => "expired",
+        };
+        Json(serde_json::json!({"status": status, "message": status.message(), "saved_expiry": expiry})).into_response()
+    };
+    let Ok(saved) = state.db.mcp_oauth_saved_status(&slot).await else {
+        return reply(ConsumerStatus::Unavailable, SavedExpiry::Unknown);
+    };
+    let now = phoenix_time::utc_now().timestamp();
+    let facts = saved.as_ref().map(|saved| SavedFacts {
+        binding: GrantBinding {
+            slot: &slot,
+            resource: &saved.resource_uri,
+            grant: saved.grant_id,
+        },
+        expires_at: Some(saved.expires_at),
+        scopes: None,
+        scope_evidence: IssuedScopeEvidence::Unproven,
+        renewal_evidence: if saved.renewal_details_recorded {
+            RenewalEvidence::CredentialAndTargetRecorded
+        } else {
+            RenewalEvidence::Unverified
+        },
+    });
+    let ordinary = compare(Consumer::Ordinary, None, facts, &tool, now);
+    let Some(product) = query.consumer_product else {
+        use phoenix_mcp::CachedOrdinaryAccess;
+        let status = match state
+            .mcp_manager
+            .observe_cached_ordinary_tool(&slot, &tool, saved.as_ref().map(|row| row.grant_id))
+            .await
+        {
+            CachedOrdinaryAccess::Selected if ordinary.saved_expiry == SavedExpiry::Expired => {
+                ConsumerStatus::CachedOrdinaryToolLoginExpired
+            }
+            CachedOrdinaryAccess::Selected => ConsumerStatus::CachedOrdinaryToolAvailable,
+            CachedOrdinaryAccess::SharedReviewRequired => ConsumerStatus::ReviewAccess,
+            CachedOrdinaryAccess::Unavailable => ConsumerStatus::Unavailable,
+        };
+        return reply(status, ordinary.saved_expiry);
+    };
+    let Ok(CoordinatorIdentity::Named { name }) = state.db.coordinator_identity(&product).await
+    else {
+        return reply(ConsumerStatus::Unavailable, ordinary.saved_expiry);
+    };
+    if !state.runtime.named_coordinator_enabled(&name) {
+        return reply(ConsumerStatus::Unavailable, ordinary.saved_expiry);
+    }
+    let extensions = state.runtime.coordinator_extensions_for(&product);
+    let pin = extensions
+        .as_ref()
+        .and_then(|extensions| extensions.policy().native_oauth_server(&slot));
+    let resource = pin.map(|pin| phoenix_mcp::oauth::canonical_resource(&pin.endpoint));
+    let review = pin
+        .zip(resource.as_deref())
+        .map(|(pin, resource)| Review::Named {
+            product: product.as_str(),
+            reference: ToolReference {
+                binding: GrantBinding {
+                    slot: &slot,
+                    resource,
+                    grant: pin.grant_id,
+                },
+                tools: &pin.tools,
+            },
+        });
+    let observation = compare(Consumer::Named(product.as_str()), review, facts, &tool, now);
+    let check = match observation.review {
+        ReviewComparison::ReferenceMatches if observation.saved_expiry == SavedExpiry::Expired => {
+            LocalCheck::SignInRequired
+        }
+        ReviewComparison::ReferenceMatches => {
+            let Some(pin) = pin else {
+                return reply(ConsumerStatus::Unavailable, observation.saved_expiry);
+            };
+            if state
+                .mcp_manager
+                .observe_cached_named_tool(&slot, &tool, pin)
+                .await
+            {
+                LocalCheck::LocallyCleared
+            } else {
+                LocalCheck::Unavailable
+            }
+        }
+        ReviewComparison::MissingReview
+        | ReviewComparison::DifferentGrant
+        | ReviewComparison::DifferentResource
+        | ReviewComparison::ToolNotSelected => LocalCheck::ReviewRequired,
+        ReviewComparison::NoSavedGrant
+        | ReviewComparison::NotRequiredByIndependentOrdinary
+        | ReviewComparison::DifferentConsumer
+        | ReviewComparison::ScopesUnavailable
+        | ReviewComparison::DifferentScopes => LocalCheck::Unavailable,
+    };
+    reply(
+        consumer_status(observation, check, RecoveryStatus::NotEstablished),
+        observation.saved_expiry,
+    )
+}
+
+async fn mcp_fresh_scope_ceiling(
+    state: &AppState,
+    query: McpStatusQuery,
+    direct: bool,
+) -> Response {
+    if !direct {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (Some(slot), Some(predecessor)) = (query.fresh_scope_slot, query.fresh_scope_predecessor)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if query.broker_grant.is_some()
+        || query.ember_grant.is_some()
+        || query.consumer_slot.is_some()
+        || query.consumer_tool.is_some()
+        || query.consumer_product.is_some()
+        || !phoenix_skills::external::is_valid_extension_name(&slot)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match state.mcp_manager.fresh_legacy_scope_ceiling(&slot, predecessor).await {
+        Some(saved_scope_ceiling) => Json(serde_json::json!({"predecessor": predecessor, "saved_scope_ceiling": saved_scope_ceiling})).into_response(),
+        None => StatusCode::CONFLICT.into_response(),
+    }
+}
+
 async fn mcp_status(
     State(state): State<AppState>,
     _owner: super::auth::OwnerAuthenticated,
@@ -10558,6 +10727,24 @@ async fn mcp_status(
     headers: axum::http::HeaderMap,
 ) -> Response {
     use phoenix_mcp::NativeOAuthGrantReview;
+
+    if query.fresh_scope_slot.is_some() || query.fresh_scope_predecessor.is_some() {
+        let direct = matches!(ingress, super::auth::OwnerIngress::CredentialVerified)
+            && mcp_direct_owner_local(&state, peer.as_ref(), &headers, true);
+        return mcp_inspection_response(mcp_fresh_scope_ceiling(&state, query, direct).await);
+    }
+
+    if query.consumer_slot.is_some()
+        || query.consumer_tool.is_some()
+        || query.consumer_product.is_some()
+    {
+        if !matches!(ingress, super::auth::OwnerIngress::CredentialVerified)
+            || !mcp_direct_owner_local(&state, peer.as_ref(), &headers, true)
+        {
+            return mcp_inspection_response(StatusCode::FORBIDDEN.into_response());
+        }
+        return mcp_inspection_response(mcp_consumer_status(&state, query).await);
+    }
 
     let inspection = match (query.broker_grant, query.ember_grant) {
         (None, None) => {
@@ -10665,6 +10852,20 @@ struct ConfirmMcpReplacement {
     replace_predecessor: phoenix_core::mcp_oauth_grant::McpOAuthGrantId,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FreshMcpRequest {
+    fresh_predecessor: phoenix_core::mcp_oauth_grant::McpOAuthGrantId,
+    fresh_permissions: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OwnerMcpReplacement {
+    Confirmed(ConfirmMcpReplacement),
+    Fresh(FreshMcpRequest),
+}
+
 async fn reauthorize_mcp_server(
     State(state): State<AppState>,
     _owner: super::auth::OwnerAuthenticated,
@@ -10676,9 +10877,9 @@ async fn reauthorize_mcp_server(
 ) -> Response {
     use axum::extract::FromRequest as _;
 
-    let confirmed = if headers.contains_key(axum::http::header::CONTENT_TYPE) {
-        match Json::<ConfirmMcpReplacement>::from_request(request, &state).await {
-            Ok(Json(body)) => Some(body.replace_predecessor),
+    let reviewed = if headers.contains_key(axum::http::header::CONTENT_TYPE) {
+        match Json::<OwnerMcpReplacement>::from_request(request, &state).await {
+            Ok(Json(body)) => Some(body),
             Err(_) => return mcp_inspection_response(StatusCode::BAD_REQUEST.into_response()),
         }
     } else {
@@ -10687,17 +10888,37 @@ async fn reauthorize_mcp_server(
             _ => return mcp_inspection_response(StatusCode::BAD_REQUEST.into_response()),
         }
     };
-    let response = if confirmed.is_some()
+    let response = if reviewed.is_some()
         && (!matches!(ingress, super::auth::OwnerIngress::CredentialVerified)
             || !mcp_direct_owner_local(&state, peer.as_ref(), &headers, true))
     {
         StatusCode::FORBIDDEN.into_response()
     } else if phoenix_skills::external::is_valid_extension_name(&name) {
-        match state
-            .mcp_manager
-            .begin_ready_reauthorization(&name, confirmed)
-            .await
-        {
+        let result = match reviewed {
+            Some(OwnerMcpReplacement::Fresh(body)) => {
+                state
+                    .mcp_manager
+                    .begin_fresh_legacy_reauthorization(
+                        &name,
+                        body.fresh_predecessor,
+                        &body.fresh_permissions,
+                    )
+                    .await
+            }
+            Some(OwnerMcpReplacement::Confirmed(body)) => {
+                state
+                    .mcp_manager
+                    .begin_ready_reauthorization(&name, Some(body.replace_predecessor))
+                    .await
+            }
+            None => {
+                state
+                    .mcp_manager
+                    .begin_ready_reauthorization(&name, None)
+                    .await
+            }
+        };
+        match result {
             Ok(started) => Json(started).into_response(),
             Err(error) => (
                 StatusCode::CONFLICT,

@@ -633,10 +633,21 @@ response SHALL NOT include the legacy grant ID. The inspection SHALL NOT return
 the authorization URL, tokens, client secrets, account data, endpoint or scopes.
 This is metadata-only inspection, not account attestation or
 approval; it SHALL NOT require a configured or running MCP broker. Requests
-without this query SHALL return ordinary MCP status, including the optional
-`can_reauthorize` field defined in REQ-MCP-022. The broker inspection projection
-SHALL remain separate. Captured request
-URLs SHALL redact the `ember_grant` value.
+without an inspection selector SHALL return ordinary MCP status, including the
+optional `can_reauthorize` field defined in REQ-MCP-022. The broker inspection
+projection SHALL remain separate. Captured request URLs SHALL redact the
+`ember_grant` value.
+
+A direct, credential-authenticated same-host owner MAY check a single local
+operation using `consumer_slot` and `consumer_tool` on the status endpoint.
+An optional `consumer_product` selects an enabled named Coordinator's exact
+persisted product; absence selects ordinary chat, including its configured
+Ember sharing. This check SHALL be no-store, reject mixed inspection selectors,
+and use only saved grant metadata, the active selection and cached serving
+state. It SHALL NOT fetch tools, contact a provider, renew, start consent,
+change approval, or report provider success or result quality. It SHALL return
+only a bounded status, fixed guidance, and separately observed saved expiry.
+Broker clients continue to check their own binding through the broker.
 
 **Rationale:** A server blocked on authorization must be distinguishable from
 one that failed to connect and from one that is healthy. The authorization URL
@@ -897,7 +908,9 @@ If the saved predecessor cannot be checked because the store is temporarily
 unavailable, status SHALL report `ready_reauthorization_status: "unavailable"`
 for that slot without exposing an attempt ID, offering another start, or
 discarding the pending attempt on that basis. Other slots SHALL retain their
-own status. Status SHALL NOT expose the consent URL or the legacy grant ID.
+own status. Status SHALL NOT expose the consent URL. A legacy grant ID SHALL
+be disclosed only to a credential-verified direct local owner as the selector
+for a separately reviewed fresh request.
 `native_oauth_grant_unavailable` SHALL NOT itself be treated as eligibility.
 
 Only a credential-verified direct local owner SHALL see the eligible bound
@@ -950,6 +963,33 @@ that remote session. The candidate SHALL NOT advertise
 tools, run calls or start a second authorization if validation fails.
 The callback SHALL use the fixed diagnostics in REQ-MCP-011, distinguishing a
 failed private handshake from a saved replacement whose connection is not ready.
+
+A direct credential-authenticated same-host owner MAY select a separately
+reviewed fresh permissions request for a matching legacy predecessor. Settings
+SHALL show it only when owner status returns `fresh_permissions_predecessor`; the POST SHALL match that exact
+reviewed grant before preparing consent.
+The owner supplies one explicit, nonempty set of current provider-documented
+requestable permissions; Phoenix SHALL require exact space-delimited membership in the saved
+ceiling and coverage of configured requirements. Commas remain literal. A
+request with omitted, default, duplicate, unknown or out-of-ceiling permissions
+SHALL NOT start consent, nor SHALL Phoenix fall back to its ordinary request.
+The result SHALL be proven within that explicit request and satisfy the existing
+private handshake and exact predecessor save. This is an owner-selected new
+grant, not same-account evidence or approval transfer. This does not change the
+existing confirmed replacement for refresh-bound grants.
+
+The same owner MAY read the matching legacy grant’s bounded saved scope ceiling
+through a separate no-store status inspection with `fresh_scope_slot` and
+`fresh_scope_predecessor`. Return only the matched predecessor and literal saved
+tokens, at most 16 KiB of scope text, or refuse if the predecessor or ceiling
+cannot be verified. Reject mixed inspection selectors. This read SHALL NOT
+contact the provider, prepare a request, or change status, consent, or approval.
+Do not disclose the ceiling to delegated consumers, forwarded sessions, or peers.
+Settings SHALL identify it as a limit, not provider defaults or a new request.
+It SHALL NOT prefill or submit this value as consent. Settings SHALL remove the
+view when current status cannot confirm the exact predecessor; status SHALL
+withhold a fresh attempt receipt if the predecessor or literal ceiling is no
+longer current.
 
 Before offering the consent link, Settings SHALL confirm its exact attempt ID
 with status requested after the start response. If revalidation is unavailable,

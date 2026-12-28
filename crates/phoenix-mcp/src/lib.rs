@@ -531,6 +531,13 @@ pub enum ReadyReauthorizationStatus {
     Unavailable,
 }
 
+/// Passive observation of one ordinary tool, not an admission result.
+pub enum CachedOrdinaryAccess {
+    Selected,
+    SharedReviewRequired,
+    Unavailable,
+}
+
 /// Status of one MCP server (for API responses, REQ-MCP-013, REQ-MCP-018).
 /// A failed server is retained here with its error rather than vanishing, so a
 /// misconfiguration is distinguishable from a server merely awaiting auth.
@@ -545,6 +552,8 @@ pub struct McpServerStatus {
     pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_reauthorize: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh_permissions_predecessor: Option<McpOAuthGrantId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replacement_predecessor: Option<McpOAuthGrantId>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2964,6 +2973,7 @@ async fn begin_oauth_flow(
 
 struct RetainedOAuthRequest {
     issuer: Option<String>,
+    owner_selected: bool,
     scopes: Vec<String>,
     loopback_registration_id: Option<i64>,
 }
@@ -2987,6 +2997,14 @@ fn matches_retained_oauth_registration(
                 .is_none_or(|id| id == &credentials.client_id)
                 && (!config.require_sign_in || public_client(credentials))
         })
+}
+
+fn retained_consent_source(request: &RetainedOAuthRequest) -> ConsentSource {
+    if request.owner_selected {
+        ConsentSource::OwnerReviewedFreshRequest
+    } else {
+        ConsentSource::SavedGrant
+    }
 }
 
 fn ordinary_oauth_scopes(
@@ -3145,11 +3163,9 @@ async fn prepare_oauth_flow(
             retained
                 .as_ref()
                 .map_or_else(|| scopes.to_vec(), |request| request.scopes.clone()),
-            if retained.is_some() {
-                ConsentSource::SavedGrant
-            } else {
-                ConsentSource::DesktopConfiguration
-            },
+            retained
+                .as_ref()
+                .map_or(ConsentSource::DesktopConfiguration, retained_consent_source),
         )
     } else {
         let prm =
@@ -3227,7 +3243,7 @@ async fn prepare_oauth_flow(
                     &extra_scopes,
                 )
             },
-            |request| (request.scopes.clone(), ConsentSource::SavedGrant),
+            |request| (request.scopes.clone(), retained_consent_source(request)),
         );
         (metadata, registration, scopes, consent_source)
     };
@@ -5630,6 +5646,15 @@ impl McpClientManager {
             } else {
                 None
             };
+            let fresh_permissions_predecessor = if let Some(grant) = repair
+                .as_ref()
+                .filter(|_| direct_owner)
+                .and_then(reauthorize::ReadyReauthorization::fresh_predecessor)
+            {
+                self.fresh_legacy_target(&name, grant).await.map(|_| grant)
+            } else {
+                None
+            };
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 state,
@@ -5643,6 +5668,7 @@ impl McpClientManager {
                 tools: tools.iter().map(|tool| tool.name.clone()).collect(),
                 enabled: !disabled.contains(&name),
                 can_reauthorize: repair.is_some(),
+                fresh_permissions_predecessor,
                 replacement_predecessor: repair
                     .as_ref()
                     .and_then(reauthorize::ReadyReauthorization::replacement_predecessor),
@@ -5666,6 +5692,7 @@ impl McpClientManager {
                 tools: vec![],
                 enabled: !disabled.contains(name),
                 can_reauthorize: false,
+                fresh_permissions_predecessor: None,
                 replacement_predecessor: None,
                 reauthorization_login_expired: false,
                 ready_reauthorization: ReadyReauthorizationStatus::NoPendingAttempt,
@@ -5879,6 +5906,114 @@ impl McpClientManager {
             .get()?
             .get(&binding.server_name)
             .map(Arc::as_ref)
+    }
+
+    /// Passive ordinary tool observation. Never fetches a catalog or starts recovery.
+    ///
+    /// # Panics
+    /// Panics if the internal tool catalog lock is poisoned.
+    pub async fn observe_cached_ordinary_tool(
+        &self,
+        slot: &str,
+        tool: &str,
+        saved: Option<McpOAuthGrantId>,
+    ) -> CachedOrdinaryAccess {
+        use CachedOrdinaryAccess::{Selected, SharedReviewRequired, Unavailable};
+        let Ok(binding) = self.bind_connection(slot).await else {
+            return Unavailable;
+        };
+        if binding.config.shares_ember_tools() {
+            let Some(pin) = self.shared_ember_pin(&binding) else {
+                return SharedReviewRequired;
+            };
+            let endpoint_matches = matches!(&binding.config, McpServerConfig::Http { url, .. } if url == &pin.endpoint);
+            if !endpoint_matches
+                || !pin.allows_tool(tool)
+                || saved.is_some_and(|id| id != pin.grant_id)
+            {
+                return SharedReviewRequired;
+            }
+            return if self
+                .cached_shared_ember_tools(slot)
+                .await
+                .is_some_and(|tools| tools.iter().any(|candidate| candidate.name == tool))
+            {
+                Selected
+            } else {
+                Unavailable
+            };
+        }
+        if self.pending_oauth_urls.read().await.contains_key(slot) {
+            return Unavailable;
+        }
+        let snapshot = binding.handle.snapshot();
+        let SupervisorState::Ready(server) = &snapshot.state else {
+            return Unavailable;
+        };
+        let catalog = server.tools.read().unwrap();
+        if snapshot.epoch == binding.epoch
+            && server.is_alive()
+            && catalog
+                .current(catalog.listing.as_ref())
+                .is_some_and(|tools| tools.iter().any(|candidate| candidate.name == tool))
+        {
+            Selected
+        } else {
+            Unavailable
+        }
+    }
+
+    /// Observe a named tool's exact configured reference and cached serving
+    /// catalog. Unlike bind/dispatch, this cannot start provider recovery.
+    ///
+    /// # Panics
+    /// Panics if the internal bearer lock is poisoned.
+    pub async fn observe_cached_named_tool(
+        &self,
+        slot: &str,
+        tool: &str,
+        pin: &NativeOAuthToolPin,
+    ) -> bool {
+        if !pin.allows_tool(tool) {
+            return false;
+        }
+        let Ok(mut binding) = self.bind_connection(slot).await else {
+            return false;
+        };
+        let McpServerConfig::Http {
+            url,
+            auth: HttpAuth::OAuth(_),
+            ..
+        } = &binding.config
+        else {
+            return false;
+        };
+        if *url != pin.endpoint {
+            return false;
+        }
+        binding.native_grant = Some(NativeGrantPin {
+            id: pin.grant_id,
+            audience: NativeGrantAudience::Named,
+        });
+        let Ok(server) = self.verify_native_binding(&binding).await else {
+            return false;
+        };
+        let usable = server
+            .oauth_bearer
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|bearer| {
+                bearer.grant_id == pin.grant_id
+                    && bearer.is_unexpired()
+                    && !bearer.suspended
+                    && !bearer.rejected
+                    && bearer.can_dispatch()
+            });
+        usable
+            && server
+                .current_native_tools()
+                .is_some_and(|tools| tools.iter().any(|candidate| candidate.name == tool))
     }
 
     async fn shared_ember_binding(
@@ -10720,6 +10855,14 @@ args = ["\u0000"]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn shared_ember_inspection_tracks_guarded_catalog_after_invalidation() {
+        use phoenix_core::domain::{
+            mcp_consent::IssuedScopeEvidence,
+            mcp_permission_comparison::{
+                compare, Consumer, GrantBinding, RenewalEvidence, Review, ReviewComparison,
+                SavedFacts, ToolReference,
+            },
+        };
+
         const SLOT: &str = "shared-fixture";
         const ENDPOINT: &str = "https://provider.invalid/mcp";
 
@@ -10833,6 +10976,48 @@ args = ["\u0000"]
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].0, SLOT);
         assert_eq!(definitions[0].1.name, "read");
+        let pin_tools = BTreeSet::from(["read".into(), "retired".into()]);
+        let grant_binding = GrantBinding {
+            slot: SLOT,
+            resource: ENDPOINT,
+            grant,
+        };
+        let reference = Some(Review::Ember(ToolReference {
+            binding: grant_binding,
+            tools: &pin_tools,
+        }));
+        let saved = store.token(SLOT).await.unwrap().unwrap();
+        let facts = Some(SavedFacts {
+            binding: grant_binding,
+            scopes: None,
+            scope_evidence: IssuedScopeEvidence::Unproven,
+            expires_at: Some(saved.token.expires_at),
+            renewal_evidence: RenewalEvidence::Unverified,
+        });
+        let compare_shared = |tool| {
+            let comparison = compare(
+                Consumer::OrdinarySharingEmber,
+                reference,
+                facts,
+                tool,
+                oauth::now_unix(),
+            );
+            assert_eq!(
+                comparison.saved_expiry,
+                phoenix_core::domain::mcp_permission_comparison::SavedExpiry::NotExpired
+            );
+            comparison.review
+        };
+        assert_eq!(compare_shared("read"), ReviewComparison::ReferenceMatches);
+        assert_eq!(
+            compare_shared("unselected"),
+            ReviewComparison::ToolNotSelected
+        );
+        // Review still names the tool; the real guarded catalog separately rejects it.
+        assert_eq!(
+            compare_shared("retired"),
+            ReviewComparison::ReferenceMatches
+        );
         assert_inspection(&manager, Some(&["read"])).await;
         for denied in ["unselected", "retired"] {
             assert!(manager

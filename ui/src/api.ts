@@ -1174,6 +1174,7 @@ export interface McpServerStatus {
   pending_oauth_url?: string;
   /** The owner can explicitly replace the ready server's saved OAuth login. */
   can_reauthorize?: boolean;
+  fresh_permissions_predecessor?: string;
   replacement_predecessor?: string;
   reauthorization_login_expired?: boolean;
   ready_reauthorization_status?: 'no_pending_attempt' | 'pending' | 'unavailable';
@@ -2895,6 +2896,15 @@ export const api = {
     return resp.json();
   },
 
+  async getMcpConsumerStatus(slot: string, tool: string, product?: string): Promise<{ message: string; saved_expiry: 'unknown' | 'not_expired' | 'expired' }> {
+    const query = new URLSearchParams({ consumer_slot: slot, consumer_tool: tool });
+    if (product !== undefined) query.set('consumer_product', product);
+    const response = await fetch(`/api/mcp/status?${query}`, { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+    if (response.status === 403) throw new Error('Check access from a direct owner session on the Phoenix host.');
+    if (!response.ok) throw new Error('Couldn’t check local tool access. Verify the connection, tool and consumer.');
+    return response.json();
+  },
+
   async getMcpStatus(): Promise<McpServerStatus[]> {
     const resp = await fetch('/api/mcp/status', { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
     if (!resp.ok) throw new Error('Failed to get MCP status');
@@ -2933,16 +2943,38 @@ export const api = {
     return resp.json();
   },
 
-  async reauthorizeMcpServer(name: string, replacePredecessor?: string): Promise<{ authorization_url: string; attempt_id: string } | { error: 'provider_scope_conflict' }> {
+  async getMcpFreshScopeCeiling(slot: string, predecessor: string): Promise<string[]> {
+    const query = new URLSearchParams({ fresh_scope_slot: slot, fresh_scope_predecessor: predecessor });
+    const response = await fetch(`/api/mcp/status?${query}`, { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) throw new Error('Saved permissions are no longer available for this review. Check sign-in status before trying again.');
+    const result: unknown = await response.json();
+    if (typeof result !== 'object' || result === null || !('predecessor' in result) || result.predecessor !== predecessor
+      || !('saved_scope_ceiling' in result) || !Array.isArray(result.saved_scope_ceiling)) {
+      throw new Error('Saved permissions did not match this review.');
+    }
+    const ceiling: unknown[] = result.saved_scope_ceiling;
+    if (ceiling.length === 0 || ceiling.length > 8192
+        || !ceiling.every((token): token is string => typeof token === 'string' && token.length > 0 && !/[^\x21\x23-\x5b\x5d-\x7e]/.test(token))
+        || new Set(ceiling).size !== ceiling.length || ceiling.join(' ').length > 16384) {
+      throw new Error('Saved permissions could not be verified for this review.');
+    }
+    return ceiling;
+  },
+
+  async reauthorizeMcpServer(name: string, replacePredecessor?: string, fresh?: { predecessor: string; permissions: string }): Promise<{ authorization_url: string; attempt_id: string } | { error: 'provider_scope_conflict' | 'fresh_request_not_within_saved_ceiling' }> {
+    if (replacePredecessor !== undefined && fresh !== undefined) throw new Error('Choose one sign-in request');
+    const review = fresh === undefined
+      ? (replacePredecessor === undefined ? undefined : { replace_predecessor: replacePredecessor })
+      : { fresh_permissions: fresh.permissions, fresh_predecessor: fresh.predecessor };
     const resp = await fetch(`/api/mcp/servers/${encodeURIComponent(name)}/reauthorize`, {
       method: 'POST', cache: 'no-store',
-      ...(replacePredecessor === undefined ? {} : {
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ replace_predecessor: replacePredecessor }),
+      ...(review === undefined ? {} : {
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(review),
       }),
     });
     if (resp.status === 409) {
       const body: unknown = await resp.json().catch(() => null);
-      if (body && typeof body === 'object' && 'error' in body && body.error === 'provider_scope_conflict') {
+      if (body && typeof body === 'object' && 'error' in body && (body.error === 'provider_scope_conflict' || body.error === 'fresh_request_not_within_saved_ceiling')) {
         return { error: body.error };
       }
     }

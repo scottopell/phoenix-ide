@@ -23,6 +23,11 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use phoenix_core::domain::db_schema::{MessageContent, UserContent};
 use phoenix_core::domain::instance_identity::OwnerPassword;
+use phoenix_core::domain::mcp_permission_comparison::{
+    compare, Consumer, GrantBinding, RenewalEvidence, Review, ReviewComparison, SavedExpiry,
+    SavedFacts, ToolReference,
+};
+use phoenix_core::domain::product_conversation::ProductConversationId;
 use phoenix_db::MessageRetriever as _;
 use phoenix_mcp::{McpClientManager, McpConnState};
 use serde_json::{json, Value};
@@ -631,6 +636,76 @@ async fn check_dual_stack_owner_review(state: &AppState, receipt: &str, cookie: 
     }
 }
 
+async fn assert_passive_consumer_status(
+    state: &AppState,
+    cookie: &str,
+    product: &ProductConversationId,
+    grant: &str,
+    traffic: &Arc<Mutex<Traffic>>,
+) {
+    let mut state = state.clone();
+    let deployment = Arc::make_mut(&mut state.deployment);
+    deployment.bind_address = "[::]:32100".parse().unwrap();
+    deployment.tls.enabled = true;
+    let app = crate::api::handlers::create_router(state);
+    let before = {
+        let seen = traffic.lock().unwrap();
+        (seen.lists, seen.calls)
+    };
+    for (tool, consumer, expected) in [
+        (TOOL, Some(product), "local_checks_passed"),
+        (FORBIDDEN_TOOL, Some(product), "review_access"),
+        (FORBIDDEN_TOOL, None, "cached_ordinary_tool_available"),
+    ] {
+        let mut path = format!("/api/mcp/status?consumer_slot={SLOT}&consumer_tool={tool}");
+        if let Some(id) = consumer {
+            use std::fmt::Write as _;
+            write!(path, "&consumer_product={id}").unwrap();
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                owner_review_request(
+                    &path,
+                    Some(LOOPBACK_PEER),
+                    Some(cookie),
+                    Some("same-origin"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let report: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["status"], expected);
+        assert!(!String::from_utf8_lossy(&bytes).contains(grant));
+        assert!(!String::from_utf8_lossy(&bytes).contains(ACCESS));
+    }
+    let response = app
+        .oneshot(
+            owner_review_request(
+                &format!("/api/mcp/status?consumer_slot={SLOT}&consumer_tool={TOOL}"),
+                Some("192.0.2.7:12345"),
+                Some(cookie),
+                Some("same-origin"),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let now = traffic.lock().unwrap();
+    assert_eq!(
+        (now.lists, now.calls),
+        before,
+        "status never lists or calls upstream"
+    );
+}
+
 #[allow(clippy::too_many_lines)]
 async fn check_named_chat_journey(anchor: &Path) {
     use crate::coordinator_extensions::{
@@ -917,8 +992,70 @@ async fn check_named_chat_journey(anchor: &Path) {
         state
             .runtime
             .named_executor_for_test(product.clone(), &transcript, "helper");
-    let [old_selection]: [phoenix_llm::ToolDefinition; 1] =
-        old_executor.definitions().await.try_into().unwrap();
+    let comparison_tools = std::collections::BTreeSet::from([TOOL.into()]);
+    let comparison_binding = GrantBinding {
+        slot: SLOT,
+        resource: &endpoint,
+        grant: grant.parse().unwrap(),
+    };
+    let saved = db.get_mcp_oauth_token(SLOT).await.unwrap().unwrap();
+    assert_eq!(saved.grant_id, comparison_binding.grant);
+    assert_eq!(saved.token.resource_uri, endpoint);
+    let evidence = db
+        .mcp_oauth_consent_evidence(SLOT, saved.grant_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let comparison_facts = Some(SavedFacts {
+        binding: comparison_binding,
+        scopes: None,
+        scope_evidence: evidence.issued,
+        expires_at: Some(saved.token.expires_at),
+        renewal_evidence: if saved.token.refresh_target.is_some()
+            && saved.token.refresh_token.is_some()
+        {
+            RenewalEvidence::CredentialAndTargetRecorded
+        } else {
+            RenewalEvidence::Unverified
+        },
+    });
+    let comparison_review = Some(Review::Named {
+        product: product.as_str(),
+        reference: ToolReference {
+            binding: comparison_binding,
+            tools: &comparison_tools,
+        },
+    });
+    let actual_named = old_executor.definitions().await;
+    let ordinary = manager.tool_definitions().await;
+    for tool in [TOOL, FORBIDDEN_TOOL] {
+        let selected = compare(
+            Consumer::Named(product.as_str()),
+            comparison_review,
+            comparison_facts,
+            tool,
+            phoenix_time::utc_now().timestamp(),
+        );
+        assert_eq!(selected.saved_expiry, SavedExpiry::NotExpired);
+        assert_eq!(
+            selected.renewal_evidence,
+            RenewalEvidence::CredentialAndTargetRecorded
+        );
+        assert_eq!(
+            selected.review == ReviewComparison::ReferenceMatches,
+            actual_named
+                .iter()
+                .any(|definition| definition.name == format!("{SLOT}__{tool}"))
+        );
+        assert_eq!(
+            compare(Consumer::Ordinary, None, comparison_facts, tool, 0).review,
+            ReviewComparison::NotRequiredByIndependentOrdinary
+        );
+        assert!(ordinary
+            .iter()
+            .any(|(slot, definition)| slot == SLOT && definition.name == tool));
+    }
+    let [old_selection]: [phoenix_llm::ToolDefinition; 1] = actual_named.try_into().unwrap();
     let other_head = db
         .read_coordinator_product_snapshot_by_id(&other_product, None, 0)
         .await
@@ -934,6 +1071,8 @@ async fn check_named_chat_journey(anchor: &Path) {
     assert_ne!(neighbor_selection.input_schema, old_selection.input_schema);
     assert_dispatch_denied(&neighbor, &other_head, &old_selection).await;
     assert_eq!(traffic.lock().unwrap().calls, 0);
+
+    assert_passive_consumer_status(&state, cookie, &product, &grant, &traffic).await;
 
     // ---- the owner asks the named Coordinator to use the tool ----------
     owner_chat(

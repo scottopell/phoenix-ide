@@ -35,6 +35,25 @@ use tower::ServiceExt;
 
 const CUTOVER_INTERRUPTED: &str = "ready-reauthorization-cutover-interrupted";
 
+async fn start_fresh(
+    app: &Router,
+    cookie: &str,
+    grant: McpOAuthGrantId,
+    permissions: &str,
+) -> Response {
+    send(
+        app,
+        browser_request("POST", START)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"fresh_permissions": permissions, "fresh_predecessor": grant}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+}
+
 fn write_phase_marker(marker: &str) {
     use std::io::Write as _;
     let mut stdout = std::io::stdout().lock();
@@ -68,6 +87,8 @@ struct Provider {
     authorization_query: Mutex<String>,
     consents: AtomicUsize,
     incompatible_issuer_reads: AtomicUsize,
+    authorization_metadata_reads: AtomicUsize,
+    resource_metadata_reads: AtomicUsize,
     challenge_only: AtomicBool,
     unauthenticated_probes: AtomicUsize,
     exchanges: AtomicUsize,
@@ -103,6 +124,8 @@ async fn synthetic_provider(
         authorization_query: Mutex::new(PROVIDER_QUERY.into()),
         consents: AtomicUsize::new(0),
         incompatible_issuer_reads: AtomicUsize::new(0),
+        authorization_metadata_reads: AtomicUsize::new(0),
+        resource_metadata_reads: AtomicUsize::new(0),
         challenge_only: AtomicBool::new(false),
         unauthenticated_probes: AtomicUsize::new(0),
         sessions: Mutex::default(),
@@ -140,6 +163,7 @@ async fn synthetic_provider(
             get({
                 let resource_metadata = resource_metadata.clone();
                 move |State(provider): State<Arc<Provider>>| {
+                    provider.resource_metadata_reads.fetch_add(1, Ordering::Relaxed);
                     let response = if provider.challenge_only.load(Ordering::SeqCst) {
                         StatusCode::NOT_FOUND.into_response()
                     } else {
@@ -151,11 +175,17 @@ async fn synthetic_provider(
         )
         .route("/refresh-resource", get({
             let metadata = json!({"resource": provider.endpoint, "authorization_servers": [provider.issuer]});
-            move || std::future::ready(Json(metadata.clone()))
+            move |State(provider): State<Arc<Provider>>| {
+                provider.resource_metadata_reads.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Json(metadata.clone()))
+            }
         }))
         .route(
             "/challenge-resource",
-            get(move || std::future::ready(Json(resource_metadata.clone()))),
+            get(move |State(provider): State<Arc<Provider>>| {
+                provider.resource_metadata_reads.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Json(resource_metadata.clone()))
+            }),
         )
         .route(
             "/.well-known/oauth-authorization-server/incompatible-issuer",
@@ -170,6 +200,9 @@ async fn synthetic_provider(
 }
 
 async fn authorization_metadata(State(provider): State<Arc<Provider>>) -> Json<Value> {
+    provider
+        .authorization_metadata_reads
+        .fetch_add(1, Ordering::Relaxed);
     let base = provider.issuer.strip_suffix("/issuer").unwrap();
     let query = provider.authorization_query.lock().unwrap();
     Json(json!({
@@ -215,7 +248,8 @@ async fn authorize(
                 .query_pairs_mut()
                 .append_pair("error", "access_denied");
         }
-        code @ ("token_rejected" | "broaden" | "bad_handshake" | "shared_session" | "replace") => {
+        code @ ("token_rejected" | "broaden" | "fresh_broaden" | "bad_handshake"
+        | "shared_session" | "replace") => {
             callback.query_pairs_mut().append_pair("code", code);
         }
         _ => panic!("unexpected fixture consent decision"),
@@ -248,7 +282,7 @@ async fn token(State(provider): State<Arc<Provider>>, Form(form): Form<Params>) 
             .into_response();
     }
     let access = match form["code"].as_str() {
-        "broaden" | "shared_session" | "replace" => NEW_ACCESS,
+        "broaden" | "fresh_broaden" | "shared_session" | "replace" => NEW_ACCESS,
         "bad_handshake" => REJECTED_ACCESS,
         _ => panic!("unexpected fixture authorization code"),
     };
@@ -260,6 +294,9 @@ async fn token(State(provider): State<Arc<Provider>>, Form(form): Form<Params>) 
     });
     if form["code"] == "broaden" {
         reply["scope"] = json!(format!("{} {BROADER_SCOPE}", provider.scope));
+    }
+    if form["code"] == "fresh_broaden" {
+        reply["scope"] = json!(format!("{} fixture.unused", provider.scope));
     }
     // The successful exchange omits scope: it grants precisely the explicit request.
     Json(reply).into_response()
@@ -284,6 +321,11 @@ async fn mcp(
     headers: HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
+    if !headers.contains_key(header::AUTHORIZATION) && message["method"] == "initialize" {
+        provider
+            .unauthenticated_probes
+            .fetch_add(1, Ordering::Relaxed);
+    }
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -299,9 +341,6 @@ async fn mcp(
             assert!(headers.get(header::AUTHORIZATION).is_none());
             assert!(headers.get("mcp-session-id").is_none());
             assert_eq!(message["method"], "initialize");
-            provider
-                .unauthenticated_probes
-                .fetch_add(1, Ordering::Relaxed);
             return resource_challenge(&provider, "/challenge-resource", Some(BROADER_SCOPE));
         }
     };
@@ -341,6 +380,15 @@ async fn mcp(
             std::future::pending::<()>().await;
         }
     }
+    reply_for_session(&provider, &headers, &message, bearer)
+}
+
+fn reply_for_session(
+    provider: &Provider,
+    headers: &HeaderMap,
+    message: &Value,
+    bearer: &str,
+) -> Response {
     let reply =
         |result: Value| Json(json!({"jsonrpc": "2.0", "id": message["id"], "result": result}));
     let mut sessions = provider.sessions.lock().unwrap();
@@ -1126,6 +1174,124 @@ async fn journey(home: &Path, interrupt: bool) {
     server.abort();
 }
 
+fn fresh_scope_path(grant: McpOAuthGrantId) -> String {
+    format!("/api/mcp/status?fresh_scope_slot={SLOT}&fresh_scope_predecessor={grant}")
+}
+
+async fn assert_ambiguous_saved_scope_is_not_reviewable(
+    app: &Router,
+    cookie: &str,
+    db: &Database,
+    grant: McpOAuthGrantId,
+    legacy: &McpOAuthTokenWrite,
+    requested: &str,
+) {
+    for separator in ["\u{a0}".into(), " ".repeat(16_384)] {
+        let mut ambiguous = legacy.clone();
+        ambiguous.scopes = legacy.scopes.replace(' ', &separator);
+        assert!(db.refresh_mcp_oauth_token(grant, &ambiguous).await.unwrap());
+        assert_eq!(
+            settings(app, cookie, "GET", &fresh_scope_path(grant))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            start_fresh(app, cookie, grant, requested).await.status(),
+            StatusCode::CONFLICT
+        );
+        let status = json_body(settings(app, cookie, "GET", "/api/mcp/status").await).await;
+        let row = status
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == SLOT)
+            .unwrap();
+        assert!(row["fresh_permissions_predecessor"].is_null());
+        assert_eq!(row["can_reauthorize"], true);
+        assert_eq!(saved_grant(db).await.grant_id, grant);
+    }
+    assert!(db.refresh_mcp_oauth_token(grant, legacy).await.unwrap());
+}
+
+async fn assert_changed_ceiling_hides_pending_fresh_link(
+    app: &Router,
+    cookie: &str,
+    db: &Database,
+    grant: McpOAuthGrantId,
+    original: &McpOAuthTokenWrite,
+    requested: &str,
+) {
+    let response = start_fresh(app, cookie, grant, requested).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let link = json_body(response).await;
+    expect_ready(
+        app,
+        cookie,
+        ReadyState::ConsentPending(link["attempt_id"].as_str().unwrap()),
+    )
+    .await;
+    let mut changed = original.clone();
+    changed.scopes = requested.to_owned();
+    assert_ne!(changed.scopes, original.scopes);
+    assert!(db.refresh_mcp_oauth_token(grant, &changed).await.unwrap());
+    expect_ready(app, cookie, ReadyState::Eligible).await;
+    assert!(db.refresh_mcp_oauth_token(grant, original).await.unwrap());
+    expect_ready(app, cookie, ReadyState::Eligible).await;
+}
+
+async fn assert_fresh_scope_visibility(
+    app: &Router,
+    cookie: &str,
+    grant: McpOAuthGrantId,
+    literal: &str,
+) {
+    let path = fresh_scope_path(grant);
+    let owner = settings(app, cookie, "GET", &path).await;
+    assert_eq!(owner.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        json_body(owner).await,
+        json!({
+            "predecessor": grant,
+            "saved_scope_ceiling": [literal, "fixture.unused"],
+        })
+    );
+    for (peer, forwarded) in [("192.0.2.7:32001", false), ("127.0.0.1:32001", true)] {
+        let mut request = browser_request("GET", &path).header(header::COOKIE, cookie);
+        if forwarded {
+            request = request.header("x-forwarded-for", "127.0.0.1");
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        let denied = send(app, request).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(denied.into_body(), 4096).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(literal));
+    }
+    let denied = send(
+        app,
+        browser_request("GET", &path).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert!(matches!(
+        denied.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ));
+    let wrong = settings(
+        app,
+        cookie,
+        "GET",
+        &fresh_scope_path(McpOAuthGrantId::generate()),
+    )
+    .await;
+    assert_eq!(wrong.status(), StatusCode::CONFLICT);
+    let mixed = settings(app, cookie, "GET", &format!("{path}&broker_grant={SLOT}")).await;
+    assert_eq!(mixed.status(), StatusCode::BAD_REQUEST);
+}
+
 #[allow(clippy::too_many_lines)]
 async fn expired_legacy_journey(home: &Path) {
     let (provider, base, server) = synthetic_provider(0, false).await;
@@ -1157,7 +1323,7 @@ async fn expired_legacy_journey(home: &Path) {
         scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         server_name: SLOT.into(),
         resource_uri: provider.endpoint.clone(),
-        scopes: provider.scope.clone(),
+        scopes: format!("{} fixture.unused", provider.scope),
         access_token: OLD_ACCESS.into(),
         refresh_token: None,
         expires_at: i64::MAX,
@@ -1199,8 +1365,77 @@ async fn expired_legacy_journey(home: &Path) {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    for decision in ["stale", "deny", "replace"] {
-        let response = settings(&app, &cookie, "POST", START).await;
+    let discovery_counts = || {
+        (
+            provider.resource_metadata_reads.load(Ordering::Relaxed),
+            provider
+                .authorization_metadata_reads
+                .load(Ordering::Relaxed),
+            provider.incompatible_issuer_reads.load(Ordering::Relaxed),
+            provider.unauthenticated_probes.load(Ordering::Relaxed),
+        )
+    };
+    let before = discovery_counts();
+    assert_ambiguous_saved_scope_is_not_reviewable(
+        &app,
+        &cookie,
+        &db,
+        grant,
+        &legacy,
+        &provider.scope,
+    )
+    .await;
+    assert_fresh_scope_visibility(&app, &cookie, grant, &provider.scope).await;
+    let direct = settings(&app, &cookie, "GET", "/api/mcp/status").await;
+    assert_eq!(direct.headers()[header::CACHE_CONTROL], "no-store");
+    let body = json_body(direct).await;
+    let row = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == SLOT)
+        .unwrap();
+    assert_eq!(row["fresh_permissions_predecessor"], grant.to_string());
+    let mut remote = browser_request("GET", "/api/mcp/status")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    remote.extensions_mut().insert(ConnectInfo(
+        "192.0.2.7:32001".parse::<SocketAddr>().unwrap(),
+    ));
+    let remote = json_body(send(&app, remote).await).await;
+    let row = remote
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == SLOT)
+        .unwrap();
+    assert!(row["fresh_permissions_predecessor"].is_null());
+    let mismatched = start_fresh(&app, &cookie, McpOAuthGrantId::generate(), &provider.scope).await;
+    assert_eq!(mismatched.status(), StatusCode::CONFLICT);
+    for unsupported in ["", BROADER_SCOPE] {
+        let rejected = start_fresh(&app, &cookie, grant, unsupported).await;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let body = to_bytes(rejected.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error":"fresh_request_not_within_saved_ceiling"})
+        );
+    }
+    assert_eq!(discovery_counts(), before);
+    assert_eq!(provider.consents.load(Ordering::Relaxed), 0);
+    assert!(saved_grant(&db).await == expired);
+    assert_changed_ceiling_hides_pending_fresh_link(
+        &app,
+        &cookie,
+        &db,
+        grant,
+        &legacy,
+        &provider.scope,
+    )
+    .await;
+    for decision in ["stale", "deny", "fresh_broaden", "replace"] {
+        let response = start_fresh(&app, &cookie, grant, &provider.scope).await;
         assert_eq!(response.status(), StatusCode::OK);
         let link = json_body(response).await;
         expect_ready(
@@ -1210,6 +1445,10 @@ async fn expired_legacy_journey(home: &Path) {
         )
         .await;
         let mut url = reqwest::Url::parse(link["authorization_url"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            url.query_pairs().find(|(key, _)| key == "scope").unwrap().1,
+            provider.scope
+        );
         url.query_pairs_mut().append_pair(
             "decision",
             if decision == "stale" {
@@ -1238,7 +1477,7 @@ async fn expired_legacy_journey(home: &Path) {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let body = std::str::from_utf8(&body).unwrap();
-        if matches!(decision, "deny" | "stale") {
+        if matches!(decision, "deny" | "stale" | "fresh_broaden") {
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert!(!body.contains("/api/mcp/oauth/receipt/"));
             assert!(saved_grant(&db).await == expired);
@@ -1263,11 +1502,31 @@ async fn expired_legacy_journey(home: &Path) {
                 .contains(&format!("Saved OAuth grant ID: {saved}")));
         }
     }
+    assert!(discovery_counts().0 > before.0);
+    assert!(discovery_counts().1 > before.1);
     let replacement = saved_grant(&db).await;
     assert_ne!(replacement.grant_id, grant);
+    assert_eq!(
+        settings(&app, &cookie, "GET", &fresh_scope_path(grant))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
     assert!(replacement.token.refresh_target.is_some());
     assert_eq!(provider.refreshes.load(Ordering::Relaxed), 0);
-    assert_eq!(provider.exchanges.load(Ordering::Relaxed), 1);
+    assert_eq!(provider.exchanges.load(Ordering::Relaxed), 2);
+    let evidence = db
+        .mcp_oauth_consent_evidence(SLOT, replacement.grant_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let request = evidence.request.unwrap();
+    assert_eq!(request.source, ConsentSource::OwnerReviewedFreshRequest);
+    assert_eq!(
+        request.scope,
+        EffectiveScopeV1::Explicit(provider.scope.clone())
+    );
+    assert_eq!(replacement.token.scopes, provider.scope);
     ordinary_call(&provider, &manager, NEW_ACCESS).await;
     exercise_named_pins(home, &db, &manager, &provider, grant, replacement.grant_id).await;
     manager.shutdown().await;
