@@ -1,5 +1,0 @@
-# Verify TLS for Phoenix client connections
-
-`phoenix-client.py::_tls_verify` disables server certificate verification for every `*.local` destination as well as loopback. A `.local` hostname can resolve to another machine; when the client sends a bearer password there, encryption without server verification does not authenticate the receiver. `PHOENIX_TLS_INSECURE` also disables verification explicitly. The existing API guidance requires verified TLS for authenticated destinations.
-
-Design and implement verified server authentication by default, including a way to select the installed Phoenix CA, with an explicit insecure opt-in for development if needed. Account for local self-signed certificates and Python/OpenSSL name-constraint support rather than silently weakening remote verification. Test hostname and CA failure, bearer credential handling, explicit opt-in, and consistent use across HTTP and SSE clients. Update simple-client requirements and guidance for any changed compatibility behavior. Do not contact production during tests.

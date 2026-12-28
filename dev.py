@@ -4405,6 +4405,8 @@ _DEVPY_DEPENDENCY_PATHS = {
     "ast-grep-rules/rust-list-writes-through-list-write.yml",
     "ast-grep-rules/rust-no-direct-git-command.yml",
     "ios/PhoenixMobile/Sources/Views/ToolViews.swift",
+    "phoenix-client.py",
+    "tests/test_phoenix_client.py",
     "pyproject.toml",
     "rust-toolchain.toml",
     "specs/adrs/113_coordinator-api-recipes-are-non-exhaustive.md",

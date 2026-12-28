@@ -42,8 +42,8 @@ WHEN user provides image file paths
 THE SYSTEM SHALL read and base64-encode the images
 AND include them in the message payload
 
-WHEN image file cannot be read
-THE SYSTEM SHALL exit with error before sending message
+WHEN an image file cannot be read or has an unsupported type
+THE SYSTEM SHALL report an error before discovery or any other network connection
 
 **Rationale:** Agents need to share screenshots and diagrams with Phoenix.
 
@@ -77,17 +77,28 @@ THE SYSTEM SHALL display error message and exit with non-zero code
 WHEN polling times out (configurable, default 10 minutes)
 THE SYSTEM SHALL exit with timeout error
 
+WHEN `--timeout` is not positive or `--poll-interval` is negative or non-finite
+THE SYSTEM SHALL report a usage error before any network connection
+
 **Rationale:** Simple polling avoids SSE complexity while still providing completion detection.
 
 ---
 
 ### REQ-CLI-006: Configuration
 
-WHEN API endpoint is needed
-THE SYSTEM SHALL check in order:
-1. `--api-url` command-line flag
-2. `PHOENIX_API_URL` environment variable
-3. Default to `http://localhost:8000`
+WHEN an API endpoint is needed
+THE SYSTEM SHALL use `--api-url` if supplied, or otherwise `PHOENIX_API_URL`.
+
+WHEN neither provides a URL
+THE SYSTEM SHALL report an error naming both options without connecting to any server.
+The client SHALL NOT select a server from worktree port, PID, or proxy records, or probe an unidentified listener.
+An explicitly empty `--api-url` SHALL be rejected instead of falling back to the environment.
+
+WHEN the URL specifies port 0
+THE SYSTEM SHALL reject it before constructing an HTTP client or making a request.
+
+WHEN command-line usage is invalid and the error can be determined without server data
+THE SYSTEM SHALL report the usage error before any network connection.
 
 WHEN conversation is specified
 THE SYSTEM SHALL accept either:
@@ -136,6 +147,8 @@ AND be runnable via `uv run client.py`
 
 WHEN a conversation is paused awaiting a user response
 THE SYSTEM SHALL let the agent answer via `--respond KEY=VALUE` (repeatable)
+AND accept `--respond-json` only as an object whose answer values are non-empty strings
+AND reject empty answers to `--respond` before discovery or any other network connection
 AND let the agent dismiss the question via `--dismiss-question`
 
 WHEN a conversation is in a user-resumable error state
@@ -152,7 +165,13 @@ WHEN any interaction flag is used without `--conversation`
 THE SYSTEM SHALL exit with a usage error before contacting the server
 
 WHEN the conversation is not in the required state
-THE SYSTEM SHALL surface the server's conflict message and exit non-zero
+THE SYSTEM SHALL surface the server's valid conflict message and exit non-zero.
+Conflict messages SHALL be length-limited, stripped of terminal control characters, and have the request's bearer password redacted after JSON decoding.
+WHEN a conflict message cannot be safely read or validated, THE SYSTEM SHALL report the HTTP status instead.
+
+WHEN an SSE request receives an unsuccessful HTTP response
+THE SYSTEM SHALL report its status and exit non-zero without reading the response body.
+The client SHALL NOT print transport exception details.
 
 **Rationale:** An agent driving Phoenix needs to resolve the states that pause a conversation — questions, resumable errors, queued steering messages, and context exhaustion — not just send messages. Task approval flows are out of scope for this requirement (see `executive.md` for the deferral note).
 
@@ -184,6 +203,9 @@ WHEN the agent runs `--search-conversations QUERY`
 THE SYSTEM SHALL search conversation contents and print matching hits
 AND accept `--search-limit N` to cap the number of hits
 
+WHEN `--search-limit` is negative
+THE SYSTEM SHALL reject it before making any request.
+
 **Rationale:** An agent that wants to continue a prior conversation by topic rather than by memorized slug needs a way to find it by content. Listing and search let the agent discover conversations by content.
 
 ---
@@ -200,3 +222,37 @@ THE SYSTEM SHALL fetch and print the corresponding read-only server state and ex
 - `--trajectory-export` (requires `--conversation`): full trajectory export
 
 **Rationale:** An agent debugging a connection, checking MCP server health, or inspecting aggregate usage needs read-only visibility into the running system without the web UI. These diagnostics let the agent observe build identity, deployment posture, environment, MCP health, and token usage.
+
+
+---
+
+### REQ-CLI-013: TLS and credential transport
+
+WHEN the client connects over HTTPS
+THE SYSTEM SHALL verify the server certificate chain and URL hostname, including for loopback and `.local` hosts,
+using Python's system-default trust when no CA bundle is selected,
+AND SHALL stop with an actionable error on verification failure without retrying insecurely.
+
+WHEN `--ca-cert FILE` or `PHOENIX_TLS_CA_FILE` selects a PEM trust bundle
+THE SYSTEM SHALL use only that bundle for the selected server rather than the default CA roots
+AND SHALL retain Python's default certificate verification flags, hostname, validity, and chain checks
+AND SHALL enable `X509_STRICT` and `X509_PARTIAL_CHAIN` when Python exposes them
+AND SHALL reject an explicitly empty `--ca-cert` and any unreadable or invalid bundle.
+`--ca-cert` takes precedence over `PHOENIX_TLS_CA_FILE`, including when the flag is empty.
+
+WHEN `PHOENIX_TLS_INSECURE=1` is set
+THE SYSTEM SHALL disable certificate and hostname verification and warn the user.
+The client SHALL reject any other nonempty value except `0`, which leaves verification enabled,
+AND SHALL reject using a selected CA bundle together with this opt-in.
+
+WHEN the selected URL uses HTTP
+THE SYSTEM SHALL refuse a supplied password before any request
+AND SHALL refuse to prompt for a password if the server requires authentication.
+The client SHALL permit HTTP requests without credentials.
+
+The same transport and credential policy SHALL apply to ordinary requests, authentication retries, and SSE.
+The client SHALL reject URL-embedded credentials, query strings and fragments, SHALL NOT follow redirects,
+and SHALL NOT use ambient proxy settings for these connections.
+Python's system-default trust may use its `SSL_CERT_FILE` and `SSL_CERT_DIR` environment settings; a selected CA bundle remains exclusive.
+
+**Rationale:** A local-looking hostname does not authenticate its receiver. Passwords and private CA trust must not be redirected or sent to an unverified server by default.

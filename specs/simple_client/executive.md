@@ -17,15 +17,37 @@ Single Python file with PEP 723 inline dependencies (httpx, click), runnable via
 | **REQ-CLI-003:** Image Support | ✅ Complete | Base64 encoding with media type |
 | **REQ-CLI-004:** Output Format | ✅ Complete | === USER ===, === AGENT ===, --- TOOL --- |
 | **REQ-CLI-005:** Polling Behavior | ✅ Complete | Polls until idle/error with timeout |
-| **REQ-CLI-006:** Configuration | ✅ Complete | PHOENIX_API_URL, --api-url, -c, -d |
+| **REQ-CLI-006:** Configuration | ✅ Complete | Explicit PHOENIX_API_URL or --api-url, -c, -d; no implicit server selection |
 | **REQ-CLI-007:** Single File Distribution | ✅ Complete | PEP 723 inline deps, uv run |
 | **REQ-CLI-008:** Model Selection | ✅ Complete | --model and --access-plan for create, --list-models shows models and their access plans |
-| **REQ-CLI-009:** Interaction | ✅ Complete | --respond, --dismiss-question, --dismiss-error, --cancel-steer, --continue |
+| **REQ-CLI-009:** Interaction | ✅ Complete | --respond, --dismiss-question, --dismiss-error, --cancel-steer, --continue; buffered 409 messages redact bearer passwords; failed SSE requests report status without reading the body |
 | **REQ-CLI-010:** Introspection | ✅ Complete | --diff, --git-status, --usage, --system-prompt, --tasks |
 | **REQ-CLI-011:** Discovery | ✅ Complete | --list-conversations, --search-conversations |
 | **REQ-CLI-012:** Platform & Config | ✅ Complete | --version, --deployment, --env, --mcp-status, --usage-overview, --trajectory-export |
+| **REQ-CLI-013:** TLS and credential transport | ✅ Complete | Verified HTTPS by default, per-invocation CA selection, explicit insecure opt-in, and no passwords over HTTP; local TLS integration tests cover requests and SSE |
 
-**Progress:** 12 of 12 complete
+**Progress:** 13 of 13 complete
+
+## Connecting securely
+
+HTTPS verifies the server certificate and the hostname in `--api-url`, including `localhost` and `.local`, using Python's system-default trust. To connect to a server signed by a private Phoenix CA, select its **public certificate** for this invocation:
+
+```bash
+uv run phoenix-client.py --api-url https://localhost:8033 \
+  --ca-cert /path/to/phoenix-ca.pem --version
+```
+
+For auto-managed TLS, the server's CA is `phoenix-local-ca.pem` in `PHOENIX_TLS_DIR`, or in `tls/` beside its database when that setting is absent. Manually installed certificates use their configured CA path instead. On another machine, obtain the public CA through a trusted channel; do not copy the CA private key.
+
+`PHOENIX_TLS_CA_FILE` is an alternative to `--ca-cert`; the flag wins if both are set, and an empty flag is an error. The selected bundle replaces the default roots without changing system-wide trust; Python's default verification flags still apply, with strict and partial-chain verification enabled where available. A self-signed server certificate can be selected the same way. The hostname still needs to match the certificate.
+
+Python's SSL library must support the certificate's constraints. When a CA restricts permitted IP addresses, every IP address in the server certificate must be permitted, including both IPv4 and IPv6 SANs, even when connecting by DNS. If verification fails, check the CA, hostname and Python/OpenSSL support; the client does not relax checks or retry automatically. It ignores proxy settings and does not follow redirects. Python's default trust may use `SSL_CERT_FILE` and `SSL_CERT_DIR`; a selected CA bundle remains exclusive.
+
+Set `PHOENIX_API_URL` or pass `--api-url` for every invocation. The flag overrides the environment variable. The client does not infer a destination from `.phoenix.port` or probe an unknown listener: the port record can be stale. Port 0 is rejected.
+
+For a disposable development server only, `PHOENIX_TLS_INSECURE=1` disables certificate **and hostname** checks and prints a warning. It can expose passwords and traffic to an impostor. Unset `PHOENIX_TLS_CA_FILE` and omit `--ca-cert` when using it. `PHOENIX_TLS_INSECURE=0` keeps verification enabled; other nonempty values are errors.
+
+Password authentication is refused over HTTP, even on loopback. An uncredentialed HTTP server remains usable, but HTTP exposes all request and response content. To authenticate, use HTTPS with a trusted certificate.
 
 ## Deferred: lifecycle operations
 
