@@ -15,6 +15,13 @@
   color: var(--text-muted);
 }
 
+/* Between the wrapped layout and this width the label would be cut to a letter or two. */
+@container sidebar (220px <= width < 320px) {
+  .sidebar .sidebar-header .sidebar-brand-text {
+    display: none;
+  }
+}
+
 @container sidebar (width < 220px) {
   .sidebar .sidebar-header .conversation-trail-buttons {
     grid-column: 1 / -1;
