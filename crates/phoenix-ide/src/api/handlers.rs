@@ -10558,18 +10558,27 @@ fn mcp_direct_owner_local(
     })
 }
 
-/// Return ordinary status, or a local owner's exact-slot grant projection.
-#[allow(clippy::too_many_lines)]
+fn mcp_consumer_reply(
+    status: phoenix_core::domain::mcp_consumer_status::ConsumerStatus,
+    expiry: phoenix_core::domain::mcp_permission_comparison::SavedExpiry,
+) -> Response {
+    use phoenix_core::domain::mcp_permission_comparison::SavedExpiry;
+    let saved_expiry = match expiry {
+        SavedExpiry::Unknown => "unknown",
+        SavedExpiry::NotExpired => "not_expired",
+        SavedExpiry::Expired => "expired",
+    };
+    Json(serde_json::json!({"status": status, "message": status.message(), "saved_expiry": saved_expiry})).into_response()
+}
+
 async fn mcp_consumer_status(state: &AppState, query: McpStatusQuery) -> Response {
     use phoenix_core::domain::{
         mcp_consent::IssuedScopeEvidence,
-        mcp_consumer_status::{consumer_status, ConsumerStatus, LocalCheck, RecoveryStatus},
+        mcp_consumer_status::ConsumerStatus,
         mcp_permission_comparison::{
-            compare, Consumer, GrantBinding, RenewalEvidence, Review, ReviewComparison,
-            SavedExpiry, SavedFacts, ToolReference,
+            compare, Consumer, GrantBinding, RenewalEvidence, SavedExpiry, SavedFacts,
         },
     };
-    use phoenix_db::named_coordinators::CoordinatorIdentity;
     let (Some(slot), Some(tool)) = (query.consumer_slot, query.consumer_tool) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -10586,16 +10595,8 @@ async fn mcp_consumer_status(state: &AppState, query: McpStatusQuery) -> Respons
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let reply = |status: ConsumerStatus, expiry: SavedExpiry| {
-        let expiry = match expiry {
-            SavedExpiry::Unknown => "unknown",
-            SavedExpiry::NotExpired => "not_expired",
-            SavedExpiry::Expired => "expired",
-        };
-        Json(serde_json::json!({"status": status, "message": status.message(), "saved_expiry": expiry})).into_response()
-    };
     let Ok(saved) = state.db.mcp_oauth_saved_status(&slot).await else {
-        return reply(ConsumerStatus::Unavailable, SavedExpiry::Unknown);
+        return mcp_consumer_reply(ConsumerStatus::Unavailable, SavedExpiry::Unknown);
     };
     let now = phoenix_time::utc_now().timestamp();
     let facts = saved.as_ref().map(|saved| SavedFacts {
@@ -10649,19 +10650,47 @@ async fn mcp_consumer_status(state: &AppState, query: McpStatusQuery) -> Respons
                 (ConsumerStatus::Unavailable, SavedExpiry::Unknown)
             }
         };
-        return reply(status, expiry);
+        return mcp_consumer_reply(status, expiry);
     };
-    let Ok(CoordinatorIdentity::Named { name }) = state.db.coordinator_identity(&product).await
+    mcp_named_consumer_status(
+        state,
+        &product,
+        &slot,
+        &tool,
+        facts,
+        now,
+        ordinary.saved_expiry,
+    )
+    .await
+}
+
+async fn mcp_named_consumer_status(
+    state: &AppState,
+    product: &phoenix_core::domain::product_conversation::ProductConversationId,
+    slot: &str,
+    tool: &str,
+    facts: Option<phoenix_core::domain::mcp_permission_comparison::SavedFacts<'_>>,
+    now: i64,
+    saved_expiry: phoenix_core::domain::mcp_permission_comparison::SavedExpiry,
+) -> Response {
+    use phoenix_core::domain::{
+        mcp_consumer_status::{consumer_status, ConsumerStatus, LocalCheck, RecoveryStatus},
+        mcp_permission_comparison::{
+            compare, Consumer, GrantBinding, Review, ReviewComparison, SavedExpiry, ToolReference,
+        },
+    };
+    use phoenix_db::named_coordinators::CoordinatorIdentity;
+    let Ok(CoordinatorIdentity::Named { name }) = state.db.coordinator_identity(product).await
     else {
-        return reply(ConsumerStatus::Unavailable, ordinary.saved_expiry);
+        return mcp_consumer_reply(ConsumerStatus::Unavailable, saved_expiry);
     };
     if !state.runtime.named_coordinator_enabled(&name) {
-        return reply(ConsumerStatus::Unavailable, ordinary.saved_expiry);
+        return mcp_consumer_reply(ConsumerStatus::Unavailable, saved_expiry);
     }
-    let extensions = state.runtime.coordinator_extensions_for(&product);
+    let extensions = state.runtime.coordinator_extensions_for(product);
     let pin = extensions
         .as_ref()
-        .and_then(|extensions| extensions.policy().native_oauth_server(&slot));
+        .and_then(|extensions| extensions.policy().native_oauth_server(slot));
     let resource = pin.map(|pin| phoenix_mcp::oauth::canonical_resource(&pin.endpoint));
     let review = pin
         .zip(resource.as_deref())
@@ -10669,25 +10698,25 @@ async fn mcp_consumer_status(state: &AppState, query: McpStatusQuery) -> Respons
             product: product.as_str(),
             reference: ToolReference {
                 binding: GrantBinding {
-                    slot: &slot,
+                    slot,
                     resource,
                     grant: pin.grant_id,
                 },
                 tools: &pin.tools,
             },
         });
-    let observation = compare(Consumer::Named(product.as_str()), review, facts, &tool, now);
+    let observation = compare(Consumer::Named(product.as_str()), review, facts, tool, now);
     let check = match observation.review {
         ReviewComparison::ReferenceMatches if observation.saved_expiry == SavedExpiry::Expired => {
             LocalCheck::SignInRequired
         }
         ReviewComparison::ReferenceMatches => {
             let Some(pin) = pin else {
-                return reply(ConsumerStatus::Unavailable, observation.saved_expiry);
+                return mcp_consumer_reply(ConsumerStatus::Unavailable, observation.saved_expiry);
             };
             if state
                 .mcp_manager
-                .observe_cached_named_tool(&slot, &tool, pin)
+                .observe_cached_named_tool(slot, tool, pin)
                 .await
             {
                 LocalCheck::LocallyCleared
@@ -10705,7 +10734,7 @@ async fn mcp_consumer_status(state: &AppState, query: McpStatusQuery) -> Respons
         | ReviewComparison::ScopesUnavailable
         | ReviewComparison::DifferentScopes => LocalCheck::Unavailable,
     };
-    reply(
+    mcp_consumer_reply(
         consumer_status(observation, check, RecoveryStatus::NotEstablished),
         observation.saved_expiry,
     )
@@ -10738,6 +10767,7 @@ async fn mcp_fresh_scope_ceiling(
     }
 }
 
+/// Return ordinary status, or a local owner's exact-slot grant projection.
 async fn mcp_status(
     State(state): State<AppState>,
     _owner: super::auth::OwnerAuthenticated,
