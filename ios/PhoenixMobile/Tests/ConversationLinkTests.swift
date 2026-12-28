@@ -759,7 +759,7 @@ final class ConversationLinkTests: XCTestCase {
         for allowed in [
             "https://example.com/docs",
             "https://peer.example:8031/c/alpha-task",
-            "http://localhost:8031/c/alpha",
+            "http://127.0.0.1:8031/c/alpha",
             "mailto:user@example.com",
         ] {
             XCTAssertTrue(ConversationLink.shouldOpenExternally(try XCTUnwrap(URL(string: allowed))), allowed)
