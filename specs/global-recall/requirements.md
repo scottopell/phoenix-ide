@@ -222,8 +222,11 @@ AND SHALL NOT thereby grant a server-verified approval capability, semantic acti
 
 THE cross-conversation message capability SHALL NOT accept images, files, skills, filesystem references, user-agent metadata, lifecycle commands, or batch targets
 
-THE SYSTEM SHALL NOT provide writable filesystem tools to the Coordinator other than the singleton Coordinator's explicitly WorkScope-targeted Bash capability
-AND SHALL NOT provide browser, MCP, task drafting, task approval, project, workspace, source-scoped retrieval for another conversation's private follow-up surface, or dedicated lifecycle mutation tools other than the bounded creation, naming, generated-continuation, automatic-continuation preference, and Goal metadata capabilities defined below and the watched-question answer capability under REQ-AUTH-009 and REQ-FED-031 to the Coordinator
+THE SYSTEM SHALL NOT provide native writable filesystem tools to the Coordinator other than the singleton Coordinator's explicitly WorkScope-targeted Bash capability
+AND SHALL NOT provide native browser, task drafting, project, workspace, or source-scoped retrieval for another conversation's private follow-up surface to the Coordinator
+AND SHALL NOT provide dedicated native lifecycle mutation tools other than the bounded creation, naming, generated-continuation, automatic-continuation preference, and Goal metadata capabilities defined below, watched-question answering under REQ-AUTH-009 and REQ-FED-031, and guarded task-proposal decisions under `../task-approval-tools/requirements.md` REQ-TAT-001–007
+
+Coordinator MCP extensions and pinned native-user OAuth references SHALL follow `../coordinator-extensions/requirements.md` REQ-CEXT-003–004 and REQ-CEXT-009–010; this requirement grants no additional MCP capability.
 
 WHILE the persisted singleton Global Coordinator is the executing current transcript
 THE SYSTEM MAY provide dedicated conversation creation and naming tools through the same application actions used by public conversation operations
