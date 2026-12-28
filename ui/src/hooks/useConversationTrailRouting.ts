@@ -27,6 +27,9 @@ function shortcutDirection(event: KeyboardEvent): TrailDirection | null {
   return event.key === ']' ? 'forward' : null;
 }
 
+/** Native dialogs, plus the ones drawn as plain elements over the page. */
+const OPEN_MODAL = 'dialog:modal, [aria-modal="true"], .modal-overlay';
+
 /** Records visited chats and owns Cmd/Ctrl+[ and Cmd/Ctrl+]. Mount once inside the router. */
 export function useConversationTrailRouting(): void {
   const location = useLocation();
@@ -40,7 +43,7 @@ export function useConversationTrailRouting(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const direction = shortcutDirection(event);
-      if (!direction || document.querySelector('dialog:modal')) return;
+      if (!direction || document.querySelector(OPEN_MODAL)) return;
       event.preventDefault();
       event.stopPropagation();
       step(direction);

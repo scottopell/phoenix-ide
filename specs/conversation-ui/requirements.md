@@ -957,7 +957,7 @@ AND SHALL offer them as the global shortcuts of REQ-KB-002, including while the 
 THE SYSTEM SHALL keep the visits per browser tab or app window across page reloads
 AND SHALL NOT share them between tabs or windows
 
-WHEN a conversation is deleted
+WHEN a conversation whose creation never finished is discarded while it is open
 THE SYSTEM SHALL remove its visits
 
 **Rationale:** A native app window has no browser back control, and browser history also records movement within a conversation, so it cannot answer "take me to the last chat". Navigation inside a conversation remains governed by REQ-CONV-026.

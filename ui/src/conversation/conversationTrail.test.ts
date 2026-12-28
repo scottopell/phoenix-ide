@@ -12,12 +12,13 @@ import {
   trailChat,
   withoutReferences,
   type ConversationTrail,
-  type TrailLocation,
+  type RouterLocation,
 } from './conversationTrail';
 
-const at = (href: string, state: unknown = null): TrailLocation => {
+let entry = 0;
+const at = (href: string, state: unknown = null, key = `entry-${++entry}`): RouterLocation => {
   const url = new URL(href, 'http://phoenix.test');
-  return { pathname: url.pathname, search: url.search, hash: url.hash, state };
+  return { pathname: url.pathname, search: url.search, hash: url.hash, state, key };
 };
 const visit = (...hrefs: string[]) => hrefs.reduce(
   (trail, href) => observeLocation(trail, at(href), 'PUSH'),
@@ -76,6 +77,40 @@ describe('conversation trail', () => {
     expect(walk(trail, 'back')).toEqual(['/c/a']);
   });
 
+  it('restores the forward stops when a link proves to be an alias of the open chat', () => {
+    const atB = moveTrail(visit('/c/a', '/c/b', '/c/c'), 'back');
+    const linked = observeLocation(atB, at('/transcript?source_transcript=b-row-id'), 'PUSH');
+    const resolved = observeLocation(linked, at('/c/b?source_transcript=b-row-id'), 'REPLACE');
+    expect(walk(resolved, 'forward')).toEqual(['/c/c']);
+    expect(walk(resolved, 'back')).toEqual(['/c/a']);
+
+    const elsewhere = observeLocation(linked, at('/c/d'), 'REPLACE');
+    expect(elsewhere.forward).toEqual([]);
+    expect(walk(elsewhere, 'back')).toEqual(['/c/b', '/c/a']);
+  });
+
+  it('follows browser history between repeated visits to one chat', () => {
+    const [first, second, third] = [at('/c/a'), at('/c/b'), at('/c/a')];
+    const trail = [first, second, third].reduce((t, l) => observeLocation(t, l, 'PUSH'), EMPTY_TRAIL);
+    const back = observeLocation(trail, second, 'POP');
+    const newest = observeLocation(back, third, 'POP');
+    expect(walk(newest, 'back')).toEqual(['/c/b', '/c/a']);
+    expect(newest.forward).toEqual([]);
+    const oldest = observeLocation(newest, first, 'POP');
+    expect(oldest.back).toEqual([]);
+    expect(walk(oldest, 'forward')).toEqual(['/c/b', '/c/a']);
+  });
+
+  it('follows browser history to an earlier position inside a visit', () => {
+    const start = at('/c/a');
+    let trail = observeLocation(EMPTY_TRAIL, start, 'PUSH');
+    for (const href of ['/c/a#message-1', '/c/b', '/c/c']) trail = observeLocation(trail, at(href), 'PUSH');
+    trail = observeLocation(trail, start, 'POP');
+    expect(trail.back).toEqual([]);
+    expect(trail.here?.location.hash).toBe('');
+    expect(walk(trail, 'forward')).toEqual(['/c/b', '/c/c']);
+  });
+
   it('follows browser back and forward', () => {
     const back = observeLocation(visit('/c/a', '/c/b'), at('/c/a'), 'POP');
     expect(back.back).toEqual([]);
@@ -113,8 +148,8 @@ describe('conversation trail store', () => {
     for (const href of ['/c/a', '/c/b', '/c/c']) recordTrailLocation(at(href), 'PUSH');
     const first = stepConversationTrail('back')!;
     const second = stepConversationTrail('back')!;
-    recordTrailLocation(first, 'PUSH');
-    recordTrailLocation(second, 'PUSH');
+    recordTrailLocation({ ...first, key: 'first' }, 'PUSH');
+    recordTrailLocation({ ...second, key: 'second' }, 'PUSH');
     expect(stepConversationTrail('forward')?.pathname).toBe('/c/b');
     expect(stepConversationTrail('forward')?.pathname).toBe('/c/c');
   });

@@ -20,6 +20,11 @@
   .sidebar .sidebar-header .sidebar-brand-text {
     display: none;
   }
+
+  /* With only the logo left there is nothing to shrink: wrap the row instead. */
+  .sidebar .sidebar-header .sidebar-brand {
+    flex: 1 0 auto;
+  }
 }
 
 @container sidebar (width < 220px) {

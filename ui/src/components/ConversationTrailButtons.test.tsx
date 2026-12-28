@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { ConversationTrailButtons } from './ConversationTrailButtons';
+import { ConfirmDialog } from './ConfirmDialog';
+import { FocusScopeProvider } from '../hooks';
 import { useConversationTrailRouting } from '../hooks/useConversationTrailRouting';
 import { resetConversationTrailForTests } from '../conversation/conversationTrail';
 
@@ -54,6 +56,19 @@ describe('ConversationTrailButtons', () => {
     expect(path()).toBe('/c/b');
     fireEvent.keyDown(composer, { key: '[', ctrlKey: true });
     expect(path()).toBe('/c/b');
+  });
+
+  it.each([
+    ['a confirm dialog', <ConfirmDialog key="d" visible title="Discard?" message="" onConfirm={() => {}} onCancel={() => {}} />],
+    ['an element marked modal', <div key="d" role="dialog" aria-modal="true" />],
+  ])('ignores the shortcut while %s is open', (_name, dialog) => {
+    fireEvent.click(screen.getByText('b'));
+    const { unmount } = render(<FocusScopeProvider>{dialog}</FocusScopeProvider>);
+    expect(fireEvent.keyDown(document.body, { key: '[', metaKey: true })).toBe(true);
+    expect(path()).toBe('/c/b');
+    unmount();
+    fireEvent.keyDown(document.body, { key: '[', metaKey: true });
+    expect(path()).toBe('/c/a');
   });
 
   it('leaves Ctrl+[ to a focused terminal off macOS', () => {
