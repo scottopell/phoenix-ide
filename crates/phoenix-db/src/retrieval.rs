@@ -51,10 +51,25 @@ pub enum RetrievalScope {
     Conversations(Vec<String>),
     /// Span every conversation in the database (the application-wide case).
     Global,
-    /// Span the application without Coordinator transcripts.
-    GlobalExcludingCoordinators,
+    /// Span the application without Coordinator transcripts and, optionally, one exact transcript.
+    GlobalExcludingCoordinators {
+        excluded_conversation_id: Option<String>,
+    },
     /// Span the application except the supplied conversation ids.
     GlobalExcluding(Vec<String>),
+}
+
+impl RetrievalScope {
+    fn ids_and_exclusion(&self) -> (&[String], bool) {
+        match self {
+            Self::Global => (&[], false),
+            Self::GlobalExcludingCoordinators {
+                excluded_conversation_id,
+            } => (excluded_conversation_id.as_slice(), true),
+            Self::GlobalExcluding(ids) => (ids, true),
+            Self::Conversations(ids) => (ids, false),
+        }
+    }
 }
 
 /// Which rows inside the selected scope are eligible.
@@ -588,11 +603,7 @@ fn build_retrieval_sql(
     request: &RetrievalRequest,
     raw_prefix_guard: Option<(&str, Option<&str>)>,
 ) -> String {
-    let (scope_ids, excluding): (&[String], bool) = match &request.scope {
-        RetrievalScope::Global | RetrievalScope::GlobalExcludingCoordinators => (&[], false),
-        RetrievalScope::GlobalExcluding(ids) => (ids, true),
-        RetrievalScope::Conversations(ids) => (ids, false),
-    };
+    let (scope_ids, excluding) = request.scope.ids_and_exclusion();
 
     let mut sql = String::from(
         "WITH ranked_hits AS (\
@@ -611,7 +622,10 @@ fn build_retrieval_sql(
            JOIN conversations c ON c.id = meta.conversation_id \
            WHERE message_fts MATCH ?",
     );
-    if matches!(request.scope, RetrievalScope::GlobalExcludingCoordinators) {
+    if matches!(
+        request.scope,
+        RetrievalScope::GlobalExcludingCoordinators { .. }
+    ) {
         sql.push_str(" AND c.runtime_role <> 'coordinator'");
     }
     if request.visibility == RetrievalVisibility::UserTopLevel {
@@ -719,12 +733,7 @@ impl Fts5Retriever {
             }
             q = q.bind(guard);
         }
-        let scope_ids = match &request.scope {
-            RetrievalScope::Global | RetrievalScope::GlobalExcludingCoordinators => {
-                &[] as &[String]
-            }
-            RetrievalScope::GlobalExcluding(ids) | RetrievalScope::Conversations(ids) => ids,
-        };
+        let (scope_ids, _) = request.scope.ids_and_exclusion();
         for id in scope_ids {
             q = q.bind(id);
         }
@@ -762,12 +771,7 @@ impl Fts5Retriever {
             }
             q = q.bind(guard);
         }
-        let scope_ids = match &request.scope {
-            RetrievalScope::Global | RetrievalScope::GlobalExcludingCoordinators => {
-                &[] as &[String]
-            }
-            RetrievalScope::GlobalExcluding(ids) | RetrievalScope::Conversations(ids) => ids,
-        };
+        let (scope_ids, _) = request.scope.ids_and_exclusion();
         for id in scope_ids {
             q = q.bind(id);
         }
@@ -1832,6 +1836,67 @@ mod tests {
             format!("{expected:?}"),
             "scoped retrieval must equal global ranking filtered before limiting"
         );
+    }
+
+    #[tokio::test]
+    async fn global_coordinator_scope_excludes_exact_transcript_before_limit_and_explains() {
+        let db = seed().await;
+        for index in 0..12 {
+            db.add_message(
+                &format!("self-hit-{index}"),
+                "c-a",
+                &MessageContent::user("scopeproof scopeproof scopeproof scopeproof"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        db.add_message(
+            "other-hit",
+            "c-b",
+            &MessageContent::user("scopeproof independent evidence"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let retriever = db.fts_retriever();
+        let request = |excluded_conversation_id| {
+            RetrievalRequest::natural_language(
+                "scopeproof",
+                RetrievalScope::GlobalExcludingCoordinators {
+                    excluded_conversation_id,
+                },
+                10,
+            )
+        };
+        let default = retriever.retrieve(request(None)).await.unwrap();
+        assert_eq!(default.len(), 10);
+        assert!(default.iter().all(|hit| hit.conversation_id == "c-a"));
+
+        let filtered_request = request(Some("c-a".into()));
+        let sql = build_retrieval_sql(&filtered_request, None);
+        assert!(sql.contains("c.runtime_role <> 'coordinator'"));
+        assert!(sql.contains("meta.conversation_id NOT IN (?)"));
+        let filtered = retriever.retrieve(filtered_request.clone()).await.unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].message_id, "other-hit");
+        assert!(!retriever
+            .explain(filtered_request)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!retriever.explain(request(None)).await.unwrap().is_empty());
+
+        // Exercise the prefix-guard binds before the excluded ID and limit as well.
+        let mut prefix = request(Some("c-a".into()));
+        prefix.query = "independent scopepro".into();
+        prefix.match_mode = RetrievalMatchMode::FinalTokenPrefix;
+        let filtered = retriever.retrieve(prefix.clone()).await.unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].message_id, "other-hit");
+        assert!(!retriever.explain(prefix).await.unwrap().is_empty());
     }
 
     #[tokio::test]

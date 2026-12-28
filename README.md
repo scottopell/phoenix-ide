@@ -45,6 +45,8 @@ at the repo)
 
 ### Single-shot CLI
 
+Set `PHOENIX_API_URL` to the intended server URL (or pass `--api-url` each time). For HTTPS with a private CA, set `PHOENIX_TLS_CA_FILE` to its public certificate.
+
 ```bash
 # Runs via uv — no manual dependency install needed
 ./phoenix-client.py -d /tmp "Create hello.txt with 'Hello World'"

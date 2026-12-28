@@ -46,6 +46,7 @@ async fn register_actor(
         turn_trigger: runtime.turn_trigger_slot(),
         broadcast_tx: runtime.broadcast_tx.clone(),
         identity: Arc::new(()),
+        effective_persona: Arc::new(None),
         private_project_request: None,
         private_project_gate: None,
         state_rx: live_rx,

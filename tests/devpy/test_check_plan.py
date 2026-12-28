@@ -794,6 +794,8 @@ class CheckPlanTests(unittest.TestCase):
 
     def test_devpy_dependency_changes_run_devpy_tests(self):
         paths = (
+            "phoenix-client.py",
+            "tests/test_phoenix_client.py",
             "tests/devpy/test_check_plan.py",
             "tests/integration/systemd_vm_harness.py",
             "scripts/systemd_deploy_helper.py",

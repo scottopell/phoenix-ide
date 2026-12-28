@@ -65,7 +65,7 @@ THE scope SHALL be one of:
   application-wide case)
 - `GlobalExcluding(ids)` — retrieval spans every conversation except those
   whose id is in the supplied set
-- `GlobalExcludingCoordinators` — retrieval excludes stored Coordinator transcripts before ranking in the retrieval query itself, including successors that appear after the request is built
+- `GlobalExcludingCoordinators` — retrieval excludes stored Coordinator transcripts before ranking in the retrieval query itself, including successors that appear after the request is built; it may additionally exclude one exact transcript ID
 
 THE result policy SHALL select structurally:
 - whether all in-scope conversations or only user-visible top-level
@@ -382,10 +382,17 @@ WHEN the retrieval primitive (or a companion read-content capability) is
 exposed to an LLM as a callable tool — for example to a read-only Q&A
 agent
 THE SYSTEM SHALL fix the scope at the host when the tool is
-constructed, so the model supplies only the query (and, for read, a
+constructed, so the model supplies the query (and, for read, a
 target conversation/message within scope)
-THE model SHALL NOT be able to specify, widen, or override the scope
+THE model SHALL NOT be able to specify, widen, or override the host boundary
 through tool arguments
+
+WHEN the global `search_conversations` tool receives `exclude_current_transcript: true`
+THE SYSTEM SHALL additionally exclude only the exact executing transcript ID supplied by trusted tool context, inside the query before ranking and limit
+AND SHALL retain the live Coordinator role exclusion
+AND SHALL NOT accept an exclusion ID from the model
+WHEN the Boolean is omitted or false THE SYSTEM SHALL retain the ordinary global search scope
+THE option SHALL NOT exclude predecessor or sibling transcripts merely because of their relation to the executing transcript
 
 THE host-fixed scope MAY be a **rule resolved live** rather than a
 frozen list — e.g. "the members of chain root X," re-resolved at each

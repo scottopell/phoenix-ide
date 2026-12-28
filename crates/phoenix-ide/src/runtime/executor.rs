@@ -12827,7 +12827,7 @@ where
         } else if is_sub_agent && working_dir.is_none() {
             crate::system_prompt::build_coordinator_research_prompt(
                 llm_language,
-                persona.as_deref(),
+                persona.as_ref().as_deref(),
             )
         } else {
             let turn_context = self.ordinary_turn_context.get_or_insert_with(|| {
@@ -12845,7 +12845,7 @@ where
                 is_sub_agent,
                 mode_context.as_ref(),
                 llm_language,
-                persona.as_deref(),
+                persona.as_ref().as_deref(),
                 explore_bash_capability,
                 turn_context,
             )

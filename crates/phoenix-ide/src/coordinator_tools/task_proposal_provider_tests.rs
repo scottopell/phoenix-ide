@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 const DECIDE: &str = "decide_task_proposal";
 const INSPECT: &str = "inspect_task_proposal";
 const ANSWER: &str = "answer_conversation_question";
+const SEARCH: &str = "search_conversations";
 const RESPONSES_MODEL: &str = "gpt-6.2-sol";
 const MESSAGES_MODEL: &str = "claude-sonnet-5-5";
 
@@ -361,6 +362,227 @@ async fn decide_task_proposal_registered_wire_contract() {
         .any(|tool| tool["type"] == "tool_search" && tool["execution"] == "client"));
 }
 
+fn search_definition(registry: &ToolRegistry) -> ToolDefinition {
+    registry
+        .definitions()
+        .into_iter()
+        .find(|tool| tool.name == SEARCH)
+        .unwrap()
+}
+
+fn assert_search_wire(tools: &Value, definition: &ToolDefinition, schema_key: &str) {
+    let tool = declaration(tools, SEARCH, false);
+    let schema = &tool[schema_key];
+    assert_eq!(schema, &definition.input_schema);
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!(["query"]));
+    assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
+    assert_eq!(schema["properties"]["query"]["type"], "string");
+    assert_eq!(
+        schema["properties"]["exclude_current_transcript"]["type"],
+        "boolean"
+    );
+    assert!(
+        schema["properties"]["exclude_current_transcript"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("defaults to false")
+    );
+}
+
+#[tokio::test]
+async fn search_conversations_registered_provider_wire_contract() {
+    use ToolDiscoveryMode::{Anthropic, Eager, OpenAiClient, OpenAiHosted};
+
+    let (_, registry) = registry().await;
+    let definition = search_definition(&registry);
+    let definitions = [definition.clone()];
+    let messages = model(MESSAGES_MODEL);
+    let responses = model(RESPONSES_MODEL);
+    let input = json!({"query":"providerfixture", "exclude_current_transcript":true});
+    for (spec, mode, key) in [
+        (messages.clone(), Anthropic, "input_schema"),
+        (responses.clone(), Eager, "parameters"),
+    ] {
+        let response = reply_named(&spec, SEARCH, std::slice::from_ref(&input));
+        let (wire, parsed) = capture(
+            spec,
+            &request(&definitions, mode),
+            FixtureReply::Json(response),
+        )
+        .await;
+        assert_search_wire(&wire["tools"], &definition, key);
+        assert_eq!(parsed.tool_uses(), vec![("call-0", SEARCH, &input)]);
+    }
+    let wire =
+        render_anthropic_request_for_test(&messages, &request(&definitions, Anthropic)).unwrap();
+    assert_search_wire(&wire["tools"], &definition, "input_schema");
+    let wire = render_responses_request_for_test(
+        &responses,
+        &request(&definitions, OpenAiHosted),
+        false,
+        None,
+    )
+    .unwrap();
+    assert_search_wire(&wire["tools"], &definition, "parameters");
+    let wire = render_responses_request_for_test(
+        &responses,
+        &request(&definitions, OpenAiClient),
+        true,
+        Some(CODEX_BACKEND_URL),
+    )
+    .unwrap();
+    assert!(wire.get("tools").is_none());
+    assert_eq!(wire["input"][0]["type"], "additional_tools");
+    assert_search_wire(&wire["input"][0]["tools"], &definition, "parameters");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn search_conversations_provider_arguments_reach_registered_decoder() {
+    use crate::db::MessageContent;
+
+    let mut state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+    let coordinator = state
+        .db
+        .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+        .await
+        .unwrap();
+    for (id, message) in [
+        ("wire-self", "wire-self-hit"),
+        ("wire-independent", "wire-independent-hit"),
+    ] {
+        state
+            .db
+            .create_conversation(id, id, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        state
+            .db
+            .add_message(
+                message,
+                id,
+                &MessageContent::user("providerfixture"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let retriever = Arc::new(state.db.fts_retriever());
+    retriever.reconcile().await.unwrap();
+    assert!(retriever.index_reconciled());
+    state.runtime = Arc::new(
+        crate::runtime::RuntimeManager::new_with_message_retriever_and_runtime_env(
+            state.db.clone(),
+            state.llm_registry.clone(),
+            retriever,
+            state.platform.clone(),
+            state.mcp_manager.clone(),
+            None,
+            &state.runtime_env,
+        ),
+    );
+    let registry = state
+        .runtime
+        .coordinator_tool_registry(&coordinator.id, None)
+        .await
+        .unwrap();
+    let definition = search_definition(&registry);
+    let tool = registry.find_tool(SEARCH).unwrap();
+    let cases = [
+        ("omitted", json!({"query":"providerfixture"}), Some(false)),
+        (
+            "false",
+            json!({"query":"providerfixture", "exclude_current_transcript":false}),
+            Some(false),
+        ),
+        (
+            "true",
+            json!({"query":"providerfixture", "exclude_current_transcript":true}),
+            Some(true),
+        ),
+        (
+            "null",
+            json!({"query":"providerfixture", "exclude_current_transcript":null}),
+            None,
+        ),
+        (
+            "string",
+            json!({"query":"providerfixture", "exclude_current_transcript":"true"}),
+            None,
+        ),
+        (
+            "number",
+            json!({"query":"providerfixture", "exclude_current_transcript":1}),
+            None,
+        ),
+        (
+            "unknown field",
+            json!({"query":"providerfixture", "conversation_id":"wire-independent"}),
+            None,
+        ),
+        (
+            "missing query",
+            json!({"exclude_current_transcript":true}),
+            None,
+        ),
+    ];
+    let inputs: Vec<_> = cases.iter().map(|(_, input, _)| input.clone()).collect();
+    for (spec, mode, schema_key) in [
+        (
+            model(MESSAGES_MODEL),
+            ToolDiscoveryMode::Anthropic,
+            "input_schema",
+        ),
+        (
+            model(RESPONSES_MODEL),
+            ToolDiscoveryMode::Eager,
+            "parameters",
+        ),
+    ] {
+        let response = reply_named(&spec, SEARCH, &inputs);
+        let (wire, parsed) = capture(
+            spec,
+            &request(std::slice::from_ref(&definition), mode),
+            FixtureReply::Json(response),
+        )
+        .await;
+        assert_search_wire(&wire["tools"], &definition, schema_key);
+        let calls = parsed.tool_uses();
+        assert_eq!(calls.len(), cases.len());
+        for ((label, expected, excluded), (_, name, input)) in cases.iter().zip(calls) {
+            assert_eq!(name, SEARCH);
+            assert_eq!(input, expected, "{label}");
+            let output = tool
+                .run(input.clone(), super::tests::context("wire-self"))
+                .await;
+            match excluded {
+                Some(excluded) => {
+                    assert!(output.is_success(), "{label}: {}", output.output());
+                    assert!(
+                        output.output().contains("wire-independent-hit"),
+                        "{label}: {}",
+                        output.output()
+                    );
+                    assert_eq!(
+                        output.output().contains("wire-self-hit"),
+                        !excluded,
+                        "{label}: {}",
+                        output.output()
+                    );
+                }
+                None => assert!(
+                    !output.is_success() && output.output().starts_with("invalid input:"),
+                    "{label}: {}",
+                    output.output()
+                ),
+            }
+        }
+    }
+}
+
 fn input(decision: Value) -> Value {
     let mut input = json!({
         "product_conversation_id":"fixture-product",
@@ -381,12 +603,16 @@ fn request_changes(feedback: Value) -> Value {
 }
 
 fn reply(spec: &ModelSpec, inputs: &[Value]) -> Value {
+    reply_named(spec, DECIDE, inputs)
+}
+
+fn reply_named(spec: &ModelSpec, name: &str, inputs: &[Value]) -> Value {
     let calls: Vec<_> = inputs.iter().enumerate().map(|(i, input)| {
         let id = format!("call-{i}");
         match spec.backend {
-            ModelBackend::Anthropic => json!({"type":"tool_use","id":id,"name":DECIDE,"input":input}),
-            ModelBackend::OpenAIResponses => json!({"type":"function_call","id":format!("item-{i}"),"call_id":id,"name":DECIDE,"arguments":input.to_string(),"status":"completed"}),
-            ModelBackend::OpenAIChatCompletions => json!({"type":"function","id":id,"function":{"name":DECIDE,"arguments":input.to_string()}}),
+            ModelBackend::Anthropic => json!({"type":"tool_use","id":id,"name":name,"input":input}),
+            ModelBackend::OpenAIResponses => json!({"type":"function_call","id":format!("item-{i}"),"call_id":id,"name":name,"arguments":input.to_string(),"status":"completed"}),
+            ModelBackend::OpenAIChatCompletions => json!({"type":"function","id":id,"function":{"name":name,"arguments":input.to_string()}}),
             ModelBackend::Mock => unreachable!(),
         }
     }).collect();
