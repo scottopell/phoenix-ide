@@ -3671,6 +3671,7 @@ impl Database {
         .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn claim_next_product_creation_delivery_inner(
         &self,
         worker_id: &str,
@@ -6876,6 +6877,18 @@ mod product_creation_tests {
         );
         sqlx::query("INSERT INTO steering_acceptance_receipts(conversation_id, message_id, request_fingerprint) VALUES (?1, ?2, ?3)")
             .bind(foreign).bind("evidence-first").bind("product-create:evidence-first").execute(&mut *tx).await.unwrap();
+        assert_eq!(
+            Database::classify_creation_acceptance_tx(&mut tx, conversation, "evidence-first")
+                .await
+                .unwrap(),
+            CreationAcceptanceEvidence::Ambiguous
+        );
+        sqlx::query("DELETE FROM steering_acceptance_receipts WHERE conversation_id = ?1 AND message_id = ?2")
+            .bind(foreign).bind("evidence-first").execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO steering_messages(message_id, conversation_id, ordinal, text) VALUES (?1, ?2, 0, 'objective')")
+            .bind("evidence-first").bind(conversation).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO messages(message_id, conversation_id, sequence_id, message_type, content, created_at) VALUES (?1, ?2, 0, 'user', '[]', '2026-01-01T00:00:00Z')")
+            .bind("evidence-first").bind(conversation).execute(&mut *tx).await.unwrap();
         assert_eq!(
             Database::classify_creation_acceptance_tx(&mut tx, conversation, "evidence-first")
                 .await
@@ -11075,6 +11088,7 @@ mod product_creation_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn managed_delivery_claim_reserves_budget_even_when_retry_write_never_happens() {
         use sqlx::Connection;
         let dir = tempfile::tempdir().unwrap();

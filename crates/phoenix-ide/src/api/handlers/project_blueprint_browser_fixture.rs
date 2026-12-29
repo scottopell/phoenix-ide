@@ -9904,7 +9904,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
                 .await
                 .expect("managed worker did not enter delivery")
                 .unwrap();
-        let extended = sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = ?1 WHERE request_id = ?2 AND claim_generation = ?3 AND status = 'delivery_pending'")
+        let extended = phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = ?1 WHERE request_id = ?2 AND claim_generation = ?3 AND status = 'delivery_pending'")
             .bind((phoenix_time::utc_now() + chrono::Duration::minutes(10)).timestamp_micros())
             .bind(&request)
             .bind(generation)
@@ -9912,10 +9912,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
             .await
             .unwrap();
         assert_eq!(extended.rows_affected(), 1);
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut blocker)
-            .await
-            .unwrap();
+        let transaction = blocker.begin_with("BEGIN IMMEDIATE").await.unwrap();
         probe.proceed.add_permits(1);
         let finished =
             phoenix_time::timer::timeout(std::time::Duration::from_secs(90), finished_rx.recv())
@@ -9931,7 +9928,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
                 .map(|code| code & 0xff),
             Some(5)
         );
-        sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+        transaction.rollback().await.unwrap();
         phoenix_time::timer::timeout(std::time::Duration::from_secs(90), drain)
             .await
             .expect("managed worker did not unwind")
@@ -9969,7 +9966,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
         assert_eq!(artifacts, (0, 0));
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(job.status, "delivery_pending");
-        let expired = sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND status='delivery_pending' AND claim_generation=?2 AND claim_token=?3")
+        let expired = phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND status='delivery_pending' AND claim_generation=?2 AND claim_token=?3")
             .bind(&request).bind(generation).bind(job.claim_token.as_deref().unwrap()).execute(db.pool()).await.unwrap();
         assert_eq!(expired.rows_affected(), 1);
     }
@@ -10009,7 +10006,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
         .retry_failed_product_creation_delivery(&request)
         .await
         .unwrap());
-    sqlx::query("UPDATE product_creation_jobs SET delivery_attempt_count=4, delivery_retry_at_unix_micros=0 WHERE request_id=?1")
+    phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_attempt_count=4, delivery_retry_at_unix_micros=0 WHERE request_id=?1")
         .bind(&request).execute(db.pool()).await.unwrap();
     let now = phoenix_time::utc_now();
     let claimed = db
@@ -10056,7 +10053,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
     .execute(db.pool())
     .await
     .unwrap();
-    sqlx::query("UPDATE product_creation_jobs SET status='delivery_pending', delivery_attempt_count=1, delivery_retry_at_unix_micros=0 WHERE request_id=?1")
+    phoenix_db::list_write::query("UPDATE product_creation_jobs SET status='delivery_pending', delivery_attempt_count=1, delivery_retry_at_unix_micros=0 WHERE request_id=?1")
         .bind(&request).execute(db.pool()).await.unwrap();
     sqlx::query(
         "UPDATE managed_project_members SET delivery_claim_state='unstarted' WHERE request_id=?1",
@@ -10077,7 +10074,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
             .unwrap()
             .unwrap();
         assert_eq!(prior.job.delivery_attempt_count, expected);
-        sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND claim_generation=?2")
+        phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND claim_generation=?2")
             .bind(&request).bind(prior.claim.generation).execute(db.pool()).await.unwrap();
     }
     let claimed = db
@@ -10114,7 +10111,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
         .execute(db.pool())
         .await
         .unwrap();
-    sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND claim_generation=?2")
+    phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND claim_generation=?2")
         .bind(&request).bind(claimed.claim.generation).execute(db.pool()).await.unwrap();
     let reconciliation = db
         .claim_next_product_creation_delivery(
