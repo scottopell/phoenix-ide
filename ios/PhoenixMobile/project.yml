@@ -49,6 +49,7 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: Phoenix
+        NSMicrophoneUsageDescription: "Record a message for transcription on your chosen Phoenix host after you tap Stop."
         # Without these XcodeGen writes a literal 1.0 (1). The settings above hold the
         # version; scripts/ios_release.py supplies the build number of an upload.
         CFBundleShortVersionString: $(MARKETING_VERSION)

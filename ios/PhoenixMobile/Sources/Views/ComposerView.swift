@@ -16,6 +16,9 @@ struct ComposerInputRow: View {
     /// Changes on each send: the field is made anew, so text the keyboard still holds
     /// (an autocorrection, a QuickType pick) can't outlive the draft being emptied.
     var fieldGeneration = 0
+    var dictation: ComposerDictation?
+    var ownerDraft: ComposerDraft?
+    var keyboardFocus: Binding<Bool> = .constant(false)
 
     /// Six lines, the least the field grows to wherever it is shown.
     static let minimumMaxLines = 6
@@ -46,7 +49,13 @@ struct ComposerInputRow: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             attachmentControl
-            TextField("Message", text: $draft, axis: .vertical)
+            Group {
+                if let dictation, let ownerDraft {
+                    DictationField(text: $draft, voice: dictation, draft: ownerDraft, maxLines: maxLines, focused: keyboardFocus)
+                } else {
+                    TextField("Message", text: $draft, axis: .vertical)
+                }
+            }
                 .id(fieldGeneration)
                 .lineLimit(1...maxLines)
                 .padding(.horizontal, 10)
@@ -55,6 +64,11 @@ struct ComposerInputRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .accessibilityIdentifier("conversation.composer")
                 .modifier(SpokenFocus(binding: spoken))
+            if let dictation, dictation.ready, !dictation.active {
+                Button(action: dictation.choose) { Image(systemName: "mic").frame(width: 44, height: 44) }
+                    .disabled(dictation.hasMarkedText)
+                    .accessibilityLabel("Dictate message").accessibilityIdentifier("conversation.dictate")
+            }
             if showsCancel {
                 Button(action: onCancel) {
                     Image(systemName: "stop.circle.fill")
@@ -105,8 +119,22 @@ struct ComposerView: View {
     @State private var attachmentLoadGeneration = UUID()
     @State private var attachmentLoadTask: Task<Void, Never>?
     @State private var isSubmitting = false
-    @FocusState private var focused: Bool
+    @State private var voice = ComposerDictation()
+    @Environment(\.scenePhase) private var scenePhase
+    private var host: ComposerDictation.Host {
+        .init(row: draft.rowId, generation: model.apiGeneration,
+              editable: session.acceptsChatMessage && draft.submission == nil && !isSubmitting)
+    }
+    @State private var textViewFocused = false
     @State private var fieldGeneration = 0
+
+    private var textViewFocus: Binding<Bool> {
+        let generation = fieldGeneration
+        return Binding(get: { textViewFocused }, set: { value in
+            guard generation == fieldGeneration, textViewFocused != value else { return }
+            textViewFocused = value
+        })
+    }
 
     private static let maxAttachments = ImageProcessing.maxAttachments
 
@@ -166,6 +194,7 @@ struct ComposerView: View {
                 .accessibilityIdentifier("conversation.composerClosed")
             }
 
+            DictationControls(voice: voice, draft: draft)
             ComposerInputRow(
                 draft: $draft.text,
                 isOnline: model.connectivity.isOnline,
@@ -185,8 +214,7 @@ struct ComposerView: View {
                     .disabled(draft.images.count >= Self.maxAttachments || isLoadingAttachments)),
                 spoken: $spoken,
                 maxLines: maxLines,
-                fieldGeneration: fieldGeneration)
-            .focused($focused)
+                fieldGeneration: fieldGeneration, dictation: voice, ownerDraft: draft, keyboardFocus: textViewFocus)
             .onChange(of: focusRequest.wrappedValue) { _, requested in
                 guard requested else { return }
                 spoken = true
@@ -204,7 +232,16 @@ struct ComposerView: View {
                 await loadPickedItems(items, generation: generation)
             }
         }
+        .task(id: host) { [host] in
+            await voice.connect(host, model: model, session: session, draft: draft)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { voice.interrupt() }
+            else if phase == .inactive { voice.stop(interrupted: true) }
+        }
         .onDisappear {
+            voice.disconnect()
+            textViewFocused = false
             attachmentLoadTask?.cancel()
             attachmentLoadGeneration = UUID()
             isLoadingAttachments = false
@@ -213,6 +250,7 @@ struct ComposerView: View {
 
     private var canSend: Bool {
         session.acceptsChatMessage
+            && !voice.active && !voice.hasMarkedText
             && !isLoadingAttachments
             && !isSubmitting
             && draft.submission == nil
@@ -263,9 +301,7 @@ struct ComposerView: View {
     /// `UserSendsDraft`); only its write and queueing are awaited.
     private func send() {
         guard canSend, let localId = session.takeDraftForSend() else { return }
-        let keepsFocus = focused
         fieldGeneration += 1
-        if keepsFocus { Task { @MainActor in focused = true } }
         isSubmitting = true
         Task {
             defer { isSubmitting = false }
