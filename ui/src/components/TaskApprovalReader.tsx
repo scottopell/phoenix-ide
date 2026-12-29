@@ -19,6 +19,9 @@ import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { SyntaxHighlighter, oneDark } from '../utils/syntaxHighlighter';
 import { MermaidDiagram } from './MermaidDiagram';
+import { ConversationMarkdownAnchor } from './conversationMarkdown';
+import { CONVERSATION_MARKDOWN_URL_TRANSFORM, remarkConversationTranscriptLinks } from './conversationMarkdownImages';
+import { useScopedFootnoteProps } from '../utils/footnoteScope';
 import './TaskApprovalReader.css';
 import { generateUUID } from '../utils/uuid';
 import type { TaskApprovalHandoff } from '../api';
@@ -354,6 +357,7 @@ export function TaskApprovalReader({
     : null;
 
   const markdownDisplayBlocks = useMemo(() => buildMarkdownDisplayBlocks(plan, 'standard'), [plan]);
+  const scopedFootnotes = useScopedFootnoteProps();
   const findablePlanBlocks = useMemo(
     () => markdownDisplayBlocks.map((block) => ({ id: block.id, lineNumber: block.lineNumber, text: block.searchableText })),
     [markdownDisplayBlocks],
@@ -638,7 +642,10 @@ export function TaskApprovalReader({
 
     return (
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkConversationTranscriptLinks]}
+        remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
+        rehypePlugins={scopedFootnotes.rehypePlugins}
+        urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
         components={
           {
             p: annotatable('p', 'paragraph'),
@@ -652,6 +659,7 @@ export function TaskApprovalReader({
             th: annotatable('th', 'tableCell'),
             li: annotatable('li'),
             blockquote: annotatable('blockquote', undefined, false),
+            a: ConversationMarkdownAnchor,
             code: ({
               className,
               children,
@@ -724,7 +732,7 @@ export function TaskApprovalReader({
         {plan}
       </ReactMarkdown>
     );
-  }, [plan, highlightedLine, handleLongPress, findProjection.matches, activeFindIndex, markdownDisplayBlocks, registerBlockRef]);
+  }, [plan, highlightedLine, handleLongPress, findProjection.matches, activeFindIndex, markdownDisplayBlocks, registerBlockRef, scopedFootnotes]);
 
   return (
     <div className="task-approval-reader">

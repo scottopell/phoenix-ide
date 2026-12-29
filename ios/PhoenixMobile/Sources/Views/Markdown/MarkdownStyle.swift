@@ -327,7 +327,7 @@ enum MarkdownTextCache {
                 let size = role.fontSize(metrics)
                 attributes[.font] = UIFont.systemFont(ofSize: size * 0.75, weight: role.weight)
                 attributes[.baselineOffset] = size * 0.33
-                attributes[.foregroundColor] = MarkdownColor.link
+                attributes[.foregroundColor] = UIColor.secondaryLabel
             case nil:
                 break
             }

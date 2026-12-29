@@ -381,7 +381,7 @@ empty box for an empty fence
 AND show a footnote that nothing refers to where it is defined, after its label
 AND show raw HTML, and content nested deeper than the renderer's limit, as source
 text
-AND open only absolute http, https and mailto links
+AND open supported in-app conversation routes (relative Phoenix paths, `@conv:`/`@transcript:` citations, `#message-<id>` current-conversation anchors, and exact configured same-origin conversation URLs) internally, open eligible workspace/worktree/Coordinator-home file links on tap in a root-bound read-only document sheet (ADR-406; never auto-fetching on render, never acting as a file browser, and never accepting `file://`), hand off exact allowlisted non-conversation web-only SPA routes only after explicit same-origin confirmation without sharing app credentials, and open only credential-free external http, https and mailto links in the system browser/mail client (retaining explicit web escapes where offered and never capturing peer or unrelated origins)
 AND use the same block presentation for streaming and finalized text, so that
 finalizing a message does not change how its text is laid out
 AND lay out each paragraph, heading, list item and table cell in the direction

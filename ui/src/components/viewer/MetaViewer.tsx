@@ -380,6 +380,12 @@ export function MetaViewer({ payload }: { payload: MetaViewerPayload }) {
     registerLineRef,
     findQuery: findSession ? findSession.query : '',
     activeFindOccurrence: findSession ? activeFindIndex : null,
+    rootDir: isFileTextSource(payload.source)
+      ? payload.source.rootDir
+      : payload.kind === 'markdown'
+        ? payload.rootDir
+        : undefined,
+    baseFilePath: isFileTextSource(payload.source) ? payload.source.absolutePath : undefined,
   };
   const body = usePierreCode ? null : renderBody(payload, bodyProps, htmlViewMode, imageTakeover ? 'takeover' : 'pane');
 

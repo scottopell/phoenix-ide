@@ -27,6 +27,8 @@ struct Conversation: Codable, Identifiable, Equatable, Hashable, Sendable {
     var title: String?
     var model: String?
     var cwd: String?
+    // additive-optional: older persisted rows omit worktree_path; nil falls back to cwd.
+    var worktree_path: String?
     var created_at: String?
     var updated_at: String?
     var message_count: Int?
@@ -78,6 +80,18 @@ struct Conversation: Codable, Identifiable, Equatable, Hashable, Sendable {
     var transcriptRowIdentity: String { id }
 
     var isCoordinator: Bool { runtime_role == "coordinator" }
+
+    /// The confirmed active server workspace or Coordinator Home root directory for
+    /// root-bound read-only document opening. Nil for archived conversations or when
+    /// no non-root absolute path was supplied by the server.
+    var activeFileRoot: String? {
+        guard archived != true else { return nil }
+        let raw = isCoordinator ? cwd : (worktree_path ?? cwd)
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), trimmed != "/" else { return nil }
+        return trimmed
+    }
 
     /// A closed conversation is never unread, whatever read state the server has
     /// for it (REQ-IOS-023).
@@ -891,5 +905,37 @@ struct ModelsResponse: Codable {
     /// Model IDs, tolerant of the entry shape (string or object with `id`).
     var modelIDs: [String] {
         models.compactMap { $0.stringValue ?? $0["id"]?.stringValue }
+    }
+}
+
+/// Response from `GET /api/files/read` (`ReadFileResponse` in Rust).
+enum ReadFileResponse: Decodable, Equatable, Sendable {
+    case text(content: String, encoding: String, category: String)
+    case image(mimeType: String, url: String)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, content, encoding, category, mime_type, url
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(String.self, forKey: .kind)
+        switch kind {
+        case "text":
+            let content = try container.decode(String.self, forKey: .content)
+            let encoding = try container.decodeIfPresent(String.self, forKey: .encoding) ?? "utf-8"
+            let category = try container.decodeIfPresent(String.self, forKey: .category) ?? "unknown"
+            self = .text(content: content, encoding: encoding, category: category)
+        case "image":
+            let mimeType = try container.decode(String.self, forKey: .mime_type)
+            let url = try container.decode(String.self, forKey: .url)
+            self = .image(mimeType: mimeType, url: url)
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind,
+                in: container,
+                debugDescription: "Unsupported ReadFileResponse kind: \(kind)"
+            )
+        }
     }
 }

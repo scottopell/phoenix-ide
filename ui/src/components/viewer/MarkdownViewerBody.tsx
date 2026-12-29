@@ -1,4 +1,4 @@
-import { Children, cloneElement, isValidElement, useMemo } from 'react';
+import { Children, cloneElement, isValidElement, useCallback, useContext, useMemo, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -10,10 +10,33 @@ import type { ViewerBodyProps } from './AnnotatableBlock';
 import { MermaidDiagram } from '../MermaidDiagram';
 import { buildMarkdownFileSearchProjection } from '../viewer-find';
 import { QUOTED_LINE_MAX_UNITS, safePrefix } from '../../utils/textBounds';
+import { ConversationMarkdownAnchor, ConversationMarkdownImage, type MarkdownAnchorProps, type MarkdownImageProps } from '../conversationMarkdown';
+import { CONVERSATION_MARKDOWN_URL_TRANSFORM, remarkConversationTranscriptLinks, resolveConversationMarkdownImageSrc } from '../conversationMarkdownImages';
+import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
+import { resolveFilePathAgainstRoot } from '../../utils/filePathTarget';
+import { useScopedFootnoteProps } from '../../utils/footnoteScope';
 
 // Stable plugin reference — a fresh array each render defeats ReactMarkdown's
 // internal memoization and forces a full re-parse.
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkConversationTranscriptLinks];
+
+function textFromChildren(node: React.ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textFromChildren).join('');
+  if (isValidElement<{ children?: React.ReactNode }>(node)) return textFromChildren(node.props.children);
+  return '';
+}
+
+function headingSlug(text: string): string {
+  return text
+    .normalize('NFC')
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
 
 function decorateMarkdownFindChildren(
   children: React.ReactNode,
@@ -65,9 +88,50 @@ export function MarkdownViewerBody({
   registerLineRef,
   findQuery = '',
   activeFindOccurrence = null,
+  rootDir,
+  baseFilePath,
 }: ViewerBodyProps) {
   const { theme } = useTheme();
   const syntaxStyle = theme === 'light' ? oneLight : oneDark;
+  const fileExplorer = useContext(FileExplorerContext);
+  const scopedFootnotes = useScopedFootnoteProps();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const linkCtxRef = useRef({ fileExplorer, rootDir, baseFilePath });
+  linkCtxRef.current = { fileExplorer, rootDir, baseFilePath };
+
+  const handleHashClick = useCallback((hash: string) => {
+    const rawId = hash.startsWith('#') ? hash.slice(1) : hash;
+    if (!rawId || !containerRef.current) return;
+    let decoded = rawId;
+    try {
+      decoded = decodeURIComponent(rawId);
+    } catch {
+      // Keep raw fragment if malformed percent-encoding.
+    }
+    const normalizedDecoded = decoded.normalize('NFC');
+    const normalizedLower = normalizedDecoded.toLowerCase();
+    const candidates = Array.from(containerRef.current.querySelectorAll<HTMLElement>('[id]'));
+    const target = candidates.find((el) => {
+      const normalizedId = el.id.normalize('NFC');
+      return normalizedId === normalizedDecoded || el.id === rawId;
+    }) ?? candidates.find((el) => el.id.normalize('NFC').toLowerCase() === normalizedLower);
+    target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
+  const handleViewerFileClick = useCallback((filePath: string, line?: number, endLine?: number) => {
+    const { fileExplorer: explorer, rootDir: currentRoot } = linkCtxRef.current;
+    if (!explorer || !currentRoot) return;
+    const fullPath = resolveFilePathAgainstRoot(filePath, currentRoot);
+    if (line !== undefined && line > 0) {
+      if (endLine !== undefined && endLine >= line) {
+        explorer.openFile(fullPath, currentRoot, { kind: 'range', startLine: line, endLine });
+      } else {
+        explorer.openFile(fullPath, currentRoot, { kind: 'line', lineNumber: line });
+      }
+      return;
+    }
+    explorer.openFile(fullPath, currentRoot);
+  }, []);
   const findProjection = useMemo(
     () => findQuery ? buildMarkdownFileSearchProjection(content, findQuery) : { sources: [], matches: [] },
     [content, findQuery],
@@ -90,7 +154,7 @@ export function MarkdownViewerBody({
   const components = useMemo(() => {
     const rawLines = content.split('\n');
 
-    const annotatable = (Tag: React.ElementType) =>
+    const annotatable = (Tag: React.ElementType, withHeadingId = false) =>
       ({ children, node, ...props }: { children?: React.ReactNode; node?: { position?: { start?: { line?: number; offset?: number }; end?: { line?: number } } }; [key: string]: unknown }) => {
         const ln = node?.position?.start?.line ?? 0;
         const startLine = (node?.position?.start?.line ?? 1) - 1;
@@ -98,6 +162,7 @@ export function MarkdownViewerBody({
         const rawLineContent = safePrefix(rawLines.slice(startLine, endLine + 1).join(' '), QUOTED_LINE_MAX_UNITS);
         const sourceOffset = node?.position?.start?.offset;
         const blockMatches = sourceOffset === undefined ? [] : matchesBySourceOffset.get(sourceOffset) ?? [];
+        const slug = withHeadingId ? headingSlug(textFromChildren(children)) : '';
         return (
           <AnnotatableBlock
             as={Tag}
@@ -108,6 +173,7 @@ export function MarkdownViewerBody({
             isModified={modifiedLines.has(ln)}
             isHighlighted={highlightedLine === ln}
             lineRef={(el) => registerLineRef(ln, el)}
+            {...(slug ? { id: slug } : {})}
             {...props}
           >
             {blockMatches.length > 0
@@ -116,18 +182,38 @@ export function MarkdownViewerBody({
           </AnnotatableBlock>
         );
       };
+    const ViewerAnchor = (props: MarkdownAnchorProps) => {
+      const { fileExplorer: explorer, rootDir: currentRoot, baseFilePath: currentBaseFile } = linkCtxRef.current;
+      return (
+        <ConversationMarkdownAnchor
+          {...props}
+          onFileClick={explorer && currentRoot ? handleViewerFileClick : undefined}
+          filePathCopyContext={currentRoot ? { rootDir: currentRoot } : undefined}
+          baseFilePath={currentBaseFile}
+          onHashClick={handleHashClick}
+        />
+      );
+    };
+    const ViewerImage = ({ src, ...props }: MarkdownImageProps) => (
+      <ConversationMarkdownImage
+        {...props}
+        src={resolveConversationMarkdownImageSrc(src, linkCtxRef.current.rootDir)}
+      />
+    );
     return {
       p: annotatable('p'),
-      h1: annotatable('h1'),
-      h2: annotatable('h2'),
-      h3: annotatable('h3'),
-      h4: annotatable('h4'),
-      h5: annotatable('h5'),
-      h6: annotatable('h6'),
+      h1: annotatable('h1', true),
+      h2: annotatable('h2', true),
+      h3: annotatable('h3', true),
+      h4: annotatable('h4', true),
+      h5: annotatable('h5', true),
+      h6: annotatable('h6', true),
       td: annotatable('td'),
       th: annotatable('th'),
       li: annotatable('li'),
       blockquote: annotatable('blockquote'),
+      a: ViewerAnchor,
+      img: ViewerImage,
       code: ({ inline, className, children, ...props }: { inline?: boolean; className?: string; children?: React.ReactNode; [key: string]: unknown }) => {
         const match = /language-([^\s]+)/.exec(className || '');
         const language = match?.[1]?.toLowerCase();
@@ -143,11 +229,17 @@ export function MarkdownViewerBody({
         );
       },
     } as unknown as Components;
-  }, [activeFindOccurrence, content, highlightedLine, matchesBySourceOffset, modifiedLines, onAnnotate, registerLineRef, syntaxStyle]);
+  }, [activeFindOccurrence, content, handleHashClick, handleViewerFileClick, highlightedLine, matchesBySourceOffset, modifiedLines, onAnnotate, registerLineRef, syntaxStyle]);
 
   return (
-    <div className="viewer-markdown">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
+    <div className="viewer-markdown" ref={containerRef}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
+        rehypePlugins={scopedFootnotes.rehypePlugins}
+        components={components}
+        urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+      >
         {content}
       </ReactMarkdown>
     </div>

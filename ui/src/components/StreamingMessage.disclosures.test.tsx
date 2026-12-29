@@ -95,10 +95,21 @@ it('removes the legacy same-delimiter markdown nesting heuristic only from strea
   expect(live.container.querySelector('p')?.textContent).toBe(final.container.querySelector('p')?.textContent);
 });
 
+function normalizeFootnoteId(value: string | null): string | null {
+  return value ? value.replace(/user-content-md-[a-z0-9_-]+-/g, 'user-content-') : value;
+}
+
 function footnotes(container: HTMLElement) {
   return {
-    refs: [...container.querySelectorAll('[data-footnote-ref]')].map(node => [node.id, node.getAttribute('href'), node.textContent]),
-    backs: [...container.querySelectorAll('[data-footnote-backref]')].map(node => [node.getAttribute('href'), node.getAttribute('aria-label')]),
+    refs: [...container.querySelectorAll('[data-footnote-ref]')].map(node => [
+      normalizeFootnoteId(node.id),
+      normalizeFootnoteId(node.getAttribute('href')),
+      node.textContent,
+    ]),
+    backs: [...container.querySelectorAll('[data-footnote-backref]')].map(node => [
+      normalizeFootnoteId(node.getAttribute('href')),
+      node.getAttribute('aria-label'),
+    ]),
     footer: container.querySelector('[data-footnotes]')?.textContent,
   };
 }
@@ -119,7 +130,10 @@ it('couples cross-code late footnotes with global order, duplicate refs, first d
     expect(view.container.querySelectorAll('[data-footnotes]')).toHaveLength(1);
     expect(footnotes(view.container).refs.map(ref => ref[2])).toEqual(['1', '2', '1']);
     const ids = [...view.container.querySelectorAll('[id]')].map(node => node.id);
+    const finalIds = [...final.container.querySelectorAll('[id]')].map(node => node.id);
     expect(new Set(ids).size).toBe(ids.length);
+    // Concurrently mounted streaming + finalized blocks must not collide on DOM IDs.
+    expect(new Set([...ids, ...finalIds]).size).toBe(ids.length + finalIds.length);
     expect(view.container.querySelector('[data-footnotes]')?.textContent).not.toContain('duplicate ignored');
     final.unmount();
   }

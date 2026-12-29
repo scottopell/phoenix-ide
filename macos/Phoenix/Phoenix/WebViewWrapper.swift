@@ -179,7 +179,7 @@ struct WebViewWrapper: NSViewRepresentable {
             if navigationAction.targetFrame?.isMainFrame == true {
                 userActivatedMainNavigation = navigationAction.navigationType == .linkActivated
             }
-            if role == .authPopup {
+            if role.isManagedChild {
                 switch PhoenixWebViewPolicy.popupNavigationDecision(url, expectedOrigin: origin) {
                 case .allowManagedChild: decisionHandler(.allow)
                 case .externalize:
@@ -191,7 +191,7 @@ struct WebViewWrapper: NSViewRepresentable {
                 return
             }
             if navigationAction.shouldPerformDownload {
-                decisionHandler(origin.exactlyMatches(url) ? .download : .cancel)
+                decisionHandler(PhoenixWebViewPolicy.canDownload(url, expectedOrigin: origin) ? .download : .cancel)
                 return
             }
             if navigationAction.targetFrame == nil {
@@ -254,6 +254,10 @@ struct WebViewWrapper: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            if role == .childWindow {
+                browserEnvironment.popupManager.updateTitle(for: webView, title: webView.title)
+                return
+            }
             guard role == .primary else { return }
             onWebViewReady(webView, operation)
             webView.evaluateJavaScript("window.__phoenixMacDeploymentGeneration") { [weak self, weak webView] value, _ in
@@ -352,10 +356,14 @@ struct WebViewWrapper: NSViewRepresentable {
             expectedOrigin: origin
             ) {
             case .allowManagedChild:
+                let childRole = PhoenixWebViewPolicy.childWindowRole(
+                    requestURL: navigationAction.request.url,
+                    expectedOrigin: origin
+                )
                 return browserEnvironment.popupManager.makeChildWebView(
                     configuration: configuration,
                     origin: origin,
-                    role: .authPopup,
+                    role: childRole,
                     operation: operation,
                     browserEnvironment: browserEnvironment,
                     onDeployment: onDeployment,
@@ -514,7 +522,7 @@ final class PopupWindowManager: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "Phoenix Sign In"
+        window.title = role.initialWindowTitle
         window.isReleasedWhenClosed = false
         window.contentView = childWebView
         window.delegate = self
@@ -538,6 +546,12 @@ final class PopupWindowManager: NSObject, NSWindowDelegate {
         let activeWindows = windows.values.map(\.window)
         windows.removeAll()
         activeWindows.forEach { $0.close() }
+    }
+
+    func updateTitle(for webView: WKWebView, title: String?) {
+        guard let entry = windows.values.first(where: { $0.webView === webView }) else { return }
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        entry.window.title = trimmed.isEmpty ? "Phoenix" : trimmed
     }
 
     func webViewDidClose(_ webView: WKWebView) {
@@ -607,7 +621,7 @@ final class DownloadManager {
             reserveDestination: { [weak self] download, response, suggestedFilename in
                 guard let self,
                       let responseURL = response.url,
-                      origin.exactlyMatches(responseURL) else { return nil }
+                      PhoenixWebViewPolicy.canDownload(responseURL, expectedOrigin: origin) else { return nil }
                 return self.reserveDestination(for: download, response: response, suggestedFilename: suggestedFilename)
             },
             onFinish: { [weak self] finishedDownload in

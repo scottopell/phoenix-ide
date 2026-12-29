@@ -43,6 +43,7 @@ export interface ConversationViewerHostProps {
   messageViewerOpen: boolean;
   messageSlot: MessageSlot | null;
   viewableMessages: Message[];
+  rootDir?: string | undefined;
   writableComposerMounted: boolean;
   onCloseFileViewer: () => void;
   onCloseDiff: () => void;
@@ -66,6 +67,7 @@ export function NarrowDesktopViewerHost(props: ConversationViewerHostProps) {
     messageViewerOpen,
     messageSlot,
     viewableMessages,
+    rootDir,
     onCloseFileViewer,
     onCloseDiff,
     onCloseBrowserView,
@@ -129,6 +131,7 @@ export function NarrowDesktopViewerHost(props: ConversationViewerHostProps) {
             messages={viewableMessages}
             onClose={onCloseMessageViewer}
             onSendNotes={onSendNotes}
+            rootDir={rootDir}
             inline
           />
         </Suspense>
@@ -156,6 +159,7 @@ export function ConversationViewerOverlays(props: ConversationViewerHostProps) {
     messageViewerOpen,
     messageSlot,
     viewableMessages,
+    rootDir,
     writableComposerMounted,
     onCloseFileViewer,
     onCloseDiff,
@@ -235,6 +239,7 @@ export function ConversationViewerOverlays(props: ConversationViewerHostProps) {
             presentation={messageSlot.presentation}
             canTogglePresentation={isWideDesktop}
             onPresentationChange={onPresentationChange}
+            rootDir={rootDir}
           />
         </Suspense>
       )}
@@ -316,6 +321,7 @@ export function ConversationViewerSplitPane(props: ConversationViewerSplitPanePr
     messageViewerOpen,
     messageSlot,
     viewableMessages,
+    rootDir,
     writableComposerMounted,
     onCloseFileViewer,
     onCloseDiff,
@@ -389,6 +395,7 @@ export function ConversationViewerSplitPane(props: ConversationViewerSplitPanePr
               presentation={messageSlot.presentation}
               canTogglePresentation
               onPresentationChange={onPresentationChange}
+              rootDir={rootDir}
               inline
             />
           ) : null}

@@ -135,6 +135,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [311](311_desktop-annotations-sit-in-the-conversation-margin.md) | Desktop annotations sit in the conversation margin | Accepted; partially supersedes 255, 304 and 305 | REQ-PF-019, REQ-CONV-014, REQ-CONV-023 |
 | [310](310_bash-and-mcp-children-get-an-explicit-environment.md) | Bash and stdio MCP children get an explicit environment, with a named Coordinator credential grant | Proposed | REQ-BASH-019, REQ-MCP-021 |
 | [309](309_ios-feedback-starts-from-durable-transcript-annotations.md) | iOS feedback starts from durable transcript annotations | Accepted | REQ-IOS-010, REQ-IOS-011, REQ-IOS-024–026 |
+| [406](406_ios-tap-only-read-only-document-sheet-and-web-route-handoff.md) | iOS tap-only read-only document sheet and explicit web-route handoff | Accepted; extends ADR-309 | REQ-IOS-010 |
 | [339](339_native-markdown-shows-unreferenced-footnotes.md) | Native Markdown shows footnotes that nothing refers to | Accepted; amends ADR-312 | REQ-IOS-010, REQ-IOS-025 |
 | [341](341_startup-reconcile-compares-pages.md) | The startup reconcile compares pages | Proposed | REQ-RET-003 |
 | [312](312_native-markdown-is-parsed-in-rust.md) | Native conversation Markdown is parsed in Rust | Accepted; amended by 339 | REQ-IOS-010, REQ-IOS-025 |

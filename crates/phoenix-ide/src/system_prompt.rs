@@ -150,6 +150,8 @@ pub(crate) fn build_coordinator_system_prompt_with_catalog(
     }
     prompt.push_str("\n\n");
     prompt.push_str(llm_language::mermaid_rendering_hint(language));
+    prompt.push_str("\n\n");
+    prompt.push_str(llm_language::link_formatting_hint(language));
     prompt
 }
 
@@ -165,6 +167,8 @@ pub(crate) fn build_coordinator_research_prompt(
         prompt.push_str("\n\n");
         prompt.push_str(llm_language::response_style_guidance(language));
     }
+    prompt.push_str("\n\n");
+    prompt.push_str(llm_language::link_formatting_hint(language));
     if let Some(persona) = persona {
         prompt.push_str("\n\nWorker instructions:\n");
         prompt.push_str(persona);
@@ -384,6 +388,8 @@ fn build_system_prompt_with_snapshot(
     };
     prompt.push_str("\n\n");
     prompt.push_str(llm_language::mermaid_rendering_hint(language));
+    prompt.push_str("\n\n");
+    prompt.push_str(llm_language::link_formatting_hint(language));
 
     // Add guidance from discovered files
     if !guidance_files.is_empty() {
@@ -801,6 +807,17 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_and_research_prompts_include_link_formatting_guidance() {
+        for language in LlmLanguage::ALL {
+            let expected = llm_language::link_formatting_hint(*language);
+            let coordinator = build_coordinator_system_prompt_with_catalog(*language, None);
+            let research = build_coordinator_research_prompt(*language, None);
+            assert!(coordinator.contains(expected), "{language:?}: coordinator");
+            assert!(research.contains(expected), "{language:?}: research");
+        }
+    }
+
+    #[test]
     fn coordinator_prompt_references_skill_only_when_catalog_is_authenticated() {
         let without_skill =
             build_coordinator_system_prompt_with_catalog(LlmLanguage::default(), None);
@@ -914,6 +931,9 @@ mod tests {
 
         assert!(prompt.contains("helpful AI assistant"));
         assert!(prompt.contains(llm_language::mermaid_rendering_hint(
+            crate::llm_language::LlmLanguage::default()
+        )));
+        assert!(prompt.contains(llm_language::link_formatting_hint(
             crate::llm_language::LlmLanguage::default()
         )));
         assert!(!prompt.contains("<project_guidance>"));

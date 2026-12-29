@@ -77,9 +77,14 @@ describe('ConversationMarkdownAnchor', () => {
     '@transcript:aceb02b4-0735-491e-bd5c-854e844f1591#message-ee6445ef-fc3e-451b-989a-1fa18225aaa2#extra',
     'javascript:alert(1)',
     'data:text/html,unsafe',
-  ])('keeps unsafe or malformed transcript href sanitized: %s', (href) => {
+    'file:///Users/example/.phoenix-ide/coordinator/evidence/example/design.md',
+    'phoenix://conversation/58cff20d-81c3-4655-b9d8-61fe615bda28',
+  ])('renders unsafe or malformed href as non-navigable unsupported text: %s', (href) => {
     render(<MemoryRouter><MarkdownRenderer mode="conversation" components={createConversationMarkdownComponents()} urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}>{`[unsafe](${href})`}</MarkdownRenderer></MemoryRouter>);
-    expect(screen.getByText('unsafe', { selector: 'a' })).toHaveAttribute('href', '');
+    expect(screen.queryByRole('link', { name: 'unsafe' })).not.toBeInTheDocument();
+    const unsupported = screen.getByText('unsafe');
+    expect(unsupported.tagName).toBe('SPAN');
+    expect(unsupported).toHaveAttribute('data-unsupported-link', 'true');
   });
 
   it.each([
@@ -157,7 +162,8 @@ describe('ConversationMarkdownAnchor', () => {
     render(<MemoryRouter><MarkdownRenderer mode="conversation" components={createConversationMarkdownComponents()} tree={{
       type: 'root', children: [{ type: 'paragraph', children: [{ type: 'link', url: `@transcript:${id}`, children: [{ type: 'text', value: 'bad' }] }] }],
     }} /></MemoryRouter>);
-    expect(screen.getByText('bad', { selector: 'a' })).toHaveAttribute('href', '');
+    expect(screen.queryByRole('link', { name: 'bad' })).not.toBeInTheDocument();
+    expect(screen.getByText('bad')).toHaveAttribute('data-unsupported-link', 'true');
   });
 
   it.each(['/c/source#message-id', 'https://example.com/source'])('adds inline affordance without replacing caller props for %s', (href) => {
@@ -226,20 +232,40 @@ describe('ConversationMarkdownAnchor', () => {
     'https://example.com/product-conversations/source?viewer=inspect#message-id',
     '//example.com/product-conversations/source',
     `//${window.location.host}/product-conversations/source`,
-    'product-conversations/source',
-    './product-conversations/source',
-    '../c/source',
-    '#message-id',
-    '?viewer=inspect',
     'mailto:user@example.com',
-    '/c',
-    '/chains',
-  ])('preserves browser-link behavior for non-app destination %s', (href) => {
+  ])('preserves external browser-link behavior for safe non-app destination %s', (href) => {
     renderAnchor(href);
     const link = screen.getByRole('link', { name: 'Citation' });
     expect(link).toHaveAttribute('href', href);
     expect(link).toHaveAttribute('target', '_blank');
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+
+  it('navigates same-conversation #message- anchors in-app without target="_blank"', () => {
+    renderAnchor('#message-id');
+    const link = screen.getByRole('link', { name: 'Citation' });
+    expect(link).toHaveAttribute('href', '/global/coordinator#message-id');
+    expect(link).not.toHaveAttribute('target');
+    fireEvent.click(link);
+    expect(screen.getByTestId('location').textContent).toBe('/global/coordinator#message-id');
+  });
+
+  it.each([
+    'product-conversations/source',
+    './product-conversations/source',
+    '../c/source',
+    '?viewer=inspect',
+    '/c',
+    '/chains',
+    '#unknown-heading',
+    '/api/files/read',
+    '/preview/tmp/example.png',
+    'file:///Users/example/.phoenix-ide/coordinator/evidence/example/design.md',
+  ])('renders unrecognized or unsupported destination as non-navigable text: %s', (href) => {
+    renderAnchor(href);
+    expect(screen.queryByRole('link', { name: 'Citation' })).not.toBeInTheDocument();
+    const unsupported = screen.getByText('Citation');
+    expect(unsupported).toHaveAttribute('data-unsupported-link', 'true');
   });
 
   it.each([
@@ -337,7 +363,8 @@ describe('ConversationMarkdownAnchor', () => {
     expect(screen.getAllByRole('link', { name: 'Citation' })).toHaveLength(1);
     expect(container.querySelectorAll('code')).toHaveLength(2);
     expect(container.querySelector('pre code')?.textContent).toContain('[Citation](/product-conversations/source)');
-    expect(screen.getByText('unsafe').closest('a')).toHaveAttribute('href', '');
+    expect(screen.getByText('unsafe').closest('a')).toBeNull();
+    expect(screen.getByText('unsafe')).toHaveAttribute('data-unsupported-link', 'true');
     fireEvent.click(screen.getByRole('link', { name: 'Citation' }));
     expect(screen.getByTestId('location').textContent).toBe('/product-conversations/source');
     expect(onFileClick).not.toHaveBeenCalled();
@@ -431,11 +458,11 @@ describe('ConversationMarkdownAnchor CSS affordance', () => {
     }
   });
 
-  it('keeps all rules scoped to inline links and excludes button semantics', () => {
+  it('keeps all rules scoped to inline links or unsupported-link spans and excludes button semantics', () => {
     const selectors = [...css.matchAll(/([^{}]+)\{[^{}]*\}/g)].flatMap((match) => (match[1] ?? '').trim().split(/,\s*/));
     expect(selectors.length).toBeGreaterThan(0);
     for (const selector of selectors) {
-      expect(selector).toMatch(/^a\.conversation-markdown-link\[href\]:not\(\[role='button'\]\)/);
+      expect(selector).toMatch(/^(?:a\.conversation-markdown-link\[href\]:not\(\[role='button'\]\)|span\.conversation-markdown-unsupported-link)/);
     }
   });
 

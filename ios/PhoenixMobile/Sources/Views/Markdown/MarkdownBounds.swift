@@ -166,6 +166,7 @@ struct MarkdownShowAllButton: View {
     @Environment(\.markdownNotes) private var notes
     @Environment(\.markdownMessageID) private var messageID
     @Environment(\.openURL) private var openURL
+    @Environment(\.sourceServerURL) private var serverURL
 
     var body: some View {
         Button("Show all") { isShown = true }
@@ -180,9 +181,12 @@ struct MarkdownShowAllButton: View {
                     SelectableTextBlock(text: text, role: role, sizing: .scrolls)
                         .environment(\.markdownJump, jump)
                         .environment(\.markdownJumpTargets, nil)
-                        // A link into Phoenix leaves this sheet for what it opens.
+                        // A link into Phoenix or a workspace file leaves this sheet for what it opens.
                         .environment(\.openURL, OpenURLAction { url in
-                            if ConversationLink(url: url) != nil { isShown = false }
+                            if ConversationLink(url: url, serverURL: URL(string: serverURL)) != nil
+                                || ConversationFileTarget(url: url) != nil {
+                                isShown = false
+                            }
                             openURL(url)
                             return .handled
                         })

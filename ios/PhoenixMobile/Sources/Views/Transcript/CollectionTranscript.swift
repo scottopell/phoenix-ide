@@ -17,6 +17,7 @@ struct CollectionTranscript: View {
     var outboxSession: ConversationSession?
     var streamStartSequence: Int64?
     var jump: MarkdownJump?
+    var onJumpFailed: (MarkdownJump) -> Void = { _ in }
     var earlier = EarlierContexts.none
     var loadEarlier: () -> Void = {}
     var older = OlderMessages.none
@@ -32,7 +33,8 @@ struct CollectionTranscript: View {
             messages: messages, toolIndex: toolIndex, streamingText: streamingText,
             streamingRequestId: streamingRequestId, outboxSession: outboxSession,
             queuedIds: outboxSession?.outbox.visibleEntries.map(\.localId) ?? [],
-            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier,
+            streamStartSequence: streamStartSequence, jump: jump, onJumpFailed: onJumpFailed,
+            earlier: earlier, loadEarlier: loadEarlier,
             older: older, loadOlder: loadOlder, follow: follow)
             .overlay(alignment: .bottom) {
                 if follow.offersNew {
@@ -67,6 +69,7 @@ private struct CollectionTranscriptRepresentable: UIViewControllerRepresentable 
     var queuedIds: [String]
     var streamStartSequence: Int64?
     var jump: MarkdownJump?
+    var onJumpFailed: (MarkdownJump) -> Void
     var earlier: EarlierContexts
     var loadEarlier: () -> Void
     var older: OlderMessages
@@ -87,7 +90,8 @@ private struct CollectionTranscriptRepresentable: UIViewControllerRepresentable 
             streamingRequestId: streamingRequestId,
             environment: TranscriptRowEnvironment(values: context.environment, model: model),
             compact: compactToolActivity, outboxSession: outboxSession, queuedIds: queuedIds,
-            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier,
+            streamStartSequence: streamStartSequence, jump: jump, onJumpFailed: onJumpFailed,
+            earlier: earlier, loadEarlier: loadEarlier,
             older: older, loadOlder: loadOlder)
     }
 }

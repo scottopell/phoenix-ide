@@ -1,66 +1,36 @@
+/* eslint-disable react-refresh/only-export-components */
 /**
  * Text linkification utility
- * 
+ *
  * Parses text to find URLs and file paths, rendering them as clickable elements.
- * File paths open in the prose reader when clicked.
+ * File paths open in the prose reader when clicked; same-origin Phoenix routes
+ * navigate in-app when rendered inside the router.
  */
 
 import React from 'react';
 import { FilePathLink } from './FilePathLink';
+import { BareUrlLink } from './BareUrlLink';
+import {
+  FILE_PATH_REGEX,
+  isConversationFilePath,
+  parseFilePathTarget,
+  type ParsedFilePathTarget,
+} from './filePathTarget';
+
+export { isConversationFilePath, parseFilePathTarget, type ParsedFilePathTarget };
 
 // Regex for matching URLs (http:// and https://)
 // Avoids matching trailing punctuation that's likely not part of the URL
 // eslint-disable-next-line no-useless-escape
 const URL_REGEX = /https?:\/\/[^\s<>"'`\]\)]+[^\s<>"'`\]\).,:;!?]/g;
 
-// File extension whitelist for relative/project paths (where we need the extension
-// to avoid false positives). Absolute paths starting with / don't need this.
-// Includes viewer-openable image extensions so an image path mentioned in a
-// conversation linkifies and opens in the image viewer — the same reach the
-// sidebar and quick-open have. Kept in sync with the server's image bucket in
-// `FileViewerKind::for_path`.
-const FILE_EXTENSIONS = 'md|markdown|rs|ts|tsx|js|jsx|py|go|json|yaml|yml|toml|txt|css|scss|html|htm|vue|svelte|sh|bash|sql|graphql|proto|xml|ini|env|conf|cfg|lock|c|h|cpp|hpp|java|kt|swift|rb|php|ex|exs|hs|ml|zig|scala|mod|sum|png|jpg|jpeg|gif|svg|webp|ico|bmp|tiff|tif';
-
-// Regex for matching file paths that look like real files
-// Two strategies:
-//   1. Absolute paths (/...): Match any multi-segment path. The leading / is strong
-//      enough signal — no extension required. Catches Dockerfile, Makefile, .gitignore,
-//      go.mod, directories, etc.
-//   2. Relative/project paths (./foo, src/foo): Require a recognized extension to
-//      avoid false positives on plain words containing slashes.
-// Note: Uses lookbehind for proper word boundary detection
-const FILE_PATH_PATTERN =
-  '(?:' +
-    // Absolute paths: /foo/bar (at least two segments, no extension required)
-    '(?:\\/[\\w.-]+(?:\\/[\\w.-]+)+)' +
-    '|' +
-    // Relative paths with extension: ./file.ext, ../dir/file.ext
-    '(?:\\.\\.\\/[\\w./-]+|\\.\\/[\\w./-]+)\\.(?:' + FILE_EXTENSIONS + ')' +
-    '|' +
-    // Project paths with extension: src/api/mod.rs
-    '(?:[\\w.-]+\\/[\\w./-]+)\\.(?:' + FILE_EXTENSIONS + ')' +
-  ')';
-
-const FILE_PATH_REGEX = new RegExp(
-  '(?:^|(?<=[\\s`"\'(\\[]))' + FILE_PATH_PATTERN + '(?=[\\s`"\'\\)\\],:;!?]|$)',
-  'g'
-);
-const WHOLE_FILE_PATH_REGEX = new RegExp(`^${FILE_PATH_PATTERN}$`);
-
-/**
- * Whether a complete string has one of the local-path shapes recognized in
- * conversation prose. This is syntax detection only; the server remains the
- * authority on whether the resolved file is viewer-openable.
- */
-export function isConversationFilePath(value: string): boolean {
-  return WHOLE_FILE_PATH_REGEX.test(value);
-}
-
 export interface LinkifySegment {
   type: 'text' | 'link' | 'file';
   content: string;
   href: string | undefined;
   filePath: string | undefined;
+  line?: number | undefined;
+  endLine?: number | undefined;
 }
 
 interface MatchInfo {
@@ -70,6 +40,8 @@ interface MatchInfo {
   content: string;
   href?: string;
   filePath?: string;
+  line?: number | undefined;
+  endLine?: number | undefined;
 }
 
 /**
@@ -96,16 +68,21 @@ export function parseLinks(text: string): LinkifySegment[] {
   while ((match = FILE_PATH_REGEX.exec(text)) !== null) {
     // Skip if this overlaps with a URL match
     const overlaps = matches.some(
-      (m) => match!.index < m.index + m.length && match!.index + match![0].length > m.index
+      (m) => match!.index < m.index + m.length && match!.index + match![0].length > m.index,
     );
     if (!overlaps) {
-      matches.push({
-        index: match.index,
-        length: match[0].length,
-        type: 'file',
-        content: match[0],
-        filePath: match[0],
-      });
+      const parsed = parseFilePathTarget(match[0]);
+      if (parsed) {
+        matches.push({
+          index: match.index,
+          length: match[0].length,
+          type: 'file',
+          content: match[0],
+          filePath: parsed.filePath,
+          line: parsed.line,
+          endLine: parsed.endLine,
+        });
+      }
     }
   }
 
@@ -141,6 +118,8 @@ export function parseLinks(text: string): LinkifySegment[] {
         content: m.content,
         href: undefined,
         filePath: m.filePath,
+        ...(m.line !== undefined ? { line: m.line } : {}),
+        ...(m.endLine !== undefined ? { endLine: m.endLine } : {}),
       });
     }
 
@@ -166,13 +145,13 @@ export interface FilePathCopyContext {
 
 /**
  * Convert text containing URLs and file paths into React elements.
- * URLs are rendered as <a> tags that open in new tabs.
- * File paths are rendered as clickable spans that trigger the onFileClick callback.
+ * Same-origin Phoenix URLs navigate in-app; external URLs open in new tabs;
+ * file paths render as clickable spans that trigger `onFileClick`.
  */
 export function linkifyText(
   text: string,
-  onFileClick?: (filePath: string) => void,
-  filePathCopyContext?: FilePathCopyContext
+  onFileClick?: (filePath: string, line?: number, endLine?: number) => void,
+  filePathCopyContext?: FilePathCopyContext,
 ): React.ReactNode {
   const segments = parseLinks(text);
 
@@ -186,24 +165,16 @@ export function linkifyText(
   }
 
   return segments.map((segment, index) => {
-    if (segment.type === 'link') {
-      return (
-        <a
-          key={index}
-          href={segment.href}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-link"
-        >
-          {segment.content}
-        </a>
-      );
+    if (segment.type === 'link' && segment.href) {
+      return <BareUrlLink key={index} href={segment.href} content={segment.content} />;
     }
     if (segment.type === 'file') {
       return (
         <FilePathLink
           key={index}
           filePath={segment.filePath!}
+          line={segment.line}
+          endLine={segment.endLine}
           onFileClick={onFileClick}
           filePathCopyContext={filePathCopyContext}
         >

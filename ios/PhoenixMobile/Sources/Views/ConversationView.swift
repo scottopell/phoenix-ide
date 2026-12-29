@@ -6,15 +6,20 @@ struct ConversationView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.conversationRoute) private var route
+    @Environment(\.openURL) private var parentOpenURL
     let session: ConversationSession
 
     @State private var readCursor = ReadCursor()
     @State private var showsNotes = false
+    @State private var openedDocument: DocumentSheetRequest?
     @State private var jump: MarkdownJump?
     @State private var pendingJump: MarkdownJump?
     @State private var citedMessageNotLoaded = false
     /// The windows a citation has loaded looking for its message, and the count before them.
     @State private var citationSearch: (pages: Int, startCount: Int)?
+    @State private var citationCheckedEarlier = false
+    @State private var citationEarlierFetchInFlight = false
+    @State private var citationEarlierTask: Task<Void, Never>?
     /// What the transcript's tables are drawn at, which decides how much of one is drawn.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.legibilityWeight) private var legibilityWeight
@@ -43,12 +48,16 @@ struct ConversationView: View {
     private func followingCitations(_ content: some View) -> some View {
         content
             .onChange(of: model.linkedMessage, initial: true) {
+                cancelCitationEarlierFetch()
                 citationSearch = nil
+                citationCheckedEarlier = false
                 showLinkedMessage()
             }
             .onChange(of: session.messages.count) { showLinkedMessage() }
             .onChange(of: session.showsLatest) { showLinkedMessage() }
             .onChange(of: session.olderMessages) { showLinkedMessage() }
+            .onChange(of: earlierSegments.count) { showLinkedMessage() }
+            .onChange(of: earlierStatus) { showLinkedMessage() }
             .alert("Cited message not loaded", isPresented: $citedMessageNotLoaded) {
                 Button("OK") {}
             } message: {
@@ -69,6 +78,42 @@ struct ConversationView: View {
                 jump: jumpToPassage, emphasized: $emphasized, close: { showsNotes = false })
                 .presentationDetents([.medium, .large])
         }
+        .sheet(item: $openedDocument) { documentRequest in
+            DocumentSheetView(request: documentRequest) { url in
+                parentOpenURL(url)
+            }
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            if let fileTarget = ConversationFileTarget(url: url) {
+                let confirmedRoot = session.showsLatest ? session.conversation?.activeFileRoot : nil
+                let unconfirmedReason: String?
+                if !session.showsLatest {
+                    unconfirmedReason = "Waiting for live server connection to confirm this conversation's active workspace root."
+                } else if confirmedRoot == nil {
+                    unconfirmedReason = "This conversation does not have an active server workspace root."
+                } else {
+                    unconfirmedReason = nil
+                }
+                openedDocument = DocumentSheetRequest(
+                    target: fileTarget,
+                    activeRoot: confirmedRoot,
+                    unconfirmedReason: unconfirmedReason
+                )
+                return .handled
+            }
+            if let link = ConversationLink(url: url, serverURL: URL(string: model.serverURLString)),
+               case .currentConversationMessage(let messageID) = link.destination {
+                let targetRoute = route ?? ConversationRoute(session.conversationId)
+                model.linkedMessage = LinkedMessage(
+                    route: targetRoute,
+                    messageID: messageID,
+                    toolCallID: link.toolCallID
+                )
+                return .handled
+            }
+            parentOpenURL(url)
+            return .handled
+        })
         .onChange(of: chipFocused) { _, focused in
             if !focused, !showsNotes { emphasized = [] }
         }
@@ -100,6 +145,7 @@ struct ConversationView: View {
             keyboardShown = false
         }
         .onDisappear {
+            cancelCitationEarlierFetch()
             readCursor.disappeared()
             session.closeView()
             Task { await session.draft.saveNow() }
@@ -166,11 +212,94 @@ struct ConversationView: View {
                 citationSearch = (pages: search.pages + 1, startCount: search.startCount)
             }
         case .earlierThanLoaded:
-            model.linkedMessage = nil
-            citationSearch = nil
-            citedMessageNotLoaded = true
+            switch LinkedMessage.earlierContextAction(
+                messageID: linked.messageID,
+                segments: earlierSegments,
+                canLoadEarlierHistory: productConversationId != nil,
+                canRevealEarlierRows: !session.olderMessages.available,
+                isLoadingEarlier: citationEarlierFetchInFlight || earlierStatus == .loading,
+                hasCheckedEarlierHistory: citationCheckedEarlier
+            ) {
+            case .revealAndJump(let needed, let segmentRowID):
+                if earlierLoaded < needed {
+                    earlierLoaded = needed
+                }
+                model.linkedMessage = nil
+                citationSearch = nil
+                citationCheckedEarlier = false
+                citationEarlierFetchInFlight = false
+                jump = MarkdownJump(
+                    messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0),
+                    toolCallID: linked.toolCallID, segmentRowID: segmentRowID)
+            case .loadEarlierHistory:
+                loadEarlierHistoryForCitation(linked)
+            case .wait:
+                break
+            case .notFound:
+                model.linkedMessage = nil
+                citationSearch = nil
+                citationCheckedEarlier = false
+                citationEarlierFetchInFlight = false
+                citedMessageNotLoaded = true
+            }
         case .wait:
             break
+        }
+    }
+
+    /// Cancels an in-flight citation-triggered continuation history fetch and resets
+    /// `earlierStatus` back to `.ready` if this citation fetch was the one holding `.loading`.
+    private func cancelCitationEarlierFetch() {
+        citationEarlierTask?.cancel()
+        citationEarlierTask = nil
+        if citationEarlierFetchInFlight {
+            citationEarlierFetchInFlight = false
+            if earlierStatus == .loading {
+                earlierStatus = .ready
+            }
+        }
+    }
+
+    /// Loads earlier continuation segments from Product History (cached first, then live
+    /// server if needed) before concluding that a cited `#message-` anchor is missing.
+    private func loadEarlierHistoryForCitation(_ linked: LinkedMessage) {
+        guard let productConversationId else {
+            citationCheckedEarlier = true
+            showLinkedMessage()
+            return
+        }
+        if earlierSegments.isEmpty,
+           let cached = model.shownCachedProductHistory(productConversationId: productConversationId),
+           let found = EarlierContexts.loaded(from: cached.snapshot.segments, currentRowId: session.conversationId) {
+            earlierSegments = found
+            earlierStatus = .ready
+            citationCheckedEarlier = true
+            showLinkedMessage()
+            return
+        }
+        citationEarlierTask?.cancel()
+        citationEarlierFetchInFlight = true
+        let hadKnownEarlier = earlier.exist
+        if hadKnownEarlier { earlierStatus = .loading }
+        citationEarlierTask = Task {
+            do {
+                let history = try await model.loadProductHistory(productConversationId: productConversationId)
+                guard !Task.isCancelled else { return }
+                if let found = EarlierContexts.loaded(from: history.snapshot.segments, currentRowId: session.conversationId) {
+                    earlierSegments = found
+                    earlierStatus = .ready
+                } else if hadKnownEarlier {
+                    earlierStatus = .unavailable
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if hadKnownEarlier { earlierStatus = .unavailable }
+            }
+            guard !Task.isCancelled, model.linkedMessage == linked else { return }
+            citationEarlierTask = nil
+            citationEarlierFetchInFlight = false
+            citationCheckedEarlier = true
+            showLinkedMessage()
         }
     }
 
@@ -245,6 +374,14 @@ struct ConversationView: View {
                     outboxSession: session,
                     streamStartSequence: session.streamStartSequence,
                     jump: jump,
+                    onJumpFailed: { failed in
+                        Task { @MainActor in
+                            if jump?.token == failed.token {
+                                jump = nil
+                                citedMessageNotLoaded = true
+                            }
+                        }
+                    },
                     earlier: earlier,
                     loadEarlier: loadEarlierContext,
                     older: session.olderMessages,
@@ -423,6 +560,7 @@ struct ConversationTranscriptView: View {
     /// A passage to bring into view: its message's row is brought in here, and the
     /// passage's text centres it.
     var jump: MarkdownJump?
+    var onJumpFailed: (MarkdownJump) -> Void = { _ in }
     /// The earlier contexts offered above the live one, and what loads the next.
     var earlier = EarlierContexts.none
     var loadEarlier: () -> Void = {}
@@ -463,7 +601,8 @@ struct ConversationTranscriptView: View {
         CollectionTranscript(
             messages: messages, toolIndex: toolIndex, streamingText: streamingText,
             streamingRequestId: streamingRequestId, outboxSession: outboxSession,
-            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier,
+            streamStartSequence: streamStartSequence, jump: jump, onJumpFailed: onJumpFailed,
+            earlier: earlier, loadEarlier: loadEarlier,
             older: older, loadOlder: loadOlder)
     }
 }

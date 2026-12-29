@@ -48,12 +48,15 @@ final class TranscriptJumpTests: XCTestCase {
     }
 
     private func update(
-        _ controller: TranscriptCollectionController, jump: MarkdownJump?, messages: [Message]? = nil, compact: Bool = false
+        _ controller: TranscriptCollectionController, jump: MarkdownJump?, messages: [Message]? = nil,
+        compact: Bool = false, earlier: EarlierContexts = .none, older: OlderMessages = .none,
+        onJumpFailed: @escaping (MarkdownJump) -> Void = { _ in }
     ) {
         let messages = messages ?? self.messages
         controller.update(
             messages: messages, toolIndex: ConversationSession.toolUseIndex(messages), streamingText: "", streamingRequestId: nil,
-            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), compact: compact, jump: jump)
+            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), compact: compact,
+            jump: jump, onJumpFailed: onJumpFailed, earlier: earlier, older: older)
     }
 
     private func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
@@ -261,5 +264,125 @@ final class TranscriptJumpTests: XCTestCase {
         defer { otherWindow.isHidden = true }
         XCTAssertFalse(other.jumpTargetsForTesting === targets, "each transcript has its own")
         XCTAssertNil(other.jumpTargetsForTesting.pendingForTesting)
+    }
+
+    /// A citation naming a message in an earlier continuation segment scrolls the revealed
+    /// `.earlierUnit` row on screen, centres its first line, and clears the pending jump target.
+    func testACitationIntoAnEarlierContinuationSegmentScrollsTheHistoricalRowOnScreenAndCentresItsFirstLine() throws {
+        // Place enough historical rows above `hist-0-target` so it sits well below the top inset
+        // and can actually centre at `scroll.bounds.midY` without clamping at `contentOffset.y == 0`.
+        let leadingFillers: [Message] = try (1...12).map { index in
+            try JSONDecoder().decode(Message.self, from: Data(
+                #"{"message_id":"hist-0-lead-\#(index)","sequence_id":\#(index),"message_type":"agent","content":[{"type":"text","text":"Earlier context filler \#(index), long enough to occupy multiple lines above the cited historical message."}]}"#.utf8
+            ))
+        }
+        let histOldest = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"hist-0-target","sequence_id":13,"message_type":"agent","content":[{"type":"text","text":"Historical target passage from the oldest continuation segment."}]}"#.utf8
+        ))
+        let histMid = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"hist-1-mid","sequence_id":1,"message_type":"agent","content":[{"type":"text","text":"Middle continuation segment note."}]}"#.utf8
+        ))
+        let seg0 = ProductConversationSegment(
+            segment_ordinal: 0, transcript_row_id: "seg-0", slug: nil, title: "First context",
+            messages: leadingFillers + [histOldest, Self.filler(1)], handoff: nil
+        )
+        let seg1 = ProductConversationSegment(
+            segment_ordinal: 1, transcript_row_id: "seg-1", slug: nil, title: "Second context",
+            messages: [histMid, Self.filler(2)], handoff: nil
+        )
+
+        let (controller, window) = try transcript()
+        defer { window.isHidden = true }
+        let scroll = try XCTUnwrap(controller.collectionView)
+
+        var failedJumps: [MarkdownJump] = []
+        let revealed = EarlierContexts(
+            segments: [seg0, seg1], exist: true, loaded: 2, status: .ready, currentRowId: "live"
+        )
+        update(
+            controller,
+            jump: MarkdownJump(
+                messageID: "hist-0-target", blockIndex: 0, range: NSRange(location: 0, length: 0),
+                segmentRowID: "seg-0"
+            ),
+            earlier: revealed,
+            onJumpFailed: { failedJumps.append($0) }
+        )
+        RunLoop.main.run(until: Date().addingTimeInterval(1.0))
+
+        XCTAssertTrue(failedJumps.isEmpty, "exact historical jump should succeed")
+        XCTAssertTrue(controller.rowsForTesting.contains(.earlierUnit("hist-0-target")))
+        let view = try XCTUnwrap(
+            all(scroll).compactMap { $0 as? MarkdownTextView }
+                .first { $0.text.contains("Historical target passage") },
+            "the historical row is drawn on screen"
+        )
+        XCTAssertTrue(scroll.bounds.intersects(view.convert(view.bounds, to: scroll)))
+        let off = offCentre(view.rect(of: NSRange(location: 0, length: 1)), in: view, scroll)
+        XCTAssertLessThan(abs(off), 2, "the historical first line is \(off) pt from the middle")
+        XCTAssertNil(controller.jumpTargetsForTesting.pendingForTesting, "the historical jump was taken")
+    }
+
+    /// A jump with an explicit `segmentRowID` never resolves to the wrong segment or a live row,
+    /// and reports failure without breaking scroll placement when the target segment is unrevealed
+    /// or hidden behind `.loadOlder`.
+    func testAnEarlierSegmentJumpRespectsExactSegmentIdentityAndReportsFailureWhenUnavailable() throws {
+        let histOldest = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"hist-0-target","sequence_id":1,"message_type":"agent","content":[{"type":"text","text":"Oldest segment text."}]}"#.utf8
+        ))
+        let histMid = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"hist-1-mid","sequence_id":1,"message_type":"agent","content":[{"type":"text","text":"Middle segment text."}]}"#.utf8
+        ))
+        let seg0 = ProductConversationSegment(
+            segment_ordinal: 0, transcript_row_id: "seg-0", slug: nil, title: nil,
+            messages: [histOldest], handoff: nil
+        )
+        let seg1 = ProductConversationSegment(
+            segment_ordinal: 1, transcript_row_id: "seg-1", slug: nil, title: nil,
+            messages: [histMid], handoff: nil
+        )
+
+        let (controller, window) = try transcript()
+        defer { window.isHidden = true }
+
+        // 1. Only seg-1 is revealed (`loaded: 1`), so a jump targeting `seg-0` fails cleanly.
+        var failed: [MarkdownJump] = []
+        let onlySecond = EarlierContexts(
+            segments: [seg0, seg1], exist: true, loaded: 1, status: .ready, currentRowId: "live"
+        )
+        let unrevealedJump = MarkdownJump(
+            messageID: "hist-0-target", blockIndex: 0, range: NSRange(location: 0, length: 0),
+            segmentRowID: "seg-0"
+        )
+        update(controller, jump: unrevealedJump, earlier: onlySecond, onJumpFailed: { failed.append($0) })
+        XCTAssertEqual(failed.map(\.token), [unrevealedJump.token])
+
+        // 2. Wrong segmentRowID for an actually shown message (`hist-1-mid` lives in `seg-1`, not `seg-0`) fails closed.
+        let wrongSegmentJump = MarkdownJump(
+            messageID: "hist-1-mid", blockIndex: 0, range: NSRange(location: 0, length: 0),
+            segmentRowID: "seg-0"
+        )
+        update(controller, jump: wrongSegmentJump, earlier: onlySecond, onJumpFailed: { failed.append($0) })
+        XCTAssertEqual(failed.map(\.token), [unrevealedJump.token, wrongSegmentJump.token])
+
+        // 3. Even when `loaded: 2`, if `older.available == true` hides earlierRows behind `.loadOlder`, fail closed.
+        let allRevealed = EarlierContexts(
+            segments: [seg0, seg1], exist: true, loaded: 2, status: .ready, currentRowId: "live"
+        )
+        let hiddenBehindOlderJump = MarkdownJump(
+            messageID: "hist-0-target", blockIndex: 0, range: NSRange(location: 0, length: 0),
+            segmentRowID: "seg-0"
+        )
+        update(
+            controller,
+            jump: hiddenBehindOlderJump,
+            earlier: allRevealed,
+            older: OlderMessages(available: true, status: .ready),
+            onJumpFailed: { failed.append($0) }
+        )
+        XCTAssertEqual(
+            failed.map(\.token),
+            [unrevealedJump.token, wrongSegmentJump.token, hiddenBehindOlderJump.token]
+        )
     }
 }
