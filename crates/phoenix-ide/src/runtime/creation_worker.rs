@@ -1175,7 +1175,7 @@ fn observe_contention_persistence_error(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn control_contention_heartbeats(
     manager: &RuntimeManager,
 ) -> tokio::sync::mpsc::UnboundedSender<()> {
