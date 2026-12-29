@@ -14,7 +14,7 @@ import {
 } from '../productCreationStore';
 import type { PendingCreationRequest } from '../productCreationStore';
 import { SUPPORTED_IMAGE_TYPES, processImageFiles } from '../utils/images';
-import { isWebSpeechSupported } from '../components/VoiceInput/VoiceRecorder';
+
 import { generateUUID } from '../utils/uuid';
 import { createAccessPlanOverride, findModel, resolvePlanRoute } from '../accessPlans';
 import { LAST_CWD_KEY, clearNewConversationDraft, readNewConversationDraft, writeNewConversationDraft } from '../newConversationDraft';
@@ -104,7 +104,12 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const selectedAccessPlanRef = useRef<string | null>(selectedAccessPlan);
   selectedAccessPlanRef.current = selectedAccessPlan;
   const [showAllModels, setShowAllModels] = useState(false);
-  const [draft, setDraft] = useState(readNewConversationDraft);
+  const [draft, writeDraft] = useState(readNewConversationDraft);
+  const draftRevision = useRef(0);
+  const setDraft = useCallback((next: string) => {
+    draftRevision.current += 1;
+    writeDraft(next);
+  }, []);
   const [images, setImages] = useState<ImageData[]>([]);
   const [files, setFiles] = useState<File[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -119,9 +124,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
   navigateRef.current = navigate;
   const [recentManagementRootSuggestions, setRecentManagementRootSuggestions] = useState<RecentManagementRootSuggestion[]>([]);
 
-  const voiceSupported = isWebSpeechSupported();
-  const [interimText, setInterimText] = useState('');
-  const draftBeforeVoiceRef = useRef<string>('');
   const selectedModelRef = useRef(selectedModel);
   const selectedEffortRef = useRef(selectedEffort);
   const selectModel = useCallback((model: string | null) => {
@@ -341,7 +343,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       controller.abort();
       if (timeout !== undefined) window.clearTimeout(timeout);
     };
-  }, [observedRequest, observationVersion, releaseCreation, submitCreationRequest]);
+  }, [observedRequest, observationVersion, releaseCreation, submitCreationRequest, setDraft]);
 
   const resumeCreationObservation = useCallback((requestId: string) => {
     if (!activeRequestRef.current || creationRequestId(activeRequestRef.current) !== requestId) return;
@@ -397,31 +399,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     setFiles(prev => prev.filter((_, idx) => idx !== index));
   };
 
-  const handleVoiceFinal = (text: string) => {
-    if (!text) return;
-    setInterimText('');
-    const baseDraft = draftBeforeVoiceRef.current || draft;
-    const newDraft = baseDraft.trim() ? baseDraft.trimEnd() + ' ' + text : text;
-    setDraft(newDraft);
-    draftBeforeVoiceRef.current = newDraft;
-  };
-
-  const handleVoiceInterim = (text: string) => {
-    if (!interimText && text) draftBeforeVoiceRef.current = draft;
-    setInterimText(text);
-  };
-
-  const updateDraft = (value: string) => {
-    setDraft(value);
-    if (interimText) {
-      setInterimText('');
-      draftBeforeVoiceRef.current = '';
-    }
-  };
-
-  const textareaValue = interimText
-    ? (draft.trim() ? draft.trimEnd() + ' ' + interimText : interimText)
-    : draft;
+  const updateDraft = setDraft;
 
   const handleSend = async () => {
     const trimmed = draft.trim();
@@ -534,7 +512,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       .catch((storageError: unknown) => {
         if (mountedRef.current) setError(`Unable to clear creation recovery state. ${storageError instanceof Error ? storageError.message : ''}`);
       });
-  }, [selectEffort, selectModel]);
+  }, [selectEffort, selectModel, setDraft]);
 
   return {
     homeDir,
@@ -561,6 +539,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
     showAllModels,
     setShowAllModels,
     draft,
+    requestId,
+    readDraftRevision: () => draftRevision.current,
     setDraft,
     images,
     files,
@@ -575,10 +555,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
     removeImage,
     addFiles,
     removeFile,
-    voiceSupported,
-    handleVoiceFinal,
-    handleVoiceInterim,
-    textareaValue,
     updateDraft,
     handleSend,
     startOverFromCreation,

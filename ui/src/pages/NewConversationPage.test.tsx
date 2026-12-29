@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { NewConversationPage } from './NewConversationPage';
+import { setTestViewportWidth } from '../testFixtures/viewport';
 import { recoveryDiscoveryDelay } from './recoveryPolling';
 import { ConversationProvider } from '../conversation';
 import type { ProductConversationCreationObservation } from '../api';
@@ -65,7 +66,9 @@ vi.mock('../productCreationStore', async () => ({
   ...creationStoreMock,
 }));
 
-vi.mock('../hooks/useMediaQuery', () => ({ useIsDesktop: () => false }));
+vi.mock('../hooks/useMediaQuery', async importOriginal => ({
+  ...await importOriginal<typeof import('../hooks/useMediaQuery')>(), useIsDesktop: () => false,
+}));
 vi.mock('../hooks', async () => {
   const actual = await vi.importActual('../hooks');
   return {
@@ -657,6 +660,80 @@ describe('NewConversationPage', () => {
     expect(screen.getAllByRole('button', { name: 'Discard' })).toHaveLength(2);
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Start over' })).not.toBeInTheDocument();
+  });
+
+  it.each([768, 769, 960, 1024, 1025])('uses the visible composer and selection at %i px', async width => {
+    const oldWidth = window.innerWidth;
+    setTestViewportWidth(width);
+    class StubSpeech {
+      onend: (() => void) | null = null;
+      onresult: ((event: { results: unknown[] }) => void) | null = null;
+      start() {}
+      abort() {}
+      stop() {
+        this.onresult?.({ results: [{ isFinal: true, 0: { transcript: 'blue' } }] });
+        this.onend?.();
+      }
+    }
+    vi.stubGlobal('SpeechRecognition', StubSpeech);
+    try {
+      renderPage();
+      await settleInitialPageWork();
+      const composer = within(document.querySelector<HTMLElement>(width <= 768 ? '.new-conv-bottom-input' : '.new-conv-card')!);
+      const field = composer.getByPlaceholderText('What would you like to work on?') as HTMLTextAreaElement;
+      fireEvent.change(field, { target: { value: 'red pencils' } });
+      field.setSelectionRange(0, 3);
+      for (const name of ['Dictate message', 'Browser speech (legacy)…', 'Start browser speech', 'Stop browser speech']) {
+        fireEvent.click(composer.getByRole('button', { name }));
+      }
+      expect(field).toHaveValue('blue pencils');
+      expect(composer.getByRole('button', { name: 'Undo dictation' })).toBeVisible();
+    } finally {
+      cleanup();
+      setTestViewportWidth(oldWidth);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(['replacement', 'edit-away-and-back'])('fences late speech on %s with identical cwd and text', async action => {
+    const instances: StubSpeech[] = [];
+    class StubSpeech {
+      onend: (() => void) | null = null;
+      onresult: ((event: { results: unknown[] }) => void) | null = null;
+      abort = vi.fn();
+      start() { instances.push(this); }
+      stop() {}
+    }
+    vi.stubGlobal('SpeechRecognition', StubSpeech);
+    try {
+      apiMock.listProductConversationCreations.mockResolvedValueOnce({ product_creations: [{
+        request_id: 'failed', status: 'failed', cwd: localStorage.getItem('phoenix-last-cwd')!, objective: 'same',
+        model: 'claude-3-5-sonnet', effort: 'high', updated_at: '2025-01-01T00:00:00Z',
+        last_error: 'synthetic', allowed_actions: ['start_over'],
+      }] });
+      renderPage();
+      await settleInitialPageWork();
+      const field = screen.getAllByPlaceholderText('What would you like to work on?')[0]!;
+      fireEvent.change(field, { target: { value: 'same' } });
+      fireEvent.click(screen.getAllByRole('button', { name: 'Dictate message' })[0]!);
+      fireEvent.click(screen.getByRole('button', { name: 'Browser speech (legacy)…' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Start browser speech' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Stop browser speech' }));
+      const speech = instances[0]!;
+      const late = speech.onend!;
+      const result = speech.onresult!;
+      if (action === 'replacement') {
+        fireEvent.click((await screen.findAllByRole('button', { name: 'Start over' }))[0]!);
+        await waitFor(() => expect(speech.abort).toHaveBeenCalledOnce());
+      } else {
+        fireEvent.change(field, { target: { value: 'changed' } });
+        fireEvent.change(field, { target: { value: 'same' } });
+      }
+      act(() => { result({ results: [{ isFinal: true, 0: { transcript: 'late' } }] }); late(); });
+      expect(field).toHaveValue('same');
+      expect(!!screen.queryByText('Insert here')).toBe(action === 'edit-away-and-back');
+      expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('start over prefills the composer from a recovery row', async () => {

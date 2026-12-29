@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { ImageAttachments } from '../components/ImageAttachments';
 import { ConversationSettings } from '../components/ConversationSettings';
 import { ProjectBlueprintQualification } from '../components/Projects/ProjectBlueprintQualification';
-import { VoiceRecorder } from '../components/VoiceInput/VoiceRecorder';
+import { useDictation } from '../components/VoiceInput/VoiceRecorder';
 import { PaneDivider } from '../components/PaneDivider';
 import { SUPPORTED_IMAGE_TYPES } from '../utils/images';
 import { ExpansionError, api, type LlmLanguageCatalogEntry, type ProductConversationCreationAllowedActionView, type ProductConversationCreationRecoveryRow } from '../api';
@@ -11,7 +11,7 @@ import { useCreateConversation } from '../hooks/useCreateConversation';
 import './NewConversationPage.css';
 import { recoveryDiscoveryDelay } from './recoveryPolling';
 import { useResizablePane } from '../hooks/useResizablePane';
-import { useIsDesktop } from '../hooks/useMediaQuery';
+import { useIsDesktop, useMediaQuery } from '../hooks/useMediaQuery';
 import { useInlineReferences } from '../hooks';
 
 // Lazy: xterm + addon are a non-trivial bundle slice. Deferred behind the
@@ -200,7 +200,20 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
     conv.updateDraft(next);
     ir.onValueChange(next);
   };
+  const llmReady = conv.models === null || conv.models.llm_configured;
+  const mobileRef = useRef<HTMLTextAreaElement>(null);
+  const isDesktop = useIsDesktop();
+  const mobileComposer = useMediaQuery('(max-width: 768px)');
+  const voice = useDictation({
+    enabled: llmReady && !conv.creating,
+    scope: JSON.stringify([conv.requestId, conv.cwd]),
+    revision: conv.readDraftRevision,
+    field: () => mobileComposer ? mobileRef.current : textareaRef.current,
+    value: conv.draft,
+    change: handleDraftChange,
+  });
   const handleSend = async () => {
+    if (voice.active) return;
     // The Send buttons are disabled while an expansion error is shown; gate the
     // keyboard (Enter) path too so a stale broken /skill reference can't be resubmitted
     // before it's corrected.
@@ -223,7 +236,6 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   // hide it on mobile but React effects (lazy import, WebSocket open,
   // xterm allocation) still run — pulling the singleton tmux/PTY into
   // existence even on devices where the user can't see or use it.
-  const isDesktop = useIsDesktop();
 
   // Global terminal split-pane. Persistence key is distinct from the
   // per-conversation terminal so the two heights don't fight. Default
@@ -396,11 +408,6 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
       ? `${recoveryStatusLabel(conv.creationObservation.status)}…`
       : 'Waiting for conversation publication…'
     : null;
-  // Until an LLM is configured, the only meaningful action is the sign-in
-  // CTA inside ConversationSettings. Hide the message composer + actions so
-  // the user isn't tempted to type into a draft that can't be sent.
-  const llmReady = conv.models === null || conv.models.llm_configured;
-
   const handleRecoveryAction = async (
     row: ProductConversationCreationRecoveryRow | Pick<ProductConversationCreationRecoveryRow, 'request_id'>,
     action: ProductConversationCreationAllowedActionView,
@@ -598,7 +605,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
                 className="new-conv-textarea"
                 placeholder={inputPlaceholder}
                 rows={3}
-                value={conv.textareaValue}
+                value={conv.draft}
                 onChange={(e) => handleDraftChange(e.target.value)}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
@@ -607,12 +614,12 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
                 disabled={conv.creating}
               />
 
-              {/* Actions row: send group */}
+              {!mobileComposer && voice.bar}
               <div className="new-conv-actions">
                 <div className="new-conv-send-group">
                   <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating}>+</button>
-                  {conv.voiceSupported && <VoiceRecorder onSpeech={conv.handleVoiceFinal} onInterim={conv.handleVoiceInterim} disabled={conv.creating} />}
-                  <button className="new-conv-send" onClick={handleSend} disabled={!conv.canSend || !!ir.expansionError}>Send</button>
+                  {voice.button}
+                  <button className="new-conv-send" onClick={handleSend} disabled={voice.active || !conv.canSend || !!ir.expansionError}>Send</button>
                 </div>
               </div>
             </>
@@ -750,10 +757,11 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             </div>
           )}
           <textarea
+            ref={mobileRef}
             className="new-conv-textarea-mobile"
             placeholder={inputPlaceholder}
             rows={2}
-            value={conv.textareaValue}
+            value={conv.draft}
             onChange={(e) => handleDraftChange(e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
@@ -761,12 +769,13 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             onFocus={(e) => { inlineRefTextarea.current = e.currentTarget; }}
             disabled={conv.creating}
           />
+          {mobileComposer && voice.bar}
           <div className="new-conv-input-row">
             <div className="new-conv-input-left">
               <button className="icon-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" disabled={conv.creating}>+</button>
-              {conv.voiceSupported && <VoiceRecorder onSpeech={conv.handleVoiceFinal} onInterim={conv.handleVoiceInterim} disabled={conv.creating} />}
+              {voice.button}
             </div>
-            <button className="new-conv-send" onClick={handleSend} disabled={!conv.canSend || !!ir.expansionError}>Send</button>
+            <button className="new-conv-send" onClick={handleSend} disabled={voice.active || !conv.canSend || !!ir.expansionError}>Send</button>
           </div>
         </div>
       )}

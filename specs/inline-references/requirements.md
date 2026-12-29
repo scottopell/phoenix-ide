@@ -138,7 +138,7 @@ WHEN the user explicitly restores a retained rejection
 THE SYSTEM SHALL require an empty, non-recording composer with no attachments or upload in progress
 AND SHALL recheck scope, lifetime, and revision before applying the rejected payload.
 
-This contract concerns expansion rejection only; it does not change transport-failure retry queues or conversation Close behavior. Recovery is in-memory within the originating draft lifetime, not a reload or restart persistence guarantee. Voice text recovery follows [REQ-VOICE-008](../voice-input/requirements.md#req-voice-008-voice-ownership-during-late-expansion-recovery).
+This contract concerns expansion rejection only; it does not change transport-failure retry queues or conversation Close behavior. Recovery is in-memory within the originating draft lifetime, not a reload or restart persistence guarantee. Voice text recovery follows [REQ-VOICE-008](../voice-input/requirements.md#req-voice-008-composer-ownership).
 
 ---
 
