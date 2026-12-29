@@ -1129,6 +1129,8 @@ fn assert_desktop_browser_isolated() -> DesktopBrowserIsolation {
             "fixture must start without inherited sockets"
         );
     }
+    // This checks the child's literal environment, not Phoenix's home fallback.
+    // ast-grep-ignore: no-direct-home-reads
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
     assert_eq!(home, std::env::current_dir().unwrap());
     assert_eq!(
@@ -1204,16 +1206,16 @@ async fn qualify_browser_children() {
     #[cfg(not(target_os = "linux"))]
     let scenarios = ["public-client"];
     for scenario in scenarios {
-        let root = if cfg!(target_os = "macos") || scenario == "public-client" {
-            std::env::temp_dir().canonicalize().unwrap()
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let temp = if cfg!(target_os = "macos") || scenario == "public-client" {
+            builder.tempdir()
         } else {
-            workspace().canonicalize().unwrap()
-        };
-        let temp = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(root)
-            .unwrap();
-        let home = temp.path();
+            builder.tempdir_in(workspace().canonicalize().unwrap())
+        }
+        .unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let home = home.as_path();
         let mut child = if scenario == GMAIL_SCENARIO {
             desktop_browser_child(test, home)
         } else {

@@ -80,13 +80,11 @@ pub const GMAIL_DESKTOP_MANAGEMENT_SCOPES: [&str; 4] = [
 
 #[must_use]
 pub fn exact_gmail_desktop_scopes<'a>(
-    scopes: impl Iterator<Item = &'a str> + Clone,
+    scopes: impl Iterator<Item = &'a str>,
     expected: &[&str],
 ) -> bool {
-    scopes.clone().count() == expected.len()
-        && expected
-            .iter()
-            .all(|scope| scopes.clone().any(|actual| actual == *scope))
+    let actual: Vec<_> = scopes.take(expected.len().saturating_add(1)).collect();
+    actual.len() == expected.len() && expected.iter().all(|scope| actual.contains(scope))
 }
 
 /// The only cross-scope Desktop replacement. Its target is distinct from a

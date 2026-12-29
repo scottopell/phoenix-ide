@@ -999,7 +999,7 @@ impl ReadyReauthorization {
         }
     }
 
-    fn management_upgrade(&self) -> Option<GmailDesktopManagementUpgrade> {
+    pub(super) fn management_upgrade(&self) -> Option<GmailDesktopManagementUpgrade> {
         match &self.mode {
             ReadyReauthorizationMode::GmailDesktopManagement { upgrade, .. } => Some(*upgrade),
             ReadyReauthorizationMode::Legacy
