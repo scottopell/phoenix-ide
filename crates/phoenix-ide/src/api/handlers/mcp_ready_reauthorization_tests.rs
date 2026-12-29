@@ -1842,8 +1842,9 @@ async fn bound_identity_scope_journey(home: &Path) {
     let refused = async || {
         let response = settings(&app, &cookie, "POST", START).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         assert_eq!(
-            json_body(response).await,
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"error":"no_supported_legacy_request"})
         );
         assert!(saved_grant(&db).await == before);
