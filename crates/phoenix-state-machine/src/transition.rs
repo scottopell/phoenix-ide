@@ -11607,6 +11607,7 @@ mod tests {
             QuestionAnnotation {
                 preview: None,
                 notes: Some("after CI\nkeep dates".into()),
+                ..Default::default()
             },
         )]);
         let product = ProductConversationId::parse("source-product").unwrap();

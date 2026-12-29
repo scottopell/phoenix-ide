@@ -299,19 +299,48 @@ enum QuestionAnswers {
     }
 
     /// What to send with the answers, by question text, as the web's question panel
-    /// sends it: the note, trimmed, and for a single-select question the chosen option's
-    /// preview. A question with neither is left out.
+    /// sends it: selected preset labels, trimmed Other custom text, trimmed note, and
+    /// for a single-select preset the chosen option's preview. An unanswered question
+    /// with no note is left out.
     static func annotations(
-        questions: [UserQuestion], selections: [String: Set<String>], notes: [String: String]
+        questions: [UserQuestion],
+        selections: [String: Set<String>],
+        otherTexts: [String: String] = [:],
+        notes: [String: String]
     ) -> [String: QuestionAnnotation] {
         var result: [String: QuestionAnnotation] = [:]
         for question in questions {
             let note = (notes[question.question] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let chosen = selections[question.question] ?? []
-            let preview = question.multiSelect
-                ? nil : question.options.first { chosen.contains($0.label) }?.preview
-            let annotation = QuestionAnnotation(notes: note.isEmpty ? nil : note, preview: preview)
-            if annotation.notes != nil || annotation.preview != nil { result[question.question] = annotation }
+            let other = (otherTexts[question.question] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let selectedLabels: [String]
+            let customAnswer: String?
+            let preview: String?
+            if question.multiSelect {
+                selectedLabels = question.options.map(\.label).filter(chosen.contains)
+                customAnswer = other.isEmpty ? nil : other
+                preview = nil
+            } else if let label = question.options.map(\.label).first(where: chosen.contains) {
+                selectedLabels = [label]
+                customAnswer = nil
+                preview = question.options.first { $0.label == label }?.preview
+            } else {
+                selectedLabels = []
+                customAnswer = other.isEmpty ? nil : other
+                preview = nil
+            }
+            let hasAnswer = !selectedLabels.isEmpty || customAnswer != nil
+            let annotation = QuestionAnnotation(
+                notes: note.isEmpty ? nil : note,
+                preview: preview,
+                selectedOptions: hasAnswer ? selectedLabels : nil,
+                customAnswer: customAnswer
+            )
+            if annotation.notes != nil || annotation.preview != nil
+                || annotation.selectedOptions != nil || annotation.customAnswer != nil
+            {
+                result[question.question] = annotation
+            }
         }
         return result
     }
@@ -321,11 +350,15 @@ enum QuestionAnswers {
 struct QuestionAnnotation: Equatable, Hashable {
     var notes: String?
     var preview: String?
+    var selectedOptions: [String]?
+    var customAnswer: String?
 
-    var wire: [String: String] {
-        var result: [String: String] = [:]
+    var wire: [String: Any] {
+        var result: [String: Any] = [:]
         if let notes { result["notes"] = notes }
         if let preview { result["preview"] = preview }
+        if let selectedOptions { result["selected_options"] = selectedOptions }
+        if let customAnswer { result["custom_answer"] = customAnswer }
         return result
     }
 }

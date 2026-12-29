@@ -47,12 +47,16 @@ pub struct QuestionOption {
     pub preview: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnnotation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_answer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,7 +163,7 @@ grant_type=authorization_code
 Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.
 ```
 
-Custom ("Other") answers render as `User-written answer: "..."` (or `Coordinator-written answer: "..."` when answered by the Coordinator via `answer_conversation_question`). Multi-select answers split matched preset labels (`User selected presets: ...`) from any trailing custom text (`User-written answer: ...`). When no preset option was selected, the preset provenance note is omitted.
+Custom ("Other") answers render as `User-written answer: "..."` (or `Coordinator-written answer: "..."` when answered by the Coordinator via `answer_conversation_question`). Web and iOS clients populate `selected_options` and `custom_answer` on each question's `QuestionAnnotation` so provenance is preserved directly even when Other text starts with or equals a preset label. For legacy/raw API callers that omit those fields, exact option matches and complete multi-select preset lists render as presets, while any answer with unmatched custom text renders unmodified as a written answer rather than inventing a partial preset split. When no preset option was selected, the preset provenance note is omitted.
 
 ## Tool Implementation (REQ-AUQ-001, REQ-AUQ-008)
 

@@ -305,9 +305,120 @@ describe('QuestionPanel request identity', () => {
       'conversation',
       'request-q1',
       { 'Q1?': 'First' },
-      undefined,
+      { 'Q1?': { selected_options: ['First'] } },
     ));
     await waitFor(() => expect(onAnswered).toHaveBeenCalledOnce());
+  });
+
+  it('sends explicit selected_options and custom_answer provenance for Other-only and combined multi-select answers', async () => {
+    const respond = vi.spyOn(api, 'respondToQuestion').mockResolvedValue({ success: true });
+    const multiQuestion: UserQuestion = {
+      header: 'Access',
+      question: 'Which actions?',
+      options: [
+        { label: 'Delete files', description: 'Remove files' },
+        { label: 'Read files', description: 'Inspect files' },
+      ],
+      multiSelect: true,
+    };
+
+    // Case 1: Other-only answer starting with a preset label + comma.
+    const first = render(
+      <QuestionPanel
+        questions={[multiQuestion]}
+        actions={blockingQuestionActions('conversation', 'request-other-only')}
+        showToast={() => {}}
+        onAnswered={() => {}}
+        onDismissed={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText('Toggle Other answer'));
+    fireEvent.change(screen.getByLabelText('Write a custom answer'), {
+      target: { value: 'Delete files, but only scratch files' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+
+    await waitFor(() => expect(respond).toHaveBeenCalledWith(
+      'conversation',
+      'request-other-only',
+      { 'Which actions?': 'Delete files, but only scratch files' },
+      {
+        'Which actions?': {
+          selected_options: [],
+          custom_answer: 'Delete files, but only scratch files',
+        },
+      },
+    ));
+    first.unmount();
+
+    // Case 2: Preset selected + Other typed on multi-select.
+    respond.mockClear();
+    const second = render(
+      <QuestionPanel
+        questions={[multiQuestion]}
+        actions={blockingQuestionActions('conversation', 'request-combined')}
+        showToast={() => {}}
+        onAnswered={() => {}}
+        onDismissed={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('Select Delete files'));
+    fireEvent.click(screen.getByLabelText('Toggle Other answer'));
+    fireEvent.change(screen.getByLabelText('Write a custom answer'), {
+      target: { value: 'only scratch files' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+
+    await waitFor(() => expect(respond).toHaveBeenCalledWith(
+      'conversation',
+      'request-combined',
+      { 'Which actions?': 'Delete files, only scratch files' },
+      {
+        'Which actions?': {
+          selected_options: ['Delete files'],
+          custom_answer: 'only scratch files',
+        },
+      },
+    ));
+    second.unmount();
+
+    // Case 3: Single-select Other typing the exact preset label (preview mode omits preset preview).
+    respond.mockClear();
+    const singleQuestion: UserQuestion = {
+      header: 'Action',
+      question: 'Which action?',
+      options: [
+        { label: 'Delete files', description: 'Remove files', preview: 'rm -rf /tmp/scratch' },
+        { label: 'Keep files', description: 'Leave files' },
+      ],
+      multiSelect: false,
+    };
+    render(
+      <QuestionPanel
+        questions={[singleQuestion]}
+        actions={blockingQuestionActions('conversation', 'request-single-other')}
+        showToast={() => {}}
+        onAnswered={() => {}}
+        onDismissed={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('Select Other'));
+    fireEvent.change(screen.getByLabelText('Describe your preferred approach'), {
+      target: { value: 'Delete files' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+
+    await waitFor(() => expect(respond).toHaveBeenCalledWith(
+      'conversation',
+      'request-single-other',
+      { 'Which action?': 'Delete files' },
+      {
+        'Which action?': {
+          selected_options: [],
+          custom_answer: 'Delete files',
+        },
+      },
+    ));
   });
 
   it('does not let a completed Q1 request close authoritative Q2', async () => {

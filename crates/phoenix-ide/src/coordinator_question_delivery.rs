@@ -89,6 +89,7 @@ mod tests {
             QuestionAnnotation {
                 preview: None,
                 notes: Some("after CI".into()),
+                ..Default::default()
             },
         )]);
         assert_eq!(

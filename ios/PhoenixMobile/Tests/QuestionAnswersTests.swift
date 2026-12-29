@@ -123,8 +123,62 @@ final class QuestionAnswersTests: XCTestCase {
             selections: ["Layout?": ["Grid"], "Plain?": ["List"], "Many?": ["Grid"]],
             notes: ["Plain?": "keep it short"])
         XCTAssertEqual(annotations, [
-            "Layout?": QuestionAnnotation(preview: "[ ][ ]"),
-            "Plain?": QuestionAnnotation(notes: "keep it short"),
+            "Layout?": QuestionAnnotation(preview: "[ ][ ]", selectedOptions: ["Grid"]),
+            "Plain?": QuestionAnnotation(notes: "keep it short", selectedOptions: ["List"]),
+            "Many?": QuestionAnnotation(selectedOptions: ["Grid"]),
+        ])
+    }
+
+    func testAnnotationsCarryExplicitSelectedOptionsAndCustomAnswerProvenance() {
+        let deleteOptions = [
+            UserQuestion.Option(label: "Delete files", description: ""),
+            UserQuestion.Option(label: "Keep files", description: ""),
+        ]
+        let multiActions = UserQuestion(
+            question: "Which actions?", header: "Access", options: deleteOptions, multiSelect: true)
+        let singleAction = UserQuestion(
+            question: "Which action?", header: "Action",
+            options: [
+                UserQuestion.Option(label: "Delete files", description: "", preview: "rm -rf /tmp/scratch"),
+                UserQuestion.Option(label: "Keep files", description: "", preview: nil),
+            ],
+            multiSelect: false)
+
+        // Other-only starting with a preset label + comma records selectedOptions: [] and full customAnswer.
+        let otherOnly = QuestionAnswers.annotations(
+            questions: [multiActions],
+            selections: [:],
+            otherTexts: ["Which actions?": "Delete files, but only scratch files"],
+            notes: [:])
+        XCTAssertEqual(otherOnly, [
+            "Which actions?": QuestionAnnotation(
+                selectedOptions: [],
+                customAnswer: "Delete files, but only scratch files"),
+        ])
+
+        // Multi-select preset + custom Other records both separately.
+        let combined = QuestionAnswers.annotations(
+            questions: [multiActions],
+            selections: ["Which actions?": ["Delete files"]],
+            otherTexts: ["Which actions?": "only scratch files"],
+            notes: [:])
+        XCTAssertEqual(combined, [
+            "Which actions?": QuestionAnnotation(
+                selectedOptions: ["Delete files"],
+                customAnswer: "only scratch files"),
+        ])
+
+        // Single-select Other typing exact preset text records selectedOptions: [] with no preview.
+        let exactLabelOther = QuestionAnswers.annotations(
+            questions: [singleAction],
+            selections: [:],
+            otherTexts: ["Which action?": "Delete files"],
+            notes: [:])
+        XCTAssertEqual(exactLabelOther, [
+            "Which action?": QuestionAnnotation(
+                preview: nil,
+                selectedOptions: [],
+                customAnswer: "Delete files"),
         ])
     }
 
