@@ -22,6 +22,58 @@ pub struct ExtensionRuntime {
     manager: Arc<McpClientManager>,
     named: crate::named_coordinators::NamedCoordinators,
     native: Option<Arc<McpClientManager>>,
+    experimental_memory: Option<TrialConfig>,
+}
+
+const TRIAL_FILE: &str = "named-observations.toml";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TrialConfig {
+    version: u32,
+    product_id: ProductConversationId,
+    archive_namespace: String,
+    pub(crate) tool: String,
+}
+
+impl TrialConfig {
+    pub(crate) fn load(authenticated: bool) -> Result<Option<Self>, String> {
+        if !authenticated {
+            return Ok(None);
+        }
+        let trust = super::PathTrust::production();
+        let root = std::path::Path::new(super::SYSTEM_ROOT);
+        match trust
+            .resolve_dir(root)
+            .and_then(|root| trust.read_file(&root, TRIAL_FILE, 8192))
+        {
+            Ok(body) => Self::parse(&body).map(Some),
+            Err(super::TrustError::Missing) => Ok(None),
+            Err(_) => Err("untrusted named-observations.toml".into()),
+        }
+    }
+
+    pub(super) fn parse(body: &str) -> Result<Self, String> {
+        let config: Self = toml::from_str(body).map_err(|_| "invalid named-observations.toml")?;
+        let valid_id = |id: &str| {
+            !id.is_empty()
+                && id.len() <= 256
+                && !id
+                    .chars()
+                    .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+        };
+        if config.version != 1
+            || !valid_id(&config.archive_namespace)
+            || config.tool.len() > 256
+            || !config
+                .tool
+                .split_once("__")
+                .is_some_and(|(server, tool)| valid_id(server) && valid_tool_name(tool))
+        {
+            return Err("invalid named-observations.toml fields".into());
+        }
+        Ok(config)
+    }
 }
 
 impl ExtensionRuntime {
@@ -34,6 +86,7 @@ impl ExtensionRuntime {
             manager: Arc::new(McpClientManager::new()),
             named,
             native: None,
+            experimental_memory: None,
         }
     }
 
@@ -65,6 +118,59 @@ impl ExtensionRuntime {
         named: crate::named_coordinators::NamedCoordinators,
     ) -> Arc<Self> {
         Arc::new(Self::from_snapshot(ExtensionSnapshot::empty(), named))
+    }
+
+    pub(crate) async fn configure_observations(
+        self: &mut Arc<Self>,
+        db: &phoenix_db::Database,
+        authenticated: bool,
+    ) -> Result<(), String> {
+        let Some(config) = TrialConfig::load(authenticated)? else {
+            return Ok(());
+        };
+        if !self
+            .named
+            .bound_products(db)
+            .await
+            .map_err(|_| "cannot resolve trial identity")?
+            .contains(&config.product_id)
+        {
+            return Err("memory trial requires an enabled named product".into());
+        }
+        let (server, tool) = config
+            .tool
+            .split_once("__")
+            .ok_or("invalid memory witness tool name")?;
+        let policy = self
+            .snapshot
+            .policy_for(&config.product_id)
+            .ok_or("memory trial has no extension policy")?;
+        if !policy.admits_mcp(server, tool) || policy.native_oauth_server(server).is_some() {
+            return Err(
+                "memory trial witness must be separately granted as a Coordinator extension tool"
+                    .into(),
+            );
+        }
+        db.named_observation_initialize(
+            &config.product_id,
+            &config.archive_namespace,
+            &config.tool,
+        )
+        .await
+        .map_err(|_| "cannot initialize this memory trial product")?;
+        Arc::get_mut(self)
+            .expect("startup extension runtime is private")
+            .experimental_memory = Some(config);
+        Ok(())
+    }
+
+    pub(crate) fn experimental_memory(
+        &self,
+        product: &ProductConversationId,
+    ) -> Option<&TrialConfig> {
+        self.experimental_memory
+            .as_ref()
+            .filter(|config| config.product_id == *product)
     }
 
     pub(crate) fn named_instructions(&self, name: &str) -> Option<Arc<str>> {
@@ -343,6 +449,38 @@ impl CoordinatorExtensions {
             });
         }
         definitions
+    }
+
+    pub(crate) async fn read_experimental_witness(
+        &self,
+        full_name: &str,
+        arguments: Value,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Option<String> {
+        let (server, tool) = full_name.split_once("__")?;
+        if !valid_tool_name(tool) || self.policy.native_oauth_server(server).is_some() {
+            return None;
+        }
+        let binding = self.manager.bind_connection(server).await.ok()?;
+        if !self.admitted(server, tool).await {
+            return None;
+        }
+        let (_, definition) = self
+            .manager
+            .tool_definitions()
+            .await
+            .into_iter()
+            .find(|(name, definition)| name == server && definition.name == tool)?;
+        self.manager
+            .call_tool_once_bound_strict_text_cancellable(
+                &binding,
+                tool,
+                arguments,
+                definition.input_schema,
+                cancel,
+            )
+            .await
+            .ok()
     }
 
     /// Resolve `full_name` for dispatch under the same admission as

@@ -144,7 +144,7 @@ server or change the extension pool's source or credential contract.
 ### REQ-CEXT-008: Absent Configuration Changes Nothing
 
 WHEN no policy activates anything for Ember
-THE SYSTEM SHALL leave Ember's baseline tool list and system prompt unchanged. Ordinary conversations and sub-agents SHALL NOT inherit any Coordinator extension. A named Coordinator without an admitted extension SHALL have no tools.
+THE SYSTEM SHALL leave Ember's baseline tool list and system prompt unchanged. Ordinary conversations and sub-agents SHALL NOT inherit any Coordinator extension. A named Coordinator without an admitted extension SHALL have no extension tools.
 
 
 ### REQ-CEXT-009: Explicit Tool Allowlist for Named Coordinators
@@ -156,6 +156,8 @@ For native-user OAuth references, the allowlist SHALL come from the exact pin un
 
 WHEN preparing the isolated pool of extension-defined MCP connections
 THE SYSTEM SHALL connect only servers granted to a provisioned enabled Coordinator by its effective policy. A named Coordinator's grant requires its nonempty tool allowlist even at connection setup. Invalid or disabled named grants SHALL NOT prevent a connection independently authorized for Ember.
+
+A named Coordinator's explicitly enabled observation tools may invoke only its separately allowlisted extension archive reader under [REQ-NOBS-003](../named-observations/requirements.md). This does not add a reader grant or change how ordinary MCP tool results are projected.
 
 WHEN preparing a named Coordinator model request
 THE SYSTEM SHALL advertise only currently admitted tool definitions. It SHALL NOT advertise a retained definition for a revoked tool or add provider-side tool search.

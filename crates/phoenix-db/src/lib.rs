@@ -32,6 +32,7 @@ pub mod ember_liveness;
 pub mod ember_topics;
 mod federation_conversation_authority;
 pub mod named_coordinators;
+pub mod named_observations;
 pub use federation_conversation_authority::FederationConversationAuthority;
 mod federation_enrollment;
 pub use federation_enrollment::FederationSendAuthority;

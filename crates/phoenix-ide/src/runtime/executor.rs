@@ -12054,6 +12054,9 @@ where
         let tool = &selection.tool;
         let context = &selection.context;
         let (checked, request_schema, surface, legacy_tmux_conversation_id) = cleared.into_parts();
+        let checked = checked.with_trial_dispatch_generation(
+            selection.direct_turn.as_ref().map(|turn| turn.generation),
+        );
         self.broadcast_tool_start_timestamp(selection.assistant_message_id(), &tool.id);
 
         // Typed oneshot channel: background task gets Sender<ToolExecOutcome>,

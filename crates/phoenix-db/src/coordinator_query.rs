@@ -420,6 +420,7 @@ fn read_allowed(table: &str, column: &str) -> bool {
     !table.starts_with("sqlite_")
         && !table.starts_with("message_fts_")
         && !table.starts_with("ember_topic_")
+        && !table.starts_with("named_observation_")
         && table != "message_fts"
         && !matches!(
             (table.as_str(), column.as_str()),
@@ -855,6 +856,24 @@ mod tests {
         assert!(read_allowed("mcp_oauth_tokens", "consent_scope_mode_v1"));
         assert!(read_allowed("mcp_oauth_tokens", "issued_scope_evidence_v1"));
         assert!(read_allowed("mcp_oauth_tokens", "scopes"));
+    }
+
+    #[test]
+    fn named_observation_tables_are_not_generic_recall_sources() {
+        for audience in [
+            CoordinatorQueryAudience::Local,
+            CoordinatorQueryAudience::Peer,
+        ] {
+            for table in [
+                "named_observation_source",
+                "named_observation_reference",
+                "named_observation_version",
+                "named_observation_correction",
+            ] {
+                assert!(!audience.read_allowed(table, "id"));
+            }
+            assert!(audience.read_allowed("messages", "content"));
+        }
     }
 
     #[test]
