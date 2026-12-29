@@ -309,42 +309,69 @@ fn split_multi_select_answer<'a>(
 
 /// Resolve explicit `selected_options` / `custom_answer` provenance supplied by
 /// the UI/iOS client without inferring presets from the formatted answer string.
+///
+/// Validates that the explicit provenance is internally consistent with
+/// `question.options`, `question.multi_select`, and the persisted `answer`
+/// string; any partial, unknown, duplicate, or mismatched annotation falls back
+/// to rendering `answer` verbatim as a responder-written answer so no user text
+/// is ever dropped or replaced.
 fn resolve_explicit_answer_provenance<'a>(
     question: &'a UserQuestion,
     answer: &'a str,
     annotation: &'a QuestionAnnotation,
 ) -> (Vec<&'a str>, Option<&'a str>, Option<&'a str>) {
+    let fallback = || (Vec::new(), Some(answer), None);
+
     let mut presets: Vec<&str> = Vec::new();
     if let Some(selected) = annotation.selected_options.as_deref() {
         for label in selected {
-            if let Some(opt) = question.options.iter().find(|o| o.label == *label) {
-                if !presets.contains(&opt.label.as_str()) {
-                    presets.push(opt.label.as_str());
-                }
+            let Some(opt) = question.options.iter().find(|o| o.label == *label) else {
+                return fallback();
+            };
+            if presets.contains(&opt.label.as_str()) {
+                return fallback();
             }
+            presets.push(opt.label.as_str());
         }
     }
+
     let explicit_custom = annotation
         .custom_answer
         .as_deref()
         .filter(|text| !text.is_empty());
-    let custom = if explicit_custom.is_some() {
-        explicit_custom
-    } else if presets.is_empty() {
-        Some(answer)
+
+    if !question.multi_select {
+        if presets.len() == 1 && explicit_custom.is_none() && presets[0] == answer {
+            let preview = question
+                .options
+                .iter()
+                .find(|option| option.label == presets[0])
+                .and_then(|option| option.preview.as_deref());
+            return (presets, None, preview);
+        }
+        if presets.is_empty() && explicit_custom.is_none_or(|custom| custom == answer) {
+            return (Vec::new(), Some(answer), None);
+        }
+        return fallback();
+    }
+
+    if presets.is_empty() {
+        if explicit_custom.is_none_or(|custom| custom == answer) {
+            return (Vec::new(), Some(answer), None);
+        }
+        return fallback();
+    }
+
+    let mut reconstructed = presets.join(", ");
+    if let Some(custom) = explicit_custom {
+        reconstructed.push_str(", ");
+        reconstructed.push_str(custom);
+    }
+    if reconstructed == answer {
+        (presets, explicit_custom, None)
     } else {
-        None
-    };
-    let preview = if !question.multi_select && presets.len() == 1 {
-        question
-            .options
-            .iter()
-            .find(|option| option.label == presets[0])
-            .and_then(|option| option.preview.as_deref())
-    } else {
-        None
-    };
-    (presets, custom, preview)
+        fallback()
+    }
 }
 
 /// Render answers to structured questions as the agent reads them, in question
@@ -1233,6 +1260,153 @@ mod tests {
             ),
             "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"Delete files, but only scratch files\""
         );
+    }
+
+    #[test]
+    fn render_question_answers_rejects_mismatched_explicit_provenance_without_dropping_answer() {
+        let multi = vec![UserQuestion {
+            question: "Which capabilities?".into(),
+            header: "Access".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Delete files".into(),
+                    description: None,
+                    preview: None,
+                },
+                QuestionOption {
+                    label: "Keep files".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: true,
+        }];
+
+        // Partial multi-select annotation missing custom_answer must NOT drop trailing text.
+        let partial_answers = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            "Delete files, only scratch files".to_string(),
+        )]);
+        let partial_annotations = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi,
+                &partial_answers,
+                Some(&partial_annotations),
+                QuestionResponder::User,
+            ),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"Delete files, only scratch files\""
+        );
+
+        // Mismatched annotation must NOT overwrite answer.
+        let keep_answers = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            "Keep files".to_string(),
+        )]);
+        let wrong_preset = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi,
+                &keep_answers,
+                Some(&wrong_preset),
+                QuestionResponder::User,
+            ),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"Keep files\""
+        );
+
+        // Mixed valid + unknown label must NOT drop the unknown part.
+        let unknown_label = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into(), "Unknown".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi,
+                &partial_answers,
+                Some(&unknown_label),
+                QuestionResponder::User,
+            ),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"Delete files, only scratch files\""
+        );
+    }
+
+    #[test]
+    fn render_question_answers_enforces_single_select_invariants_and_ignores_caller_preview() {
+        let single = vec![UserQuestion {
+            question: "Which action?".into(),
+            header: "Action".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Delete files".into(),
+                    description: None,
+                    preview: Some("stored preview".into()),
+                },
+                QuestionOption {
+                    label: "Keep files".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }];
+        let single_answers = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            "Delete files".to_string(),
+        )]);
+        let invalid_single = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: Some("extra".into()),
+                preview: Some("forged preview".into()),
+                notes: None,
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &single,
+                &single_answers,
+                Some(&invalid_single),
+                QuestionResponder::User,
+            ),
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Delete files\""
+        );
+
+        let valid_single_forged_preview = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: None,
+                preview: Some("forged preview".into()),
+                notes: None,
+            },
+        )]);
+        let rendered_valid = render_question_answers(
+            &single,
+            &single_answers,
+            Some(&valid_single_forged_preview),
+            QuestionResponder::User,
+        );
+        assert!(rendered_valid.contains("Agent-authored option preview:\nstored preview"));
+        assert!(!rendered_valid.contains("forged preview"));
     }
 
     #[test]
