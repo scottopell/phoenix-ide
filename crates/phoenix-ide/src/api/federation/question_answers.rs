@@ -399,6 +399,7 @@ async fn apply_answer(
                     QuestionAnnotation {
                         preview: None,
                         notes: Some(notes),
+                        ..Default::default()
                     },
                 )
             })

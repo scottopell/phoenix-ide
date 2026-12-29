@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 
 use phoenix_core::domain::db_schema::{coordinator_question_reply_message_id, InputOrigin};
-use phoenix_core::domain::sm_state::{render_question_answers, QuestionAnnotation, UserQuestion};
+use phoenix_core::domain::sm_state::{
+    render_question_answers, QuestionAnnotation, QuestionResponder, UserQuestion,
+};
 
 use phoenix_db::UndeliveredCoordinatorQuestionReply;
 
@@ -23,7 +25,7 @@ pub(crate) fn answer_reply(
 ) -> String {
     format!(
         "Answer to your question (request ID {request_id}):\n{}",
-        render_question_answers(questions, answers, annotations)
+        render_question_answers(questions, answers, annotations, QuestionResponder::User)
     )
 }
 
@@ -87,11 +89,23 @@ mod tests {
             QuestionAnnotation {
                 preview: None,
                 notes: Some("after CI".into()),
+                ..Default::default()
             },
         )]);
         assert_eq!(
             answer_reply("q-1", &questions, &answers, Some(&notes)),
-            "Answer to your question (request ID q-1):\n\"Merge now?\" = \"Yes\" notes: after CI"
+            concat!(
+                "Answer to your question (request ID q-1):\n",
+                "Agent question (Merge): \"Merge now?\"\n",
+                "User selected preset: \"Yes\"\n",
+                "User-written note: after CI\n\n",
+                "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.",
+            )
+        );
+        let custom = HashMap::from([("Merge now?".to_string(), "Wait until Friday".to_string())]);
+        assert_eq!(
+            answer_reply("q-2", &questions, &custom, None),
+            "Answer to your question (request ID q-2):\nAgent question (Merge): \"Merge now?\"\nUser-written answer: \"Wait until Friday\""
         );
         assert!(dismissal_reply("q-1").contains("request ID q-1"));
     }
