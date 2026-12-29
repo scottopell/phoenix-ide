@@ -40,6 +40,54 @@ impl FromStr for McpOAuthGrantId {
     }
 }
 
+/// Scope membership for a guarded replacement, never for ordinary admission or a broker pin.
+#[derive(Clone, Copy)]
+pub enum ReadyReplacementScopeCeiling<'a> {
+    Literal(&'a [String]),
+    LegacyGoogleIdentity(&'a [String]),
+}
+
+impl<'a> ReadyReplacementScopeCeiling<'a> {
+    #[must_use]
+    pub const fn raw(self) -> &'a [String] {
+        match self {
+            Self::Literal(scopes) | Self::LegacyGoogleIdentity(scopes) => scopes,
+        }
+    }
+
+    #[must_use]
+    pub fn covers(self, scope_text: &str) -> bool {
+        match self {
+            Self::Literal(ceiling) => scope_text
+                .split(' ')
+                .all(|scope| !scope.is_empty() && ceiling.iter().any(|allowed| allowed == scope)),
+            Self::LegacyGoogleIdentity(ceiling) => {
+                use crate::domain::mcp_consent::exact_scope_tokens_v1;
+                let raw_ceiling = ceiling.join(" ");
+                let (Some(requested), Some(allowed)) = (
+                    exact_scope_tokens_v1(scope_text),
+                    exact_scope_tokens_v1(&raw_ceiling),
+                ) else {
+                    return false;
+                };
+                let count = requested.len();
+                let requested: std::collections::BTreeSet<_> =
+                    requested.into_iter().map(google_identity_scope).collect();
+                let allowed = allowed.into_iter().map(google_identity_scope).collect();
+                requested.len() == count && requested.is_subset(&allowed)
+            }
+        }
+    }
+}
+
+fn google_identity_scope(scope: &str) -> &str {
+    match scope {
+        "https://www.googleapis.com/auth/userinfo.email" => "email",
+        "https://www.googleapis.com/auth/userinfo.profile" => "profile",
+        _ => scope,
+    }
+}
+
 /// The protected Gmail Desktop grant kinds the direct owner can remove locally.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

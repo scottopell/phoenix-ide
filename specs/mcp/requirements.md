@@ -949,8 +949,9 @@ scope tokens as space-delimited, case-sensitive strings, preserving each token
 without comma splitting or broker-specific limits. For normal legacy replacement,
 THE SYSTEM SHALL select the request through ordinary first-login scope discovery
 (configured scopes, provider challenge, or protected-resource metadata), with
-no prior scope contribution. The selected set SHALL be a nonempty, literal subset
-of the exact saved ceiling and meet configured requirements. If discovery yields
+no prior scope contribution. The selected set SHALL be a nonempty subset
+of the exact saved ceiling and meet literal configured requirements. Scope comparison
+is literal except for the opt-in below. If discovery yields
 no such request, return `no_supported_legacy_request` without publishing consent.
 Do not fall back to the saved grant, omit scope, or ask the owner to type scope
 strings in Settings. Existing refresh-bound and Gmail Desktop scope selection
@@ -972,6 +973,22 @@ that remote session. The candidate SHALL NOT advertise
 tools, run calls or start a second authorization if validation fails.
 The callback SHALL use the fixed diagnostics in REQ-MCP-011, distinguishing a
 failed private handshake from a saved replacement whose connection is not ready.
+
+WHERE a trusted native user slot sets `oauth.legacyGoogleIdentityScopes`,
+normal legacy replacement SHALL require protected-resource metadata for the
+slot's canonical resource and the exact configured `issuer`, authorization
+server metadata for that issuer with the exact configured `authorizationEndpoint`
+and `tokenEndpoint`, and a retained registration with the configured `clientId`.
+The exchange SHALL NOT follow a redirect. For this replacement only, Phoenix
+SHALL compare `email` with `https://www.googleapis.com/auth/userinfo.email`
+and `profile` with `https://www.googleapis.com/auth/userinfo.profile` as two
+respective equivalences, in both the request and returned-grant subset checks.
+All other permissions, the configured minimum, and the conditional write's raw
+predecessor and ceiling comparisons SHALL remain literal. Phoenix SHALL retain
+the raw request and issued scope spellings, require a new grant ID, and leave
+ordinary admission, refresh-bound and separately reviewed replacements, and
+consumer grant pins unchanged. Discovery and non-native configuration SHALL
+NOT enable this opt-in.
 
 A direct credential-authenticated same-host owner MAY select a separately
 reviewed fresh permissions request through the owner API for a matching legacy

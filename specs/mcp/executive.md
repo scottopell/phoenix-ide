@@ -270,7 +270,10 @@ permissions. You do not need to enter scopes. If no supported request is found,
 ask the connector administrator what permissions the exact connector and client
 can request; do not retry with defaults. Phoenix does not replace the saved
 login on refusal. A successful replacement gets a new grant ID and does not
-transfer approvals. See [provider and broker limits](../../docs/design/mcp-recovery-provider-boundaries.md).
+transfer approvals. A verified proxy can opt into the two Google identity
+scope equivalences for its exact native slot, issuer, endpoints, and client.
+Ordinary admission and consumer pins still compare literal scope strings.
+See [provider and broker limits](../../docs/design/mcp-recovery-provider-boundaries.md).
 
 An ordinary 401-driven connection can restore or refresh its saved login after
 you add `oauth = true` to the same native slot. Reconnect can contact the provider;

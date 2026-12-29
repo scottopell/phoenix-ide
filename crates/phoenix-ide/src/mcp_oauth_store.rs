@@ -13,7 +13,7 @@ use crate::tools::mcp::oauth::{
     OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
 };
 use async_trait::async_trait;
-use phoenix_core::mcp_oauth_grant::RemovableGmailDesktopGrant;
+use phoenix_core::mcp_oauth_grant::{ReadyReplacementScopeCeiling, RemovableGmailDesktopGrant};
 
 #[cfg(all(test, target_os = "linux"))]
 type RotationSavedGate = (
@@ -326,7 +326,7 @@ impl OAuthStore for DbOAuthStore {
     async fn replace_ready_token(
         &self,
         predecessor: McpOAuthGrantId,
-        expected_scopes: &[String],
+        ceiling: ReadyReplacementScopeCeiling<'_>,
         expected_target: Option<&McpOAuthRefreshTarget>,
         registration: &OAuthRegistrationRecord,
         replacement: McpOAuthGrantId,
@@ -336,7 +336,7 @@ impl OAuthStore for DbOAuthStore {
         self.db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                expected_scopes,
+                ceiling,
                 expected_target,
                 &registration_row(registration),
                 replacement,
