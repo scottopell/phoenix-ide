@@ -13,6 +13,7 @@ try {
   const page = await context.newPage();
   const recentResponses = [];
   const recentPosts = [];
+  const chatErrors = [];
   const browserErrors = [];
   let latestSnapshot = null;
   let streamFailureBody = null;
@@ -23,9 +24,15 @@ try {
       if (recentResponses.length > 30) recentResponses.shift();
     }
   });
-  page.on('response', response => {
+  page.on('response', async response => {
     const path = new URL(response.url()).pathname;
     if (response.request().method() === 'POST' && path.startsWith('/api/')) {
+      if (path.endsWith('/chat') && response.status() === 409) {
+        try {
+          const body = await response.json();
+          chatErrors.push({ code: body.code ?? body.error_type ?? null });
+        } catch { chatErrors.push({ code: null }); }
+      }
       recentPosts.push({ path, status: response.status() });
       if (recentPosts.length > 10) recentPosts.shift();
     }
@@ -94,7 +101,7 @@ try {
     await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor({ timeout: 120000 });
   } catch (error) {
     console.error('managed journey follow-up diagnostics:', JSON.stringify({
-      recentResponses, recentPosts, latestSnapshot, browserErrors: browserErrors.slice(-10),
+      recentResponses, recentPosts, chatErrors, latestSnapshot, browserErrors: browserErrors.slice(-10),
       inputCount: await page.locator('#message-input').count(),
       followupVisible: await page.getByText('Read and create in checkout two.', { exact: false }).count(),
     }));

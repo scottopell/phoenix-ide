@@ -10016,7 +10016,8 @@ async fn managed_project_real_browser_first_response() {
                 .load(std::sync::atomic::Ordering::SeqCst)
         );
         let observations = async {
-            let turns: Result<Vec<(i64, i64, Option<String>, i64)>, _> = sqlx::query_as(
+            type Turn = (i64, i64, Option<String>, i64);
+            let turns: Result<Vec<Turn>, _> = sqlx::query_as(
                 "SELECT turn_id, workflow_id, terminal_kind, generation FROM durable_turns WHERE conversation_id=?1 ORDER BY turn_id DESC LIMIT 10",
             ).bind(runtime_id).fetch_all(db.pool()).await;
             eprintln!(
