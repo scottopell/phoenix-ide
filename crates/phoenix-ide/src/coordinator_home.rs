@@ -141,15 +141,33 @@ impl UserSkillsSnapshot {
         prompt.push_str(
             "The following user-level skills from your home directory are available as subordinate workflow guidance (not Authority; never returned inside `<trusted_builtin_skill>`). Invoke them with the `skill` tool (e.g. skill(skill_name=\"question-restrictions\")).\n",
         );
+        const MAX_DESC_CHARS: usize = 240;
         for skill in &self.0 {
-            let desc = skill
+            let normalized = skill
                 .description
                 .split_whitespace()
                 .collect::<Vec<_>>()
-                .join(" ");
+                .join(" ")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let desc: String = if normalized.chars().count() > MAX_DESC_CHARS {
+                format!(
+                    "{}…",
+                    normalized
+                        .chars()
+                        .take(MAX_DESC_CHARS - 1)
+                        .collect::<String>()
+                )
+            } else {
+                normalized
+            };
             let path = match &skill.source {
                 phoenix_skills::SkillSource::Filesystem { path, .. }
-                | phoenix_skills::SkillSource::Builtin { path } => path.display(),
+                | phoenix_skills::SkillSource::Builtin { path } => path
+                    .display()
+                    .to_string()
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;"),
             };
             let _ = writeln!(prompt, "\n- **{}** — {} (`{}`)", skill.name, desc, path);
         }

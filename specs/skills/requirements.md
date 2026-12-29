@@ -198,7 +198,9 @@ THE SYSTEM SHALL NOT allow a filesystem skill to grant itself Global Coordinator
 
 Operator-installed external Coordinator skills are governed by [`../coordinator-extensions/requirements.md`](../coordinator-extensions/requirements.md); they never join the authenticated catalog.
 
-WHEN no eligible Global Coordinator built-in is discoverable
+The Global Coordinator (Ember) MAY additionally discover and invoke user-level skills installed under the user's home directory (`~/.claude/skills` and `~/.agents/skills`) as subordinate workflow guidance. User-level skills SHALL NOT join the authenticated built-in catalog, SHALL NOT shadow Global Coordinator built-in skill names, SHALL NOT return trusted built-in skill envelopes, and SHALL NOT be exposed to Named Coordinators.
+
+WHEN no eligible Global Coordinator built-in or user-level skill is discoverable
 THE SYSTEM SHALL omit the Coordinator skill catalog and SHALL NOT refer to a missing skill
 
 

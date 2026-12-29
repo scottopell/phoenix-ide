@@ -1084,12 +1084,11 @@ impl ToolRegistry {
             Arc::new(SpawnAgentsTool::new().for_coordinator()),
             Arc::new(ContinueSubagentTool),
         ];
-        tools.push(Arc::new(
-            SkillTool::for_global_coordinator_with_user_skills(
-                coordinator_catalog,
-                user_skills_home,
-            ),
-        ));
+        if let Some(catalog) = coordinator_catalog {
+            tools.push(Arc::new(
+                SkillTool::for_global_coordinator_with_user_skills(Some(catalog), user_skills_home),
+            ));
+        }
         tools.append(&mut global_read_tools);
         Self { tools }
     }
