@@ -119,3 +119,10 @@ pub fn exact_scope_tokens_v1(text: &str) -> Option<std::collections::BTreeSet<&s
     }
     Some(tokens)
 }
+
+/// Exact, bounded saved metadata for an owner-only legacy replacement.
+pub struct LegacyScopeSnapshot {
+    pub scopes: String,
+    pub expires_at: i64,
+    pub loopback_registration_id: Option<i64>,
+}

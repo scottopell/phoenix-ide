@@ -294,6 +294,18 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())
     }
 
+    async fn legacy_scope_snapshot(
+        &self,
+        name: &str,
+        resource: &str,
+        grant: McpOAuthGrantId,
+    ) -> Result<Option<phoenix_core::domain::mcp_consent::LegacyScopeSnapshot>, String> {
+        self.db
+            .mcp_oauth_legacy_scope_snapshot(name, resource, grant)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     async fn ready_replacement_grant(
         &self,
         server_name: &str,

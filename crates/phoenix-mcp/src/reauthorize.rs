@@ -22,6 +22,7 @@ pub struct ReadyReauthorizationStart {
 pub enum ReadyReauthorizationStartError {
     ConnectionUnavailable,
     ProviderScopeConflict,
+    FreshRequestNotWithinSavedCeiling,
     StartFailed,
 }
 
@@ -51,6 +52,7 @@ pub(super) struct ReadyReauthorization {
     attempt_id: uuid::Uuid,
     predecessor: McpOAuthGrantId,
     refresh_target: Option<McpOAuthRefreshTarget>,
+    fresh_requested_scopes: Option<Vec<String>>,
     scopes: Vec<String>,
     loopback_registration_id: Option<i64>,
     claimed: bool,
@@ -118,7 +120,7 @@ impl McpClientManager {
         let Some(id) = target.pending_id_on(handle, epoch) else {
             return NoPendingAttempt;
         };
-        if target.refresh_target.is_none() {
+        if target.refresh_target.is_none() && target.fresh_requested_scopes.is_none() {
             return Pending {
                 ready_reauthorization_attempt_id: id,
             };
@@ -176,6 +178,7 @@ impl McpClientManager {
             .is_none()
             .then(|| phoenix_time::timer::Instant::now() + CONSENT_WINDOW);
         Some(ReadyReauthorization {
+            fresh_requested_scopes: None,
             login_expired,
             binding,
             attempt_id: uuid::Uuid::new_v4(),
@@ -187,6 +190,76 @@ impl McpClientManager {
             invalidated: tokio_util::sync::CancellationToken::new(),
             expires_at,
         })
+    }
+
+    /// Passive lookup for the direct owner's fresh permission review. This is
+    /// a ceiling from a saved grant, not a request or dispatch authorization.
+    pub async fn fresh_legacy_scope_ceiling(
+        &self,
+        name: &str,
+        expected: McpOAuthGrantId,
+    ) -> Option<Vec<String>> {
+        self.fresh_legacy_target(name, expected)
+            .await
+            .map(|target| target.scopes)
+    }
+
+    pub(super) async fn fresh_legacy_target(
+        &self,
+        name: &str,
+        expected: McpOAuthGrantId,
+    ) -> Option<ReadyReauthorization> {
+        if self.oauth.pending.lock().unwrap().contains_key(name) {
+            return None;
+        }
+        let binding = self.bind_connection(name).await.ok()?;
+        let saved = self.raw_legacy_ceiling(&binding, expected).await.ok()??;
+        let scopes: Vec<String> = saved.scopes.split(' ').map(str::to_owned).collect();
+        if !allowed_scopes(&scopes, &scopes, configured_oauth_scopes(&binding.config))
+            || !self
+                .current_replacement_predecessor(&binding, expected, false)
+                .await
+                .ok()?
+        {
+            return None;
+        }
+        let deadline = super::oauth_config(&binding.config)
+            .and_then(|config| config.callback.as_ref())
+            .is_none()
+            .then(|| phoenix_time::timer::Instant::now() + CONSENT_WINDOW);
+        Some(ReadyReauthorization {
+            fresh_requested_scopes: None,
+            login_expired: saved.expires_at <= oauth::now_unix(),
+            binding,
+            attempt_id: uuid::Uuid::new_v4(),
+            predecessor: expected,
+            refresh_target: None,
+            scopes,
+            loopback_registration_id: saved.loopback_registration_id,
+            claimed: false,
+            invalidated: tokio_util::sync::CancellationToken::new(),
+            expires_at: deadline,
+        })
+    }
+
+    async fn raw_legacy_ceiling(
+        &self,
+        binding: &McpConnectionBinding,
+        expected: McpOAuthGrantId,
+    ) -> Result<
+        Option<phoenix_core::domain::mcp_consent::LegacyScopeSnapshot>,
+        NativeEligibilityStoreUnavailable,
+    > {
+        let Some(url) = super::oauth_resource_url(&binding.config) else {
+            return Ok(None);
+        };
+        let resource = oauth::canonical_resource(url);
+        self.oauth
+            .store()
+            .legacy_scope_snapshot(&binding.server_name, &resource, expected)
+            .await
+            .map(|saved| saved.filter(|saved| oauth::exact_scope_evidence(&saved.scopes)))
+            .map_err(|_| NativeEligibilityStoreUnavailable)
     }
 
     /// Start an owner-requested browser flow without changing the serving connection.
@@ -201,52 +274,63 @@ impl McpClientManager {
         name: &str,
         confirmed_predecessor: Option<McpOAuthGrantId>,
     ) -> Result<ReadyReauthorizationStart, ReadyReauthorizationStartError> {
-        use ReadyReauthorizationStartError::{ConnectionUnavailable, StartFailed};
-        let target = self
-            .ready_reauthorization_target(name, confirmed_predecessor.is_some())
+        self.begin_reviewed_ready_flow(name, confirmed_predecessor, None)
             .await
-            .filter(|target| target.replacement_predecessor() == confirmed_predecessor)
-            .ok_or(ConnectionUnavailable)?;
-        let (mut flow, url) = phoenix_time::timer::timeout(
-            super::CONNECT_TIMEOUT,
-            prepare_oauth_flow(
-                &self.oauth,
-                name,
-                &target.binding.config,
-                None,
-                Vec::new(),
-                Some(RetainedOAuthRequest {
-                    issuer: target
-                        .refresh_target
-                        .as_ref()
-                        .map(|target| target.issuer.clone()),
-                    scopes: target.scopes.clone(),
-                    loopback_registration_id: target.loopback_registration_id,
-                }),
-            ),
-        )
-        .await
-        .map_err(|_| StartFailed)?
-        .map_err(|_| StartFailed)?;
-        check_consent_scope(&url, &target.scopes)?;
-        if target
-            .refresh_target
-            .as_ref()
-            .is_some_and(|expected| *expected != flow.snapshot().refresh_target())
-        {
-            return Err(ConnectionUnavailable);
-        }
+    }
+
+    /// Start a separate explicit request for a matching legacy predecessor.
+    /// Neither permission nor account identity is inherited by the new grant.
+    ///
+    /// # Errors
+    /// Refuses missing or mismatched predecessors and requests outside the literal ceiling.
+    pub async fn begin_fresh_legacy_reauthorization(
+        self: &Arc<Self>,
+        name: &str,
+        predecessor: McpOAuthGrantId,
+        permissions: &str,
+    ) -> Result<ReadyReauthorizationStart, ReadyReauthorizationStartError> {
+        self.begin_reviewed_ready_flow(name, None, Some((predecessor, permissions)))
+            .await
+    }
+
+    async fn begin_reviewed_ready_flow(
+        self: &Arc<Self>,
+        name: &str,
+        confirmed_predecessor: Option<McpOAuthGrantId>,
+        fresh: Option<(McpOAuthGrantId, &str)>,
+    ) -> Result<ReadyReauthorizationStart, ReadyReauthorizationStartError> {
+        use ReadyReauthorizationStartError::{ConnectionUnavailable, StartFailed};
+        let lookup = || async {
+            if let Some((predecessor, _)) = fresh {
+                self.fresh_legacy_target(name, predecessor).await
+            } else {
+                self.ready_reauthorization_target(name, confirmed_predecessor.is_some())
+                    .await
+                    .filter(|target| target.replacement_predecessor() == confirmed_predecessor)
+            }
+        };
+        let target = lookup().await.ok_or(ConnectionUnavailable)?;
+        let fresh_requested_scopes = fresh
+            .map(|(_, permissions)| {
+                reviewed_legacy_request(
+                    permissions,
+                    &target.scopes,
+                    configured_oauth_scopes(&target.binding.config),
+                )
+            })
+            .transpose()?;
+        let (mut flow, url) = self
+            .prepare_reviewed_consent(name, &target, fresh_requested_scopes.as_deref())
+            .await?;
         let gate = self.oauth.mutation_gate(name);
         let _serial = gate.lock().await;
         let availability = self.oauth.ready_availability_gate(name);
         let _availability = availability.lock().await;
-        let current = self
-            .ready_reauthorization_target(name, confirmed_predecessor.is_some())
-            .await
-            .ok_or(ConnectionUnavailable)?;
+        let mut current = lookup().await.ok_or(ConnectionUnavailable)?;
         if !target.same_target(&current) {
             return Err(ConnectionUnavailable);
         }
+        current.fresh_requested_scopes = fresh_requested_scopes;
         let nonce = flow.state_nonce.clone();
         let mut snapshots = current.binding.handle.subscribe();
         let epoch = current.binding.epoch;
@@ -292,6 +376,47 @@ impl McpClientManager {
             authorization_url: url,
             attempt_id,
         })
+    }
+
+    async fn prepare_reviewed_consent(
+        &self,
+        name: &str,
+        target: &ReadyReauthorization,
+        fresh_requested_scopes: Option<&[String]>,
+    ) -> Result<(super::PendingAuthFlow, String), ReadyReauthorizationStartError> {
+        use ReadyReauthorizationStartError::{ConnectionUnavailable, StartFailed};
+        let scopes = fresh_requested_scopes.unwrap_or(&target.scopes);
+        let (flow, url) = phoenix_time::timer::timeout(
+            super::CONNECT_TIMEOUT,
+            prepare_oauth_flow(
+                &self.oauth,
+                name,
+                &target.binding.config,
+                None,
+                Vec::new(),
+                Some(RetainedOAuthRequest {
+                    issuer: target
+                        .refresh_target
+                        .as_ref()
+                        .map(|target| target.issuer.clone()),
+                    scopes: scopes.to_vec(),
+                    owner_selected: fresh_requested_scopes.is_some(),
+                    loopback_registration_id: target.loopback_registration_id,
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| StartFailed)?
+        .map_err(|_| StartFailed)?;
+        check_consent_scope(&url, scopes)?;
+        if target
+            .refresh_target
+            .as_ref()
+            .is_some_and(|expected| *expected != flow.snapshot().refresh_target())
+        {
+            return Err(ConnectionUnavailable);
+        }
+        Ok((flow, url))
     }
 
     // A callback owns the attempt independently of the browser request lifetime.
@@ -362,7 +487,11 @@ impl McpClientManager {
         }
         let (response, desktop) = flow.exchange_for_slot(&self.oauth, name, code).await?;
         let refresh_target = flow.refresh_target();
-        if !response.exact_scope_encoding {
+        if !response.exact_scope_encoding
+            || (target.fresh_requested_scopes.is_some()
+                && response.scope_observation
+                    == phoenix_core::domain::mcp_consent::ScopeObservation::Unproven)
+        {
             return Err(OAuthCallbackError::GrantValidation);
         }
         let registration = flow.registration.credentials().clone();
@@ -464,21 +593,36 @@ impl McpClientManager {
         if !attempt_pending() || self.disabled_servers.read().await.contains(name) {
             return Ok(false);
         }
-        let Some(saved) = self
-            .oauth
-            .store()
-            .token(name)
-            .await
-            .map_err(|_| NativeEligibilityStoreUnavailable)?
-        else {
-            return Ok(false);
-        };
-        if saved.grant_id != target.predecessor
-            || saved.token.scopes != target.scopes
-            || saved.token.refresh_target != target.refresh_target
-            || saved.token.loopback_registration_id != target.loopback_registration_id
-        {
-            return Ok(false);
+        if target.fresh_requested_scopes.is_some() {
+            let saved = self
+                .raw_legacy_ceiling(&target.binding, target.predecessor)
+                .await?;
+            if !saved.is_some_and(|saved| {
+                saved.loopback_registration_id == target.loopback_registration_id
+                    && saved
+                        .scopes
+                        .split(' ')
+                        .eq(target.scopes.iter().map(String::as_str))
+            }) {
+                return Ok(false);
+            }
+        } else {
+            let Some(saved) = self
+                .oauth
+                .store()
+                .token(name)
+                .await
+                .map_err(|_| NativeEligibilityStoreUnavailable)?
+            else {
+                return Ok(false);
+            };
+            if saved.grant_id != target.predecessor
+                || saved.token.scopes != target.scopes
+                || saved.token.refresh_target != target.refresh_target
+                || saved.token.loopback_registration_id != target.loopback_registration_id
+            {
+                return Ok(false);
+            }
         }
         let predecessor_current = self
             .current_replacement_predecessor(
@@ -723,7 +867,27 @@ impl McpClientManager {
     }
 }
 
+fn reviewed_legacy_request(
+    text: &str,
+    saved: &[String],
+    configured: &[String],
+) -> Result<Vec<String>, ReadyReauthorizationStartError> {
+    let outside = ReadyReauthorizationStartError::FreshRequestNotWithinSavedCeiling;
+    if !oauth::exact_scope_evidence(text) {
+        return Err(outside);
+    }
+    let requested: Vec<String> = text.split(' ').map(str::to_owned).collect();
+    if !allowed_scopes(&requested, saved, configured) {
+        return Err(outside);
+    }
+    Ok(requested)
+}
+
 impl ReadyReauthorization {
+    pub(super) fn fresh_predecessor(&self) -> Option<McpOAuthGrantId> {
+        self.refresh_target.is_none().then_some(self.predecessor)
+    }
+
     pub(super) fn replacement_predecessor(&self) -> Option<McpOAuthGrantId> {
         self.refresh_target.as_ref().map(|_| self.predecessor)
     }
@@ -758,7 +922,7 @@ impl ReadyReauthorization {
         if !super::http::valid_access_token(&record.access_token)
             || !allowed_scopes(
                 &record.scopes,
-                &self.scopes,
+                self.fresh_requested_scopes.as_ref().unwrap_or(&self.scopes),
                 configured_oauth_scopes(&binding.config),
             )
             || self.refresh_target.as_ref().is_some_and(|expected| {
@@ -841,6 +1005,33 @@ fn usable_replacement_bearer(
 mod tests {
     use super::*;
 
+    #[test]
+    fn fresh_legacy_request_is_explicit_literal_and_bounded() {
+        let saved = vec!["one,two".to_owned(), "read".to_owned()];
+        let configured = vec!["read".to_owned()];
+        assert_eq!(
+            reviewed_legacy_request("read", &saved, &configured).unwrap(),
+            ["read"]
+        );
+        assert_eq!(
+            reviewed_legacy_request("one,two read", &saved, &configured).unwrap(),
+            ["one,two", "read"]
+        );
+        for unsupported in [
+            "",
+            "read read",
+            "one two read",
+            "two,one read",
+            "write read",
+            "one,two",
+        ] {
+            assert!(matches!(
+                reviewed_legacy_request(unsupported, &saved, &configured),
+                Err(ReadyReauthorizationStartError::FreshRequestNotWithinSavedCeiling)
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn finished_listener_status_cleanup_preserves_a_claimed_ready_callback() {
         let manager = McpClientManager::new();
@@ -870,6 +1061,7 @@ mod tests {
             super::super::PendingAuthFlow {
                 consent_request: None,
                 ready_reauthorization: Some(ReadyReauthorization {
+                    fresh_requested_scopes: None,
                     login_expired: false,
                     binding,
                     attempt_id: uuid::Uuid::new_v4(),

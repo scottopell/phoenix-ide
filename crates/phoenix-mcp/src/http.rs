@@ -3780,6 +3780,7 @@ pub(crate) mod tests {
             };
             let retained = |issuer| RetainedOAuthRequest {
                 issuer,
+                owner_selected: false,
                 scopes: vec!["mcp.read".into()],
                 loopback_registration_id: None,
             };

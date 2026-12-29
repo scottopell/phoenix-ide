@@ -46,6 +46,15 @@ An authorized `discover` or `call` can renew an expired saved grant before acqui
 
 Owner inspection and `check` remain local. Until the grant is renewed, inspection can report `grant_expired` and `check` can return `reauth_required` / `not_sent` even while ordinary MCP shows Ready. Ready describes the connection, not broker eligibility. The broker does not run background renewal, renew on upstream rejection or replay a call.
 
+These are separate signals: owner inspection says the saved grant is eligible to
+**review**; the client's `check` says its exact approved source and tool still
+pass **local clearance**; `discover`/`call` exercise the provider and current
+schema. A local pass does not establish upstream access, complete results,
+or verified automatic renewal. An expired `reauth_required` check does not
+prove the refresh token is missing. The direct owner's fresh-scope ceiling view
+is for consent review only, not another broker inspection or permission to use
+an expired bearer.
+
 An expired legacy grant without its original exchange target cannot be renewed by the broker. Don't toggle or reload a working slot to try to refresh it. If Settings offers **Sign in again** on an eligible Ready legacy slot, the owner can use it to replace the grant (see [ADR-388](../specs/adrs/388_replace-a-ready-legacy-mcp-login-after-private-validation.md)). Use the ordinary owner sign-in action if the slot is already unauthorized and Settings offers it instead. If neither is offered, ask the OAuth owner rather than deleting or editing the grant. Use the intended account; Phoenix cannot confirm it matches the old account, and the provider may revoke the old authorization before replacement completes.
 
 A successful sign-in creates a new grant ID, even for the same account, endpoint and scopes. Verify the account, endpoint, complete scopes and tools; inspect the new ID through `broker_grant`; explicitly repin each intended client grant; then restart Phoenix and rediscover. Do not carry forward cached records or source revisions from the old grant. Ember and named Coordinator pins require their own owner review and approval; updating broker policy does not change them.

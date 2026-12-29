@@ -202,7 +202,7 @@ surface McpControl {
             when not srv.enabled
         OperatorCompletedAuthorization(srv, code)
             when srv.state = unauthorized and srv.oauth_phase = awaiting_user
-        OwnerStartsReadyReauthorization(srv, confirmed_predecessor)
+        OwnerStartsReadyReauthorization(srv, confirmed_predecessor, reviewed_request)
             when can_reauthorize(srv)
 }
 
@@ -904,18 +904,24 @@ rule InsufficientScopeStepUp {
 -- Rules: owner replacement of a ready native OAuth login (REQ-MCP-022)
 ------------------------------------------------------------
 
+-- Reading the fresh-legacy ceiling requires a credential-verified direct
+-- owner, exact eligible predecessor and bounded literal scope evidence.
+-- It is no-store and makes no provider call or change to grant or approval.
+-- Settings never uses the ceiling as request input and removes the view
+-- when the predecessor is no longer current.
+
 rule StartReadyReauthorization {
-    when: OwnerStartsReadyReauthorization(srv, confirmed_predecessor)
+    when: OwnerStartsReadyReauthorization(srv, confirmed_predecessor, reviewed_request)
 
     requires: can_reauthorize(srv)
+    requires: owner_confirmed_ready_predecessor(srv, confirmed_predecessor, reviewed_request)
     requires: ready_consent_prepared(srv)
-    requires: owner_confirmed_ready_predecessor(srv, confirmed_predecessor)
 
     ensures: ReadyReauthorization.created(
         server: srv,
         owner_key: ready_owner_key(srv),
         predecessor: OAuthToken{server_name: srv.name}.grant_id,
-        requested_scopes: OAuthToken{server_name: srv.name}.scopes,
+        requested_scopes: ready_requested_scopes(srv, reviewed_request),
         callback_claimed: false
     )
     ensures: ReturnReadyAuthorizationUrl(srv)
@@ -929,8 +935,8 @@ rule StartReadyReauthorization {
         -- Reuse native consent, PKCE, nonce, issuer and loopback handling.
         -- Return the URL in the
         -- requesting owner's no-store response. Status never shows the link.
-        -- Only a credential-verified direct local owner sees the bound grant
-        -- selector in no-store status. Before sending it back for that exact
+        -- Only a credential-verified direct local owner sees the bound or
+        -- separately reviewed legacy grant selector in no-store status. Before sending it back for that exact
         -- slot, Settings warns about replacing the ordinary login, unverified
         -- account identity, provider revocation and nontransfer of approvals.
         -- Settings confirms the receipt with a status read started after the
@@ -940,8 +946,9 @@ rule StartReadyReauthorization {
         -- allowing another start. Only matching revalidation offers it again.
         -- A pending receipt without a link gives wait/original-tab guidance;
         -- checking status never starts another attempt.
-        -- Request the explicit saved scope set without provider defaults or
-        -- challenge scopes. Refuse to publish a consent link if a query key on
+        -- Verify ingress, exact predecessor and any separately reviewed scope
+        -- ceiling before discovery. Send the selected explicit scope set, without
+        -- provider defaults or challenge scopes. Refuse to publish a link if a key on
         -- the endpoint already decodes to scope (ASCII case-insensitive).
         -- Preserve other parameters. The live connection stays ready and callable.
 }
@@ -1381,9 +1388,14 @@ invariant OneReadyReauthorizationPerSlot {
 --   The saved grant has a valid nonempty scope set covering configured
 --   requirements. A bound predecessor must be installed and usable. This is
 --   an advisory, read-only projection.
--- owner_confirmed_ready_predecessor(srv, confirmed_predecessor): Bool
---   For a bound grant, credential-verified direct local ingress and explicit
---   confirmation of that exact grant ID; for legacy, the bodyless owner action.
+-- owner_confirmed_ready_predecessor(srv, confirmed_predecessor, reviewed_request): Bool
+--   A bound grant and a separate legacy request require credential-verified
+--   direct local ingress and the exact grant ID. The legacy compatibility
+--   flow uses the bodyless owner action. A separate legacy request requires
+--   a nonempty literal subset of the saved ceiling covering configured scopes.
+-- ready_requested_scopes(srv, reviewed_request): Set<String>
+--   Use the exact separately reviewed request when provided; otherwise use
+--   the saved scopes. An invalid fresh request is refused, never defaulted.
 -- ready_owner_key(srv): String
 --   The current exact source, configuration, supervisor incarnation and epoch.
 -- ready_consent_prepared(srv): Bool
