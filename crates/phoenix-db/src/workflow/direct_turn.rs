@@ -2191,6 +2191,36 @@ impl WorkflowRepository {
         Ok(outcome)
     }
 
+    pub async fn adopted_direct_turn_attempt_is_active(
+        &self,
+        turn_id: TurnAuthorityId,
+        authority: &LocalAttemptAuthority,
+    ) -> DbResult<bool> {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM durable_turns dt
+             JOIN workflow_receipts r ON r.workflow_id = dt.workflow_id
+             JOIN workflow_deliveries d ON d.workflow_id = r.workflow_id AND d.effect_id = r.effect_id
+             JOIN workflow_transitions t ON t.workflow_id = d.workflow_id AND t.transition_id = d.accepted_by_transition_id
+             WHERE dt.turn_id = ?1 AND dt.workflow_id = ?2 AND dt.generation = ?5
+               AND dt.owns_conversation = 1 AND dt.terminal_kind IS NULL AND dt.canonical_message_id IS NOT NULL
+               AND r.effect_id = ?3 AND r.attempt_id = ?4 AND r.generation = ?5
+               AND r.declared_workflow_version = ?6 AND r.process_incarnation = ?7
+               AND d.status = 'Accepted' AND d.runtime_acceptance_status = 'Accepted'
+               AND t.transition_id = ?8)",
+        )
+        .bind(to_i64(turn_id.0, "turn_id")?)
+        .bind(to_i64(authority.workflow_id.0, "workflow_id")?)
+        .bind(to_i64(authority.effect_id.0, "effect_id")?)
+        .bind(to_i64(authority.attempt_id.0, "attempt_id")?)
+        .bind(to_i64(authority.generation.0, "generation")?)
+        .bind(to_i64(authority.declared_workflow_version.0, "declared_workflow_version")?)
+        .bind(to_i64(authority.process_incarnation.0, "process_incarnation")?)
+        .bind(to_i64(DIRECT_TURN_MATERIALIZED_TRANSITION_ID, "transition_id")?)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(active)
+    }
+
     pub async fn local_attempt_authority_is_live(
         &self,
         authority: &LocalAttemptAuthority,
@@ -9201,6 +9231,70 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(turn.lifecycle, TurnLifecycle::Accepted { .. }));
+    }
+
+    #[tokio::test]
+    async fn adopted_attempt_requires_exact_active_materialized_turn() {
+        let repo = repo().await;
+        let (turn_id, workflow_id) = created_turn(&repo, "adopted-fence", 7).await;
+        let now = terminal_commit_timestamp().0;
+        let old = repo
+            .claim_authoritative_turn(&claim_input(workflow_id, turn_id, now))
+            .await
+            .unwrap()
+            .authority
+            .unwrap();
+        let adopted = repo
+            .claim_authoritative_turn(&claim_input(workflow_id, turn_id, now + 11))
+            .await
+            .unwrap()
+            .authority
+            .unwrap();
+        assert!(!repo
+            .adopted_direct_turn_attempt_is_active(turn_id, &adopted)
+            .await
+            .unwrap());
+        assert!(matches!(
+            repo.materialize_authoritative_turn(&materialize_input(
+                turn_id,
+                adopted.clone(),
+                1,
+                1,
+                "message-conv-a-adopted-fence",
+                now + 11,
+            ))
+            .await
+            .established(),
+            Some(MaterializeAuthoritativeTurnOutcome::Materialized(_))
+        ));
+        assert!(!repo
+            .local_attempt_authority_is_live(&adopted)
+            .await
+            .unwrap());
+        assert!(repo
+            .adopted_direct_turn_attempt_is_active(turn_id, &adopted)
+            .await
+            .unwrap());
+        assert!(!repo
+            .adopted_direct_turn_attempt_is_active(turn_id, &old)
+            .await
+            .unwrap());
+        let mut wrong = adopted.clone();
+        wrong.effect_id = EffectId(wrong.effect_id.0 + 1);
+        assert!(!repo
+            .adopted_direct_turn_attempt_is_active(turn_id, &wrong)
+            .await
+            .unwrap());
+        repo.terminate_authoritative_turn(TurnCommand::Cancel {
+            turn_id,
+            expected_generation: adopted.generation.0,
+        })
+        .await
+        .unwrap();
+        assert!(!repo
+            .adopted_direct_turn_attempt_is_active(turn_id, &adopted)
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

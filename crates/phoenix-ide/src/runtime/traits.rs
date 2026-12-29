@@ -3686,11 +3686,14 @@ impl PrivateProjectToolExecutor {
         if !manager
             .db()
             .workflow_repository()
-            .local_attempt_authority_is_live(authority)
+            .adopted_direct_turn_attempt_is_active(
+                phoenix_workflow::TurnAuthorityId(registration.turn_id),
+                authority,
+            )
             .await
             .map_err(|error| error.to_string())?
         {
-            return Err("private Project attempt is no longer live".into());
+            return Err("private Project adopted attempt is no longer active".into());
         }
         manager
             .require_private_followup_turn(
@@ -3854,7 +3857,7 @@ impl PrivateProjectToolExecutor {
                         || !managed_read_authorized(
                             &authority,
                             registration.dispatched_authority.as_ref(),
-                            manager.db().workflow_repository().local_attempt_authority_is_live(&authority).await.map_err(|error| error.to_string())?,
+                            manager.db().workflow_repository().adopted_direct_turn_attempt_is_active(phoenix_workflow::TurnAuthorityId(registration.turn_id), &authority).await.map_err(|error| error.to_string())?,
                         )
                     {
                         return Err("private Project attempt was stopped or reclaimed; read result discarded".into());
