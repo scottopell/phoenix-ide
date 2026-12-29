@@ -940,7 +940,6 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
         mcp_manager.set_oauth_redirect_base(redirect_base);
     }
-    std::mem::drop(mcp_manager.start_background_discovery());
 
     // Static deployment facts served read-only by GET /api/deployment
     // (specs/deployment-info/).
@@ -983,6 +982,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?
         .with_native_manager(Arc::clone(&mcp_manager));
+    std::mem::drop(mcp_manager.start_background_discovery());
     if let Err(error) = coordinator_extensions
         .configure_observations(&db, auth_enabled)
         .await

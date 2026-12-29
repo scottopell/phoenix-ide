@@ -5680,6 +5680,25 @@ impl McpClientManager {
         Err(error)
     }
 
+    async fn reviewed_management_restore(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+    ) -> Option<NativeGrantPin> {
+        let url = oauth_resource_url(config)?;
+        let (_, pin) = self
+            .native_slot_access()
+            .management_pin(name, url, config)
+            .await?;
+        let saved = self.oauth.store().token(name).await.ok()??;
+        (saved.grant_id == pin.grant_id && is_management_grant(&saved.token)).then_some(
+            NativeGrantPin {
+                id: pin.grant_id,
+                audience: NativeGrantAudience::Ember,
+            },
+        )
+    }
+
     async fn begin_actor_connect(
         &self,
         name: String,
@@ -5735,14 +5754,13 @@ impl McpClientManager {
             }
         }
         let epoch = handle.reconfigure(config.clone()).await?;
-        Ok(self.begin_actor_connect_at_epoch(
-            name,
-            &config,
-            handle,
-            epoch,
-            OAuthHandshakeAction::Refresh,
-            None,
-        ))
+        let action = self
+            .reviewed_management_restore(&name, &config)
+            .await
+            .map_or(OAuthHandshakeAction::Refresh, |pin| {
+                OAuthHandshakeAction::Pinned(pin, PinnedRecoveryStep::Reconnect)
+            });
+        Ok(self.begin_actor_connect_at_epoch(name, &config, handle, epoch, action, None))
     }
 
     #[must_use = "await the handle when MCP tools must be ready before continuing"]
