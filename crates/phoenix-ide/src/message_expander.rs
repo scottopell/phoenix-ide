@@ -205,8 +205,7 @@ pub fn expand_user_skills(
     text: &str,
     home_override: Option<&std::path::Path>,
 ) -> Result<ExpandedMessage, ExpansionError> {
-    let skills = crate::skills::discover_user_skills(home_override);
-    expand_from_skills(text, &skills)
+    expand_with_lazy_skills(text, || crate::skills::discover_user_skills(home_override))
 }
 
 /// Expand a `/skill-name` invocation in `text` against `root`.
@@ -216,17 +215,17 @@ pub fn expand_user_skills(
 /// arguments) replace the message for the model. Otherwise the text is
 /// delivered unchanged.
 pub fn expand(text: &str, root: &ResolutionRoot) -> Result<ExpandedMessage, ExpansionError> {
-    let skills = discover_skills(root.dir());
-    expand_from_skills(text, &skills)
+    expand_with_lazy_skills(text, || discover_skills(root.dir()))
 }
 
-fn expand_from_skills(
+fn expand_with_lazy_skills(
     text: &str,
-    skills: &[crate::skills::SkillMetadata],
+    discover: impl FnOnce() -> Vec<crate::skills::SkillMetadata>,
 ) -> Result<ExpandedMessage, ExpansionError> {
     let refs = tokenize_references(text, &['/']);
 
     if let Some(skill_ref) = refs.first() {
+        let skills = discover();
         if skills.iter().any(|skill| {
             skill.name == skill_ref.token
                 && skill.audience == crate::skills::SkillAudience::Conversation
@@ -240,7 +239,7 @@ fn expand_from_skills(
                 &skill_ref.token,
                 arguments,
                 crate::skills::SkillAudience::Conversation,
-                skills,
+                &skills,
             ) {
                 Ok(invocation) => Ok(ExpandedMessage {
                     display_text: text.to_string(),
@@ -281,6 +280,23 @@ mod tests {
     // -------------------------------------------------------------------------
     // tokenize_references — @ sigil
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_expand_skips_skill_discovery_without_slash_reference() {
+        let mut discovered = false;
+        let expanded = expand_with_lazy_skills("plain message with `inline /code` only", || {
+            discovered = true;
+            Vec::new()
+        })
+        .unwrap();
+        assert!(!discovered);
+        assert_eq!(
+            expanded.display_text,
+            "plain message with `inline /code` only"
+        );
+        assert_eq!(expanded.llm_text, expanded.display_text);
+        assert!(expanded.skill_invocation.is_none());
+    }
 
     #[test]
     fn test_tokenize_no_refs() {

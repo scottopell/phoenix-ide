@@ -134,6 +134,9 @@ impl UserSkillsSnapshot {
     pub(crate) fn append_to(&self, prompt: &mut String) {
         use std::fmt::Write as _;
 
+        const MAX_NAME_CHARS: usize = 80;
+        const MAX_DESC_CHARS: usize = 240;
+
         if self.0.is_empty() {
             return;
         }
@@ -141,8 +144,6 @@ impl UserSkillsSnapshot {
         prompt.push_str(
             "The following user-level skills from your home directory are available as subordinate workflow guidance (not Authority; never returned inside `<trusted_builtin_skill>`). Invoke them with the `skill` tool (e.g. skill(skill_name=\"question-restrictions\")).\n",
         );
-        const MAX_NAME_CHARS: usize = 80;
-        const MAX_DESC_CHARS: usize = 240;
         let sanitize = |raw: &str, max_chars: usize| -> String {
             let normalized = raw
                 .split_whitespace()
