@@ -1340,6 +1340,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "gmail_desktop_shared_management",
         sql: include_str!("migrations/gmail_desktop_shared_management.sql"),
     },
+    Migration {
+        version: 239,
+        name: "subagent_direct_writer_continuation",
+        sql: include_str!("migrations/subagent_direct_writer_continuation.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17929,6 +17934,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (239, "subagent_direct_writer_continuation"),
         (238, "gmail_desktop_shared_management"),
         (237, "mcp_oauth_consent_evidence_v1"),
         (236, "project_parent_first_multiroot"),
