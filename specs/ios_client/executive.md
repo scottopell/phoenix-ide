@@ -18,7 +18,7 @@ and hard-deletion lifecycle is normative in `ios_client_lifecycle.allium`.
 It composes with the existing server SSE and user-message queue contracts
 rather than duplicating their state machines.
 
-The shipped client still consumes legacy server project/mode vocabulary where the server emits it. The normative grounding surface instead binds files to exact attached WorkScopes and does not expose Project or hidden GitRepository as a mobile grouping or lifecycle object; the full file-browser and file-review annotation suite (`REQ-IOS-019` through `REQ-IOS-021`) remains deferred per ADR-309, while ADR-404 adds a narrow tap-only, root-bound read-only document sheet for in-conversation file links and an explicit same-origin web handoff for allowlisted web-only SPA routes.
+The shipped client still consumes legacy server project/mode vocabulary where the server emits it. The normative grounding surface instead binds files to exact attached WorkScopes and does not expose Project or hidden GitRepository as a mobile grouping or lifecycle object; the full file-browser and file-review annotation suite (`REQ-IOS-019` through `REQ-IOS-021`) remains deferred per ADR-309, while ADR-406 adds a narrow tap-only, root-bound read-only document sheet for in-conversation file links and an explicit same-origin web handoff for allowlisted web-only SPA routes.
 
 Unit coverage follows a contract-test pattern (see `ios/README.md`
 "Testing"): pure components get one test per rule of the contract they

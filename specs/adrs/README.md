@@ -134,6 +134,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [311](311_desktop-annotations-sit-in-the-conversation-margin.md) | Desktop annotations sit in the conversation margin | Accepted; partially supersedes 255, 304 and 305 | REQ-PF-019, REQ-CONV-014, REQ-CONV-023 |
 | [310](310_bash-and-mcp-children-get-an-explicit-environment.md) | Bash and stdio MCP children get an explicit environment, with a named Coordinator credential grant | Proposed | REQ-BASH-019, REQ-MCP-021 |
 | [309](309_ios-feedback-starts-from-durable-transcript-annotations.md) | iOS feedback starts from durable transcript annotations | Accepted | REQ-IOS-010, REQ-IOS-011, REQ-IOS-024–026 |
+| [406](406_ios-tap-only-read-only-document-sheet-and-web-route-handoff.md) | iOS tap-only read-only document sheet and explicit web-route handoff | Accepted; extends ADR-309 | REQ-IOS-010 |
 | [339](339_native-markdown-shows-unreferenced-footnotes.md) | Native Markdown shows footnotes that nothing refers to | Accepted; amends ADR-312 | REQ-IOS-010, REQ-IOS-025 |
 | [341](341_startup-reconcile-compares-pages.md) | The startup reconcile compares pages | Proposed | REQ-RET-003 |
 | [312](312_native-markdown-is-parsed-in-rust.md) | Native conversation Markdown is parsed in Rust | Accepted; amended by 339 | REQ-IOS-010, REQ-IOS-025 |
@@ -642,5 +643,3 @@ A direct credential-verified local owner can explicitly replace a bound native M
 An explicitly shared native OAuth slot uses Ember's trusted exact grant pin as the only tool selection: [401](401_share-embers-native-oauth-tool-selection.md), affecting REQ-MCP-024 and REQ-CEXT-010.
 
 An iOS note's passage may run from one text block of an agent message to another, with one selection over the views that draw them: [402](402_ios-notes-span-the-text-blocks-of-a-message.md), extending ADR-309 and affecting REQ-IOS-010 and REQ-IOS-025.
-
-iOS opens eligible in-conversation workspace and Coordinator-home document links on tap in a root-bound read-only sheet, jumps `#message-<id>` within the current conversation, and hands off exact allowlisted web-only SPA routes via explicit same-origin confirmation without building a file browser or overriding ADR-309's `REQ-IOS-019`–`021` deferral: [404](404_ios-tap-only-read-only-document-sheet-and-web-route-handoff.md), extending ADR-309 and affecting REQ-IOS-010.

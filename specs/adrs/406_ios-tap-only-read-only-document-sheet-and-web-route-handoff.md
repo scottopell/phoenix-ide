@@ -1,4 +1,4 @@
-# ADR-404: iOS tap-only read-only document sheet and explicit web-route handoff
+# ADR-406: iOS tap-only read-only document sheet and explicit web-route handoff
 
 - **Status:** Accepted
 - **Date:** 2026-12-28
