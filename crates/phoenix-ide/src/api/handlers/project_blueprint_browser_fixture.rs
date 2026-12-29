@@ -9883,7 +9883,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
         .unwrap();
     assert_eq!(staged.status, "delivery_pending");
     assert!(staged.claim_token.is_none());
-    let due = phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = 0 WHERE request_id = ?1 AND status = 'delivery_pending'")
+    let due = phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = NULL WHERE request_id = ?1 AND status = 'delivery_pending'")
         .bind(&request).execute(db.pool()).await.unwrap();
     assert_eq!(due.rows_affected(), 1);
     let mut blocker = sqlx::SqliteConnection::connect_with(
