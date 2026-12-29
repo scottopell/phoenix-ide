@@ -5599,8 +5599,10 @@ async fn coordinator_system_prompt_for_inspection(
     state
         .runtime
         .append_coordinator_extension_prompt(&conversation.product_conversation_id, &mut prompt);
-    crate::coordinator_home::UserSkillsSnapshot::capture(state.runtime.runtime_home())
-        .append_to(&mut prompt);
+    if catalog.is_some() {
+        crate::coordinator_home::UserSkillsSnapshot::capture(state.runtime.runtime_home())
+            .append_to(&mut prompt);
+    }
     crate::coordinator_home::append_context(
         &mut prompt,
         state

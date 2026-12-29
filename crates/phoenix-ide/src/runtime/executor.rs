@@ -12913,16 +12913,18 @@ where
                     capture().append_to(&mut system_prompt);
                 }
             }
-            if let Some(user_skills_home) = tool_executor.coordinator_user_skills_home() {
-                let capture_skills =
-                    || crate::coordinator_home::UserSkillsSnapshot::capture(&user_skills_home);
-                match purpose {
-                    OrdinaryRequestPurpose::Live => self
-                        .coordinator_user_skills
-                        .get_or_insert_with(capture_skills)
-                        .append_to(&mut system_prompt),
-                    OrdinaryRequestPurpose::SuccessorCapacity => {
-                        capture_skills().append_to(&mut system_prompt);
+            if tool_executor.coordinator_skill_catalog().is_some() {
+                if let Some(user_skills_home) = tool_executor.coordinator_user_skills_home() {
+                    let capture_skills =
+                        || crate::coordinator_home::UserSkillsSnapshot::capture(&user_skills_home);
+                    match purpose {
+                        OrdinaryRequestPurpose::Live => self
+                            .coordinator_user_skills
+                            .get_or_insert_with(capture_skills)
+                            .append_to(&mut system_prompt),
+                        OrdinaryRequestPurpose::SuccessorCapacity => {
+                            capture_skills().append_to(&mut system_prompt);
+                        }
                     }
                 }
             }

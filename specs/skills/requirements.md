@@ -178,7 +178,7 @@ demand.
 ### REQ-SK-008: Bound Skills to Their Runtime Audience
 
 WHEN a skill has no audience metadata
-THE SYSTEM SHALL make it available only to ordinary conversation discovery and invocation
+THE SYSTEM SHALL make it available to ordinary conversation discovery and invocation (and, for home-directory user-level skills only, to the Global Coordinator as subordinate workflow guidance below)
 
 WHEN a Phoenix built-in skill declares the `global-coordinator` audience
 THE SYSTEM SHALL include it only in the Global Coordinator catalog
