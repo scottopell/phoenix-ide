@@ -22,17 +22,18 @@ def workflow(name):
 class PrContract(unittest.TestCase):
     pr = workflow("apple-pr")
 
-    def test_only_label_selected_pr_jobs_call_mac_workflows(self):
+    def test_only_capability_selected_pr_jobs_call_mac_workflows(self):
         self.assertIn("types: [opened, reopened, synchronize, labeled]", self.pr)
         self.assertNotIn("pull_request_target:", self.pr)
         self.assertNotIn("secrets:", self.pr)
         self.assertNotIn(": write", self.pr)
-        for job, label, called in (
-            ("macos", "macos", "macos-app"), ("bash-launch", "macos", "bash-launch"),
-            ("helper", "macos", "release-helper"), ("ios", "ios", "ios"),
+        for job, output, called in (
+            ("macos-app", "macos_app", "macos-app"), ("native-launchd", "native_launchd", "macos-app"),
+            ("bash-launch", "bash_launch", "bash-launch"), ("helper", "helper", "release-helper"),
+            ("ios", "ios", "ios"),
         ):
             body = self.pr.split(f"\n  {job}:\n")[1].split("\n\n")[0]
-            self.assertIn(f"needs.select.outputs.{label} == 'true'", body)
+            self.assertIn(f"needs.select.outputs.{output} == 'true'", body)
             self.assertIn(f"uses: ./.github/workflows/{called}.yml", body)
             self.assertIn("source: ${{ github.event.pull_request.head.sha }}", body)
         for called in ("macos-app", "bash-launch", "release-helper", "ios"):
@@ -46,35 +47,47 @@ class PrContract(unittest.TestCase):
         self.assertNotIn("types: [opened, reopened, synchronize, labeled]", workflow("ci"))
 
     @unittest.skipUnless(shutil.which("jq"), "GitHub Ubuntu's jq is needed to exercise the actual selector")
-    def test_live_pr_label_selector(self):
-        # Execute the same shell and jq as the workflow; mock only GitHub's PR read.
+    def test_live_pr_selector_intersects_event_snapshot_and_current_state(self):
         script = self.pr.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
         script = "\n".join(line[10:] for line in script.splitlines())
         sha = "a" * 40
-        for action, label, snapshot, live, live_sha, expected in (
-            ("opened", "", [], [], sha, (False, False)),
-            ("labeled", "ci:macos", ["ci:macos", "ci:ios"], ["ci:macos", "ci:ios"], sha, (True, False)),
-            ("labeled", "ci:ios", ["ci:macos", "ci:ios"], ["ci:macos", "ci:ios"], sha, (False, True)),
-            ("labeled", "documentation", ["ci:ios"], ["ci:ios"], sha, (False, False)),
-            ("synchronize", "", ["ci:macos", "ci:ios"], ["ci:macos", "ci:ios"], sha, (True, True)),
-            ("reopened", "", ["ci:macos"], ["ci:macos"], sha, (True, False)),
-            ("synchronize", "", ["ci:macos", "ci:ios"], ["ci:ios"], sha, (False, True)),
-            ("synchronize", "", ["ci:macos"], ["ci:ios"], sha, (False, False)),
-            ("labeled", "ci:macos", ["ci:macos"], ["ci:macos"], "b" * 40, (False, False)),
-        ):
+        cases = (
+            # action, label, event snapshot, current labels, current sha, state, base, expected jobs
+            ("opened", "", [], [], sha, "open", "main", (False, False, False, False, False)),
+            ("labeled", "ci:macos", ["ci:macos", "ci:ios"], ["ci:macos", "ci:ios"], sha, "open", "main", (True, True, True, True, False)),
+            ("labeled", "ci:ios", ["ci:macos", "ci:ios"], ["ci:macos", "ci:ios"], sha, "open", "main", (False, False, False, False, True)),
+            ("labeled", "ci:app", ["ci:macos", "ci:app"], ["ci:macos", "ci:app"], sha, "open", "main", (True, False, False, False, False)),
+            ("labeled", "ci:bash", ["ci:macos", "ci:bash"], ["ci:macos", "ci:bash"], sha, "open", "main", (False, False, True, False, False)),
+            ("labeled", "documentation", ["ci:ios"], ["ci:ios"], sha, "open", "main", (False, False, False, False, False)),
+            ("synchronize", "", ["ci:macos", "ci:ios", "ci:app"], ["ci:macos", "ci:ios", "ci:app"], sha, "open", "main", (True, True, True, True, True)),
+            ("reopened", "", ["ci:macos"], ["ci:macos"], sha, "open", "main", (True, True, True, True, False)),
+            ("labeled", "ci:helper", ["ci:helper"], ["ci:helper"], sha, "open", "main", (False, False, False, True, False)),
+            ("synchronize", "", ["ci:launchd", "ci:bash"], ["ci:launchd", "ci:bash"], sha, "open", "main", (False, True, True, False, False)),
+            ("reopened", "", ["ci:launchd"], ["ci:launchd"], sha, "open", "main", (False, True, False, False, False)),
+            ("synchronize", "", ["ci:macos", "ci:ios"], ["ci:ios"], sha, "open", "main", (False, False, False, False, True)),
+            ("synchronize", "", ["ci:macos"], ["ci:ios"], sha, "open", "main", (False, False, False, False, False)),
+            ("labeled", "ci:app", ["ci:macos", "ci:app"], ["ci:macos"], sha, "open", "main", (False, False, False, False, False)),
+            ("labeled", "ci:macos", ["ci:macos"], ["ci:macos"], "b" * 40, "open", "main", (False, False, False, False, False)),
+            ("labeled", "ci:macos", ["ci:macos"], ["ci:macos"], sha, "closed", "main", (False, False, False, False, False)),
+            ("labeled", "ci:macos", ["ci:macos"], ["ci:macos"], sha, "open", "release", (False, False, False, False, False)),
+        )
+        for action, label, snapshot, live, live_sha, state, base, expected in cases:
             with self.subTest(action=action, label=label, snapshot=snapshot, live=live, live_sha=live_sha):
-                response = {"state": "open", "base": {"ref": "main"},
-                            "head": {"sha": live_sha, "repo": {"fork": True}},
+                response = {"state": state, "base": {"ref": base}, "head": {"sha": live_sha, "repo": {"fork": True}},
                             "labels": [{"name": name} for name in live]}
                 env = dict(os.environ, PR_DATA=json.dumps(response), REPO="owner/repo", PR="42",
                            HEAD=sha, ACTION=action, LABEL=label, GITHUB_OUTPUT="/dev/stdout",
-                           WANT_MACOS=json.dumps("ci:macos" in snapshot), WANT_IOS=json.dumps("ci:ios" in snapshot))
+                           WANT_MACOS=json.dumps("ci:macos" in snapshot), WANT_IOS=json.dumps("ci:ios" in snapshot),
+                           WANT_APP=json.dumps("ci:app" in snapshot), WANT_LAUNCHD=json.dumps("ci:launchd" in snapshot),
+                           WANT_BASH=json.dumps("ci:bash" in snapshot), WANT_HELPER=json.dumps("ci:helper" in snapshot))
                 result = subprocess.run(
                     ["bash", "-c", "gh() { printf '%s' \"$PR_DATA\"; }\n" + script], env=env,
                     text=True, capture_output=True, check=True,
                 )
                 self.assertEqual(result.stdout.splitlines(), [
-                    f"macos={json.dumps(expected[0])}", f"ios={json.dumps(expected[1])}",
+                    f"macos_app={json.dumps(expected[0])}", f"native_launchd={json.dumps(expected[1])}",
+                    f"bash_launch={json.dumps(expected[2])}", f"helper={json.dumps(expected[3])}",
+                    f"ios={json.dumps(expected[4])}",
                 ])
 
 

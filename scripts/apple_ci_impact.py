@@ -93,6 +93,10 @@ _RULES = (
         "scripts/systemd_deploy_helper.py", "tests/devpy/test_launchd_deploy.py",
         "tests/devpy/test_launchd_deploy_harness.py", "tests/devpy/test_launchd_restart.py",
     )),
+    ("native restart crate", ("native-launchd",), ("crates/phoenix-launchd/",)),
+    ("Gmail Desktop native file protection", ("native-launchd",), (
+        "crates/phoenix-mcp/src/gmail_desktop.rs", "crates/phoenix-mcp/src/gmail_desktop/",
+    )),
     ("launchd restart harness", ("macos-app", "native-launchd"), (
         "tests/integration/launchd_deploy_harness.py",
     )),

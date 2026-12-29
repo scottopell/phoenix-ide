@@ -4,10 +4,14 @@ PRs run the ordinary Linux checks. No GitHub Mac runner starts unless a maintain
 
 | Label | GitHub Mac jobs |
 | --- | --- |
-| `ci:macos` | Swift desktop app and packaging, native launchd restart, Bash launch, and release-helper qualification |
+| `ci:macos` | Full macOS app, native launchd restart, Bash launch, and release-helper qualification suites |
+| `ci:app` | Swift desktop app and packaging |
+| `ci:launchd` | Native launchd restart |
+| `ci:bash` | Bash launch |
+| `ci:helper` | macOS release-helper qualification |
 | `ci:ios` | iOS unit/device build and simulator fixture suites |
 
-Adding a label requests only that label's jobs for the current PR head, including on a draft. Pushes and reopens request all labels still present; removal stops future requests, not jobs already running. Fork PRs use read-only `pull_request` jobs without secrets and remain subject to GitHub's fork-run approval. The Linux advice job explains what main will test. It suggests a label only as an option for specific Apple risks, not for routine shared-Rust rebuilds or version-only packaging. Labels run full suites and are never required; add one only if you need the results before merge. The advice job never labels a PR or runs its code with a write token.
+Adding a narrow label requests only its suite for the current PR head; `ci:macos` and `ci:ios` remain full-suite requests. Multiple labels combine, and a broad `ci:macos` request still includes every macOS suite. Requests are limited to open PRs targeting this repository's `main`; draft PRs remain eligible. Pushes and reopens request all labels still present; removal stops future requests, not jobs already running. Fork PRs use read-only `pull_request` jobs without secrets and remain subject to GitHub's fork-run approval. The Linux advice job explains what main will test. It suggests the narrowest matching label only as an option for specific Apple risks, not for routine shared-Rust rebuilds or version-only packaging; incomplete impact suggests all available opt-ins because it cannot safely narrow. Broad labels run full suites; narrow labels run only their named suite. No label is required; add one only if you need the results before merge. The advice job never labels a PR or runs its code with a write token.
 
 For a PR to `main` that only bumps the `phoenix_ide` version in its package manifest and matching `Cargo.lock` entry, Linux CI verifies the complete tested merge diff and checks the new version against the release rules. The plan summary records what it proved. Early source checks and task validation still run; expensive Linux checks are skipped on that PR, not reported as tested. If a version bump includes other changes or the comparison cannot be proven, all Linux lanes run. Other PRs retain normal path selection. This doesn't affect Apple labels, full CI on `main`, or exact-source release-helper receipts.
 

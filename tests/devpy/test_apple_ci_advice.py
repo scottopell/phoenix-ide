@@ -15,12 +15,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("apple_ci_advice", ROOT / "scripts/apple_ci_advice.py")
 advice = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = advice
 SPEC.loader.exec_module(advice)
 REPO = "example/phoenix-ide"
 NUMBER = 18
 BASE, HEAD, MERGE_BASE = [c * 40 for c in "abc"]
 OPEN = advice.Snapshot(BASE, HEAD, True, frozenset())
 MAC, IOS = "ci:macos", "ci:ios"
+APP, LAUNCHD, BASH, HELPER = "ci:app", "ci:launchd", "ci:bash", "ci:helper"
 
 
 def impact(*suites, complete=True, premerge=None):
@@ -154,8 +156,10 @@ class AdviceReconcileTests(unittest.TestCase):
         self.compare.assert_called_once_with(MERGE_BASE, HEAD, cwd=self.cwd)
         body = self.github.create.call_args.args[0]
         self.assertIn("Routine Apple coverage on main:** native launchd, Mac helper qualification.", body)
-        self.assertIn(f"`{MAC}` runs the full suite: macOS app, native launchd, Bash launch, Mac helper qualification.", body)
-        self.assertIn("Neither label is required", body)
+        self.assertIn(f"`{LAUNCHD}` runs the full suite: native launchd.", body)
+        self.assertIn(f"`{HELPER}` runs the full suite: Mac helper qualification.", body)
+        self.assertNotIn(MAC, body)
+        self.assertIn("No label is required", body)
         self.assertIn(f"head `{HEAD}` against `main` at `{BASE}`", body)
         self.assertNotIn(IOS, body)
 
@@ -187,8 +191,9 @@ class AdviceReconcileTests(unittest.TestCase):
         self.github.owned_comments.return_value = []
         self.reconcile()
         (body,) = self.github.create.call_args.args
-        self.assertIn(MAC, body)
-        self.assertIn(IOS, body)
+        self.assertNotIn(MAC, body)
+        for label in (APP, LAUNCHD, BASH, HELPER, IOS):
+            self.assertIn(label, body)
 
     def test_no_impact_or_closed_clears_advice_and_out_of_scope_does_not_write(self):
         for state in (OPEN, replace(OPEN, open=False), None):
@@ -212,16 +217,49 @@ class AdviceReconcileTests(unittest.TestCase):
         self.reconcile()
         body = self.github.create.call_args.args[0]
         self.assertIn("could not be determined completely", body)
-        self.assertIn(MAC, body)
+        self.assertIn(APP, body)
+        self.assertIn(LAUNCHD, body)
+        self.assertIn(BASH, body)
+        self.assertIn(HELPER, body)
+        self.assertNotIn(MAC, body)
         self.assertNotIn(IOS, body)
+
+    def test_clear_advice_when_all_affected_suites_are_requested(self):
+        self.github.snapshot.return_value = replace(OPEN, labels=frozenset({BASH}))
+        self.github.owned_comments.return_value = [(9, "Old")]
+        self.compare.return_value = impact("bash-launch")
+        self.reconcile()
+        self.github.delete.assert_called_once_with(9)
+
+    def test_advice_deduplicates_and_respects_covered_narrow_and_broad_suites(self):
+        self.github.snapshot.return_value = replace(OPEN, labels=frozenset({BASH}))
+        self.compare.return_value = impact("bash-launch", "native-launchd")
+        self.reconcile()
+        body = self.github.create.call_args.args[0]
+        self.assertEqual(body.count("Bash launch"), 1)
+        self.assertNotIn(BASH, body)
+        self.assertIn(LAUNCHD, body)
+        self.assertNotIn(MAC, body)
+
+        self.github.reset_mock()
+        self.github.snapshot.return_value = replace(OPEN, labels=frozenset({MAC}))
+        self.compare.return_value = impact(*advice.SUITES, complete=False)
+        self.reconcile()
+        body = self.github.create.call_args.args[0]
+        for label in (APP, LAUNCHD, BASH, HELPER):
+            self.assertNotIn(label, body)
+        self.assertIn(IOS, body)
+        self.assertNotIn(MAC, body)
+        self.assertIn("could not be determined completely", body)
 
     def test_failed_git_comparison_is_unknown_not_no_impact(self):
         self.merge_base.side_effect = subprocess.CalledProcessError(1, "git")
         self.reconcile()
         self.compare.assert_not_called()
         (body,) = self.github.create.call_args.args
-        self.assertIn(MAC, body)
-        self.assertIn(IOS, body)
+        for label in (APP, LAUNCHD, BASH, HELPER, IOS):
+            self.assertIn(label, body)
+        self.assertNotIn(MAC, body)
 
     def test_revalidates_head_base_and_labels_before_any_write(self):
         for change in ({"head": "d" * 40}, {"base": "e" * 40}, {"labels": frozenset({MAC})}):
@@ -234,7 +272,10 @@ class AdviceReconcileTests(unittest.TestCase):
                 self.github.create.assert_called_once()
                 self.assertIn(current.head, body)
                 self.assertIn(current.base, body)
-                self.assertEqual(MAC in body, MAC not in current.labels)
+                broad_covered = MAC in current.labels
+                for label in (APP, LAUNCHD, BASH, HELPER):
+                    self.assertEqual(label in body, not broad_covered)
+                self.assertEqual(IOS in body, IOS not in current.labels)
 
     def test_repairs_write_racing_with_label_and_does_not_post_a_second_comment(self):
         labeled = replace(OPEN, labels=frozenset({MAC, IOS}))
