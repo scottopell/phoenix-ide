@@ -23,6 +23,7 @@ export class SyncQueue {
             op.payload.images || [],
             op.payload.files || [],
             op.payload.localId,
+            op.payload.expansionPolicy,
           );
         } catch (error) {
           if (!(error instanceof ConflictError && error.detail.error_type === 'target_unavailable')) throw error;

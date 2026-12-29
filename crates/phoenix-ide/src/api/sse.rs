@@ -729,6 +729,7 @@ mod tests {
 
     fn fixture_enriched_conversation() -> EnrichedConversation {
         EnrichedConversation {
+            chat_input_mode: None,
             inner: crate::runtime::PresentationConversation(fixture_conversation()),
             conv_mode_label: "explore".to_string(),
             branch_name: None,

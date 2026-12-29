@@ -2,7 +2,7 @@
 // Simplified: Pure get/put storage, no TTL or staleness logic
 
 import { generateUUID } from './utils/uuid';
-import type { Conversation, FileAttachment, ImageData } from './api';
+import type { ChatExpansionPolicy, Conversation, FileAttachment, ImageData } from './api';
 
 const DB_NAME = 'phoenix-ide-cache';
 const DB_VERSION = 2;
@@ -12,6 +12,7 @@ export interface PendingOperationPayload {
   images?: ImageData[];
   files?: FileAttachment[];
   localId?: string;
+  expansionPolicy?: ChatExpansionPolicy;
   name?: string;
 }
 

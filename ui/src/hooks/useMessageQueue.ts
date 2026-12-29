@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { generateUUID } from '../utils/uuid';
-import type { FileAttachment, ImageData, InputOrigin, QueuedSteeringMessage } from '../api';
+import type { ChatExpansionPolicy, FileAttachment, ImageData, InputOrigin, QueuedSteeringMessage } from '../api';
 
 /**
  * A queued message is either:
@@ -27,6 +27,7 @@ export interface QueuedMessage {
   localId: string;
   /** Owning conversation (`LocalQueueEntry.scope.conversation_id` in the spec). */
   conversationId: string;
+  expansionPolicy?: ChatExpansionPolicy;
   text: string;
   images: ImageData[];
   files?: FileAttachment[];
@@ -40,6 +41,7 @@ export interface QueuedMessage {
 
 /** The exact data needed to render a not-yet-delivered user bubble. */
 export interface PendingUserMessage {
+  expansionPolicy?: ChatExpansionPolicy;
   localId: string;
   origin?: InputOrigin;
   text: string;
@@ -117,7 +119,7 @@ interface UseMessageQueueReturn {
   /** All queued messages (pending or failed). Caller derives which to render where. */
   queuedMessages: QueuedMessage[];
   /** Add a new pending message to the queue. */
-  enqueue: (text: string, images?: ImageData[], files?: FileAttachment[]) => QueuedMessage;
+  enqueue: (text: string, images?: ImageData[], files?: FileAttachment[], expansionPolicy?: ChatExpansionPolicy) => QueuedMessage;
   /** Mark a message as failed. */
   markFailed: (localId: string) => void;
   /** Mark a direct message as accepted while awaiting its authoritative echo. */
@@ -230,11 +232,12 @@ export function useMessageQueue(conversationId: string | undefined): UseMessageQ
   // Add a new message to the queue. Callers gate sending on an active
   // conversation; the guard keeps the spec invariant (conversation_id != "")
   // true by construction rather than stamping an empty sentinel.
-  const enqueue = useCallback((text: string, images: ImageData[] = [], files: FileAttachment[] = []): QueuedMessage => {
+  const enqueue = useCallback((text: string, images: ImageData[] = [], files: FileAttachment[] = [], expansionPolicy?: ChatExpansionPolicy): QueuedMessage => {
     if (!conversationId) throw new Error('enqueue requires an active conversation');
     const msg: QueuedMessage = {
       localId: generateUUID(),
       conversationId,
+      ...(expansionPolicy === undefined ? {} : { expansionPolicy }),
       text,
       images,
       files,

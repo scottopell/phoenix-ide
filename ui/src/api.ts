@@ -172,7 +172,13 @@ export type EffortCapabilities =
     native_default?: NativeDefaultCapability;
   };
 
+export class ChatInputAdmissionError extends Error {}
+
+export type ChatExpansionPolicy = 'expand_references' | 'literal_text';
+export type ChatInputMode = 'standard' | 'managed_literal_text' | 'unavailable';
+
 export interface Conversation {
+  chat_input_mode?: ChatInputMode;
   id: string;
   slug: string;
   title?: string | null;
@@ -2359,6 +2365,7 @@ export const api = {
     images: ImageData[] = [],
     files: FileAttachment[] = [],
     localId: string,
+    expansionPolicy?: ChatExpansionPolicy,
   ): Promise<{ queued: boolean; steering?: boolean; already_persisted?: boolean }> {
     const resp = await fetch(`/api/conversations/${convId}/chat`, {
       method: 'POST',
@@ -2369,6 +2376,7 @@ export const api = {
         files,
         message_id: localId,
         user_agent: navigator.userAgent,
+        ...(expansionPolicy === undefined ? {} : { expansion_policy: expansionPolicy }),
       }),
     });
     if (resp.status === 422) {

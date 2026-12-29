@@ -71,3 +71,8 @@ WHEN a managed Project turn accesses a file using its scoped managed-file capabi
 ### REQ-PROJ-063: No-clobber creation
 
 WHEN a managed Project turn creates a file using its scoped managed-file capability, THE SYSTEM SHALL create it without replacing an existing directory entry. IF creation succeeds but a subsequent write or synchronization fails, THEN THE SYSTEM SHALL report a partial effect requiring inspection before retry.
+
+
+### REQ-PROJ-064: Managed follow-up input identity
+
+WHEN the ordinary conversation UI submits a new text-only follow-up to an authoritatively classified managed Project member, THE SYSTEM SHALL select literal-text expansion explicitly and retain that policy with the message identity through durable retry and replay. The classification SHALL NOT grant execution authority, and the server SHALL revalidate the member and workspace at admission. IF classification is unavailable or attachments are present, THEN THE SYSTEM SHALL preserve the unsent input and report that it cannot send. Existing queued messages SHALL retain their original expansion semantics.

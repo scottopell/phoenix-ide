@@ -215,6 +215,7 @@ function makeConversation(overrides: Partial<Conversation> = {}): Conversation {
     state: { type: 'idle' },
     archived: false,
     browser_session_active: false,
+    chat_input_mode: 'standard',
     terminal_uses_tmux: false,
     worktree_path: '/repo/.phoenix/worktrees/conv-archived',
     work_scope_key: 'worktree:/repo/.phoenix/worktrees/conv-archived',
@@ -1087,6 +1088,25 @@ describe('ConversationPage message delivery reconciliation', () => {
     });
     expect(screen.queryByText('must stay cancelled')).not.toBeInTheDocument();
     expect(store.getSnapshot(slug).steeringMessages).toEqual([]);
+  });
+
+  it('sends managed follow-ups with the literal policy', async () => {
+    const sendMessage = vi.spyOn(api, 'sendMessage').mockResolvedValue({ queued: true });
+    renderPage(makeConversation({ chat_input_mode: 'managed_literal_text' }));
+    const textbox = await screen.findByRole('textbox');
+    fireEvent.change(textbox, { target: { value: '/skill @file' } });
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledWith(conversationId, '/skill @file', [], [], expect.any(String), 'literal_text'));
+  });
+
+  it('retains the draft when input classification is unavailable', async () => {
+    const sendMessage = vi.spyOn(api, 'sendMessage');
+    renderPage(makeConversation({ chat_input_mode: 'unavailable' }));
+    const textbox = await screen.findByRole('textbox');
+    fireEvent.change(textbox, { target: { value: 'keep this' } });
+    fireEvent.click(screen.getByRole('button', { name: /send/i }));
+    await waitFor(() => expect(textbox).toHaveValue('keep this'));
+    expect(sendMessage).not.toHaveBeenCalled();
   });
 
   it('does not overwrite authoritative idle when SSE completes before the chat POST response', async () => {

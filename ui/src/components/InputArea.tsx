@@ -18,7 +18,7 @@ import { Square, SendHorizontal, Zap } from 'lucide-react';
 import type { QueuedMessage } from '../hooks';
 import { useDraftActions, useDraftValue, useScopedState, useInlineReferences, useMediaQuery } from '../hooks';
 import type { ConversationState, FileAttachment, ImageData } from '../api';
-import { api, ExpansionError, MAX_FILE_ATTACHMENT_SIZE, MAX_FILE_ATTACHMENTS, MAX_TOTAL_FILE_ATTACHMENT_SIZE } from '../api';
+import { api, ExpansionError, ChatInputAdmissionError, MAX_FILE_ATTACHMENT_SIZE, MAX_FILE_ATTACHMENTS, MAX_TOTAL_FILE_ATTACHMENT_SIZE } from '../api';
 import { canCancelConversationState, isAgentWorking, isCancellingState } from '../utils';
 import { ImageAttachments } from './ImageAttachments';
 import { useDictation } from './VoiceInput/VoiceRecorder';
@@ -85,6 +85,7 @@ interface InputAreaProps {
   failedMessages: QueuedMessage[];
   /** Conversation mode label (e.g. "Explore", "Work", "Direct") */
   convModeLabel?: string | undefined;
+  literalText?: boolean | undefined;
   /** Controlled draft text. This component is purely presentational —
    *  the source of truth lives in `DraftStore`, fed in by
    *  `<ConnectedInputArea>`. */
@@ -167,6 +168,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   isOffline,
   failedMessages,
   convModeLabel,
+  literalText = false,
   draft,
   onDraftChange,
   focusRequest,
@@ -239,6 +241,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
 
   const ir = useInlineReferences({
     cwd,
+    discoveryReady: !literalText,
     scopeKey,
     textareaRef,
     value: draft,
@@ -254,7 +257,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     field: () => textareaRef.current,
     value: draft,
     revision: () => draftRecovery?.readRevision() ?? owner.current.revision,
-    change: text => { setDraft(text); ir.onValueChange(text); },
+    change: text => { setDraft(text); if (literalText) setExpansionError(null); else ir.onValueChange(text); },
     ownership: recording => {
       if (owner.current.epoch === scopeEpoch) owner.current = { ...owner.current, revision: {}, recording };
     },
@@ -498,7 +501,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     try {
       await onSend(text, images, files);
     } catch (err) {
-      if (err instanceof ExpansionError || hasAnnotations) {
+      if (err instanceof ExpansionError || err instanceof ChatInputAdmissionError || hasAnnotations) {
         const rejection = { ...submitted, error: err instanceof ExpansionError ? err.detail.error : err instanceof Error ? err.message : 'Could not send your annotations.' };
         if (!restoreSubmission(rejection, submittedEpoch, clearedRevision, draftRevision)) {
           if (draftRecovery) draftRecovery.retainRejected(rejection);
@@ -534,13 +537,13 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.nativeEvent.isComposing) return;
-      if (refKeyDown(e)) return;
+      if (!literalText && refKeyDown(e)) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         handleSend();
       }
     },
-    [refKeyDown, handleSend],
+    [literalText, refKeyDown, handleSend],
   );
 
   // =========================================================================
@@ -550,8 +553,8 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   const handleChange = useCallback((e: ChangeEvent<HTMLTextAreaElement>) => {
     const newVal = e.target.value;
     setDraft(newVal);
-    refValueChange(newVal);
-  }, [setDraft, refValueChange]);
+    if (literalText) setExpansionError(null); else refValueChange(newVal);
+  }, [setDraft, refValueChange, literalText, setExpansionError]);
 
   // =========================================================================
   // Derived state
@@ -714,11 +717,12 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
 
       {/* Inline autocomplete dropdown (REQ-IR-004) */}
       <div className="iac-container">
-        {ir.dropdown}
+        {!literalText && ir.dropdown}
       </div>
 
       {/* Skill argument hint ghost text (REQ-IR-005) */}
-      {ir.skillArgumentHint && !ir.expansionError && (
+      {literalText && <div className="input-skill-hint">Managed Project: text only; references and skills are not expanded.</div>}
+      {!literalText && ir.skillArgumentHint && !ir.expansionError && (
         <div className="input-skill-hint" aria-live="polite">
           <span className="input-skill-hint-text">{ir.skillArgumentHint}</span>
         </div>
@@ -772,7 +776,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
             onChange={handleChange}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            onSelect={ir.onSelectionChange}
+            onSelect={literalText ? undefined : ir.onSelectionChange}
           />
           <div className="input-inline-actions">
             {quickAction && !agentWorking && (
@@ -786,6 +790,9 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
                   setQuickActionSending(true);
                   try {
                     await quickAction.send();
+                  } catch (error) {
+                    if (error instanceof ChatInputAdmissionError) setExpansionError(error.message);
+                    else throw error;
                   } finally {
                     setQuickActionSending(false);
                   }

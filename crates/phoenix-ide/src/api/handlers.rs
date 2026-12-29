@@ -1080,6 +1080,7 @@ fn enrich_conversation<C: Clone>(
     conv: &crate::db::Conversation<C>,
 ) -> crate::runtime::EnrichedConversation<C> {
     crate::runtime::EnrichedConversation {
+        chat_input_mode: None,
         conv_mode_label: conv.conv_mode.label().to_string(),
         branch_name: conv.conv_mode.branch_name().map(String::from),
         worktree_path: conv
@@ -1139,12 +1140,40 @@ fn enrich_conversation<C: Clone>(
 /// parent's slug is set so the UI can render a clickable breadcrumb. If the
 /// parent has been deleted the slug stays `None` and the UI renders unlinked
 /// text per REQ-SEED-003.
+async fn chat_input_mode(
+    state: &AppState,
+    conversation_id: &str,
+    mapped: bool,
+) -> crate::runtime::ChatInputMode {
+    if mapped {
+        #[cfg(unix)]
+        {
+            match state.runtime.managed_member_request(conversation_id).await {
+                Ok(Some(_)) => crate::runtime::ChatInputMode::ManagedLiteralText,
+                Ok(None) => crate::runtime::ChatInputMode::Unavailable,
+                Err(error) => {
+                    tracing::warn!(conversation_id = %conversation_id, %error, "managed chat input classification failed");
+                    crate::runtime::ChatInputMode::Unavailable
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            crate::runtime::ChatInputMode::Unavailable
+        }
+    } else {
+        crate::runtime::ChatInputMode::Standard
+    }
+}
+
 async fn enrich_conversation_with_seed(
     state: &AppState,
     conv: &crate::db::Conversation,
     include_cached_pr: bool,
 ) -> Result<crate::runtime::EnrichedConversation, AppError> {
     let mut enriched = enrich_conversation_with_runtime(state, conv);
+    let mapped = state.db.conversation_has_project_mapping(&conv.id).await?;
+    enriched.chat_input_mode = Some(chat_input_mode(state, &conv.id, mapped).await);
     let named = named_coordinator_name(state, conv).await?.is_some();
     if named {
         enriched.work_scope_key =
@@ -1176,7 +1205,7 @@ async fn enrich_conversation_with_seed(
             enriched.parent_conversation_slug = parent.slug;
         }
     }
-    if state.db.conversation_has_project_mapping(&conv.id).await? {
+    if mapped {
         return Ok(enriched);
     }
     // Reflect current `BrowserSessionManager` state at hydration. The single
@@ -1436,6 +1465,15 @@ async fn conversation_to_json(
     cached_pr: Option<&crate::runtime::CachedPrSummary>,
 ) -> Value {
     let mut enriched = enrich_conversation_with_runtime(state, conv);
+    enriched.chat_input_mode = Some(
+        match state.db.conversation_has_project_mapping(&conv.id).await {
+            Ok(mapped) => chat_input_mode(state, &conv.id, mapped).await,
+            Err(error) => {
+                tracing::warn!(conversation_id = %conv.id, %error, "chat input classification failed");
+                crate::runtime::ChatInputMode::Unavailable
+            }
+        },
+    );
     enriched.access_plan = match state
         .runtime
         .db()
@@ -19874,10 +19912,15 @@ default = ["down", "up", "plain"]
         let conv = state.db.get_conversation("plan-json").await.unwrap();
         let single = conversation_to_json(&state, &conv, None).await;
         assert_eq!(single["access_plan"], "beta");
+        assert_eq!(single["chat_input_mode"], "standard");
         let enriched = enrich_conversation_with_seed(&state, &conv, false)
             .await
             .unwrap();
         assert_eq!(enriched.access_plan.as_deref(), Some("beta"));
+        assert!(matches!(
+            enriched.chat_input_mode,
+            Some(crate::runtime::ChatInputMode::Standard)
+        ));
 
         let Json(list) = list_conversations(State(state.clone())).await.unwrap();
         let by_id = |id: &str| {

@@ -2479,6 +2479,8 @@ impl<C: PublicState> serde::Serialize for PresentationConversation<C> {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(bound = "C: PublicState")]
 pub struct EnrichedConversation<C = ConvState> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_input_mode: Option<ChatInputMode>,
     #[serde(flatten)]
     pub inner: PresentationConversation<C>,
     pub conv_mode_label: String,
@@ -2539,6 +2541,14 @@ pub struct EnrichedConversation<C = ConvState> {
     pub cached_pr: Option<CachedPrSummary>,
     /// Access plan the conversation is pinned to; `None` until first pinned.
     pub access_plan: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatInputMode {
+    Standard,
+    ManagedLiteralText,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
