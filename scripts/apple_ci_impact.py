@@ -52,7 +52,7 @@ def _impact(reasons: Mapping[str, tuple[str, ...]], *, complete=True, version_on
 # Rules accumulate: the desktop job also runs Python deployment tests, but the
 # native job's --restart-only harness does not run the Python activation helper.
 _RULES = (
-    ("macOS Swift app and packaging", ("macos-app",), ("macos/Phoenix/",)),
+    ("macOS Swift app and packaging", ("macos-app",), ("macos/Phoenix/", "crates/phoenix-ide/src/api/dictation/mlx.py")),
     ("iOS app or Markdown library", ("ios",), (
         "ios/", "crates/phoenix-markdown/", "crates/phoenix-markdown-ffi/",
         "scripts/build-ios-markdown.sh", "scripts/ios_capture_skips.sh",

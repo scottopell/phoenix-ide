@@ -37,12 +37,81 @@ enum WebKitStoragePartition: Equatable {
     }
 }
 
+/// Each committed primary navigation owns its asynchronous lookup and speech grants.
+@MainActor
+final class PrimaryDocument {
+    final class Grant {}
+    private let navigation: AnyObject
+    private var generation: String?
+    private var lastSequence = 0
+    private(set) var grant: Grant?
+
+    init(navigation: AnyObject) { self.navigation = navigation }
+
+    func matches(_ navigation: AnyObject) -> Bool { self.navigation === navigation }
+
+    func identify(_ value: String, current: PrimaryDocument?) -> Bool {
+        guard self === current, generation == nil, !value.isEmpty else { return false }
+        generation = value
+        return true
+    }
+
+    func acceptReport(_ value: String, sequence: Int) -> Bool {
+        guard generation == value, sequence > lastSequence else { return false }
+        lastSequence = sequence
+        return true
+    }
+
+    func authorizeSpeech(sequence: Int, ownerVerified: Bool) {
+        guard generation != nil, sequence == lastSequence else { return }
+        guard ownerVerified else { revokeSpeech(); return }
+        if grant == nil { grant = Grant() }
+    }
+
+    func isCurrentReport(_ sequence: Int) -> Bool { sequence == lastSequence }
+    func revokeSpeech() { grant = nil }
+    func speechGrant(for value: String) -> Grant? { generation == value ? grant : nil }
+}
+
+@MainActor
+final class PrimaryNavigation {
+    private var provisional: AnyObject?
+    private(set) var document: PrimaryDocument?
+
+    func start(_ navigation: AnyObject) { provisional = navigation }
+
+    func commit(_ navigation: AnyObject?) {
+        retire()
+        if let navigation { document = PrimaryDocument(navigation: navigation) }
+    }
+
+    func retire() {
+        provisional = nil
+        document?.revokeSpeech()
+        document = nil
+    }
+
+    func failProvisional(_ navigation: AnyObject) -> Bool {
+        guard provisional === navigation else { return false }
+        provisional = nil
+        return true
+    }
+
+    func failCommitted(_ navigation: AnyObject) -> Bool {
+        guard document?.matches(navigation) == true else { return false }
+        document?.revokeSpeech()
+        document = nil
+        return true
+    }
+}
+
 struct WebViewWrapper: NSViewRepresentable {
     let origin: PhoenixOrigin
     let initialPath: String?
     let storagePartition: WebKitStoragePartition
     let operation: ServerManager.ConnectionOperationToken
     let browserEnvironment: BrowserEnvironment
+    let canDictateOnMac: @MainActor () -> Bool
     let onWebViewReady: (WKWebView, ServerManager.ConnectionOperationToken) -> Void
     let onDeployment: (Result<DeploymentInfo, Error>, ServerManager.ConnectionOperationToken) -> Void
     let onAuthenticationRequired: (ServerManager.ConnectionOperationToken) -> Void
@@ -53,6 +122,7 @@ struct WebViewWrapper: NSViewRepresentable {
         storagePartition: WebKitStoragePartition,
         operation: ServerManager.ConnectionOperationToken,
         browserEnvironment: BrowserEnvironment,
+        canDictateOnMac: @escaping @MainActor () -> Bool,
         onWebViewReady: @escaping (WKWebView, ServerManager.ConnectionOperationToken) -> Void,
         onDeployment: @escaping (Result<DeploymentInfo, Error>, ServerManager.ConnectionOperationToken) -> Void,
         onAuthenticationRequired: @escaping (ServerManager.ConnectionOperationToken) -> Void
@@ -62,6 +132,7 @@ struct WebViewWrapper: NSViewRepresentable {
         self.storagePartition = storagePartition
         self.operation = operation
         self.browserEnvironment = browserEnvironment
+        self.canDictateOnMac = canDictateOnMac
         self.onWebViewReady = onWebViewReady
         self.onDeployment = onDeployment
         self.onAuthenticationRequired = onAuthenticationRequired
@@ -69,10 +140,14 @@ struct WebViewWrapper: NSViewRepresentable {
 
     private static let authenticationBridgeScript = """
     (() => {
-      const deploymentDocumentGeneration = crypto.randomUUID();
-      window.__phoenixMacDeploymentGeneration = deploymentDocumentGeneration;
+      window.__phoenixMacActivateDocument = () => {
+        window.__phoenixMacDeploymentGeneration = crypto.randomUUID();
+        return window.__phoenixMacDeploymentGeneration;
+      };
       let deploymentRequestSequence = 0;
       const reportDeployment = async () => {
+        const deploymentDocumentGeneration = window.__phoenixMacDeploymentGeneration;
+        if (!deploymentDocumentGeneration) return;
         const sequence = ++deploymentRequestSequence;
         try {
           const response = await window.fetch('/api/deployment', { credentials: 'same-origin' });
@@ -100,6 +175,11 @@ struct WebViewWrapper: NSViewRepresentable {
         configuration.websiteDataStore = storagePartition.dataStore
         configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
         configuration.mediaTypesRequiringUserActionForPlayback = []
+        if let runtime = MacDictation.Runtime.installed() {
+            context.coordinator.dictation = MacDictation(runtime: runtime)
+            context.coordinator.canDictateOnMac = canDictateOnMac
+            configuration.userContentController.addScriptMessageHandler(context.coordinator, contentWorld: .page, name: "phoenixDictation")
+        }
         configuration.userContentController.add(context.coordinator, name: "phoenixDeployment")
         configuration.userContentController.addUserScript(WKUserScript(
             source: Self.authenticationBridgeScript,
@@ -119,6 +199,10 @@ struct WebViewWrapper: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {}
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.retireDocument()
+        coordinator.webView = nil
+        webView.navigationDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "phoenixDictation", contentWorld: .page)
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "phoenixDeployment")
     }
 
@@ -134,7 +218,7 @@ struct WebViewWrapper: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
         let origin: PhoenixOrigin
         let role: BrowserSurfaceRole
         let operation: ServerManager.ConnectionOperationToken
@@ -143,11 +227,73 @@ struct WebViewWrapper: NSViewRepresentable {
         let onDeployment: (Result<DeploymentInfo, Error>, ServerManager.ConnectionOperationToken) -> Void
         let onAuthenticationRequired: (ServerManager.ConnectionOperationToken) -> Void
         weak var webView: WKWebView?
-        private var latestDeploymentGeneration: String?
-        private var retiredDeploymentGenerations = Set<String>()
-        private var latestDeploymentSequence = 0
-        private var committedDocumentGeneration: String?
+        private let primary = PrimaryNavigation()
+        var document: PrimaryDocument? { primary.document }
         private var userActivatedMainNavigation = false
+        var dictation: MacDictation?
+        var canDictateOnMac: @MainActor () -> Bool = { false }
+
+        private func resetDictation() {
+            document?.revokeSpeech()
+            dictation?.cancel()
+        }
+
+        func retireDocument() {
+            primary.retire()
+            dictation?.cancel()
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            guard role == .primary, self.webView === webView, let navigation else { return }
+            primary.start(navigation)
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            guard role == .primary, self.webView === webView else { return }
+            primary.commit(navigation)
+            dictation?.cancel()
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if self.webView === webView { retireDocument() }
+        }
+
+        func userContentController(
+            _ controller: WKUserContentController, didReceive message: WKScriptMessage,
+            replyHandler: @escaping @MainActor (Any?, String?) -> Void
+        ) {
+            guard message.name == "phoenixDictation", role == .primary, let dictation,
+                  let webView, message.webView === webView, message.frameInfo.isMainFrame,
+                  let sourceURL = message.frameInfo.request.url, origin.exactlyMatches(sourceURL),
+                  let body = message.body as? [String: Any], let kind = body["kind"] as? String,
+                  let generation = body["generation"] as? String,
+                  let grant = document?.speechGrant(for: generation), canDictateOnMac() else {
+                replyHandler(nil, "Dictation unavailable"); return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.document?.grant === grant, self.canDictateOnMac() else {
+                    replyHandler(nil, "Dictation unavailable"); return
+                }
+                do {
+                    let result: Any
+                    switch kind {
+                    case "available": result = ["models": await dictation.available()]
+                    case "cancel", "transcribe":
+                        guard let raw = body["id"] as? String, let id = UUID(uuidString: raw) else { throw MacDictation.Failure.invalid }
+                        if kind == "cancel" { dictation.cancel(id); result = true }
+                        else {
+                            guard let rawModel = body["model"] as? String,
+                                  let model = MacDictation.Model(rawValue: rawModel),
+                                  let pcm = body["pcm"] as? String else { throw MacDictation.Failure.invalid }
+                            result = try await dictation.transcribe(id: id, model: model, payload: pcm)
+                        }
+                    default: throw MacDictation.Failure.invalid
+                    }
+                    guard self.document?.grant === grant, self.canDictateOnMac() else { throw MacDictation.Failure.unavailable }
+                    replyHandler(result, nil)
+                } catch { replyHandler(nil, "Dictation unavailable") }
+            }
+        }
 
         init(
             origin: PhoenixOrigin,
@@ -259,14 +405,13 @@ struct WebViewWrapper: NSViewRepresentable {
                 return
             }
             guard role == .primary else { return }
+            guard self.webView === webView, let navigation, let document,
+                  document.matches(navigation) else { return }
             onWebViewReady(webView, operation)
-            webView.evaluateJavaScript("window.__phoenixMacDeploymentGeneration") { [weak self, weak webView] value, _ in
-                guard let self,
-                      let webView,
-                      let generation = value as? String else { return }
-                self.committedDocumentGeneration = generation
-                self.latestDeploymentGeneration = nil
-                self.latestDeploymentSequence = 0
+            webView.evaluateJavaScript("window.__phoenixMacActivateDocument?.()") { [weak self, weak webView] value, _ in
+                guard let self, let webView, self.webView === webView,
+                      let generation = value as? String,
+                      document.identify(generation, current: self.document) else { return }
                 self.verifyDeployment(webView)
             }
         }
@@ -276,7 +421,9 @@ struct WebViewWrapper: NSViewRepresentable {
             didFailProvisionalNavigation navigation: WKNavigation!,
             withError error: Error
         ) {
-            guard role == .primary, WebViewNavigationFailureDecision.shouldReport(error) else { return }
+            guard role == .primary, self.webView === webView, let navigation,
+                  primary.failProvisional(navigation), WebViewNavigationFailureDecision.shouldReport(error) else { return }
+            retireDocument()
             onDeployment(.failure(error), operation)
         }
 
@@ -285,7 +432,10 @@ struct WebViewWrapper: NSViewRepresentable {
             didFail navigation: WKNavigation!,
             withError error: Error
         ) {
-            guard role == .primary, WebViewNavigationFailureDecision.shouldReport(error) else { return }
+            guard role == .primary, self.webView === webView, let navigation,
+                  primary.failCommitted(navigation) else { return }
+            dictation?.cancel()
+            guard WebViewNavigationFailureDecision.shouldReport(error) else { return }
             onDeployment(.failure(error), operation)
         }
 
@@ -402,39 +552,57 @@ struct WebViewWrapper: NSViewRepresentable {
                   let generation = body["generation"] as? String,
                   let sequence = body["sequence"] as? Int,
                   let status = body["status"] as? Int else { return }
-            guard generation == committedDocumentGeneration,
-                  !retiredDeploymentGenerations.contains(generation) else { return }
-            if generation == latestDeploymentGeneration {
-                guard sequence > latestDeploymentSequence else { return }
-            } else {
-                if let latestDeploymentGeneration {
-                    retiredDeploymentGenerations.insert(latestDeploymentGeneration)
-                }
-                latestDeploymentGeneration = generation
-                latestDeploymentSequence = 0
-            }
-            latestDeploymentSequence = sequence
+            guard let document, document.acceptReport(generation, sequence: sequence) else { return }
             let responseURL = body["responseURL"] as? String
             guard DeploymentBridgeResponseDecision.accepts(
                 responseURL: responseURL,
                 expectedOrigin: origin
             ) else {
+                resetDictation()
                 onDeployment(.failure(WebViewVerificationError.crossOriginResponse), operation)
                 return
             }
             if status == 401 {
+                resetDictation()
                 onAuthenticationRequired(operation)
                 return
             }
-            guard status == 200, let value = body["body"] else {
+            guard status == 200, let value = body["body"], JSONSerialization.isValidJSONObject(value) else {
+                resetDictation()
                 onDeployment(.failure(WebViewVerificationError.httpStatus(status)), operation)
                 return
             }
             do {
                 let data = try JSONSerialization.data(withJSONObject: value)
                 onDeployment(.success(try JSONDecoder().decode(DeploymentInfo.self, from: data)), operation)
+                guard self.document === document else { return }
+                guard dictation != nil, canDictateOnMac(), let webView else { resetDictation(); return }
+                verifySpeechOwner(webView, document: document, sequence: sequence)
             } catch {
+                resetDictation()
                 onDeployment(.failure(error), operation)
+            }
+        }
+
+        private func verifySpeechOwner(_ webView: WKWebView, document: PrimaryDocument, sequence: Int) {
+            Task { @MainActor [weak self, weak webView] in
+                guard let webView, self?.document === document, document.isCurrentReport(sequence) else { return }
+                let verified = try? await webView.callAsyncJavaScript("""
+                    const response = await fetch('/api/auth/status', {
+                        credentials: 'same-origin', mode: 'same-origin', cache: 'no-store', redirect: 'error',
+                        signal: AbortSignal.timeout(5000)
+                    });
+                    if (response.status !== 200) return false;
+                    const status = await response.json();
+                    return status.auth_required === true && status.authenticated === true;
+                    """, arguments: [:], in: nil, contentWorld: .defaultClient)
+                guard let self, self.webView === webView, self.document === document,
+                      document.isCurrentReport(sequence) else { return }
+                let owner = (verified as? Bool) == true && self.canDictateOnMac()
+                    && webView.url.map { self.origin.exactlyMatches($0) } == true
+                document.authorizeSpeech(sequence: sequence, ownerVerified: owner)
+                if !owner { self.resetDictation() }
+                _ = try? await webView.evaluateJavaScript("window.dispatchEvent(new Event('phoenix:mac-dictation'))")
             }
         }
 

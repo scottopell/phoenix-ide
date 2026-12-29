@@ -10,9 +10,11 @@
 		B40783092B6F5D0000C7A123 /* PhoenixApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40783202B6F5D0000C7A123 /* PhoenixApp.swift */; };
 		B40783102B6F5D0000C7A123 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40783212B6F5D0000C7A123 /* AppDelegate.swift */; };
 		B40783112B6F5D0000C7A123 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B40783222B6F5D0000C7A123 /* Assets.xcassets */; };
+		805AADF04B8F492AAFABBCE3 /* mlx.py in Resources */ = {isa = PBXBuildFile; fileRef = 805AADF04B8F492AAFABBCE4 /* mlx.py */; };
 		B40783132B6F5D0000C7A123 /* GlobalHotkey.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40783252B6F5D0000C7A123 /* GlobalHotkey.swift */; };
 		B40783152B6F5D0000C7A123 /* Configuration.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40783272B6F5D0000C7A123 /* Configuration.swift */; };
 		B40783162B6F5D0000C7A123 /* WebViewWrapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40783282B6F5D0000C7A123 /* WebViewWrapper.swift */; };
+		805AADF04B8F492AAFABBCE1 /* MacDictation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 805AADF04B8F492AAFABBCE2 /* MacDictation.swift */; };
 		B40783172B6F5D0000C7A123 /* ServerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40783292B6F5D0000C7A123 /* ServerManager.swift */; };
 		B40783182B6F5D0000C7A123 /* LoadingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4078330AB6F5D0000C7A123 /* LoadingView.swift */; };
 		B40783192B6F5D0000C7A123 /* ErrorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4078331AB6F5D0000C7A123 /* ErrorView.swift */; };
@@ -29,11 +31,13 @@
 		B40783202B6F5D0000C7A123 /* PhoenixApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoenixApp.swift; sourceTree = "<group>"; };
 		B40783212B6F5D0000C7A123 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		B40783222B6F5D0000C7A123 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		805AADF04B8F492AAFABBCE4 /* mlx.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = "../../crates/phoenix-ide/src/api/dictation/mlx.py"; sourceTree = SOURCE_ROOT; };
 		B40783232B6F5D0000C7A123 /* Phoenix.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Phoenix.entitlements; sourceTree = "<group>"; };
 		B40783242B6F5D0000C7A123 /* Phoenix.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Phoenix.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B40783252B6F5D0000C7A123 /* GlobalHotkey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalHotkey.swift; sourceTree = "<group>"; };
 		B40783272B6F5D0000C7A123 /* Configuration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Configuration.swift; sourceTree = "<group>"; };
 		B40783282B6F5D0000C7A123 /* WebViewWrapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewWrapper.swift; sourceTree = "<group>"; };
+		805AADF04B8F492AAFABBCE2 /* MacDictation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacDictation.swift; sourceTree = "<group>"; };
 		B40783292B6F5D0000C7A123 /* ServerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerManager.swift; sourceTree = "<group>"; };
 		B4078330AB6F5D0000C7A123 /* LoadingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadingView.swift; sourceTree = "<group>"; };
 		B4078331AB6F5D0000C7A123 /* ErrorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ErrorView.swift; sourceTree = "<group>"; };
@@ -79,12 +83,14 @@
 				B4078336AB6F5D0000C7A123 /* LoginShellAndHelper.swift */,
 				B4078337AB6F5D0000C7A123 /* OnboardingView.swift */,
 				B40783282B6F5D0000C7A123 /* WebViewWrapper.swift */,
+				805AADF04B8F492AAFABBCE2 /* MacDictation.swift */,
 				B40783292B6F5D0000C7A123 /* ServerManager.swift */,
 				B4078333AB6F5D0000C7A123 /* ServerStatusView.swift */,
 				B4078330AB6F5D0000C7A123 /* LoadingView.swift */,
 				B4078331AB6F5D0000C7A123 /* ErrorView.swift */,
 				B40783252B6F5D0000C7A123 /* GlobalHotkey.swift */,
 				B40783222B6F5D0000C7A123 /* Assets.xcassets */,
+				805AADF04B8F492AAFABBCE4 /* mlx.py */,
 				B4078334AB6F5D0000C7A123 /* Info.plist */,
 				B40783232B6F5D0000C7A123 /* Phoenix.entitlements */,
 			);
@@ -159,6 +165,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B40783112B6F5D0000C7A123 /* Assets.xcassets in Resources */,
+				805AADF04B8F492AAFABBCE3 /* mlx.py in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -189,6 +196,7 @@
 				B40783132B6F5D0000C7A123 /* GlobalHotkey.swift in Sources */,
 				B40783152B6F5D0000C7A123 /* Configuration.swift in Sources */,
 				B40783162B6F5D0000C7A123 /* WebViewWrapper.swift in Sources */,
+				805AADF04B8F492AAFABBCE1 /* MacDictation.swift in Sources */,
 				B40783172B6F5D0000C7A123 /* ServerManager.swift in Sources */,
 				B407831A2B6F5D0000C7A123 /* ServerStatusView.swift in Sources */,
 				B40783182B6F5D0000C7A123 /* LoadingView.swift in Sources */,
