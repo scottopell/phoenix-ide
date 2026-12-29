@@ -636,6 +636,57 @@ async fn check_dual_stack_owner_review(state: &AppState, receipt: &str, cookie: 
     }
 }
 
+async fn assert_disabled_slot_does_not_suggest_sign_in(
+    app: &Router,
+    db: &crate::db::Database,
+    manager: &McpClientManager,
+    cookie: &str,
+    product: &ProductConversationId,
+) {
+    let saved = db.get_mcp_oauth_token(SLOT).await.unwrap().unwrap();
+    let mut expired = saved.token.clone();
+    expired.expires_at = 1;
+    assert!(db
+        .refresh_mcp_oauth_token(saved.grant_id, &expired)
+        .await
+        .unwrap());
+    let path = format!(
+        "/api/mcp/status?consumer_slot={SLOT}&consumer_tool={TOOL}&consumer_product={product}"
+    );
+    for (disabled, expected) in [
+        (false, "access_expired_renewal_unverified"),
+        (true, "unavailable"),
+    ] {
+        if disabled {
+            manager.disable_server(SLOT).await;
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                owner_review_request(
+                    &path,
+                    Some(LOOPBACK_PEER),
+                    Some(cookie),
+                    Some("same-origin"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["status"], expected);
+        assert_eq!(status["saved_expiry"], "expired");
+    }
+    manager.enable_server(SLOT).await;
+    assert!(db
+        .refresh_mcp_oauth_token(saved.grant_id, &saved.token)
+        .await
+        .unwrap());
+}
+
 async fn assert_passive_consumer_status(
     state: &AppState,
     cookie: &str,
@@ -647,6 +698,8 @@ async fn assert_passive_consumer_status(
     let deployment = Arc::make_mut(&mut state.deployment);
     deployment.bind_address = "[::]:32100".parse().unwrap();
     deployment.tls.enabled = true;
+    let db = state.db.clone();
+    let manager = state.mcp_manager.clone();
     let app = crate::api::handlers::create_router(state);
     let before = {
         let seen = traffic.lock().unwrap();
@@ -684,6 +737,7 @@ async fn assert_passive_consumer_status(
         assert!(!String::from_utf8_lossy(&bytes).contains(grant));
         assert!(!String::from_utf8_lossy(&bytes).contains(ACCESS));
     }
+    assert_disabled_slot_does_not_suggest_sign_in(&app, &db, &manager, cookie, product).await;
     let response = app
         .oneshot(
             owner_review_request(

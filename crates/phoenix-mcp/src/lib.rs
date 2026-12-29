@@ -5984,6 +5984,36 @@ impl McpClientManager {
         }
     }
 
+    /// Check whether an expired saved grant still belongs to the current native slot.
+    /// No recovery, catalog fetch, or provider call is performed.
+    pub async fn observe_expired_named_binding(
+        &self,
+        slot: &str,
+        pin: &NativeOAuthToolPin,
+    ) -> bool {
+        let Ok(binding) = self.bind_connection(slot).await else {
+            return false;
+        };
+        if !matches!(&binding.config, McpServerConfig::Http {
+            url, auth: HttpAuth::OAuth(_), ..
+        } if url == &pin.endpoint)
+        {
+            return false;
+        }
+        let snapshot = self
+            .native_slot_access()
+            .current_native_snapshot(
+                &self.oauth,
+                slot,
+                &binding.config,
+                binding.handle.incarnation,
+                binding.epoch,
+            )
+            .await;
+        matches!(snapshot.as_ref().map(|snapshot| &snapshot.state),
+            Some(SupervisorState::Ready(server)) if server.matches_replacement_predecessor(pin.grant_id))
+    }
+
     /// Observe a named tool's exact configured reference and cached serving
     /// catalog. Unlike bind/dispatch, this cannot start provider recovery.
     ///

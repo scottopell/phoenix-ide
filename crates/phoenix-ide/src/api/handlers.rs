@@ -10707,14 +10707,21 @@ async fn mcp_named_consumer_status(
         });
     let observation = compare(Consumer::Named(product.as_str()), review, facts, tool, now);
     let check = match observation.review {
-        ReviewComparison::ReferenceMatches if observation.saved_expiry == SavedExpiry::Expired => {
-            LocalCheck::SignInRequired
-        }
         ReviewComparison::ReferenceMatches => {
             let Some(pin) = pin else {
                 return mcp_consumer_reply(ConsumerStatus::Unavailable, observation.saved_expiry);
             };
-            if state
+            if observation.saved_expiry == SavedExpiry::Expired {
+                if state
+                    .mcp_manager
+                    .observe_expired_named_binding(slot, pin)
+                    .await
+                {
+                    LocalCheck::SignInRequired
+                } else {
+                    LocalCheck::Unavailable
+                }
+            } else if state
                 .mcp_manager
                 .observe_cached_named_tool(slot, tool, pin)
                 .await
