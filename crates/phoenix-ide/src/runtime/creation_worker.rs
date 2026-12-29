@@ -6932,6 +6932,8 @@ mod product_creation_delivery_replay_tests {
                 .unwrap()
                 .unwrap(),
         };
+        sqlx::query("CREATE TABLE managed_project_members (request_id TEXT PRIMARY KEY, delivery_claim_state TEXT NOT NULL)")
+            .execute(db.pool()).await.unwrap();
         let fingerprint = "product-create:legacy-published-worker".to_string();
         db.append_product_creation_steering_entry(
             &delivery,
@@ -6962,6 +6964,10 @@ mod product_creation_delivery_replay_tests {
             .resolve_ordinary_product_conversation(delivery.job.product_conversation_id.as_str())
             .await
             .is_ok());
+        sqlx::query("DROP TABLE managed_project_members")
+            .execute(db.pool())
+            .await
+            .unwrap();
         assert!(db
             .remove_steering_entry("legacy-published-conversation", "legacy-published-worker")
             .await

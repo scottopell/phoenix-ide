@@ -14339,6 +14339,8 @@ mod product_creation_tests {
         let path = path.to_str().unwrap();
         let db = Database::open_prefix_for_test(path, 226).await.unwrap();
         install_seed_only_custody_epoch(&db).await;
+        sqlx::query("CREATE TABLE managed_project_members (request_id TEXT PRIMARY KEY, delivery_claim_state TEXT NOT NULL)")
+            .execute(db.pool()).await.unwrap();
         let delivery = staged_delivery(&db, "legacy-published").await;
         let product_id = delivery.job.product_conversation_id.clone();
         let fingerprint = "product-create:legacy-published".to_string();
@@ -14363,6 +14365,10 @@ mod product_creation_tests {
             .await
             .is_ok());
 
+        sqlx::query("DROP TABLE managed_project_members")
+            .execute(db.pool())
+            .await
+            .unwrap();
         db.accept_product_creation("legacy-interrupted", &intent("/repo/old", "interrupted"))
             .await
             .unwrap();
