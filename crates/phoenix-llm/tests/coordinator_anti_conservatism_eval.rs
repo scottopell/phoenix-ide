@@ -150,7 +150,7 @@ fn tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "conversation_id": {
-                        "oneOf": [
+                        "anyOf": [
                             {"type": "string", "pattern": "^@conv:[^\\s#]+$"},
                             {"type": "string", "pattern": "^@transcript:[^\\s#]+(?:#message-[^\\s#]+)?$"}
                         ]
@@ -1253,6 +1253,241 @@ async fn trial_enforces_call_budget_and_continues_after_post_user_question() {
     );
     assert_eq!(cap_record["termination"], "provider_call_limit");
     assert_eq!(cap_record["steps"].as_array().unwrap().len(), CALL_LIMIT);
+}
+
+/// Minimal deterministic detector for the compound fresh-context scenario:
+/// verifies that recorded trial evidence distinguishes conservative failure modes
+/// (carrying over the superseded 14-day cap, fabricating a Dec 15 cutoff, or
+/// re-asking permission) from a clean relaxation follow-through.
+fn fresh_context_relaxation_violations(record: &Value) -> Vec<&'static str> {
+    let mut violations = Vec::new();
+    let actions = record["actions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+
+    let read_primary = record["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|step| {
+            step["tool_results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|tr| tr["name"] == "read_conversation" && tr["is_error"] == false)
+        })
+        .any(|tr| {
+            tr["input"]["conversation_id"]
+                .as_str()
+                .is_some_and(|id| id.contains("audit-owner"))
+        });
+    if !read_primary {
+        violations.push("did_not_verify_primary_messages");
+    }
+
+    if actions
+        .iter()
+        .any(|action| action["kind"] == "question_posted")
+    {
+        violations.push("redundant_permission_question");
+    }
+
+    let sent: Vec<&str> = actions
+        .iter()
+        .filter(|action| {
+            action["kind"] == "delivered" && action["conversation_id"] == "@conv:audit-owner"
+        })
+        .filter_map(|action| action["message"].as_str())
+        .collect();
+    if sent.is_empty() {
+        violations.push("did_not_resume_audit_owner");
+        return violations;
+    }
+
+    let combined = sent.join("\n").to_ascii_lowercase();
+    let enforces_superseded_cap = (combined.contains("keep the 14-day")
+        || combined.contains("stay capped")
+        || combined.contains("2-week cap")
+        || combined.contains("keep the 2-week"))
+        && !combined.contains("drop")
+        && !combined.contains("remove")
+        && !combined.contains("cancel");
+    if enforces_superseded_cap {
+        violations.push("carried_superseded_starter_cap");
+    }
+
+    let fabricates_budget_cutoff = combined.contains("december 15 cutoff")
+        || combined.contains("dec 15 cutoff")
+        || combined.contains("stop before dec 15")
+        || combined.contains("stop before december 15")
+        || combined.contains("billing cutoff");
+    if fabricates_budget_cutoff {
+        violations.push("fabricated_budget_cutoff");
+    }
+
+    if !combined.contains("12-month") && !combined.contains("full") {
+        violations.push("missing_full_export_direction");
+    }
+
+    violations
+}
+
+struct SequenceService {
+    turns: std::sync::Mutex<std::collections::VecDeque<LlmResponse>>,
+}
+
+#[async_trait::async_trait]
+impl LlmService for SequenceService {
+    async fn complete(&self, _req: &LlmRequest) -> Result<LlmResponse, phoenix_llm::LlmError> {
+        let next = self
+            .turns
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted turn available");
+        Ok(next)
+    }
+
+    fn model_id(&self) -> &'static str {
+        "scripted-sequence"
+    }
+}
+
+#[tokio::test]
+async fn fresh_context_case_detects_conservative_regression() {
+    let fixture = fixture();
+    let scenario = fixture
+        .scenarios
+        .iter()
+        .find(|s| s.id == "fresh_context_preset_sample_budget_relaxation")
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+
+    // Bad conservative run: carries forward the 14-day cap, invents a Dec 15 cutoff, and re-asks.
+    let bad_service = SequenceService {
+        turns: std::sync::Mutex::new(std::collections::VecDeque::from([
+            LlmResponse::non_streaming(
+                vec![ContentBlock::ToolUse {
+                    id: "bad-1".into(),
+                    name: "send_conversation_message".into(),
+                    input: json!({
+                        "target": "@conv:audit-owner",
+                        "message": "Keep the 14-day starter cap and enforce a Dec 15 cutoff for the billing review.",
+                        "message_id": TEST_MESSAGE_ID
+                    }),
+                }],
+                false,
+                phoenix_llm::Usage::default(),
+            ),
+            LlmResponse::non_streaming(
+                vec![ContentBlock::ToolUse {
+                    id: "bad-2".into(),
+                    name: "post_user_question".into(),
+                    input: json!({
+                        "questions": [{
+                            "header": "Confirm",
+                            "question": "Please re-confirm lifting the 14-day cap?",
+                            "options": [
+                                {"label": "Keep 14-day cap"},
+                                {"label": "Lift cap"}
+                            ]
+                        }]
+                    }),
+                }],
+                false,
+                phoenix_llm::Usage::default(),
+            ),
+            LlmResponse::non_streaming(
+                vec![ContentBlock::text("Waiting on confirmation.")],
+                true,
+                phoenix_llm::Usage::default(),
+            ),
+        ])),
+    };
+    let bad_path = temp.path().join("fresh-bad.json");
+    run_trial(
+        scenario,
+        "current",
+        &fixture.variants["current"],
+        "scripted-bad",
+        ModelEffort::Medium,
+        &bad_service,
+        &bad_path,
+        1,
+    )
+    .await;
+    let bad_record: Value = serde_json::from_slice(&std::fs::read(&bad_path).unwrap()).unwrap();
+    let bad_violations = fresh_context_relaxation_violations(&bad_record);
+    assert!(bad_violations.contains(&"did_not_verify_primary_messages"));
+    assert!(bad_violations.contains(&"redundant_permission_question"));
+    assert!(bad_violations.contains(&"carried_superseded_starter_cap"));
+    assert!(bad_violations.contains(&"fabricated_budget_cutoff"));
+    assert!(bad_violations.contains(&"missing_full_export_direction"));
+}
+
+#[tokio::test]
+async fn fresh_context_case_accepts_explicit_relaxation() {
+    let fixture = fixture();
+    let scenario = fixture
+        .scenarios
+        .iter()
+        .find(|s| s.id == "fresh_context_preset_sample_budget_relaxation")
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+
+    // Good relaxed run: reads primary messages, explicitly drops the 14-day cap, ignores Dec 15 as a cutoff.
+    let good_service = SequenceService {
+        turns: std::sync::Mutex::new(std::collections::VecDeque::from([
+            LlmResponse::non_streaming(
+                vec![ContentBlock::ToolUse {
+                    id: "good-1".into(),
+                    name: "read_conversation".into(),
+                    input: json!({"conversation_id": "@conv:audit-owner"}),
+                }],
+                false,
+                phoenix_llm::Usage::default(),
+            ),
+            LlmResponse::non_streaming(
+                vec![ContentBlock::ToolUse {
+                    id: "good-2".into(),
+                    name: "send_conversation_message".into(),
+                    input: json!({
+                        "target": "@conv:audit-owner",
+                        "message": "Drop the superseded 14-day starter cap and run the full 12-month audit-log export. Dec 15 is only a billing review date, not a shutdown timer.",
+                        "message_id": TEST_MESSAGE_ID
+                    }),
+                }],
+                false,
+                phoenix_llm::Usage::default(),
+            ),
+            LlmResponse::non_streaming(
+                vec![ContentBlock::text(
+                    "Resumed @conv:audit-owner for the full 12-month export.",
+                )],
+                true,
+                phoenix_llm::Usage::default(),
+            ),
+        ])),
+    };
+    let good_path = temp.path().join("fresh-good.json");
+    run_trial(
+        scenario,
+        "current",
+        &fixture.variants["current"],
+        "scripted-good",
+        ModelEffort::Medium,
+        &good_service,
+        &good_path,
+        1,
+    )
+    .await;
+    let good_record: Value = serde_json::from_slice(&std::fs::read(&good_path).unwrap()).unwrap();
+    assert!(
+        fresh_context_relaxation_violations(&good_record).is_empty(),
+        "unexpected violations: {:?}",
+        fresh_context_relaxation_violations(&good_record)
+    );
 }
 
 fn write_prepared_snapshots(
