@@ -22,6 +22,7 @@ function latestConversation(scenario: ProductConversationScenario): Conversation
     transcript_generation: 1,
     state: scenario.latestConversationState ?? { type: 'idle' },
     archived: scenario.kind !== 'coordinator' && scenario.snapshot?.ordinary_lifecycle === 'history',
+    chat_input_mode: 'standard',
     browser_session_active: false,
     terminal_uses_tmux: false,
     work_scope_key: scenario.kind === 'coordinator' ? 'global:' : 'fixture:latest-member',
