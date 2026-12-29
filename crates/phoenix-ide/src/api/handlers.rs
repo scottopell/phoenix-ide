@@ -122,6 +122,8 @@ const STREAMING_ROUTES: &[&str] = &[
 const MAX_REMOTE_QUERY_REQUEST_BODY_BYTES: usize = 100 * 1024;
 
 const MCP_STATUS_PATH: &str = "/api/mcp/status";
+const MCP_SAVED_DESKTOP_GRANT_PATH: &str =
+    "/api/mcp/servers/{name}/saved-desktop-grant/{kind}/{grant}";
 const MCP_OAUTH_RECEIPT_PATH: &str = "/api/mcp/oauth/receipt/{id}";
 
 async fn peer_fallback_auth(
@@ -493,6 +495,7 @@ pub(crate) fn create_router_with_inventory(
         .route("/api/projects", get(list_projects))
         // Model info (REQ-API-009)
         .route("/api/models", get(list_models))
+        .route(super::dictation::PATH, super::dictation::route())
         .route(
             "/api/access-plans/{plan}/connectivity-check",
             post(check_plan_connectivity),
@@ -561,6 +564,10 @@ pub(crate) fn create_router_with_inventory(
             post(crate::slack_gateway::http::inspect),
         )
         .route(MCP_STATUS_PATH, get(mcp_status))
+        .route(
+            MCP_SAVED_DESKTOP_GRANT_PATH,
+            delete(remove_mcp_desktop_grant),
+        )
         .route("/api/mcp/reload", post(reload_mcp))
         .route("/api/mcp/servers/{name}/disable", post(disable_mcp_server))
         .route("/api/mcp/servers/{name}/enable", post(enable_mcp_server))
@@ -10546,15 +10553,22 @@ async fn mcp_review_response(
         .extensions()
         .get::<axum::extract::MatchedPath>()
         .is_some_and(|path| path.as_str() == MCP_OAUTH_RECEIPT_PATH);
-    let inspection = request.uri().path() == MCP_STATUS_PATH
-        && Query::<McpStatusQuery>::try_from_uri(request.uri()).map_or(true, |Query(query)| {
-            query.ember_grant.is_some()
-                || query.fresh_scope_slot.is_some()
-                || query.fresh_scope_predecessor.is_some()
-                || query.consumer_slot.is_some()
-                || query.consumer_tool.is_some()
-                || query.consumer_product.is_some()
-        });
+    let inspection = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|path| path.as_str() == MCP_SAVED_DESKTOP_GRANT_PATH)
+        || (request.uri().path() == MCP_STATUS_PATH
+            && Query::<McpStatusQuery>::try_from_uri(request.uri()).map_or(
+                true,
+                |Query(query)| {
+                    query.ember_grant.is_some()
+                        || query.fresh_scope_slot.is_some()
+                        || query.fresh_scope_predecessor.is_some()
+                        || query.consumer_slot.is_some()
+                        || query.consumer_tool.is_some()
+                        || query.consumer_product.is_some()
+                },
+            ));
     let denied = if (receipt || inspection) && state.password.is_none() {
         super::auth::reject_disallowed_passwordless_review_origin(
             &request,
@@ -10895,6 +10909,13 @@ async fn mcp_status(
                         "status": "review_required",
                         "grant_id": grant_id,
                     }),
+                    NativeOAuthGrantReview::SavedManagementIneligible(grant_id) => {
+                        serde_json::json!({
+                            "status": "not_eligible",
+                            "reason": "gmail_desktop_management_saved_ineligible",
+                            "saved_grant_id": grant_id,
+                        })
+                    }
                     NativeOAuthGrantReview::ReauthorizationRequired => serde_json::json!({
                         "status": "not_eligible",
                         "reason": "native_oauth_reauthorization_required",
@@ -10909,6 +10930,40 @@ async fn mcp_status(
         }
     };
     mcp_inspection_response(response)
+}
+
+async fn remove_mcp_desktop_grant(
+    State(state): State<AppState>,
+    _owner: super::auth::OwnerAuthenticated,
+    axum::Extension(ingress): axum::Extension<super::auth::OwnerIngress>,
+    Path((name, kind, grant_id)): Path<(
+        String,
+        phoenix_core::mcp_oauth_grant::RemovableGmailDesktopGrantKind,
+        phoenix_core::mcp_oauth_grant::McpOAuthGrantId,
+    )>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+) -> StatusCode {
+    if !matches!(ingress, super::auth::OwnerIngress::CredentialVerified)
+        || !mcp_direct_owner_local(&state, peer.as_ref(), &headers, true)
+    {
+        return StatusCode::FORBIDDEN;
+    }
+    if !phoenix_skills::external::is_valid_extension_name(&name) {
+        return StatusCode::BAD_REQUEST;
+    }
+    match state
+        .mcp_manager
+        .remove_saved_gmail_desktop_grant(
+            &name,
+            phoenix_core::mcp_oauth_grant::RemovableGmailDesktopGrant { grant_id, kind },
+        )
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::CONFLICT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 fn mcp_inspection_response(mut response: Response) -> Response {
@@ -10948,6 +11003,8 @@ async fn reload_mcp(State(state): State<AppState>) -> impl IntoResponse {
 #[serde(deny_unknown_fields)]
 struct ConfirmMcpReplacement {
     replace_predecessor: phoenix_core::mcp_oauth_grant::McpOAuthGrantId,
+    #[serde(default)]
+    gmail_management: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -11006,7 +11063,11 @@ async fn reauthorize_mcp_server(
             Some(OwnerMcpReplacement::Confirmed(body)) => {
                 state
                     .mcp_manager
-                    .begin_ready_reauthorization(&name, Some(body.replace_predecessor))
+                    .begin_confirmed_reauthorization(
+                        &name,
+                        Some(body.replace_predecessor),
+                        body.gmail_management,
+                    )
                     .await
             }
             None => {
@@ -11187,7 +11248,12 @@ async fn mcp_oauth_callback(
                                 .remember_native_oauth_completion(&completed)
                         })
                         .flatten();
-                    let (title, detail) = if completed.needs_ready_reconnect() {
+                    let (title, detail) = if completed.saved_management() {
+                        (
+                            "Gmail permissions saved",
+                            "No tools are enabled by this sign-in. Review the exact grant and update the trusted shared tool selection before use.".to_owned(),
+                        )
+                    } else if completed.needs_ready_reconnect() {
                         (
                             "Authorization saved; connection not ready",
                             phoenix_mcp::oauth::OAuthCallbackError::ReadyReconnect.to_string(),

@@ -22,20 +22,69 @@ pub(super) fn http_client_builder() -> reqwest::ClientBuilder {
         .retry(reqwest::retry::never());
     #[cfg(test)]
     let builder = builder.dns_resolver(std::sync::Arc::new(NoTestDns));
+    #[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+    let builder = if fixture_enabled() {
+        builder.dns_resolver(std::sync::Arc::new(NoTestDns))
+    } else {
+        builder
+    };
     builder
 }
 
-// The pinned Google hosts cannot resolve in unit tests. Numeric loopback fixtures do not need DNS.
-#[cfg(test)]
+// The pinned Google hosts cannot resolve in synthetic tests. Numeric loopback does not need DNS.
+#[cfg(any(test, feature = "gmail-desktop-test-support"))]
 struct NoTestDns;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "gmail-desktop-test-support"))]
 impl reqwest::dns::Resolve for NoTestDns {
     fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async {
-            Err(std::io::Error::other("Gmail Desktop unit tests do not use DNS").into())
+            Err(std::io::Error::other("Gmail Desktop fixtures do not use DNS").into())
         })
     }
+}
+
+#[cfg(feature = "gmail-desktop-test-support")]
+static FIXTURE_ORIGIN: std::sync::OnceLock<reqwest::Url> = std::sync::OnceLock::new();
+
+#[cfg(feature = "gmail-desktop-test-support")]
+pub(super) fn install_fixture_origin(addr: std::net::SocketAddrV4) {
+    assert!(addr.ip().is_loopback() && addr.port() != 0);
+    FIXTURE_ORIGIN
+        .set(reqwest::Url::parse(&format!("http://{addr}/")).unwrap())
+        .expect("one Gmail Desktop transport fixture per process");
+}
+
+#[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+fn fixture_enabled() -> bool {
+    FIXTURE_ORIGIN.get().is_some()
+        || std::env::var("PHOENIX_MCP_BROWSER_ISOLATED").as_deref()
+            == Ok("gmail-desktop-management")
+}
+
+#[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+pub(super) fn reject_non_desktop_fixture_http() -> Result<(), String> {
+    if fixture_enabled() {
+        return Err("Non-Desktop MCP HTTP is disabled in the isolated Gmail fixture".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+pub(super) fn fixture_url(pinned: &str) -> Option<reqwest::Url> {
+    if !fixture_enabled() {
+        return None;
+    }
+    let mut target = FIXTURE_ORIGIN
+        .get()
+        .expect("install the numeric loopback origin before constructing Gmail fixture requests")
+        .clone();
+    target.set_path(
+        reqwest::Url::parse(pinned)
+            .expect("valid pinned URL")
+            .path(),
+    );
+    Some(target)
 }
 
 #[cfg(target_os = "macos")]

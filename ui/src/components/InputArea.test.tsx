@@ -4,7 +4,6 @@ import { InputArea, ConnectedInputArea } from './InputArea';
 import { DraftStore } from '../conversation/DraftStore';
 import { DraftContext } from '../conversation/DraftContext';
 import { AgentMessage } from './MessageComponents';
-import { VoicePermission } from './VoiceInput/VoicePermission';
 import type { ComposerFocusRequest, ComposerQuickAction, InputAreaHandle } from './InputArea';
 import type { ConversationState, Message, SkillEntry } from '../api';
 import { api } from '../api';
@@ -14,21 +13,6 @@ import { useState } from 'react';
 import { ExpansionError } from '../api';
 import { setTestViewportWidth } from '../testFixtures/viewport';
 import type { FileAttachment, ImageData } from '../api';
-import type { ComponentProps } from 'react';
-
-const voice = vi.hoisted(() => ({ props: null as ComponentProps<typeof import('./VoiceInput').VoiceRecorder> | null }));
-vi.mock('./VoiceInput', async () => {
-  const { forwardRef, useImperativeHandle } = await import('react');
-  return {
-    isWebSpeechSupported: () => true,
-    VoiceRecorder: forwardRef<import('./VoiceInput/VoiceRecorder').VoiceRecorderHandle, ComponentProps<typeof import('./VoiceInput').VoiceRecorder>>((props, ref) => {
-      voice.props = props;
-      useImperativeHandle(ref, () => ({ retire() {} }));
-      return null;
-    }),
-  };
-});
-
 function deferredSend() {
   let reject!: (error: Error) => void;
   const promise = new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; });
@@ -218,19 +202,6 @@ describe('InputArea rejected submission ownership', () => {
     expect(screen.getByText('Unsent message')).toBeInTheDocument();
   });
 
-  it('recovers submitted voice final plus interim as ordinary text and ignores retired callbacks', async () => {
-    const pending = deferredSend();
-    render(<RecoveryHarness send={pending.send} />);
-    act(() => voice.props?.onStart?.());
-    act(() => voice.props?.onSpeech?.('final'));
-    act(() => voice.props?.onInterim?.('partial'));
-    const retired = voice.props;
-    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
-    act(() => { retired?.onSpeech?.('late'); retired?.onInterim?.('late'); retired?.onEnd?.(); });
-    await rejectExpansion(pending);
-    expect(screen.getByRole('textbox')).toHaveValue('  /broken-skill final partial');
-  });
-
   it('uses the atomic store revision even when external insertion and deletion have not rendered', async () => {
     const pending = deferredSend();
     const store = new DraftStore();
@@ -355,32 +326,6 @@ describe('InputArea rejected submission ownership', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('does not auto-restore after a newer silent recording starts and ends', async () => {
-    const pending = deferredSend();
-    render(<RecoveryHarness send={pending.send} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
-    act(() => voice.props?.onStart?.());
-    act(() => voice.props?.onEnd?.());
-    await rejectExpansion(pending);
-    expect(screen.getByRole('textbox')).toHaveValue('');
-    expect(screen.getByText('Unsent message')).toBeInTheDocument();
-  });
-
-  it('preserves a newer recording instead of reviving a submitted voice session', async () => {
-    const pending = deferredSend();
-    render(<RecoveryHarness send={pending.send} />);
-    act(() => voice.props?.onStart?.());
-    act(() => voice.props?.onInterim?.('first'));
-    const retired = voice.props;
-    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
-    act(() => voice.props?.onStart?.());
-    act(() => voice.props?.onInterim?.('new recording'));
-    act(() => { retired?.onSpeech?.('late final'); retired?.onInterim?.('late interim'); retired?.onEnd?.(); });
-    await rejectExpansion(pending);
-    expect(screen.getByRole('textbox')).toHaveValue('new recording');
-    fireEvent.click(screen.getByText('Unsent message'));
-    expect(screen.getByRole('button', { name: 'Restore unsent message' })).toBeDisabled();
-  });
 });
 
 const idleState: ConversationState = { type: 'idle' };
@@ -429,24 +374,6 @@ function renderInput({
     />,
   );
 }
-
-describe('VoicePermission form safety', () => {
-  it('marks every dialog action as a non-submit button', () => {
-    render(
-      <form>
-        <VoicePermission
-          error={{ type: 'permission', message: 'Allow microphone', recoverable: true }}
-          onRetry={() => {}}
-          onDismiss={() => {}}
-        />
-      </form>,
-    );
-
-    for (const button of screen.getAllByRole('button')) {
-      expect(button).toHaveAttribute('type', 'button');
-    }
-  });
-});
 
 describe('InputArea controlled-draft contract', () => {
   it('renders the draft prop and re-renders when the prop changes', () => {

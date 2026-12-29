@@ -427,6 +427,8 @@ impl std::error::Error for ProjectSeedIdError {}
 
 #[derive(Error, Debug)]
 pub enum DbError {
+    #[error("Saved Gmail Desktop grant is protected from ordinary replacement")]
+    McpManagementGrantProtected,
     #[error("Ember liveness allowance or target changed")]
     EmberLivenessStale,
     #[error("Ember liveness blocked: {0:?}")]
@@ -1043,9 +1045,14 @@ use phoenix_core::domain::mcp_consent::{
     LegacyScopeSnapshot, ScopeObservation, MAX_CONSENT_SCOPE_BYTES,
 };
 
+use phoenix_core::mcp_oauth_grant::{
+    exact_gmail_desktop_scopes, GmailDesktopManagementUpgrade, GMAIL_DESKTOP_MANAGEMENT_SCOPES,
+    GMAIL_DESKTOP_READ_SCOPES,
+};
 pub use phoenix_core::mcp_oauth_grant::{
     GmailDesktopBinding, McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
 };
+use phoenix_core::mcp_oauth_grant::{RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind};
 
 /// OAuth credentials for one MCP server, audience-bound to `resource_uri`.
 /// `scopes` is space-separated; `expires_at` is Unix seconds.
@@ -1172,13 +1179,19 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthTokenRow {
                 gmail_desktop_binding: row
                     .try_get::<Option<&[u8]>, _>("gmail_desktop_binding")?
                     .map(|bytes| {
-                        bytes
-                            .try_into()
-                            .map(GmailDesktopBinding::from_bytes)
-                            .map_err(|error| sqlx::Error::ColumnDecode {
-                                index: "gmail_desktop_binding".to_owned(),
-                                source: Box::new(error),
-                            })
+                        let management: bool = row.try_get("gmail_desktop_management")?;
+                        let bytes =
+                            bytes
+                                .try_into()
+                                .map_err(|error| sqlx::Error::ColumnDecode {
+                                    index: "gmail_desktop_binding".to_owned(),
+                                    source: Box::new(error),
+                                })?;
+                        Ok::<_, sqlx::Error>(if management {
+                            GmailDesktopBinding::SharedManagement(bytes)
+                        } else {
+                            GmailDesktopBinding::Configured(bytes)
+                        })
                     })
                     .transpose()?,
                 refresh_target: match row.try_get::<Option<String>, _>("refresh_issuer")? {
@@ -4593,7 +4606,7 @@ impl Database {
         Ok(sqlx::query_as(
             "SELECT server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
                     loopback_registration_id, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id,
-                    gmail_desktop_binding
+                    gmail_desktop_binding, gmail_desktop_management
              FROM mcp_oauth_tokens WHERE server_name = ?1",
         )
         .bind(server_name)
@@ -4700,17 +4713,34 @@ impl Database {
         Ok(Some(McpOAuthConsentEvidence { request, issued }))
     }
 
+    fn desktop_read_scope_texts() -> [String; 2] {
+        let [messages, labels] = GMAIL_DESKTOP_READ_SCOPES;
+        [
+            format!("{messages} {labels}"),
+            format!("{labels} {messages}"),
+        ]
+    }
+
     /// Save a new grant and its evidence in the same database write.
     ///
     /// # Errors
-    /// Returns a [`DbError`] if `SQLite` cannot save the grant.
+    /// Returns [`DbError::McpManagementGrantProtected`] if the write would insert a
+    /// management grant or overwrite a protected Desktop grant, or another [`DbError`]
+    /// if the database operation fails.
     pub async fn replace_mcp_oauth_token(
         &self,
         token: &McpOAuthTokenWrite,
     ) -> DbResult<McpOAuthGrantId> {
+        if token
+            .gmail_desktop_binding
+            .is_some_and(GmailDesktopBinding::is_management)
+        {
+            return Err(DbError::McpManagementGrantProtected);
+        }
         let (mode, scope, source, issued) = initial_scope_evidence(token);
         let grant_id = McpOAuthGrantId::generate();
-        sqlx::query(
+        let [read, read_reversed] = Self::desktop_read_scope_texts();
+        let changed = sqlx::query(
             "INSERT INTO mcp_oauth_tokens
              (server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
               loopback_registration_id, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id,
@@ -4729,7 +4759,9 @@ impl Database {
                  broker_rotation_state = excluded.broker_rotation_state,
                  broker_accepted_registration = NULL,
                  consent_scope_mode_v1 = excluded.consent_scope_mode_v1, consent_scope_text_v1 = excluded.consent_scope_text_v1,
-                 consent_source_v1 = excluded.consent_source_v1, issued_scope_evidence_v1 = excluded.issued_scope_evidence_v1",
+                 consent_source_v1 = excluded.consent_source_v1, issued_scope_evidence_v1 = excluded.issued_scope_evidence_v1
+             WHERE mcp_oauth_tokens.gmail_desktop_management = 0
+               AND (mcp_oauth_tokens.gmail_desktop_binding IS NULL OR mcp_oauth_tokens.scopes IN (?17, ?18))",
         )
         .bind(&token.server_name)
         .bind(&token.resource_uri)
@@ -4744,8 +4776,12 @@ impl Database {
         .bind(token.refresh_target.as_ref().map(|target| target.client_id.as_str()))
         .bind(token.gmail_desktop_binding.as_ref().map(|binding| binding.as_bytes().as_slice()))
         .bind(mode).bind(scope).bind(source).bind(issued)
+        .bind(read).bind(read_reversed)
         .execute(&self.pool)
         .await?;
+        if changed.rows_affected() != 1 {
+            return Err(DbError::McpManagementGrantProtected);
+        }
         Ok(grant_id)
     }
 
@@ -4779,8 +4815,11 @@ impl Database {
                     .refresh_token
                     .as_ref()
                     .is_none_or(|refresh_token| refresh_token.trim().is_empty()))
-            || (token.gmail_desktop_binding.is_some()
-                && (expected_target.is_none() || token.loopback_registration_id.is_some()))
+            || token.gmail_desktop_binding.is_some_and(|binding| {
+                binding.is_management()
+                    || expected_target.is_none()
+                    || token.loopback_registration_id.is_some()
+            })
             || predecessor == replacement
             || expected_scopes.is_empty()
             || token.expires_at <= now
@@ -4803,6 +4842,7 @@ impl Database {
                  AND grant_id = ?12 AND scopes = ?13
                  AND refresh_issuer IS ?17 AND refresh_endpoint IS ?18 AND refresh_client_id IS ?19
                  AND gmail_desktop_binding IS ?20 AND broker_rotation_state = 0
+                 AND gmail_desktop_management = 0
                  AND loopback_registration_id IS ?7
                  AND (?20 IS NOT NULL OR (?7 IS NULL AND EXISTS (
                     SELECT 1 FROM mcp_oauth_registrations WHERE auth_server = ?9 AND client_id = ?11
@@ -4845,6 +4885,87 @@ impl Database {
         Ok(true)
     }
 
+    /// Atomically save the exact management grant over the exact read-only predecessor.
+    ///
+    /// # Errors
+    /// Returns a database error if the conditional write cannot be completed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upgrade_gmail_desktop_grant(
+        &self,
+        predecessor: McpOAuthGrantId,
+        expected_scopes: &[String],
+        expected_target: &McpOAuthRefreshTarget,
+        upgrade: GmailDesktopManagementUpgrade,
+        replacement: McpOAuthGrantId,
+        token: &McpOAuthTokenWrite,
+        now: i64,
+        can_commit: &(dyn Fn() -> bool + Sync),
+    ) -> DbResult<bool> {
+        let target = upgrade.target();
+        if predecessor == replacement
+            || token.gmail_desktop_binding != Some(target)
+            || token.refresh_target.as_ref() != Some(expected_target)
+            || token.loopback_registration_id.is_some()
+            || token.expires_at <= now
+            || token
+                .refresh_token
+                .as_deref()
+                .is_none_or(|refresh| refresh.trim().is_empty())
+            || !exact_gmail_desktop_scopes(
+                expected_scopes.iter().map(String::as_str),
+                &GMAIL_DESKTOP_READ_SCOPES,
+            )
+            || !exact_gmail_desktop_scopes(
+                token.scopes.split(' '),
+                &GMAIL_DESKTOP_MANAGEMENT_SCOPES,
+            )
+        {
+            return Ok(false);
+        }
+        let (mode, scope, source, issued) = initial_scope_evidence(token);
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE mcp_oauth_tokens
+             SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
+                 grant_id = ?7, gmail_desktop_binding = ?8, gmail_desktop_management = 1,
+                 consent_scope_mode_v1 = ?15, consent_scope_text_v1 = ?16,
+                 consent_source_v1 = ?17, issued_scope_evidence_v1 = ?18
+             WHERE server_name = ?1 AND resource_uri = ?2
+                 AND grant_id = ?9 AND scopes = ?10 AND gmail_desktop_binding = ?11
+                 AND refresh_issuer = ?12 AND refresh_endpoint = ?13 AND refresh_client_id = ?14
+                 AND gmail_desktop_management = 0 AND broker_rotation_state = 0
+                 AND loopback_registration_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)",
+        )
+        .bind(&token.server_name)
+        .bind(&token.resource_uri)
+        .bind(&token.scopes)
+        .bind(&token.access_token)
+        .bind(&token.refresh_token)
+        .bind(token.expires_at)
+        .bind(replacement.as_bytes().as_slice())
+        .bind(target.as_bytes().as_slice())
+        .bind(predecessor.as_bytes().as_slice())
+        .bind(expected_scopes.join(" "))
+        .bind(upgrade.predecessor().as_bytes().as_slice())
+        .bind(&expected_target.issuer)
+        .bind(&expected_target.token_endpoint)
+        .bind(&expected_target.client_id)
+        .bind(mode)
+        .bind(scope)
+        .bind(source)
+        .bind(issued)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 || !can_commit() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Read the exact bounded scope column for a broker refresh comparison.
     ///
     /// # Errors
@@ -4856,7 +4977,8 @@ impl Database {
     ) -> DbResult<Option<String>> {
         Ok(sqlx::query_scalar(
             "SELECT scopes FROM mcp_oauth_tokens WHERE server_name = ?1
-            AND grant_id = ?2 AND length(CAST(scopes AS BLOB)) <= ?3",
+            AND grant_id = ?2 AND gmail_desktop_binding IS NULL
+            AND length(CAST(scopes AS BLOB)) <= ?3",
         )
         .bind(slot)
         .bind(grant.as_bytes().as_slice())
@@ -5066,7 +5188,7 @@ impl Database {
     }
 
     /// Persist a refresh only if its predecessor still occupies the slot.
-    /// Returns `false` if the grant was removed or replaced.
+    /// Returns `false` if the grant no longer matches or the management scopes differ.
     ///
     /// # Errors
     ///
@@ -5076,9 +5198,21 @@ impl Database {
         predecessor: McpOAuthGrantId,
         token: &McpOAuthTokenWrite,
     ) -> DbResult<bool> {
+        let management = token
+            .gmail_desktop_binding
+            .is_some_and(GmailDesktopBinding::is_management);
+        if management
+            && !exact_gmail_desktop_scopes(
+                token.scopes.split(' '),
+                &GMAIL_DESKTOP_MANAGEMENT_SCOPES,
+            )
+        {
+            return Ok(false);
+        }
         let changed = sqlx::query(
             "UPDATE mcp_oauth_tokens
-             SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6,
+             SET scopes = CASE WHEN ?14 THEN scopes ELSE ?3 END,
+                 access_token = ?4, refresh_token = ?5, expires_at = ?6,
                  refresh_issuer = ?9, refresh_endpoint = ?10, refresh_client_id = ?11,
                  broker_rotation_state = 0, broker_accepted_registration = NULL,
                  issued_scope_evidence_v1 = CASE
@@ -5089,6 +5223,7 @@ impl Database {
                    ELSE 0 END
              WHERE server_name = ?1 AND resource_uri = ?2 AND loopback_registration_id IS ?7
                  AND grant_id = ?8 AND gmail_desktop_binding IS ?12
+                 AND gmail_desktop_management = ?14
                  AND (gmail_desktop_binding IS NULL OR
                       (refresh_issuer IS ?9 AND refresh_endpoint IS ?10 AND refresh_client_id IS ?11))",
         )
@@ -5120,6 +5255,7 @@ impl Database {
         )
         .bind(token.gmail_desktop_binding.as_ref().map(|binding| binding.as_bytes().as_slice()))
         .bind(validated_scope_observation(token) as i64)
+        .bind(management)
         .execute(&self.pool)
         .await?;
         Ok(changed.rows_affected() == 1)
@@ -5174,6 +5310,7 @@ impl Database {
         let candidate: Option<(Vec<u8>, String)> = sqlx::query_as(
             "SELECT grant_id, scopes FROM mcp_oauth_tokens
              WHERE server_name = ?1 AND resource_uri = ?2 AND gmail_desktop_binding = ?3
+                 AND gmail_desktop_management = ?8
                  AND refresh_issuer = ?4 AND refresh_endpoint = ?5 AND refresh_client_id = ?6
                  AND loopback_registration_id IS NULL
                  AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
@@ -5187,17 +5324,20 @@ impl Database {
         .bind(&target.token_endpoint)
         .bind(&target.client_id)
         .bind(now)
+        .bind(binding.is_management())
         .fetch_optional(&self.pool)
         .await?;
         let Some((id, actual_scopes)) = candidate else {
             return Ok(None);
         };
-        let actual: std::collections::BTreeSet<_> = actual_scopes.split_whitespace().collect();
-        let expected = scopes
-            .iter()
-            .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>();
-        if actual != expected {
+        let profile: &[&str] = if binding.is_management() {
+            &GMAIL_DESKTOP_MANAGEMENT_SCOPES
+        } else {
+            &GMAIL_DESKTOP_READ_SCOPES
+        };
+        if !exact_gmail_desktop_scopes(actual_scopes.split(' '), profile)
+            || !exact_gmail_desktop_scopes(scopes.iter().map(String::as_str), profile)
+        {
             return Ok(None);
         }
         Ok(Some(NativeOAuthGrantCandidate::RefreshBound(
@@ -5219,6 +5359,7 @@ impl Database {
             "SELECT grant_id FROM mcp_oauth_tokens
              WHERE server_name = ?1 AND resource_uri = ?2
                  AND (refresh_client_id IS NOT NULL) = ?3 AND broker_rotation_state = 0
+                 AND gmail_desktop_management = 0
                  AND NOT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1)
                  AND NOT EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1)",
         )
@@ -5309,7 +5450,7 @@ impl Database {
         Ok(decode_mcp_broker_grant(&row, Ok)?)
     }
 
-    /// Delete a rejected MCP OAuth grant without touching a replacement grant.
+    /// Delete a rejected MCP OAuth grant unless it has been replaced or is protected Desktop data.
     ///
     /// # Errors
     /// Returns a [`DbError`] if the underlying database operation fails.
@@ -5318,15 +5459,102 @@ impl Database {
         server_name: &str,
         grant: McpOAuthGrantId,
     ) -> DbResult<()> {
-        sqlx::query("DELETE FROM mcp_oauth_tokens WHERE server_name = ?1 AND grant_id = ?2")
+        let [read, read_reversed] = Self::desktop_read_scope_texts();
+        sqlx::query(
+            "DELETE FROM mcp_oauth_tokens WHERE server_name = ?1 AND grant_id = ?2 AND gmail_desktop_management = 0
+              AND (gmail_desktop_binding IS NULL OR scopes IN (?3, ?4))",
+        )
             .bind(server_name)
             .bind(grant.as_bytes().as_slice())
+            .bind(read)
+            .bind(read_reversed)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
-    /// Delete the OAuth token for an MCP server (idempotent).
+    /// List protected Gmail Desktop grants without reading OAuth credentials.
+    ///
+    /// # Errors
+    /// Returns a database error if the grant identities cannot be read.
+    pub async fn removable_gmail_desktop_grants(
+        &self,
+    ) -> DbResult<Vec<(String, RemovableGmailDesktopGrant)>> {
+        let [read, read_reversed] = Self::desktop_read_scope_texts();
+        let rows = sqlx::query(
+            "SELECT server_name, grant_id, gmail_desktop_management FROM mcp_oauth_tokens
+             WHERE gmail_desktop_binding IS NOT NULL
+               AND (gmail_desktop_management = 1 OR scopes NOT IN (?1, ?2))
+             ORDER BY server_name",
+        )
+        .bind(read)
+        .bind(read_reversed)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("server_name")?,
+                    RemovableGmailDesktopGrant {
+                        grant_id: decode_mcp_oauth_grant_id(row.try_get("grant_id")?)?,
+                        kind: if row.try_get::<bool, _>("gmail_desktop_management")? {
+                            RemovableGmailDesktopGrantKind::Management
+                        } else {
+                            RemovableGmailDesktopGrantKind::BlockedLegacy
+                        },
+                    },
+                ))
+            })
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
+    /// Remove only the matching slot, current ID, and protected grant kind.
+    ///
+    /// # Errors
+    /// Returns a database error if the deletion cannot be performed.
+    pub async fn remove_protected_gmail_desktop_grant(
+        &self,
+        name: &str,
+        grant: RemovableGmailDesktopGrant,
+    ) -> DbResult<bool> {
+        let [read, read_reversed] = Self::desktop_read_scope_texts();
+        Ok(sqlx::query(
+            "DELETE FROM mcp_oauth_tokens
+             WHERE server_name = ?1 AND grant_id = ?2 AND gmail_desktop_management = ?3
+               AND gmail_desktop_binding IS NOT NULL
+               AND (gmail_desktop_management = 1 OR scopes NOT IN (?4, ?5))",
+        )
+        .bind(name)
+        .bind(grant.grant_id.as_bytes().as_slice())
+        .bind(grant.kind == RemovableGmailDesktopGrantKind::Management)
+        .bind(read)
+        .bind(read_reversed)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    /// Delete the OAuth token unless it is a protected Gmail Desktop grant.
+    ///
+    /// # Errors
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn delete_non_management_mcp_oauth_token(&self, server_name: &str) -> DbResult<()> {
+        let [read, read_reversed] = Self::desktop_read_scope_texts();
+        sqlx::query(
+            "DELETE FROM mcp_oauth_tokens WHERE server_name = ?1 AND gmail_desktop_management = 0
+              AND (gmail_desktop_binding IS NULL OR scopes IN (?2, ?3))",
+        )
+        .bind(server_name)
+        .bind(read)
+        .bind(read_reversed)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Unconditionally delete the OAuth token for an MCP server (idempotent).
     ///
     /// # Errors
     ///
@@ -5375,16 +5603,22 @@ impl Database {
         Ok(())
     }
 
-    /// Commit token deletion and removal completion together.
+    /// Complete configuration removal and delete any unprotected token together.
     ///
     /// # Errors
     /// Returns a database error when the transaction cannot commit.
     pub async fn complete_mcp_oauth_removal(&self, name: &str) -> DbResult<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM mcp_oauth_tokens WHERE server_name = ?1")
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
+        let [read, read_reversed] = Self::desktop_read_scope_texts();
+        sqlx::query(
+            "DELETE FROM mcp_oauth_tokens WHERE server_name = ?1 AND gmail_desktop_management = 0
+              AND (gmail_desktop_binding IS NULL OR scopes IN (?2, ?3))",
+        )
+        .bind(name)
+        .bind(read)
+        .bind(read_reversed)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM mcp_oauth_removals WHERE server_name = ?1")
             .bind(name)
             .execute(&mut *tx)
@@ -21620,7 +21854,7 @@ mod tests {
             loopback_registration_id: None,
             gmail_desktop_binding: Some(binding),
             resource_uri: "https://gmail.example/mcp".into(),
-            scopes: "mail.read".into(),
+            scopes: GMAIL_DESKTOP_READ_SCOPES.join(" "),
             access_token: "synthetic-access".into(),
             refresh_token: Some("synthetic-refresh".into()),
             expires_at: 1_900_000_000,
@@ -21663,8 +21897,9 @@ mod tests {
                 0,
             )
         };
-        let scopes = ["mail.read".into()];
-        let broader_scopes = ["mail.read".into(), "mail.write".into()];
+        let scopes = GMAIL_DESKTOP_READ_SCOPES.map(str::to_owned);
+        let mut broader_scopes = scopes.to_vec();
+        broader_scopes.push("mail.write".into());
         assert_eq!(
             candidate(binding, &scopes).await.unwrap(),
             Some(NativeOAuthGrantCandidate::RefreshBound(grant_id))
@@ -21728,6 +21963,564 @@ mod tests {
         assert_eq!(persisted.grant_id, grant_id);
         assert_eq!(persisted.token.gmail_desktop_binding, Some(binding));
         assert!(persisted.token.refresh_target == Some(target));
+    }
+
+    #[tokio::test]
+    async fn blocked_legacy_desktop_grant_requires_exact_owner_removal() {
+        let (readonly, _, _) = gmail_desktop_management_tokens();
+        let db = Database::open_in_memory().await.unwrap();
+        let slot = &readonly.server_name;
+        let broad = McpOAuthTokenWrite {
+            scopes: GMAIL_DESKTOP_MANAGEMENT_SCOPES.join(" "),
+            ..readonly.clone()
+        };
+        let saved = db.replace_mcp_oauth_token(&broad).await.unwrap();
+        assert!(matches!(
+            db.replace_mcp_oauth_token(&readonly).await,
+            Err(DbError::McpManagementGrantProtected),
+        ));
+        db.delete_mcp_oauth_grant(slot, saved).await.unwrap();
+        db.delete_non_management_mcp_oauth_token(slot)
+            .await
+            .unwrap();
+        db.record_mcp_oauth_removal(slot).await.unwrap();
+        db.complete_mcp_oauth_removal(slot).await.unwrap();
+        assert!(db.pending_mcp_oauth_removals().await.unwrap().is_empty());
+        let retained = db.get_mcp_oauth_token(slot).await.unwrap().unwrap();
+        assert_eq!(retained.grant_id, saved);
+        assert!(retained.token == broad);
+        let legacy = RemovableGmailDesktopGrant {
+            grant_id: saved,
+            kind: RemovableGmailDesktopGrantKind::BlockedLegacy,
+        };
+        let unrelated = McpOAuthTokenWrite {
+            server_name: "unrelated".into(),
+            gmail_desktop_binding: None,
+            ..broad.clone()
+        };
+        let unrelated_id = db.replace_mcp_oauth_token(&unrelated).await.unwrap();
+        assert_eq!(
+            db.removable_gmail_desktop_grants().await.unwrap(),
+            [(slot.clone(), legacy)]
+        );
+        for (name, grant) in [
+            (
+                slot.as_str(),
+                RemovableGmailDesktopGrant {
+                    grant_id: McpOAuthGrantId::generate(),
+                    ..legacy
+                },
+            ),
+            (
+                slot.as_str(),
+                RemovableGmailDesktopGrant {
+                    kind: RemovableGmailDesktopGrantKind::Management,
+                    ..legacy
+                },
+            ),
+            ("unrelated", legacy),
+            (
+                "unrelated",
+                RemovableGmailDesktopGrant {
+                    grant_id: unrelated_id,
+                    ..legacy
+                },
+            ),
+        ] {
+            assert!(!db
+                .remove_protected_gmail_desktop_grant(name, grant)
+                .await
+                .unwrap());
+        }
+        assert_eq!(
+            db.get_mcp_oauth_token(slot)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            saved
+        );
+        assert_eq!(
+            db.get_mcp_oauth_token("unrelated")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            unrelated_id
+        );
+        assert!(db
+            .remove_protected_gmail_desktop_grant(slot, legacy)
+            .await
+            .unwrap());
+        assert!(db.get_mcp_oauth_token(slot).await.unwrap().is_none());
+
+        assert_readonly_desktop_grant_is_not_removable(&db, &readonly, legacy).await;
+    }
+
+    async fn assert_readonly_desktop_grant_is_not_removable(
+        db: &Database,
+        readonly: &McpOAuthTokenWrite,
+        legacy: RemovableGmailDesktopGrant,
+    ) {
+        let slot = &readonly.server_name;
+        let current = db.replace_mcp_oauth_token(readonly).await.unwrap();
+        assert_ne!(legacy.grant_id, current);
+        assert!(db
+            .removable_gmail_desktop_grants()
+            .await
+            .unwrap()
+            .is_empty());
+        for kind in [
+            RemovableGmailDesktopGrantKind::BlockedLegacy,
+            RemovableGmailDesktopGrantKind::Management,
+        ] {
+            assert!(!db
+                .remove_protected_gmail_desktop_grant(
+                    slot,
+                    RemovableGmailDesktopGrant {
+                        grant_id: current,
+                        kind
+                    }
+                )
+                .await
+                .unwrap());
+        }
+        assert!(!db
+            .remove_protected_gmail_desktop_grant(slot, legacy)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_mcp_oauth_token(slot)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            current
+        );
+    }
+
+    fn gmail_desktop_management_tokens() -> (
+        McpOAuthTokenWrite,
+        GmailDesktopManagementUpgrade,
+        McpOAuthTokenWrite,
+    ) {
+        let binding = GmailDesktopBinding::Configured([0x5a; 32]);
+        let upgrade = GmailDesktopManagementUpgrade::new(binding).unwrap();
+        let readonly = McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: ScopeObservation::Unproven,
+            server_name: "gmail-desktop".into(),
+            resource_uri: "https://gmailmcp.googleapis.com/mcp/v1".into(),
+            refresh_target: Some(McpOAuthRefreshTarget {
+                issuer: "https://accounts.google.com".into(),
+                token_endpoint: "https://oauth2.googleapis.com/token".into(),
+                client_id: "desktop-client".into(),
+            }),
+            loopback_registration_id: None,
+            gmail_desktop_binding: Some(binding),
+            scopes: GMAIL_DESKTOP_READ_SCOPES.join(" "),
+            access_token: "synthetic-read-access".into(),
+            refresh_token: Some("synthetic-read-refresh".into()),
+            expires_at: 100,
+        };
+        let management = McpOAuthTokenWrite {
+            consent_request: Some(ConsentRequestV1 {
+                source: ConsentSource::DesktopConfiguration,
+                scope: EffectiveScopeV1::Explicit(GMAIL_DESKTOP_MANAGEMENT_SCOPES.join(" ")),
+            }),
+            scope_observation: ScopeObservation::Reported,
+            gmail_desktop_binding: Some(upgrade.target()),
+            scopes: GMAIL_DESKTOP_MANAGEMENT_SCOPES.join(" "),
+            access_token: "synthetic-management-access".into(),
+            refresh_token: Some("synthetic-management-refresh".into()),
+            expires_at: 200,
+            ..readonly.clone()
+        };
+        (readonly, upgrade, management)
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "negative and positive cases share one CAS predecessor"
+    )]
+    async fn gmail_desktop_management_upgrade_compares_exact_predecessor_and_scope_text() {
+        let db = Database::open_in_memory().await.unwrap();
+        let (readonly, upgrade, management) = gmail_desktop_management_tokens();
+        let slot = &readonly.server_name;
+        let target = readonly.refresh_target.as_ref().unwrap();
+        let predecessor = db.replace_mcp_oauth_token(&readonly).await.unwrap();
+        let replacement = McpOAuthGrantId::generate();
+        let read_scopes = GMAIL_DESKTOP_READ_SCOPES.map(str::to_owned);
+        let mut reordered = read_scopes.clone();
+        reordered.reverse();
+        let other_upgrade =
+            GmailDesktopManagementUpgrade::new(GmailDesktopBinding::Configured([0x6b; 32]))
+                .unwrap();
+        let configured_lookalike = GmailDesktopBinding::Configured(*upgrade.target().as_bytes());
+        let cases = [
+            (
+                "wrong grant",
+                McpOAuthGrantId::generate(),
+                &read_scopes,
+                upgrade,
+                management.clone(),
+            ),
+            (
+                "wrong stored scope text",
+                predecessor,
+                &reordered,
+                upgrade,
+                management.clone(),
+            ),
+            (
+                "wrong predecessor binding, even with its derived target",
+                predecessor,
+                &read_scopes,
+                other_upgrade,
+                McpOAuthTokenWrite {
+                    gmail_desktop_binding: Some(other_upgrade.target()),
+                    ..management.clone()
+                },
+            ),
+            (
+                "wrong target kind despite matching bytes",
+                predecessor,
+                &read_scopes,
+                upgrade,
+                McpOAuthTokenWrite {
+                    gmail_desktop_binding: Some(configured_lookalike),
+                    ..management.clone()
+                },
+            ),
+            (
+                "duplicate management scope",
+                predecessor,
+                &read_scopes,
+                upgrade,
+                McpOAuthTokenWrite {
+                    scopes: format!("{} {}", management.scopes, GMAIL_DESKTOP_READ_SCOPES[0]),
+                    ..management.clone()
+                },
+            ),
+            (
+                "missing management scope",
+                predecessor,
+                &read_scopes,
+                upgrade,
+                McpOAuthTokenWrite {
+                    scopes: readonly.scopes.clone(),
+                    ..management.clone()
+                },
+            ),
+        ];
+        for (case, old, scopes, binding, token) in cases {
+            assert!(
+                !db.upgrade_gmail_desktop_grant(
+                    old,
+                    scopes,
+                    target,
+                    binding,
+                    replacement,
+                    &token,
+                    0,
+                    &|| true,
+                )
+                .await
+                .unwrap(),
+                "accepted {case}"
+            );
+        }
+        assert!(!db
+            .upgrade_gmail_desktop_grant(
+                predecessor,
+                &read_scopes,
+                target,
+                upgrade,
+                replacement,
+                &management,
+                0,
+                &|| false,
+            )
+            .await
+            .unwrap());
+        let current = db.get_mcp_oauth_token(slot).await.unwrap().unwrap();
+        assert_eq!(current.grant_id, predecessor);
+        assert!(current.token == readonly);
+
+        assert!(db
+            .upgrade_gmail_desktop_grant(
+                predecessor,
+                &read_scopes,
+                target,
+                upgrade,
+                replacement,
+                &management,
+                0,
+                &|| true,
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .upgrade_gmail_desktop_grant(
+                predecessor,
+                &read_scopes,
+                target,
+                upgrade,
+                replacement,
+                &management,
+                0,
+                &|| true,
+            )
+            .await
+            .unwrap());
+        let current = db.get_mcp_oauth_token(slot).await.unwrap().unwrap();
+        assert_eq!(current.grant_id, replacement);
+        assert_eq!(
+            db.mcp_oauth_consent_evidence(&management.server_name, replacement)
+                .await
+                .unwrap(),
+            Some(McpOAuthConsentEvidence {
+                request: management.consent_request.clone(),
+                issued: IssuedScopeEvidence::Reported,
+            }),
+        );
+        assert!(
+            current.token
+                == McpOAuthTokenWrite {
+                    consent_request: None,
+                    scope_observation: ScopeObservation::Unproven,
+                    ..management.clone()
+                }
+        );
+        let candidate = |binding, scopes| {
+            db.ember_desktop_oauth_candidate(
+                slot,
+                &readonly.resource_uri,
+                binding,
+                target,
+                scopes,
+                0,
+            )
+        };
+        let management_scopes = GMAIL_DESKTOP_MANAGEMENT_SCOPES.map(str::to_owned);
+        assert_eq!(
+            candidate(upgrade.target(), &management_scopes)
+                .await
+                .unwrap(),
+            Some(NativeOAuthGrantCandidate::RefreshBound(replacement))
+        );
+        assert!(candidate(upgrade.predecessor(), &read_scopes)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(candidate(configured_lookalike, &management_scopes)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verify all write paths against one protected row"
+    )]
+    async fn gmail_desktop_management_grant_blocks_ordinary_mutations_and_broker() {
+        let db = Database::open_in_memory().await.unwrap();
+        let (readonly, upgrade, management) = gmail_desktop_management_tokens();
+        let slot = &readonly.server_name;
+        let target = readonly.refresh_target.as_ref().unwrap();
+        let read_scopes = GMAIL_DESKTOP_READ_SCOPES.map(str::to_owned);
+        let management_scopes = GMAIL_DESKTOP_MANAGEMENT_SCOPES.map(str::to_owned);
+        let registration = McpOAuthRegistrationRow {
+            auth_server: target.issuer.clone(),
+            client_id: target.client_id.clone(),
+            client_secret: None,
+            token_endpoint_auth_method: "none".into(),
+            redirect_uri: None,
+        };
+        db.upsert_mcp_oauth_registration(&registration)
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.replace_mcp_oauth_token(&management).await,
+            Err(DbError::McpManagementGrantProtected),
+        ));
+        let predecessor = db.replace_mcp_oauth_token(&readonly).await.unwrap();
+        let current_id = McpOAuthGrantId::generate();
+        assert!(db
+            .upgrade_gmail_desktop_grant(
+                predecessor,
+                &read_scopes,
+                target,
+                upgrade,
+                current_id,
+                &management,
+                0,
+                &|| true,
+            )
+            .await
+            .unwrap());
+        assert!(matches!(
+            db.replace_mcp_oauth_token(&readonly).await,
+            Err(DbError::McpManagementGrantProtected),
+        ));
+        db.delete_non_management_mcp_oauth_token(slot)
+            .await
+            .unwrap();
+        db.record_mcp_oauth_removal(slot).await.unwrap();
+        db.complete_mcp_oauth_removal(slot).await.unwrap();
+        assert!(db.pending_mcp_oauth_removals().await.unwrap().is_empty());
+        assert_eq!(
+            db.get_mcp_oauth_token(slot)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            current_id,
+        );
+        assert!(db
+            .native_mcp_ready_replacement_grant(slot, &management.resource_uri, true)
+            .await
+            .unwrap()
+            .is_none());
+        let configured_lookalike = McpOAuthTokenWrite {
+            gmail_desktop_binding: Some(GmailDesktopBinding::Configured(
+                *upgrade.target().as_bytes(),
+            )),
+            ..management.clone()
+        };
+        assert!(!db
+            .replace_ready_mcp_oauth_token(
+                current_id,
+                &management_scopes,
+                Some(target),
+                &registration,
+                McpOAuthGrantId::generate(),
+                &configured_lookalike,
+                0,
+                &|| true,
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .refresh_mcp_oauth_token(current_id, &configured_lookalike)
+            .await
+            .unwrap());
+        let narrowed_refresh = McpOAuthTokenWrite {
+            scopes: readonly.scopes.clone(),
+            ..management.clone()
+        };
+        assert!(!db
+            .refresh_mcp_oauth_token(current_id, &narrowed_refresh)
+            .await
+            .unwrap());
+        let mut reordered = GMAIL_DESKTOP_MANAGEMENT_SCOPES;
+        reordered.reverse();
+        let refresh = McpOAuthTokenWrite {
+            scopes: reordered.join(" "),
+            access_token: "synthetic-rotated-access".into(),
+            refresh_token: Some("synthetic-rotated-refresh".into()),
+            expires_at: 300,
+            ..management
+        };
+        assert!(db
+            .refresh_mcp_oauth_token(current_id, &refresh)
+            .await
+            .unwrap());
+        let rotated = McpOAuthTokenWrite {
+            scopes: GMAIL_DESKTOP_MANAGEMENT_SCOPES.join(" "),
+            consent_request: None,
+            scope_observation: ScopeObservation::Unproven,
+            ..refresh
+        };
+
+        assert!(matches!(
+            db.mcp_broker_grant(slot).await.unwrap(),
+            McpBrokerGrantState::Missing
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant_metadata(slot).await.unwrap(),
+            McpBrokerGrantState::Missing
+        ));
+        assert!(db
+            .mcp_broker_scope_predecessor(slot, current_id)
+            .await
+            .unwrap()
+            .is_none());
+        let broker_lookalike = McpOAuthTokenWrite {
+            gmail_desktop_binding: None,
+            ..rotated.clone()
+        };
+        assert!(!db
+            .mcp_broker_predecessor_current(
+                current_id,
+                &broker_lookalike,
+                &rotated.scopes,
+                &registration,
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .refresh_mcp_broker_grant(
+                current_id,
+                &broker_lookalike,
+                &rotated.scopes,
+                &registration,
+                &broker_lookalike,
+            )
+            .await
+            .unwrap());
+        assert!(!db
+            .retire_mcp_broker_refresh(current_id, &broker_lookalike, &rotated.scopes)
+            .await
+            .unwrap());
+        let saved = db.get_mcp_oauth_token(slot).await.unwrap().unwrap();
+        assert_eq!(saved.grant_id, current_id);
+        assert!(saved.token == rotated);
+
+        db.record_mcp_oauth_removal(slot).await.unwrap();
+        db.complete_mcp_oauth_removal(slot).await.unwrap();
+        let saved = db.get_mcp_oauth_token(slot).await.unwrap().unwrap();
+        assert_eq!(saved.grant_id, current_id);
+        assert!(saved.token == rotated);
+        assert!(db.pending_mcp_oauth_removals().await.unwrap().is_empty());
+        let management = RemovableGmailDesktopGrant {
+            grant_id: current_id,
+            kind: RemovableGmailDesktopGrantKind::Management,
+        };
+        for grant in [
+            RemovableGmailDesktopGrant {
+                grant_id: predecessor,
+                ..management
+            },
+            RemovableGmailDesktopGrant {
+                kind: RemovableGmailDesktopGrantKind::BlockedLegacy,
+                ..management
+            },
+        ] {
+            assert!(!db
+                .remove_protected_gmail_desktop_grant(slot, grant)
+                .await
+                .unwrap());
+        }
+        assert_eq!(
+            db.removable_gmail_desktop_grants().await.unwrap(),
+            [(slot.to_owned(), management)]
+        );
+        assert!(db
+            .remove_protected_gmail_desktop_grant(slot, management)
+            .await
+            .unwrap());
+        assert!(db.get_mcp_oauth_token(slot).await.unwrap().is_none());
+        let readded = db.replace_mcp_oauth_token(&readonly).await.unwrap();
+        let saved = db.get_mcp_oauth_token(slot).await.unwrap().unwrap();
+        assert_eq!(saved.grant_id, readded);
+        assert!(saved.token == readonly);
+        db.delete_non_management_mcp_oauth_token(slot)
+            .await
+            .unwrap();
+        assert!(db.get_mcp_oauth_token(slot).await.unwrap().is_none());
     }
 
     fn broker_rotation_tokens() -> (

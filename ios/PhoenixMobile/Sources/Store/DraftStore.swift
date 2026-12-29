@@ -156,7 +156,10 @@ final class ComposerDraft {
     static let saveDelay: Duration = .seconds(1)
 
     let rowId: String
-    private(set) var stored: StoredDraft
+    private(set) var textRevision = UUID()
+    private(set) var stored: StoredDraft {
+        didSet { if oldValue.text != stored.text { textRevision = UUID() } }
+    }
     private(set) var durability: Durability
 
     var text: String {

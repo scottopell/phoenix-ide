@@ -310,7 +310,7 @@ final class AppModel {
     let listStore = ConversationListStore()
     private(set) var api: PhoenixAPI?
     /// Invalidates responses started with earlier server credentials or URL.
-    private var apiGeneration = 0
+    private(set) var apiGeneration = 0
     /// Looking up the relations of drafts that have none, at most one pass at a time.
     private var draftLookupTask: Task<Void, Never>?
     private var aggregateEventTask: Task<Void, Never>?
@@ -2270,6 +2270,7 @@ final class AppModel {
         coordinatorConversationId = nil
         CertPinStore.forget()
         password = ""
+        UserDefaults.standard.removeObject(forKey: ComposerDictation.preferenceKey)
         Keychain.deletePassword(account: Self.passwordAccount)
         serverURLString = ""
     }
@@ -2313,6 +2314,7 @@ final class AppModel {
         if let bundleIdentifier = Bundle.main.bundleIdentifier {
             UserDefaults.standard.removePersistentDomain(forName: bundleIdentifier)
         }
+        UserDefaults.standard.removeObject(forKey: ComposerDictation.preferenceKey)
         Keychain.deletePassword(account: Self.passwordAccount)
         DiskStore.removeAll()
         let center = UNUserNotificationCenter.current()

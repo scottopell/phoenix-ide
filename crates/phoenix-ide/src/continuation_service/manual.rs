@@ -468,6 +468,7 @@ async fn continue_with_operation(
             | DbError::NamedCoordinatorInputRejected
             | DbError::ProductCreationClaimLost
             | DbError::ProductCreationRequestConflict
+            | DbError::McpManagementGrantProtected
             | DbError::CreationCustodyContended
             | DbError::CloseFoundationPrecondition(_)
             | DbError::CloseFoundationStaleLatest { .. }

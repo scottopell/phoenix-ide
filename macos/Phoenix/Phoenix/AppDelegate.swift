@@ -210,6 +210,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 storagePartition: WebKitStoragePartition(serverMode: mode.kind, origin: origin),
                 operation: operation,
                 browserEnvironment: browserEnvironment,
+                canDictateOnMac: { [weak self] in
+                    guard let self, self.isCurrentBrowserOperation(operation), self.isPrimaryWebViewAuthenticated,
+                          case .attached = mode, case .ready(_, let deployment) = self.serverManager.state else { return false }
+                    return !deployment.localAccess
+                },
                 onWebViewReady: { [weak self] value, operation in
                     guard let self, self.isCurrentBrowserOperation(operation) else { return }
                     self.webView = value
@@ -357,7 +362,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hasConfiguredOrigin: serverManager.webOrigin != nil
         ), let queued = pendingConversationID else { return }
         let operation = serverManager.currentOperationToken
-        guard let validationWebView = webView, let validationOrigin = serverManager.webOrigin else { return }
+        guard let validationWebView = webView, let validationOrigin = serverManager.webOrigin,
+              let coordinator = validationWebView.navigationDelegate as? WebViewWrapper.Coordinator,
+              let document = coordinator.document else { return }
         pendingConversationValidationTask?.cancel()
         pendingConversationValidationTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -368,6 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     origin: validationOrigin
                 )
                 guard !Task.isCancelled,
+                      coordinator.document === document,
                       self.isCurrentBrowserOperation(operation),
                       self.browserOperation == operation,
                       self.serverManager.webOrigin == validationOrigin else { return }
@@ -379,6 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.openPendingConversation()
             } catch {
                 guard !Task.isCancelled,
+                      coordinator.document === document,
                       self.isCurrentBrowserOperation(operation),
                       self.browserOperation == operation,
                       self.serverManager.webOrigin == validationOrigin else { return }
@@ -394,6 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 if decision.shouldClearAuthenticationGate {
+                    coordinator.retireDocument()
                     self.isPrimaryWebViewAuthenticated = false
                 }
                 if decision.shouldReenterAuthentication {

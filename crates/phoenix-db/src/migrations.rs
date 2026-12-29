@@ -1337,6 +1337,11 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 238,
+        name: "gmail_desktop_shared_management",
+        sql: include_str!("migrations/gmail_desktop_shared_management.sql"),
+    },
+    Migration {
+        version: 239,
         name: "managed_project_members",
         sql: include_str!("migrations/managed_project_members.sql"),
     },
@@ -17929,7 +17934,8 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
-        (238, "managed_project_members"),
+        (239, "managed_project_members"),
+        (238, "gmail_desktop_shared_management"),
         (237, "mcp_oauth_consent_evidence_v1"),
         (236, "project_parent_first_multiroot"),
         (235, "private_project_followup_turns"),
@@ -24115,6 +24121,137 @@ pub(crate) mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn migration_239_upgrades_main_238_without_reclassifying_projects() {
+        let db = crate::Database::open_in_memory_prefix_for_test(238)
+            .await
+            .unwrap();
+        let pool = db.pool();
+        let ledger: (i64, String) =
+            sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(ledger, (238, "gmail_desktop_shared_management".into()));
+        let grant_id = crate::McpOAuthGrantId::generate();
+        sqlx::query("INSERT INTO mcp_oauth_tokens (server_name, resource_uri, scopes, access_token, expires_at, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id, gmail_desktop_binding, gmail_desktop_management, consent_scope_mode_v1, consent_scope_text_v1, consent_source_v1, issued_scope_evidence_v1) VALUES ('gmail', 'https://gmail.example/mcp', 'synthetic-read', 'synthetic-access', 100, ?1, 'https://google.example', 'https://google.example/token', 'desktop-client', zeroblob(32), 1, 2, 'synthetic-read', ?2, 1)")
+            .bind(grant_id.as_bytes().as_slice())
+            .bind(phoenix_core::domain::mcp_consent::ConsentSource::DesktopConfiguration.as_v1())
+            .execute(pool).await.unwrap();
+        sqlx::raw_sql(r"
+            INSERT INTO named_projects (id, name, created_at_us) VALUES ('project', 'Project', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros)
+                VALUES ('request', 'product', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('request', 'project', 'managed');
+        ").execute(pool).await.unwrap();
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), 1);
+        let ledger: (i64, String) =
+            sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(ledger, (239, "managed_project_members".into()));
+        let gmail: (i64, Vec<u8>, i64, String, i64) = sqlx::query_as("SELECT gmail_desktop_management, gmail_desktop_binding, consent_scope_mode_v1, consent_scope_text_v1, issued_scope_evidence_v1 FROM mcp_oauth_tokens WHERE server_name='gmail'")
+            .fetch_one(pool).await.unwrap();
+        assert_eq!(gmail, (1, vec![0; 32], 2, "synthetic-read".into(), 1));
+        assert_eq!(
+            db.get_mcp_oauth_token("gmail")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            grant_id
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_project_members")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        let project: String = sqlx::query_scalar(
+            "SELECT project_id FROM product_creation_projects WHERE request_id='request'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(project, "project");
+        assert!(
+            sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('missing')")
+                .execute(pool)
+                .await
+                .is_err()
+        );
+        sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('request')")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), 0);
+        assert!(sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn migration_238_preserves_gmail_binding_and_consent_evidence() {
+        use crate::{Database, GmailDesktopBinding, McpOAuthConsentEvidence, McpOAuthGrantId};
+        use phoenix_core::domain::mcp_consent::{
+            ConsentRequestV1, ConsentSource, EffectiveScopeV1, IssuedScopeEvidence,
+        };
+
+        let db = Database::open_in_memory_prefix_for_test(237).await.unwrap();
+        let grant_id = McpOAuthGrantId::generate();
+        sqlx::query(
+            "INSERT INTO mcp_oauth_tokens (
+                server_name, resource_uri, scopes, access_token, expires_at, grant_id,
+                refresh_issuer, refresh_endpoint, refresh_client_id, gmail_desktop_binding,
+                consent_scope_mode_v1, consent_scope_text_v1, consent_source_v1, issued_scope_evidence_v1
+             ) VALUES (
+                'gmail', 'https://gmail.example/mcp', 'synthetic-read', 'synthetic-access',
+                100, ?1, 'https://google.example', 'https://google.example/token',
+                'desktop-client', zeroblob(32), 2, 'synthetic-read', ?2, 1
+             )",
+        )
+        .bind(grant_id.as_bytes().as_slice())
+        .bind(ConsentSource::DesktopConfiguration.as_v1())
+        .execute(db.pool())
+        .await
+        .unwrap();
+        run_pending_migrations(db.pool()).await.unwrap();
+        let row = db.get_mcp_oauth_token("gmail").await.unwrap().unwrap();
+        assert_eq!(row.grant_id, grant_id);
+        assert_eq!(
+            row.token.gmail_desktop_binding,
+            Some(GmailDesktopBinding::Configured([0; 32]))
+        );
+        assert_eq!(
+            db.mcp_oauth_consent_evidence("gmail", grant_id)
+                .await
+                .unwrap(),
+            Some(McpOAuthConsentEvidence {
+                request: Some(ConsentRequestV1 {
+                    scope: EffectiveScopeV1::Explicit("synthetic-read".into()),
+                    source: ConsentSource::DesktopConfiguration,
+                }),
+                issued: IssuedScopeEvidence::Reported,
+            }),
+        );
+        assert!(sqlx::query(
+            "UPDATE mcp_oauth_tokens SET gmail_desktop_management = 1, gmail_desktop_binding = NULL
+             WHERE server_name = 'gmail'",
+        )
+        .execute(db.pool())
+        .await
+        .is_err());
+        assert!(sqlx::query(
+            "UPDATE mcp_oauth_tokens SET gmail_desktop_management = 1, broker_rotation_state = 1
+             WHERE server_name = 'gmail'",
+        )
+        .execute(db.pool())
+        .await
+        .is_err());
     }
 
     #[tokio::test]

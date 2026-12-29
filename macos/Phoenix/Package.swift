@@ -30,6 +30,7 @@ let package = Package(
                 "ServerStatusView.swift",
                 "UserConfigToml.swift",
                 "WebViewWrapper.swift",
+                "MacDictation.swift",
             ]
         ),
         .testTarget(

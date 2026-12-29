@@ -1,117 +1,47 @@
-# Voice Input
+# Voice input
 
-## User Story
+I want to speak into an editable message without starting a voice conversation or giving up control of what gets sent.
 
-As a user, I need to dictate messages using my voice instead of typing so that I can compose messages more quickly, especially on mobile devices where typing is cumbersome.
+### REQ-VOICE-001: Choose where audio goes
 
-## Requirements
+Phoenix SHALL offer a recording destination only when the client can capture audio and the destination explicitly supports the speech model. The choice SHALL name the model and processing location, independent of chat. The connected-host route SHALL require an authenticated owner, explicit host enablement, and an available local speech runtime and weights. Neither a chat plan, peer trust nor host proximity grants speech access. Phoenix SHALL NOT silently switch routes, download models or forward a clip to another destination. The selected model and processing location SHALL be bound together for capture and retry. If a remembered choice becomes unavailable, Phoenix SHALL name it as unavailable and require an explicit replacement. An unavailable route SHALL NOT enable recording. Browser speech is a separately consented live mode under REQ-VOICE-011, not a model in this catalog.
 
-### REQ-VOICE-001: Voice Dictation Activation
+### REQ-VOICE-002: Capture feedback
 
-WHEN user taps the microphone button in the input area
-THE SYSTEM SHALL begin listening for voice input
-AND provide immediate visual feedback that recording is active
+For a Phoenix-buffered clip, after explicit selection and microphone permission Phoenix SHALL show elapsed time, an input-driven waveform and accessible Stop and Cancel controls. Capture SHALL remain in foreground, bounded to 60 seconds, in volatile client memory. No audio SHALL leave the device until explicit Stop or explicit transcription of a retained interrupted clip.
 
-**Rationale:** Users need a clear, accessible way to start voice input.
+### REQ-VOICE-003: Review
 
----
+A successful result SHALL be a single editable change, never an automatic message or agent action. Only explicit Send or Steer submits the draft. Submission SHALL be unavailable while a dictation is unresolved. The ordinary text and attachment submission and rejection rules apply after insertion.
 
-### REQ-VOICE-002: Recording State Feedback
+### REQ-VOICE-004: Stop and cancel
 
-WHEN the system is listening for voice input
-THE SYSTEM SHALL display a clear visual indicator of the recording state
-AND show audio level feedback when sound is detected
-AND indicate when speech is being processed
+Stop SHALL release capture immediately and request final text from the selected destination. Cancel and Escape SHALL abandon the recording, release capture, cancel outstanding work where possible and ignore late results, without changing the draft or stopping an agent. A late permission grant SHALL NOT start abandoned capture. Clicking outside SHALL NOT submit audio.
 
-**Rationale:** Users need confidence that the system is listening and responding to their voice.
+### REQ-VOICE-005: Failure and privacy
 
----
+Phoenix SHALL explain permission, interruption, unavailable destination, empty speech and request failures without logging speech or transcription. On retryable failure it SHALL offer explicit retry of the same clip on the same route or discard. It SHALL NOT queue recordings for background delivery. Audio SHALL be discarded on success, cancellation, composer retirement or retry expiry. Unavailable dictation SHALL NOT disable ordinary input.
 
-### REQ-VOICE-003: Transcription Review
+### REQ-VOICE-006: Edit at the selection
 
-WHEN voice input is transcribed
-THE SYSTEM SHALL display the transcribed text in the message input field
-AND allow the user to edit the text before sending
-AND preserve the text if the user cancels sending
+Insert at the captured caret or replace the selected text, preserving surrounding text, attachments, annotations and focus intent. An untouched draft without a selection uses its end. Offer one undo that restores the prior text and selection only while that edit is still current. If the draft changed, offer explicit insertion at the current selection or discard rather than overwriting edits.
 
-**Rationale:** Users need to verify accuracy and make corrections before sending voice-dictated messages.
+### REQ-VOICE-007: Mobile and interruptions
 
----
+Controls SHALL be touch and keyboard accessible without requiring the software keyboard. Rotation alone SHALL NOT restart recording. Backgrounding, loss of microphone, suspension or duration limit SHALL release capture and offer explicit transcription of usable buffered speech or discard; never resume automatically.
 
-### REQ-VOICE-004: Stop Recording Control
+### REQ-VOICE-008: Composer ownership
 
-WHEN recording is active
-AND user taps the microphone button again OR presses escape
-THE SYSTEM SHALL stop recording immediately
-AND append any transcribed text to the input field
+Only the originating composer lifetime and current recording attempt may accept a result. Sending, cancellation, navigation and replacement SHALL invalidate obsolete callbacks. [REQ-IR-009](../inline-references/requirements.md#req-ir-009-recover-a-late-expansion-rejection-without-replacing-new-work) SHALL restore rejected text as ordinary text only when eligible and never replace another recording, a newer edit or attachments.
 
-WHEN user taps outside the input area while recording
-THE SYSTEM SHALL stop recording
-AND append any transcribed text to the input field
+### REQ-VOICE-009: Connected host contract
 
-**Rationale:** Users need control to stop recording at any time without losing their transcribed content.
+On the owner API, `GET /api/dictation` SHALL return `{ "models": [...] }` containing only explicitly enabled, locally loadable speech model IDs. The connected host and This Mac advertise their own subsets of `whisper-large-v3-turbo` and `whisper-large-v3`. Unknown entries SHALL NOT become choices. `POST /api/dictation?model=<id>` SHALL require the exact enabled ID and SHALL NOT infer a default. It accepts only mono, 16 kHz signed little-endian PCM16 (`application/octet-stream`, 1–960000 whole samples) and returns `{ "text": string }` on success. Responses SHALL NOT be cached. The host SHALL bound concurrent work and processing time, validate the destination again and fail closed. Audio and output SHALL NOT enter durable storage, chat requests, traces or error bodies.
 
----
+### REQ-VOICE-010: This Mac
 
-### REQ-VOICE-005: Error Handling
+When the macOS app is attached to a remote deployment it MAY offer an explicitly enabled Mac-local speech model. Only the active authenticated primary document at the configured origin SHALL have access. Navigation or connection retirement SHALL invalidate old work. The model choice SHALL distinguish This Mac from the connected host and bind capture and retry to the same destination. When This Mac is selected Phoenix SHALL send no audio to the connected host. The page SHALL NOT supply executable paths, model paths or process options. A failed or missing bridge SHALL NOT result in an HTTP audio request.
 
-WHEN microphone permission is not granted
-THE SYSTEM SHALL display a clear message explaining how to grant permission
-AND provide a button to retry permission request if possible
+### REQ-VOICE-011: Explicit legacy browser speech
 
-WHEN speech recognition fails due to service issues
-THE SYSTEM SHALL display an appropriate error message
-AND preserve any partial transcription if available
-AND allow the user to retry
-
-WHEN the browser does not support voice input
-THE SYSTEM SHALL hide the voice input button
-AND rely on native keyboard voice features if available
-
-**Rationale:** Users need graceful degradation and clear guidance when voice input cannot work as expected.
-
----
-
-### REQ-VOICE-006: Integration with Message Composition
-
-WHEN voice transcription completes successfully
-THE SYSTEM SHALL append the transcribed text to the end of any existing draft text
-AND position the cursor at the end of the new text
-AND maintain any attached images
-
-WHEN user sends a voice-dictated message
-THE SYSTEM SHALL clear the input field completely
-AND return to the ready state for new input
-
-**Rationale:** Voice input must work seamlessly with existing message composition features without disrupting the user's workflow.
-
----
-
-### REQ-VOICE-007: Mobile Optimization
-
-WHEN using voice input on a mobile device
-THE SYSTEM SHALL attempt to prevent the on-screen keyboard from appearing during recording
-AND ensure the microphone button is easily accessible with thumb reach
-AND handle interruptions (calls, notifications) gracefully
-
-WHEN the device rotates during recording
-THE SYSTEM SHALL continue recording without interruption
-AND maintain the recording state indicator visibility
-
-**Rationale:** Mobile users are the primary beneficiaries of voice input and need an optimized experience.
-
----
-
-### REQ-VOICE-008: Voice Ownership During Late Expansion Recovery
-
-WHEN the user sends while dictation is active
-THE SYSTEM SHALL capture the composed raw text, including submitted final and interim transcription
-AND SHALL retire that recording's callbacks so they cannot repopulate the cleared composer or mutate a later recording.
-
-WHEN that submission receives a late expansion rejection
-THE SYSTEM SHALL apply [REQ-IR-009](../inline-references/requirements.md#req-ir-009-recover-a-late-expansion-rejection-without-replacing-new-work)
-AND SHALL restore eligible voice text as ordinary editable draft text, not as an active recording
-AND SHALL NOT overwrite newer text, attachments, or an independent recording with the rejected transcription.
-
-WHEN the composer changes scope or the recording is retired
-THE SYSTEM SHALL prevent callbacks owned by that recording from modifying the successor composer or recording.
+Where browser recognition is supported the web client MAY offer it separately from Phoenix recording. Before every start it SHALL require a separate confirmation explaining that the browser may send audio to its speech service immediately, before Stop, and cancellation cannot recall it. It SHALL NOT be preselected, invoked as fallback, receive a buffered clip or make a Phoenix audio request. This live service owns microphone capture and has no Phoenix waveform, retained clip or retry. Stop SHALL apply only final text to the original editable draft under REQ-VOICE-003/006/008. Cancellation, backgrounding, timeout or replacement SHALL abort recognition and prevent late results from editing the draft.

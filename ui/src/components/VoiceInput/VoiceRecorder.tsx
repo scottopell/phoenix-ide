@@ -1,336 +1,309 @@
-import { forwardRef, useState, useEffect, useCallback, useRef, useImperativeHandle } from 'react';
-import { VoiceButton } from './VoiceButton';
-import { VoicePermission } from './VoicePermission';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Mic, Square, Undo2 } from 'lucide-react';
+import { claimTopmostEscape } from '../../hooks/topmostEscape';
+import { Capture, supported } from './capture';
+import { type Destination, type Model, available, previousRoute, preference, routeKey, routeLabel, macAvailable, submit } from './destination';
+import { browserRecognizer, LegacySpeech } from './legacy';
+import { Meter } from './Meter';
+import './VoiceInput.css';
 
-export type VoiceState = 'idle' | 'requesting' | 'listening' | 'processing' | 'error';
+type Editor = {
+  scope: string | undefined;
+  enabled: boolean;
+  value: string;
+  field: () => HTMLTextAreaElement | null;
+  change: (text: string) => void;
+  revision?: () => unknown;
+  ownership?: (active: boolean) => void;
+};
 
-export interface VoiceError {
-  type: 'permission' | 'not-supported' | 'unknown';
-  message: string;
-  recoverable: boolean;
+type Selection = { before: string; start: number; end: number; revision: unknown };
+type Target = { selection: Selection; destination: Destination };
+type Phase =
+  | { kind: 'choose'; selected?: Destination | undefined }
+  | { kind: 'legacy-consent' }
+  | { kind: 'legacy'; session: LegacySpeech }
+  | { kind: 'requesting' | 'listening'; capture: Capture; target: Target }
+  | { kind: 'processing'; request: AbortController; destination: Destination }
+  | { kind: 'retained'; clip: Blob; target: Target; message: string; retry: boolean }
+  | { kind: 'conflict'; text: string }
+  | { kind: 'error'; message: string };
+
+function snapshot(editor: Editor): Selection {
+  const field = editor.field();
+  const before = editor.value;
+  return { before, start: field?.selectionStart ?? before.length, end: field?.selectionEnd ?? before.length, revision: editor.revision?.() };
 }
 
-// Web Speech API type definitions
-interface SpeechRecognitionResult {
-  readonly isFinal: boolean;
-  readonly length: number;
-  item(index: number): SpeechRecognitionAlternative;
-  [index: number]: SpeechRecognitionAlternative;
+function release(phase: Phase | null) {
+  if (phase?.kind === 'legacy') phase.session.cancel();
+  if (phase?.kind === 'processing') phase.request.abort();
+  if (phase && 'capture' in phase) phase.capture.release();
 }
 
-interface SpeechRecognitionAlternative {
-  readonly transcript: string;
-  readonly confidence: number;
-}
+export function useDictation(editor: Editor) {
+  const latest = useRef(editor);
+  const current = useRef<Phase | null>(null);
+  const [phase, render] = useState<Phase | null>(null);
+  const [hostModels, setHostModels] = useState<Model[]>([]);
+  const [macModels, setMacModels] = useState<Model[]>([]);
+  const [previous, setPrevious] = useState(previousRoute);
+  const [undo, setUndo] = useState<{ original: Selection; after: string; revision: unknown } | null>(null);
+  const pendingSelection = useRef<{ value: string; start: number; end: number } | null>(null);
+  const { enabled, scope } = editor;
+  const barRef = useRef<HTMLDivElement>(null);
+  const keyboardControl = useRef(false);
+  useLayoutEffect(() => {
+    if (!keyboardControl.current) return;
+    if (!phase) {
+      keyboardControl.current = false;
+      if (document.activeElement === document.body) latest.current.field()?.focus({ preventScroll: true });
+    } else if (document.activeElement === document.body) {
+      barRef.current?.querySelector<HTMLButtonElement>('.dictation-primary, .dictation-choices button, button:last-child')?.focus({ preventScroll: true });
+      if (document.activeElement === document.body) barRef.current?.querySelector('button')?.focus({ preventScroll: true });
+    }
+  }, [phase]);
 
-interface SpeechRecognitionResultList {
-  readonly length: number;
-  item(index: number): SpeechRecognitionResult;
-  [index: number]: SpeechRecognitionResult;
-}
+  useLayoutEffect(() => {
+    latest.current = editor;
+    const pending = pendingSelection.current;
+    if (pending) {
+      pendingSelection.current = null;
+      if (pending.value === editor.value) editor.field()?.setSelectionRange(pending.start, pending.end);
+    }
+    if (undo && (undo.after !== editor.value || undo.revision !== editor.revision?.())) setUndo(null);
+  }, [editor, undo]);
 
-interface SpeechRecognitionEvent extends Event {
-  readonly resultIndex: number;
-  readonly results: SpeechRecognitionResultList;
-}
-
-interface SpeechRecognitionErrorEvent extends Event {
-  readonly error: string;
-  readonly message: string;
-}
-
-interface SpeechRecognitionInstance extends EventTarget {
-  continuous: boolean;
-  interimResults: boolean;
-  maxAlternatives: number;
-  lang: string;
-  onstart: ((this: SpeechRecognitionInstance, ev: Event) => void) | null;
-  onend: ((this: SpeechRecognitionInstance, ev: Event) => void) | null;
-  onerror: ((this: SpeechRecognitionInstance, ev: SpeechRecognitionErrorEvent) => void) | null;
-  onresult: ((this: SpeechRecognitionInstance, ev: SpeechRecognitionEvent) => void) | null;
-  start(): void;
-  stop(): void;
-  abort(): void;
-}
-
-interface SpeechRecognitionConstructor {
-  new (): SpeechRecognitionInstance;
-}
-
-// Declare types for Web Speech API on window
-declare global {
-  interface Window {
-    SpeechRecognition?: SpeechRecognitionConstructor;
-    webkitSpeechRecognition?: SpeechRecognitionConstructor;
+  function show(next: Phase | null) {
+    const previous = current.current;
+    current.current = next;
+    if (!!previous !== !!next) latest.current.ownership?.(!!next);
+    render(next);
   }
-}
 
-// Check if Web Speech API is available
-// eslint-disable-next-line react-refresh/only-export-components
-export function isWebSpeechSupported(): boolean {
-  return !!(
-    typeof window !== 'undefined' &&
-    (window.SpeechRecognition || window.webkitSpeechRecognition)
-  );
-}
+  function cancel() {
+    const previous = current.current;
+    show(null);
+    release(previous);
+  }
 
-export interface VoiceRecorderHandle {
-  retire(): void;
-}
-
-interface VoiceRecorderProps {
-  /** Claims composer ownership at request time, before recognition.start(). */
-  onStart?: () => void;
-  onEnd?: () => void;
-  onSpeech: (text: string) => void;
-  onInterim?: (text: string) => void;
-  disabled?: boolean;
-}
-
-export const VoiceRecorder = forwardRef<VoiceRecorderHandle, VoiceRecorderProps>(function VoiceRecorder(
-  { onStart, onEnd, onSpeech, onInterim, disabled },
-  ref,
-) {
-  const [state, setState] = useState<VoiceState>('idle');
-  const [error, setError] = useState<VoiceError | null>(null);
-  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const lastInterimRef = useRef<string>('');
-
-  const abortRecording = useCallback(() => {
-    const recognition = recognitionRef.current;
-    recognitionRef.current = null;
-    lastInterimRef.current = '';
-    recognition?.abort();
-  }, []);
-
-  useImperativeHandle(ref, () => ({
-    retire() {
-      abortRecording();
-      setState('idle');
-      setError(null);
-    },
-  }), [abortRecording]);
-
-  useEffect(() => abortRecording, [abortRecording]);
-
-  const stopRecording = useCallback(() => {
-    if (recognitionRef.current) {
-      setState('processing');
-      recognitionRef.current.stop();
-    }
-  }, []);
-
-  // Handle escape key and outside click
-  useEffect(() => {
-    if (state !== 'listening') return;
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        stopRecording();
-      }
-    };
-
-    const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        stopRecording();
-      }
-    };
-
-    document.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('mousedown', handleClickOutside);
-
+  useLayoutEffect(() => {
+    render(null);
+    setUndo(null);
     return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('mousedown', handleClickOutside);
+      keyboardControl.current = false;
+      const old = current.current;
+      current.current = null;
+      if (old) latest.current.ownership?.(false);
+      release(old);
     };
-  }, [state, stopRecording]);
+  }, [scope, enabled]);
 
-  const createRecognition = useCallback((): SpeechRecognitionInstance => {
-    const SpeechRecognitionClass = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognitionClass) {
-      throw new Error('Speech recognition not supported');
-    }
-    const recognition = new SpeechRecognitionClass();
-
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.maxAlternatives = 1;
-    recognition.lang = navigator.language || 'en-US';
-
-    recognition.onstart = () => {
-      if (recognitionRef.current !== recognition) return;
-      setState('listening');
-      setError(null);
+  useEffect(() => {
+    if (!supported()) return;
+    const controller = new AbortController();
+    const check = () => {
+      void available(controller.signal).then(ok => {
+        if (!controller.signal.aborted) setHostModels(ok);
+      }).catch(() => { if (!controller.signal.aborted) setHostModels([]); });
     };
-
-    recognition.onresult = (event: SpeechRecognitionEvent) => {
-      if (recognitionRef.current !== recognition) return;
-      let interim = '';
-      
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        if (recognitionRef.current !== recognition) return;
-        const result = event.results[i];
-        if (!result) continue;
-        const transcript = result[0]?.transcript ?? '';
-
-        if (result.isFinal) {
-          // Clear interim and commit final text
-          const hadInterim = !!lastInterimRef.current;
-          lastInterimRef.current = '';
-          if (hadInterim && onInterim) {
-            onInterim(''); // Clear interim display
-            if (recognitionRef.current !== recognition) return;
-          }
-          
-          const finalText = transcript.trim();
-          if (finalText) {
-            onSpeech(finalText);
-          }
-        } else {
-          interim += transcript;
-        }
-      }
-      
-      // Update interim display
-      if (recognitionRef.current !== recognition) return;
-      if (interim !== lastInterimRef.current) {
-        lastInterimRef.current = interim;
-        if (onInterim) {
-          onInterim(interim);
-        }
-      }
-    };
-
-    recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
-      if (recognitionRef.current !== recognition) return;
-      console.error('Speech recognition error:', event.error);
-
-      let voiceError: VoiceError;
-      switch (event.error) {
-        case 'not-allowed':
-        case 'permission-denied':
-          voiceError = {
-            type: 'permission',
-            message: 'Microphone access was denied. Please allow microphone access in your browser settings.',
-            recoverable: true,
-          };
-          break;
-        case 'not-supported':
-          voiceError = {
-            type: 'not-supported',
-            message: 'Voice input is not supported in this browser.',
-            recoverable: false,
-          };
-          break;
-        case 'aborted':
-          // User stopped - not an error
-          return;
-        case 'no-speech':
-          // No speech detected - just stop gracefully
-          setState('idle');
-          return;
-        default:
-          voiceError = {
-            type: 'unknown',
-            message: `Speech recognition error: ${event.error}`,
-            recoverable: true,
-          };
-      }
-
-      setError(voiceError);
-      setState('error');
-    };
-
-    recognition.onend = () => {
-      if (recognitionRef.current !== recognition) return;
-      recognitionRef.current = null;
-      const hadInterim = !!lastInterimRef.current;
-      lastInterimRef.current = '';
-      setState(prev => prev === 'error' ? 'error' : 'idle');
-      if (hadInterim && onInterim) onInterim('');
-      if (onEnd) onEnd();
-    };
-
-    return recognition;
-  }, [onEnd, onSpeech, onInterim]);
-
-  const startRecording = useCallback(async () => {
-    if (!isWebSpeechSupported()) {
-      setError({
-        type: 'not-supported',
-        message: 'Voice input is not supported in this browser.',
-        recoverable: false,
+    let generation = 0;
+    const checkMac = () => {
+      const own = ++generation;
+      void macAvailable().catch(() => []).then(ok => {
+        if (!controller.signal.aborted && own === generation) setMacModels(ok);
       });
-      setState('error');
+    };
+    check();
+    checkMac();
+    window.addEventListener('phoenix:mac-dictation', checkMac);
+    window.addEventListener('online', check);
+    window.addEventListener('pageshow', check);
+    return () => {
+      controller.abort();
+      window.removeEventListener('phoenix:mac-dictation', checkMac);
+      window.removeEventListener('online', check);
+      window.removeEventListener('pageshow', check);
+    };
+  }, []);
+
+  function insert(selection: Selection, text: string) {
+    const { before, start, end } = selection;
+    const left = before.slice(0, start);
+    const right = before.slice(end);
+    if (/[.!?]$/.test(text) && right.startsWith(text.slice(-1))) text = text.slice(0, -1);
+    const prefix = /[\p{L}\p{N}]$/u.test(left) && /^[\p{L}\p{N}]/u.test(text) ? ' ' : '';
+    const suffix = /^[\p{L}\p{N}]/u.test(right) && /[\p{L}\p{N}]$/u.test(text) ? ' ' : '';
+    const after = left + prefix + text + suffix + right;
+    const caret = after.length - right.length;
+    pendingSelection.current = { value: after, start: caret, end: caret };
+    show(null);
+    latest.current.change(after);
+    setUndo({ original: selection, after, revision: latest.current.revision?.() });
+  }
+
+  async function transcribe(clip: Blob, target: Target) {
+    const { destination, selection } = target;
+    const request = new AbortController();
+    const attempt: Phase = { kind: 'processing', request, destination };
+    show(attempt);
+    const timer = window.setTimeout(() => request.abort(), 60_000);
+    const update = destination.location === 'mac' ? setMacModels : setHostModels;
+    const forget = () => update(ids => ids.filter(id => id !== destination.model));
+    let message = `Could not transcribe on ${routeLabel(destination)}.`;
+    try {
+      const { status, text } = await submit(destination, clip, request.signal);
+      if (current.current !== attempt) return;
+      request.signal.throwIfAborted();
+      if ([401, 403, 404, 503].includes(status)) forget();
+      if (status === 422) { show({ kind: 'error', message: 'No speech detected. Record again.' }); return; }
+      if (status === 429) message = 'Transcriber is busy.';
+      if (text) {
+        update(ids => ids.includes(destination.model) ? ids : [...ids, destination.model]);
+        const live = latest.current;
+        if (live.value !== selection.before || live.revision?.() !== selection.revision) {
+          show({ kind: 'conflict', text });
+        } else insert(selection, text);
+        return;
+      }
+    } catch {
+      if (destination.location === 'mac' && current.current === attempt) forget();
+    } finally { clearTimeout(timer); }
+    if (current.current === attempt) show({ kind: 'retained', clip, target, message, retry: true });
+  }
+
+  function stop(interrupted: boolean) {
+    const live = current.current;
+    if (live?.kind === 'legacy') {
+      if (interrupted) cancel();
+      else live.session.stop();
       return;
     }
-
-    abortRecording();
-    setState('requesting');
-    setError(null);
-
-    let requested = false;
-    try {
-      const recognition = createRecognition();
-      recognitionRef.current = recognition;
-      requested = true;
-      onStart?.();
-      if (recognitionRef.current !== recognition) return;
-      recognition.start();
-    } catch (err) {
-      abortRecording();
-      console.error('Failed to start speech recognition:', err);
-      setError({
-        type: 'unknown',
-        message: err instanceof Error ? err.message : 'Failed to start speech recognition.',
-        recoverable: true,
-      });
-      setState('error');
-      if (requested) onEnd?.();
-    }
-  }, [abortRecording, createRecognition, onStart, onEnd]);
-
-
-  const handleButtonClick = useCallback(() => {
-    if (state === 'listening') {
-      stopRecording();
-    } else if (state === 'idle' || state === 'error') {
-      startRecording();
-    }
-  }, [state, startRecording, stopRecording]);
-
-  const handleRetry = useCallback(() => {
-    setError(null);
-    setState('idle');
-    startRecording();
-  }, [startRecording]);
-
-  const handleDismissError = useCallback(() => {
-    setError(null);
-    setState('idle');
-  }, []);
-
-  // Don't render if not supported
-  if (!isWebSpeechSupported()) {
-    return null;
+    if (!live || !('capture' in live)) return;
+    const clip = live.capture.release();
+    if (!clip.size) show({ kind: 'error', message: 'No audio captured. Check your microphone.' });
+    else if (interrupted) show({ kind: 'retained', clip, target: live.target, message: 'Recording stopped.', retry: false });
+    else void transcribe(clip, live.target);
   }
 
-  return (
-    <div ref={containerRef} className="voice-recorder">
-      <VoiceButton
-        state={state}
-        onClick={handleButtonClick}
-        disabled={disabled}
-      />
+  async function start(destination: Destination) {
+    if (document.hidden || phase?.kind !== 'choose' || !Object.is(current.current, phase)) return;
+    if (!choices.some(route => routeKey(route) === routeKey(destination))) return;
+    setPrevious(destination);
+    try { localStorage.setItem(preference, routeKey(destination)); } catch { /* In-memory preference only. */ }
+    const target = { selection: snapshot(latest.current), destination };
+    let capture: Capture | undefined;
+    try {
+      capture = new Capture();
+      const pending: Phase = { kind: 'requesting', capture, target };
+      show(pending);
+      await capture.start(() => {
+        if (current.current && 'capture' in current.current && current.current.capture === capture) stop(true);
+      });
+      if (current.current === pending && document.hidden) stop(true);
+      else if (current.current === pending) show({ kind: 'listening', capture, target });
+    } catch (error) {
+      if (capture && (current.current?.kind !== 'requesting' || current.current.capture !== capture)) return;
+      capture?.release();
+      const denied = error instanceof Error && error.name === 'NotAllowedError';
+      show({ kind: 'error', message: denied ? 'Allow microphone access in site settings, then try again.' : 'Microphone unavailable. Check your input device.' });
+    }
+  }
 
-      {error && (
-        <VoicePermission
-          error={error}
-          onRetry={handleRetry}
-          onDismiss={handleDismissError}
-        />
-      )}
-    </div>
+  function startBrowser() {
+    const Recognizer = browserRecognizer();
+    if (!Recognizer || document.hidden || current.current?.kind !== 'legacy-consent') return;
+    const selection = snapshot(latest.current);
+    try {
+      const session = new LegacySpeech(new Recognizer());
+      const active: Phase = { kind: 'legacy', session };
+      show(active);
+      session.start(text => {
+        if (current.current !== active) return;
+        const live = latest.current;
+        if (live.value !== selection.before || live.revision?.() !== selection.revision) show({ kind: 'conflict', text });
+        else insert(selection, text);
+      }, message => {
+        if (current.current !== active) return;
+        show({ kind: 'error', message });
+        session.cancel();
+      });
+    } catch {
+      cancel();
+      show({ kind: 'error', message: 'Browser speech unavailable.' });
+    }
+  }
+
+  const actions = useRef({ cancel, stop });
+  useLayoutEffect(() => { actions.current = { cancel, stop }; });
+  useLayoutEffect(() => {
+    if (!phase) return;
+    const unclaim = claimTopmostEscape(() => actions.current.cancel());
+    const interrupt = () => actions.current.stop(true);
+    const hide = () => { if (document.hidden) interrupt(); };
+    document.addEventListener('visibilitychange', hide);
+    window.addEventListener('pagehide', interrupt);
+    const timer = phase.kind === 'retained' ? window.setTimeout(() => {
+      if (current.current === phase) show({ kind: 'error', message: 'Recording expired. Record again.' });
+    }, 120_000) : undefined;
+    return () => {
+      unclaim();
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', hide);
+      window.removeEventListener('pagehide', interrupt);
+    };
+  }, [phase]);
+
+  const choices: Destination[] = [
+    ...macModels.map(model => ({ location: 'mac' as const, model })),
+    ...hostModels.map(model => ({ location: 'host' as const, model })),
+  ];
+  const legacy = !!browserRecognizer();
+  const label = 'Dictation';
+  const selected = phase?.kind === 'choose' ? phase.selected : undefined;
+  const usable = selected && choices.some(choice => routeKey(choice) === routeKey(selected));
+  const button = enabled && (choices.length > 0 || legacy || previous) && !phase && (
+    <button type="button" className="dictation-mic" aria-label="Dictate message" title="Choose dictation destination"
+      onMouseDown={e => e.preventDefault()} onClick={event => {
+        keyboardControl.current = event.detail === 0;
+        setUndo(null);
+        show({ kind: 'choose', selected: previous ?? (choices.length === 1 ? choices[0] : undefined) });
+      }}>
+      <Mic size={19} />
+    </button>
   );
-});
+  const bar = phase ? <div ref={barRef} className="dictation-bar" role="group" aria-label={label} onMouseDown={e => { if ((e.target as Element).closest('button')) e.preventDefault(); }}>
+    <button type="button" onClick={cancel}>{phase.kind === 'error' ? 'Dismiss' : 'Cancel'}</button>
+    {phase.kind === 'choose' && <div className="dictation-choices">
+      {selected && !usable && <span role="status">Unavailable: {routeLabel(selected)}. Choose another option or cancel.</span>}
+      {choices.length > 0 && <>
+        <select aria-label="Dictation model and location" value={usable ? routeKey(selected) : ''}
+          onChange={e => show({ kind: 'choose', selected: choices.find(route => routeKey(route) === e.target.value) })}>
+          {!usable && <option value="" disabled>Choose a model and location</option>}
+          {choices.map(route => <option key={routeKey(route)} value={routeKey(route)}>{routeLabel(route)}</option>)}
+        </select>
+        <button type="button" className="dictation-primary" disabled={!usable} onClick={() => { if (usable) void start(selected); }}>Record</button>
+      </>}
+      {legacy && <button type="button" onClick={() => show({ kind: 'legacy-consent' })}>Browser speech (legacy)…</button>}
+    </div>}
+    {phase.kind === 'legacy-consent' && <div className="dictation-choices">
+      <span>Your browser may send audio to its speech service immediately, before Stop. Cancel cannot recall it. No clip is kept for retry.</span>
+      <button type="button" onClick={startBrowser}>Start browser speech</button>
+    </div>}
+    {phase.kind === 'legacy' && <><span role="status">Listening via browser speech…</span>
+      <button type="button" onClick={() => stop(false)}>Stop browser speech</button></>}
+    {phase.kind === 'requesting' && <span role="status">Waiting for microphone…</span>}
+    {phase.kind === 'listening' && <><Meter capture={phase.capture}/><button type="button" className="dictation-primary" aria-label="Stop recording" onClick={() => stop(false)}><Square size={14} fill="currentColor"/> Stop</button></>}
+    {phase.kind === 'processing' && <span role="status">Transcribing on {routeLabel(phase.destination)}…</span>}
+    {phase.kind === 'error' && <span role="alert">{phase.message}</span>}
+    {phase.kind === 'retained' && <><span role="status">{phase.message} Clip kept for 2 min.</span><button type="button" onClick={() => { if (current.current === phase) void transcribe(phase.clip, phase.target); }}>{phase.retry ? 'Retry' : 'Transcribe'}</button></>}
+    {phase.kind === 'conflict' && <><span role="status">Draft changed. {phase.text}</span><button type="button" onClick={() => { if (current.current === phase) insert(snapshot(latest.current), phase.text); }}>Insert here</button></>}
+  </div> : undo && <div className="dictation-bar"><button type="button" onMouseDown={e => e.preventDefault()} onClick={() => {
+    if (editor.value !== undo.after || editor.revision?.() !== undo.revision) return;
+    const { before, start: from, end } = undo.original;
+    pendingSelection.current = { value: before, start: from, end };
+    editor.change(before);
+    setUndo(null);
+  }}><Undo2 size={16}/> Undo dictation</button></div>;
+  return { button, bar, active: phase !== null };
+}

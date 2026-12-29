@@ -7274,17 +7274,20 @@ async fn existing_worker_qualification_shared_process() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn report_unbound_recovery_timeout(db: &phoenix_db::Database, turn_id: i64) {
+    type Turn = (i64, Option<String>, i64, i64);
+    type Effect = (i64, String, String, i64, String, String, Option<i64>, i64);
+    type Attempt = (i64, i64, i64, i64, i64, String, i64, Option<i64>);
     eprintln!("recovery diagnostic: independently queried observations, not an atomic snapshot");
     let report = async {
-        let turn: Result<Option<(i64, Option<String>, i64, i64)>, _> = sqlx::query_as(
+        let turn: Result<Option<Turn>, _> = sqlx::query_as(
             "SELECT workflow_id, terminal_kind, generation, owns_conversation FROM durable_turns WHERE turn_id=?1",
         ).bind(turn_id).fetch_optional(db.pool()).await;
         eprintln!("recovery diagnostic turn (workflow_id, terminal_kind, generation, owns_conversation): {:?}", turn.map_err(|_| "query or decoding failed"));
-        let effects: Result<Vec<(i64, String, String, i64, String, String, Option<i64>, i64)>, _> = sqlx::query_as(
+        let effects: Result<Vec<Effect>, _> = sqlx::query_as(
             "SELECT e.effect_id, e.family, e.kind, e.generation, e.status, e.capability_kind, e.next_eligible_at, e.pending_reconciliation FROM workflow_effects e JOIN durable_turns t ON t.workflow_id=e.workflow_id WHERE t.turn_id=?1 ORDER BY e.effect_id DESC LIMIT 20",
         ).bind(turn_id).fetch_all(db.pool()).await;
         eprintln!("recovery diagnostic effects, newest 20 (id, family, kind, generation, status, capability, next_eligible_at, pending_reconciliation): {:?}", effects.map_err(|_| "query or decoding failed"));
-        let attempts: Result<Vec<(i64, i64, i64, i64, i64, String, i64, Option<i64>)>, _> = sqlx::query_as(
+        let attempts: Result<Vec<Attempt>, _> = sqlx::query_as(
             "SELECT a.effect_id, a.attempt_id, a.ordinal, a.generation, a.process_incarnation, a.status, a.created_at, l.lease_until FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id LEFT JOIN workflow_reclaimable_leases l ON l.workflow_id=a.workflow_id AND l.attempt_id=a.attempt_id WHERE t.turn_id=?1 ORDER BY a.attempt_id DESC LIMIT 20",
         ).bind(turn_id).fetch_all(db.pool()).await;
         eprintln!("recovery diagnostic attempts, newest 20 (effect_id, attempt_id, ordinal, generation, process_incarnation, status, created_at, lease_until): {:?}", attempts.map_err(|_| "query or decoding failed"));
@@ -10005,6 +10008,36 @@ async fn managed_project_real_browser_first_response() {
     .expect("follow-up timed out")
     .unwrap();
     let status = child.wait().await.unwrap();
+    if !status.success() {
+        eprintln!(
+            "managed journey reopened provider calls: {}",
+            reopened_provider
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        let observations = async {
+            let turns: Result<Vec<(i64, i64, Option<String>, i64)>, _> = sqlx::query_as(
+                "SELECT turn_id, workflow_id, terminal_kind, generation FROM durable_turns WHERE conversation_id=?1 ORDER BY turn_id DESC LIMIT 10",
+            ).bind(runtime_id).fetch_all(db.pool()).await;
+            eprintln!(
+                "managed journey turns (id, workflow, terminal, generation): {:?}",
+                turns.map_err(|_| "query or decoding failed")
+            );
+            let effects: Result<Vec<(i64, i64, String, String)>, _> = sqlx::query_as(
+                "SELECT e.workflow_id, e.effect_id, e.kind, e.status FROM workflow_effects e JOIN durable_turns t ON t.workflow_id=e.workflow_id WHERE t.conversation_id=?1 ORDER BY t.turn_id DESC, e.effect_id DESC LIMIT 20",
+            ).bind(runtime_id).fetch_all(db.pool()).await;
+            eprintln!(
+                "managed journey effects (workflow, id, kind, status): {:?}",
+                effects.map_err(|_| "query or decoding failed")
+            );
+        };
+        if phoenix_time::timer::timeout(std::time::Duration::from_secs(2), observations)
+            .await
+            .is_err()
+        {
+            eprintln!("managed journey diagnostic timed out");
+        }
+    }
     assert!(status.success(), "browser failed: {status}; {remaining}");
     assert!(remaining.contains("managed-cold-followup"));
     assert!(

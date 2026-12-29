@@ -160,6 +160,7 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
       log: { stdout: true, file: null, fatal_file: null }, instance_id: null, local_access: false,
       installation_ownership: { kind: 'development' }, sampled_at: timestamp,
     });
+    if (p === '/api/dictation' && route.request().method() === 'GET') return json({ models: [] });
     if (p === '/api/models') return json({ models: [], default: '', llm_configured: false, credential_status: 'not_configured' });
     if (p === '/api/codex/login/preflight') return json({ auth_path: '/tmp/disposable', already_signed_in: false, bridge_loaded_at_startup: false, restart_required_after_login: false, account_id: null, account_email: null });
     if (p === '/api/global/coordinator/language' || p === '/api/settings/llm-language') return json({ language: 'en', available: ['en'], languages: [{ id: 'en', label: 'English' }] });

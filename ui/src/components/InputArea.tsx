@@ -3,7 +3,6 @@ import {
   useEffect,
   useCallback,
   useState,
-  useMemo,
   useLayoutEffect,
   forwardRef,
   useImperativeHandle,
@@ -22,8 +21,7 @@ import type { ConversationState, FileAttachment, ImageData } from '../api';
 import { api, ExpansionError, MAX_FILE_ATTACHMENT_SIZE, MAX_FILE_ATTACHMENTS, MAX_TOTAL_FILE_ATTACHMENT_SIZE } from '../api';
 import { canCancelConversationState, isAgentWorking, isCancellingState } from '../utils';
 import { ImageAttachments } from './ImageAttachments';
-import { VoiceRecorder, isWebSpeechSupported } from './VoiceInput';
-import type { VoiceRecorderHandle } from './VoiceInput/VoiceRecorder';
+import { useDictation } from './VoiceInput/VoiceRecorder';
 import type { ComposerDraftRecovery, DraftRevision, RejectedSubmission } from '../conversation/DraftStore';
 import { useAnnotationDraft, useDraftRecovery } from '../hooks/useDraft';
 import { formatAnnotatedMessage } from '../conversation/AnnotationDraftStore';
@@ -216,15 +214,9 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   }, [onFilesChange]);
   const [localRejected, setLocalRejected] = useState<{ scopeKey: string | undefined; submission: RejectedSubmission }[]>([]);
   const rejected = draftRecovery?.rejected ?? localRejected.filter(item => item.scopeKey === scopeKey).map(item => item.submission);
-  const recorderRef = useRef<VoiceRecorderHandle>(null);
-  const [recorderGeneration, setRecorderGeneration] = useState(0);
-  const recorderIdentity = useMemo(() => ({ scopeEpoch, recorderGeneration }), [scopeEpoch, recorderGeneration]);
-  const recorderIdentityRef = useRef<object | null>(recorderIdentity);
-  recorderIdentityRef.current = recorderIdentity;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const attachmentConversationId = uploadConversationId;
-  const voiceSupported = isWebSpeechSupported();
   const [quickActionSending, setQuickActionSending] = useState(false);
 
   useImperativeHandle(ref, () => ({
@@ -245,40 +237,28 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     if (document.activeElement === textarea) focusRequest.acknowledge();
   }, [focusRequest, acceptsChatMessage, activeScope]);
 
-  // Voice input: base text (accumulated finals) + interim (current partial)
-  const [voiceBase, setVoiceBase] = useScopedState<string | null>(scopeKey, null); // null = not recording
-  const [voiceInterim, setVoiceInterim] = useScopedState(scopeKey, '');
-  const voiceCurrent = useRef({ base: voiceBase, interim: voiceInterim });
-  voiceCurrent.current = { base: voiceBase, interim: voiceInterim };
-
-  // =========================================================================
-  // Inline autocomplete (REQ-IR-004, REQ-IR-005), scoped to `cwd`
-  // =========================================================================
-
-  // The autocomplete operates on whichever text is live: the in-progress voice
-  // transcript while recording, otherwise the draft.
-  const acValue = voiceBase !== null ? voiceBase : draft;
-  const applyRefValue = useCallback(
-    (next: string) => {
-      if (voiceBase !== null) {
-        setVoiceBase(next);
-      } else {
-        setDraft(next);
-      }
-    },
-    [voiceBase, setVoiceBase, setDraft],
-  );
-
   const ir = useInlineReferences({
     cwd,
     scopeKey,
     textareaRef,
-    value: acValue,
-    setValue: applyRefValue,
+    value: draft,
+    setValue: setDraft,
   });
   // Inline expansion-error surface is shared between @ref/skill expansion and
   // attachment-upload failures, so the file-drop handlers reuse it.
   const { reset: resetRefs, setExpansionError, expansionError } = ir;
+
+  const voice = useDictation({
+    enabled: acceptsChatMessage,
+    scope: scopeKey,
+    field: () => textareaRef.current,
+    value: draft,
+    revision: () => draftRecovery?.readRevision() ?? owner.current.revision,
+    change: text => { setDraft(text); ir.onValueChange(text); },
+    ownership: recording => {
+      if (owner.current.epoch === scopeEpoch) owner.current = { ...owner.current, revision: {}, recording };
+    },
+  });
 
   // File-attachment drag/drop state.
   const [isDragOver, setIsDragOver] = useState(false);
@@ -485,9 +465,8 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   }, [draftRecovery, setDraft, setImages, setFiles, setExpansionError]);
 
   const handleSend = useCallback(async () => {
-    const rawText = voiceBase !== null
-      ? (voiceBase.trim() ? voiceBase.trimEnd() + (voiceInterim ? ' ' + voiceInterim : '') : voiceInterim)
-      : draft;
+    if (owner.current.recording) return;
+    const rawText = draft;
     const text = rawText.trim();
 
     if (!text && images.length === 0 && files.length === 0 && !hasAnnotations) return;
@@ -505,13 +484,6 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     const submittedScope = scopeKey;
     const submittedEpoch = owner.current.epoch;
     const submitted = { id: crypto.randomUUID(), text: rawText, images: [...images], files: [...files] };
-    recorderIdentityRef.current = null;
-    recorderRef.current?.retire();
-    setRecorderGeneration(value => value + 1);
-    voiceCurrent.current = { base: null, interim: '' };
-    owner.current.recording = false;
-    setVoiceBase(null);
-    setVoiceInterim('');
     const draftRevision = draftRecovery?.clearForSubmission();
     if (draftRecovery) {
       owner.current = { ...owner.current, revision: {}, draft: '' };
@@ -535,8 +507,6 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
       }
     }
   }, [
-    voiceBase,
-    voiceInterim,
     draft,
     images,
     files,
@@ -552,8 +522,6 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     setExpansionError,
     setImages,
     setFiles,
-    setVoiceBase,
-    setVoiceInterim,
     setDraft,
   ]);
 
@@ -576,71 +544,25 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   );
 
   // =========================================================================
-  // Voice input
-  // =========================================================================
-
-  const handleVoiceStart = useCallback(() => {
-    if (recorderIdentityRef.current !== recorderIdentity) return;
-    owner.current = { ...owner.current, revision: {}, recording: true };
-    voiceCurrent.current = { base: owner.current.draft, interim: '' };
-    setVoiceBase(owner.current.draft);
-    setVoiceInterim('');
-  }, [recorderIdentity, setVoiceBase, setVoiceInterim]);
-
-  const handleVoiceEnd = useCallback(() => {
-    if (recorderIdentityRef.current !== recorderIdentity || !owner.current.recording) return;
-    const base = voiceCurrent.current.base;
-    owner.current = { ...owner.current, revision: {}, recording: false };
-    voiceCurrent.current = { base: null, interim: '' };
-    if (base !== null) setDraft(base);
-    setVoiceBase(null);
-    setVoiceInterim('');
-  }, [recorderIdentity, setDraft, setVoiceBase, setVoiceInterim]);
-
-  const handleVoiceFinal = useCallback((text: string) => {
-    if (recorderIdentityRef.current !== recorderIdentity || !owner.current.recording || !text) return;
-    const prev = voiceCurrent.current.base;
-    if (prev === null) return;
-    const base = prev.trim() ? prev.trimEnd() + ' ' + text : text;
-    voiceCurrent.current = { base, interim: '' };
-    setVoiceBase(base);
-    setVoiceInterim('');
-  }, [recorderIdentity, setVoiceBase, setVoiceInterim]);
-
-  const handleVoiceInterim = useCallback((text: string) => {
-    if (recorderIdentityRef.current !== recorderIdentity || !owner.current.recording) return;
-    voiceCurrent.current.interim = text;
-    setVoiceInterim(text);
-  }, [recorderIdentity, setVoiceInterim]);
-
-  // =========================================================================
   // Textarea event handlers
-  // =========================================================================
-
   const { onValueChange: refValueChange } = ir;
 
   const handleChange = useCallback((e: ChangeEvent<HTMLTextAreaElement>) => {
     const newVal = e.target.value;
-    if (voiceBase !== null) {
-      setVoiceBase(newVal);
-      setVoiceInterim('');
-    } else {
-      setDraft(newVal);
-    }
+    setDraft(newVal);
     refValueChange(newVal);
-  }, [voiceBase, setVoiceBase, setVoiceInterim, setDraft, refValueChange]);
+  }, [setDraft, refValueChange]);
 
   // =========================================================================
   // Derived state
   // =========================================================================
 
-  const displayedText = voiceBase !== null ? voiceBase : draft;
-  const hasContent = displayedText.trim().length > 0 || voiceInterim.trim().length > 0 || images.length > 0 || files.length > 0 || hasAnnotations;
-  const canSend = acceptsChatMessage && !isUploadingFiles;
+  const hasContent = draft.trim().length > 0 || images.length > 0 || files.length > 0 || hasAnnotations;
+  const canSend = !voice.active && acceptsChatMessage && !isUploadingFiles;
   const sendEnabled = !readOnly && canSend && hasContent && !expansionError;
   const recoveryRevision = owner.current.revision;
   const recoveryDraftRevision = draftRecovery?.readRevision();
-  const canRestoreRejected = !readOnly && !isUploadingFiles && voiceBase === null
+  const canRestoreRejected = !readOnly && !isUploadingFiles && !voice.active
     && draft === '' && images.length === 0 && files.length === 0;
 
   // Cycle placeholder hint each time the input clears (e.g., after send).
@@ -818,6 +740,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
       )}
 
       {annotationCards}
+      {voice.bar}
       {convState.type === 'awaiting_continuation' && (
         <div className="continuation-progress" role="status" aria-live="polite">
           <div className="continuation-progress-header">
@@ -845,11 +768,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
             rows={1}
             enterKeyHint="send"
             disabled={continuationOverloadReadOnly}
-            value={voiceBase !== null
-              ? (voiceBase.trim()
-                  ? voiceBase.trimEnd() + (voiceInterim ? ' ' + voiceInterim : '')
-                  : voiceInterim)
-              : draft}
+            value={draft}
             onChange={handleChange}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
@@ -860,7 +779,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
               <button
                 type="button"
                 className="input-quick-action"
-                disabled={!acceptsChatMessage || isUploadingFiles || quickActionSending}
+                disabled={voice.active || !acceptsChatMessage || isUploadingFiles || quickActionSending}
                 aria-label={quickAction.label}
                 title={quickAction.label}
                 onClick={async () => {
@@ -875,17 +794,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
                 <Zap size={18} aria-hidden="true" />
               </button>
             )}
-            {!agentWorking && voiceSupported && (
-              <VoiceRecorder
-                key={`${scopeKey}:${recorderGeneration}`}
-                ref={recorderRef}
-                onStart={handleVoiceStart}
-                onEnd={handleVoiceEnd}
-                onSpeech={handleVoiceFinal}
-                onInterim={handleVoiceInterim}
-                disabled={agentWorking}
-              />
-            )}
+            {voice.button}
             {(canCancel || isCancelling) && (
               <button
                 type="button"

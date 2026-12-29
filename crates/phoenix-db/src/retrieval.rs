@@ -952,6 +952,7 @@ fn sqlx_from_db_error(error: crate::DbError) -> sqlx::Error {
         | crate::DbError::DormantGitRepositoryReadinessCatchupInProgress
         | crate::DbError::DormantGitRepositoryReadinessReceiptTargetMismatch
         | crate::DbError::ProductCreationRequestConflict
+        | crate::DbError::McpManagementGrantProtected
         | crate::DbError::DormantGitRepositoryReadinessReceiptOperationMismatch => {
             unreachable!("retrieval telemetry closure only returns SQLx errors")
         }
