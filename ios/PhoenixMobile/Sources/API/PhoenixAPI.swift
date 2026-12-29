@@ -113,6 +113,15 @@ final class ServerTrustDelegate: NSObject, URLSessionTaskDelegate {
         handle(challenge, completionHandler: completionHandler)
     }
 
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let path = task.originalRequest?.url?.path ?? ""
+        completionHandler(path.hasSuffix(PhoenixAPI.dictationPath) ? nil : request)
+    }
+
     private func handle(
         _ challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
@@ -293,6 +302,7 @@ struct PhoenixAPI: Sendable {
     private func send<T: Decodable>(_ req: URLRequest, as type: T.Type) async throws -> T {
         let data: Data
         let response: URLResponse
+        if req.url?.path.hasSuffix(Self.dictationPath) == true { try Task.checkCancellation() }
         do {
             (data, response) = try await session.data(for: req, delegate: trustDelegate)
         } catch {
@@ -759,6 +769,36 @@ struct PhoenixAPI: Sendable {
             "api/validate-cwd",
             query: [URLQueryItem(name: "path", value: path)],
             as: ValidateCwdResponse.self)
+    }
+
+    static let dictationPath = "/api/dictation"
+
+    func dictationModels() async -> [DictationModel] {
+        struct Capability: Decodable { let models: [String] }
+        guard password?.isEmpty == false, var req = try? request(path: Self.dictationPath) else { return [] }
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        // Serial cold probes have a 45-second limit per model.
+        req.timeoutInterval = 45 * Double(DictationModel.allCases.count) + 10
+        let data = try? await send(req, as: Capability.self)
+        return DictationModel.offered(data?.models ?? [])
+    }
+
+    @MainActor
+    func transcribe(_ pcm: Data, model: DictationModel, whileCurrent: () -> Bool) async throws -> String {
+        struct Transcript: Decodable { let text: String }
+        guard password?.isEmpty == false, !pcm.isEmpty, pcm.count.isMultiple(of: 2),
+              pcm.count <= DictationPCM.limit else { throw APIError.invalidURL }
+        var req = try request(path: Self.dictationPath, query: [URLQueryItem(name: "model", value: model.rawValue)])
+        req.httpMethod = "POST"
+        req.httpBody = pcm
+        req.timeoutInterval = 60
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        try Task.checkCancellation()
+        guard whileCurrent() else { throw CancellationError() }
+        let result = try await send(req, as: Transcript.self)
+        let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw APIError.http(status: 422, body: "") }
+        return text
     }
 
     func models() async throws -> ModelsResponse {

@@ -85,3 +85,7 @@ Run a signed Finder-launched build, not only Xcode:
 - Security: no key/token/password/custom secret header in preferences, diagnostics, app logs, error text, or process arguments.
 
 The project intentionally retains macOS 15.0 as its deployment target until every used SwiftUI/AppKit/WebKit callback is compatibility-tested on an older target.
+
+### Optional offline dictation
+
+When attached to a remote Phoenix host, the app can run MLX Whisper large-v3 or Turbo **on this Mac**. This is off by default. The app must have `PHOENIX_MAC_DICTATION_MLX_PYTHON` (absolute path to a trusted, installed Python environment's interpreter) and one or both of `PHOENIX_MAC_DICTATION_MLX_TURBO_DIR` and `PHOENIX_MAC_DICTATION_MLX_LARGE_V3_DIR` (absolute paths to the corresponding local MLX snapshots) in its launch environment. The app never installs or fetches either. Choose **This Mac** before recording. The connected host is a separate, independently enabled option. See [model and runtime requirements](../../specs/voice-input/executive.md).

@@ -30,4 +30,4 @@ The implementation owner reports 83 focused tests plus a draft-lifetime regressi
 
 This is a bounded late-expansion-error correction, not a generic queue framework. Transport failure/retry queues and Close behavior are unchanged. Recovery remains in memory within the originating draft lifetime. The existing Allium model covers expansion and autocomplete, not composer recovery; REQ-IR-009 is specified in requirements prose without adding a parallel composer state machine.
 
-Adjacent out-of-scope `addImages` captured-list and external-draft-insertion/voice-end overwrite risks are recorded in `../voice-input/executive.md` under Adjacent TODOs; neither is fixed by this candidate.
+The asynchronous `addImages` path still uses a captured attachment list and can lose concurrent attachment updates. Dictation now checks draft revision before insertion, including external edits.

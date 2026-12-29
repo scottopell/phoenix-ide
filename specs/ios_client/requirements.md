@@ -1594,3 +1594,7 @@ THE SYSTEM SHALL show its end without a pause of the main thread longer than 100
 once the rows' text has been drawn once in the app
 
 Each row's text SHALL reach assistive clients as text, as it is drawn.
+
+### REQ-IOS-032: Connected-host dictation
+
+On supported phone and tablet OS versions the native composer SHALL offer the connected host’s available speech models, bind the choice to the authenticated server, support selection replacement and follow [REQ-VOICE-001–009](../voice-input/requirements.md), use the authenticated server connection under REQ-IOS-008 without redirects, and insert the final text as an ordinary edit of the originating REQ-IOS-026 draft. A change of server, row or editing authority SHALL retire that recording. Speech data SHALL NOT enter the draft file, background delivery or offline outbox. The absence of dictation SHALL NOT prevent keyboard input or offline text submission.

@@ -647,3 +647,5 @@ An explicitly shared native OAuth slot uses Ember's trusted exact grant pin as t
 An iOS note's passage may run from one text block of an agent message to another, with one selection over the views that draw them: [402](402_ios-notes-span-the-text-blocks-of-a-message.md), extending ADR-309 and affecting REQ-IOS-010 and REQ-IOS-025.
 
 Ordinary Explore and Work sub-agents discover their own cwd's conversation skills without gaining extra authority: [404](404_ordinary-subagents-discover-their-own-skills.md), extending ADR-142 and affecting REQ-SK-007/009 and REQ-SA-002/010.
+
+Connected-host dictation and explicit audio release: [408](408_connected-host-dictation.md), affecting REQ-VOICE-001–011.

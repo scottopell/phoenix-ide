@@ -12,6 +12,7 @@ pub mod codex_login;
 mod coordinator_questions;
 pub(crate) mod deployment;
 pub(crate) mod deployment_observations;
+mod dictation;
 mod discovery;
 mod ember_recap;
 mod event_presentation;

@@ -1,196 +1,334 @@
 import { useState } from 'react';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConnectedInputArea } from './InputArea';
-import { ExpansionError, type FileAttachment, type ImageData } from '../api';
+import { ExpansionError, type FileAttachment } from '../api';
 import { DraftStore } from '../conversation/DraftStore';
 import { DraftContext } from '../conversation/DraftContext';
+import { setTestViewportWidth } from '../testFixtures/viewport';
+import { preference } from './VoiceInput/destination';
+import { endpoint } from './VoiceInput/capture';
 
-type Recognition = InstanceType<NonNullable<Window['SpeechRecognition']>>;
-type ResultEvent = Parameters<NonNullable<Recognition['onresult']>>[0];
-
-function resultEvent(...entries: { transcript: string; isFinal: boolean }[]): ResultEvent {
-  const results: ResultEvent['results'][number][] = entries.map(({ transcript, isFinal }) => {
-    const alternatives = [{ transcript, confidence: 1 }];
-    return Object.assign(alternatives, { isFinal, item: (index: number) => alternatives[index]! });
-  });
-  return Object.assign(new Event('result'), {
-    resultIndex: 0,
-    results: Object.assign(results, { item: (index: number) => results[index]! }),
-  });
-}
-
-class FakeSpeechRecognition extends EventTarget implements Recognition {
-  static instances: FakeSpeechRecognition[] = [];
-  continuous = false;
-  interimResults = false;
-  maxAlternatives = 0;
-  lang = '';
-  onstart: Recognition['onstart'] = null;
-  onend: Recognition['onend'] = null;
-  onerror: Recognition['onerror'] = null;
-  onresult: Recognition['onresult'] = null;
-  start = vi.fn();
-  stop = vi.fn();
-  abort = vi.fn();
-
-  constructor() {
-    super();
-    FakeSpeechRecognition.instances.push(this);
-  }
-
-  started() {
-    this.onstart?.call(this, new Event('start'));
-  }
-
-  result(transcript: string, isFinal = false) {
-    this.onresult?.call(this, resultEvent({ transcript, isFinal }));
-  }
-
-  error(error: string) {
-    this.onerror?.call(this, Object.assign(new Event('error'), { error, message: error }));
-  }
-
-  end() {
-    this.onend?.call(this, new Event('end'));
-  }
-}
-
-function Harness({ store, send }: {
-  store: DraftStore;
-  send: (text: string, images: ImageData[], files: FileAttachment[]) => Promise<void>;
-}) {
-  const [images, setImages] = useState<ImageData[]>([]);
-  const [files, setFiles] = useState<FileAttachment[]>([]);
+const file: FileAttachment = { original_name: 'notes.txt', stored_path: '/uploads/a/notes.txt', media_type: 'text/plain', size_bytes: 42 };
+const send = vi.fn<() => Promise<void>>();
+const cancelAgent = vi.fn();
+const mic = vi.fn();
+const stop = vi.fn();
+const close = vi.fn(async () => {});
+const post = vi.fn<(options: RequestInit) => Promise<Response>>();
+const track = { stop, onmute: null as (() => void) | null };
+const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+const port = { onmessage: null as ((event: { data: ArrayBuffer }) => void) | null, close: vi.fn() };
+let store: DraftStore;
+const turbo = 'whisper-large-v3-turbo';
+const large = 'whisper-large-v3';
+let hostModels: string[];
+const uploads: string[] = [];
+const picker = () => screen.getByRole('combobox', { name: 'Dictation model and location' });
+function Harness({ scope = 'a' }: { scope?: string }) {
+  const [files, setFiles] = useState([file]);
   return <DraftContext.Provider value={store}>
-    <ConnectedInputArea slug="conversation" scopeKey="conversation" uploadConversationId="conversation" cwd={undefined}
-      convState={{ type: 'idle' }} images={images} setImages={setImages}
-      files={files} setFiles={setFiles} isOffline={false} failedMessages={[]}
-      onSend={send} onCancel={() => {}} onRetry={() => {}} />
+    <ConnectedInputArea slug={scope} scopeKey={scope} uploadConversationId={scope} cwd={undefined}
+      convState={{ type: 'idle' }} images={[]} setImages={() => {}} files={files} setFiles={setFiles}
+      isOffline={false} failedMessages={[]} onSend={send} onCancel={cancelAgent} onRetry={() => {}} />
   </DraftContext.Provider>;
 }
-
-function startRecording() {
-  fireEvent.click(screen.getByRole('button', { name: 'Start voice input' }));
-  return FakeSpeechRecognition.instances.at(-1)!;
+function click(name: string) { fireEvent.click(screen.getByRole('button', { name })); }
+const box = () => screen.getByRole('textbox') as HTMLTextAreaElement;
+async function choose() {
+  fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+  expect(screen.getByText(/Whisper large-v3 Turbo/)).toBeVisible();
+  click('Record');
 }
+async function record() {
+  const priorUploads = post.mock.calls.length;
+  await choose();
+  await screen.findByRole('timer');
+  act(() => port.onmessage!({ data: new Int16Array(320).fill(42).buffer }));
+  expect(post).toHaveBeenCalledTimes(priorUploads);
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+const reply = () => Response.json({ text: 'blue pencils' });
+const rejection = () => new ExpansionError({ error: 'Skill failed', error_type: 'skill_invocation_failed', reference: '/broken-skill' });
 
-describe('InputArea with real VoiceRecorder submission ownership', () => {
+describe('connected host dictation in the real composer', () => {
   beforeEach(() => {
-    FakeSpeechRecognition.instances = [];
-    vi.stubGlobal('SpeechRecognition', FakeSpeechRecognition);
+    vi.clearAllMocks();
+    store = new DraftStore();
+    store.dispatch('a', { type: 'set_draft', text: 'seven red pens' });
+    hostModels = [turbo];
+    uploads.length = 0;
+    localStorage.removeItem(preference);
+    send.mockReset().mockResolvedValue(undefined);
+    mic.mockReset().mockResolvedValue(stream);
+    post.mockReset().mockImplementation(async () => reply());
+    vi.stubGlobal('fetch', vi.fn(async (url: string, options: RequestInit) => {
+      if (options.method === 'POST') {
+        uploads.push(url);
+        if (![turbo, large].some(id => url === `${endpoint}?model=${id}`)) throw new Error('Unexpected destination');
+        return post(options);
+      }
+      if (url !== endpoint) throw new Error('Unexpected destination');
+      return Response.json({ models: hostModels });
+    }));
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: mic } });
+    vi.stubGlobal('AudioContext', class {
+      sampleRate = 48000; state = 'running'; resume = async () => {}; close = close;
+      audioWorklet = { addModule: async () => {} };
+      createMediaStreamSource() { return { connect: (node: unknown) => node }; }
+    });
+    vi.stubGlobal('AudioWorkletNode', class { port = port; connect() {} disconnect() {} });
   });
-
   afterEach(() => {
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
+    Reflect.deleteProperty(navigator, 'mediaDevices');
+    vi.unstubAllGlobals(); vi.clearAllMocks(); vi.restoreAllMocks();
+    setTestViewportWidth(1024);
   });
 
-  it.each(['start failure', 'cancelled request'] as const)('releases composer ownership after a %s', async outcome => {
-    const store = new DraftStore();
-    store.dispatch('conversation', { type: 'set_draft', text: '/broken-skill' });
-    let reject!: (error: Error) => void;
-    const pending = new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; });
-    render(<Harness store={store} send={vi.fn(() => pending)} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
-
-    if (outcome === 'start failure') {
-      vi.spyOn(console, 'error').mockImplementation(() => {});
-      vi.stubGlobal('SpeechRecognition', class extends FakeSpeechRecognition {
-        override start = vi.fn(() => { throw new Error('Start failed'); });
-      });
-    }
-    const recognition = startRecording();
-    if (outcome === 'cancelled request') {
-      vi.spyOn(console, 'error').mockImplementation(() => {});
-      act(() => {
-        recognition.error('aborted');
-        recognition.end();
-      });
-    }
-
-    await act(async () => reject(new ExpansionError({
-      error: 'Skill failed', error_type: 'skill_invocation_failed', reference: '/broken-skill',
-    })));
-    expect(store.getRejected('conversation')).toEqual([
-      expect.objectContaining({ text: '/broken-skill' }),
-    ]);
-    fireEvent.click(screen.getByText('Unsent message'));
-    expect(screen.getByRole('button', { name: 'Restore unsent message' })).toBeEnabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Restore unsent message' }));
-    expect(screen.getByRole('textbox')).toHaveValue('/broken-skill');
-    expect(store.getSnapshot('conversation').draft).toBe('/broken-skill');
-    act(() => {
-      recognition.started();
-      recognition.result('stale text', true);
-      recognition.end();
-    });
-    expect(screen.getByRole('textbox')).toHaveValue('/broken-skill');
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'editable after request' } });
-    expect(store.getSnapshot('conversation').draft).toBe('editable after request');
+  it.each([375, 1440])('replaces a selection after Stop only, preserves attachments, undo and explicit Send at %i px', async width => {
+    setTestViewportWidth(width);
+    render(<Harness/>);
+    box().focus(); box().setSelectionRange(6, 14);
+    await record();
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+    fireEvent.keyDown(box(), { key: 'Enter' });
+    expect(send).not.toHaveBeenCalled();
+    click('Stop recording');
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({ body: expect.objectContaining({ size: 640 }), redirect: 'error', mode: 'same-origin' }));
+    await screen.findByRole('button', { name: 'Undo dictation' });
+    expect(box()).toHaveValue('seven blue pencils');
+    expect(box().selectionStart).toBe(18);
+    expect(send).not.toHaveBeenCalled();
+    click('Undo dictation');
+    expect(box()).toHaveValue('seven red pens');
+    expect([box().selectionStart, box().selectionEnd]).toEqual([6, 14]);
+    await record(); click('Stop recording');
+    await screen.findByRole('button', { name: 'Undo dictation' });
+    fireEvent.change(box(), { target: { value: 'edited' } });
+    expect(screen.queryByText('Undo dictation')).toBeNull();
+    click('Send message');
+    expect(send).toHaveBeenCalledExactlyOnceWith('edited', [], [file]);
   });
 
-  it('retains rejected recording A separately while recording B survives stale A callbacks and ends normally', async () => {
-    const store = new DraftStore();
-    store.dispatch('conversation', { type: 'set_draft', text: '/broken-skill' });
-    let reject!: (error: Error) => void;
-    const pending = new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; });
-    const send = vi.fn(() => pending);
-    render(<Harness store={store} send={send} />);
+  it('cancels with Escape before another keyboard owner, without agent cancellation or upload', async () => {
+    render(<Harness/>); await record();
+    window.addEventListener('keydown', cancelAgent, true);
+    try { fireEvent.keyDown(box(), { key: 'Escape' }); } finally { window.removeEventListener('keydown', cancelAgent, true); }
+    expect(stop).toHaveBeenCalledTimes(1); expect(post).not.toHaveBeenCalled();
+    expect(cancelAgent).not.toHaveBeenCalled(); expect(box()).toHaveValue('seven red pens');
+  });
 
-    const a = startRecording();
-    act(() => a.started());
-    act(() => a.result('A final', true));
-    act(() => a.result('A interim'));
-    expect(screen.getByRole('textbox')).toHaveValue('/broken-skill A final A interim');
-    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
-    expect(send).toHaveBeenCalledExactlyOnceWith('/broken-skill A final A interim', [], []);
-    expect(a.abort).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('textbox')).toHaveValue('');
+  it('releases a late permission grant and ignores it after a newer attempt', async () => {
+    const pending = deferred<typeof stream>(); mic.mockReturnValueOnce(pending.promise);
+    render(<Harness/>); await choose(); click('Cancel');
+    await act(async () => pending.resolve(stream));
+    expect(stop).toHaveBeenCalledTimes(1); expect(post).not.toHaveBeenCalled();
+    await record(); expect(screen.getByRole('timer')).toBeVisible();
+  });
 
-    const b = startRecording();
-    expect(screen.getByRole('button', { name: 'Requesting permission...' })).toBeDisabled();
-    await act(async () => reject(new ExpansionError({
-      error: 'Skill failed', error_type: 'skill_invocation_failed', reference: '/broken-skill',
-    })));
-    expect(screen.getByRole('textbox')).toHaveValue('');
-    expect(store.getRejected('conversation')).toEqual([
-      expect.objectContaining({ text: '/broken-skill A final A interim', images: [], files: [] }),
-    ]);
+  it('reports denied permission without submitting and restores normal typing', async () => {
+    mic.mockRejectedValueOnce(Object.assign(new Error(), { name: 'NotAllowedError' }));
+    render(<Harness/>); await choose();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Allow microphone');
+    click('Dismiss'); expect(send).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled();
+  });
+
+  it.each(['hidden', 'mute'])('holds partial speech on %s and retries the same clip only after explicit clicks', async event => {
+    post.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    render(<Harness/>); await record();
+    if (event === 'mute') act(() => track.onmute!());
+    else fireEvent(window, new Event('pagehide'));
+    expect(stop).toHaveBeenCalledOnce(); expect(post).not.toHaveBeenCalled();
+    click('Transcribe'); await screen.findByText('Retry'); expect(post).toHaveBeenCalledOnce();
+    click('Retry'); await screen.findByText('Undo dictation');
+    expect(post.mock.calls[1]![0].body).toBe(post.mock.calls[0]![0].body);
+  });
+
+  it('rejects even a late successful response on another thread', async () => {
+    const delayed = deferred<Response>(); post.mockReturnValueOnce(delayed.promise);
+    const view = render(<Harness/>); await record(); click('Stop recording');
+    view.rerender(<Harness scope="b"/>);
+    expect(post.mock.calls[0]![0].signal?.aborted).toBe(true);
+    await act(async () => delayed.resolve(reply()));
+    expect(box()).toHaveValue(''); expect(store.getSnapshot('a').draft).toBe('seven red pens');
+  });
+
+  it('does not overwrite edits, even A → B → A; explicit insertion uses the new caret', async () => {
+    render(<Harness/>); await record();
+    act(() => { for (const text of ['new', 'seven red pens']) store.dispatch('a', { type: 'set_draft', text }); });
+    click('Stop recording'); await screen.findByText('Insert here');
+    expect(box()).toHaveValue('seven red pens'); box().setSelectionRange(0, 0); click('Insert here');
+    expect(box()).toHaveValue('blue pencils seven red pens');
+  });
+
+  it('keeps a rejected voice submission separate from the next recording, including after cancel', async () => {
+    const pending = deferred<void>(); send.mockReturnValueOnce(pending.promise);
+    render(<Harness/>); box().setSelectionRange(0, 14); await record(); click('Stop recording');
+    await screen.findByText('Undo dictation'); click('Send message'); await record();
+    await act(async () => pending.reject(rejection()));
+    expect(box()).toHaveValue(''); expect(store.getRejected('a')[0]?.text).toBe('blue pencils');
     fireEvent.click(screen.getByText('Unsent message'));
     expect(screen.getByRole('button', { name: 'Restore unsent message' })).toBeDisabled();
-    const unsent = screen.getByText('Unsent message').closest('details')!;
-    expect(within(unsent).getByText('/broken-skill A final A interim')).toBeInTheDocument();
+    click('Cancel'); expect(box()).toHaveValue('');
+  });
 
-    act(() => b.started());
-    act(() => b.result('B interim'));
-    expect(screen.getByRole('textbox')).toHaveValue('B interim');
-    act(() => b.started());
-    expect(screen.getByRole('textbox')).toHaveValue('B interim');
+  it('does not restore a late rejection over a newer silent dictation lifetime', async () => {
+    const pending = deferred<void>(); send.mockReturnValueOnce(pending.promise);
+    render(<Harness/>); click('Send message'); await choose(); click('Cancel');
+    await act(async () => pending.reject(rejection()));
+    expect(box()).toHaveValue(''); expect(store.getRejected('a')).toHaveLength(1);
+  });
 
-    act(() => {
-      a.result('stale A final', true);
-      a.result('stale A interim');
-      a.error('not-allowed');
-      a.error('no-speech');
-      a.end();
-      a.started();
+  it('never offers an unproved host model or chat route', async () => {
+    hostModels = ['codex', 'cohere', 'chat'];
+    await act(async () => { render(<Harness/>); });
+    expect(screen.queryByRole('button', { name: 'Dictate message' })).toBeNull();
+    expect(mic).not.toHaveBeenCalled(); expect(box()).toBeEnabled();
+  });
+
+  it('pins the selected model for retry and never substitutes for a missing previous selection', async () => {
+    hostModels = [turbo, large, large, 'chat'];
+    post.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const mounted = render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    expect(screen.getByRole('button', { name: 'Record' })).toBeDisabled();
+    expect(screen.getAllByRole('option')).toHaveLength(3);
+    fireEvent.change(picker(), { target: { value: `host:${large}` } });
+    click('Record'); await screen.findByRole('timer');
+    act(() => port.onmessage!({ data: new ArrayBuffer(640) }));
+    click('Stop recording'); await screen.findByText('Retry'); click('Retry'); await screen.findByText('Undo dictation');
+    expect(uploads).toEqual([`${endpoint}?model=${large}`, `${endpoint}?model=${large}`]);
+    mounted.unmount(); hostModels = [turbo];
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    await screen.findByText(/Unavailable: Whisper large-v3/);
+    expect(screen.getByRole('button', { name: 'Record' })).toBeDisabled();
+    expect(mic).toHaveBeenCalledTimes(1);
+    expect(picker()).toHaveValue('');
+  });
+
+  it('keeps the unavailable Mac preference instead of picking the same host model', async () => {
+    localStorage.setItem(preference, `mac:${turbo}`);
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    expect(await screen.findByText(/Unavailable: .*This Mac/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Record' })).toBeDisabled();
+    expect(mic).not.toHaveBeenCalled();
+  });
+
+  it('requires separate live-service consent even without Web Audio and never forwards a Phoenix clip', async () => {
+    hostModels = [];
+    const start = vi.fn(); const abort = vi.fn();
+    class Stub {
+      start = start; abort = abort;
+      onend: (() => void) | null = null;
+      onresult: ((e: { results: unknown[] }) => void) | null = null;
+      stop() {
+        this.onresult?.({ results: [{ isFinal: true, 0: { transcript: 'synthetic' } }] });
+        this.onend?.();
+      }
+    }
+    vi.stubGlobal('AudioWorkletNode', undefined);
+    vi.stubGlobal('SpeechRecognition', Stub);
+    render(<Harness/>); box().setSelectionRange(0, 14);
+    for (let i = 0; i < 2; i++) {
+      click('Dictate message'); click('Browser speech (legacy)…');
+      expect(screen.getByText(/immediately, before Stop/)).toBeVisible();
+      expect(start).toHaveBeenCalledTimes(i);
+      click('Start browser speech');
+      expect(box()).toHaveValue('seven red pens');
+      if (i === 0) fireEvent.keyDown(box(), { key: 'Escape' });
+      else click('Stop browser speech');
+    }
+    expect(box()).toHaveValue('synthetic');
+    expect(abort).toHaveBeenCalledOnce(); expect(mic).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled();
+  });
+
+  it('discards a cancelled POST and ignores late results after a new recording', async () => {
+    const pending = deferred<Response>(); post.mockReturnValueOnce(pending.promise);
+    render(<Harness/>); await record(); click('Stop recording'); click('Cancel'); await record();
+    await act(async () => pending.resolve(reply()));
+    await waitFor(() => expect(screen.getByRole('timer')).toBeVisible());
+    expect(box()).toHaveValue('seven red pens');
+  });
+
+  it('uses the selected Mac on a CPU workspace and never sends a clip to that workspace', async () => {
+    hostModels = [];
+    const bridge = vi.fn(async (msg: { kind: string }) => msg.kind === 'available' ? { models: [turbo] } : 'seven blue pencils');
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'test-document');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>);
+    box().setSelectionRange(0, 14);
+    await record();
+    expect(bridge).toHaveBeenCalledTimes(1);
+    click('Stop recording');
+    await screen.findByText('Undo dictation');
+    expect(bridge).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'transcribe', generation: 'test-document', model: turbo, pcm: expect.any(String) }));
+    expect(post).not.toHaveBeenCalled();
+    expect(box()).toHaveValue('seven blue pencils');
+  });
+
+  it('does not switch a failed Mac attempt to an available server on retry', async () => {
+    const bridge = vi.fn(async (msg: { kind: string }) => {
+      if (msg.kind === 'available') return { models: [turbo] };
+      throw new Error('unavailable');
     });
-    expect(screen.getByRole('textbox')).toHaveValue('B interim');
-    expect(screen.getByRole('button', { name: 'Stop recording' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.queryByText(/Microphone access was denied/)).not.toBeInTheDocument();
-    expect(b.abort).not.toHaveBeenCalled();
-    expect(b.stop).not.toHaveBeenCalled();
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'test-document');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    fireEvent.change(picker(), { target: { value: `mac:${turbo}` } }); click('Record');
+    await screen.findByRole('timer');
+    act(() => port.onmessage!({ data: new Int16Array(320).fill(42).buffer }));
+    click('Stop recording'); await screen.findByText('Retry'); click('Retry'); await screen.findByText('Retry');
+    expect(bridge.mock.calls.filter(([msg]) => msg.kind === 'transcribe')).toHaveLength(2);
+    expect(post).not.toHaveBeenCalled();
+  });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Stop recording' }));
-    expect(b.stop).toHaveBeenCalledTimes(1);
-    act(() => b.result('B final', true));
-    act(() => b.end());
-    expect(screen.getByRole('textbox')).toHaveValue('B final');
-    expect(store.getSnapshot('conversation').draft).toBe('B final');
-    expect(screen.getByRole('button', { name: 'Start voice input' })).toBeEnabled();
-    expect(store.getRejected('conversation')[0]?.text).toBe('/broken-skill A final A interim');
-    expect(screen.getByRole('button', { name: 'Restore unsent message' })).toBeDisabled();
+  it('interrupts at the sample bound without uploading and expires the retry', async () => {
+    render(<Harness/>); await record();
+    vi.useFakeTimers();
+    try {
+      act(() => port.onmessage!({ data: new ArrayBuffer(60 * 32000 - 640) }));
+      expect(stop).toHaveBeenCalledOnce();
+      expect(screen.getByText('Transcribe')).toBeVisible();
+      act(() => vi.advanceTimersByTime(120_001));
+      expect(screen.getByRole('alert')).toHaveTextContent('expired');
+      expect(screen.queryByText('Transcribe')).toBeNull();
+      expect(post).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('requires an explicit choice, uses only non-submit buttons, and leaves the caret alone on cancel', async () => {
+    render(<Harness/>);
+    box().focus(); box().setSelectionRange(2, 7);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    expect(mic).not.toHaveBeenCalled();
+    for (const name of ['Record', 'Cancel']) expect(screen.getByRole('button', { name })).toHaveAttribute('type', 'button');
+    click('Cancel');
+    expect([box().selectionStart, box().selectionEnd]).toEqual([2, 7]);
+    expect(box()).toHaveFocus();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('restores rejected final text as an editable draft without restoring the mic', async () => {
+    send.mockRejectedValueOnce(rejection());
+    render(<Harness/>); box().setSelectionRange(0, 14);
+    await record(); click('Stop recording'); await screen.findByText('Undo dictation');
+    click('Send message');
+    await waitFor(() => expect(box()).toHaveValue('blue pencils'));
+    expect(screen.queryByRole('timer')).toBeNull();
+    expect(mic).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledTimes(1);
   });
+
 });

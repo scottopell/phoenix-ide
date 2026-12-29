@@ -78,6 +78,7 @@ class AppleImpactGitTests(unittest.TestCase):
             "macos/Phoenix/Phoenix/ServerManager.swift": {"macos-app"},
             "macos/Phoenix/scripts/package-sidecar.sh": {"macos-app"},
             "crates/phoenix-ide/src/api/deployment.rs": {"macos-app", *RUST},
+            "crates/phoenix-ide/src/api/dictation/mlx.py": {"macos-app", *RUST},
             "crates/phoenix-launchd/src/installed.rs": {"macos-app", *RUST},
             "crates/phoenix-core/src/process_identity.rs": RUST,
             "crates/phoenix-tools/src/bash/launch_protocol.rs": RUST,
