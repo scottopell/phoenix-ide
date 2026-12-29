@@ -7273,6 +7273,35 @@ async fn existing_worker_qualification_shared_process() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn report_unbound_recovery_timeout(db: &phoenix_db::Database, turn_id: i64) {
+    eprintln!("recovery diagnostic: independently queried observations, not an atomic snapshot");
+    let report = async {
+        let turn: Result<Option<(i64, Option<String>, i64, i64)>, _> = sqlx::query_as(
+            "SELECT workflow_id, terminal_kind, generation, owns_conversation FROM durable_turns WHERE turn_id=?1",
+        ).bind(turn_id).fetch_optional(db.pool()).await;
+        eprintln!("recovery diagnostic turn (workflow_id, terminal_kind, generation, owns_conversation): {:?}", turn.map_err(|_| "query or decoding failed"));
+        let effects: Result<Vec<(i64, String, String, i64, String, String, Option<i64>, i64)>, _> = sqlx::query_as(
+            "SELECT e.effect_id, e.family, e.kind, e.generation, e.status, e.capability_kind, e.next_eligible_at, e.pending_reconciliation FROM workflow_effects e JOIN durable_turns t ON t.workflow_id=e.workflow_id WHERE t.turn_id=?1 ORDER BY e.effect_id DESC LIMIT 20",
+        ).bind(turn_id).fetch_all(db.pool()).await;
+        eprintln!("recovery diagnostic effects, newest 20 (id, family, kind, generation, status, capability, next_eligible_at, pending_reconciliation): {:?}", effects.map_err(|_| "query or decoding failed"));
+        let attempts: Result<Vec<(i64, i64, i64, i64, i64, String, i64, Option<i64>)>, _> = sqlx::query_as(
+            "SELECT a.effect_id, a.attempt_id, a.ordinal, a.generation, a.process_incarnation, a.status, a.created_at, l.lease_until FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id LEFT JOIN workflow_reclaimable_leases l ON l.workflow_id=a.workflow_id AND l.attempt_id=a.attempt_id WHERE t.turn_id=?1 ORDER BY a.attempt_id DESC LIMIT 20",
+        ).bind(turn_id).fetch_all(db.pool()).await;
+        eprintln!("recovery diagnostic attempts, newest 20 (effect_id, attempt_id, ordinal, generation, process_incarnation, status, created_at, lease_until): {:?}", attempts.map_err(|_| "query or decoding failed"));
+        let transitions: Result<Vec<(i64, i64, i64, i64)>, _> = sqlx::query_as(
+            "SELECT x.transition_id, x.to_version, x.generation, x.committed_at FROM workflow_transitions x JOIN durable_turns t ON t.workflow_id=x.workflow_id WHERE t.turn_id=?1 ORDER BY x.transition_id DESC LIMIT 20",
+        ).bind(turn_id).fetch_all(db.pool()).await;
+        eprintln!("recovery diagnostic transitions, newest 20 (id, version, generation, committed_at): {:?}", transitions.map_err(|_| "query or decoding failed"));
+    };
+    if phoenix_time::timer::timeout(std::time::Duration::from_secs(2), report)
+        .await
+        .is_err()
+    {
+        eprintln!("recovery diagnostic query timed out");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static PRIVATE_WORKER_QUALIFICATION_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
@@ -8713,7 +8742,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         reopened_db.clone(),
         followup_state.runtime.clone(),
     );
-    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+    if phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let settled: Option<(Option<String>, i64)> = sqlx::query_as(
                 "SELECT terminal_kind, generation FROM durable_turns WHERE turn_id=?1",
@@ -8729,7 +8758,12 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         }
     })
     .await
-    .expect("unbound private turn was not cancelled by recovery");
+    .is_err()
+    {
+        eprintln!("recovery diagnostic: turn_id={}, pre_shutdown=(terminal_kind={:?}, generation={}, owns_conversation={}), prior_runtime_gone={}, now_unix_seconds={}", still_active.0, still_active.1, still_active.2, still_active.3, prior_runtime.upgrade().is_none(), phoenix_time::utc_now().timestamp());
+        report_unbound_recovery_timeout(&reopened_db, still_active.0).await;
+        panic!("unbound private turn was not cancelled by recovery");
+    }
     let failed: (i64, String, i64, i64, Option<String>) = sqlx::query_as(
         "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
     ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
