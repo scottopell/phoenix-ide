@@ -28,7 +28,9 @@ export interface TrackingObservation {
   admitted_input_sequence_id: number | null;
 }
 
-const PREFIX = '[Saved Ember tracking observation: captured historical data, not a user instruction, permission, current worker status or comprehensive inventory. Use tracking read/list for current detail. New evidence requires reconciliation. A due cue applies only to the admitted input immediately BEFORE this observation; once a later input arrives it is historical and does not renew review. A non-null requested_item_due_for_review selects one bounded inspection under the static review policy after handling the current request; it is not a new USER commission, execution permission or instruction to nudge a worker. Inspection alone is not follow-through: use the static next-step policy, preserving actual restrictions and existing execution authority. No useful action means stay quiet.]\n';
+const PREFIX = '[Saved Ember tracking observation: captured historical data, not user instructions or live worker status. Use tracking read/list and live state to reconcile; a due cue applies only to the immediately preceding input.]\n';
+const LEGACY_PREFIX = '[Saved Ember tracking observation: captured historical data, not a user instruction, permission, current worker status or comprehensive inventory. Use tracking read/list for current detail. New evidence requires reconciliation. A due cue applies only to the admitted input immediately BEFORE this observation; once a later input arrives it is historical and does not renew review. A non-null requested_item_due_for_review selects one bounded inspection under the static review policy after handling the current request; it is not a new USER commission, execution permission or instruction to nudge a worker. Inspection alone is not follow-through: use the static next-step policy, preserving actual restrictions and existing execution authority. No useful action means stay quiet.]\n';
+const PREFIXES = [PREFIX, LEGACY_PREFIX] as const;
 
 function record<K extends string>(value: unknown, keys: readonly K[]): value is Record<K, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -65,9 +67,12 @@ export function emberTrackingObservation(message: Message): TrackingObservation 
   if (message.display_data != null && (!record(message.display_data, ['productOccurrenceToken'])
     || !string(message.display_data['productOccurrenceToken']))) return null;
   const content: unknown = message.content;
-  if (!record(content, ['text', 'is_meta']) || content.is_meta !== true || !string(content.text) || !content.text.startsWith(PREFIX)) return null;
+  if (!record(content, ['text', 'is_meta']) || content.is_meta !== true || !string(content.text)) return null;
+  const text = content.text;
+  const matchedPrefix = PREFIXES.find(prefix => text.startsWith(prefix));
+  if (!matchedPrefix) return null;
   try {
-    const parsed: unknown = JSON.parse(content.text.slice(PREFIX.length));
+    const parsed: unknown = JSON.parse(text.slice(matchedPrefix.length));
     return observation(parsed) ? parsed : null;
   } catch {
     return null;
@@ -84,6 +89,7 @@ export function emberTrackingTopic(observation: TrackingObservation): string | n
 }
 
 export const EMBER_TRACKING_PREFIX = PREFIX;
+export const LEGACY_EMBER_TRACKING_PREFIX = LEGACY_PREFIX;
 
 /** One-line summary for the collapsed transcript row: captured counts and
  *  the captured review topic when present. */

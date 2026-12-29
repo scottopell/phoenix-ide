@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::executor::RuntimeExitDisposition;
+use crate::runtime::executor::{LlmToolSurface, OrdinaryRequestPurpose, RuntimeExitDisposition};
 use crate::runtime::testing::{MockLlmClient, MockToolExecutor};
 use crate::runtime::traits::{DatabaseStorage, StateStore};
 use crate::runtime::{RuntimeManager, SseBroadcaster, SubAgentSpawnRequest};
@@ -1600,6 +1600,29 @@ async fn research_inspection_parent(
     mpsc::Receiver<SubAgentSpawnRequest>,
     mpsc::Receiver<Event>,
 ) {
+    research_parent_with_executor(
+        manager,
+        parent_id,
+        tool,
+        assistant_id,
+        agent_config,
+        Arc::new(MockToolExecutor::new()),
+    )
+    .await
+}
+
+async fn research_parent_with_executor<T: crate::runtime::traits::ToolExecutor + 'static>(
+    manager: &Arc<RuntimeManager>,
+    parent_id: &str,
+    tool: &ToolCall,
+    assistant_id: &str,
+    agent_config: phoenix_agents::AgentConfig,
+    executor: T,
+) -> (
+    ConversationRuntime<DatabaseStorage, Arc<MockLlmClient>, T>,
+    mpsc::Receiver<SubAgentSpawnRequest>,
+    mpsc::Receiver<Event>,
+) {
     let state = ConvState::ToolExecuting {
         current_tool: tool.clone(),
         remaining_tools: vec![],
@@ -1648,7 +1671,7 @@ async fn research_inspection_parent(
         state,
         DatabaseStorage::new(manager.db().clone()),
         Arc::new(MockLlmClient::new("claude-sonnet-5-5")),
-        Arc::new(MockToolExecutor::new()),
+        executor,
         Arc::new(BrowserSessionManager::default()),
         Arc::clone(&manager.bash_handles),
         Arc::new(crate::tools::TmuxRegistry::new()),
@@ -1663,10 +1686,165 @@ async fn research_inspection_parent(
     (runtime, spawn_rx, outcomes)
 }
 
+type JourneyRuntime = ConversationRuntime<
+    DatabaseStorage,
+    Arc<MockLlmClient>,
+    crate::runtime::traits::ToolRegistryExecutor,
+>;
+
+async fn journey_parent_executor(
+    manager: &Arc<RuntimeManager>,
+    parent: &crate::db::Conversation,
+    authority: crate::work_scope::ResourceAuthority,
+) -> crate::runtime::traits::ToolRegistryExecutor {
+    let global_read = crate::api::global_read::GlobalReadService::new(
+        manager.db().clone(),
+        manager.message_retriever.clone(),
+    );
+    let send_chat = Arc::new(crate::send_chat_service::SendChatApplicationService::new(
+        manager.db().clone(),
+        Arc::clone(manager),
+    ));
+    let writing_tools = crate::coordinator_tools::writing_tools(global_read, send_chat);
+    let objective = manager
+        .db()
+        .get_approved_task_objective(&parent.id)
+        .await
+        .unwrap();
+    let (registry, _) = crate::runtime::ordinary_parent_registry(
+        &parent.conv_mode,
+        authority,
+        objective.as_ref(),
+        vec![],
+        writing_tools,
+        "tasks",
+        crate::tools::ExploreToolPolicy::from_platform(&manager.platform),
+    )
+    .unwrap();
+    crate::runtime::traits::ToolRegistryExecutor::builtin_only(registry, Arc::from([]))
+}
+
+async fn dispatch_selected_native_tool(
+    manager: &RuntimeManager,
+    runtime: &mut JourneyRuntime,
+    tool: &ToolCall,
+) {
+    use phoenix_core::domain::tool_discovery::ToolDiscoveryMode;
+
+    let (_, definitions) = runtime
+        .prepare_overhead_for_surface(OrdinaryRequestPurpose::Live, LlmToolSurface::Full)
+        .await
+        .unwrap();
+    assert!(definitions
+        .iter()
+        .any(|definition| definition.name == "spawn_agents"));
+    assert!(definitions
+        .iter()
+        .any(|definition| definition.name == "continue_subagent"));
+    let callable = LlmToolSurface::Full
+        .callable_tools(definitions.clone())
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    manager
+        .db()
+        .prepare_tool_availability(
+            &runtime.context.conversation_id,
+            "anthropic",
+            None,
+            &definitions,
+            &callable,
+            &[],
+            &[],
+            ToolDiscoveryMode::Eager,
+        )
+        .await
+        .unwrap();
+    assert!(runtime.begin_tool_preparation(tool).unwrap().is_none());
+    let observed = runtime
+        .serial_dispatch_mut()
+        .preparation
+        .as_mut()
+        .unwrap()
+        .observe()
+        .await;
+    let result = runtime.accept_tool_preparation(observed).unwrap();
+    assert!(result.is_none(), "native selection rejected: {result:?}");
+}
+
 struct OrdinarySkillJourney {
     requests: std::sync::Mutex<Vec<phoenix_llm::LlmRequest>>,
     grace_started: tokio::sync::Notify,
     release_grace: tokio::sync::Notify,
+}
+
+async fn journey_effect_counts(manager: &RuntimeManager) -> (i64, i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sub_agent_runs),
+                (SELECT COUNT(*) FROM sub_agent_batches),
+                (SELECT COUNT(*) FROM messages),
+                (SELECT COUNT(*) FROM messages WHERE message_id LIKE 'sub-agent-continuation:%')",
+    )
+    .fetch_one(manager.db().pool())
+    .await
+    .unwrap()
+}
+
+async fn replay_ordinary_continuation(
+    manager: &Arc<RuntimeManager>,
+    parent: &crate::db::Conversation,
+    context: ConvContext,
+    followup: &ToolCall,
+    invocation: &phoenix_db::SubAgentSpawnInvocation,
+    capture: &OrdinarySkillJourney,
+) {
+    let before = journey_effect_counts(manager).await;
+    let request_count = capture.requests.lock().unwrap().len();
+    let executor = journey_parent_executor(manager, parent, context.resource_authority).await;
+    let (mut caller, mut requests, mut outcomes) = research_parent_with_executor(
+        manager,
+        &parent.id,
+        followup,
+        &invocation.assistant_message_id,
+        phoenix_agents::AgentConfig::default(),
+        executor,
+    )
+    .await;
+    caller.context = context;
+    dispatch_selected_native_tool(manager, &mut caller, followup).await;
+    let replay = requests.try_recv().unwrap();
+    assert_eq!(
+        replay.invocation.parent_conversation_id,
+        invocation.parent_conversation_id
+    );
+    assert_eq!(
+        replay.invocation.assistant_message_id,
+        invocation.assistant_message_id
+    );
+    assert_eq!(replay.invocation.tool_use_id, invocation.tool_use_id);
+    assert_eq!(replay.invocation.batch_id, invocation.batch_id);
+    manager.handle_spawn_request(replay).await;
+    let observed = caller.observe_native_spawn().await;
+    let event = caller
+        .native_spawn_observed(observed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(event, Event::ToolComplete { ref result, .. }
+        if !result.is_error() && result.output().contains("verified")),
+        "{event:?}"
+    );
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        outcomes.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(journey_effect_counts(manager).await, before);
+    assert_eq!(capture.requests.lock().unwrap().len(), request_count);
 }
 
 #[async_trait::async_trait]
@@ -1735,14 +1913,19 @@ impl phoenix_llm::LlmService for OrdinarySkillJourney {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
-    use crate::work_scope::{ResourceAuthority, ResourceScopeKey};
+    use crate::work_scope::ResourceAuthority;
     use futures::FutureExt as _;
     use phoenix_core::domain::sm_state::ContinueSubagentInput;
     use tower::ServiceExt as _;
 
-    for mode in [SubAgentMode::Explore, SubAgentMode::Work] {
+    for (mode, direct) in [
+        (SubAgentMode::Work, true),
+        (SubAgentMode::Explore, false),
+        (SubAgentMode::Work, false),
+    ] {
         let root = tempfile::tempdir().unwrap();
-        let child_dir = root.path().join("child");
+        let outside = tempfile::tempdir().unwrap();
+        let child_dir = if direct { outside.path() } else { root.path() }.join("child");
         std::fs::create_dir_all(&child_dir).unwrap();
         let child_dir = child_dir.canonicalize().unwrap();
         let parent_skill = root.path().join(".agents/skills/journey/SKILL.md");
@@ -1761,12 +1944,13 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
             release_grace: tokio::sync::Notify::new(),
         });
         let db = crate::db::Database::open_in_memory().await.unwrap();
-        let parent_mode = match mode {
-            SubAgentMode::Explore => crate::db::ConvMode::Explore {
+        let parent_mode = match (mode, direct) {
+            (_, true) => crate::db::ConvMode::Direct,
+            (SubAgentMode::Explore, false) => crate::db::ConvMode::Explore {
                 worktree_path: None,
                 next_taskmd_id_hint: None,
             },
-            SubAgentMode::Work => crate::db::ConvMode::Explore {
+            (SubAgentMode::Work, false) => crate::db::ConvMode::Explore {
                 worktree_path: Some(
                     phoenix_core::domain::db_schema::NonEmptyString::new(
                         root.path().to_str().unwrap(),
@@ -1794,7 +1978,7 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
             )
             .await
             .unwrap();
-        if mode == SubAgentMode::Work {
+        if mode == SubAgentMode::Work && !direct {
             db.persist_approved_task_authority(
                 &parent.id,
                 &crate::resource_authority::tests::approval(),
@@ -1817,11 +2001,12 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
         let result = Box::pin(std::panic::AssertUnwindSafe(async {
         Box::pin(phoenix_time::timer::timeout(Duration::from_secs(120), async {
         let scope = parent.attached_work_scope_id.clone().unwrap();
-        let authority =
-            crate::resource_authority::resolve_resource_authority(manager.db(), &parent)
-                .await
-                .unwrap()
-                .authority;
+        let resolved = crate::resource_authority::resolve_resource_authority(manager.db(), &parent)
+            .await.unwrap();
+        let authority = resolved.authority;
+        let worktree = resolved.worktree_path().map(std::path::PathBuf::from);
+        assert_eq!(worktree.as_ref().map(|path| path.canonicalize().unwrap()),
+            if mode == SubAgentMode::Work && !direct { Some(root.path().canonicalize().unwrap()) } else { None });
         assert_eq!(
             authority,
             if mode == SubAgentMode::Work {
@@ -1835,7 +2020,7 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
             ToolInput::SpawnAgents(SpawnAgentsInput {
                 tasks: vec![SubAgentTask {
                     task: "Read the skill".into(),
-                    cwd: Some("child".into()),
+                    cwd: Some(if direct { child_dir.to_string_lossy().into_owned() } else { "child".into() }),
                     mode: Some(mode),
                     execution: None,
                     max_turns: Some(1),
@@ -1843,12 +2028,13 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
                 }],
             }),
         );
-        let (mut caller, mut spawn_rx, mut outcomes) = research_inspection_parent(
+        let (mut caller, mut spawn_rx, mut outcomes) = research_parent_with_executor(
             &manager,
             &parent.id,
             &spawn,
             "ordinary-spawn-assistant",
             phoenix_agents::AgentConfig::default(),
+            journey_parent_executor(&manager, &parent, authority).await,
         )
         .await;
         let mut context = ConvContext::new(
@@ -1859,8 +2045,9 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
             16_384,
             Some("anthropic".into()),
         );
-        context.resource_scope = ResourceScopeKey::Work(scope.clone());
+        context.resource_scope = resolved.scope.clone();
         context.resource_authority = authority;
+        context.work_scope_worktree = worktree.clone();
         context.mode_context = Some(crate::runtime::conv_mode_to_context(&parent_mode));
         caller.context = context;
         if mode == SubAgentMode::Explore {
@@ -1885,8 +2072,21 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
                 .fetch_one(manager.db().pool()).await.unwrap();
             assert_eq!(runs, 0);
         }
-        assert!(caller.start_spawn_agents_tool(&spawn).unwrap().is_none());
+        if mode == SubAgentMode::Work && !direct {
+            let escaped = ToolCall::new(
+                "outside-rejected",
+                ToolInput::SpawnAgents(SpawnAgentsInput { tasks: vec![SubAgentTask {
+                    task: "outside".into(), cwd: Some(outside.path().to_string_lossy().into_owned()),
+                    mode: Some(SubAgentMode::Work), execution: None, max_turns: Some(1), agent_type: None,
+                }] }),
+            );
+            assert!(matches!(caller.start_spawn_agents_tool_from_selection(&escaped, &caller.context.clone(), "ordinary-spawn-assistant").unwrap(),
+                Some(Event::ToolComplete { ref result, .. }) if result.is_error() && result.output().contains("must be inside the parent's worktree")));
+            assert!(matches!(spawn_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
+        dispatch_selected_native_tool(&manager, &mut caller, &spawn).await;
         let request = spawn_rx.try_recv().unwrap();
+        assert_eq!(spawn_request_specs(&request)[0].timeout, Duration::from_mins(20));
         let child_id = spawn_request_specs(&request)[0].agent_id.clone();
         spawned_child = Some(child_id.clone());
         let mut tasks = tokio::task::JoinSet::new();
@@ -2008,12 +2208,13 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
             instruction: Some("Continue".into()),
         };
         let followup = ToolCall::new("follow-up", ToolInput::ContinueSubagent(input.clone()));
-        let (mut caller, mut followup_rx, mut outcomes) = research_inspection_parent(
+        let (mut caller, mut followup_rx, mut outcomes) = research_parent_with_executor(
             &manager,
             &parent.id,
             &followup,
             "ordinary-followup-assistant",
             phoenix_agents::AgentConfig::default(),
+            journey_parent_executor(&manager, &parent, authority).await,
         )
         .await;
         let mut context = ConvContext::new(
@@ -2024,22 +2225,14 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
             16_384,
             Some("anthropic".into()),
         );
-        context.resource_scope = ResourceScopeKey::Work(scope.clone());
+        context.resource_scope = resolved.scope.clone();
         context.resource_authority = authority;
+        context.work_scope_worktree = worktree;
         context.mode_context = Some(crate::runtime::conv_mode_to_context(&parent_mode));
         caller.context = context.clone();
-        assert!(caller
-            .enqueue_sub_agent_admission(
-                &followup,
-                &context,
-                "ordinary-followup-assistant",
-                crate::runtime::SubAgentAdmissionKind::Continue(input),
-                vec![],
-                false
-            )
-            .unwrap()
-            .is_none());
+        dispatch_selected_native_tool(&manager, &mut caller, &followup).await;
         let request = followup_rx.try_recv().unwrap();
+        let continuation_invocation = request.invocation.clone();
         let run_id = request.invocation.batch_id.clone();
         tasks.spawn({
             let manager = Arc::clone(&manager);
@@ -2072,9 +2265,19 @@ async fn ordinary_spawn_skill_grace_and_continue_use_durable_authority() {
         let answer_id = phoenix_core::domain::tool_result_identity::tool_result_message_id(
             "ordinary-followup-assistant", "follow-up",
         );
-        assert!(parent_messages.iter().any(|message| message.message_id == answer_id
-            && matches!(&message.content, crate::db::MessageContent::Tool(result) if result.content().contains("verified"))));
+        assert_eq!(parent_messages.iter().filter(|message| message.message_id == answer_id
+            && matches!(&message.content, crate::db::MessageContent::Tool(result) if result.content().contains("verified"))).count(), 1);
+        assert_eq!(manager.db().sub_agent_continuation_dispatch_config(&child_id, &child_id).await.unwrap(), Some((1, 1_200_000)));
+        assert_eq!(manager.db().sub_agent_continuation_dispatch_config(&child_id, &run_id).await.unwrap(), Some((4, 1_200_000)));
+        replay_ordinary_continuation(&manager, &parent, context, &followup, &continuation_invocation, &capture).await;
+        let changed = ContinueSubagentInput { additional_turns: 5, ..input.clone() };
+        assert!(manager.db().sub_agent_continuation_replay(&continuation_invocation, &changed).await.is_err());
+        let child = manager.db().get_conversation(&child_id).await.unwrap();
+        assert_eq!(child.attached_work_scope_id.as_ref(), Some(&scope));
+        assert_eq!(std::path::Path::new(&child.cwd), child_dir);
+        assert_eq!(crate::resource_authority::resolve_resource_authority(manager.db(), &child).await.unwrap().authority, authority);
         let saved = manager.db().get_messages(&child_id).await.unwrap();
+        assert_eq!(saved.iter().filter(|message| message.message_id == format!("sub-agent-continuation:{run_id}")).count(), 1);
         let continued_skill = saved.iter().find_map(|message| match &message.content {
             crate::db::MessageContent::Tool(result) if result.tool_use_id == "continued-skill-call" => Some(result),
             _ => None,

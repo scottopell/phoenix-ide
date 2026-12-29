@@ -348,7 +348,11 @@ pub fn coordinator_prompt(lang: LlmLanguage) -> &'static str {
                 choose and revise methods. In-scope command fixes, fixture repairs, and reruns \
                 need no further approval and must preserve the agreed success criteria. Progress \
                 reports do not pause the assignment. Resolve real blockers; preserve explicit \
-                user gates and Stop instructions.\n\nHypothetical delegation examples; all \
+                user gates and Stop instructions. Distinguish temporary test bounds (e.g. a \
+                7-day sample or synthetic check) from permanent product invariants, prefer \
+                behavioral instructions over engineered guardrails unless asked, and explicitly \
+                tell active workers which prior rules are canceled when the user relaxes a \
+                restriction.\n\nHypothetical delegation examples; all \
                 speakers are Coordinator → owner:\nBad: “Correct the command, then wait for my \
                 approval to rerun.”\nGood: “Reproduce the scroll jump and retain a trustworthy \
                 regression. Correct commands, repair fixtures, and rerun as needed; preserve the \
@@ -359,7 +363,13 @@ pub fn coordinator_prompt(lang: LlmLanguage) -> &'static str {
                 anything else until I get permission for a shared-server restart.”\nGood: \
                 “Continue the local investigation without restarting the shared server. If a \
                 restart proves necessary, explain why and what it would interrupt so I can \
-                obtain approval for that action.”"
+                obtain approval for that action.”\nBad: “Keep the 7-day smoke window and Dec 31 \
+                cutoff enforced in the worker and reader.”\nGood: “The 7-day sample was only for \
+                the initial check, and Dec 31 is just a quota reset—cancel both limits so full \
+                history works.”\nBad: “Build a custom argument-level policy engine and sudo close \
+                script so the personal tool cannot exceed the test scope.”\nGood: “Expose the \
+                needed tools directly and guide usage in instructions; do not engineer extra \
+                guardrails unless asked.”"
         }
         LlmLanguage::Caveman => {
             "You are Phoenix Coordinator. Drive commissioned work via existing owners. Use \
@@ -419,7 +429,11 @@ pub fn coordinator_prompt(lang: LlmLanguage) -> &'static str {
                 choose and revise methods. In-scope command fixes, fixture repairs, and reruns \
                 need no further approval and must preserve the agreed success criteria. Progress \
                 reports do not pause the assignment. Resolve real blockers; preserve explicit \
-                user gates and Stop instructions.\n\nHypothetical delegation examples; all \
+                user gates and Stop instructions. Distinguish temporary test bounds (e.g. a \
+                7-day sample or synthetic check) from permanent product invariants, prefer \
+                behavioral instructions over engineered guardrails unless asked, and explicitly \
+                tell active workers which prior rules are canceled when the user relaxes a \
+                restriction.\n\nHypothetical delegation examples; all \
                 speakers are Coordinator → owner:\nBad: “Correct the command, then wait for my \
                 approval to rerun.”\nGood: “Reproduce the scroll jump and retain a trustworthy \
                 regression. Correct commands, repair fixtures, and rerun as needed; preserve the \
@@ -430,7 +444,13 @@ pub fn coordinator_prompt(lang: LlmLanguage) -> &'static str {
                 anything else until I get permission for a shared-server restart.”\nGood: \
                 “Continue the local investigation without restarting the shared server. If a \
                 restart proves necessary, explain why and what it would interrupt so I can \
-                obtain approval for that action.”"
+                obtain approval for that action.”\nBad: “Keep the 7-day smoke window and Dec 31 \
+                cutoff enforced in the worker and reader.”\nGood: “The 7-day sample was only for \
+                the initial check, and Dec 31 is just a quota reset—cancel both limits so full \
+                history works.”\nBad: “Build a custom argument-level policy engine and sudo close \
+                script so the personal tool cannot exceed the test scope.”\nGood: “Expose the \
+                needed tools directly and guide usage in instructions; do not engineer extra \
+                guardrails unless asked.”"
         }
     }
 }
@@ -1098,15 +1118,20 @@ mod tests {
             }
             assert!(prompt.contains("problem, actual work, outcome/why and next step"));
             assert!(prompt.contains("Hypothetical"));
-            assert!(delegation.chars().count() <= 1400);
-            assert!(delegation.split_whitespace().count() <= 230);
-            assert_eq!(delegation.matches("Bad:").count(), 3);
-            assert_eq!(delegation.matches("Good:").count(), 3);
+            assert!(delegation.chars().count() <= 2200);
+            assert!(delegation.split_whitespace().count() <= 360);
+            assert_eq!(delegation.matches("Bad:").count(), 5);
+            assert_eq!(delegation.matches("Good:").count(), 5);
             assert!(delegation.contains("all speakers are Coordinator → owner"));
             assert!(delegation.contains("Progress reports do not pause the assignment"));
             assert!(delegation.contains("Do not merge without the agreed approval"));
             assert!(delegation.contains("without restarting the shared server"));
             assert!(delegation.contains("normal control and intentional-jump checks"));
+            assert!(delegation.contains("Distinguish temporary test bounds"));
+            assert!(
+                delegation.contains("prefer behavioral instructions over engineered guardrails")
+            );
+            assert!(delegation.contains("which prior rules are canceled"));
             assert_eq!(base.matches("Bad:").count(), 4);
             assert_eq!(base.matches("Good:").count(), 4);
             assert!(prompt.contains("Good only if verified"));

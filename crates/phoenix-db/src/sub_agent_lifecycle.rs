@@ -2699,6 +2699,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phoenix_core::domain::sm_state::SubAgentOutcome;
 
     async fn reconcile_parent(db: &Database, id: &str, active_turn: bool) -> ParentReconcileSource {
         db.create_conversation(id, id, "/tmp", true, None, None)
@@ -3272,6 +3273,74 @@ mod tests {
         (invocation, scope)
     }
 
+    async fn direct_writer_continuation_fixture(
+        db: &Database,
+        input: ContinueSubagentInput,
+    ) -> (SubAgentSpawnInvocation, WorkScopeId) {
+        writer_continuation_fixture(db, input, &ConvMode::Direct).await
+    }
+
+    async fn writer_continuation_fixture(
+        db: &Database,
+        input: ContinueSubagentInput,
+        mode: &ConvMode,
+    ) -> (SubAgentSpawnInvocation, WorkScopeId) {
+        let parent = db
+            .create_conversation_with_project(
+                "parent",
+                "parent",
+                "/tmp",
+                true,
+                None,
+                Some("gpt-6.2-sol"),
+                None,
+                mode,
+                None,
+                None,
+                None,
+                phoenix_core::llm_language::LlmLanguage::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let scope = parent.attached_work_scope_id.unwrap();
+        let mut original = atomic_batch("initial-batch", Some(scope.clone()));
+        original.children[0].conv_mode = if matches!(mode, ConvMode::Direct) {
+            ConvMode::Direct
+        } else {
+            ConvMode::AttachedWorkChild
+        };
+        db.admit_sub_agent_batch_atomically(&original)
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        let now = phoenix_time::utc_now();
+        db.update_child_state_and_record_sub_agent_terminal(
+            "child",
+            &ConvState::Failed {
+                error: "budget exhausted".into(),
+                error_kind: ErrorKind::TurnLimitExhausted,
+            },
+            now,
+            SubAgentTerminalCause::BudgetExhausted,
+            now,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+        db.accept_sub_agent_terminal("child", now).await.unwrap();
+        let invocation = SubAgentSpawnInvocation {
+            parent_conversation_id: "parent".into(),
+            assistant_message_id: "continue-assistant".into(),
+            tool_use_id: "continue-call".into(),
+            batch_id: "second-run".into(),
+        };
+        select_continuation_call(db, &invocation, input).await;
+        (invocation, scope)
+    }
+
     async fn select_continuation_call(
         db: &Database,
         invocation: &SubAgentSpawnInvocation,
@@ -3362,6 +3431,526 @@ mod tests {
         .await
         .established()
         .unwrap()
+    }
+
+    fn direct_writer_input() -> ContinueSubagentInput {
+        ContinueSubagentInput {
+            child_id: "child".into(),
+            after_run_id: "child".into(),
+            additional_turns: 5,
+            instruction: Some("follow up".into()),
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "one upgrade and reopen journey")]
+    async fn direct_writer_continuation_survives_v238_upgrade_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("direct-upgrade.db");
+        let path = path.to_str().unwrap();
+        let old = Database::open_prefix_for_test(path, 238).await.unwrap();
+        let input = direct_writer_input();
+        let (invocation, scope) = direct_writer_continuation_fixture(&old, input.clone()).await;
+        let trigger_before: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='sub_agent_runs_validate_insert'")
+            .fetch_one(old.pool()).await.unwrap();
+        let terminal_before: (String, Option<i64>, String) = sqlx::query_as("SELECT execution_authority, parent_accepted_at_unix_micros, terminal_cause FROM sub_agent_runs WHERE run_id='child'")
+            .fetch_one(old.pool()).await.unwrap();
+        assert_eq!(terminal_before.0, "write_capable");
+        assert!(terminal_before.1.is_some());
+        assert_eq!(terminal_before.2, "budget_exhausted");
+        assert!(!old
+            .is_sub_agent_continuation_parent("parent", "child")
+            .await
+            .unwrap());
+        assert!(
+            admit_fixture_continuation(&old, &invocation, &input, Some(&scope), 2)
+                .await
+                .is_err()
+        );
+        assert_eq!(old.get_messages("child").await.unwrap().len(), 1);
+        drop(old);
+
+        let db = Database::open(path).await.unwrap();
+        assert_eq!(
+            migrations::run_pending_migrations(db.pool()).await.unwrap(),
+            1
+        );
+        let terminal_after: (String, Option<i64>, String) = sqlx::query_as("SELECT execution_authority, parent_accepted_at_unix_micros, terminal_cause FROM sub_agent_runs WHERE run_id='child'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(terminal_after, terminal_before);
+        let trigger_after: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='sub_agent_runs_validate_insert'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(trigger_after, trigger_before);
+        assert!(db
+            .is_sub_agent_continuation_parent("parent", "child")
+            .await
+            .unwrap());
+        let admitted = admit_fixture_continuation(&db, &invocation, &input, Some(&scope), 2)
+            .await
+            .unwrap();
+        assert_eq!(admitted.run_id, "second-run");
+        assert_eq!(admitted.mode, SubAgentMode::Work);
+        assert!(!admitted.replayed);
+        let replay = admit_fixture_continuation(&db, &invocation, &input, Some(&scope), 3)
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.run_id, admitted.run_id);
+        let changed = ContinueSubagentInput {
+            additional_turns: 6,
+            ..input.clone()
+        };
+        assert!(db
+            .sub_agent_continuation_replay(&invocation, &changed)
+            .await
+            .is_err());
+        let stale = SubAgentSpawnInvocation {
+            assistant_message_id: "stale-assistant".into(),
+            tool_use_id: "stale-call".into(),
+            batch_id: "stale-run".into(),
+            ..invocation.clone()
+        };
+        select_continuation_call(&db, &stale, input.clone()).await;
+        assert!(
+            admit_fixture_continuation(&db, &stale, &input, Some(&scope), 3)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.request_sub_agent_cancellation(
+                "child",
+                SubAgentTerminalCause::TimedOut,
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap(),
+            SubAgentCancellationOutcome::AlreadyTerminal,
+        );
+        assert_eq!(
+            db.sub_agent_run_for_child("child").await.unwrap().0,
+            "second-run"
+        );
+        assert_eq!(db.get_messages("child").await.unwrap().len(), 2);
+        assert!(sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+            .is_empty());
+        drop(db);
+        let reopened = Database::open(path).await.unwrap();
+        assert_eq!(
+            migrations::run_pending_migrations(reopened.pool())
+                .await
+                .unwrap(),
+            0
+        );
+        let replay = admit_fixture_continuation(&reopened, &invocation, &input, Some(&scope), 3)
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.run_id, "second-run");
+        assert_eq!(reopened.get_messages("child").await.unwrap().len(), 2);
+        assert!(sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(reopened.pool())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn migrated_writer_continuation_retains_direct_and_allocated_work_authority() {
+        use phoenix_core::domain::db_schema::NonEmptyString;
+        let work = ConvMode::Branch {
+            branch_name: NonEmptyString::new("feature").unwrap(),
+            worktree_path: NonEmptyString::new("/tmp").unwrap(),
+            base_branch: NonEmptyString::new("main").unwrap(),
+        };
+        for (mode, expected) in [(ConvMode::Direct, "direct"), (work, "work")] {
+            let db = Database::open_in_memory().await.unwrap();
+            let input = direct_writer_input();
+            let (invocation, scope) = writer_continuation_fixture(&db, input.clone(), &mode).await;
+            let actual: String =
+                sqlx::query_scalar("SELECT authority_kind FROM work_scopes WHERE id=?1")
+                    .bind(scope.as_str())
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(actual, expected);
+            let admitted = admit_fixture_continuation(&db, &invocation, &input, Some(&scope), 2)
+                .await
+                .unwrap();
+            assert_eq!(admitted.mode, SubAgentMode::Work);
+            assert_eq!(admitted.run_id, "second-run");
+            assert_eq!(
+                db.sub_agent_child_for_run(&admitted.run_id).await.unwrap(),
+                "child"
+            );
+            assert_eq!(
+                db.get_conversation("child")
+                    .await
+                    .unwrap()
+                    .attached_work_scope_id,
+                Some(scope.clone())
+            );
+            let replay = admit_fixture_continuation(&db, &invocation, &input, Some(&scope), 3)
+                .await
+                .unwrap();
+            assert!(replay.replayed);
+            assert_eq!(replay.run_id, admitted.run_id);
+            let changed = ContinueSubagentInput {
+                additional_turns: 6,
+                ..input.clone()
+            };
+            assert!(db
+                .sub_agent_continuation_replay(&invocation, &changed)
+                .await
+                .is_err());
+            let stale = SubAgentSpawnInvocation {
+                assistant_message_id: "stale-assistant".into(),
+                tool_use_id: "stale-call".into(),
+                batch_id: "stale-run".into(),
+                ..invocation.clone()
+            };
+            select_continuation_call(&db, &stale, input.clone()).await;
+            assert!(
+                admit_fixture_continuation(&db, &stale, &input, Some(&scope), 3)
+                    .await
+                    .is_err()
+            );
+            let foreign = db
+                .create_conversation("foreign", "foreign", "/tmp", true, None, None)
+                .await
+                .unwrap();
+            let foreign_call = SubAgentSpawnInvocation {
+                parent_conversation_id: foreign.id,
+                ..stale
+            };
+            select_continuation_call(&db, &foreign_call, input.clone()).await;
+            assert!(admit_fixture_continuation(
+                &db,
+                &foreign_call,
+                &input,
+                foreign.attached_work_scope_id.as_ref(),
+                3
+            )
+            .await
+            .is_err());
+            let now = phoenix_time::utc_now();
+            assert_eq!(
+                db.request_sub_agent_cancellation("child", SubAgentTerminalCause::Cancelled, now)
+                    .await
+                    .unwrap(),
+                SubAgentCancellationOutcome::AlreadyTerminal
+            );
+            assert_eq!(
+                db.request_sub_agent_cancellation(
+                    "second-run",
+                    SubAgentTerminalCause::Cancelled,
+                    now
+                )
+                .await
+                .unwrap(),
+                SubAgentCancellationOutcome::CancelledBeforeDispatch
+            );
+            assert_eq!(db.get_messages("child").await.unwrap().len(), 2);
+        }
+    }
+
+    async fn continuation_effect_counts(db: &Database) -> (i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM sub_agent_runs),
+                    (SELECT COUNT(*) FROM sub_agent_batches),
+                    (SELECT COUNT(*) FROM messages),
+                    (SELECT COUNT(*) FROM messages WHERE message_id LIKE 'sub-agent-continuation:%')",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fresh_writer_continuation_rejects_foreign_and_unowned_parents() {
+        use phoenix_core::domain::db_schema::NonEmptyString;
+
+        let work = ConvMode::Branch {
+            branch_name: NonEmptyString::new("feature").unwrap(),
+            worktree_path: NonEmptyString::new("/tmp").unwrap(),
+            base_branch: NonEmptyString::new("main").unwrap(),
+        };
+        for mode in [ConvMode::Direct, work] {
+            for remove_owner in [false, true] {
+                let db = Database::open_in_memory().await.unwrap();
+                let input = direct_writer_input();
+                let (owner_call, scope) =
+                    writer_continuation_fixture(&db, input.clone(), &mode).await;
+                assert!(db
+                    .is_sub_agent_continuation_parent("parent", "child")
+                    .await
+                    .unwrap());
+                assert!(db.sub_agent_terminal_is_accepted("child").await.unwrap());
+                let authority: String = sqlx::query_scalar(
+                    "SELECT execution_authority FROM sub_agent_runs WHERE run_id='child'",
+                )
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+                assert_eq!(authority, "write_capable");
+
+                let (call, actual_scope) = if remove_owner {
+                    let child = db.get_conversation("child").await.unwrap();
+                    let parent = db.get_conversation("parent").await.unwrap();
+                    assert_eq!(child.attached_work_scope_id.as_ref(), Some(&scope));
+                    assert_eq!(parent.attached_work_scope_id.as_ref(), Some(&scope));
+                    let deleted = sqlx::query("DELETE FROM product_conversation_work_scopes WHERE work_scope_id=?1 AND product_conversation_id=?2")
+                        .bind(scope.as_str()).bind(parent.product_conversation_id.as_str())
+                        .execute(db.pool()).await.unwrap();
+                    assert_eq!(deleted.rows_affected(), 1);
+                    (owner_call.clone(), scope.clone())
+                } else {
+                    let foreign = db
+                        .create_conversation_with_project(
+                            "foreign",
+                            "foreign",
+                            "/tmp",
+                            true,
+                            None,
+                            Some("gpt-6.2-sol"),
+                            None,
+                            &mode,
+                            None,
+                            None,
+                            None,
+                            phoenix_core::llm_language::LlmLanguage::default(),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let foreign_scope = foreign.attached_work_scope_id.unwrap();
+                    assert_ne!(foreign_scope, scope);
+                    let call = SubAgentSpawnInvocation {
+                        parent_conversation_id: foreign.id,
+                        assistant_message_id: "foreign-assistant".into(),
+                        tool_use_id: "foreign-call".into(),
+                        batch_id: "foreign-run".into(),
+                    };
+                    select_continuation_call(&db, &call, input.clone()).await;
+                    (call, foreign_scope)
+                };
+                assert!(!db
+                    .is_sub_agent_continuation_parent(&call.parent_conversation_id, "child")
+                    .await
+                    .unwrap());
+                let before = continuation_effect_counts(&db).await;
+                let error = admit_fixture_continuation(&db, &call, &input, Some(&actual_scope), 2)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, DbError::SubAgentLifecycleConflict(ref text) if text == CONTINUATION_RUN_REFUSAL),
+                    "{error:?}"
+                );
+                assert_eq!(continuation_effect_counts(&db).await, before);
+                if !remove_owner {
+                    let admitted =
+                        admit_fixture_continuation(&db, &owner_call, &input, Some(&scope), 2)
+                            .await
+                            .unwrap();
+                    assert!(!admitted.replayed);
+                    assert_eq!(admitted.run_id, "second-run");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn migrated_direct_writer_continues_from_current_successor_only() {
+        let db = Database::open_in_memory().await.unwrap();
+        let input = direct_writer_input();
+        let (mut invocation, scope) = direct_writer_continuation_fixture(&db, input.clone()).await;
+        let successor = handoff_continuation_parent(&db, "parent").await;
+        assert!(!db
+            .is_sub_agent_continuation_parent("parent", "child")
+            .await
+            .unwrap());
+        assert!(db
+            .is_sub_agent_continuation_parent(&successor, "child")
+            .await
+            .unwrap());
+        invocation.parent_conversation_id = successor.clone();
+        select_continuation_call(&db, &invocation, input.clone()).await;
+        let admitted = admit_fixture_continuation(&db, &invocation, &input, Some(&scope), 2)
+            .await
+            .unwrap();
+        assert_eq!(admitted.run_id, "second-run");
+        assert_eq!(
+            db.sub_agent_parent_conversation_id("second-run")
+                .await
+                .unwrap(),
+            successor
+        );
+        assert_eq!(
+            db.get_conversation("child")
+                .await
+                .unwrap()
+                .parent_conversation_id
+                .as_deref(),
+            Some("parent")
+        );
+    }
+
+    #[tokio::test]
+    async fn migrated_direct_writer_cancellation_targets_the_exact_run() {
+        let db = Database::open_in_memory().await.unwrap();
+        let input = direct_writer_input();
+        let (invocation, scope) = direct_writer_continuation_fixture(&db, input.clone()).await;
+        admit_fixture_continuation(&db, &invocation, &input, Some(&scope), 2)
+            .await
+            .unwrap();
+        let now = phoenix_time::utc_now();
+        assert_eq!(
+            db.request_sub_agent_cancellation("child", SubAgentTerminalCause::Cancelled, now)
+                .await
+                .unwrap(),
+            SubAgentCancellationOutcome::AlreadyTerminal
+        );
+        assert_eq!(
+            db.request_sub_agent_cancellation("second-run", SubAgentTerminalCause::Cancelled, now)
+                .await
+                .unwrap(),
+            SubAgentCancellationOutcome::CancelledBeforeDispatch
+        );
+        assert_eq!(
+            db.request_sub_agent_cancellation("second-run", SubAgentTerminalCause::Cancelled, now)
+                .await
+                .unwrap(),
+            SubAgentCancellationOutcome::AlreadyTerminal
+        );
+        assert!(matches!(
+            db.sub_agent_terminal_outcome_for_run("child")
+                .await
+                .unwrap(),
+            Some(SubAgentOutcome::BudgetExhausted { .. })
+        ));
+        assert!(matches!(
+            db.sub_agent_terminal_outcome_for_run("second-run")
+                .await
+                .unwrap(),
+            Some(SubAgentOutcome::Failure {
+                error_kind: ErrorKind::Cancelled,
+                ..
+            })
+        ));
+        assert_eq!(db.get_messages("child").await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the same API and trigger checks cover each ownership loss"
+    )]
+    async fn migrated_direct_writer_refuses_lost_ownership_at_api_and_trigger() {
+        for case in [
+            "foreign",
+            "stale",
+            "unowned",
+            "parent-archived",
+            "child-archived",
+            "repair",
+            "missing-owner",
+            "mismatched",
+            "restricted",
+            "retired",
+        ] {
+            let db = Database::open_in_memory().await.unwrap();
+            let input = direct_writer_input();
+            let (mut invocation, scope) =
+                direct_writer_continuation_fixture(&db, input.clone()).await;
+            match case {
+                "foreign" => {
+                    db.create_conversation("foreign", "foreign", "/tmp", true, None, None)
+                        .await
+                        .unwrap();
+                    invocation.parent_conversation_id = "foreign".into();
+                    select_continuation_call(&db, &invocation, input.clone()).await;
+                }
+                "stale" => {
+                    handoff_continuation_parent(&db, "parent").await;
+                    select_continuation_call(&db, &invocation, input.clone()).await;
+                }
+                "unowned" => {
+                    sqlx::query(
+                        "DELETE FROM product_conversation_work_scopes WHERE work_scope_id=?1",
+                    )
+                    .bind(scope.as_str())
+                    .execute(db.pool())
+                    .await
+                    .unwrap();
+                }
+                "parent-archived" => {
+                    sqlx::query("UPDATE conversations SET archived=1 WHERE id='parent'")
+                        .execute(db.pool())
+                        .await
+                        .unwrap();
+                }
+                "child-archived" => {
+                    sqlx::query("UPDATE conversations SET archived=1 WHERE id='child'")
+                        .execute(db.pool())
+                        .await
+                        .unwrap();
+                }
+                "repair" => {
+                    sqlx::query("INSERT INTO product_conversation_work_scope_repairs VALUES (?1, 'a', 'b', 'needs_repair')").bind(scope.as_str()).execute(db.pool()).await.unwrap();
+                }
+                "missing-owner" => {
+                    sqlx::query("INSERT INTO product_conversation_work_scope_missing_owners VALUES (?1, 'needs_repair')").bind(scope.as_str()).execute(db.pool()).await.unwrap();
+                }
+                "mismatched" => {
+                    sqlx::query("UPDATE conversations SET work_scope_id=NULL WHERE id='child'")
+                        .execute(db.pool())
+                        .await
+                        .unwrap();
+                }
+                "restricted" => {
+                    sqlx::query(
+                        "UPDATE work_scopes SET authority_kind='restricted_explore' WHERE id=?1",
+                    )
+                    .bind(scope.as_str())
+                    .execute(db.pool())
+                    .await
+                    .unwrap();
+                }
+                "retired" => {
+                    sqlx::query("UPDATE work_scopes SET lifecycle='retired', retired_at=?2, retired_reason='test' WHERE id=?1")
+                        .bind(scope.as_str()).bind(phoenix_time::utc_now().to_rfc3339()).execute(db.pool()).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                !db.is_sub_agent_continuation_parent(&invocation.parent_conversation_id, "child")
+                    .await
+                    .unwrap(),
+                "{case}"
+            );
+            assert!(
+                admit_fixture_continuation(&db, &invocation, &input, Some(&scope), 2)
+                    .await
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(db.get_messages("child").await.unwrap().len(), 1, "{case}");
+            let mut tx = db.pool().begin().await.unwrap();
+            sqlx::query("UPDATE sub_agent_runs SET superseded_terminal_state=(SELECT state FROM conversations WHERE id='child') WHERE run_id='child'").execute(&mut *tx).await.unwrap();
+            sqlx::query("INSERT INTO sub_agent_batches(batch_id,parent_conversation_id,parallel_work_qualified,admitted_at_unix_micros,origin_assistant_message_id,origin_tool_use_id) VALUES('attempt',?1,0,1,'attempt-assistant','attempt-tool')")
+                .bind(&invocation.parent_conversation_id).execute(&mut *tx).await.unwrap();
+            let error = sqlx::query("INSERT INTO sub_agent_runs(child_conversation_id,batch_id,predecessor_run_id,instruction_supplied,ordinal,execution_authority,max_turns,timeout_millis) VALUES('child','attempt','child',1,0,'write_capable',5,1000)")
+                .execute(&mut *tx).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("sub-agent run is not admissible"),
+                "{case}: {error}"
+            );
+            tx.rollback().await.unwrap();
+        }
     }
 
     #[tokio::test]

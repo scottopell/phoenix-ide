@@ -20,6 +20,10 @@ final class MachineInputTests: XCTestCase {
             "Ember tracking · 39 active · 2 review flagged · review: Nightly sync drops drafts")
         XCTAssertEqual(
             EmberTracking(activeCount: 3, reviewRequiredCount: 0, reviewTopic: nil).summary, "Ember tracking · 3 active")
+        let legacyText = EmberTracking.legacyPrefix + String(FixtureScenario.machineInputEmberText.dropFirst(EmberTracking.prefix.count))
+        XCTAssertEqual(
+            MachineInput.summary(.object(["text": .string(legacyText), "is_meta": .bool(true)])),
+            "Ember tracking · 39 active · 2 review flagged · review: Nightly sync drops drafts")
     }
 
     func testOnlyTheServersObservationIsReadAsOne() {
