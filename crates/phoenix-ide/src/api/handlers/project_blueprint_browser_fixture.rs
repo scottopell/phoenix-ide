@@ -9731,20 +9731,35 @@ async fn managed_project_real_browser_first_response() {
             .success());
     }
     eprintln!("managed journey: open database");
-    let db = phoenix_db::Database::open(temp.path().join("journey.db").to_str().unwrap())
-        .await
-        .unwrap()
-        .with_qualification_composition_parent(&parent)
-        .unwrap();
+    let db = phoenix_db::Database::open_migrated_for_test(
+        temp.path().join("journey.db").to_str().unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_qualification_composition_parent(&parent)
+    .unwrap();
     let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
         provider.clone(),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
-    eprintln!("managed journey: start workers");
-    state.runtime.start_creation_worker().await.unwrap();
-    state.runtime.start_direct_turn_worker().await.unwrap();
+    eprintln!("managed journey: start creation worker");
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        state.runtime.start_creation_worker(),
+    )
+    .await
+    .expect("creation worker startup timed out")
+    .unwrap();
+    eprintln!("managed journey: start direct-turn worker");
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        state.runtime.start_direct_turn_worker(),
+    )
+    .await
+    .expect("direct-turn worker startup timed out")
+    .unwrap();
     let app = project_fixture_router(&state, workspace, EditTasks::default(), parent.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -9863,11 +9878,13 @@ async fn managed_project_real_browser_first_response() {
         .await
         .expect("old database did not close");
     drop(db);
-    let db = phoenix_db::Database::open(temp.path().join("journey.db").to_str().unwrap())
-        .await
-        .unwrap()
-        .with_qualification_composition_parent(&parent)
-        .unwrap();
+    let db = phoenix_db::Database::open_migrated_for_test(
+        temp.path().join("journey.db").to_str().unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_qualification_composition_parent(&parent)
+    .unwrap();
     assert_eq!(
         db.verify_published_managed_project_workspace(request_id)
             .await
