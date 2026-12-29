@@ -113,6 +113,16 @@ exact URI matching at registration and code exchange, the Slack port shape, and
 occupied-port failure.
 Live Snowflake sign-in and token renewal remain unverified.
 
+## OAuth scope evidence
+
+New code exchanges record the effective request and inputs to scope selection
+on the existing grant row (migration 237). Old rows have no request evidence.
+Refresh preserves the original request and updates evidence for the current
+issued permissions in the same write, including for staged broker rotation.
+The exact-grant evidence reader exposes fixed diagnostic guidance without
+credential fields. No consumer uses the new evidence for admission; existing
+owner receipts, approval files and status are unchanged.
+
 ## Native OAuth grant inspection and Coordinator references
 
 On the canonical Phoenix origin, a direct same-host native sign-in callback can

@@ -14,7 +14,7 @@ instructions without the user manually typing a `/skill` prefix.
 
 ### REQ-SK-001: Frontmatter Separation
 
-WHEN a skill is invoked (by user or by the LLM)
+WHEN an ordinary skill is invoked (by user or by the LLM)
 THE SYSTEM SHALL parse the SKILL.md file's YAML frontmatter and extract
 metadata fields (name, description, argument hint, allowed tools, etc.)
 AND strip the frontmatter block before delivering the skill body to the LLM
@@ -34,8 +34,8 @@ WHEN a user invokes a skill via `/skill-name`
 THE SYSTEM SHALL deliver the skill content as a user-role message marked as
 system-generated (not typed by the user)
 
-WHEN the LLM invokes a skill via the Skill tool
-THE SYSTEM SHALL deliver the skill content as a tool result
+WHEN an ordinary conversation invokes a skill via the Skill tool
+THE SYSTEM SHALL deliver the skill content as an ordinary tool result, not a trusted Coordinator envelope
 
 THE SYSTEM SHALL NOT deliver skill content as a system prompt injection or
 unstructured text dump
@@ -53,7 +53,7 @@ maps cleanly to how LLMs weight different message roles.
 
 ### REQ-SK-003: Base Directory Context
 
-WHEN a skill is invoked
+WHEN an ordinary skill is invoked
 THE SYSTEM SHALL prepend "Base directory for this skill: {absolute path to
 the skill's directory}" to the delivered content
 
@@ -67,7 +67,7 @@ directory of resources.
 
 ### REQ-SK-004: Argument Substitution
 
-WHEN a skill is invoked with additional text (arguments)
+WHEN an ordinary skill is invoked with additional text (arguments)
 AND the skill body contains `$ARGUMENTS`
 THE SYSTEM SHALL replace `$ARGUMENTS` with the full argument string
 
@@ -102,14 +102,14 @@ THE SYSTEM SHALL deliver the skill body unmodified
 
 ### REQ-SK-005: Shared Expansion Logic
 
-WHEN a skill is invoked by any path
+WHEN an ordinary skill is invoked by either the user slash path or the ordinary Skill tool
 THE SYSTEM SHALL use the same underlying expansion function: frontmatter
 stripped, base directory prepended, arguments substituted
 
-THE SYSTEM SHALL NOT have separate expansion logic per invocation path
+THE SYSTEM SHALL NOT have separate expansion logic for those ordinary invocation paths
 
 **Rationale:** The content produced by skill expansion must be identical
-regardless of trigger. Separate expansion logic would diverge. The delivery
+across ordinary triggers. Separate expansion logic would diverge. The delivery
 wrapper (user-role message vs. tool result) differs by design per REQ-SK-002,
 but the expanded body must not.
 
@@ -146,12 +146,22 @@ different paths (common with symlinked skill directories).
 
 ### REQ-SK-007: Skill Metadata in System Prompt
 
-WHEN an ordinary parent conversation has discovered skills
-THE SYSTEM SHALL include their names, descriptions, and source locations in its system prompt
+WHEN an ordinary filesystem conversation or sub-agent constructs a model request
+AND its native conversation-audience `skill` tool is callable or discoverable for that request
+THE SYSTEM SHALL include the turn's discovered skill names, descriptions, and source locations in its system prompt
 
-WHEN an ordinary sub-agent executes without the native `skill` tool
-THE SYSTEM SHALL NOT add the ordinary skill catalog or its tool-invocation instructions to the system prompt
+WHEN that native tool is not callable or discoverable for the request
+THE SYSTEM SHALL NOT add the ordinary skill catalog or its tool-invocation instructions
 AND SHALL retain repository guidance independently of the catalog
+
+THE SYSTEM SHALL decide from the live native capability and the request's callable surface, not retained provider declarations or parent/child identity alone
+AND SHALL treat a live deferred native skill tool as discoverable
+AND SHALL omit the catalog from a sub-agent's terminal-only grace request
+
+WHEN an owner inspects an ordinary system prompt
+THE SYSTEM SHALL provide a fresh preview based on current files and the full native registry for the conversation's authority, without starting a runtime
+AND SHALL NOT present the preview as the active request's grace or turn snapshot.
+The preview MAY omit live-only instructions, including shared-worktree precautions and approved Explore directions, and MAY differ from a live turn or terminal grace request.
 
 THE SYSTEM SHALL reserve argument hints for UI autocomplete
 
@@ -196,28 +206,30 @@ THE SYSTEM SHALL omit the Coordinator skill catalog and SHALL NOT refer to a mis
 
 ### REQ-SK-009: Turn-scoped Ordinary Catalog Advertisement
 
-WHEN the first model request of a new ordinary parent conversation turn is constructed
+WHEN the first model request of a new ordinary filesystem conversation or sub-agent turn is constructed
 THE SYSTEM SHALL resolve and retain one metadata-only skill catalog for that turn
-AND SHALL reuse its exact advertised names, descriptions, and source locations throughout model calls, tool calls, retries, and mid-turn steering drains.
+AND SHALL reuse its exact names, descriptions, and source locations on eligible model calls throughout tool calls, retries, and mid-turn steering drains; a request without the capability omits the catalog without changing the retained snapshot.
 
-WHEN a new ordinary parent input and its resulting turn state are successfully persisted, including ordinary user input, task-approval feedback, question answers, an automatic goal-continuation input, or a queued batch starting from Idle
+WHEN a new ordinary input and its resulting turn state are successfully persisted, including ordinary user input, task-approval feedback, question answers, an automatic goal-continuation input, or a queued batch starting from Idle
 THE SYSTEM SHALL refresh the advertised catalog before that turn's first model request.
 A queued batch added to an already-running turn SHALL NOT refresh the catalog.
 Rejected input, failed input or turn-state persistence, and stale authoritative-input replay SHALL NOT refresh it.
 
-THE SYSTEM SHALL retain ordinary parent catalog authority in the system prompt.
+THE SYSTEM SHALL retain ordinary catalog authority in the system prompt when the request has the native skill capability.
 A boundary refresh MAY rebuild that prefix and incur a provider cache miss; no appended provider update is required.
 This contract SHALL NOT imply that other system-prompt content is frozen or that all prior provider history is append-only.
 
-WHEN an ordinary parent executor is reconstructed, including after process restart
+WHEN an ordinary executor is reconstructed, including after process restart
 THE SYSTEM SHALL resolve a fresh catalog for its first model request
 AND SHALL NOT claim to restore the prior executor's advertised snapshot.
 In-process retries SHALL reuse the existing snapshot.
 
 WHEN an ordinary skill is invoked
-THE SYSTEM SHALL resolve the name using current audience-filtered discovery and precedence, and read the current body of the selected source.
-A new shadowing source or removal of the previous winner MAY change the selected path; the returned base directory SHALL identify the source actually invoked.
+THE SYSTEM SHALL resolve the name using current audience-filtered discovery and precedence from the invoking conversation's own working directory.
+For a selected filesystem skill, THE SYSTEM SHALL read its current body; for an ordinary built-in, THE SYSTEM SHALL use the embedded body after discovery verifies its extracted file.
+A new shadowing source or removal of the previous winner MAY change the selected path; the returned base directory SHALL identify the selected skill's filesystem directory, including the built-in extract directory.
 If no current source matches, invocation SHALL report not found; if the selected filesystem source cannot be read, invocation SHALL report the read failure.
+An ordinary built-in result is not an authenticated Coordinator result.
 The advertised catalog SHALL NOT pin a skill body or source identity and SHALL NOT grant execution permission.
 Live authorization, cancellation, and tool admission SHALL remain effective immediately.
 

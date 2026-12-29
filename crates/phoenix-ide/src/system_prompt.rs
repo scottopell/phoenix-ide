@@ -193,6 +193,15 @@ pub(crate) fn explore_bash_prompt_capability(
     }
 }
 
+/// Catalog advertisement requires the native reader in the live request surface.
+#[must_use]
+pub(crate) fn conversation_skill_available(
+    native_skill: bool,
+    callable_tools: &[phoenix_llm::ToolDefinition],
+) -> bool {
+    native_skill && callable_tools.iter().any(|tool| tool.name == "skill")
+}
+
 /// Rendered ordinary metadata only; invocation discovery and bodies remain live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrdinarySkillCatalog(String);
@@ -244,6 +253,7 @@ impl OrdinarySkillCatalog {
 }
 
 /// Build the complete system prompt for a conversation.
+#[allow(clippy::too_many_arguments)]
 pub fn build_system_prompt(
     working_dir: &Path,
     tasks_dir_name: &str,
@@ -252,18 +262,19 @@ pub fn build_system_prompt(
     language: LlmLanguage,
     persona: Option<&str>,
     explore_bash: impl Into<phoenix_core::llm_language::ExploreBashPromptCapability>,
+    has_skill: bool,
 ) -> String {
-    let builtin_dir = crate::skills::builtin::default_extract_dir();
-    build_system_prompt_with_options(
+    let context = OrdinaryTurnContext::discover(working_dir);
+    build_system_prompt_with_turn_context(
         working_dir,
         tasks_dir_name,
         is_sub_agent,
         mode,
-        None,
-        builtin_dir.as_deref(),
         language,
         persona,
         explore_bash.into(),
+        has_skill,
+        &context,
     )
 }
 
@@ -272,6 +283,7 @@ pub fn build_system_prompt(
 /// filesystem-only behavior; production callers go through
 /// [`build_system_prompt`] which uses the live extract location.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // One match arm per ModeContext variant; splitting hurts readability
+#[cfg(test)]
 pub fn build_system_prompt_with_options(
     working_dir: &Path,
     tasks_dir_name: &str,
@@ -298,6 +310,7 @@ pub fn build_system_prompt_with_options(
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn build_system_prompt_with_catalog(
     working_dir: &Path,
     tasks_dir_name: &str,
@@ -318,6 +331,7 @@ pub fn build_system_prompt_with_catalog(
         language,
         persona,
         explore_bash,
+        true,
         catalog,
         &guidance_files,
     )
@@ -332,6 +346,7 @@ pub(crate) fn build_system_prompt_with_turn_context(
     language: LlmLanguage,
     persona: Option<&str>,
     explore_bash: impl Into<phoenix_core::llm_language::ExploreBashPromptCapability>,
+    has_skill: bool,
     context: &OrdinaryTurnContext,
 ) -> String {
     build_system_prompt_with_snapshot(
@@ -342,6 +357,7 @@ pub(crate) fn build_system_prompt_with_turn_context(
         language,
         persona,
         explore_bash,
+        has_skill,
         &context.catalog,
         &context.guidance_files,
     )
@@ -356,6 +372,7 @@ fn build_system_prompt_with_snapshot(
     language: LlmLanguage,
     persona: Option<&str>,
     explore_bash: impl Into<phoenix_core::llm_language::ExploreBashPromptCapability>,
+    has_skill: bool,
     catalog: &OrdinarySkillCatalog,
     guidance_files: &[GuidanceFile],
 ) -> String {
@@ -394,9 +411,7 @@ fn build_system_prompt_with_snapshot(
         prompt.push_str("</project_guidance>");
     }
 
-    if is_sub_agent {
-        prompt.push_str("\n\nYou do not have the native `skill` tool. If required skill instructions are unavailable, report that limitation to your parent.");
-    } else {
+    if has_skill {
         prompt.push_str(&catalog.0);
     }
 
@@ -639,6 +654,7 @@ mod tests {
                 LlmLanguage::PhoenixNative,
                 None,
                 phoenix_core::llm_language::ExploreBashPromptCapability::Unavailable,
+                true,
                 context,
             )
         };
@@ -1078,6 +1094,58 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_catalog_requires_live_native_skill_even_when_names_are_retained_or_deferred() {
+        use crate::tools::ToolRegistry;
+        let temp = TempDir::new().unwrap();
+        write_skill(
+            temp.path(),
+            ".agents/skills",
+            "sample",
+            "sample",
+            "Sample skill",
+        );
+        fs::write(temp.path().join("AGENTS.md"), "independent guidance").unwrap();
+        let turn = OrdinaryTurnContext::discover(temp.path());
+        let registry = ToolRegistry::for_subagent_explore_no_sandbox();
+        let mut tools = registry.definitions();
+        tools
+            .iter_mut()
+            .find(|tool| tool.name == "skill")
+            .unwrap()
+            .defer_loading = true;
+        assert!(conversation_skill_available(
+            registry.has_conversation_skill(),
+            &tools
+        ));
+        assert!(!conversation_skill_available(false, &tools));
+        let terminal: Vec<_> = tools
+            .into_iter()
+            .filter(|tool| tool.name == "submit_result")
+            .collect();
+        assert!(!conversation_skill_available(true, &terminal));
+        let render = |has_skill| {
+            build_system_prompt_with_turn_context(
+                temp.path(),
+                "tasks",
+                true,
+                None,
+                LlmLanguage::PhoenixNative,
+                None,
+                ExploreBashCapability::Unavailable,
+                has_skill,
+                &turn,
+            )
+        };
+        let with_skill = render(true);
+        let without = render(false);
+        assert!(with_skill.contains("**sample**"));
+        assert!(!without.contains("<available_skills>"));
+        assert!(!without.contains("Invoke them with the `skill` tool"));
+        assert!(without.contains("independent guidance"));
+        assert_eq!(with_skill, render(true));
+    }
+
+    #[test]
     fn ordinary_catalog_is_metadata_only_and_live_invocation_keeps_name_precedence() {
         let temp = TempDir::new().unwrap();
         let cwd = temp.path().join("project");
@@ -1278,11 +1346,12 @@ mod tests {
                     language,
                     Some("Worker persona"),
                     bash,
+                    registry.has_conversation_skill(),
                     &turn,
                 );
                 let definitions = registry.definitions_for_language(language);
                 let has_skill = definitions.iter().any(|def| def.name == "skill");
-                assert_eq!(has_skill, !is_child, "{mode:?} {language:?}");
+                assert!(has_skill, "{mode:?} {language:?}");
                 assert_eq!(
                     prompt.contains("<available_skills>"),
                     has_skill,
@@ -1293,11 +1362,7 @@ mod tests {
                     has_skill,
                     "{mode:?} {language:?}"
                 );
-                assert_eq!(
-                    prompt.contains("You do not have the native `skill` tool"),
-                    is_child,
-                    "{mode:?} {language:?}"
-                );
+                assert!(!prompt.contains("You do not have the native `skill` tool"));
                 assert_eq!(
                     prompt.contains("Invoke them with the `skill` tool"),
                     has_skill,
@@ -1352,6 +1417,7 @@ mod tests {
                         language,
                         None,
                         policy.bash(),
+                        registry.has_conversation_skill(),
                         &turn,
                     );
                     let definitions = registry.definitions_for_language(language);
@@ -1375,7 +1441,7 @@ mod tests {
                     assert_eq!(definition("patch").is_some(), !is_child, "{label}");
                     assert_eq!(definition("propose_task").is_some(), !is_child, "{label}");
                     assert_eq!(definition("submit_result").is_some(), is_child, "{label}");
-                    assert_eq!(definition("skill").is_some(), !is_child, "{label}");
+                    assert!(definition("skill").is_some(), "{label}");
                     assert_eq!(definition("bash").is_some(), sandboxed, "{label}");
                     if let Some(bash) = definition("bash") {
                         assert!(
@@ -1447,6 +1513,7 @@ mod tests {
                 language,
                 None,
                 ExploreBashPromptCapability::Unsandboxed,
+                registry.has_conversation_skill(),
                 &turn,
             );
             let definitions = registry.definitions_for_language(language);

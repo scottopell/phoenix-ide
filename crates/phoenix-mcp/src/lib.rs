@@ -30,6 +30,7 @@ use oauth::{
     OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
 };
 pub use oauth::{McpOAuthGrantId, OAuthCallbackError, StandardTokenError, TokenHttpClass};
+use phoenix_core::domain::mcp_consent::{ConsentRequestV1, ConsentSource, EffectiveScopeV1};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1845,6 +1846,7 @@ fn oauth_resource_url(config: &McpServerConfig) -> Option<&str> {
 type OAuthFlowOwner = (SupervisorHandle, u64);
 
 struct PendingAuthFlow {
+    consent_request: Option<ConsentRequestV1>,
     ready_reauthorization: Option<reauthorize::ReadyReauthorization>,
     www_authenticate: Option<String>,
     owner: Option<OAuthFlowOwner>,
@@ -1868,6 +1870,7 @@ struct PendingAuthFlow {
 /// succeeds, so a failed exchange leaves the URL retryable).
 #[derive(Clone)]
 struct FlowSnapshot {
+    consent_request: Option<ConsentRequestV1>,
     issuer: String,
     config: McpServerConfig,
     pkce_verifier: String,
@@ -1959,6 +1962,7 @@ impl PendingAuthFlow {
 
     fn snapshot(&self) -> FlowSnapshot {
         FlowSnapshot {
+            consent_request: self.consent_request.clone(),
             issuer: self.issuer.clone(),
             config: self.config.clone(),
             pkce_verifier: self.pkce_verifier.clone(),
@@ -2438,6 +2442,8 @@ async fn exchange_desktop_refresh(
         exact_scope_encoding: response.exact_scope_encoding,
         predecessor: record.grant_id,
         token: OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: response.scope_observation,
             access_token: response.access_token,
             refresh_token: response
                 .refresh_token
@@ -2633,6 +2639,8 @@ async fn exchange_refresh(
         exact_scope_encoding: response.exact_scope_encoding,
         predecessor,
         token: OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: response.scope_observation,
             gmail_desktop_binding: None,
             server_name: token.server_name.clone(),
             refresh_target: token
@@ -2986,8 +2994,10 @@ fn ordinary_oauth_scopes(
     challenge: &HashMap<String, String>,
     advertised: Vec<String>,
     prior: &[String],
-) -> Vec<String> {
+) -> (Vec<String>, ConsentSource) {
     let mut scopes = configured.map_or_else(Vec::new, |oauth| oauth.scopes.clone());
+    let configured = !scopes.is_empty();
+    let before_challenge = scopes.len();
     extend_unique(
         &mut scopes,
         challenge
@@ -2995,11 +3005,23 @@ fn ordinary_oauth_scopes(
             .into_iter()
             .flat_map(|scope| scope.split_whitespace()),
     );
+    let challenge = scopes.len() > before_challenge;
+    let metadata = scopes.is_empty() && !advertised.is_empty();
     if scopes.is_empty() {
         scopes = advertised;
     }
+    let before_prior = scopes.len();
     extend_unique(&mut scopes, prior.iter().map(String::as_str));
-    scopes
+    let prior = scopes.len() > before_prior;
+    (
+        scopes,
+        ConsentSource::Ordinary {
+            configured,
+            challenge,
+            metadata,
+            prior,
+        },
+    )
 }
 
 async fn ready_resource_metadata_challenge(url: &str) -> Option<HashMap<String, String>> {
@@ -3043,7 +3065,28 @@ async fn discover_oauth_resource_metadata(
     }
 }
 
-#[allow(clippy::too_many_lines)] // Authorization discovery and the matching flow record share one scope.
+fn observe_effective_consent_scope(url: &str, intended: &[String]) -> EffectiveScopeV1 {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return EffectiveScopeV1::Unproven;
+    };
+    let mut scopes = url
+        .query_pairs()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("scope"));
+    match (scopes.next(), scopes.next()) {
+        (None, None) if intended.is_empty() => EffectiveScopeV1::Omitted,
+        (Some((key, value)), None)
+            if key == "scope"
+                && !intended.is_empty()
+                && oauth::exact_scope_evidence(&value)
+                && value.split(' ').eq(intended.iter().map(String::as_str)) =>
+        {
+            EffectiveScopeV1::Explicit(value.into_owned())
+        }
+        _ => EffectiveScopeV1::Unproven,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn prepare_oauth_flow(
     oauth_rt: &OAuthRuntime,
     name: &str,
@@ -3076,8 +3119,7 @@ async fn prepare_oauth_flow(
     let challenge = www_authenticate
         .map(oauth::parse_bearer_challenge)
         .unwrap_or_default();
-
-    let (metadata, registration, scopes) = if desktop {
+    let (metadata, registration, scopes, consent_source) = if desktop {
         let unavailable = || {
             oauth::OAuthRequestError::Permanent("Gmail Desktop client is unavailable; check the protected user configuration and reload".into())
         };
@@ -3103,6 +3145,11 @@ async fn prepare_oauth_flow(
             retained
                 .as_ref()
                 .map_or_else(|| scopes.to_vec(), |request| request.scopes.clone()),
+            if retained.is_some() {
+                ConsentSource::SavedGrant
+            } else {
+                ConsentSource::DesktopConfiguration
+            },
         )
     } else {
         let prm =
@@ -3171,7 +3218,7 @@ async fn prepare_oauth_flow(
             .await
             .map_err(oauth::OAuthRequestError::Permanent)?
         };
-        let scopes = retained.as_ref().map_or_else(
+        let (scopes, consent_source) = retained.as_ref().map_or_else(
             || {
                 ordinary_oauth_scopes(
                     configured_oauth,
@@ -3180,9 +3227,9 @@ async fn prepare_oauth_flow(
                     &extra_scopes,
                 )
             },
-            |request| request.scopes.clone(),
+            |request| (request.scopes.clone(), ConsentSource::SavedGrant),
         );
-        (metadata, registration, scopes)
+        (metadata, registration, scopes, consent_source)
     };
 
     let pkce = oauth::generate_pkce();
@@ -3209,6 +3256,10 @@ async fn prepare_oauth_flow(
         auth_url = url.to_string();
     }
     let flow = PendingAuthFlow {
+        consent_request: Some(ConsentRequestV1 {
+            source: consent_source,
+            scope: observe_effective_consent_scope(&auth_url, &scopes),
+        }),
         www_authenticate: www_authenticate.map(str::to_owned),
         owner: None,
         ready_reauthorization: None,
@@ -3983,6 +4034,8 @@ impl McpClientManager {
         self.pending_oauth_urls.write().await.remove(&name);
 
         let record = OAuthTokenWrite {
+            consent_request: flow.consent_request,
+            scope_observation: response.scope_observation,
             gmail_desktop_binding: desktop.as_ref().map(|guard| guard.binding),
             refresh_target: Some(McpOAuthRefreshTarget {
                 issuer: resolved.issuer,
@@ -8904,6 +8957,48 @@ mod tests {
     }
 
     #[test]
+    fn consent_observation_identifies_effective_request_without_reinterpreting_scope() {
+        let endpoint = "https://fixture.example/authorize";
+        assert_eq!(
+            observe_effective_consent_scope(endpoint, &[]),
+            EffectiveScopeV1::Omitted
+        );
+        for ambiguous in [
+            "scope=other",
+            "SCOPE=read",
+            "scope=read&sc%6Fpe=other",
+            "scope=",
+        ] {
+            assert_eq!(
+                observe_effective_consent_scope(
+                    &format!("{endpoint}?{ambiguous}"),
+                    &["read".into()]
+                ),
+                EffectiveScopeV1::Unproven
+            );
+        }
+        let token = "scope-a,scope-b".to_owned();
+        assert_eq!(
+            observe_effective_consent_scope(
+                &format!("{endpoint}?scope=scope-a%2Cscope-b"),
+                std::slice::from_ref(&token)
+            ),
+            EffectiveScopeV1::Explicit(token)
+        );
+        assert_eq!(
+            observe_effective_consent_scope(&format!("{endpoint}?scope=some-default"), &[]),
+            EffectiveScopeV1::Unproven
+        );
+        assert_eq!(
+            observe_effective_consent_scope(
+                &format!("{endpoint}?scope=read+read"),
+                &["read".into(), "read".into()]
+            ),
+            EffectiveScopeV1::Unproven
+        );
+    }
+
+    #[test]
     fn first_sign_in_opt_in_is_native_http_public_client_only() {
         let native = |json: &Value| McpClientManager::classify_native_config_entry("s", json);
         let http = serde_json::json!({
@@ -8947,6 +9042,8 @@ mod tests {
             callback: None,
         };
         let token = OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             gmail_desktop_binding: None,
             server_name: "fixture".into(),
             resource: url.into(),
@@ -10302,6 +10399,7 @@ args = ["\u0000"]
         manager.oauth.pending.lock().unwrap().insert(
             "fixture".into(),
             PendingAuthFlow {
+                consent_request: None,
                 ready_reauthorization: None,
                 www_authenticate: None,
                 owner: Some((owner, permit.epoch)),
@@ -10682,6 +10780,8 @@ args = ["\u0000"]
         let store = manager.oauth.store();
         let grant = store
             .replace_token(&OAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 server_name: SLOT.into(),
                 resource: ENDPOINT.into(),
                 access_token: "synthetic".into(),
@@ -10816,6 +10916,8 @@ args = ["\u0000"]
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
         };
         let row = OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: "fixture".into(),
             resource: url.into(),
             access_token: "synthetic".into(),
@@ -11962,6 +12064,8 @@ for line in sys.stdin:
                 .await
                 .unwrap();
             let original = oauth::OAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 gmail_desktop_binding: None,
                 server_name: name.into(),
                 refresh_target: Some(refresh_target),
@@ -12021,6 +12125,8 @@ for line in sys.stdin:
             exact_scope_encoding: true,
             predecessor: grant,
             token: oauth::OAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 access_token: "rotated-access-retained".into(),
                 refresh_token: Some("rotated-refresh-retained".into()),
                 expires_at: phoenix_time::utc_now().timestamp() + 3600,

@@ -632,6 +632,8 @@ tools = {tools}
 
     fn token(&self, bearer: &str) -> McpOAuthTokenWrite {
         McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             server_name: SLOT.into(),
             resource_uri: self.upstream.endpoint.clone(),
@@ -1354,6 +1356,9 @@ mod renewal {
                 .unwrap();
             let grant = store
                 .replace_token(&OAuthTokenWrite {
+                    consent_request: None,
+                    scope_observation:
+                        phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                     server_name: SLOT.into(),
                     refresh_target: recorded_target.then(|| McpOAuthRefreshTarget {
                         issuer: issuer.into(),

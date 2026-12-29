@@ -453,6 +453,8 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
     };
     let grant = db
         .replace_mcp_oauth_token(&crate::db::McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: "ember-mail".into(),
             refresh_target: Some(refresh_target.clone()),
             loopback_registration_id: None,
@@ -739,6 +741,8 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
 
     // Replacing the persisted grant invalidates the discovered binding before dispatch.
     db.replace_mcp_oauth_token(&crate::db::McpOAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         server_name: "ember-mail".into(),
         refresh_target: Some(refresh_target.clone()),
         loopback_registration_id: None,

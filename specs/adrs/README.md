@@ -643,3 +643,5 @@ A direct credential-verified local owner can explicitly replace a bound native M
 An explicitly shared native OAuth slot uses Ember's trusted exact grant pin as the only tool selection: [401](401_share-embers-native-oauth-tool-selection.md), affecting REQ-MCP-024 and REQ-CEXT-010.
 
 An iOS note's passage may run from one text block of an agent message to another, with one selection over the views that draw them: [402](402_ios-notes-span-the-text-blocks-of-a-message.md), extending ADR-309 and affecting REQ-IOS-010 and REQ-IOS-025.
+
+Ordinary Explore and Work sub-agents discover their own cwd's conversation skills without gaining extra authority: [404](404_ordinary-subagents-discover-their-own-skills.md), extending ADR-142 and affecting REQ-SK-007/009 and REQ-SA-002/010.

@@ -449,7 +449,11 @@ class PhoenixClient:
         return resp.json()
 
     def get_system_prompt(self, conv_id: str) -> dict:
-        """Resolved system prompt for the conversation."""
+        """Inspect the prompt; ordinary previews use current files and the full native registry.
+
+        Live-only instructions, including shared-worktree precautions and approved
+        Explore directions, may be absent. Live turn and grace requests may differ.
+        """
         resp = self.http.get(
             f"{self.base_url}/api/conversations/{conv_id}/system-prompt"
         )
@@ -1088,7 +1092,7 @@ def format_model_access_plans(model: dict) -> str:
 @click.option('--usage', is_flag=True,
               help='Print token usage for --conversation and exit')
 @click.option('--system-prompt', is_flag=True,
-              help='Print the resolved system prompt for --conversation and exit')
+              help='Print the system prompt preview for --conversation; ordinary previews may omit live-only instructions and differ from live turn or grace requests')
 @click.option('--tasks', is_flag=True,
               help='Print task files for --conversation and exit')
 # Platform & config (REQ-CLI-012)

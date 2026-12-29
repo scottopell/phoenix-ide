@@ -17,6 +17,7 @@ pub mod instance_identity;
 pub mod kill_signal;
 pub mod llm_error_kind;
 pub mod llm_types;
+pub mod mcp_consent;
 pub mod message_text;
 pub mod mode_context;
 pub mod observed_branch;

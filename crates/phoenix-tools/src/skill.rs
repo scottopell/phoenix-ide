@@ -70,6 +70,10 @@ impl Tool for SkillTool {
     fn name(&self) -> &'static str {
         "skill"
     }
+    fn is_conversation_skill(&self) -> bool {
+        self.audience == phoenix_skills::SkillAudience::Conversation
+    }
+
     fn clearable(&self) -> bool {
         self.audience == phoenix_skills::SkillAudience::GlobalCoordinator
     }

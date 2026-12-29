@@ -11341,7 +11341,10 @@ where
         // task is spawned. Tool definitions, AGENTS-backed system prompt, and the
         // provider context are request authority, not task-local inputs.
         let (system_prompt, mut available_tools) = self
-            .prepare_ordinary_overhead(OrdinaryRequestPurpose::Live)
+            .prepare_ordinary_overhead_for_surface(
+                OrdinaryRequestPurpose::Live,
+                request_tool_surface,
+            )
             .await?;
         let callable_tools = request_tool_surface.callable_tools(available_tools.clone());
         let discovery_mode = discovery_mode_for_tools(
@@ -12726,7 +12729,16 @@ where
         &mut self,
         purpose: OrdinaryRequestPurpose,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
-        let (mut system, tools) = self.prepare_overhead_without_recall(purpose).await?;
+        self.prepare_ordinary_overhead_for_surface(purpose, LlmToolSurface::Full)
+            .await
+    }
+
+    async fn prepare_ordinary_overhead_for_surface(
+        &mut self,
+        purpose: OrdinaryRequestPurpose,
+        surface: LlmToolSurface,
+    ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
+        let (mut system, tools) = self.prepare_overhead_for_surface(purpose, surface).await?;
         if self.context.is_ordinary_parent() {
             if let Some((service, binding)) = &self.previous_transcripts {
                 if let Some(orientation) = service.previous_transcripts_orientation(binding).await {
@@ -12738,10 +12750,19 @@ where
         Ok((system, tools))
     }
 
-    #[allow(clippy::too_many_lines)] // Shared complete prompt and tool declaration assembly.
     async fn prepare_overhead_without_recall(
         &mut self,
         purpose: OrdinaryRequestPurpose,
+    ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
+        self.prepare_overhead_for_surface(purpose, LlmToolSurface::Full)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)] // Shared complete prompt and tool declaration assembly.
+    async fn prepare_overhead_for_surface(
+        &mut self,
+        purpose: OrdinaryRequestPurpose,
+        surface: LlmToolSurface,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
         let tool_executor = self.tool_executor.clone();
         if let phoenix_core::domain::sm_state::RuntimeProfile::NamedCoordinator { instructions } =
@@ -12805,6 +12826,10 @@ where
                     ),
             );
         }
+        let has_skill = crate::system_prompt::conversation_skill_available(
+            tool_executor.has_conversation_skill(),
+            &surface.callable_tools(available_tools.clone()),
+        );
         let prompt_authority = if matches!(mode_context, Some(ModeContext::Explore { .. }))
             && !has_approved_task_write_authority
         {
@@ -12847,6 +12872,7 @@ where
                 llm_language,
                 persona.as_ref().as_deref(),
                 explore_bash_capability,
+                has_skill,
                 turn_context,
             )
         };
@@ -24446,6 +24472,10 @@ mod explore_prompt_cache_shape_tests {
 
     #[async_trait]
     impl ToolExecutor for TaskCreatingPatchExecutor {
+        fn has_conversation_skill(&self) -> bool {
+            true
+        }
+
         async fn execute(
             &self,
             call: crate::runtime::deny_gate::CheckedToolCall,
@@ -24460,13 +24490,296 @@ mod explore_prompt_cache_shape_tests {
         }
 
         async fn definitions(&self) -> Vec<ToolDefinition> {
-            vec![ToolDefinition {
+            let mut definitions = crate::tools::ToolRegistry::direct(vec![]).definitions();
+            definitions.retain(|tool| tool.name == "skill");
+            definitions.push(ToolDefinition {
                 name: "patch".to_string(),
                 description: "Mock patch".to_string(),
                 input_schema: serde_json::json!({ "type": "object" }),
                 defer_loading: false,
-            }]
+            });
+            definitions
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ordinary_children_invoke_live_cwd_skill_and_omit_catalog_in_grace() {
+        use crate::runtime::traits::ToolRegistryExecutor;
+        use crate::tools::{ExploreToolPolicy, ToolRegistry};
+        use crate::work_scope::ResourceAuthority;
+        use phoenix_core::platform::PlatformCapability;
+
+        for work in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let cwd = temp.path().join("child");
+            std::fs::create_dir(&cwd).unwrap();
+            let parent_skill = temp.path().join(".agents/skills/journey");
+            std::fs::create_dir_all(&parent_skill).unwrap();
+            std::fs::write(
+                parent_skill.join("SKILL.md"),
+                "---\nname: journey-skill\ndescription: parent metadata\n---\nparent body",
+            )
+            .unwrap();
+            std::fs::write(cwd.join("AGENTS.md"), "child guidance").unwrap();
+            let llm = Arc::new(MockLlmClient::new("test-model"));
+            for (id, name, input) in [
+                (
+                    "skill-call",
+                    "skill",
+                    serde_json::json!({"skill_name":"journey-skill", "args":"example"}),
+                ),
+                (
+                    "think-call",
+                    "think",
+                    serde_json::json!({"thoughts":"done"}),
+                ),
+            ] {
+                llm.queue_response(LlmResponse {
+                    provider_replay: None,
+                    content: vec![ContentBlock::ToolUse {
+                        id: id.into(),
+                        name: name.into(),
+                        input,
+                    }],
+                    end_turn: false,
+                    usage: Usage::default(),
+                    usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+                    stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+                });
+            }
+            llm.queue_response(LlmResponse {
+                provider_replay: None,
+                content: vec![ContentBlock::text("grace")],
+                end_turn: true,
+                usage: Usage::default(),
+                usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+                stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+            });
+            let policy = ExploreToolPolicy::from_platform(&PlatformCapability::None {
+                details: "test".into(),
+            });
+            let registry = if work {
+                ToolRegistry::for_subagent_work()
+            } else {
+                ToolRegistry::for_subagent_explore(policy)
+            };
+            let mut context = ConvContext::sub_agent(
+                "journey-child",
+                cwd.clone(),
+                "test-model",
+                200_000,
+                16_384,
+                "parent",
+                Some("anthropic".into()),
+            );
+            context.max_turns = 2;
+            context.resource_authority = if work {
+                ResourceAuthority::Work
+            } else {
+                ResourceAuthority::Restricted
+            };
+            context.mode_context = Some(if work {
+                ModeContext::Direct
+            } else {
+                ModeContext::Explore {
+                    next_taskmd_id_hint: None,
+                }
+            });
+            let storage = Arc::new(InMemoryStorage::new());
+            let (tx, rx) = mpsc::channel(32);
+            let mut runtime = ConversationRuntime::new(
+                context,
+                ConvState::Idle,
+                storage,
+                llm.clone(),
+                ToolRegistryExecutor::builtin_only(registry, Arc::from([])),
+                Arc::new(BrowserSessionManager::default()),
+                Arc::new(crate::tools::BashHandleRegistry::new()),
+                Arc::new(crate::tools::TmuxRegistry::new()),
+                Arc::new(ModelRegistry::new_empty()),
+                crate::terminal::ActiveTerminals::new(),
+                rx,
+                tx,
+                SseBroadcaster::new(128, 0),
+            );
+            Box::pin(runtime.process_event(Event::UserMessage {
+                text: "do work".into(),
+                llm_text: None,
+                images: vec![],
+                files: vec![],
+                message_id: "initial".into(),
+                user_agent: None,
+                skill_invocation: None,
+            }))
+            .await
+            .unwrap();
+            let (_, outcome) = phoenix_time::timer::timeout(
+                Duration::from_secs(30),
+                runtime.llm_outcome_rx.recv(),
+            )
+            .await
+            .expect("first skill request completed")
+            .unwrap();
+            let child_skill = cwd.join(".agents/skills/journey");
+            std::fs::create_dir_all(&child_skill).unwrap();
+            std::fs::write(
+                child_skill.join("SKILL.md"),
+                "---\nname: journey-skill\ndescription: child metadata\n---\nchild body $ARGUMENTS",
+            )
+            .unwrap();
+            Box::pin(runtime.process_outcome(EffectOutcome::Llm(outcome)))
+                .await
+                .unwrap();
+            assert!(runtime
+                .observe_tool_preparation_for_test()
+                .await
+                .unwrap()
+                .is_none());
+            let (_, outcome) = phoenix_time::timer::timeout(
+                Duration::from_secs(30),
+                runtime.tool_outcome_rx.recv(),
+            )
+            .await
+            .expect("skill invocation completed")
+            .unwrap();
+            Box::pin(runtime.process_outcome(EffectOutcome::Tool(outcome)))
+                .await
+                .unwrap();
+            let (_, outcome) = phoenix_time::timer::timeout(
+                Duration::from_secs(30),
+                runtime.llm_outcome_rx.recv(),
+            )
+            .await
+            .expect("second skill request completed")
+            .unwrap();
+            let requests = llm.recorded_requests();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].tool_availability.is_callable("skill"));
+            assert!(requests[0].system[0].text.contains("parent metadata"));
+            assert_eq!(requests[0].system[0].text, requests[1].system[0].text);
+            assert!(requests[1]
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| matches!(block,
+                    ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
+                        if tool_use_id == "skill-call" && content.contains("child body example")
+                )));
+            let history = format!("{:?}", requests[1].messages);
+            assert!(history.contains("child body example"), "{history}");
+            assert!(
+                history.contains(&child_skill.display().to_string()),
+                "{history}"
+            );
+            assert!(!history.contains("parent body"));
+            Box::pin(runtime.process_outcome(EffectOutcome::Llm(outcome)))
+                .await
+                .unwrap();
+            assert!(runtime
+                .observe_tool_preparation_for_test()
+                .await
+                .unwrap()
+                .is_none());
+            let (_, outcome) = phoenix_time::timer::timeout(
+                Duration::from_secs(30),
+                runtime.tool_outcome_rx.recv(),
+            )
+            .await
+            .expect("think invocation completed")
+            .unwrap();
+            Box::pin(runtime.process_outcome(EffectOutcome::Tool(outcome)))
+                .await
+                .unwrap();
+            phoenix_time::timer::timeout(Duration::from_secs(30), runtime.llm_outcome_rx.recv())
+                .await
+                .expect("grace request completed")
+                .unwrap();
+            let requests = llm.recorded_requests();
+            let grace = &requests[2];
+            assert!(!grace.system[0].text.contains("<available_skills>"));
+            assert!(grace.system[0].text.contains("child guidance"));
+            assert!(!grace.tool_availability.is_callable("skill"));
+            assert!(
+                grace
+                    .tool_availability
+                    .declarations()
+                    .iter()
+                    .any(|tool| tool.name == "skill"),
+                "retained provider declarations must not advertise live capability"
+            );
+            for name in ["submit_result", "submit_partial", "submit_error"] {
+                assert!(grace.tool_availability.is_callable(name), "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_skill_registry_snapshot_omits_catalog_on_normal_request() {
+        use crate::runtime::traits::ToolRegistryExecutor;
+        let temp = TempDir::new().unwrap();
+        let skill = temp.path().join(".agents/skills/example/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(
+            &skill,
+            "---\nname: absent-skill\ndescription: example\n---\nbody",
+        )
+        .unwrap();
+        let llm = Arc::new(MockLlmClient::new("test-model"));
+        llm.queue_response(LlmResponse {
+            provider_replay: None,
+            content: vec![ContentBlock::text("done")],
+            end_turn: true,
+            usage: Usage::default(),
+            usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+            stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+        });
+        let context = ConvContext::new(
+            "no-skill",
+            temp.path().into(),
+            "test-model",
+            200_000,
+            16_384,
+            Some("anthropic".into()),
+        );
+        let (tx, rx) = mpsc::channel(32);
+        let mut runtime = ConversationRuntime::new(
+            context,
+            ConvState::Idle,
+            Arc::new(InMemoryStorage::new()),
+            llm.clone(),
+            ToolRegistryExecutor::builtin_only(
+                crate::tools::ToolRegistry::qualification_read_only(),
+                Arc::from([]),
+            ),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            rx,
+            tx,
+            SseBroadcaster::new(128, 0),
+        );
+        Box::pin(runtime.process_event(Event::UserMessage {
+            text: "start".into(),
+            llm_text: None,
+            images: vec![],
+            files: vec![],
+            message_id: "initial".into(),
+            user_agent: None,
+            skill_invocation: None,
+        }))
+        .await
+        .unwrap();
+        phoenix_time::timer::timeout(Duration::from_secs(30), runtime.llm_outcome_rx.recv())
+            .await
+            .expect("restricted request completed")
+            .unwrap();
+        let requests = llm.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].tool_availability.is_callable("skill"));
+        assert!(!requests[0].system[0].text.contains("<available_skills>"));
     }
 
     #[tokio::test]

@@ -1319,6 +1319,22 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_parent_first_multiroot",
         sql: include_str!("migrations/project_parent_first_multiroot.sql"),
     },
+    Migration {
+        version: 237,
+        name: "mcp_oauth_consent_evidence_v1",
+        sql: r"ALTER TABLE mcp_oauth_tokens ADD COLUMN consent_scope_mode_v1 INTEGER
+                    CHECK (consent_scope_mode_v1 IS NULL OR consent_scope_mode_v1 IN (0, 1, 2));
+                ALTER TABLE mcp_oauth_tokens ADD COLUMN consent_scope_text_v1 TEXT
+                    CHECK (CASE WHEN consent_scope_mode_v1 = 2 THEN consent_scope_text_v1 IS NOT NULL
+                           AND typeof(consent_scope_text_v1) = 'text'
+                           AND length(CAST(consent_scope_text_v1 AS BLOB)) BETWEEN 1 AND 16384
+                           ELSE consent_scope_text_v1 IS NULL END);
+                ALTER TABLE mcp_oauth_tokens ADD COLUMN consent_source_v1 INTEGER
+                    CHECK (CASE WHEN consent_scope_mode_v1 IS NULL THEN consent_source_v1 IS NULL
+                           ELSE typeof(consent_source_v1) = 'integer' AND consent_source_v1 BETWEEN 0 AND 18 END);
+                ALTER TABLE mcp_oauth_tokens ADD COLUMN issued_scope_evidence_v1 INTEGER NOT NULL DEFAULT 0
+                    CHECK (issued_scope_evidence_v1 IN (0, 1, 2, 3));",
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17908,6 +17924,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (237, "mcp_oauth_consent_evidence_v1"),
         (236, "project_parent_first_multiroot"),
         (235, "private_project_followup_turns"),
         (234, "project_capture_expected_root_count"),
@@ -24115,6 +24132,8 @@ pub(crate) mod tests {
             .unwrap();
         let tokens = [
             McpOAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 refresh_target: None,
                 server_name: "legacy-shared".into(),
                 resource_uri: "https://mcp.example/shared?tenant=demo".into(),
@@ -24126,6 +24145,8 @@ pub(crate) mod tests {
                 gmail_desktop_binding: None,
             },
             McpOAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 refresh_target: None,
                 server_name: "legacy-loopback".into(),
                 resource_uri: "https://mcp.example/bound".into(),

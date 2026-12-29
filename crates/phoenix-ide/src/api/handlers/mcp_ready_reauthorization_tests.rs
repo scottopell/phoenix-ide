@@ -11,6 +11,9 @@ use axum::{
     Form, Json, Router,
 };
 use phoenix_core::domain::instance_identity::OwnerPassword;
+use phoenix_core::domain::mcp_consent::{
+    ConsentRequestV1, ConsentSource, EffectiveScopeV1, IssuedScopeEvidence,
+};
 use phoenix_db::{
     Database, McpBrokerGrantState, McpOAuthGrantId, McpOAuthRefreshTarget, McpOAuthTokenRow,
     McpOAuthTokenWrite,
@@ -29,6 +32,15 @@ use std::{
     time::Duration,
 };
 use tower::ServiceExt;
+
+const CUTOVER_INTERRUPTED: &str = "ready-reauthorization-cutover-interrupted";
+
+fn write_phase_marker(marker: &str) {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "\n{marker}").unwrap();
+    stdout.flush().unwrap();
+}
 
 const SLOT: &str = "ready-reauthorization-fixture";
 const START: &str = "/api/mcp/servers/ready-reauthorization-fixture/reauthorize";
@@ -650,6 +662,8 @@ async fn journey(home: &Path, interrupt: bool) {
         .unwrap();
     let legacy = db
         .replace_mcp_oauth_token(&McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: SLOT.into(),
             refresh_target: None,
             loopback_registration_id: None,
@@ -841,7 +855,7 @@ async fn journey(home: &Path, interrupt: bool) {
             2,
             "one completed and one interrupted operation, with no replay before process stops"
         );
-        println!("ready-reauthorization-cutover-interrupted");
+        write_phase_marker(CUTOVER_INTERRUPTED);
         std::process::exit(0);
     }
 
@@ -1139,6 +1153,8 @@ async fn expired_legacy_journey(home: &Path) {
     .await
     .unwrap();
     let mut legacy = McpOAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         server_name: SLOT.into(),
         resource_uri: provider.endpoint.clone(),
         scopes: provider.scope.clone(),
@@ -1343,6 +1359,19 @@ async fn verify_restart(home: &Path) {
     let db_path = home.join("fixture.db");
     let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
     let saved = saved_grant(&db).await;
+    let evidence = db
+        .mcp_oauth_consent_evidence(SLOT, saved.grant_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        evidence.request,
+        Some(ConsentRequestV1 {
+            source: ConsentSource::SavedGrant,
+            scope: EffectiveScopeV1::Explicit(provider.scope.clone()),
+        })
+    );
+    assert_eq!(evidence.issued, IssuedScopeEvidence::InheritedRequest);
     assert_eq!(saved.token.scopes, provider.scope);
     assert!(saved.token.refresh_target.is_some());
     let manager = Arc::new(McpClientManager::new());
@@ -1384,11 +1413,7 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
         for (home, phase, marker) in [
             (&home, "normal", COMPLETE),
             (&expired_home, "expired", COMPLETE),
-            (
-                &restart_home,
-                "interrupt",
-                "ready-reauthorization-cutover-interrupted",
-            ),
+            (&restart_home, "interrupt", CUTOVER_INTERRUPTED),
             (&restart_home, "restart", COMPLETE),
         ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1438,5 +1463,5 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
             .await
             .expect("synthetic ready reauthorization journey completed before deadline");
         });
-    println!("\n{COMPLETE}");
+    write_phase_marker(COMPLETE);
 }

@@ -79,6 +79,8 @@ async fn broker_inspection_state() -> AppState {
 
 async fn save_broker_grant(db: &Database, scopes: String) -> McpOAuthGrantId {
     db.replace_mcp_oauth_token(&McpOAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         refresh_target: None,
         server_name: "fixture-slot".into(),
         resource_uri: BROKER_ENDPOINT.into(),
@@ -938,6 +940,8 @@ async fn check_native_oauth_projection(home: &Path) {
     manager.set_oauth_redirect_base(base.clone());
     let legacy_grant = db
         .replace_mcp_oauth_token(&McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: NATIVE_SLOT.into(),
             refresh_target: None,
             loopback_registration_id: None,
