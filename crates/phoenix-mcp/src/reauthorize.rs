@@ -367,6 +367,8 @@ impl McpClientManager {
         }
         let registration = flow.registration.credentials().clone();
         let record = OAuthTokenWrite {
+            consent_request: flow.consent_request,
+            scope_observation: response.scope_observation,
             server_name: name.to_owned(),
             refresh_target: Some(refresh_target),
             resource: flow.resource,
@@ -866,6 +868,7 @@ mod tests {
         manager.oauth.pending.lock().unwrap().insert(
             "fixture".into(),
             super::super::PendingAuthFlow {
+                consent_request: None,
                 ready_reauthorization: Some(ReadyReauthorization {
                     login_expired: false,
                     binding,
