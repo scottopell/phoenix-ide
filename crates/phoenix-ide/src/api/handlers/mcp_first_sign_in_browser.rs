@@ -662,6 +662,7 @@ gmailDesktopManagement = {management}
         assert_eq!(pin_reader(GMAIL_SLOT).as_ref(), Some(startup));
 
         let manager = Arc::new(McpClientManager::new());
+        manager.set_oauth_redirect_base(base.clone());
         manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
             db.clone(),
         )));
