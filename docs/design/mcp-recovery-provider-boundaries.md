@@ -35,7 +35,19 @@ clientId = "existing-registered-client-id"
 
 Use the exact client-facing metadata URLs and the **existing** OAuth client ID
 for this slot. The client ID in this table is a pin, not a request to register or
-change clients. Do not add secrets or configure scope strings to use this option.
+change clients. Leave `oauth.clientId` unset for a dynamically registered client.
+Settings does not show the saved client ID. For a URL-only slot using the shared
+callback, an administrator can read only the nonsecret ID using Phoenix's local
+read-only `query_database` on the instance that holds the registration:
+
+```sql
+SELECT client_id FROM mcp_oauth_registrations
+WHERE auth_server = 'https://auth.example.com';
+```
+
+The database key omits trailing slashes from the issuer; use the exact advertised
+issuer in the TOML. Keep the existing callback and registration. If there is no
+matching row, do not guess the ID or register a different client to use this option.
 After reloading MCP connections, use **Sign in again**. If a pin does not match,
 Phoenix will not offer a replacement link. The proxy must explicitly report its
 issued scopes. Google's `email` and `profile` pairs are the only equivalent

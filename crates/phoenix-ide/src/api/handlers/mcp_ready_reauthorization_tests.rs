@@ -1808,15 +1808,16 @@ async fn bound_identity_scope_journey(home: &Path) {
         db.clone(),
     )));
     manager.set_oauth_redirect_base(base.clone());
-    db.upsert_mcp_oauth_registration(&phoenix_db::McpOAuthRegistrationRow {
+    let registration = phoenix_db::McpOAuthRegistrationRow {
         auth_server: provider.issuer.clone(),
         client_id: CLIENT.into(),
         client_secret: None,
         token_endpoint_auth_method: "none".into(),
-        redirect_uri: None,
-    })
-    .await
-    .unwrap();
+        redirect_uri: Some(format!("{base}/api/mcp/oauth/callback")),
+    };
+    db.upsert_mcp_oauth_registration(&registration)
+        .await
+        .unwrap();
     let legacy = McpOAuthTokenWrite {
         consent_request: None,
         scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Reported,
@@ -1890,6 +1891,16 @@ async fn bound_identity_scope_journey(home: &Path) {
     *provider.advertised_resource.lock().unwrap() = Some(format!("{base}/other-resource"));
     refused().await;
     *provider.advertised_resource.lock().unwrap() = None;
+    db.upsert_mcp_oauth_registration(&phoenix_db::McpOAuthRegistrationRow {
+        redirect_uri: Some(format!("{base}/different-callback")),
+        ..registration.clone()
+    })
+    .await
+    .unwrap();
+    refused().await;
+    db.upsert_mcp_oauth_registration(&registration)
+        .await
+        .unwrap();
     assert_eq!(provider.exchanges.load(Ordering::Relaxed), 0);
 
     let browser = reqwest::Client::builder()
@@ -1948,6 +1959,15 @@ async fn bound_identity_scope_journey(home: &Path) {
     let replacement = saved_grant(&db).await;
     assert_ne!(replacement.grant_id, grant);
     assert_eq!(replacement.token.scopes, issued);
+    let retained = db
+        .get_mcp_oauth_registration(&provider.issuer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.client_id, registration.client_id);
+    assert_eq!(retained.redirect_uri, registration.redirect_uri);
+    let replacement_target = replacement.token.refresh_target.unwrap();
+    assert_eq!(replacement_target.client_id, registration.client_id);
     assert_eq!(provider.exchanges.load(Ordering::Relaxed), 5);
     assert!(manager
         .bind_native_oauth(SLOT, &provider.endpoint, grant)
