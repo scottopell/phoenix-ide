@@ -178,7 +178,7 @@ demand.
 ### REQ-SK-008: Bound Skills to Their Runtime Audience
 
 WHEN a skill has no audience metadata
-THE SYSTEM SHALL make it available only to ordinary conversation discovery and invocation
+THE SYSTEM SHALL make it available to ordinary conversation discovery and invocation (and, for home-directory user-level skills only, to the Global Coordinator as subordinate workflow guidance below)
 
 WHEN a Phoenix built-in skill declares the `global-coordinator` audience
 THE SYSTEM SHALL include it only in the Global Coordinator catalog
@@ -198,7 +198,9 @@ THE SYSTEM SHALL NOT allow a filesystem skill to grant itself Global Coordinator
 
 Operator-installed external Coordinator skills are governed by [`../coordinator-extensions/requirements.md`](../coordinator-extensions/requirements.md); they never join the authenticated catalog.
 
-WHEN no eligible Global Coordinator built-in is discoverable
+The Global Coordinator (Ember) MAY additionally discover and invoke user-level skills installed under the user's home directory (`~/.claude/skills` and `~/.agents/skills`) as subordinate workflow guidance. User-level skills SHALL NOT join the authenticated built-in catalog, SHALL NOT shadow Global Coordinator built-in skill names, SHALL NOT return trusted built-in skill envelopes, and SHALL NOT be exposed to Named Coordinators.
+
+WHEN no eligible Global Coordinator built-in or user-level skill is discoverable
 THE SYSTEM SHALL omit the Coordinator skill catalog and SHALL NOT refer to a missing skill
 
 

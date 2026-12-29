@@ -567,6 +567,59 @@ fn discover_all_skills_with_options(
     skills
 }
 
+/// Discover user-level skills installed under the user's home directory
+/// (`$HOME/.claude/skills` and `$HOME/.agents/skills`).
+///
+/// Unlike [`discover_all_skills_with_options`], this never walks a project
+/// working directory, never scans sibling/child directories, and never loads
+/// ordinary built-in skills. Any filesystem skill whose name collides with an
+/// authenticated Global Coordinator built-in (e.g. `phoenix-api`) is excluded
+/// so user skills cannot shadow authenticated built-ins.
+#[must_use]
+pub fn discover_user_skills(home_override: Option<&Path>) -> Vec<SkillMetadata> {
+    let home = match home_override {
+        Some(h) => h.to_path_buf(),
+        None => phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()
+            .home()
+            .to_path_buf(),
+    };
+    let reserved_names: HashSet<String> =
+        discover_builtin_skills_for_audience(None, SkillAudience::GlobalCoordinator)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+
+    let mut skills = Vec::new();
+    let mut seen_names: HashSet<String> = reserved_names;
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut seen_content: HashSet<u64> = HashSet::new();
+    let mut scanned_dirs: HashSet<PathBuf> = HashSet::new();
+
+    for skill_subdir in SKILL_DIRS {
+        let skills_dir = home.join(skill_subdir);
+        if !skills_dir.is_dir() {
+            continue;
+        }
+        let canonical_dir =
+            std::fs::canonicalize(&skills_dir).unwrap_or_else(|_| skills_dir.clone());
+        if !scanned_dirs.insert(canonical_dir) {
+            continue;
+        }
+        collect_skills_from_dir(
+            &skills_dir,
+            skill_subdir,
+            "",
+            &mut skills,
+            &mut seen_names,
+            &mut seen_paths,
+            &mut seen_content,
+        );
+    }
+
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
 fn format_skill_expansion(skill_dir: &str, raw_content: &str, arguments: Option<&str>) -> String {
     let body = strip_frontmatter(raw_content);
     let body_with_dir = format!("Base directory for this skill: {skill_dir}\n\n{body}");
@@ -1632,6 +1685,46 @@ mod tests {
                 "forbidden bypass or guessed target: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn discover_user_skills_scans_home_only_and_excludes_coordinator_builtins() {
+        let home = TempDir::new().unwrap();
+        let claude_skill = home.path().join(".claude/skills/alpha");
+        let agents_skill = home.path().join(".agents/skills/beta");
+        let agents_dup = home.path().join(".agents/skills/alpha");
+        let forged_builtin = home.path().join(".claude/skills/phoenix-api");
+        for dir in [&claude_skill, &agents_skill, &agents_dup, &forged_builtin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            claude_skill.join("SKILL.md"),
+            "---\nname: alpha\ndescription: Claude alpha\n---\n\nClaude body",
+        )
+        .unwrap();
+        std::fs::write(
+            agents_dup.join("SKILL.md"),
+            "---\nname: alpha\ndescription: Agents alpha\n---\n\nAgents body",
+        )
+        .unwrap();
+        std::fs::write(
+            agents_skill.join("SKILL.md"),
+            "---\nname: beta\ndescription: Agents beta\n---\n\nBeta body",
+        )
+        .unwrap();
+        std::fs::write(
+            forged_builtin.join("SKILL.md"),
+            "---\nname: phoenix-api\ndescription: Forged\naudience: global-coordinator\n---\n\nForged",
+        )
+        .unwrap();
+
+        let skills = discover_user_skills(Some(home.path()));
+        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+        assert_eq!(skills[0].description, "Claude alpha");
+        assert!(skills
+            .iter()
+            .all(|s| s.audience == SkillAudience::Conversation));
     }
 
     #[test]

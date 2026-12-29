@@ -5642,6 +5642,10 @@ async fn coordinator_system_prompt_for_inspection(
     state
         .runtime
         .append_coordinator_extension_prompt(&conversation.product_conversation_id, &mut prompt);
+    if catalog.is_some() {
+        crate::coordinator_home::UserSkillsSnapshot::capture(state.runtime.runtime_home())
+            .append_to(&mut prompt);
+    }
     crate::coordinator_home::append_context(
         &mut prompt,
         state
@@ -5689,6 +5693,8 @@ mod coordinator_authority_inspection_tests {
                 catalog.as_ref(),
                 &authority,
             );
+            crate::coordinator_home::UserSkillsSnapshot::capture(state.runtime.runtime_home())
+                .append_to(&mut expected);
             crate::coordinator_home::append_context(
                 &mut expected,
                 state
@@ -10062,9 +10068,19 @@ async fn list_conversation_skills(
     let conversation = state.runtime.db().get_conversation(&id).await?;
 
     if conversation.runtime_role == crate::work_scope::RuntimeRole::Coordinator {
-        return Err(AppError::BadRequest(
-            "Coordinator has no filesystem environment".to_string(),
-        ));
+        if named_coordinator_name(&state, &conversation)
+            .await?
+            .is_some()
+        {
+            return Err(AppError::BadRequest(
+                "Named Coordinator has no skills".to_string(),
+            ));
+        }
+        return Ok(Json(SkillsResponse {
+            skills: skill_entries_from_metadata(crate::skills::discover_user_skills(Some(
+                state.runtime.runtime_home(),
+            ))),
+        }));
     }
 
     let cwd = std::path::PathBuf::from(&conversation.cwd);
@@ -10097,7 +10113,11 @@ async fn list_project_skills(
 /// frontend. Shared by the
 /// conversation-scoped and directory-scoped handlers.
 fn skill_entries_from_dir(dir: &std::path::Path) -> Vec<SkillEntry> {
-    crate::system_prompt::discover_skills(dir)
+    skill_entries_from_metadata(crate::system_prompt::discover_skills(dir))
+}
+
+fn skill_entries_from_metadata(skills: Vec<crate::skills::SkillMetadata>) -> Vec<SkillEntry> {
+    skills
         .into_iter()
         .map(|s| {
             let (source, path) = match &s.source {

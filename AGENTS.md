@@ -588,3 +588,7 @@ Status indicators go **inline** with the value they describe.
 Before adding UI: (1) What info does this communicate? (2) Is it already shown elsewhere? (3) Does the user need it?
 
 If #2=yes or #3=no, don't add it.
+
+## Apple PR opt-ins
+
+For a specific pre-merge Mac check, request `ci:bash`, `ci:launchd`, `ci:app`, or `ci:helper` rather than all four (`ci:macos`). `ci:ios` requests both simulator suites. See [Apple checks](docs/apple-ci.md). Advice alone is not qualification.

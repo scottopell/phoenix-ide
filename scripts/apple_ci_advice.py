@@ -14,15 +14,14 @@ from pathlib import Path
 MARKER = "<!-- phoenix-apple-ci-advice -->"
 BOT_ID = 41898282  # github-actions[bot] on github.com
 RECOMMENDATIONS = {
-    "ci:macos": {
-        "macos-app": "macOS app",
-        "native-launchd": "native launchd",
-        "bash-launch": "Bash launch",
-        "helper": "Mac helper qualification",
-    },
-    "ci:ios": {"ios": "iOS simulator"},
+    "ci:app": ("macos-app", "macOS app"),
+    "ci:launchd": ("native-launchd", "native launchd"),
+    "ci:bash": ("bash-launch", "Bash launch"),
+    "ci:helper": ("helper", "Mac helper qualification"),
+    "ci:ios": ("ios", "iOS simulator"),
 }
-SUITES = frozenset(suite for descriptions in RECOMMENDATIONS.values() for suite in descriptions)
+SUITES = frozenset(suite for suite, _ in RECOMMENDATIONS.values())
+MANAGED_LABELS = frozenset(RECOMMENDATIONS) | {"ci:macos"}
 RETRIES = 3
 
 
@@ -89,7 +88,7 @@ class GitHub:
                 raise ValueError
             if not isinstance(labels, list) or not all(isinstance(label["name"], str) for label in labels):
                 raise ValueError
-            managed = frozenset(RECOMMENDATIONS).intersection(label["name"] for label in labels)
+            managed = MANAGED_LABELS.intersection(label["name"] for label in labels)
             return Snapshot(base, head, state == "open", managed)
         except (KeyError, TypeError, ValueError) as error:
             raise AdviceError("Invalid current pull request state from GitHub") from error
@@ -151,8 +150,10 @@ def git_merge_base(cwd, remote, number, snapshot):
 
 
 def advice_body(snapshot, *, classify, cwd, remote, number):
-    missing_labels = RECOMMENDATIONS.keys() - snapshot.labels
-    if not snapshot.open or not missing_labels:
+    covered = {suite for label, (suite, _) in RECOMMENDATIONS.items() if label in snapshot.labels}
+    if "ci:macos" in snapshot.labels:
+        covered.update(SUITES - {"ios"})
+    if not snapshot.open or SUITES <= covered:
         return None
     try:
         base = git_merge_base(cwd, remote, number, snapshot)
@@ -164,15 +165,13 @@ def advice_body(snapshot, *, classify, cwd, remote, number):
         suites, premerge, complete = frozenset(), SUITES, False
 
     main_coverage, options = [], []
-    for label, descriptions in RECOMMENDATIONS.items():
-        if label not in missing_labels:
-            continue
-        affected = [name for suite, name in descriptions.items() if suite in suites]
-        if complete and affected:
-            main_coverage.extend(affected)
-        if premerge.intersection(descriptions):
-            full_suite = ", ".join(descriptions.values())
-            options.append(f"- `{label}` runs the full suite: {full_suite}.")
+    if complete and suites <= covered:
+        return None
+    for label, (suite, description) in RECOMMENDATIONS.items():
+        if complete and suite in suites:
+            main_coverage.append(description)
+        if suite in premerge and suite not in covered:
+            options.append(f"- `{label}` runs the full suite: {description}.")
     if not main_coverage and not options:
         return None
     body = [MARKER]
@@ -184,7 +183,7 @@ def advice_body(snapshot, *, classify, cwd, remote, number):
         body.append("Apple CI impact could not be determined completely.")
     if options:
         body.extend(["", "**Optional before merge:** Add a label only if you need Apple results on this PR. "
-                     "Neither label is required; main runs the affected checks after merge.", *options])
+                     "No label is required; main runs the affected checks after merge.", *options])
     body.extend(["", f"This advice applies to head `{snapshot.head}` against `main` at `{snapshot.base}`. "
                  "It does not start CI."])
     return "\n".join(body)

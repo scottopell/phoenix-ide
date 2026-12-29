@@ -927,6 +927,12 @@ pub trait ToolExecutor: Send + Sync {
         None
     }
 
+    /// Home directory used to discover user-level skills for Ember; `None`
+    /// disables user-level skills (e.g. Named Coordinators and isolated tests).
+    fn coordinator_user_skills_home(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// The prompt section describing operator-activated Coordinator
     /// extensions; `None` when none are active.
     fn coordinator_extension_prompt(&self) -> Option<String> {
@@ -1927,6 +1933,10 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
         &self,
     ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
         (**self).coordinator_skill_catalog()
+    }
+
+    fn coordinator_user_skills_home(&self) -> Option<std::path::PathBuf> {
+        (**self).coordinator_user_skills_home()
     }
 
     async fn require_current_named_coordinator(&self) -> Result<(), String> {
@@ -4329,6 +4339,11 @@ impl ToolRegistryExecutor {
     }
 
     #[must_use]
+    pub fn with_coordinator_user_skills_home(self, home: std::path::PathBuf) -> Self {
+        self.map_registry(|registry| registry.with_coordinator_user_skills_home(home))
+    }
+
+    #[must_use]
     pub fn with_coordinator_extensions(
         self,
         extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
@@ -4500,6 +4515,17 @@ impl ToolExecutor for ToolRegistryExecutor {
         }
     }
 
+    fn coordinator_user_skills_home(&self) -> Option<std::path::PathBuf> {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(executor) => executor.coordinator_user_skills_home(),
+            #[cfg(all(test, unix))]
+            ToolExecutionPolicy::PrivateProject(_) => None,
+            #[cfg(unix)]
+            ToolExecutionPolicy::ManagedProject(_) => None,
+            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
+        }
+    }
+
     fn coordinator_extension_prompt(&self) -> Option<String> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.coordinator_extension_prompt(),
@@ -4551,6 +4577,7 @@ struct RegistryToolExecutor {
     writing_tools: Option<WritingConversationTools>,
     host_bound_tools: Vec<Arc<dyn crate::tools::Tool>>,
     coordinator_skill_catalog: Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog>,
+    coordinator_user_skills_home: Option<std::path::PathBuf>,
     /// Operator-activated extensions for the Coordinator identity this
     /// executor serves. Distinct from `mcp_manager` so it cannot be confused
     /// with the ordinary conversation connection pool.
@@ -4572,6 +4599,7 @@ impl RegistryToolExecutor {
             writing_tools: None,
             host_bound_tools: Vec::new(),
             coordinator_skill_catalog: None,
+            coordinator_user_skills_home: None,
             coordinator_extensions: None,
         }
     }
@@ -4591,6 +4619,7 @@ impl RegistryToolExecutor {
             writing_tools: None,
             host_bound_tools: Vec::new(),
             coordinator_skill_catalog: None,
+            coordinator_user_skills_home: None,
             coordinator_extensions: None,
         }
     }
@@ -4601,6 +4630,12 @@ impl RegistryToolExecutor {
         catalog: Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog>,
     ) -> Self {
         self.coordinator_skill_catalog = catalog;
+        self
+    }
+
+    #[must_use]
+    fn with_coordinator_user_skills_home(mut self, home: std::path::PathBuf) -> Self {
+        self.coordinator_user_skills_home = Some(home);
         self
     }
 
@@ -4722,6 +4757,10 @@ impl ToolExecutor for RegistryToolExecutor {
         &self,
     ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
         self.coordinator_skill_catalog.clone()
+    }
+
+    fn coordinator_user_skills_home(&self) -> Option<std::path::PathBuf> {
+        self.coordinator_user_skills_home.clone()
     }
 
     fn coordinator_extension_prompt(&self) -> Option<String> {
