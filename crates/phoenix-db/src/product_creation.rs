@@ -2568,7 +2568,7 @@ impl Database {
                  updated_at_unix_micros = ?4
              WHERE request_id = (
                  SELECT request_id FROM product_creation_jobs
-                 WHERE (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?5)
+                 WHERE (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?5)
                    AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                    AND (status = 'accepted'
                     OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?4)
@@ -3413,7 +3413,7 @@ impl Database {
              FROM product_creation_jobs
              WHERE status = 'delivery_pending'
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
-               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?2)
+               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?2)
                AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= ?1)
                AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= ?1)
              ORDER BY delivery_retry_at_unix_micros, updated_at_unix_micros, request_id
@@ -3436,7 +3436,7 @@ impl Database {
                  updated_at_unix_micros = ?4
              WHERE request_id = ?5 AND status = 'delivery_pending'
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
-               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?7)
+               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?7)
                AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= ?4)
                AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= ?4)
                AND delivery_attempt_count = ?6",
@@ -3595,7 +3595,8 @@ impl Database {
                  delivery_retry_at_unix_micros = ?1, updated_at_unix_micros = ?1
              WHERE request_id = ?2 AND status = 'delivery_failed'
                AND objective_origin <> 'federated_conversation'
-               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+                    OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id))
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
                AND EXISTS (
                  SELECT 1 FROM product_conversations product
@@ -3615,7 +3616,8 @@ impl Database {
         let retryable: bool = sqlx::query_scalar(
             "SELECT CASE WHEN j.status = 'delivery_failed'
                AND j.objective_origin <> 'federated_conversation'
-               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id)
+               AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id)
+                    OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id))
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = j.published_conversation_id)
                AND EXISTS (
                SELECT 1 FROM product_conversations product
@@ -3640,7 +3642,7 @@ impl Database {
             "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, workspace, llm_language, status,
                     published_product_id, updated_at_unix_micros, last_error,
                     CASE WHEN j.status = 'delivery_failed' AND j.objective_origin <> 'federated_conversation'
-                    AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id) AND EXISTS (
+                    AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id)) AND EXISTS (
                       SELECT 1 FROM product_conversations product
                       WHERE product.id = j.published_product_id
                         AND product.kind = 'ordinary'
@@ -4991,10 +4993,10 @@ impl Database {
         let deadline: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(deadline) FROM (
                  SELECT accepted_at_unix_micros AS deadline
-                 FROM product_creation_jobs WHERE status = 'accepted' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                 FROM product_creation_jobs WHERE status = 'accepted' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1)
                  UNION ALL SELECT retry_at_unix_micros
-                 FROM product_creation_jobs WHERE status = 'retry_scheduled' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
-                 UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                 FROM product_creation_jobs WHERE status = 'retry_scheduled' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                 UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1)
                    AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                  UNION ALL SELECT CASE
                      WHEN delivery_retry_at_unix_micros IS NULL THEN claim_lease_until_unix_micros
@@ -5003,7 +5005,7 @@ impl Database {
                      ELSE claim_lease_until_unix_micros
                  END FROM product_creation_jobs
                  WHERE status = 'delivery_pending'
-                   AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                   AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1)
                    AND EXISTS (
                        SELECT 1 FROM conversations c
                        WHERE c.id = product_creation_jobs.published_conversation_id
@@ -10560,7 +10562,7 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
-    async fn project_delivery_is_inert_after_expiry_but_ordinary_delivery_progresses() {
+    async fn managed_project_delivery_progresses_but_unbound_project_delivery_is_inert() {
         let db = Database::open_in_memory().await.unwrap();
         let project = staged_delivery(&db, "inert-project").await;
         sqlx::query(
@@ -10570,6 +10572,15 @@ mod product_creation_tests {
         .await
         .unwrap();
         sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('inert-project', 'inert', 'managed')")
+            .execute(db.pool()).await.unwrap();
+        staged_delivery(&db, "unbound-project").await;
+        sqlx::query(
+            "INSERT INTO named_projects (id, name, created_at_us) VALUES ('unbound', 'Unbound', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('unbound-project', 'unbound', 'managed')")
             .execute(db.pool()).await.unwrap();
         let after = project.claim.lease_until + chrono::Duration::seconds(1);
         assert!(db.next_product_creation_deadline().await.unwrap().is_none());
@@ -10583,6 +10594,22 @@ mod product_creation_tests {
             .await
             .unwrap()
             .is_none());
+        sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('inert-project')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db.next_product_creation_deadline().await.unwrap().is_some());
+        let managed = db
+            .claim_next_product_creation_delivery(
+                "worker",
+                "managed-token",
+                after,
+                chrono::Duration::minutes(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(managed.job.request_id, "inert-project");
         let ordinary = staged_delivery(&db, "ordinary-control").await;
         let ordinary_after = ordinary.claim.lease_until + chrono::Duration::seconds(1);
         assert!(db.next_product_creation_deadline().await.unwrap().is_some());
@@ -10597,20 +10624,43 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert_eq!(claim.job.request_id, "ordinary-control");
-        sqlx::query("UPDATE product_creation_jobs SET status = 'delivery_failed', delivery_retry_at_unix_micros = NULL, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL WHERE request_id = 'inert-project'")
+        sqlx::query("UPDATE product_creation_jobs SET status = 'delivery_failed', delivery_retry_at_unix_micros = NULL, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL WHERE request_id IN ('inert-project', 'unbound-project')")
             .execute(db.pool()).await.unwrap();
-        assert!(!db
+        let recovery = db.list_product_creation_recovery_jobs(None).await.unwrap();
+        assert!(
+            recovery
+                .iter()
+                .find(|row| row.request_id == "inert-project")
+                .unwrap()
+                .delivery_retryable
+        );
+        assert!(
+            !recovery
+                .iter()
+                .find(|row| row.request_id == "unbound-project")
+                .unwrap()
+                .delivery_retryable
+        );
+        assert!(db
             .product_creation_delivery_retryable("inert-project")
             .await
             .unwrap());
-        assert!(!db
+        assert!(db
             .retry_failed_product_creation_delivery("inert-project")
+            .await
+            .unwrap());
+        assert!(!db
+            .product_creation_delivery_retryable("unbound-project")
+            .await
+            .unwrap());
+        assert!(!db
+            .retry_failed_product_creation_delivery("unbound-project")
             .await
             .unwrap());
     }
 
     #[tokio::test]
-    async fn project_creation_capture_is_inert_to_single_root_scheduler() {
+    async fn managed_project_jobs_are_eligible_but_unbound_project_jobs_are_not() {
         let db = Database::open_in_memory().await.unwrap();
         db.accept_product_creation("project-request", &intent("/repo/project", "inspect"))
             .await
@@ -10641,16 +10691,49 @@ mod product_creation_tests {
             .unwrap()
             .is_none());
         assert!(db.next_product_creation_deadline().await.unwrap().is_none());
-        db.accept_product_creation("ordinary-request", &intent("/repo/ordinary", "inspect"))
+        db.accept_product_creation("managed-request", &intent("/repo/managed", "inspect"))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('managed-request', 'project', 'managed')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('managed-request')")
+            .execute(db.pool())
             .await
             .unwrap();
         assert!(db.next_product_creation_deadline().await.unwrap().is_some());
-        let ordinary = db
+        let managed = db
             .claim_next_product_creation("worker", "token", now, chrono::Duration::seconds(30))
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(managed.job.request_id, "managed-request");
+        db.accept_product_creation("ordinary-request", &intent("/repo/ordinary", "inspect"))
+            .await
+            .unwrap();
+        let ordinary = db
+            .claim_next_product_creation(
+                "worker",
+                "ordinary-token",
+                now,
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(ordinary.job.request_id, "ordinary-request");
+        assert!(db
+            .claim_product_creation(
+                "project-request",
+                "worker",
+                "unbound-token",
+                now,
+                chrono::Duration::seconds(30)
+            )
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
