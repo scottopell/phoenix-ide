@@ -3,6 +3,7 @@
 
 use super::config::valid_tool_name;
 use super::policy::{EffectiveExtensionPolicy, ExtensionSnapshot};
+use crate::named_coordinators::NamedModelPin;
 use crate::tools::mcp::{McpClientManager, McpConnState};
 use phoenix_core::domain::product_conversation::ProductConversationId;
 use serde_json::Value;
@@ -68,6 +69,10 @@ impl ExtensionRuntime {
 
     pub(crate) fn named_instructions(&self, name: &str) -> Option<Arc<str>> {
         self.named.instructions(name)
+    }
+
+    pub(crate) fn named_model_pin(&self, name: &str) -> Option<&NamedModelPin> {
+        self.named.model_pin(name)
     }
 
     #[must_use]

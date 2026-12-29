@@ -859,6 +859,19 @@ impl SendChatApplicationService {
             {
                 return Err(named_input_rejected());
             }
+            if self
+                .runtime
+                .check_named_model_pin(name, &conversation)
+                .await
+                .is_err()
+            {
+                return Ok(SendChatOutcome::Rejected {
+                    message:
+                        "The configured model route for this Named Coordinator is unavailable."
+                            .into(),
+                    code: "named_model_unavailable",
+                });
+            }
         }
 
         let effective_state = match self

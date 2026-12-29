@@ -93,8 +93,8 @@ pub use rate_limit::{CreditsSnapshot, QuotaDetails, RateLimitWindow};
 // CredentialSource + ResolvedAuth + AuthStyle: public API for downstream consumers
 pub use registry::{
     legacy_model_replacement, resolve_plan_credentials, validate_user_config_file,
-    AccessPlanAuthKind, AccessPlanStatus, AuthStyle, CredentialSource, ExecutionRoute,
-    ListingState, ListingStatus, LlmAuth, LlmConfig, ModelRegistry, PlanCredential,
+    AccessPlanAuthKind, AccessPlanStatus, AuthStyle, CredentialSource, ExactNamedExecutionRoute,
+    ExecutionRoute, ListingState, ListingStatus, LlmAuth, LlmConfig, ModelRegistry, PlanCredential,
     RejectionRecovery, RejectionTerminal, ResolvedAuth, RouteId,
 };
 pub use service::{LlmAttemptDeadline, LlmServiceImpl};

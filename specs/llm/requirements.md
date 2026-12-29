@@ -1006,7 +1006,7 @@ THE SYSTEM SHALL advertise a statically eligible route when its plan has no list
 AND SHALL keep using the last good listing after a later failure
 
 THE SYSTEM SHALL use advertising to decide what the model picker, the model list, the spawn schema, and new selections (create, upgrade, spawn) offer and accept
-AND SHALL NOT use advertising to block execution of an already-pinned route
+AND SHALL NOT use advertising to block execution of an already-pinned route, except the operator-opted-in exact named Coordinator route under [REQ-NCO-005](../named-coordinators/requirements.md#req-nco-005-pin-an-exact-model-and-access-plan)
 
 WHEN the plan's auth is `codex_oauth`
 THE SYSTEM SHALL keep the Codex catalog advisory under REQ-LLM-004h and SHALL NOT filter by it
