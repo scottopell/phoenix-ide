@@ -1112,7 +1112,9 @@ pub(crate) async fn create_direct_project_member(
                     .map_err(|e| e.to_string())?
                     .ok_or("Project delivery is not claimable")?;
                 run_product_creation_until_closed(manager, &claimed, async {
-                    if let Err(error) = deliver_direct_project_objective(manager, &claimed).await {
+                    if let Err(error) =
+                        deliver_direct_project_objective(manager, &claimed, false).await
+                    {
                         return Err(
                             persist_retryable_delivery_failure(manager, &claimed, &error).await?,
                         );
@@ -1126,11 +1128,23 @@ pub(crate) async fn create_direct_project_member(
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) static MANAGED_RETRY_PROBE: std::sync::Mutex<Option<(String, i64)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+enum DirectDeliveryOutcome {
+    Delivered,
+    RetryScheduled,
+}
+
 #[cfg(unix)]
 async fn deliver_direct_project_objective(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
-) -> Result<(), String> {
+    retry_busy: bool,
+) -> Result<DirectDeliveryOutcome, String> {
     let job = &claimed.job;
     let conversation_id = job
         .published_conversation_id
@@ -1144,7 +1158,7 @@ async fn deliver_direct_project_objective(
     if complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
         .await?
     {
-        return Ok(());
+        return Ok(DirectDeliveryOutcome::Delivered);
     }
     let intent = job.intent.live_intent().map_err(str::to_string)?;
     let expanded = expand_product_creation_objective(
@@ -1176,21 +1190,52 @@ async fn deliver_direct_project_objective(
         .verify_project_workspace_for_delivery(&job.request_id, &claimed.claim)
         .await
         .map_err(|e| e.to_string())?;
-    manager
-        .db()
-        .append_product_creation_steering_entry(
-            claimed,
-            &entry,
-            &format!("product-create:{}", job.request_id),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    let injected_busy = retry_busy
+        && intent.objective == "Analyze the managed Project journey."
+        && std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_some()
+        && {
+            let mut probe = MANAGED_RETRY_PROBE.lock().unwrap();
+            if probe.is_none() {
+                *probe = Some((job.request_id.clone(), claimed.claim.generation));
+                true
+            } else {
+                false
+            }
+        };
+    #[cfg(not(test))]
+    let injected_busy = false;
+    let append_result = if injected_busy {
+        Err(crate::db::DbError::ProductCreationDeliveryBeginBusy)
+    } else {
+        manager
+            .db()
+            .append_product_creation_steering_entry(
+                claimed,
+                &entry,
+                &format!("product-create:{}", job.request_id),
+            )
+            .await
+    };
+    match append_result {
+        Ok(_) => {}
+        Err(crate::db::DbError::ProductCreationDeliveryBeginBusy) if retry_busy => {
+            persist_retryable_delivery_failure(
+                manager,
+                claimed,
+                "database busy before objective acceptance",
+            )
+            .await?;
+            return Ok(DirectDeliveryOutcome::RetryScheduled);
+        }
+        Err(error) => return Err(error.to_string()),
+    }
     if !complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
         .await?
     {
         return Err("durable objective acceptance not found".into());
     }
-    Ok(())
+    Ok(DirectDeliveryOutcome::Delivered)
 }
 
 #[cfg(all(test, unix))]
@@ -1313,7 +1358,11 @@ async fn deliver_product_creation_objective(
     #[cfg(unix)]
     if project_kind == ProjectJobKind::Managed {
         return run_product_creation_until_closed(manager, claimed, async {
-            deliver_direct_project_objective(manager, claimed).await?;
+            if deliver_direct_project_objective(manager, claimed, true).await?
+                == DirectDeliveryOutcome::RetryScheduled
+            {
+                return Ok(());
+            }
             let id = claimed
                 .job
                 .published_conversation_id
@@ -1344,7 +1393,7 @@ async fn deliver_product_creation_objective(
     {
         return run_product_creation_until_closed(manager, claimed, async {
             let result = async {
-                deliver_direct_project_objective(manager, claimed).await?;
+                deliver_direct_project_objective(manager, claimed, false).await?;
                 let id = claimed
                     .job
                     .published_conversation_id

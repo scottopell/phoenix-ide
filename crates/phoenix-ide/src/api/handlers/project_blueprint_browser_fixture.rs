@@ -9891,6 +9891,18 @@ async fn managed_project_real_browser_first_response() {
         .unwrap()
         .unwrap();
     let runtime_id = job.published_conversation_id.as_deref().unwrap();
+    let injected = crate::runtime::creation_worker::MANAGED_RETRY_PROBE
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("managed delivery transient fault must run");
+    assert_eq!(injected.0, request_id);
+    assert!(
+        job.claim_generation > injected.1,
+        "retry must adopt a new claim generation"
+    );
+    assert_eq!(job.delivery_attempt_count, 2);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let managed_root = db
         .verify_published_managed_project_workspace(request_id)
         .await
@@ -9937,6 +9949,29 @@ async fn managed_project_real_browser_first_response() {
             .unwrap()
             .is_none(),
         "idle runtime retained an active durable turn"
+    );
+    let fingerprint = db
+        .get_steering_acceptance_fingerprint(runtime_id, request_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        fingerprint,
+        Some(crate::db::SteeringAcceptanceFingerprint::Exact(format!(
+            "product-create:{request_id}"
+        )))
+    );
+    let persisted = serde_json::to_string(&db.get_messages(runtime_id).await.unwrap()).unwrap();
+    assert_eq!(
+        persisted
+            .matches("Analyze the managed Project journey.")
+            .count(),
+        1
+    );
+    assert_eq!(
+        persisted
+            .matches("I've analyzed the situation and here's what I found.")
+            .count(),
+        1
     );
     eprintln!("managed journey: evict and restart runtime");
     state

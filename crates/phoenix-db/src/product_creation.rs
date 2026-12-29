@@ -51,6 +51,16 @@ fn datetime_to_unix_micros(value: DateTime<Utc>) -> i64 {
     value.timestamp_micros()
 }
 
+fn classify_delivery_begin_error(error: sqlx::Error) -> DbError {
+    if matches!(&error, sqlx::Error::Database(database)
+        if database.code().and_then(|code| code.parse::<i32>().ok()).is_some_and(|code| code & 0xff == 5))
+    {
+        DbError::ProductCreationDeliveryBeginBusy
+    } else {
+        DbError::Sqlx(error)
+    }
+}
+
 fn unix_micros_to_datetime(value: i64) -> Result<DateTime<Utc>, sqlx::Error> {
     DateTime::<Utc>::from_timestamp_micros(value).ok_or_else(|| {
         sqlx::Error::Decode(Box::new(std::io::Error::new(
@@ -2919,7 +2929,11 @@ impl Database {
         entry: &phoenix_core::domain::sm_event::SteerEntry,
         request_fingerprint: &str,
     ) -> DbResult<usize> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(classify_delivery_begin_error)?;
         let now = self.product_creation_fence_now();
         let conversation_id: Option<String> = sqlx::query_scalar(
             "SELECT j.published_conversation_id FROM product_creation_jobs j
@@ -8142,6 +8156,44 @@ mod product_creation_tests {
                 .status,
             "delivery_pending"
         );
+    }
+
+    #[tokio::test]
+    async fn delivery_begin_classifies_real_sqlite_busy_but_not_other_errors() {
+        use sqlx::Connection;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.sqlite");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .busy_timeout(std::time::Duration::from_millis(1));
+        let mut writer = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        let mut peer = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let busy = sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut peer)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            classify_delivery_begin_error(busy),
+            DbError::ProductCreationDeliveryBeginBusy
+        ));
+        let invalid = sqlx::query("this is not sql")
+            .execute(&mut peer)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            classify_delivery_begin_error(invalid),
+            DbError::Sqlx(_)
+        ));
+        sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
     }
 
     #[tokio::test]

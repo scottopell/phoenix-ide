@@ -439,6 +439,10 @@ pub enum DbError {
     ReminderRequestConflict,
     #[error("Coordinator WorkScope: {0}")]
     CoordinatorWorkScope(String),
+    #[error(
+        "Product creation delivery could not begin its transaction because the database was busy"
+    )]
+    ProductCreationDeliveryBeginBusy,
     #[error("Database error: {0}")]
     Sqlx(#[from] sqlx::Error),
     #[error("creation custody changed repeatedly during preflight; retry")]
