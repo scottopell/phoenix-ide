@@ -22054,8 +22054,17 @@ mod tests {
             .unwrap());
         assert!(db.get_mcp_oauth_token(slot).await.unwrap().is_none());
 
-        let current = db.replace_mcp_oauth_token(&readonly).await.unwrap();
-        assert_ne!(saved, current);
+        assert_readonly_desktop_grant_is_not_removable(&db, &readonly, legacy).await;
+    }
+
+    async fn assert_readonly_desktop_grant_is_not_removable(
+        db: &Database,
+        readonly: &McpOAuthTokenWrite,
+        legacy: RemovableGmailDesktopGrant,
+    ) {
+        let slot = &readonly.server_name;
+        let current = db.replace_mcp_oauth_token(readonly).await.unwrap();
+        assert_ne!(legacy.grant_id, current);
         assert!(db
             .removable_gmail_desktop_grants()
             .await
