@@ -65,10 +65,15 @@ struct QuestionSettlements: Equatable {
         return (content.arrayValue ?? []).compactMap { $0["text"]?.stringValue }.joined(separator: "\n")
     }
 
-    /// The answer given to `question`, as `render_question_answers` writes it:
-    /// `"<question>" = "<answer>"`, then an optional ` selected preview:` or ` user notes:`.
+    /// The answer given to `question`, as `render_question_answers` writes it.
+    /// Reads both the provenance-labeled format (`Agent question ...: "<question>"`
+    /// followed by selected preset and/or written-answer lines) and the legacy
+    /// `"<question>" = "<answer>"` format for older transcripts.
     /// The answer may span lines, as a typed answer can.
     static func answer(to question: String, in text: String) -> String? {
+        if let provenance = provenanceAnswer(to: question, in: text) {
+            return provenance
+        }
         let prefix = "\"\(question)\" = \""
         var searchFrom = text.startIndex
         while let start = text.range(of: prefix, range: searchFrom..<text.endIndex) {
@@ -76,9 +81,67 @@ struct QuestionSettlements: Equatable {
             // At the start of a line only.
             guard start.lowerBound == text.startIndex || text[text.index(before: start.lowerBound)] == "\n" else { continue }
             let rest = text[start.upperBound...]
-            let ends = ["\" selected preview:", "\" user notes:", "\"\n\""].compactMap { rest.range(of: $0)?.lowerBound }
+            let ends = ["\" selected preview:", "\" user notes:", "\" notes:", "\"\n\""].compactMap { rest.range(of: $0)?.lowerBound }
             if let end = ends.min() { return String(rest[..<end]) }
             if rest.hasSuffix("\"") { return String(rest.dropLast()) }
+        }
+        return nil
+    }
+
+    private static func provenanceAnswer(to question: String, in text: String) -> String? {
+        let needle = ": \"\(question)\"\n"
+        var searchFrom = text.startIndex
+        while let match = text.range(of: needle, range: searchFrom..<text.endIndex) {
+            defer { searchFrom = match.upperBound }
+            let lineStart = text[..<match.lowerBound].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+            let headerPrefix = text[lineStart..<match.lowerBound]
+            let isQuestionLine = headerPrefix == "Agent question"
+                || (headerPrefix.hasPrefix("Agent question (") && headerPrefix.hasSuffix(")"))
+            guard isQuestionLine else { continue }
+
+            var rest = text[match.upperBound...]
+            var parts: [String] = []
+
+            let presetPrefixes = [
+                "User selected preset: ",
+                "User selected presets: ",
+                "Coordinator selected preset: ",
+                "Coordinator selected presets: ",
+            ]
+            if let prefix = presetPrefixes.first(where: { rest.hasPrefix($0) }) {
+                let afterPrefix = rest.dropFirst(prefix.count)
+                let lineEnd = afterPrefix.firstIndex(of: "\n") ?? afterPrefix.endIndex
+                let quotedLine = afterPrefix[..<lineEnd]
+                if quotedLine.hasPrefix("\"") && quotedLine.hasSuffix("\"") && quotedLine.count >= 2 {
+                    let inner = quotedLine.dropFirst().dropLast()
+                    parts.append(contentsOf: inner.components(separatedBy: "\", \""))
+                }
+                rest = lineEnd < afterPrefix.endIndex ? afterPrefix[afterPrefix.index(after: lineEnd)...] : ""
+            }
+
+            let customPrefixes = [
+                "User-written answer: \"",
+                "Coordinator-written answer: \"",
+            ]
+            if let prefix = customPrefixes.first(where: { rest.hasPrefix($0) }) {
+                let afterPrefix = rest.dropFirst(prefix.count)
+                let ends = [
+                    "\"\nAgent-authored option preview:",
+                    "\"\nUser-written note: ",
+                    "\"\nCoordinator-written note: ",
+                    "\"\n\nAgent question",
+                    "\"\n\nNote: ",
+                ].compactMap { afterPrefix.range(of: $0)?.lowerBound }
+                if let end = ends.min() {
+                    parts.append(String(afterPrefix[..<end]))
+                } else if afterPrefix.hasSuffix("\"") {
+                    parts.append(String(afterPrefix.dropLast()))
+                }
+            }
+
+            if !parts.isEmpty {
+                return parts.joined(separator: ", ")
+            }
         }
         return nil
     }

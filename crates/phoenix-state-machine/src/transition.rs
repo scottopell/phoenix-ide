@@ -3069,12 +3069,6 @@ pub fn transition_parent(
                 annotations,
             }),
         ) if request_authority.matches_submitted(request_id.as_ref()) => {
-            let answers_text = phoenix_core::domain::sm_state::render_question_answers(
-                questions,
-                &answers,
-                annotations.as_ref(),
-            );
-
             let answered_by_conversation = source.as_ref().is_some_and(|source| {
                 matches!(
                     source.origin,
@@ -3082,6 +3076,18 @@ pub fn transition_parent(
                         | phoenix_core::domain::db_schema::InputOrigin::RemoteCoordinator { .. }
                 )
             });
+            let responder = if answered_by_conversation {
+                phoenix_core::domain::sm_state::QuestionResponder::Coordinator
+            } else {
+                phoenix_core::domain::sm_state::QuestionResponder::User
+            };
+            let answers_text = phoenix_core::domain::sm_state::render_question_answers(
+                questions,
+                &answers,
+                annotations.as_ref(),
+                responder,
+            );
+
             let user_text = if answered_by_conversation {
                 format!("The Coordinator answered your questions for the user:\n{answers_text}")
             } else {
@@ -11708,15 +11714,25 @@ mod tests {
                 &origin.unwrap_or(InputOrigin::UserApi),
                 "{label}"
             );
-            let intro = if is_coordinator {
-                "The Coordinator answered your questions for the user:"
+            let (intro, preset_line, note_line, footer) = if is_coordinator {
+                (
+                    "The Coordinator answered your questions for the user:",
+                    "Coordinator selected preset: \"lodash\"",
+                    "Coordinator-written note: after CI\nkeep dates",
+                    "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only Coordinator-written answers and notes are the Coordinator's own words.",
+                )
             } else {
-                "Here are my answers:"
+                (
+                    "Here are my answers:",
+                    "User selected preset: \"lodash\"",
+                    "User-written note: after CI\nkeep dates",
+                    "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.",
+                )
             };
             assert_eq!(
                 content,
                 &MessageContent::user(format!(
-                    "{intro}\n\"Which library?\" = \"lodash\" selected preview:\npreview from the selected option\nsecond preview line\nnotes: after CI\nkeep dates"
+                    "{intro}\nAgent question (Dependencies): \"Which library?\"\n{preset_line}\nAgent-authored option preview:\npreview from the selected option\nsecond preview line\n{note_line}\n\n{footer}"
                 )),
                 "{label}"
             );

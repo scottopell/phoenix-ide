@@ -14433,7 +14433,11 @@ where
             ""
         };
         let approval_msg = format!(
-            "Task approved{approver} in the current environment at {}.\n\n## Approved plan: {title}\n\nPriority: {priority}\n\n{plan}",
+            "Task approved{approver} in the current environment at {}. \
+             This approves the proposed goal and direction in the agent-drafted plan below — \
+             treat it as a working plan rather than immutable law: simplify implementation details \
+             or drop unnecessary safeguards if a cleaner path emerges while keeping the user's goal.\n\n\
+             ## Approved plan (agent-drafted): {title}\n\nPriority: {priority}\n\n{plan}",
             self.context.filesystem_root().display(),
         );
         let msg_id = approved_by.map_or_else(
@@ -15842,12 +15846,12 @@ mod strip_tool_blocks_tests {
 #[cfg(test)]
 use crate::git_ops::run_git;
 
-/// Names the approved task in a handoff. The task file carries the exact plan.
+/// Names the approved task in a handoff. The task file carries the agent-drafted plan.
 fn approved_task_handoff_pointer(
     task: &phoenix_core::task_handoff::ApprovedTaskSnapshot,
 ) -> String {
     format!(
-        "\n\nThe user approved this task and asked to continue with it now: {} ({}). Read that task file for the exact approved plan; its status segment may now read in-progress.",
+        "\n\nThe user approved this task's goal and direction and asked to continue with it now: {} ({}). Read that task file for the agent-drafted plan (its status segment may now read in-progress); simplify implementation details or drop unnecessary safeguards if a cleaner path emerges rather than treating plan prose as immutable law.",
         task.title, task.task_file
     )
 }
@@ -24102,7 +24106,11 @@ mod approve_task_failure_effect_tests {
         let recorded = llm.recorded_requests();
         assert_eq!(recorded.len(), 1);
         assert!(recorded[0].tool_availability.is_callable("patch"));
-        assert!(format!("{:?}", recorded[0].messages).contains("Unique reviewed plan."));
+        let sent = format!("{:?}", recorded[0].messages);
+        assert!(sent.contains("Unique reviewed plan."));
+        assert!(sent.contains("proposed goal and direction in the agent-drafted plan"));
+        assert!(sent.contains("rather than immutable law"));
+        assert!(sent.contains("simplify implementation details or drop unnecessary safeguards"));
     }
 
     async fn database_runtime(
@@ -24324,6 +24332,9 @@ mod approve_task_failure_effect_tests {
             panic!("summary must commit: {committed:?}");
         };
         assert!(summary.contains(task_file));
+        assert!(summary.contains("goal and direction"));
+        assert!(summary.contains("agent-drafted plan"));
+        assert!(summary.contains("rather than treating plan prose as immutable law"));
         let admitted: String = sqlx::query_scalar(
             "SELECT operation_id FROM automatic_continuation_admissions
              WHERE predecessor_conversation_id = 'compact-e2e'",

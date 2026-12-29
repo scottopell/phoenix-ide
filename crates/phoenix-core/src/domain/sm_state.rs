@@ -253,45 +253,149 @@ pub struct QuestionAnnotation {
     pub notes: Option<String>,
 }
 
+/// Who answered a structured question, so rendered answers attribute preset
+/// selections, written custom answers, and notes to the right responder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionResponder {
+    User,
+    Coordinator,
+}
+
+const PRESET_PROVENANCE_NOTE_USER: &str = "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.";
+const PRESET_PROVENANCE_NOTE_COORDINATOR: &str = "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only Coordinator-written answers and notes are the Coordinator's own words.";
+
+/// Split a multi-select answer string into matched preset option labels and any
+/// remaining custom text. Matches the UI/iOS encoding: chosen option labels
+/// joined by `", "`, optionally followed by `", <custom text>"`. At each step,
+/// takes the longest unused option label that fits whole so labels containing
+/// commas stay intact.
+fn split_multi_select_answer<'a>(
+    options: &'a [QuestionOption],
+    answer: &'a str,
+) -> (Vec<&'a str>, Option<&'a str>) {
+    let mut rest = answer;
+    let mut selected_presets: Vec<&'a str> = Vec::new();
+    while !rest.is_empty() {
+        let next = options
+            .iter()
+            .map(|option| option.label.as_str())
+            .filter(|label| {
+                !selected_presets.contains(label)
+                    && (rest == *label
+                        || rest
+                            .strip_prefix(label)
+                            .is_some_and(|tail| tail.starts_with(", ")))
+            })
+            .max_by_key(|label| label.len());
+        let Some(label) = next else {
+            break;
+        };
+        selected_presets.push(label);
+        rest = rest
+            .strip_prefix(label)
+            .and_then(|tail| tail.strip_prefix(", "))
+            .unwrap_or("");
+    }
+    let custom = (!rest.is_empty()).then_some(rest);
+    (selected_presets, custom)
+}
+
 /// Render answers to structured questions as the agent reads them, in question
-/// order: `"question" = "answer"`, then any selected preview and notes.
-/// Questions without an answer are left out.
+/// order, separating agent-authored question/preset/preview text from
+/// responder-written custom answers and notes. Questions without an answer are
+/// left out.
 #[must_use]
 pub fn render_question_answers<S: std::hash::BuildHasher>(
     questions: &[UserQuestion],
     answers: &std::collections::HashMap<String, String, S>,
     annotations: Option<&std::collections::HashMap<String, QuestionAnnotation, S>>,
+    responder: QuestionResponder,
 ) -> String {
-    questions
+    let (single_preset_prefix, multi_preset_prefix, custom_prefix, note_prefix, provenance_note) =
+        match responder {
+            QuestionResponder::User => (
+                "User selected preset: ",
+                "User selected presets: ",
+                "User-written answer: ",
+                "User-written note: ",
+                PRESET_PROVENANCE_NOTE_USER,
+            ),
+            QuestionResponder::Coordinator => (
+                "Coordinator selected preset: ",
+                "Coordinator selected presets: ",
+                "Coordinator-written answer: ",
+                "Coordinator-written note: ",
+                PRESET_PROVENANCE_NOTE_COORDINATOR,
+            ),
+        };
+
+    let mut any_preset_selected = false;
+    let mut rendered_blocks: Vec<String> = questions
         .iter()
         .filter_map(|question| {
             let answer = answers.get(&question.question)?;
-            let mut parts = vec![format!("\"{}\" = \"{}\"", question.question, answer)];
-            let selected_preview = question
+            let header = question.header.trim();
+            let question_line = if header.is_empty() {
+                format!("Agent question: \"{}\"", question.question)
+            } else {
+                format!("Agent question ({header}): \"{}\"", question.question)
+            };
+
+            let mut lines = vec![question_line];
+
+            let exact_option = question
                 .options
                 .iter()
-                .find(|option| option.label == *answer)
-                .and_then(|option| option.preview.as_deref());
-            if let Some(preview) = selected_preview {
-                parts.push(format!("selected preview:\n{preview}"));
+                .find(|option| option.label == *answer);
+            let (selected_presets, custom_answer, selected_preview) =
+                if let Some(option) = exact_option {
+                    (vec![option.label.as_str()], None, option.preview.as_deref())
+                } else if question.multi_select {
+                    let (presets, custom) = split_multi_select_answer(&question.options, answer);
+                    (presets, custom, None)
+                } else {
+                    (Vec::new(), Some(answer.as_str()), None)
+                };
+
+            if !selected_presets.is_empty() {
+                any_preset_selected = true;
+                let quoted = selected_presets
+                    .iter()
+                    .map(|label| format!("\"{label}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let prefix = if selected_presets.len() == 1 {
+                    single_preset_prefix
+                } else {
+                    multi_preset_prefix
+                };
+                lines.push(format!("{prefix}{quoted}"));
             }
-            let mut rendered = parts.join(" ");
+
+            if let Some(custom) = custom_answer {
+                lines.push(format!("{custom_prefix}\"{custom}\""));
+            }
+
+            if let Some(preview) = selected_preview {
+                lines.push(format!("Agent-authored option preview:\n{preview}"));
+            }
+
             if let Some(notes) = annotations
                 .and_then(|annotations| annotations.get(question.question.as_str()))
                 .and_then(|annotation| annotation.notes.as_ref())
             {
-                rendered.push(if selected_preview.is_some() {
-                    '\n'
-                } else {
-                    ' '
-                });
-                rendered.push_str("notes: ");
-                rendered.push_str(notes);
+                lines.push(format!("{note_prefix}{notes}"));
             }
-            Some(rendered)
+
+            Some(lines.join("\n"))
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+
+    if any_preset_selected {
+        rendered_blocks.push(provenance_note.to_string());
+    }
+
+    rendered_blocks.join("\n\n")
 }
 
 /// True when every question has exactly one non-blank answer keyed by its
@@ -883,6 +987,186 @@ mod tests {
             .validate_and_normalize()
             .unwrap_err()
             .contains("duplicates option label"));
+    }
+    #[test]
+    fn render_question_answers_separates_preset_preview_and_user_note_provenance() {
+        let questions = vec![UserQuestion {
+            question: "Which library?".into(),
+            header: "Dependencies".into(),
+            options: vec![
+                QuestionOption {
+                    label: "lodash".into(),
+                    description: None,
+                    preview: Some("import _ from 'lodash';\n_.chunk(items, 2);".into()),
+                },
+                QuestionOption {
+                    label: "date-fns".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }];
+        let answers =
+            std::collections::HashMap::from([("Which library?".to_string(), "lodash".to_string())]);
+        let annotations = std::collections::HashMap::from([(
+            "Which library?".to_string(),
+            QuestionAnnotation {
+                preview: Some("caller-supplied preview must be ignored".into()),
+                notes: Some("only for dates".into()),
+            },
+        )]);
+
+        let rendered = render_question_answers(
+            &questions,
+            &answers,
+            Some(&annotations),
+            QuestionResponder::User,
+        );
+        assert_eq!(
+            rendered,
+            concat!(
+                "Agent question (Dependencies): \"Which library?\"\n",
+                "User selected preset: \"lodash\"\n",
+                "Agent-authored option preview:\n",
+                "import _ from 'lodash';\n_.chunk(items, 2);\n",
+                "User-written note: only for dates\n\n",
+                "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.",
+            )
+        );
+    }
+
+    #[test]
+    fn render_question_answers_marks_custom_answer_as_user_written_without_preset_footer() {
+        let questions = vec![UserQuestion {
+            question: "Which library?".into(),
+            header: "Dependencies".into(),
+            options: vec![
+                QuestionOption {
+                    label: "lodash".into(),
+                    description: None,
+                    preview: Some("ignored".into()),
+                },
+                QuestionOption {
+                    label: "date-fns".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }];
+        let answers = std::collections::HashMap::from([(
+            "Which library?".to_string(),
+            "use native Intl.DateTimeFormat".to_string(),
+        )]);
+        let annotations = std::collections::HashMap::from([(
+            "Which library?".to_string(),
+            QuestionAnnotation {
+                preview: None,
+                notes: Some("avoid new dependencies".into()),
+            },
+        )]);
+
+        let rendered = render_question_answers(
+            &questions,
+            &answers,
+            Some(&annotations),
+            QuestionResponder::User,
+        );
+        assert_eq!(
+            rendered,
+            concat!(
+                "Agent question (Dependencies): \"Which library?\"\n",
+                "User-written answer: \"use native Intl.DateTimeFormat\"\n",
+                "User-written note: avoid new dependencies",
+            )
+        );
+    }
+
+    #[test]
+    fn render_question_answers_splits_multi_select_presets_with_commas_and_custom_text() {
+        let questions = vec![UserQuestion {
+            question: "Which capabilities?".into(),
+            header: "Access".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Read, write".into(),
+                    description: None,
+                    preview: None,
+                },
+                QuestionOption {
+                    label: "Search".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: true,
+        }];
+        let answers = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            "Read, write, Search, plus audit logs".to_string(),
+        )]);
+
+        let rendered = render_question_answers(&questions, &answers, None, QuestionResponder::User);
+        assert_eq!(
+            rendered,
+            concat!(
+                "Agent question (Access): \"Which capabilities?\"\n",
+                "User selected presets: \"Read, write\", \"Search\"\n",
+                "User-written answer: \"plus audit logs\"\n\n",
+                "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.",
+            )
+        );
+
+        let custom_only = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            "audit logs only".to_string(),
+        )]);
+        assert_eq!(
+            render_question_answers(&questions, &custom_only, None, QuestionResponder::User),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"audit logs only\""
+        );
+    }
+
+    #[test]
+    fn render_question_answers_attributes_coordinator_responder_and_handles_empty_header() {
+        let questions = vec![UserQuestion {
+            question: "Which database?".into(),
+            header: String::new(),
+            options: vec![QuestionOption {
+                label: "SQLite".into(),
+                description: None,
+                preview: None,
+            }],
+            multi_select: false,
+        }];
+        let answers = std::collections::HashMap::from([(
+            "Which database?".to_string(),
+            "SQLite".to_string(),
+        )]);
+        let annotations = std::collections::HashMap::from([(
+            "Which database?".to_string(),
+            QuestionAnnotation {
+                preview: None,
+                notes: Some("after CI".into()),
+            },
+        )]);
+
+        let rendered = render_question_answers(
+            &questions,
+            &answers,
+            Some(&annotations),
+            QuestionResponder::Coordinator,
+        );
+        assert_eq!(
+            rendered,
+            concat!(
+                "Agent question: \"Which database?\"\n",
+                "Coordinator selected preset: \"SQLite\"\n",
+                "Coordinator-written note: after CI\n\n",
+                "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only Coordinator-written answers and notes are the Coordinator's own words.",
+            )
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ impl ApprovedTaskSnapshot {
     #[must_use]
     pub fn seed_message(&self) -> String {
         format!(
-            "Task approved. Execute the approved plan below.\n\n# {}\n\nPriority: {}\n\n{}",
+            "Task approved. The proposed goal and direction in the agent-drafted plan below are approved — simplify implementation details or drop unnecessary safeguards if a cleaner path emerges rather than treating plan prose as immutable law.\n\n# {}\n\nPriority: {}\n\n{}",
             self.title, self.priority, self.plan
         )
     }
@@ -52,5 +52,29 @@ impl From<&TaskApprovalHandoffData> for ApprovedTaskSnapshot {
             task_file: value.task_file.clone(),
             artifact_body: value.artifact_body.clone(),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_message_frames_approved_plan_as_agent_drafted_direction_not_immutable_law() {
+        let snapshot = ApprovedTaskSnapshot {
+            task_id: "12345".into(),
+            task_title: "Fix provenance".into(),
+            title: "Fix provenance".into(),
+            priority: Priority::P1,
+            plan: "# Fix provenance\n\nSteps.".into(),
+            task_file: "tasks/12345-p1-in-progress--fix-provenance.md".into(),
+            artifact_body: "# Fix provenance\n\nSteps.".into(),
+        };
+
+        let seed = snapshot.seed_message();
+        assert!(seed.contains("goal and direction"));
+        assert!(seed.contains("agent-drafted plan"));
+        assert!(seed.contains("simplify implementation details or drop unnecessary safeguards"));
+        assert!(seed.contains("rather than treating plan prose as immutable law"));
+        assert!(seed.contains("# Fix provenance\n\nSteps."));
     }
 }
