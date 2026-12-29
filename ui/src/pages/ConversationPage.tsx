@@ -1230,10 +1230,16 @@ function ConversationPageContent({
   // Fetch system prompt once when conversationId is known
   useEffect(() => {
     if (!conversationId) return;
+    let active = true;
     api
       .getSystemPrompt(conversationId)
-      .then((sp) => dispatch({ type: 'set_system_prompt', systemPrompt: sp, expectedConversationId: conversationId }))
-      .catch((err) => console.warn('Failed to load system prompt:', err));
+      .then((sp) => {
+        if (active) dispatch({ type: 'set_system_prompt', systemPrompt: sp, expectedConversationId: conversationId });
+      })
+      .catch((err) => {
+        if (active) console.warn('Failed to load system prompt:', err);
+      });
+    return () => { active = false; };
   }, [conversationId, dispatch]);
 
   // availableModels is populated by the shared useModels() poller above.

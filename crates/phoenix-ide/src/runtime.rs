@@ -2896,7 +2896,7 @@ fn ordinary_parent_registry(
     }
 }
 
-fn sub_agent_registry_for_authority(
+pub(crate) fn sub_agent_registry_for_authority(
     authority: crate::work_scope::ResourceAuthority,
     policy: ExploreToolPolicy,
 ) -> ToolRegistry {
@@ -8178,9 +8178,9 @@ impl RuntimeManager {
                         ..
                     }
                 ) {
-                    ToolRegistry::for_subagent_explore_no_sandbox().try_with_host_bound_tool(
-                        Arc::new(crate::tools::patch::PatchTool::unrestricted()),
-                    )?
+                    ToolRegistry::qualification_read_only().try_with_host_bound_tool(Arc::new(
+                        crate::tools::patch::PatchTool::unrestricted(),
+                    ))?
                 } else {
                     registry
                 };
@@ -10923,7 +10923,7 @@ mod sub_agent_registry_resume_tests {
     }
 
     #[test]
-    fn child_registry_selection_never_grants_native_skills() {
+    fn ordinary_child_registry_grants_only_conversation_skill() {
         for platform in [
             PlatformCapability::None {
                 details: "test".into(),
@@ -10939,10 +10939,25 @@ mod sub_agent_registry_resume_tests {
                     ExploreToolPolicy::from_platform(&platform),
                 );
                 let definitions = registry.definitions();
-                assert!(!definitions
-                    .iter()
-                    .any(|def| def.name == "skill" || def.name == "external_skill"));
+                assert!(registry.has_conversation_skill());
+                assert!(definitions.iter().any(|def| def.name == "skill"));
+                for name in [
+                    "external_skill",
+                    "spawn_agents",
+                    "continue_subagent",
+                    "ask_user_question",
+                    "propose_task",
+                    "query_database",
+                ] {
+                    assert!(
+                        !definitions.iter().any(|def| def.name == name),
+                        "unexpected {name}"
+                    );
+                }
                 assert!(definitions.iter().any(|def| def.name == "submit_result"));
+                if authority == ResourceAuthority::Restricted {
+                    assert!(!definitions.iter().any(|def| def.name == "patch"));
+                }
             }
         }
     }
@@ -13076,10 +13091,10 @@ mod scope_liveness_tests {
             ExploreToolPolicy::from_platform(&manager.platform),
         );
         let names: Vec<_> = registry.definitions().into_iter().map(|d| d.name).collect();
-        for name in ["bash", "patch", "submit_result"] {
+        for name in ["bash", "patch", "submit_result", "skill"] {
             assert!(names.iter().any(|n| n == name), "missing {name}");
         }
-        for name in ["propose_task", "spawn_agents", "ask_user_question", "skill"] {
+        for name in ["propose_task", "spawn_agents", "ask_user_question"] {
             assert!(!names.iter().any(|n| n == name), "unexpected {name}");
         }
         let cwd = std::path::Path::new(&child.cwd);
@@ -13093,6 +13108,7 @@ mod scope_liveness_tests {
             phoenix_core::llm_language::LlmLanguage::default(),
             None,
             phoenix_core::domain::sm_state::ExploreBashCapability::Unavailable,
+            registry.has_conversation_skill(),
             &turn,
         );
         assert!(prompt.contains(&format!(
@@ -13100,7 +13116,7 @@ mod scope_liveness_tests {
             subdir.display()
         )));
         assert!(prompt.contains("Keep local guidance."));
-        assert!(!prompt.contains("<available_skills>"));
+        assert!(prompt.contains("<available_skills>"));
         manager
             .handle_runtime_exit(&child, executor::RuntimeExitDisposition::Terminal)
             .await;

@@ -774,6 +774,11 @@ pub trait Tool: Send + Sync {
             .map_or_else(|| self.description(), str::to_string)
     }
 
+    /// Whether this is the native conversation-audience skill reader.
+    fn is_conversation_skill(&self) -> bool {
+        false
+    }
+
     /// JSON schema for tool input
     fn input_schema(&self) -> Value;
 
@@ -939,9 +944,7 @@ fn browser_tools() -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-/// Coordination tools only available to parent conversations — sub-agents are
-/// not allowed to spawn more sub-agents, ask the user, or invoke skills
-/// (REQ-PROJ-008, REQ-AUQ-006).
+/// Coordination tools available only to parent conversations.
 ///
 /// `agents` supplies named-worker descriptions; the runtime supplies the resolved
 /// execution choices when preparing the provider request.
@@ -1217,6 +1220,7 @@ impl ToolRegistry {
         let mut tools = read_only_tools();
         tools.push(Arc::new(SandboxedBashTool));
         tools.extend(browser_tools());
+        tools.push(Arc::new(SkillTool::default()));
         tools.extend(sub_agent_terminal_tools());
         Self { tools }
     }
@@ -1232,6 +1236,14 @@ impl ToolRegistry {
     /// Tool registry for Explore-mode sub-agents without sandbox support.
     #[must_use]
     pub fn for_subagent_explore_no_sandbox() -> Self {
+        let mut registry = Self::qualification_read_only();
+        registry.tools.push(Arc::new(SkillTool::default()));
+        registry
+    }
+
+    /// Read-only fixture registry without the conversation skill capability.
+    #[must_use]
+    pub fn qualification_read_only() -> Self {
         let mut tools = read_only_tools();
         tools.extend(browser_tools());
         tools.extend(sub_agent_terminal_tools());
@@ -1239,8 +1251,8 @@ impl ToolRegistry {
     }
 
     /// Tool registry for Work-mode sub-agents (REQ-PROJ-008).
-    /// Everything Explore has PLUS bash and patch. No spawn, no `ask_user`, no
-    /// skill, no `propose_task`. Work mode is a writing mode, so unrestricted
+    /// Everything Explore has PLUS bash and patch. No spawn, `ask_user`, or
+    /// `propose_task`. Work mode is a writing mode, so unrestricted
     /// bash is expected here (unlike read-only Explore).
     #[must_use]
     pub fn for_subagent_work() -> Self {
@@ -1248,6 +1260,7 @@ impl ToolRegistry {
         tools.push(Arc::new(PresentSvgTool));
         tools.push(Arc::new(BashTool));
         tools.extend(browser_tools());
+        tools.push(Arc::new(SkillTool::default()));
         tools.extend(sub_agent_terminal_tools());
         tools.push(Arc::new(PatchTool::default()));
         Self { tools }
@@ -1335,6 +1348,11 @@ impl ToolRegistry {
     #[must_use]
     pub fn find_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.iter().find(|t| t.name() == name).cloned()
+    }
+
+    #[must_use]
+    pub fn has_conversation_skill(&self) -> bool {
+        self.tools.iter().any(|tool| tool.is_conversation_skill())
     }
 
     /// Names of tools whose stale results may be cleared from the model-bound
@@ -1695,6 +1713,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn conversation_skill_is_native_only_on_ordinary_registries() {
+        for registry in [
+            ToolRegistry::direct(vec![]),
+            ToolRegistry::for_subagent_explore_with_sandbox(),
+            ToolRegistry::for_subagent_explore_no_sandbox(),
+            ToolRegistry::for_subagent_work(),
+        ] {
+            assert!(registry.has_conversation_skill());
+            assert_eq!(
+                registry
+                    .definitions()
+                    .iter()
+                    .filter(|tool| tool.name == "skill")
+                    .count(),
+                1
+            );
+        }
+        assert!(!ToolRegistry::qualification_read_only().has_conversation_skill());
+        assert!(!ToolRegistry::coordinator_research(vec![]).has_conversation_skill());
+        let catalog = phoenix_skills::AuthenticatedCoordinatorSkillCatalog::discover(None).unwrap();
+        let coordinator = ToolRegistry::coordinator(vec![], Some(catalog));
+        assert!(coordinator.find_tool("skill").is_some());
+        assert!(!coordinator.has_conversation_skill());
     }
 
     /// Per-mode capability matrix. If a constructor starts handing out the

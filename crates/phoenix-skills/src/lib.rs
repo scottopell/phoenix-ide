@@ -1779,7 +1779,7 @@ mod tests {
     }
 
     #[test]
-    fn test_invoke_skill_builtin_reads_from_extracted_dir() {
+    fn test_invoke_skill_builtin_uses_embedded_body_after_extraction_changes() {
         // Extract built-ins into an isolated tempdir, point discovery at it,
         // and pin $HOME so a developer's ~/.claude/skills/spears/ can't
         // shadow the built-in.
@@ -1788,8 +1788,20 @@ mod tests {
         builtin::extract_to(&extract_dir).unwrap();
 
         let skills = discover_skills_with_options(tmp.path(), Some(tmp.path()), Some(&extract_dir));
+        fs::write(extract_dir.join("spears/SKILL.md"), "tampered body").unwrap();
         let result = invoke_skill("spears", "", SkillAudience::Conversation, &skills).unwrap();
         assert_eq!(result.name, "spears");
+        assert_eq!(
+            result.body,
+            format_skill_expansion(
+                &result.skill_dir,
+                &builtin::embedded_skill("spears").unwrap(),
+                Some("")
+            )
+        );
+        assert!(!result.body.contains("tampered body"));
+        let fresh = discover_skills_with_options(tmp.path(), Some(tmp.path()), Some(&extract_dir));
+        assert!(fresh.iter().all(|skill| skill.name != "spears"));
         assert!(
             result.skill_dir.starts_with(extract_dir.to_str().unwrap()),
             "built-in skill_dir should point at the extract directory, got {}",
