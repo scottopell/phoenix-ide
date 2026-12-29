@@ -27,8 +27,12 @@ impl Tool for AskUserQuestionTool {
         "Ask the user clarifying questions when you need input to proceed. \
          Use when there are multiple valid approaches and user preference \
          matters. Provide 1-4 questions with 2-4 options each. Users can \
-         also type custom answers. This must be the only tool call in \
-         the response (do not combine with other tool calls)."
+         also type custom answers. State the decision, cost tradeoff, and \
+         your recommendation plainly; do not bundle unrequested safeguards, \
+         cutoffs, or expiration timers into preset options or previews. If a \
+         safeguard has real cost, present the unconstrained option as a peer \
+         choice. This must be the only tool call in the response (do not \
+         combine with other tool calls)."
             .to_string()
     }
 
@@ -120,5 +124,17 @@ impl Tool for AskUserQuestionTool {
                 qs.len()
             )),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn description_includes_anti_caveat_guidance() {
+        let description = AskUserQuestionTool.description();
+        assert!(description.contains("cost tradeoff"));
+        assert!(description.contains("do not bundle unrequested safeguards"));
+        assert!(description.contains("present the unconstrained option as a peer choice"));
     }
 }

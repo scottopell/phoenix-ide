@@ -86,7 +86,7 @@ struct QuestionCardBody: View {
                 Button(StateCardText.sendAnswers) {
                     if let answers = encodedAnswers {
                         onAnswer(answers, QuestionAnswers.annotations(
-                            questions: questions, selections: selections, notes: notes))
+                            questions: questions, selections: selections, otherTexts: otherTexts, notes: notes))
                         // Selections deliberately kept: on success the state
                         // change unmounts this card; on failure the user's
                         // choices must survive for retry.

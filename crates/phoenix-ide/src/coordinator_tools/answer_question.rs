@@ -253,6 +253,7 @@ impl AnswerConversationQuestion {
                         QuestionAnnotation {
                             preview: None,
                             notes: Some(notes),
+                            ..Default::default()
                         },
                     )
                 })

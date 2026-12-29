@@ -65,10 +65,22 @@ struct QuestionSettlements: Equatable {
         return (content.arrayValue ?? []).compactMap { $0["text"]?.stringValue }.joined(separator: "\n")
     }
 
-    /// The answer given to `question`, as `render_question_answers` writes it:
-    /// `"<question>" = "<answer>"`, then an optional ` selected preview:` or ` user notes:`.
+    private struct ParsedProvenance {
+        var presets: [String]
+        var own: String?
+    }
+
+    /// The answer given to `question`, as `render_question_answers` writes it.
+    /// Reads both the provenance-labeled format (`Agent question ...: "<question>"`
+    /// followed by selected preset and/or written-answer lines) and the legacy
+    /// `"<question>" = "<answer>"` format for older transcripts.
     /// The answer may span lines, as a typed answer can.
     static func answer(to question: String, in text: String) -> String? {
+        if let parsed = parseProvenance(to: question, in: text, knownOptions: nil) {
+            var parts = parsed.presets
+            if let own = parsed.own { parts.append(own) }
+            return parts.joined(separator: ", ")
+        }
         let prefix = "\"\(question)\" = \""
         var searchFrom = text.startIndex
         while let start = text.range(of: prefix, range: searchFrom..<text.endIndex) {
@@ -76,9 +88,123 @@ struct QuestionSettlements: Equatable {
             // At the start of a line only.
             guard start.lowerBound == text.startIndex || text[text.index(before: start.lowerBound)] == "\n" else { continue }
             let rest = text[start.upperBound...]
-            let ends = ["\" selected preview:", "\" user notes:", "\"\n\""].compactMap { rest.range(of: $0)?.lowerBound }
+            let ends = ["\" selected preview:", "\" user notes:", "\" notes:", "\"\n\""].compactMap { rest.range(of: $0)?.lowerBound }
             if let end = ends.min() { return String(rest[..<end]) }
             if rest.hasSuffix("\"") { return String(rest.dropLast()) }
+        }
+        return nil
+    }
+
+    /// Direct choice extraction for provenance-formatted answers, preserving both
+    /// embedded `", "` sequences in option labels and explicit Other-only provenance.
+    static func provenanceChoice(for question: UserQuestion, in text: String) -> (labels: Set<String>, own: String?)? {
+        let optionLabels = question.options.map(\.label)
+        guard let parsed = parseProvenance(to: question.question, in: text, knownOptions: optionLabels) else {
+            return nil
+        }
+        let known = Set(optionLabels)
+        return (Set(parsed.presets.filter(known.contains)), parsed.own)
+    }
+
+    /// Parse `"<l1>", "<l2>", ...` using known option labels when available (longest
+    /// unused label first) so labels containing literal `", "` stay intact.
+    private static func parsePluralPresets(_ quotedLine: Substring, knownOptions: [String]?) -> [String]? {
+        guard quotedLine.hasPrefix("\"") && quotedLine.hasSuffix("\"") && quotedLine.count >= 2 else {
+            return nil
+        }
+        if let knownOptions, !knownOptions.isEmpty {
+            var rest = quotedLine
+            var parsed: [String] = []
+            var used: Set<String> = []
+            while !rest.isEmpty {
+                let fits = knownOptions.filter { label in
+                    guard !used.contains(label) else { return false }
+                    let quoted = "\"\(label)\""
+                    return rest == quoted || rest.hasPrefix(quoted + ", ")
+                }
+                guard let label = fits.max(by: { $0.count < $1.count }) else { break }
+                parsed.append(label)
+                used.insert(label)
+                let quoted = "\"\(label)\""
+                rest = rest == quoted ? "" : rest.dropFirst(quoted.count + 2)
+            }
+            if rest.isEmpty && !parsed.isEmpty {
+                return parsed
+            }
+        }
+        let inner = quotedLine.dropFirst().dropLast()
+        return inner.components(separatedBy: "\", \"")
+    }
+
+    private static func parseProvenance(
+        to question: String,
+        in text: String,
+        knownOptions: [String]?
+    ) -> ParsedProvenance? {
+        let needle = ": \"\(question)\"\n"
+        var searchFrom = text.startIndex
+        while let match = text.range(of: needle, range: searchFrom..<text.endIndex) {
+            defer { searchFrom = match.upperBound }
+            let lineStart = text[..<match.lowerBound].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+            let headerPrefix = text[lineStart..<match.lowerBound]
+            let isQuestionLine = headerPrefix == "Agent question"
+                || (headerPrefix.hasPrefix("Agent question (") && headerPrefix.hasSuffix(")"))
+            guard isQuestionLine else { continue }
+
+            var rest = text[match.upperBound...]
+            var presets: [String] = []
+            var own: String?
+
+            let singularPrefixes = [
+                "User selected preset: ",
+                "Coordinator selected preset: ",
+            ]
+            let pluralPrefixes = [
+                "User selected presets: ",
+                "Coordinator selected presets: ",
+            ]
+            if let prefix = singularPrefixes.first(where: { rest.hasPrefix($0) }) {
+                let afterPrefix = rest.dropFirst(prefix.count)
+                let lineEnd = afterPrefix.firstIndex(of: "\n") ?? afterPrefix.endIndex
+                let quotedLine = afterPrefix[..<lineEnd]
+                if quotedLine.hasPrefix("\"") && quotedLine.hasSuffix("\"") && quotedLine.count >= 2 {
+                    // Singular preset: never split on `", "` so embedded quotes stay verbatim.
+                    presets.append(String(quotedLine.dropFirst().dropLast()))
+                }
+                rest = lineEnd < afterPrefix.endIndex ? afterPrefix[afterPrefix.index(after: lineEnd)...] : ""
+            } else if let prefix = pluralPrefixes.first(where: { rest.hasPrefix($0) }) {
+                let afterPrefix = rest.dropFirst(prefix.count)
+                let lineEnd = afterPrefix.firstIndex(of: "\n") ?? afterPrefix.endIndex
+                let quotedLine = afterPrefix[..<lineEnd]
+                if let parsed = parsePluralPresets(quotedLine, knownOptions: knownOptions) {
+                    presets.append(contentsOf: parsed)
+                }
+                rest = lineEnd < afterPrefix.endIndex ? afterPrefix[afterPrefix.index(after: lineEnd)...] : ""
+            }
+
+            let customPrefixes = [
+                "User-written answer: \"",
+                "Coordinator-written answer: \"",
+            ]
+            if let prefix = customPrefixes.first(where: { rest.hasPrefix($0) }) {
+                let afterPrefix = rest.dropFirst(prefix.count)
+                let ends = [
+                    "\"\nAgent-authored option preview:",
+                    "\"\nUser-written note: ",
+                    "\"\nCoordinator-written note: ",
+                    "\"\n\nAgent question",
+                    "\"\n\nNote: ",
+                ].compactMap { afterPrefix.range(of: $0)?.lowerBound }
+                if let end = ends.min() {
+                    own = String(afterPrefix[..<end])
+                } else if afterPrefix.hasSuffix("\"") {
+                    own = String(afterPrefix.dropLast())
+                }
+            }
+
+            if !presets.isEmpty || own != nil {
+                return ParsedProvenance(presets: presets, own: own)
+            }
         }
         return nil
     }
@@ -201,9 +327,13 @@ struct QuestionUseCard: View {
     /// What the answer chose for `question`: nil unless its line reads, so nothing is
     /// marked that the answer does not say.
     static func choice(for question: UserQuestion, status: QuestionStatus) -> (labels: Set<String>, own: String?)? {
-        guard case .answered(let text) = status,
-              let answer = QuestionSettlements.answer(to: question.question, in: text)
-        else { return nil }
+        guard case .answered(let text) = status else { return nil }
+        if let provenance = QuestionSettlements.provenanceChoice(for: question, in: text) {
+            return provenance
+        }
+        guard let answer = QuestionSettlements.answer(to: question.question, in: text) else {
+            return nil
+        }
         return QuestionSettlements.chosen(question, answer: answer)
     }
 

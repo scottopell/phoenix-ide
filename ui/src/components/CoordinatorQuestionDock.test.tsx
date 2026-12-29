@@ -131,7 +131,11 @@ describe('Ember questions (REQ-AUQ-011)', () => {
     fireEvent.click(screen.getByTitle('Select First'));
     fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
 
-    await waitFor(() => expect(answer).toHaveBeenCalledWith('q-1', { 'Merge now?': 'First' }, undefined));
+    await waitFor(() => expect(answer).toHaveBeenCalledWith(
+      'q-1',
+      { 'Merge now?': 'First' },
+      { 'Merge now?': { selected_options: ['First'] } },
+    ));
     expect(respond).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.getByText('Deploy tonight?')).toBeInTheDocument());
     expect(screen.queryByText('1 more waiting')).not.toBeInTheDocument();

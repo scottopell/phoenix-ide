@@ -86,19 +86,29 @@ final class QuestionRequestTests: XCTestCase {
         XCTAssertEqual(try payload(requests[1])["request_id"] as? String, "request-q2")
     }
 
-    /// 42006: notes go as the server's annotations, a note per question; none, no key.
+    /// 42006: notes and provenance go as the server's annotations, a map per question; none, no key.
     func testNotesGoAsAnnotations() async throws {
         let api = try makeAPI()
         try await api.respondToQuestion(
             conversationId: "conversation-a", requestId: "request-q2",
             answers: ["Which?": "Second"],
-            annotations: ["Which?": QuestionAnnotation(notes: "only on main", preview: "[ ][ ]")])
+            annotations: [
+                "Which?": QuestionAnnotation(
+                    notes: "only on main",
+                    preview: "[ ][ ]",
+                    selectedOptions: [],
+                    customAnswer: "Delete files, but only scratch files"),
+            ])
         try await api.respondToQuestion(
             conversationId: "conversation-a", requestId: "request-q3", answers: ["Which?": "Second"])
         let requests = QuestionRequestProtocol.captured
-        XCTAssertEqual(
-            try payload(requests[0])["annotations"] as? [String: [String: String]],
-            ["Which?": ["notes": "only on main", "preview": "[ ][ ]"]])
+        let wireAnnotations = try XCTUnwrap(
+            try payload(requests[0])["annotations"] as? [String: [String: Any]])
+        let which = try XCTUnwrap(wireAnnotations["Which?"])
+        XCTAssertEqual(which["notes"] as? String, "only on main")
+        XCTAssertEqual(which["preview"] as? String, "[ ][ ]")
+        XCTAssertEqual(which["selected_options"] as? [String], [])
+        XCTAssertEqual(which["custom_answer"] as? String, "Delete files, but only scratch files")
         XCTAssertNil(try payload(requests[1])["annotations"], "no notes, no annotations")
     }
 

@@ -47,12 +47,16 @@ pub struct QuestionOption {
     pub preview: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnnotation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_answer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,22 +143,27 @@ Validation (REQ-AUQ-005):
 On validation failure, the tool result is an error with a specific message.
 On success, the executor emits `AskUserQuestionPending`.
 
-## Tool Result Format (REQ-AUQ-004)
+## Answer Message Format (REQ-AUQ-004)
 
-The tool result delivered to the LLM is a formatted string, not raw JSON:
+`render_question_answers` formats each answered question with explicit provenance so agent-authored question text, preset labels, and previews are never mistaken for user-written prose:
 
 ```
-User has answered your questions: "Which library?" = "lodash" [user notes: but only for dates],
-"Auth method?" = "OAuth" selected preview:
+Here are my answers:
+Agent question (Dependencies): "Which library?"
+User selected preset: "lodash"
+User-written note: but only for dates
+
+Agent question (Auth): "Auth method?"
+User selected preset: "OAuth"
+Agent-authored option preview:
 ```oauth2
 grant_type=authorization_code
-```.
-You can now continue with the user's answers in mind.
 ```
 
-This format includes: the question text, the selected label, any preview content
-from the selected option, and any user-added notes. The trailing instruction
-reminds the model to incorporate the answers.
+Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.
+```
+
+Custom ("Other") answers render as `User-written answer: "..."` (or `Coordinator-written answer: "..."` when answered by the Coordinator via `answer_conversation_question`). Web and iOS clients populate `selected_options` and `custom_answer` on each question's `QuestionAnnotation` so provenance is preserved directly even when Other text starts with or equals a preset label. For legacy/raw API callers that omit those fields, exact option matches and complete multi-select preset lists render as presets, while any answer with unmatched custom text renders unmodified as a written answer rather than inventing a partial preset split. When no preset option was selected, the preset provenance note is omitted.
 
 ## Tool Implementation (REQ-AUQ-001, REQ-AUQ-008)
 
