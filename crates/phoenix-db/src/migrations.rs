@@ -1345,6 +1345,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "managed_project_members",
         sql: include_str!("migrations/managed_project_members.sql"),
     },
+    Migration {
+        version: 240,
+        name: "managed_delivery_claims",
+        sql: include_str!("migrations/managed_delivery_claims.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17934,6 +17939,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (240, "managed_delivery_claims"),
         (239, "managed_project_members"),
         (238, "gmail_desktop_shared_management"),
         (237, "mcp_oauth_consent_evidence_v1"),
@@ -24146,13 +24152,13 @@ pub(crate) mod tests {
                 VALUES ('request', 'product', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0);
             INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('request', 'project', 'managed');
         ").execute(pool).await.unwrap();
-        assert_eq!(run_pending_migrations(pool).await.unwrap(), 1);
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), 2);
         let ledger: (i64, String) =
             sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
                 .fetch_one(pool)
                 .await
                 .unwrap();
-        assert_eq!(ledger, (239, "managed_project_members".into()));
+        assert_eq!(ledger, (240, "managed_delivery_claims".into()));
         let gmail: (i64, Vec<u8>, i64, String, i64) = sqlx::query_as("SELECT gmail_desktop_management, gmail_desktop_binding, consent_scope_mode_v1, consent_scope_text_v1, issued_scope_evidence_v1 FROM mcp_oauth_tokens WHERE server_name='gmail'")
             .fetch_one(pool).await.unwrap();
         assert_eq!(gmail, (1, vec![0; 32], 2, "synthetic-read".into(), 1));

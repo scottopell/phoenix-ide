@@ -293,6 +293,16 @@ THE SYSTEM SHALL retain the reservation, classify the job as cleanup-ambiguous, 
 WHEN the retry budget is exhausted without an active resource reservation
 THE SYSTEM SHALL preserve a failed conversation record with the original creation intent and final error
 
+WHEN a managed Project member's staged objective is claimed for delivery
+THE SYSTEM SHALL durably reserve its bounded delivery attempt in the same transaction as the fenced claim
+AND a failed retry write or expired lease SHALL NOT refund that attempt
+AND after the final reserved attempt expires THE SYSTEM SHALL reconcile exact durable acceptance before making any further delivery attempt
+AND a reconciliation that proves no objective was accepted SHALL retain the staged aggregate in delivery-failed state
+AND ambiguous evidence or a lost claim SHALL NOT be treated as proof of non-acceptance
+
+WHEN the user explicitly retries a failed managed Project delivery
+THE SYSTEM SHALL reset its delivery-attempt reservation along with the existing delivery retry state
+
 WHEN provisioning fails for a permanent reason without an active resource reservation
 THE SYSTEM SHALL preserve the failed conversation without an automatic retry
 

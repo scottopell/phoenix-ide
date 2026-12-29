@@ -902,6 +902,8 @@ async fn persist_retryable_delivery_failure(
         )
         .await
         .map_err(|db_error| {
+            #[cfg(all(test, unix))]
+            observe_contention_persistence_error(claimed, &db_error);
             format!("{delivery_error}; delivery retry persistence failed: {db_error}")
         })?;
     if !scheduled {
@@ -1132,11 +1134,90 @@ pub(crate) async fn create_direct_project_member(
 pub(crate) static MANAGED_RETRY_PROBE: std::sync::Mutex<Option<(String, i64)>> =
     std::sync::Mutex::new(None);
 
+#[cfg(all(test, unix))]
+pub(crate) static MANAGED_EXHAUSTION_PROBE: std::sync::Mutex<Option<(String, Vec<i64>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, unix))]
+pub(crate) struct ManagedContentionProbe {
+    pub request_id: String,
+    pub ready: tokio::sync::mpsc::UnboundedSender<i64>,
+    pub proceed: tokio::sync::Semaphore,
+    pub finished: tokio::sync::mpsc::UnboundedSender<(i64, bool)>,
+    pub persistence_errors: tokio::sync::mpsc::UnboundedSender<(i64, Option<String>)>,
+}
+
+#[cfg(all(test, unix))]
+pub(crate) static MANAGED_CONTENTION_PROBE: std::sync::Mutex<
+    Option<std::sync::Arc<ManagedContentionProbe>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(all(test, unix))]
+fn observe_contention_persistence_error(
+    claimed: &crate::db::ClaimedProductCreationJob,
+    error: &crate::db::DbError,
+) {
+    let code = match error {
+        crate::db::DbError::Sqlx(sqlx::Error::Database(error)) => {
+            error.code().map(|code| code.into_owned())
+        }
+        _ => None,
+    };
+    if let Some(probe) = MANAGED_CONTENTION_PROBE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|probe| probe.request_id == claimed.job.request_id)
+    {
+        let _ = probe
+            .persistence_errors
+            .send((claimed.claim.generation, code));
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn control_contention_heartbeats(
+    manager: &RuntimeManager,
+) -> tokio::sync::mpsc::UnboundedSender<()> {
+    let (heartbeats, ticks) = tokio::sync::mpsc::unbounded_channel();
+    let (renewed, _renewals) = tokio::sync::mpsc::unbounded_channel();
+    *manager.product_creation_claim_guard_policy.lock().unwrap() = Some(ClaimGuardPolicy {
+        heartbeats: Arc::new(tokio::sync::Mutex::new(ticks)),
+        renewed,
+    });
+    heartbeats
+}
+
 #[cfg(unix)]
 #[derive(PartialEq, Eq)]
 enum DirectDeliveryOutcome {
     Delivered,
     RetryScheduled,
+}
+
+#[cfg(unix)]
+async fn settle_exhausted_managed_delivery(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+) -> Result<DirectDeliveryOutcome, String> {
+    match manager
+        .db()
+        .settle_exhausted_managed_delivery(claimed)
+        .await
+        .map_err(|error| {
+            #[cfg(test)]
+            observe_contention_persistence_error(claimed, &error);
+            error.to_string()
+        })? {
+        crate::db::ManagedDeliverySettlement::Published => Ok(DirectDeliveryOutcome::Delivered),
+        crate::db::ManagedDeliverySettlement::Exhausted
+        | crate::db::ManagedDeliverySettlement::Ambiguous => {
+            Ok(DirectDeliveryOutcome::RetryScheduled)
+        }
+        crate::db::ManagedDeliverySettlement::ClaimLost => {
+            Err("managed delivery exhaustion lost its claim".into())
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1150,11 +1231,20 @@ async fn deliver_direct_project_objective(
         .published_conversation_id
         .as_deref()
         .ok_or("missing staged conversation")?;
+    let reconciliation_only = retry_busy
+        && manager
+            .db()
+            .managed_delivery_reconciliation_only(claimed)
+            .await
+            .map_err(|error| error.to_string())?;
+    if reconciliation_only {
+        return settle_exhausted_managed_delivery(manager, claimed).await;
+    }
     manager
         .db()
         .verify_project_workspace_for_delivery(&job.request_id, &claimed.claim)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.to_string())?;
     if complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
         .await?
     {
@@ -1191,20 +1281,52 @@ async fn deliver_direct_project_objective(
         .await
         .map_err(|e| e.to_string())?;
     #[cfg(test)]
-    let injected_busy = retry_busy
-        && intent.objective == "Analyze the managed Project journey."
-        && std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_some()
-        && {
-            let mut probe = MANAGED_RETRY_PROBE.lock().unwrap();
-            if probe.is_none() {
-                *probe = Some((job.request_id.clone(), claimed.claim.generation));
+    let injected_exhaustion = retry_busy && {
+        let mut probe = MANAGED_EXHAUSTION_PROBE.lock().unwrap();
+        if let Some((request, generations)) = probe.as_mut() {
+            if request == &job.request_id {
+                generations.push(claimed.claim.generation);
                 true
             } else {
                 false
             }
-        };
+        } else {
+            false
+        }
+    };
+    #[cfg(test)]
+    let injected_busy = injected_exhaustion
+        || (retry_busy
+            && intent.objective == "Analyze the managed Project journey."
+            && std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_some()
+            && {
+                let mut probe = MANAGED_RETRY_PROBE.lock().unwrap();
+                if probe.is_none() {
+                    *probe = Some((job.request_id.clone(), claimed.claim.generation));
+                    true
+                } else {
+                    false
+                }
+            });
     #[cfg(not(test))]
     let injected_busy = false;
+    #[cfg(test)]
+    let contention_probe = MANAGED_CONTENTION_PROBE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|probe| probe.request_id == job.request_id)
+        .cloned();
+    #[cfg(test)]
+    if let Some(probe) = &contention_probe {
+        let _ = probe.ready.send(claimed.claim.generation);
+        probe
+            .proceed
+            .acquire()
+            .await
+            .map_err(|error| error.to_string())?
+            .forget();
+    }
     let append_result = if injected_busy {
         Err(crate::db::DbError::ProductCreationDeliveryBeginBusy)
     } else {
@@ -1220,13 +1342,26 @@ async fn deliver_direct_project_objective(
     match append_result {
         Ok(_) => {}
         Err(crate::db::DbError::ProductCreationDeliveryBeginBusy) if retry_busy => {
-            persist_retryable_delivery_failure(
-                manager,
-                claimed,
-                "database busy before objective acceptance",
-            )
-            .await?;
-            return Ok(DirectDeliveryOutcome::RetryScheduled);
+            let result = if job.delivery_attempt_count
+                >= crate::db::PRODUCT_CREATION_MAX_DELIVERY_ATTEMPTS
+            {
+                settle_exhausted_managed_delivery(manager, claimed).await
+            } else {
+                persist_retryable_delivery_failure(
+                    manager,
+                    claimed,
+                    "database busy before objective acceptance",
+                )
+                .await
+                .map(|_| DirectDeliveryOutcome::RetryScheduled)
+            };
+            #[cfg(test)]
+            if let Some(probe) = &contention_probe {
+                let _ = probe
+                    .finished
+                    .send((claimed.claim.generation, result.is_err()));
+            }
+            return result;
         }
         Err(error) => return Err(error.to_string()),
     }

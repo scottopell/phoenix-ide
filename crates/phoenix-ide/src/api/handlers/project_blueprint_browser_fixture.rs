@@ -9756,6 +9756,407 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
+async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
+    use std::os::unix::fs::DirBuilderExt;
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("compositions");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    let shared = temp.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let mut roots = Vec::new();
+    for name in ["first", "second"] {
+        let root = temp.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q", "-b", "main"])
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(root.join("original"), "original content").unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["add", "original"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(phoenix_core::git::test_command(&[])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "initial"
+            ])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        roots.push(ProjectBlueprintRoot {
+            kind: ProjectRootKind::GitCheckout,
+            location: root.to_str().unwrap().into(),
+        });
+    }
+    roots.push(ProjectBlueprintRoot {
+        kind: ProjectRootKind::Directory,
+        location: shared.to_str().unwrap().into(),
+    });
+    let db = phoenix_db::Database::open_migrated_for_test(
+        temp.path().join("worker.db").to_str().unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_qualification_composition_parent(&parent)
+    .unwrap();
+    let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    let project = uuid::Uuid::new_v4().to_string();
+    let request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(&project, "managed retry", &roots)
+        .await
+        .unwrap();
+    let blueprint = db.get_project_blueprint(&project).await.unwrap().unwrap();
+    let capture = crate::project_root_observation::validate_project_capture(&blueprint).unwrap();
+    let input = crate::api::types::CreateProductConversationRequest {
+        request_id: request.clone(),
+        cwd: project.clone(),
+        model: None,
+        effort: None,
+        objective: "Inspect managed retry".into(),
+        llm_language: None,
+        images: Vec::new(),
+        access_plan: None,
+        workspace:
+            phoenix_core::domain::product_creation::ProductCreationWorkspace::ManagedWorktree,
+    };
+    crate::conversation_actions::accept_managed_project_member(
+        &state.runtime,
+        &project,
+        &input,
+        Some(&capture),
+    )
+    .await
+    .unwrap();
+    let member: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM managed_project_members WHERE request_id=?1")
+            .bind(&request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(member, 1);
+    use sqlx::Connection as _;
+    let mut blocker = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(temp.path().join("worker.db")),
+    )
+    .await
+    .unwrap();
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (errors_tx, mut errors_rx) = tokio::sync::mpsc::unbounded_channel();
+    let probe = std::sync::Arc::new(crate::runtime::creation_worker::ManagedContentionProbe {
+        request_id: request.clone(),
+        ready: ready_tx,
+        proceed: tokio::sync::Semaphore::new(0),
+        finished: finished_tx,
+        persistence_errors: errors_tx,
+    });
+    struct ProbeGuard(std::sync::Arc<crate::runtime::creation_worker::ManagedContentionProbe>);
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            self.0.proceed.close();
+            let mut slot = crate::runtime::creation_worker::MANAGED_CONTENTION_PROBE
+                .lock()
+                .unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|probe| std::sync::Arc::ptr_eq(probe, &self.0))
+            {
+                *slot = None;
+            }
+        }
+    }
+    let _guard = ProbeGuard(probe.clone());
+    {
+        let mut slot = crate::runtime::creation_worker::MANAGED_CONTENTION_PROBE
+            .lock()
+            .unwrap();
+        assert!(slot.is_none());
+        *slot = Some(probe.clone());
+    }
+    let _heartbeats =
+        crate::runtime::creation_worker::control_contention_heartbeats(&state.runtime);
+    for expected in 1..=4 {
+        let runtime = state.runtime.clone();
+        let drain = tokio::spawn(async move {
+            crate::runtime::creation_worker::drain_pending_jobs(&runtime).await
+        });
+        let generation =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(90), ready_rx.recv())
+                .await
+                .expect("managed worker did not enter delivery")
+                .unwrap();
+        let extended = sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = ?1 WHERE request_id = ?2 AND claim_generation = ?3 AND status = 'delivery_pending'")
+            .bind((phoenix_time::utc_now() + chrono::Duration::minutes(10)).timestamp_micros())
+            .bind(&request)
+            .bind(generation)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(extended.rows_affected(), 1);
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        probe.proceed.add_permits(1);
+        let finished =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(90), finished_rx.recv())
+                .await
+                .expect("managed worker did not complete locked retry")
+                .unwrap();
+        assert_eq!(finished, (generation, true));
+        let (error_generation, code) = errors_rx.try_recv().expect("missing persistence error");
+        assert_eq!(error_generation, generation);
+        assert_eq!(
+            code.as_deref()
+                .and_then(|code| code.parse::<i32>().ok())
+                .map(|code| code & 0xff),
+            Some(5)
+        );
+        sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(90), drain)
+            .await
+            .expect("managed worker did not unwind")
+            .unwrap()
+            .unwrap();
+        let job = db
+            .get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.claim_generation, generation);
+        assert!(job.claim_token.is_some());
+        assert!(job.claim_lease_until.is_some());
+        assert!(job.delivery_retry_at.is_none());
+        assert_eq!(job.delivery_attempt_count, expected);
+        let claim_state: String = sqlx::query_scalar(
+            "SELECT delivery_claim_state FROM managed_project_members WHERE request_id=?1",
+        )
+        .bind(&request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(claim_state, "delivery");
+        let conversation = job
+            .published_conversation_id
+            .as_ref()
+            .expect("staged conversation");
+        assert!(db
+            .get_steering_acceptance_fingerprint(conversation, &request)
+            .await
+            .unwrap()
+            .is_none());
+        let artifacts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM steering_messages WHERE conversation_id=?1 AND message_id=?2), (SELECT count(*) FROM messages WHERE conversation_id=?1 AND message_id=?2)")
+            .bind(conversation).bind(&request).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(artifacts, (0, 0));
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(job.status, "delivery_pending");
+        let expired = sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND status='delivery_pending' AND claim_generation=?2 AND claim_token=?3")
+            .bind(&request).bind(generation).bind(job.claim_token.as_deref().unwrap()).execute(db.pool()).await.unwrap();
+        assert_eq!(expired.rows_affected(), 1);
+    }
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(90),
+        crate::runtime::creation_worker::drain_pending_jobs(&state.runtime),
+    )
+    .await
+    .expect("managed reconciliation did not settle")
+    .unwrap();
+    let job = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.status, "delivery_failed");
+    assert_eq!(job.delivery_attempt_count, 4);
+    eprintln!("managed delivery exhausted after four fenced busy attempts with no acceptance or provider call");
+    state
+        .runtime
+        .signal_fatal_local_authority("managed exhaustion test shutdown");
+    let weak = std::sync::Arc::downgrade(&state.runtime);
+    drop(state);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+        while weak.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(db
+        .product_creation_delivery_retryable(&request)
+        .await
+        .unwrap());
+    assert!(db
+        .retry_failed_product_creation_delivery(&request)
+        .await
+        .unwrap());
+    sqlx::query("UPDATE product_creation_jobs SET delivery_attempt_count=4, delivery_retry_at_unix_micros=0 WHERE request_id=?1")
+        .bind(&request).execute(db.pool()).await.unwrap();
+    let now = phoenix_time::utc_now();
+    let claimed = db
+        .claim_next_product_creation_delivery(
+            "final-control",
+            "final-control-token",
+            now,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.job.request_id, request);
+    let mut stale = claimed.clone();
+    stale.claim.token = "stale-token".into();
+    assert_eq!(
+        db.settle_exhausted_managed_delivery(&stale).await.unwrap(),
+        phoenix_db::ManagedDeliverySettlement::ClaimLost
+    );
+    let conversation = claimed.job.published_conversation_id.as_deref().unwrap();
+    sqlx::query("INSERT INTO steering_acceptance_receipts(conversation_id,message_id,request_fingerprint) VALUES (?1,?2,NULL)")
+        .bind(conversation).bind(&request)
+        .execute(db.pool()).await.unwrap();
+    assert_eq!(
+        db.settle_exhausted_managed_delivery(&claimed)
+            .await
+            .unwrap(),
+        phoenix_db::ManagedDeliverySettlement::Ambiguous
+    );
+    assert!(!db
+        .product_creation_delivery_retryable(&request)
+        .await
+        .unwrap());
+    assert!(!db
+        .retry_failed_product_creation_delivery(&request)
+        .await
+        .unwrap());
+
+    sqlx::query(
+        "DELETE FROM steering_acceptance_receipts WHERE conversation_id=?1 AND message_id=?2",
+    )
+    .bind(conversation)
+    .bind(&request)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE product_creation_jobs SET status='delivery_pending', delivery_attempt_count=1, delivery_retry_at_unix_micros=0 WHERE request_id=?1")
+        .bind(&request).execute(db.pool()).await.unwrap();
+    sqlx::query(
+        "UPDATE managed_project_members SET delivery_claim_state='unstarted' WHERE request_id=?1",
+    )
+    .bind(&request)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    for expected in 1..4 {
+        let prior = db
+            .claim_next_product_creation_delivery(
+                "exact-prior",
+                "exact-prior-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prior.job.delivery_attempt_count, expected);
+        sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND claim_generation=?2")
+            .bind(&request).bind(prior.claim.generation).execute(db.pool()).await.unwrap();
+    }
+    let claimed = db
+        .claim_next_product_creation_delivery(
+            "exact-control",
+            "exact-control-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = crate::state_machine::event::SteerEntry {
+        origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+        text: "Inspect managed retry".into(),
+        llm_text: None,
+        images: Vec::new(),
+        files: Vec::new(),
+        message_id: request.clone(),
+        user_agent: None,
+        skill_invocation: None,
+    };
+    assert_eq!(claimed.job.delivery_attempt_count, 4);
+    db.append_product_creation_steering_entry(
+        &claimed,
+        &entry,
+        &format!("product-create:{request}"),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM steering_messages WHERE conversation_id=?1 AND message_id=?2")
+        .bind(claimed.job.published_conversation_id.as_deref().unwrap())
+        .bind(&request)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND claim_generation=?2")
+        .bind(&request).bind(claimed.claim.generation).execute(db.pool()).await.unwrap();
+    let reconciliation = db
+        .claim_next_product_creation_delivery(
+            "exact-reconcile",
+            "exact-reconcile-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db
+        .managed_delivery_reconciliation_only(&reconciliation)
+        .await
+        .unwrap());
+    assert_eq!(
+        db.settle_exhausted_managed_delivery(&reconciliation)
+            .await
+            .unwrap(),
+        phoenix_db::ManagedDeliverySettlement::Published
+    );
+    assert_eq!(
+        db.get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "published"
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM steering_messages WHERE message_id=?1")
+            .bind(&request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
 async fn managed_project_real_browser_first_response() {
     use std::os::unix::fs::DirBuilderExt;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
