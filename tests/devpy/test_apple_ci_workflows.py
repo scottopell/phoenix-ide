@@ -107,8 +107,8 @@ class MainContract(unittest.TestCase):
         self.assertIn("group: apple-main-${{ matrix.suite }}\n      cancel-in-progress: false", validate)
         wrapper = workflow("apple-main-suite")
         self.assertEqual(wrapper.count("source: ${{ needs.source.outputs.sha }}"), 4)
-        self.assertEqual(wrapper.count("if: needs.source.outputs.sha != '' &&"), 4)
-        self.assertIn("needs: [source, macos, bash-launch, helper, ios]", wrapper)
+        self.assertEqual(wrapper.count("if: needs.source.outputs.sha != '' &&"), 3)
+        self.assertIn("needs: [source, private-route, macos, bash-launch, helper, ios]", wrapper)
         self.assertIn("if: always() && needs.source.outputs.handed_off != 'true'", wrapper)
         self.assertIn('run: echo "number=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"', wrapper)
         self.assertIn("SOURCE_ATTEMPT: ${{ needs.source.outputs.attempt }}", wrapper)
@@ -117,6 +117,8 @@ class MainContract(unittest.TestCase):
     def test_only_linux_source_has_dispatch_permissions(self):
         controller_plan, validate = workflow("apple-main").split("\n  validate:\n")
         self.assertNotIn(": write", controller_plan)
+        self.assertNotIn("statuses:", controller_plan)
+        self.assertEqual(validate.count("statuses: read"), 1)
         self.assertIn("uses: ./.github/workflows/apple-main-suite.yml", validate)
         self.assertIn("actions: write", validate)  # Reusable workflow permission ceiling; no runner.
         header, wrapper = workflow("apple-main-suite").split("\n  source:\n")
@@ -130,11 +132,53 @@ class MainContract(unittest.TestCase):
         self.assertIn("GH_TOKEN: ${{ github.token }}", source)
         self.assertIn('apple_ci_main.py resolve-source "$SUITE"', source)
         mac_jobs, report = other_jobs.split("\n  report:\n")
-        self.assertEqual(mac_jobs.count("permissions:\n      contents: read"), 4)
+        self.assertEqual(mac_jobs.count("permissions:\n      contents: read\n    uses:"), 4)
+        self.assertEqual(workflow("apple-main-suite").count("statuses:"), 1)
+        route = mac_jobs.split("\n  private-route:\n")[1].split("\n  bash-launch:\n")[0]
+        self.assertIn("permissions:\n      contents: read\n      statuses: read\n    outputs:", route)
+        self.assertIn("runs-on: ubuntu-latest", route)
+        self.assertIn("timeout-minutes: 30", route)
+        self.assertIn("ref: ${{ github.sha }}", route)
+        self.assertIn("persist-credentials: false", route)
+        self.assertNotIn("secrets.", route)
         self.assertNotIn(": write", mac_jobs)
         self.assertIn("actions: read", report)
         self.assertIn("issues: write", report)
         self.assertNotIn("actions: write", report)
+
+    def test_private_bash_is_push_only_and_requires_success_for_skip_and_credit(self):
+        wrapper = workflow("apple-main-suite")
+        route, rest = wrapper.split("\n  private-route:\n")[1].split("\n  bash-launch:\n")
+        hosted, rest = rest.split("\n  helper:\n")
+        report = rest.split("\n  report:\n")[1]
+        self.assertIn("needs: source", route)
+        self.assertIn("github.event_name == 'push' && github.run_attempt == 1", route)
+        self.assertIn("github.repository_id == '1152151096'", route)
+        self.assertIn("inputs.suite == 'bash-launch'", route)
+        self.assertIn("needs.source.result == 'success' && needs.source.outputs.sha != ''", route)
+        self.assertIn("SOURCE: ${{ needs.source.outputs.sha }}", route)
+        self.assertIn('apple_ci_main.py route-private "$SUITE" "$SOURCE" "$BEFORE" >> "$GITHUB_OUTPUT"', route)
+        self.assertIn("needs.source.outputs.sha == github.sha", route)
+        self.assertIn("route: ${{ steps.route.outputs.route }}", route)
+        self.assertIn("needs: [source, private-route]", hosted)
+        verified = "needs.private-route.result == 'success' && needs.private-route.outputs.route == 'private'"
+        # Match the entire condition: a rerun cannot reuse a prior private result,
+        # and a failed/skipped/cancelled router cannot suppress otherwise eligible hosted Bash.
+        hosted_if = hosted.split("    if: >-\n", 1)[1].split("    permissions:", 1)[0]
+        self.assertEqual(
+            " ".join(hosted_if.split()),
+            "!cancelled() && needs.source.result == 'success' && needs.source.outputs.sha != '' && "
+            "inputs.suite == 'bash-launch' && !(github.event_name == 'push' && github.run_attempt == 1 && " + verified + ")",
+        )
+        self.assertIn("uses: ./.github/workflows/bash-launch.yml", hosted)
+        self.assertIn(
+            "github.event_name == 'push' && github.run_attempt == 1 && inputs.suite == 'bash-launch' && "
+            "needs.source.result == 'success' && needs.source.outputs.sha != '' && " + verified +
+            " && needs.bash-launch.result == 'skipped' && 'private' ||", " ".join(report.split()),
+        )
+        for job in ("macos", "bash-launch", "helper", "ios"):
+            self.assertIn(f"needs.{job}.result == 'success' && 'success' ||", report)
+        self.assertEqual(wrapper.count("needs.private-route.outputs.route"), 2)
 
     def test_dispatch_selects_only_one_known_suite(self):
         for suite in main.SUITES:
@@ -234,6 +278,39 @@ class MainContract(unittest.TestCase):
                 main.report("ios", "b" * 40, 1, "success")
                 if still_current:
                     self.assertEqual(gh.call_args.args[:3], ("issue", "close", "8"))
+                else:
+                    gh.assert_not_called()
+
+    def test_partial_bash_rerun_needs_hosted_evidence(self):
+        source = "a" * 40
+        with patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "52", "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_SHA": source, "GITHUB_SERVER_URL": "https://github.com",
+        }), patch.object(main, "api_rows", return_value=[]) as rows, patch.object(main, "gh") as gh, \
+                patch.object(main, "summary") as summary:
+            with self.assertRaisesRegex(SystemExit, "Re-run all jobs"):
+                main.report("bash-launch", source, 1, "incomplete")
+            self.assertIn("no validation runner outcome", summary.call_args.args[0])
+            with self.assertRaisesRegex(SystemExit, "first attempt"):
+                main.report("bash-launch", source, 1, "private")
+            main.report("bash-launch", source, 1, "success")
+            rows.assert_called_once_with("repos/owner/repo/actions/runs/52/attempts/2/jobs?per_page=100", "jobs")
+            gh.assert_not_called()
+
+    def test_private_bash_credit_is_explicit_and_cannot_close_stale_issues(self):
+        source = "a" * 40
+        for current in (True, False):
+            with self.subTest(current=current), patch.dict(os.environ, {
+                "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "52", "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_SHA": source, "GITHUB_SERVER_URL": "https://github.com",
+            }), patch.object(main, "api_rows", return_value=[{"number": 5, "title": main.TITLES["bash-launch"]}]), \
+                    patch.object(main, "still_current", return_value=current), patch.object(main, "gh") as gh, \
+                    patch.object(main, "summary") as summary, patch.object(main, "REVIEWED_CONTROL_PIN", "b" * 40):
+                main.cli(["report", "bash-launch", source, "1", "private"])
+                self.assertIn("hosted Bash did not run", summary.call_args.args[0])
+                if current:
+                    self.assertEqual(gh.call_args.args[:3], ("issue", "close", "5"))
+                    self.assertIn(main.private_context(), gh.call_args.args[-1])
                 else:
                     gh.assert_not_called()
 
