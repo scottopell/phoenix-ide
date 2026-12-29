@@ -11,6 +11,13 @@ try {
   assert.equal(anonymous.status(), 401);
   assert.equal((await context.request.post('/api/auth/login', { data: { password } })).status(), 200);
   const page = await context.newPage();
+  const recentResponses = [];
+  page.on('response', response => {
+    if (response.url().includes('/api/product-conversations/')) {
+      recentResponses.push({ url: response.url(), status: response.status() });
+      if (recentResponses.length > 10) recentResponses.shift();
+    }
+  });
   page.setDefaultTimeout(30000);
   await page.goto('/new');
   const panel = page.getByRole('region', { name: 'Managed Projects' });
@@ -33,7 +40,15 @@ try {
   assert.equal(accepted.status(), 202, await accepted.text());
   const body = await accepted.json();
   assert.ok(body.request_id && body.product_conversation_id);
-  await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).first().waitFor({ timeout: 120000 });
+  try {
+    await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).first().waitFor({ timeout: 120000 });
+  } catch (error) {
+    console.error('managed journey first response diagnostics:', JSON.stringify({
+      requestId: body.request_id, url: page.url(),
+      body: (await page.locator('body').innerText()).slice(0, 4000), recentResponses,
+    }));
+    throw error;
+  }
   await page.locator('#message-input').waitFor({ state: 'visible', timeout: 120000 });
   console.log(JSON.stringify({ phase: 'managed-first-response', requestId: body.request_id, productId: body.product_conversation_id }));
   await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
