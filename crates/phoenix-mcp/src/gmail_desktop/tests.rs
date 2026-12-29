@@ -560,6 +560,7 @@ fn desktop_configuration_requests_only_read_scope_with_any_management_option() {
         "gmailDesktopManagement = true\n",
     ] {
         let source = format!("{CONFIG_TEXT}{option}");
+        std::fs::write(&path, &source).unwrap();
         let mut parsed = McpClientManager::parse_native_mcp_config(&source, &path).unwrap();
         let mut config = parsed.remove("gmail").unwrap();
         let (binding, _) = crate::read_gmail_desktop(&path, "gmail", &config)

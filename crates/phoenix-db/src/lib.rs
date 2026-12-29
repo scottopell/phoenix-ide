@@ -21830,7 +21830,7 @@ mod tests {
             loopback_registration_id: None,
             gmail_desktop_binding: Some(binding),
             resource_uri: "https://gmail.example/mcp".into(),
-            scopes: "mail.read".into(),
+            scopes: GMAIL_DESKTOP_READ_SCOPES.join(" "),
             access_token: "synthetic-access".into(),
             refresh_token: Some("synthetic-refresh".into()),
             expires_at: 1_900_000_000,
@@ -21873,8 +21873,9 @@ mod tests {
                 0,
             )
         };
-        let scopes = ["mail.read".into()];
-        let broader_scopes = ["mail.read".into(), "mail.write".into()];
+        let scopes = GMAIL_DESKTOP_READ_SCOPES.map(str::to_owned);
+        let mut broader_scopes = scopes.to_vec();
+        broader_scopes.push("mail.write".into());
         assert_eq!(
             candidate(binding, &scopes).await.unwrap(),
             Some(NativeOAuthGrantCandidate::RefreshBound(grant_id))

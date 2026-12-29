@@ -528,11 +528,11 @@ async fn qualify_gmail_desktop_management(_isolation: DesktopBrowserIsolation) {
                 .cloned()
         }
     });
-    manager.install_shared_ember_pins(Default::default());
+    manager.install_shared_ember_pins(std::collections::BTreeMap::new());
     manager.install_shared_ember_pin_reader(pin_reader.clone());
     let config = |management: bool| {
         format!(
-            r#"version = 1
+            r"version = 1
 [mcp_servers.{GMAIL_SLOT}]
 type = 'http'
 url = '{GMAIL_RESOURCE}'
@@ -544,7 +544,7 @@ scopes = '{}'
 requireSignIn = true
 gmailDesktop = true
 gmailDesktopManagement = {management}
-"#,
+",
             GMAIL_DESKTOP_READ_SCOPES.join(" ")
         )
     };
@@ -594,7 +594,7 @@ gmailDesktopManagement = {management}
     assert!(saved
         .token
         .gmail_desktop_binding
-        .is_some_and(|binding| binding.is_management()));
+        .is_some_and(phoenix_db::GmailDesktopBinding::is_management));
     let before = {
         let seen = traffic.lock().unwrap();
         assert_eq!(seen.token_requests, 2);
@@ -891,7 +891,9 @@ gmailDesktopManagement = {management}
         manager.review_native_oauth_grant(GMAIL_SLOT).await,
         NativeOAuthGrantReview::SavedManagementIneligible(saved.grant_id)
     );
-    manager.set_disabled_servers(Default::default()).await;
+    manager
+        .set_disabled_servers(std::collections::HashSet::new())
+        .await;
     db.record_mcp_oauth_removal(GMAIL_SLOT).await.unwrap();
     assert_eq!(
         manager.review_native_oauth_grant(GMAIL_SLOT).await,
