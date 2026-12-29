@@ -22,6 +22,7 @@ pub struct CheckedToolCall {
     name: String,
     input: Value,
     expected_input_schema: Option<Value>,
+    trial_dispatch_generation: Option<u64>,
 }
 
 impl CheckedToolCall {
@@ -43,6 +44,15 @@ impl CheckedToolCall {
         self
     }
 
+    pub(super) fn with_trial_dispatch_generation(mut self, generation: Option<u64>) -> Self {
+        self.trial_dispatch_generation = generation;
+        self
+    }
+
+    pub(super) fn trial_dispatch_generation(&self) -> Option<u64> {
+        self.trial_dispatch_generation
+    }
+
     pub fn into_bound_parts(self) -> (String, Value, Option<Value>) {
         (self.name, self.input, self.expected_input_schema)
     }
@@ -55,6 +65,7 @@ impl CheckedToolCall {
             name: name.into(),
             input,
             expected_input_schema: None,
+            trial_dispatch_generation: None,
         }
     }
 }
@@ -102,6 +113,7 @@ impl DenyGate {
             name,
             input,
             expected_input_schema: None,
+            trial_dispatch_generation: None,
         })
     }
 }

@@ -568,7 +568,9 @@ async fn prepare_selected_policy<S: Storage>(
     surface: LlmToolSurface,
 ) -> Result<SelectedToolPolicy, String> {
     let tool = &origin.tool;
+    let is_trial_memory = crate::runtime::traits::is_experimental_memory_tool(tool.name());
     if origin.context.is_named_coordinator()
+        && !is_trial_memory
         && !tool
             .name()
             .split_once("__")

@@ -12,6 +12,8 @@ use phoenix_db::SubAgentTerminalCause;
 use phoenix_llm::{LlmError, LlmRequest, LlmResponse};
 use serde_json::Value;
 
+mod named_observations;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveDirectTurn {
     pub turn_id: phoenix_workflow::TurnAuthorityId,
@@ -3941,6 +3943,10 @@ impl PrivateProjectToolExecutor {
     }
 }
 
+pub(super) fn is_experimental_memory_tool(name: &str) -> bool {
+    named_observations::MemoryTool::for_name(name).is_some()
+}
+
 struct NamedCoordinatorToolExecutor {
     db: crate::db::Database,
     activation: Arc<crate::coordinator_extensions::ExtensionRuntime>,
@@ -3971,14 +3977,26 @@ impl NamedCoordinatorToolExecutor {
             tracing::debug!(conv_id = %self.transcript_id, %error, "Named Coordinator tool discovery blocked");
             return Vec::new();
         }
-        let Some(extensions) = &self.extensions else {
-            return Vec::new();
+        let mut definitions = if let Some(extensions) = &self.extensions {
+            extensions
+                .definitions(&std::collections::HashSet::new())
+                .await
+        } else {
+            Vec::new()
         };
-        let mut definitions = extensions
-            .definitions(&std::collections::HashSet::new())
-            .await;
         for definition in &mut definitions {
             definition.defer_loading = false;
+        }
+        if self
+            .activation
+            .experimental_memory(&self.product_id)
+            .is_some()
+        {
+            use named_observations::MemoryTool;
+            definitions.extend(MemoryTool::ALL.map(MemoryTool::definition));
+        }
+        if definitions.is_empty() {
+            return definitions;
         }
         if let Err(error) = self.require_current().await {
             tracing::debug!(conv_id = %self.transcript_id, %error, "Named Coordinator tool discovery blocked before publication");
@@ -3988,6 +4006,7 @@ impl NamedCoordinatorToolExecutor {
     }
 
     async fn execute(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
+        let trial_generation = call.trial_dispatch_generation();
         let (name, input, expected_schema) = call.into_bound_parts();
         let unavailable = || {
             Some(ToolOutput::error(
@@ -3996,6 +4015,21 @@ impl NamedCoordinatorToolExecutor {
         };
         if ctx.conversation_id != self.transcript_id {
             return unavailable();
+        }
+        if let Some(tool) = named_observations::MemoryTool::for_name(&name) {
+            if self.require_current().await.is_err() {
+                return unavailable();
+            }
+            return Some(
+                tool.execute(
+                    self,
+                    &input,
+                    expected_schema.as_ref(),
+                    &ctx,
+                    trial_generation,
+                )
+                .await,
+            );
         }
         let Some(extensions) = &self.extensions else {
             return unavailable();

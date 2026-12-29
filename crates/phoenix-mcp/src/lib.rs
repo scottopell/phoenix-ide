@@ -1546,6 +1546,50 @@ impl McpServer {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ToolResultMode {
+    ProjectedText,
+    StrictText,
+}
+
+const MAX_STRICT_TOOL_TEXT_BYTES: usize = 16 * 1024;
+
+fn strict_tool_text(result: &Value) -> Result<String, McpRequestError> {
+    let invalid = || McpRequestError::Other("Invalid strict MCP tool result".into());
+    let result = result.as_object().ok_or_else(invalid)?;
+    if result.contains_key("structuredContent") {
+        return Err(invalid());
+    }
+    let is_error = match result.get("isError") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(invalid()),
+    };
+    let Some([block]) = result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return Err(invalid());
+    };
+    let text = block
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|_| block.get("type").and_then(Value::as_str) == Some("text"))
+        .ok_or_else(invalid)?;
+    if text.len() > MAX_STRICT_TOOL_TEXT_BYTES {
+        return Err(McpRequestError::Other(
+            "MCP tool text exceeds 16 KiB".into(),
+        ));
+    }
+    if is_error {
+        return Err(McpRequestError::ToolRejected(
+            "MCP tool reported an error".into(),
+        ));
+    }
+    Ok(text.to_owned())
+}
+
 #[derive(Clone)]
 pub(crate) struct CallContext {
     name: String,
@@ -1607,8 +1651,15 @@ impl CallContext {
         arguments: Value,
         cancel: &CancellationToken,
     ) -> Result<String, McpRequestError> {
-        self.call_tool_with_schema(tool_name, arguments, cancel, None, None)
-            .await
+        self.call_tool_with_schema(
+            tool_name,
+            arguments,
+            cancel,
+            None,
+            None,
+            ToolResultMode::ProjectedText,
+        )
+        .await
     }
 
     pub(crate) async fn call_tool_with_schema(
@@ -1618,6 +1669,7 @@ impl CallContext {
         cancel: &CancellationToken,
         expected_schema: Option<&Value>,
         guard: Option<&NativeDispatchGuard>,
+        result_mode: ToolResultMode,
     ) -> Result<String, McpRequestError> {
         if guard.is_none() && self.config.shares_ember_tools() {
             return Err(McpRequestError::NotDispatched(
@@ -1669,6 +1721,10 @@ impl CallContext {
             | TransportError::Rpc { .. }
             | TransportError::Protocol(_)) => McpRequestError::Transport(other),
         })?;
+
+        if matches!(result_mode, ToolResultMode::StrictText) {
+            return strict_tool_text(&resp);
+        }
 
         // MCP tools/call can signal failure via isError at the result level.
         let is_error = resp
@@ -6387,10 +6443,47 @@ impl McpClientManager {
             expected_schema,
             cancel,
             deadline,
+            ToolResultMode::ProjectedText,
         )
         .await
     }
 
+    /// Dispatch once on the verified binding and accept one text block of at most 16 KiB.
+    /// # Errors
+    /// Rejects connection or schema changes and invalid tool results. Errors omit provider details.
+    pub async fn call_tool_once_bound_strict_text_cancellable(
+        self: &Arc<Self>,
+        binding: &McpConnectionBinding,
+        tool_name: &str,
+        arguments: Value,
+        expected_schema: Value,
+        cancel: CancellationToken,
+    ) -> Result<String, McpOneShotError> {
+        let deadline = binding.config.tool_call_deadline()?;
+        self.dispatch_tool_once_bound(
+            binding,
+            tool_name,
+            arguments,
+            expected_schema,
+            cancel,
+            deadline,
+            ToolResultMode::StrictText,
+        )
+        .await
+        .map_err(|error| match error {
+            McpOneShotError::NotDispatched(_) => {
+                McpOneShotError::NotDispatched("Strict MCP tool call was not dispatched".into())
+            }
+            McpOneShotError::ToolRejected(_) => {
+                McpOneShotError::ToolRejected("Strict MCP tool call was rejected".into())
+            }
+            McpOneShotError::Uncertain(_) => {
+                McpOneShotError::Uncertain("Strict MCP tool call did not return valid text".into())
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_tool_once_bound(
         self: &Arc<Self>,
         binding: &McpConnectionBinding,
@@ -6399,6 +6492,7 @@ impl McpClientManager {
         expected_schema: Value,
         cancel: CancellationToken,
         deadline: phoenix_time::timer::Instant,
+        result_mode: ToolResultMode,
     ) -> Result<String, McpOneShotError> {
         let shared;
         let server_name = binding.server_name.as_str();
@@ -6452,6 +6546,7 @@ impl McpClientManager {
                 Some(expected_schema),
                 dispatch_guard,
                 deadline,
+                result_mode,
             )
             .await
         {
@@ -6675,9 +6770,17 @@ impl McpClientManager {
             result = preflight => result,
         }
         .ok_or_else(|| McpToolCallError::Failed(SHARED_EMBER_UNAVAILABLE.into()))?;
-        self.dispatch_tool_once_bound(&binding, tool, arguments, schema, cancel, deadline)
-            .await
-            .map_err(|e| McpToolCallError::Failed(e.message().into()))
+        self.dispatch_tool_once_bound(
+            &binding,
+            tool,
+            arguments,
+            schema,
+            cancel,
+            deadline,
+            ToolResultMode::ProjectedText,
+        )
+        .await
+        .map_err(|e| McpToolCallError::Failed(e.message().into()))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -10171,6 +10274,7 @@ args = ["\u0000"]
                 &CancellationToken::new(),
                 Some(&original),
                 None,
+                ToolResultMode::ProjectedText,
             )
             .await
             .unwrap_err();
@@ -10183,6 +10287,7 @@ args = ["\u0000"]
                 &CancellationToken::new(),
                 Some(&current),
                 None,
+                ToolResultMode::ProjectedText,
             )
             .await
             .unwrap();
@@ -10195,6 +10300,7 @@ args = ["\u0000"]
                 &CancellationToken::new(),
                 Some(&current),
                 None,
+                ToolResultMode::ProjectedText,
             )
             .await
             .is_err());
@@ -10383,6 +10489,55 @@ args = ["\u0000"]
             Err(McpOneShotError::NotDispatched(_))
         ));
         assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn strict_tool_text_preserves_one_text_block_and_caps_utf8_bytes() {
+        use serde_json::json;
+
+        let result = json!({"content": [{"type": "text", "text": "one\ntwo\n"}]});
+        assert_eq!(strict_tool_text(&result).unwrap(), "one\ntwo\n");
+
+        let text = "é".repeat(MAX_STRICT_TOOL_TEXT_BYTES / 2);
+        let mut result = json!({"content": [{"type": "text", "text": text}], "isError": false});
+        assert_eq!(strict_tool_text(&result).unwrap(), text);
+        result["content"][0]["text"] = json!(format!("{text}x"));
+        assert!(matches!(
+            strict_tool_text(&result),
+            Err(McpRequestError::Other(_))
+        ));
+    }
+
+    #[test]
+    fn strict_tool_text_rejects_non_text_and_malformed_results_without_echoing_content() {
+        use serde_json::json;
+
+        let private = "do not echo this provider data";
+        let text = json!({"type": "text", "text": private});
+        let image = json!({"type": "image", "data": private, "mimeType": "image/png"});
+        for result in [
+            json!(private),
+            json!({"content": private}),
+            json!({"content": []}),
+            json!({"content": [text, text]}),
+            json!({"content": [image]}),
+            json!({"content": [text, image]}),
+            json!({"content": [{"type": "text", "text": 1}]}),
+            json!({"content": [{"type": "text"}]}),
+            json!({"content": [text], "structuredContent": null}),
+            json!({"content": [text], "structuredContent": {"secret": private}}),
+            json!({"content": [text], "isError": private}),
+            json!({"content": [text], "isError": null}),
+            json!({"isError": true}),
+        ] {
+            let error = strict_tool_text(&result).unwrap_err();
+            assert!(matches!(&error, McpRequestError::Other(_)));
+            assert!(!error.into_message("fake").contains(private));
+        }
+        let result = json!({"content": [text], "isError": true});
+        let error = strict_tool_text(&result).unwrap_err();
+        assert!(matches!(&error, McpRequestError::ToolRejected(_)));
+        assert!(!error.into_message("fake").contains(private));
     }
 
     #[tokio::test]
