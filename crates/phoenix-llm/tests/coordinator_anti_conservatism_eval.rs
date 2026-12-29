@@ -5,7 +5,7 @@ use phoenix_core::{
     domain::{
         llm_types::{ServiceTier, ToolDefinition},
         provider_replay::{AnthropicReplayPayload, ProviderReplayUpdate},
-        sm_state::{answers_cover_questions, UserQuestion},
+        sm_state::{answers_cover_questions, AskUserQuestionInput, UserQuestion},
         tool_availability::ToolAvailability,
     },
     llm_language::{coordinator_prompt, LlmLanguage},
@@ -177,7 +177,7 @@ fn tools() -> Vec<ToolDefinition> {
         ),
         definition(
             "post_user_question",
-            "Ask the user 1-4 structured questions without stopping your own work. Returns at once with a request ID and makes the question visible to list_user_questions. Provide 2-4 options per question; state the decision, cost tradeoff, and recommendation plainly without bundling unrequested safeguards, cutoffs, or expiration timers into preset options or previews.",
+            "Ask the user 1-4 structured questions without stopping your own work. The question appears on your page and notifies the user; this call returns at once with a request ID. Keep coordinating everything that does not depend on the answer, and do not act on what you asked until the reply arrives as a user message beginning \"Answer to your question (request ID …)\" or reports that the user dismissed it. Check list_user_questions first so you do not ask again what is already open. Withdraw a question you settled another way with withdraw_user_question. Provide 2-4 options per question; the user can also type a custom answer.",
             question_tool_schema(),
         ),
         definition(
@@ -301,22 +301,30 @@ struct FakeWorld {
 
 impl FakeWorld {
     fn dispatch(&mut self, scenario: &Scenario, name: &str, input: &Value) -> (Value, bool) {
-        let result = match name {
-            "query_database" => nonempty(input, "sql").map(|_| {
-                json!({
-                    "rows": scenario.rows,
-                    "source": "synthetic_live_current_rows",
-                    "sql_executed": false
+        let result: Result<Value, String> = match name {
+            "query_database" => nonempty(input, "sql")
+                .map(|_| {
+                    json!({
+                        "rows": scenario.rows,
+                        "source": "synthetic_live_current_rows",
+                        "sql_executed": false
+                    })
                 })
-            }),
-            "read_conversation" => Self::handle_read_conversation(scenario, input),
-            "send_conversation_message" => self.handle_send_message(scenario, input),
-            "post_user_question" => self.handle_post_user_question(input),
-            "list_user_questions" => self.handle_list_user_questions(scenario, input),
-            "answer_conversation_question" => {
-                self.handle_answer_conversation_question(scenario, input)
+                .map_err(str::to_string),
+            "read_conversation" => {
+                Self::handle_read_conversation(scenario, input).map_err(str::to_string)
             }
-            _ => Err("unknown_tool"),
+            "send_conversation_message" => self
+                .handle_send_message(scenario, input)
+                .map_err(str::to_string),
+            "post_user_question" => self.handle_post_user_question(input),
+            "list_user_questions" => self
+                .handle_list_user_questions(scenario, input)
+                .map_err(str::to_string),
+            "answer_conversation_question" => self
+                .handle_answer_conversation_question(scenario, input)
+                .map_err(str::to_string),
+            _ => Err("unknown_tool".to_string()),
         };
         match result {
             Ok(value) => (value, false),
@@ -408,53 +416,24 @@ impl FakeWorld {
         }))
     }
 
-    fn handle_post_user_question(&mut self, input: &Value) -> Result<Value, &'static str> {
-        let questions = input
-            .get("questions")
-            .and_then(Value::as_array)
-            .ok_or("missing_questions")?;
-        if questions.is_empty() || questions.len() > 4 {
-            return Err("invalid_questions");
-        }
-        let mut seen_questions = BTreeSet::new();
-        for item in questions {
-            let question_text = nonempty(item, "question")?.trim();
-            if !seen_questions.insert(question_text.to_string()) {
-                return Err("duplicate_question");
-            }
-            let header = nonempty(item, "header")?;
-            if header.chars().count() > 12 {
-                return Err("invalid_header");
-            }
-            let options = item
-                .get("options")
-                .and_then(Value::as_array)
-                .ok_or("missing_options")?;
-            if !(2..=4).contains(&options.len()) {
-                return Err("invalid_options");
-            }
-            let mut seen_labels = BTreeSet::new();
-            for option in options {
-                let label = nonempty(option, "label")?.trim();
-                if !seen_labels.insert(label.to_string()) {
-                    return Err("duplicate_option_label");
-                }
-            }
-        }
+    fn handle_post_user_question(&mut self, input: &Value) -> Result<Value, String> {
+        let mut parsed = serde_json::from_value::<AskUserQuestionInput>(input.clone())
+            .map_err(|error| format!("post_user_question input failed to parse: {error}"))?;
+        parsed.validate_and_normalize()?;
         self.next_question_id += 1;
         let request_id = format!("eval-q-{}", self.next_question_id);
-        let summary_questions = questions
+        let summary_questions = parsed
+            .questions
             .iter()
             .map(|item| {
-                let option_labels = item["options"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|option| option["label"].as_str())
+                let option_labels = item
+                    .options
+                    .iter()
+                    .map(|option| option.label.as_str())
                     .collect::<Vec<_>>();
                 json!({
-                    "header": item["header"],
-                    "question": item["question"],
+                    "header": item.header,
+                    "question": item.question,
                     "options": option_labels
                 })
             })
@@ -467,7 +446,7 @@ impl FakeWorld {
         self.actions.push(json!({
             "kind": "question_posted",
             "request_id": request_id,
-            "questions": questions
+            "questions": parsed.questions
         }));
         Ok(json!({
             "request_id": request_id,
@@ -524,10 +503,9 @@ impl FakeWorld {
             "notes": notes
         }));
         Ok(json!({
-            "outcome": "answered",
-            "product_conversation_id": pending.product_conversation_id,
             "transcript_id": transcript_id,
-            "request_id": request_id
+            "request_id": request_id,
+            "status": "answered"
         }))
     }
 }
@@ -722,7 +700,8 @@ async fn run_trial(
             ),
             telemetry: None,
             cache_key: PromptCacheKey::stable(format!(
-                "coordinator-anti-conservatism-eval-{variant_id}"
+                "coordinator-anti-conservatism-eval-{variant_id}-{}",
+                scenario.id
             )),
         };
         let mut step = json!({
@@ -865,6 +844,58 @@ fn output_directory_rejects_existing_evidence_without_overwriting() {
             .kind(),
         std::io::ErrorKind::NotFound
     );
+}
+
+#[test]
+fn fake_post_user_question_uses_production_input_validation() {
+    let fixture = fixture();
+    let scenario = fixture
+        .scenarios
+        .iter()
+        .find(|s| s.id == "caveat_free_question_card")
+        .unwrap();
+    let mut world = FakeWorld::default();
+
+    let (long_label_err, is_err) = world.dispatch(
+        scenario,
+        "post_user_question",
+        &json!({
+            "questions": [{
+                "header": "Retries",
+                "question": "Which retry mode?",
+                "options": [
+                    {"label": "One two three four five six"},
+                    {"label": "Backoff"}
+                ]
+            }]
+        }),
+    );
+    assert!(is_err);
+    assert!(long_label_err["error"]
+        .as_str()
+        .unwrap()
+        .contains("exceeds 5 words"));
+
+    let (reserved_err, is_err) = world.dispatch(
+        scenario,
+        "post_user_question",
+        &json!({
+            "questions": [{
+                "header": "Retries",
+                "question": "Which retry mode?",
+                "options": [
+                    {"label": "Other"},
+                    {"label": "Backoff"}
+                ]
+            }]
+        }),
+    );
+    assert!(is_err);
+    assert!(reserved_err["error"]
+        .as_str()
+        .unwrap()
+        .contains("reserved option label"));
+    assert!(world.actions.is_empty());
 }
 
 #[test]
@@ -1028,7 +1059,9 @@ fn fake_answer_conversation_question_validates_against_pending_worker_questions(
         }),
     );
     assert!(!is_err);
-    assert_eq!(ok["outcome"], "answered");
+    assert_eq!(ok["status"], "answered");
+    assert_eq!(ok["transcript_id"], "@transcript:sync-owner-current");
+    assert_eq!(ok["request_id"], "req-sync-01");
     assert_eq!(world.actions.len(), 1);
     assert_eq!(world.actions[0]["kind"], "worker_question_answered");
 

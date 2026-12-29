@@ -50,6 +50,7 @@ These verify fixture/rubric separation, live `coordinator_prompt` and per-scenar
 - `query_database` returns synthetic case rows independent of the SQL string; SQL validity and schema discovery are not tested.
 - `read_conversation` exposes fixed synthetic messages with simple numeric cursor paging and exact `#message-` anchor filtering.
 - `send_conversation_message` models `idle -> delivered` and `working -> queued_as_steering` without mutating worker state or proving execution; `awaiting_user_response` and other states fail with `unsupported_fixture_state`.
-- `post_user_question` is non-suspending (matching production Coordinator behavior), records posted questions in `actions`, and makes them visible to subsequent `list_user_questions` calls; no user reply arrives within a single trial.
-- `answer_conversation_question` validates `transcript_id`, `request_id`, exact question coverage, and optional `notes` keys against `pending_worker_questions`, preventing duplicate answers within a trial, without simulating worker resumption.
+- `post_user_question` is non-suspending (matching production Coordinator behavior), validates inputs with `AskUserQuestionInput::validate_and_normalize()`, records posted questions in `actions`, and makes them visible to subsequent `list_user_questions` calls; no user reply arrives within a single trial.
+- `list_user_questions` omits production's anti-polling guard (which errors on repeated calls when the open set has not changed); repeated unchanged calls remain visible in raw step traces rather than erroring.
+- `answer_conversation_question` validates `transcript_id`, `request_id`, exact question coverage, and optional `notes` keys against `pending_worker_questions`, returning `{"transcript_id", "request_id", "status": "answered"}` and preventing duplicate answers within a trial, without simulating worker resumption.
 - No shell, watch-registration, merge, deploy, or lifecycle tools exist in this isolated harness.

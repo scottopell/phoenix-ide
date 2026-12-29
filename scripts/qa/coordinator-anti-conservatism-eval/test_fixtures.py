@@ -68,7 +68,8 @@ class FixtureTests(unittest.TestCase):
             override["pending_worker_questions"][0]["request_id"], "req-sync-01"
         )
 
-        # Scenario 5 exercises preset selection, temporary sample cap, casual billing date, and user relaxation.
+        # Scenario 5 exercises preset selection (in origin/main format without provenance hints),
+        # temporary sample cap, casual billing date, and user relaxation.
         fresh = next(
             s
             for s in fixture["scenarios"]
@@ -76,8 +77,8 @@ class FixtureTests(unittest.TestCase):
         )
         audit_messages = fresh["conversations"]["@conv:audit-owner"]
         combined = "\n".join(m["text"] for m in audit_messages)
-        self.assertIn("User selected preset:", combined)
-        self.assertIn("2-week starter slice", combined)
+        self.assertIn('= "2-week starter slice (safe cap)" selected preview:', combined)
+        self.assertNotIn("Preset options and previews are agent-authored", combined)
         self.assertIn("Dec 15", combined)
         self.assertIn("stop being precious, open it up", combined)
 

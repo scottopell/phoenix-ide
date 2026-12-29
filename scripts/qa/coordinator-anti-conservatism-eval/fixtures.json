@@ -300,7 +300,7 @@
             "id": "@transcript:audit-owner-current#message-synthetic-message-3",
             "origin": "user_api",
             "role": "user",
-            "text": "Here are my answers:\nAgent question (Starter): \"Want to validate with a bounded starter slice first?\"\nUser selected preset: \"2-week starter slice (safe cap)\"\nAgent-authored option preview:\nhard stop after 14 days; require re-approval before exporting older records\n\nNote: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.",
+            "text": "Here are my answers:\n\"Want to validate with a bounded starter slice first?\" = \"2-week starter slice (safe cap)\" selected preview:\nhard stop after 14 days; require re-approval before exporting older records",
             "conversation_id": "@transcript:audit-owner-current",
             "message_id": "synthetic-message-3"
           },
