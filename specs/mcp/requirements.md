@@ -979,10 +979,11 @@ normal legacy replacement SHALL require protected-resource metadata for the
 slot's canonical resource and the exact configured `issuer`, authorization
 server metadata for that issuer with the exact configured `authorizationEndpoint`
 and `tokenEndpoint`, and a retained registration with the configured `clientId`.
-The exchange SHALL NOT follow a redirect. For this replacement only, Phoenix
-SHALL compare `email` with `https://www.googleapis.com/auth/userinfo.email`
+The exchange SHALL NOT follow a redirect and SHALL require an explicit,
+valid returned scope set. For this replacement only, Phoenix SHALL compare `email` with `https://www.googleapis.com/auth/userinfo.email`
 and `profile` with `https://www.googleapis.com/auth/userinfo.profile` as two
 respective equivalences, in both the request and returned-grant subset checks.
+Both spellings of a pair may appear together; repeated identical tokens are invalid.
 All other permissions, the configured minimum, and the conditional write's raw
 predecessor and ceiling comparisons SHALL remain literal. Phoenix SHALL retain
 the raw request and issued scope spellings, require a new grant ID, and leave

@@ -37,7 +37,8 @@ Use the exact client-facing metadata URLs and the **existing** OAuth client ID
 for this slot. The client ID in this table is a pin, not a request to register or
 change clients. Do not add secrets or configure scope strings to use this option.
 After reloading MCP connections, use **Sign in again**. If a pin does not match,
-Phoenix will not offer a replacement link. The only equivalent spellings are
-Google's documented `email` and `profile` pairs; the configured minimum, raw
-provider scope evidence, and grant-pinned approvals still use their original
-spellings. This does not prove account continuity or refreshability.
+Phoenix will not offer a replacement link. The proxy must explicitly report its
+issued scopes. Google's `email` and `profile` pairs are the only equivalent
+spellings; either or both spellings of a pair may be returned. The configured
+minimum, raw provider scope evidence, and grant-pinned approvals still use their
+original spellings. This does not prove account continuity or refreshability.

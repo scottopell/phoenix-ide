@@ -8,6 +8,7 @@ use super::{
     OAuthTokenWrite, RetainedOAuthRequest, RetainedScopeRequest, SupervisorState,
 };
 use crate::oauth::OAuthCallbackError;
+use phoenix_core::domain::mcp_consent::ScopeObservation;
 use phoenix_core::mcp_oauth_grant::{
     exact_gmail_desktop_scopes, GmailDesktopManagementUpgrade, ReadyReplacementScopeCeiling,
     GMAIL_DESKTOP_MANAGEMENT_SCOPES, GMAIL_DESKTOP_READ_SCOPES,
@@ -635,8 +636,9 @@ impl McpClientManager {
         let refresh_target = flow.refresh_target();
         if !response.exact_scope_encoding
             || (target.is_fresh_legacy()
-                && response.scope_observation
-                    == phoenix_core::domain::mcp_consent::ScopeObservation::Unproven)
+                && response.scope_observation == ScopeObservation::Unproven)
+            || (target.uses_legacy_google_identity_proxy()
+                && response.scope_observation != ScopeObservation::Reported)
         {
             return Err(OAuthCallbackError::GrantValidation);
         }

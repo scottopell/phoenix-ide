@@ -548,6 +548,7 @@ impl OAuthStore for MemoryOAuthStore {
                 }
                 ReadyReplacementScopeCeiling::LegacyGoogleIdentity(_) => {
                     expected_target.is_none()
+                        && token.scope_observation == ScopeObservation::Reported
                         && !token.scopes.iter().any(|scope| scope.contains(' '))
                         && ceiling.covers(&token.scopes.join(" "))
                 }

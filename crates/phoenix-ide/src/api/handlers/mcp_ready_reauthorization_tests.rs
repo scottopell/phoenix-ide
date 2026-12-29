@@ -1792,7 +1792,7 @@ async fn bound_identity_scope_journey(home: &Path) {
     const EMAIL: &str = "https://www.googleapis.com/auth/userinfo.email";
     const PROFILE: &str = "https://www.googleapis.com/auth/userinfo.profile";
     let requested = format!("{FIVE} email profile");
-    let issued = format!("{FIVE} {EMAIL} profile");
+    let issued = format!("{FIVE} {EMAIL} email profile");
     let (provider, base, server) = synthetic_provider_with_scope(0, false, requested.clone()).await;
     provider.allow_anonymous.store(true, Ordering::SeqCst);
     *provider.advertised_scopes.lock().unwrap() = requested.split(' ').map(String::from).collect();
@@ -1899,15 +1899,21 @@ async fn bound_identity_scope_journey(home: &Path) {
         .unwrap();
     for (scope, stale, expected) in [
         (
-            json!(format!("{issued} {BROADER_SCOPE}")),
+            Some(json!(format!("{issued} {BROADER_SCOPE}"))),
             false,
             StatusCode::BAD_REQUEST,
         ),
-        (Value::Null, false, StatusCode::BAD_REQUEST),
-        (json!(issued), true, StatusCode::BAD_REQUEST),
-        (json!(issued), false, StatusCode::OK),
+        (
+            Some(json!(format!("{issued} email"))),
+            false,
+            StatusCode::BAD_REQUEST,
+        ),
+        (Some(Value::Null), false, StatusCode::BAD_REQUEST),
+        (None, false, StatusCode::BAD_REQUEST),
+        (Some(json!(issued)), true, StatusCode::BAD_REQUEST),
+        (Some(json!(issued)), false, StatusCode::OK),
     ] {
-        *provider.replacement_scope.lock().unwrap() = Some(scope);
+        *provider.replacement_scope.lock().unwrap() = scope;
         let prepared = settings(&app, &cookie, "POST", START).await;
         assert_eq!(prepared.status(), StatusCode::OK);
         let link = json_body(prepared).await;
@@ -1942,7 +1948,7 @@ async fn bound_identity_scope_journey(home: &Path) {
     let replacement = saved_grant(&db).await;
     assert_ne!(replacement.grant_id, grant);
     assert_eq!(replacement.token.scopes, issued);
-    assert_eq!(provider.exchanges.load(Ordering::Relaxed), 3);
+    assert_eq!(provider.exchanges.load(Ordering::Relaxed), 5);
     assert!(manager
         .bind_native_oauth(SLOT, &provider.endpoint, grant)
         .await

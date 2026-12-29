@@ -963,8 +963,9 @@ rule StartReadyReauthorization {
         -- Only the trusted slot's legacyGoogleIdentityScopes opt-in, bound to
         -- its resource, issuer, endpoints, and retained client, permits the two
         -- Google identity equivalents in the request and returned-grant subset
-        -- checks. The configured minimum, raw saved ceiling fence, and pin checks
-        -- remain literal.
+        -- checks. An opted-in exchange must explicitly report the issued scopes.
+        -- The configured minimum, raw saved ceiling fence, and pin checks remain
+        -- literal.
         -- Never fall back to provider defaults. Refuse to publish a link if a key on
         -- the endpoint already decodes to scope (ASCII case-insensitive).
         -- Preserve other parameters. The live connection stays ready and callable.

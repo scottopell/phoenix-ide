@@ -70,11 +70,11 @@ impl<'a> ReadyReplacementScopeCeiling<'a> {
                 ) else {
                     return false;
                 };
-                let count = requested.len();
-                let requested: std::collections::BTreeSet<_> =
-                    requested.into_iter().map(google_identity_scope).collect();
-                let allowed = allowed.into_iter().map(google_identity_scope).collect();
-                requested.len() == count && requested.is_subset(&allowed)
+                let allowed: std::collections::BTreeSet<_> =
+                    allowed.into_iter().map(google_identity_scope).collect();
+                requested
+                    .into_iter()
+                    .all(|scope| allowed.contains(google_identity_scope(scope)))
             }
         }
     }
