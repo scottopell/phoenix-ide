@@ -1816,6 +1816,7 @@ fn map_conversation_load_error(error: crate::db::DbError) -> SendChatServiceErro
         | crate::db::DbError::DormantGitRepositoryReadinessReceiptTargetMismatch
         | crate::db::DbError::DormantGitRepositoryReadinessReceiptOperationMismatch
         | crate::db::DbError::ProductCreationClaimLost
+        | crate::db::DbError::ProductCreationDeliveryBeginBusy
         | crate::db::DbError::ProductCreationRequestConflict
         | crate::db::DbError::McpManagementGrantProtected
         | crate::db::DbError::CreationCustodyContended) => map_db_internal_error(&other),
@@ -1887,6 +1888,7 @@ fn map_direct_turn_accept_error(error: crate::db::DbError) -> SendChatServiceErr
         | crate::db::DbError::DormantGitRepositoryReadinessReceiptTargetMismatch
         | crate::db::DbError::DormantGitRepositoryReadinessReceiptOperationMismatch
         | crate::db::DbError::ProductCreationClaimLost
+        | crate::db::DbError::ProductCreationDeliveryBeginBusy
         | crate::db::DbError::ProductCreationRequestConflict
         | crate::db::DbError::McpManagementGrantProtected
         | crate::db::DbError::CreationCustodyContended) => map_db_internal_error(&other),

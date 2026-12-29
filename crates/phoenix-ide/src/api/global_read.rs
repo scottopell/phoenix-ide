@@ -3162,6 +3162,7 @@ fn map_db_not_found(e: DbError) -> AppError {
         | DbError::EmberLivenessStale
         | DbError::NamedCoordinatorInputRejected
         | DbError::ProductCreationClaimLost
+        | DbError::ProductCreationDeliveryBeginBusy
         | DbError::ProductCreationRequestConflict
         | DbError::McpManagementGrantProtected
         | DbError::CreationCustodyContended
