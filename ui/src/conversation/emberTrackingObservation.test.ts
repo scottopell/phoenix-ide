@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Message } from '../api';
-import { EMBER_TRACKING_PREFIX, emberTrackingObservation, emberTrackingSummary } from './emberTrackingObservation';
+import { EMBER_TRACKING_PREFIX, LEGACY_EMBER_TRACKING_PREFIX, emberTrackingObservation, emberTrackingSummary } from './emberTrackingObservation';
 
 const summary = { id: 'work-1', kind: 'requested_work', title: 'Review routing', title_truncated: false,
   disposition: 'tracking', revision: 2, review_required: true, latest_evidence_ordinal: 3 };
@@ -14,8 +14,12 @@ function message(value: unknown = observation): Message {
 }
 
 describe('saved Ember tracking observation recognizer', () => {
-  it('recognizes the exact server envelope and complete captured page and selected summary', () => {
+  it('recognizes both current and legacy persisted server envelopes', () => {
     expect(emberTrackingObservation(message())).toEqual(observation);
+    expect(emberTrackingObservation({
+      ...message(),
+      content: { text: LEGACY_EMBER_TRACKING_PREFIX + JSON.stringify(observation), is_meta: true } as Message['content'],
+    })).toEqual(observation);
     expect(emberTrackingObservation(message({ ...observation, requested_item_due_for_review: null, admitted_input_sequence_id: null }))).not.toBeNull();
   });
   it('rejects copied user text, non-meta messages, unsupported attachments and alternate envelopes', () => {
