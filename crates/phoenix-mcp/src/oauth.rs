@@ -829,6 +829,59 @@ pub fn parse_bearer_challenge(header: &str) -> HashMap<String, String> {
     params
 }
 
+/// Accept only one unambiguous Bearer challenge for legacy replacement.
+/// The ordinary compatibility parser deliberately accepts more inputs.
+pub(super) fn exact_legacy_bearer_challenge(header: &str) -> Option<HashMap<String, String>> {
+    if !starts_with_bearer(header.trim_start()) {
+        return None;
+    }
+    let rest = header.trim_start().get(6..)?.trim();
+    let mut quoted = false;
+    let params = rest.split(|ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        ch == ',' && !quoted
+    });
+    let mut result = HashMap::new();
+    for param in params {
+        let (key, value) = param.split_once('=')?;
+        let key = key.trim();
+        let value = value.trim();
+        if !http_token(key) {
+            return None;
+        }
+        let value = if let Some(value) = value.strip_prefix('"') {
+            let value = value.strip_suffix('"')?;
+            if value
+                .bytes()
+                .any(|b| b == b'"' || b == b'\\' || b.is_ascii_control())
+            {
+                return None;
+            }
+            value
+        } else if http_token(value) {
+            value
+        } else {
+            return None;
+        };
+        if result
+            .insert(key.to_ascii_lowercase(), value.to_owned())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+fn http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 /// Whether a 403 challenge is an `insufficient_scope` step-up request
 /// (REQ-MCP-012) rather than a plain authorization denial.
 #[must_use]
@@ -1538,6 +1591,8 @@ pub enum OAuthRequestError {
     Transport(String),
     /// Invalid configuration/protocol/TLS or explicit client/callback setup boundary.
     Permanent(String),
+    /// The retained legacy path could not prove one challenge's parameters.
+    AmbiguousLegacyChallenge,
     /// Temporary HTTP failure; preserve the server-directed delay.
     Retryable {
         detail: String,
@@ -1548,6 +1603,9 @@ pub enum OAuthRequestError {
 impl std::fmt::Display for OAuthRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::AmbiguousLegacyChallenge => {
+                f.write_str("The legacy sign-in challenge is ambiguous")
+            }
             Self::Rejected(detail)
             | Self::Transport(detail)
             | Self::Permanent(detail)
@@ -1588,7 +1646,7 @@ impl OAuthRequestError {
             .filter_map(|error| match error {
                 Self::Retryable { minimum, .. } => Some(*minimum),
                 Self::Transport(_) => Some(std::time::Duration::ZERO),
-                Self::Rejected(_) | Self::Permanent(_) => None,
+                Self::Rejected(_) | Self::Permanent(_) | Self::AmbiguousLegacyChallenge => None,
             })
             .max();
         let detail = format!(
@@ -2742,6 +2800,25 @@ mod tests {
             assert!(!failure.to_string().contains(marker));
             assert!(!refresh.to_string().contains(marker));
         }
+    }
+
+    #[test]
+    fn bounded_legacy_challenge_rejects_ambiguous_parameters() {
+        let challenge = r#"Bearer resource_metadata="https://fixture.invalid/meta?hint=a,b", scope="read,events""#;
+        assert_eq!(
+            exact_legacy_bearer_challenge(challenge).unwrap()["scope"],
+            "read,events"
+        );
+        for suffix in [
+            r#", scope="read""#,
+            r#", Scope="read""#,
+            r#", Bearer scope="read""#,
+            ", scope=\"unclosed",
+        ] {
+            assert!(exact_legacy_bearer_challenge(&format!("{challenge}{suffix}")).is_none());
+        }
+        let repeated = format!(r#"{challenge}, scope="read""#);
+        assert_eq!(parse_bearer_challenge(&repeated)["scope"], "read");
     }
 
     #[test]

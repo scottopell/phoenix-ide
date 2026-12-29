@@ -76,6 +76,14 @@ const PROVIDER_QUERY: &str = "tenant=a%2Bb&hint=scope%3Dread&tag=one&tag=two";
 
 type Params = HashMap<String, String>;
 
+#[derive(Clone, Copy)]
+enum ChallengeFixture {
+    Normal,
+    InvalidWhitespace,
+    DuplicateScope,
+    RepeatedHeader,
+}
+
 struct Provider {
     issuer: String,
     endpoint: String,
@@ -90,7 +98,7 @@ struct Provider {
     resource_metadata_reads: AtomicUsize,
     advertised_scopes: Mutex<Vec<String>>,
     challenge_only: AtomicBool,
-    malformed_challenge: AtomicBool,
+    challenge_fixture: Mutex<ChallengeFixture>,
     unauthenticated_probes: AtomicUsize,
     exchanges: AtomicUsize,
     refreshes: AtomicUsize,
@@ -129,7 +137,7 @@ async fn synthetic_provider(
         resource_metadata_reads: AtomicUsize::new(0),
         advertised_scopes: Mutex::new(Vec::new()),
         challenge_only: AtomicBool::new(false),
-        malformed_challenge: AtomicBool::new(false),
+        challenge_fixture: Mutex::new(ChallengeFixture::Normal),
         unauthenticated_probes: AtomicUsize::new(0),
         sessions: Mutex::default(),
         deletions: AtomicUsize::new(0),
@@ -323,6 +331,32 @@ fn resource_challenge(provider: &Provider, metadata_path: &str, scope: Option<&s
         .into_response()
 }
 
+fn initialize_resource_challenge(provider: &Provider) -> Response {
+    let fixture = *provider.challenge_fixture.lock().unwrap();
+    let scope = match fixture {
+        ChallengeFixture::InvalidWhitespace => format!("{}\tfixture.unused", provider.scope),
+        ChallengeFixture::Normal
+        | ChallengeFixture::DuplicateScope
+        | ChallengeFixture::RepeatedHeader => provider.scope.clone(),
+    };
+    let mut response = resource_challenge(provider, "/challenge-resource", Some(&scope));
+    if matches!(fixture, ChallengeFixture::DuplicateScope) {
+        let first = response.headers()[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap();
+        let repeated = format!("{first}, Scope=\"{scope}\"");
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, repeated.parse().unwrap());
+    } else if matches!(fixture, ChallengeFixture::RepeatedHeader) {
+        let second = format!("Bearer scope=\"{scope}\"");
+        response
+            .headers_mut()
+            .append(header::WWW_AUTHENTICATE, second.parse().unwrap());
+    }
+    response
+}
+
 async fn mcp(
     State(provider): State<Arc<Provider>>,
     headers: HeaderMap,
@@ -348,12 +382,7 @@ async fn mcp(
             assert!(headers.get(header::AUTHORIZATION).is_none());
             assert!(headers.get("mcp-session-id").is_none());
             assert_eq!(message["method"], "initialize");
-            let scope = if provider.malformed_challenge.load(Ordering::SeqCst) {
-                format!("{}\tfixture.unused", provider.scope)
-            } else {
-                provider.scope.clone()
-            };
-            return resource_challenge(&provider, "/challenge-resource", Some(&scope));
+            return initialize_resource_challenge(&provider);
         }
     };
     if bearer != "anonymous" {
@@ -1325,15 +1354,23 @@ async fn assert_discovered_scope_preflight(
     }
     provider.allow_anonymous.store(false, Ordering::SeqCst);
     provider.challenge_only.store(true, Ordering::SeqCst);
-    provider.malformed_challenge.store(true, Ordering::SeqCst);
-    let response = settings(app, cookie, "POST", START).await;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap(),
-        json!({"error":"no_supported_legacy_request"})
-    );
-    provider.malformed_challenge.store(false, Ordering::SeqCst);
+    for fixture in [
+        ChallengeFixture::InvalidWhitespace,
+        ChallengeFixture::DuplicateScope,
+        ChallengeFixture::RepeatedHeader,
+    ] {
+        *provider.challenge_fixture.lock().unwrap() = fixture;
+        let response = settings(app, cookie, "POST", START).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"no_supported_legacy_request"})
+        );
+        expect_ready(app, cookie, ReadyState::Eligible).await;
+        assert!(saved_grant(db).await == *prior);
+    }
+    *provider.challenge_fixture.lock().unwrap() = ChallengeFixture::Normal;
     provider.challenge_only.store(false, Ordering::SeqCst);
     provider.allow_anonymous.store(true, Ordering::SeqCst);
     assert_eq!(provider.consents.load(Ordering::Relaxed), 0);

@@ -516,7 +516,13 @@ impl McpClientManager {
         )
         .await
         .map_err(|_| StartFailed)?
-        .map_err(|_| StartFailed)?;
+        .map_err(|error| {
+            if matches!(error, oauth::OAuthRequestError::AmbiguousLegacyChallenge) {
+                ReadyReauthorizationStartError::NoSupportedLegacyRequest
+            } else {
+                StartFailed
+            }
+        })?;
         if matches!(target.mode, ReadyReauthorizationMode::Legacy)
             && (!flow.consent_request.as_ref().is_some_and(|request| {
                 matches!(
@@ -1261,6 +1267,38 @@ fn usable_replacement_bearer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_discovery_does_not_guess_identity_scope_aliases() {
+        let five = [
+            "fixture.one",
+            "fixture.two",
+            "fixture.three",
+            "fixture.four",
+            "fixture.five",
+        ];
+        let requested: Vec<String> = five
+            .into_iter()
+            .chain(["email", "profile"])
+            .map(str::to_owned)
+            .collect();
+        let saved: Vec<String> = five
+            .into_iter()
+            .chain([
+                "https://www.googleapis.com/auth/userinfo.email",
+                "https://www.googleapis.com/auth/userinfo.profile",
+            ])
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            requested
+                .iter()
+                .filter(|scope| saved.contains(scope))
+                .count(),
+            5
+        );
+        assert!(!supported_discovered_request(&requested, &saved, &[]));
+    }
 
     #[test]
     fn ordinary_missing_advertisement_can_omit_scope_but_legacy_replacement_cannot() {

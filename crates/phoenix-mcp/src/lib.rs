@@ -2298,6 +2298,9 @@ impl RefreshFailure {
             }
             oauth::OAuthRequestError::Rejected(detail)
             | oauth::OAuthRequestError::Permanent(detail) => Self::Permanent(detail),
+            oauth::OAuthRequestError::AmbiguousLegacyChallenge => {
+                Self::Permanent(error.to_string())
+            }
         }
     }
 }
@@ -2561,6 +2564,9 @@ fn token_refresh_failure(error: oauth::OAuthRequestError) -> RefreshFailure {
     match error {
         oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
         oauth::OAuthRequestError::Permanent(detail) => RefreshFailure::Permanent(detail),
+        oauth::OAuthRequestError::AmbiguousLegacyChallenge => {
+            RefreshFailure::Permanent(error.to_string())
+        }
         oauth::OAuthRequestError::Transport(detail) => {
             RefreshFailure::Transient(detail, Duration::ZERO)
         }
@@ -3143,23 +3149,47 @@ fn ordinary_oauth_scopes(
     )
 }
 
-async fn ready_resource_metadata_challenge(url: &str) -> Option<HashMap<String, String>> {
-    let response = oauth::pinned_oauth_http_client().ok()?.post(url)
+async fn ready_resource_metadata_challenge(
+    url: &str,
+    strict: bool,
+) -> Result<Option<HashMap<String, String>>, oauth::OAuthRequestError> {
+    let client = oauth::pinned_oauth_http_client().map_err(oauth::OAuthRequestError::Permanent)?;
+    let response = client.post(url)
         .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
         .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params(http::STREAMABLE_HTTP_VERSION, serde_json::json!({}))}))
-        .send().await.ok()?;
-    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
-        return None;
-    }
-    let challenge = response
+        .send().await.ok();
+    let Some(response) =
+        response.filter(|response| response.status() == reqwest::StatusCode::UNAUTHORIZED)
+    else {
+        return Ok(None);
+    };
+    let mut values = response
         .headers()
-        .get(reqwest::header::WWW_AUTHENTICATE)?
-        .to_str()
-        .ok()?;
-    let challenge = oauth::parse_bearer_challenge(challenge);
-    challenge
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let challenge = if strict {
+        let ambiguous = oauth::OAuthRequestError::AmbiguousLegacyChallenge;
+        if values.next().is_some() {
+            return Err(ambiguous);
+        }
+        oauth::exact_legacy_bearer_challenge(
+            value
+                .to_str()
+                .map_err(|_| oauth::OAuthRequestError::AmbiguousLegacyChallenge)?,
+        )
+        .ok_or(ambiguous)?
+    } else {
+        let Ok(value) = value.to_str() else {
+            return Ok(None);
+        };
+        oauth::parse_bearer_challenge(value)
+    };
+    Ok(challenge
         .contains_key("resource_metadata")
-        .then_some(challenge)
+        .then_some(challenge))
 }
 
 async fn discover_oauth_resource_metadata(
@@ -3176,15 +3206,16 @@ async fn discover_oauth_resource_metadata(
     };
     match oauth::discover_protected_resource_metadata(client, url, challenge, discovery).await {
         Err(error) if retained.is_some() => {
-            let Some(discovered) = ready_resource_metadata_challenge(url).await else {
+            let strict = retained.is_some_and(|request| {
+                matches!(request.scope_request, RetainedScopeRequest::Discover)
+            });
+            let Some(discovered) = ready_resource_metadata_challenge(url, strict).await? else {
                 return Err(error);
             };
             let prm =
                 oauth::discover_protected_resource_metadata(client, url, &discovered, discovery)
                     .await?;
-            if retained.is_some_and(|request| {
-                matches!(request.scope_request, RetainedScopeRequest::Discover)
-            }) {
+            if strict {
                 *challenge = discovered;
             }
             Ok(prm)
@@ -8583,7 +8614,8 @@ impl McpClientManager {
                     oauth::OAuthRequestError::Transport(_) => Some(Duration::ZERO),
                     oauth::OAuthRequestError::Retryable { minimum, .. } => Some(*minimum),
                     oauth::OAuthRequestError::Permanent(_)
-                    | oauth::OAuthRequestError::Rejected(_) => None,
+                    | oauth::OAuthRequestError::Rejected(_)
+                    | oauth::OAuthRequestError::AmbiguousLegacyChallenge => None,
                 };
                 ConnectFailure {
                     message: format!("MCP server '{name}': OAuth authorization failed: {error}"),
