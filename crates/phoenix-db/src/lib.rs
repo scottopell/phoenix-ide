@@ -4824,11 +4824,11 @@ impl Database {
             })
             || predecessor == replacement
             || ceiling.raw().is_empty()
-            || (expected_target.is_some()
-                && matches!(
-                    ceiling,
-                    ReadyReplacementScopeCeiling::LegacyGoogleIdentity(_)
-                ))
+            || (matches!(
+                ceiling,
+                ReadyReplacementScopeCeiling::LegacyGoogleIdentity(_)
+            ) && (expected_target.is_some()
+                || token.scope_observation != ScopeObservation::Reported))
             || token.expires_at <= now
             || !ceiling.covers(&token.scopes)
         {
@@ -21437,6 +21437,23 @@ mod tests {
         next: McpOAuthGrantId,
         new: &McpOAuthTokenWrite,
     ) {
+        let omitted = McpOAuthTokenWrite {
+            scope_observation: ScopeObservation::Omitted,
+            ..new.clone()
+        };
+        assert!(!db
+            .replace_ready_mcp_oauth_token(
+                predecessor,
+                ReadyReplacementScopeCeiling::LegacyGoogleIdentity(ceiling),
+                None,
+                registration,
+                next,
+                &omitted,
+                1,
+                &|| true,
+            )
+            .await
+            .unwrap());
         let mut enlarged = new.clone();
         enlarged.scopes.push_str(" another");
         assert!(!db
