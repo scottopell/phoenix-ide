@@ -1410,6 +1410,114 @@ mod tests {
     }
 
     #[test]
+    fn render_question_answers_falls_back_to_canonical_answer_on_contradictions() {
+        let single = vec![UserQuestion {
+            question: "Which action?".into(),
+            header: "Action".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Delete files".into(),
+                    description: None,
+                    preview: Some("stored preview".into()),
+                },
+                QuestionOption {
+                    label: "Keep files".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }];
+
+        // Contradiction: answers_cover_questions validates canonical `answers` ("Keep files"),
+        // and render_question_answers refuses to substitute conflicting `selected_options`
+        // ("Delete files") or emit its stored preview.
+        let keep_answers = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            "Keep files".to_string(),
+        )]);
+        let conflicting_preset = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert!(answers_cover_questions(
+            &single,
+            &keep_answers,
+            Some(&conflicting_preset)
+        ));
+        let rendered_conflict = render_question_answers(
+            &single,
+            &keep_answers,
+            Some(&conflicting_preset),
+            QuestionResponder::User,
+        );
+        assert_eq!(
+            rendered_conflict,
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Keep files\""
+        );
+        assert!(!rendered_conflict.contains("stored preview"));
+
+        // Contradiction: empty selected_options with custom_answer disagreeing with canonical answer
+        // falls back to canonical answer on both single-select and multi-select.
+        let conflicting_custom = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec![]),
+                custom_answer: Some("Delete files".into()),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &single,
+                &keep_answers,
+                Some(&conflicting_custom),
+                QuestionResponder::User,
+            ),
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Keep files\""
+        );
+
+        let mut multi_actions = single;
+        multi_actions[0].multi_select = true;
+        assert_eq!(
+            render_question_answers(
+                &multi_actions,
+                &keep_answers,
+                Some(&conflicting_custom),
+                QuestionResponder::User,
+            ),
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Keep files\""
+        );
+
+        // Duplicate preset labels in selected_options fall back to canonical answer.
+        let duplicate_answers = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            "Delete files, Delete files".to_string(),
+        )]);
+        let duplicate_annotations = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into(), "Delete files".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi_actions,
+                &duplicate_answers,
+                Some(&duplicate_annotations),
+                QuestionResponder::User,
+            ),
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Delete files, Delete files\""
+        );
+    }
+
+    #[test]
     fn render_question_answers_legacy_fallback_and_exact_label_in_other() {
         let multi = vec![UserQuestion {
             question: "Which capabilities?".into(),

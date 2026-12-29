@@ -214,6 +214,60 @@ final class QuestionToolTests: XCTestCase {
         XCTAssertEqual(QuestionSettlements.answer(to: "Which library?", in: coordinatorText), "date-fns")
     }
 
+    func testProvenancePreservesEmbeddedQuotesInPresetLabelsAndOtherOnlyProvenance() throws {
+        let quotedLabel = #"Use "a", "b""#
+        let single = UserQuestion(
+            question: "Which syntax?", header: "Syntax",
+            options: [.init(label: quotedLabel, description: ""), .init(label: "Plain", description: "")],
+            multiSelect: false)
+        let multi = UserQuestion(
+            question: "Which modes?", header: "Modes",
+            options: [.init(label: quotedLabel, description: ""), .init(label: "Plain", description: "")],
+            multiSelect: true)
+
+        // Singular preset containing `", "` stays intact without splitting.
+        let singleText = """
+        Here are my answers:
+        Agent question (Syntax): "Which syntax?"
+        User selected preset: "Use "a", "b""
+        """
+        XCTAssertEqual(QuestionSettlements.answer(to: "Which syntax?", in: singleText), quotedLabel)
+        let singleChoice = try XCTUnwrap(QuestionUseCard.choice(for: single, status: .answered(singleText)))
+        XCTAssertEqual(singleChoice.labels, [quotedLabel])
+        XCTAssertNil(singleChoice.own)
+
+        // Multi-select plural presets where one label contains `", "` selects both cleanly.
+        let pluralText = """
+        Here are my answers:
+        Agent question (Modes): "Which modes?"
+        User selected presets: "Use "a", "b"", "Plain"
+        """
+        let pluralChoice = try XCTUnwrap(QuestionUseCard.choice(for: multi, status: .answered(pluralText)))
+        XCTAssertEqual(pluralChoice.labels, [quotedLabel, "Plain"])
+        XCTAssertNil(pluralChoice.own)
+
+        // Multi-select preset with embedded `", "` plus custom Other text preserves both.
+        let mixedText = """
+        Here are my answers:
+        Agent question (Modes): "Which modes?"
+        User selected preset: "Use "a", "b""
+        User-written answer: "custom fallback"
+        """
+        let mixedChoice = try XCTUnwrap(QuestionUseCard.choice(for: multi, status: .answered(mixedText)))
+        XCTAssertEqual(mixedChoice.labels, [quotedLabel])
+        XCTAssertEqual(mixedChoice.own, "custom fallback")
+
+        // Other-only answer whose text matches a preset label stays own answer, not selected preset.
+        let otherOnlyText = """
+        Here are my answers:
+        Agent question (Syntax): "Which syntax?"
+        User-written answer: "Plain"
+        """
+        let otherOnlyChoice = try XCTUnwrap(QuestionUseCard.choice(for: single, status: .answered(otherOnlyText)))
+        XCTAssertTrue(otherOnlyChoice.labels.isEmpty)
+        XCTAssertEqual(otherOnlyChoice.own, "Plain")
+    }
+
     func testCoordinatorQuestionResults() {
         XCTAssertEqual(
             QuestionToolResult(toolName: "post_user_question", text: #"{"request_id":"r","status":"posted","next":"x"}"#),
