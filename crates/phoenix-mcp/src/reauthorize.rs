@@ -1220,43 +1220,40 @@ impl ReadyReauthorization {
         record: &OAuthTokenWrite,
     ) -> Result<(), OAuthCallbackError> {
         let config = &self.binding.config;
-        let matches_grant = match self.management_upgrade() {
-            Some(upgrade) => {
-                record.gmail_desktop_binding == Some(upgrade.target())
-                    && record.resource == super::gmail_desktop::RESOURCE
-                    && record.loopback_registration_id.is_none()
-                    && exact_gmail_desktop_scopes(
-                        record.scopes.iter().map(String::as_str),
-                        &GMAIL_DESKTOP_MANAGEMENT_SCOPES,
-                    )
-            }
-            None => {
-                let configured = configured_oauth_scopes(config);
-                let scope_match = match &self.mode {
-                    ReadyReauthorizationMode::DiscoveredLegacy(requested) => {
-                        let bound = self.uses_legacy_google_identity_proxy();
-                        supported_discovered_request(
-                            &record.scopes,
-                            scope_ceiling(requested, bound),
-                            configured,
-                        ) && scope_ceiling(&self.predecessor_scopes, bound)
-                            .covers(&record.scopes.join(" "))
-                    }
-                    ReadyReauthorizationMode::FreshLegacy(scopes) => {
-                        allowed_scopes(&record.scopes, scopes, configured)
-                    }
-                    ReadyReauthorizationMode::Legacy
-                    | ReadyReauthorizationMode::RefreshBound(_)
-                    | ReadyReauthorizationMode::GmailDesktopManagement { .. } => {
-                        allowed_scopes(&record.scopes, &self.predecessor_scopes, configured)
-                    }
-                };
-                scope_match
-                    && required_sign_in(config).is_none_or(|required| {
-                        super::oauth_resource_url(config)
-                            .is_some_and(|url| matches_required_grant(required, url, record))
-                    })
-            }
+        let matches_grant = if let Some(upgrade) = self.management_upgrade() {
+            record.gmail_desktop_binding == Some(upgrade.target())
+                && record.resource == super::gmail_desktop::RESOURCE
+                && record.loopback_registration_id.is_none()
+                && exact_gmail_desktop_scopes(
+                    record.scopes.iter().map(String::as_str),
+                    &GMAIL_DESKTOP_MANAGEMENT_SCOPES,
+                )
+        } else {
+            let configured = configured_oauth_scopes(config);
+            let scope_match = match &self.mode {
+                ReadyReauthorizationMode::DiscoveredLegacy(requested) => {
+                    let bound = self.uses_legacy_google_identity_proxy();
+                    supported_discovered_request(
+                        &record.scopes,
+                        scope_ceiling(requested, bound),
+                        configured,
+                    ) && scope_ceiling(&self.predecessor_scopes, bound)
+                        .covers(&record.scopes.join(" "))
+                }
+                ReadyReauthorizationMode::FreshLegacy(scopes) => {
+                    allowed_scopes(&record.scopes, scopes, configured)
+                }
+                ReadyReauthorizationMode::Legacy
+                | ReadyReauthorizationMode::RefreshBound(_)
+                | ReadyReauthorizationMode::GmailDesktopManagement { .. } => {
+                    allowed_scopes(&record.scopes, &self.predecessor_scopes, configured)
+                }
+            };
+            scope_match
+                && required_sign_in(config).is_none_or(|required| {
+                    super::oauth_resource_url(config)
+                        .is_some_and(|url| matches_required_grant(required, url, record))
+                })
         };
         if !super::http::valid_access_token(&record.access_token)
             || !matches_grant

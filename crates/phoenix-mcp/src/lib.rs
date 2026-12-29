@@ -3296,7 +3296,7 @@ async fn prepare_oauth_flow(
         .as_ref()
         .filter(|request| matches!(request.scope_request, RetainedScopeRequest::Discover))
         .and(configured_oauth)
-        .and_then(|config| config.legacy_google_identity_proxy.as_ref());
+        .and_then(|config| config.legacy_google_identity_proxy.as_deref());
     let client = if desktop {
         oauth::gmail_desktop_token_client()?
     } else if legacy_proxy.is_some() {
@@ -9002,7 +9002,7 @@ impl McpClientManager {
             {
                 return None;
             }
-            oauth.legacy_google_identity_proxy = Some(proxy);
+            oauth.legacy_google_identity_proxy = Some(Box::new(proxy));
         }
         Some(())
     }
@@ -9496,7 +9496,7 @@ pub struct OAuthConfig {
     pub client_id: Option<String>,
     pub callback: Option<LoopbackCallback>,
     pub scopes: Vec<String>,
-    legacy_google_identity_proxy: Option<LegacyGoogleIdentityProxy>,
+    legacy_google_identity_proxy: Option<Box<LegacyGoogleIdentityProxy>>,
     require_sign_in: bool,
     gmail_desktop: GmailDesktopMode,
     gmail_desktop_management: bool,
