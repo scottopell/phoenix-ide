@@ -9869,6 +9869,23 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
             .await
             .unwrap();
     assert_eq!(member, 1);
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(90),
+        crate::runtime::creation_worker::drain_pending_jobs(&state.runtime),
+    )
+    .await
+    .expect("managed worker did not stage the Project")
+    .unwrap();
+    let staged = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(staged.status, "delivery_pending");
+    assert!(staged.claim_token.is_none());
+    let due = phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = 0 WHERE request_id = ?1 AND status = 'delivery_pending'")
+        .bind(&request).execute(db.pool()).await.unwrap();
+    assert_eq!(due.rows_affected(), 1);
     let mut blocker = sqlx::SqliteConnection::connect_with(
         &sqlx::sqlite::SqliteConnectOptions::new().filename(temp.path().join("worker.db")),
     )

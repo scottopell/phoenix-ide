@@ -11309,6 +11309,8 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(db.next_product_creation_deadline().await.unwrap().is_some());
+        let ordinary = staged_delivery(&db, "ordinary-control").await;
+        let ordinary_after = ordinary.claim.lease_until + chrono::Duration::seconds(1);
         db.test_set_product_creation_now(after);
         let managed = db
             .claim_next_product_creation_delivery(
@@ -11321,8 +11323,6 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert_eq!(managed.job.request_id, "inert-project");
-        let ordinary = staged_delivery(&db, "ordinary-control").await;
-        let ordinary_after = ordinary.claim.lease_until + chrono::Duration::seconds(1);
         assert!(db.next_product_creation_deadline().await.unwrap().is_some());
         let claim = db
             .claim_next_product_creation_delivery(
