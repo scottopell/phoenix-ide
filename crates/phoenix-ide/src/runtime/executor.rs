@@ -3203,6 +3203,7 @@ where
     llm_turn_count: u64,
     ordinary_turn_context: Option<OrdinaryTurnContext>,
     coordinator_playbook: Option<crate::coordinator_home::PlaybookSnapshot>,
+    coordinator_user_skills: Option<crate::coordinator_home::UserSkillsSnapshot>,
     /// Whether this sub-agent has been given its grace turn (one extra LLM turn to produce a terminal outcome)
     grace_turn_granted: bool,
     /// Wall-clock marker for the start of the grace turn. The hard-stop fallback
@@ -3473,6 +3474,7 @@ where
             llm_turn_count: 0,
             ordinary_turn_context: None,
             coordinator_playbook: None,
+            coordinator_user_skills: None,
             grace_turn_granted: false,
             grace_turn_started_at: None,
             parent_tool_cycle_count: 0,
@@ -12725,6 +12727,7 @@ where
     fn reset_turn_guidance(&mut self) {
         self.ordinary_turn_context = None;
         self.coordinator_playbook = None;
+        self.coordinator_user_skills = None;
     }
 
     fn requested_tool_discovery_mode(
@@ -12908,6 +12911,21 @@ where
                     .append_to(&mut system_prompt),
                 OrdinaryRequestPurpose::SuccessorCapacity => {
                     capture().append_to(&mut system_prompt);
+                }
+            }
+            if tool_executor.coordinator_skill_catalog().is_some() {
+                if let Some(user_skills_home) = tool_executor.coordinator_user_skills_home() {
+                    let capture_skills =
+                        || crate::coordinator_home::UserSkillsSnapshot::capture(&user_skills_home);
+                    match purpose {
+                        OrdinaryRequestPurpose::Live => self
+                            .coordinator_user_skills
+                            .get_or_insert_with(capture_skills)
+                            .append_to(&mut system_prompt),
+                        OrdinaryRequestPurpose::SuccessorCapacity => {
+                            capture_skills().append_to(&mut system_prompt);
+                        }
+                    }
                 }
             }
             crate::coordinator_home::append_context(&mut system_prompt, home);
