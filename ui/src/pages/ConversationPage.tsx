@@ -341,7 +341,7 @@ function ConversationPageContent({
   // Derived from atom
   const conversationId = atom.conversationId ?? undefined;
   const authoritativeConversation = atom.conversation;
-  const currentChatInputMode = authoritativeConversation?.id === conversationId
+  const currentChatInputMode = authoritativeConversation && authoritativeConversation.id === conversationId
     ? authoritativeConversation.chat_input_mode
     : undefined;
   const [retainedPresentation, setRetainedPresentation] = useState<{
