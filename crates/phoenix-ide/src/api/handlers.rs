@@ -1169,6 +1169,9 @@ async fn enrich_conversation_with_seed(
             enriched.parent_conversation_slug = parent.slug;
         }
     }
+    if state.db.conversation_has_project_mapping(&conv.id).await? {
+        return Ok(enriched);
+    }
     // Reflect current `BrowserSessionManager` state at hydration. The single
     // source of truth is the manager's `HashMap`; the SSE
     // `BrowserSessionState` event keeps the client in sync after this point.

@@ -3500,6 +3500,32 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .unwrap();
     let runtime_id = job.published_conversation_id.as_deref().unwrap();
     let messages = reopened.get_messages(runtime_id).await.unwrap();
+    assert!(reopened
+        .get_conversation_work_scope_context(runtime_id)
+        .await
+        .is_err());
+    let read_state =
+        super::hard_delete_cascade_tests::make_federated_test_state_with_db(reopened.clone());
+    let stream = super::stream_conversation(
+        axum::extract::State(read_state),
+        Path(runtime_id.to_string()),
+        axum::extract::Query(super::StreamConversationQuery::default()),
+    )
+    .await
+    .expect("mapped Project stream")
+    .into_response();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let frames = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(30),
+        super::conversation_cwd_validation_tests::sse_frames(stream, 1),
+    )
+    .await
+    .expect("mapped Project init timed out");
+    assert_eq!(frames[0].0, "init");
+    assert_eq!(frames[0].1["conversation"]["id"], runtime_id);
+    assert_eq!(frames[0].1["conversation"]["browser_session_active"], false);
+    assert_eq!(frames[0].1["messages"].as_array().unwrap().len(), 2);
+
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].message_id, request);
     assert!(
@@ -6733,6 +6759,26 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     let reopened_state =
         super::hard_delete_cascade_tests::make_federated_test_state_with_db(verified.clone());
+    for id in [member_id.as_str(), "ordinary-read-control"] {
+        let response = super::stream_conversation(
+            axum::extract::State(reopened_state.clone()),
+            Path(id.to_string()),
+            axum::extract::Query(super::StreamConversationQuery::default()),
+        )
+        .await
+        .expect("conversation stream")
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let frames = phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(30),
+            super::conversation_cwd_validation_tests::sse_frames(response, 1),
+        )
+        .await
+        .expect("conversation init timed out");
+        assert_eq!(frames[0].0, "init");
+        assert_eq!(frames[0].1["conversation"]["id"], id);
+        assert_eq!(frames[0].1["conversation"]["browser_session_active"], false);
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let terminal_addr = listener.local_addr().unwrap();
     let terminal_server = tokio::spawn(async move {
