@@ -549,6 +549,7 @@ impl McpClientManager {
         Some(result)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn finish_ready_reauthorization(
         self: &Arc<Self>,
         name: &str,
@@ -1120,7 +1121,11 @@ impl ReadyReauthorization {
                     &record.scopes,
                     match &self.mode {
                         ReadyReauthorizationMode::FreshLegacy(scopes) => scopes,
-                        _ => &self.predecessor_scopes,
+                        ReadyReauthorizationMode::Legacy
+                        | ReadyReauthorizationMode::RefreshBound(_)
+                        | ReadyReauthorizationMode::GmailDesktopManagement { .. } => {
+                            &self.predecessor_scopes
+                        }
                     },
                     configured_oauth_scopes(config),
                 ) && required_sign_in(config).is_none_or(|required| {

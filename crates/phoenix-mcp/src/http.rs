@@ -198,8 +198,10 @@ impl HttpTransport {
         let bearer_policy = BearerPolicy::for_endpoint(auth, url)?;
         let base_headers = build_request_headers(name, headers, auth)?;
 
-        #[cfg(not(test))]
+        #[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
         let transport_url = fixture_checked_transport_url(url, bearer_policy)?;
+        #[cfg(all(not(test), not(feature = "gmail-desktop-test-support")))]
+        let transport_url = url.to_owned();
         #[cfg(test)]
         let transport_url = synthetic_transport_url(url, bearer_policy)?;
         let desktop = matches!(bearer_policy, BearerPolicy::GmailDesktop(_));
@@ -1688,10 +1690,9 @@ impl SseFramer {
     }
 }
 
-#[cfg(not(test))]
-fn fixture_checked_transport_url(url: &str, _policy: BearerPolicy) -> Result<String, String> {
-    #[cfg(feature = "gmail-desktop-test-support")]
-    if matches!(_policy, BearerPolicy::GmailDesktop(_)) {
+#[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+fn fixture_checked_transport_url(url: &str, policy: BearerPolicy) -> Result<String, String> {
+    if matches!(policy, BearerPolicy::GmailDesktop(_)) {
         if let Some(endpoint) = gmail_desktop::fixture_url(url) {
             return Ok(endpoint.to_string());
         }

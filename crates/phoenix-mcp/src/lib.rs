@@ -553,6 +553,7 @@ pub enum CachedOrdinaryAccess {
 /// A failed server is retained here with its error rather than vanishing, so a
 /// misconfiguration is distinguishable from a server merely awaiting auth.
 #[derive(Debug, Clone, serde::Serialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent wire flags.
 pub struct McpServerStatus {
     pub name: String,
     pub state: McpConnState,
@@ -3514,6 +3515,7 @@ pub fn install_gmail_desktop_fixture_origin(addr: std::net::SocketAddrV4) {
 /// Derive a synthetic fixture grant's binding using the real Desktop trust loader.
 #[cfg(feature = "gmail-desktop-test-support")]
 #[doc(hidden)]
+#[must_use]
 pub fn gmail_desktop_fixture_binding(path: &Path, name: &str) -> GmailDesktopBinding {
     let config = McpClientManager::read_native_mcp_config(path)
         .expect("valid fixture config")
@@ -5819,11 +5821,11 @@ impl McpClientManager {
                 Ok(entries) => entries.into_iter().collect(),
                 Err(error) => {
                     tracing::warn!(%error, "Could not read saved Gmail Desktop grant inventory");
-                    Default::default()
+                    BTreeMap::new()
                 }
             }
         } else {
-            Default::default()
+            BTreeMap::new()
         };
         let mut statuses = Vec::new();
         for (name, handle) in handles {
@@ -5842,8 +5844,8 @@ impl McpClientManager {
                 SupervisorState::Ready(server) if !server.transport.requires_reviewed_pin() => {
                     server.tools()
                 }
-                SupervisorState::Ready(_) => Vec::new(),
-                SupervisorState::Connecting
+                SupervisorState::Ready(_)
+                | SupervisorState::Connecting
                 | SupervisorState::Recovering
                 | SupervisorState::Failed
                 | SupervisorState::Removed => Vec::new(),
@@ -5989,7 +5991,11 @@ impl McpClientManager {
                     let tools = server.tools();
                     (!server.tools_changed.load(Ordering::Acquire)).then_some(tools)
                 }
-                _ => None,
+                SupervisorState::Ready(_)
+                | SupervisorState::Connecting
+                | SupervisorState::Recovering
+                | SupervisorState::Failed
+                | SupervisorState::Removed => None,
             };
             catalogs.push((name, tools));
         }
@@ -6974,7 +6980,10 @@ impl McpClientManager {
                     None
                 }
             }
-            _ => None,
+            SupervisorState::Connecting
+            | SupervisorState::Recovering
+            | SupervisorState::Failed
+            | SupervisorState::Removed => None,
         };
         let step = match needs_refresh {
             Some(true) => PinnedRecoveryStep::Refresh,
@@ -8806,9 +8815,7 @@ impl McpClientManager {
         Some(())
     }
 
-    fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
-        let mut config = Self::classify_config_entry_inner(name, entry, true)?;
-        Self::apply_native_ember_sharing(entry, &mut config)?;
+    fn apply_native_required_sign_in(entry: &Value, config: &mut McpServerConfig) -> Option<()> {
         if let Some(value) = entry
             .get("oauth")
             .and_then(|oauth| oauth.get("requireSignIn"))
@@ -8817,7 +8824,7 @@ impl McpClientManager {
                 let McpServerConfig::Http {
                     auth: HttpAuth::OAuth(oauth),
                     ..
-                } = &mut config
+                } = config
                 else {
                     return None;
                 };
@@ -8828,6 +8835,13 @@ impl McpClientManager {
                 oauth.require_sign_in = true;
             }
         }
+        Some(())
+    }
+
+    fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
+        let mut config = Self::classify_config_entry_inner(name, entry, true)?;
+        Self::apply_native_ember_sharing(entry, &mut config)?;
+        Self::apply_native_required_sign_in(entry, &mut config)?;
         if let Some(value) = entry
             .get("oauth")
             .and_then(|oauth| oauth.get("gmailDesktop"))
