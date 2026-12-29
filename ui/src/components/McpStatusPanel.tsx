@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useId } from 'react';
 import { api } from '../api';
-import type { McpServerStatus } from '../api';
+import type { McpServerStatus, RemovableGmailDesktopGrant } from '../api';
 import { GroundingSection, GroundingState } from './GroundingPanel';
 import { summarizeMcpStatus } from './groundingSummaries';
 import './McpStatusPanel.css';
@@ -456,12 +456,15 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
     }
   }, [readOnly, fetchStatus, showToast, showError]);
 
-  const removeSavedManagementGrant = async (name: string, grant: string) => {
-    if (!window.confirm(`Remove the saved Gmail login for ${name} from Phoenix? This does not revoke access at Google.`)) return;
+  const removeSavedDesktopGrant = async (name: string, grant: RemovableGmailDesktopGrant) => {
+    const blocked = grant.kind === 'blocked_legacy';
+    const label = blocked ? 'blocked legacy Gmail login' : 'saved Gmail management login';
+    if (!window.confirm(`Remove the ${label} for ${name} from Phoenix? This does not revoke access at Google.`)) return;
     setStatus(revalidateStatus);
     try {
-      await api.removeSavedMcpManagementGrant(name, grant);
-      showToast('Removed the saved Gmail login.', 3000);
+      await api.removeSavedGmailDesktopGrant(name, grant);
+      showToast(blocked ? 'Removed the blocked login. Reload configuration, then sign in again if this server is enabled.'
+        : 'Removed the saved Gmail management login.', 5000);
     } catch {
       showError('Could not remove the saved Gmail login. Check the current status and try again.', 5000);
     } finally {
@@ -535,7 +538,11 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
           : 'No MCP servers connected for this conversation.'}</GroundingState>
       ) : (
         <div className="mcp-panel-body">
-          {servers.map(server => (
+          {servers.map(server => {
+            const savedDesktopGrant = server.saved_desktop_grant;
+            const blockedLegacy = savedDesktopGrant?.kind === 'blocked_legacy';
+            const removalLabel = blockedLegacy ? 'Remove blocked legacy Gmail login' : 'Remove saved Gmail management login';
+            return (
             <div key={server.name} className={`mcp-server-item ${!server.enabled ? 'mcp-server-disabled' : ''}`}>
               <button
                 className="mcp-server-header"
@@ -576,8 +583,8 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                     {server.transport}{server.auth !== 'none' ? ` \u00B7 ${server.auth}` : ''}
                   </span>
                   <span className="mcp-server-state">
-                    {server.state === 'dormant'
-                      ? 'Saved Gmail login · not serving'
+                    {blockedLegacy ? 'Blocked legacy Gmail login · not serving'
+                      : server.state === 'dormant' ? 'Saved Gmail management login · not serving'
                       : server.state === 'failed'
                       ? <span className="mcp-state-failed">failed</span>
                       : server.state === 'connecting' || server.state === 'recovering'
@@ -605,12 +612,12 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                       }
                     : { kind: status.kind === 'stale' ? 'stale' : 'checking', needsCheck: server.ready_reauthorization_attempt_id !== undefined || server.ready_reauthorization_status === 'unavailable' }} />
               )}
-              {management && !readOnly && canToggle && server.saved_management_grant !== undefined && (
+              {management && !readOnly && canToggle && savedDesktopGrant && (
                 <div className="mcp-reauthorize">
                   <button type="button" className="btn-secondary"
-                    aria-label={`Remove saved Gmail login for ${server.name}`}
-                    onClick={() => { if (server.saved_management_grant) void removeSavedManagementGrant(server.name, server.saved_management_grant); }}>
-                    Remove saved Gmail login
+                    aria-label={`${removalLabel} for ${server.name}`}
+                    onClick={() => { void removeSavedDesktopGrant(server.name, savedDesktopGrant); }}>
+                    {removalLabel}
                   </button>
                 </div>
               )}
@@ -628,7 +635,8 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                 )
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

@@ -40,6 +40,20 @@ impl FromStr for McpOAuthGrantId {
     }
 }
 
+/// The protected Gmail Desktop grant kinds the direct owner can remove locally.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovableGmailDesktopGrantKind {
+    Management,
+    BlockedLegacy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct RemovableGmailDesktopGrant {
+    pub grant_id: McpOAuthGrantId,
+    pub kind: RemovableGmailDesktopGrantKind,
+}
+
 /// Nonsecret fingerprint binding a Gmail Desktop grant to its opened-file facts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GmailDesktopBinding {

@@ -1411,7 +1411,11 @@ invariant OneReadyReauthorizationPerSlot {
 --   explicitly bound to management or falls outside the ordinary read-only
 --   scope set. This is independent of readiness, pin eligibility, or opt-in.
 --   A configured grant outside the read-only scope set cannot serve, refresh,
---   or become management authority.
+--   or become management authority. The direct same-host owner inventory
+--   distinguishes this blocked legacy kind from saved management even without
+--   configuration or while disabled. Explicit local removal of either kind
+--   requires the exact slot, current grant ID, and matching kind. Removal
+--   neither initiates consent nor revokes provider authorization.
 -- owner_confirmed_ready_predecessor(srv, confirmed_predecessor, reviewed_request): Bool
 --   A bound grant and a separate legacy request require credential-verified
 --   direct local ingress and the exact grant ID. The legacy compatibility

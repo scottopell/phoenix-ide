@@ -1161,6 +1161,11 @@ export type McpConnState = 'connecting' | 'recovering' | 'ready' | 'unauthorized
 export type McpTransportKind = 'stdio' | 'http';
 export type McpAuthKind = 'none' | 'static' | 'oauth';
 
+export interface RemovableGmailDesktopGrant {
+  grant_id: string;
+  kind: 'management' | 'blocked_legacy';
+}
+
 export interface McpServerStatus {
   name: string;
   /** Lifecycle state surfaced for the panel (REQ-MCP-013, REQ-MCP-018). */
@@ -1176,7 +1181,7 @@ export interface McpServerStatus {
   can_reauthorize?: boolean;
   fresh_permissions_predecessor?: string;
   replacement_predecessor?: string;
-  saved_management_grant?: string;
+  saved_desktop_grant?: RemovableGmailDesktopGrant;
   reauthorization_login_expired?: boolean;
   /** Preparing this replacement requests additional Gmail permissions. */
   reauthorization_adds_gmail_permissions?: boolean;
@@ -2986,8 +2991,8 @@ export const api = {
     return resp.json();
   },
 
-  async removeSavedMcpManagementGrant(name: string, grant: string): Promise<void> {
-    const resp = await fetch(`/api/mcp/servers/${encodeURIComponent(name)}/saved-management-grant/${encodeURIComponent(grant)}`, {
+  async removeSavedGmailDesktopGrant(name: string, grant: RemovableGmailDesktopGrant): Promise<void> {
+    const resp = await fetch(`/api/mcp/servers/${encodeURIComponent(name)}/saved-desktop-grant/${grant.kind}/${encodeURIComponent(grant.grant_id)}`, {
       method: 'DELETE', cache: 'no-store',
     });
     if (!resp.ok) throw new Error('Failed to remove the saved Gmail login');

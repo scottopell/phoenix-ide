@@ -1076,7 +1076,13 @@ Desktop exchange, refresh, and restore SHALL require it, even when
 `oauth.gmailDesktopManagement` is absent or false. A previously saved Desktop
 grant outside that scope set which is not an explicit management replacement
 SHALL be preserved without serving, refresh, automatic deletion, or ordinary
-consent that would overwrite it. Desktop consent SHALL NOT add scopes from
+consent that would overwrite it. The direct same-host owner inventory SHALL
+identify it as blocked legacy, distinct from a reviewed management grant, even
+when configuration is missing or disabled. The explicit local removal action
+SHALL require the exact slot, current grant ID, and blocked legacy kind. It
+SHALL NOT revoke provider authorization or initiate sign-in; an enabled
+configured slot can sign in fresh with the read-only scope set after removal.
+Desktop consent SHALL NOT add scopes from
 discovery, challenges, or previous grants. If an initial response omits `scope`, the
 requested set applies; if a refresh response omits it, the previous granted set
 applies. Desktop code exchange and refresh responses SHALL specify a positive

@@ -31,6 +31,7 @@ use oauth::{
 };
 pub use oauth::{McpOAuthGrantId, OAuthCallbackError, StandardTokenError, TokenHttpClass};
 use phoenix_core::domain::mcp_consent::{ConsentRequestV1, ConsentSource, EffectiveScopeV1};
+use phoenix_core::mcp_oauth_grant::{RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -570,7 +571,7 @@ pub struct McpServerStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replacement_predecessor: Option<McpOAuthGrantId>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub saved_management_grant: Option<McpOAuthGrantId>,
+    pub saved_desktop_grant: Option<RemovableGmailDesktopGrant>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reauthorization_login_expired: bool,
     #[serde(flatten)]
@@ -5834,8 +5835,8 @@ impl McpClientManager {
         let disabled = self.disabled_servers.read().await.clone();
         let redirect_warning = self.oauth.redirect_warning();
         let pending_urls = self.pending_oauth_urls.read().await.clone();
-        let mut saved_management: std::collections::BTreeMap<_, _> = if direct_owner {
-            match self.oauth.store().saved_gmail_management_grants().await {
+        let mut saved_desktop: std::collections::BTreeMap<_, _> = if direct_owner {
+            match self.oauth.store().removable_gmail_desktop_grants().await {
                 Ok(entries) => entries.into_iter().collect(),
                 Err(error) => {
                     tracing::warn!(%error, "Could not read saved Gmail Desktop grant inventory");
@@ -5890,8 +5891,8 @@ impl McpClientManager {
                 }
                 SupervisorState::Removed => continue,
             };
-            let saved_management_grant = saved_management.remove(&name);
-            let (state, pending_url) = if saved_management_grant.is_some() && tools.is_empty() {
+            let saved_desktop_grant = saved_desktop.remove(&name);
+            let (state, pending_url) = if saved_desktop_grant.is_some() && tools.is_empty() {
                 (McpConnState::Dormant, None)
             } else {
                 (state, pending_url)
@@ -5940,7 +5941,7 @@ impl McpClientManager {
                 replacement_predecessor: repair
                     .as_ref()
                     .and_then(reauthorize::ReadyReauthorization::replacement_predecessor),
-                saved_management_grant,
+                saved_desktop_grant,
                 reauthorization_login_expired: repair.is_some_and(|attempt| attempt.login_expired),
                 ready_reauthorization,
                 pending_oauth_url: pending_url,
@@ -5954,11 +5955,11 @@ impl McpClientManager {
         let removal_errors = self.removal_errors.read().await;
         let names: std::collections::BTreeSet<_> = removal_errors
             .keys()
-            .chain(saved_management.keys())
+            .chain(saved_desktop.keys())
             .cloned()
             .collect();
         for name in names {
-            let grant = saved_management.remove(&name);
+            let grant = saved_desktop.remove(&name);
             let error = removal_errors.get(&name).cloned();
             if let Some(status) = statuses.iter_mut().find(|status| status.name == name) {
                 if status.last_error.is_none() {
@@ -5983,7 +5984,7 @@ impl McpClientManager {
                 reauthorization_adds_gmail_permissions: false,
                 replacement_predecessor: None,
                 reauthorization_login_expired: false,
-                saved_management_grant: grant,
+                saved_desktop_grant: grant,
                 ready_reauthorization: ReadyReauthorizationStatus::NoPendingAttempt,
                 pending_oauth_url: None,
                 last_error: error,
@@ -6123,33 +6124,36 @@ impl McpClientManager {
             .await
     }
 
-    /// Remove an explicitly identified local management grant. A connected actor
+    /// Remove an explicitly identified local protected Gmail Desktop grant. A connected actor
     /// is not required; deleting the row fences every management dispatch.
     ///
     /// # Errors
     /// Returns an error if the credential store cannot read or delete the grant.
-    pub async fn remove_saved_gmail_management_grant(
+    pub async fn remove_saved_gmail_desktop_grant(
         &self,
         name: &str,
-        expected: McpOAuthGrantId,
+        expected: RemovableGmailDesktopGrant,
     ) -> Result<bool, String> {
         let gate = self.oauth.mutation_gate(name);
         let _serial = gate.lock().await;
         if !self
             .oauth
             .store()
-            .remove_gmail_management_grant(name, expected)
+            .remove_protected_gmail_desktop_grant(name, expected)
             .await?
         {
             return Ok(false);
         }
-        self.clear_unpersisted_refresh_for(name, expected);
+        if expected.kind == RemovableGmailDesktopGrantKind::BlockedLegacy {
+            return Ok(true);
+        }
+        self.clear_unpersisted_refresh_for(name, expected.grant_id);
         let handle = self.servers.read().await.get(name).cloned();
         if let Some(handle) = handle {
             let snapshot = handle.snapshot();
             if matches!(snapshot.state, SupervisorState::Ready(server)
                 if server.transport.requires_reviewed_pin()
-                    && server.installed_grant() == Some(expected))
+                    && server.installed_grant() == Some(expected.grant_id))
             {
                 handle
                     .fail(
@@ -9403,14 +9407,11 @@ fn is_management_grant(record: &OAuthTokenWrite) -> bool {
 }
 
 fn saved_desktop_blocks_ordinary_restore(record: &OAuthTokenWrite) -> Option<&'static str> {
-    if is_management_grant(record) {
-        Some(SAVED_GMAIL_MANAGEMENT)
-    } else if record.gmail_desktop_binding.is_some()
-        && !ember_desktop_read_only_scopes(&record.scopes)
-    {
-        Some("Saved Gmail Desktop login has scopes outside the configured read-only profile")
-    } else {
-        None
+    match oauth::protected_desktop_grant_kind(record)? {
+        RemovableGmailDesktopGrantKind::Management => Some(SAVED_GMAIL_MANAGEMENT),
+        RemovableGmailDesktopGrantKind::BlockedLegacy => {
+            Some("Saved Gmail Desktop login has scopes outside the configured read-only profile")
+        }
     }
 }
 

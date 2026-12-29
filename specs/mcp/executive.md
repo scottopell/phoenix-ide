@@ -196,8 +196,13 @@ owner-authenticated browser; the short-lived receipt shows the exact save, even
 if the slot is later replaced. Compare it with current `ember_grant` inspection
 before approving a pin. If the receipt is missing, expired, or does not match,
 do not pin the grant. Removing the slot and reloading deletes ordinary saved
-credentials; re-adding it is not recovery. A saved Gmail Desktop management grant
-requires explicit local removal. Ordinary refresh preserves the saved grant lineage
+credentials; re-adding it is not recovery. The direct same-host owner's MCP
+Settings inventory distinguishes saved Gmail Desktop management from blocked
+legacy Gmail Desktop login. Either requires explicit local removal with its
+current identity and kind, even if no configuration is loaded or the slot is
+disabled. Removal does not revoke access at Google. After removing a blocked
+legacy login, reload the enabled configuration and sign in read-only.
+Ordinary refresh preserves the saved grant lineage
 but does not issue a sign-in receipt.
 
 The owner-only same-host `ember_grant` status selector inspects an exact

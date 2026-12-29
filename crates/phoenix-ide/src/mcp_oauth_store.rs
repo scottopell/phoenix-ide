@@ -13,6 +13,7 @@ use crate::tools::mcp::oauth::{
     OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
 };
 use async_trait::async_trait;
+use phoenix_core::mcp_oauth_grant::RemovableGmailDesktopGrant;
 
 #[cfg(all(test, target_os = "linux"))]
 type RotationSavedGate = (
@@ -503,22 +504,22 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|error| error.to_string())
     }
 
-    async fn saved_gmail_management_grants(
+    async fn removable_gmail_desktop_grants(
         &self,
-    ) -> Result<Vec<(String, McpOAuthGrantId)>, String> {
+    ) -> Result<Vec<(String, RemovableGmailDesktopGrant)>, String> {
         self.db
-            .saved_gmail_management_grants()
+            .removable_gmail_desktop_grants()
             .await
             .map_err(|error| error.to_string())
     }
 
-    async fn remove_gmail_management_grant(
+    async fn remove_protected_gmail_desktop_grant(
         &self,
         server_name: &str,
-        grant: McpOAuthGrantId,
+        grant: RemovableGmailDesktopGrant,
     ) -> Result<bool, String> {
         self.db
-            .remove_gmail_management_grant(server_name, grant)
+            .remove_protected_gmail_desktop_grant(server_name, grant)
             .await
             .map_err(|error| error.to_string())
     }

@@ -121,7 +121,8 @@ const STREAMING_ROUTES: &[&str] = &[
 const MAX_REMOTE_QUERY_REQUEST_BODY_BYTES: usize = 100 * 1024;
 
 const MCP_STATUS_PATH: &str = "/api/mcp/status";
-const MCP_SAVED_MANAGEMENT_PATH: &str = "/api/mcp/servers/{name}/saved-management-grant/{grant}";
+const MCP_SAVED_DESKTOP_GRANT_PATH: &str =
+    "/api/mcp/servers/{name}/saved-desktop-grant/{kind}/{grant}";
 const MCP_OAUTH_RECEIPT_PATH: &str = "/api/mcp/oauth/receipt/{id}";
 
 async fn peer_fallback_auth(
@@ -562,8 +563,8 @@ pub(crate) fn create_router_with_inventory(
         )
         .route(MCP_STATUS_PATH, get(mcp_status))
         .route(
-            MCP_SAVED_MANAGEMENT_PATH,
-            delete(remove_mcp_management_grant),
+            MCP_SAVED_DESKTOP_GRANT_PATH,
+            delete(remove_mcp_desktop_grant),
         )
         .route("/api/mcp/reload", post(reload_mcp))
         .route("/api/mcp/servers/{name}/disable", post(disable_mcp_server))
@@ -10550,7 +10551,7 @@ async fn mcp_review_response(
     let inspection = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .is_some_and(|path| path.as_str() == MCP_SAVED_MANAGEMENT_PATH)
+        .is_some_and(|path| path.as_str() == MCP_SAVED_DESKTOP_GRANT_PATH)
         || (request.uri().path() == MCP_STATUS_PATH
             && Query::<McpStatusQuery>::try_from_uri(request.uri()).map_or(
                 true,
@@ -10926,11 +10927,15 @@ async fn mcp_status(
     mcp_inspection_response(response)
 }
 
-async fn remove_mcp_management_grant(
+async fn remove_mcp_desktop_grant(
     State(state): State<AppState>,
     _owner: super::auth::OwnerAuthenticated,
     axum::Extension(ingress): axum::Extension<super::auth::OwnerIngress>,
-    Path((name, grant)): Path<(String, phoenix_core::mcp_oauth_grant::McpOAuthGrantId)>,
+    Path((name, kind, grant_id)): Path<(
+        String,
+        phoenix_core::mcp_oauth_grant::RemovableGmailDesktopGrantKind,
+        phoenix_core::mcp_oauth_grant::McpOAuthGrantId,
+    )>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: axum::http::HeaderMap,
 ) -> StatusCode {
@@ -10944,7 +10949,10 @@ async fn remove_mcp_management_grant(
     }
     match state
         .mcp_manager
-        .remove_saved_gmail_management_grant(&name, grant)
+        .remove_saved_gmail_desktop_grant(
+            &name,
+            phoenix_core::mcp_oauth_grant::RemovableGmailDesktopGrant { grant_id, kind },
+        )
         .await
     {
         Ok(true) => StatusCode::NO_CONTENT,

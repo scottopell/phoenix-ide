@@ -7,6 +7,7 @@ use crate::{
     GmailDesktopMode, McpClientManager, McpServerConfig, OAuthBearer, OAuthCallbackError,
     OAuthHandshakeAction, OAuthRuntime, PendingAuthFlow, SupervisorHandle, SupervisorState,
 };
+use phoenix_core::mcp_oauth_grant::{RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -626,11 +627,19 @@ async fn restore_preserves_a_saved_broader_configured_grant_without_using_it() {
     let retained = store.token("gmail").await.unwrap().unwrap();
     assert_eq!(retained.grant_id, broad_id);
     assert_eq!(retained.token.scopes, broad.scopes);
+    let grant = RemovableGmailDesktopGrant {
+        grant_id: broad_id,
+        kind: RemovableGmailDesktopGrantKind::BlockedLegacy,
+    };
+    assert_eq!(
+        store.removable_gmail_desktop_grants().await.unwrap(),
+        [("gmail".into(), grant)]
+    );
     assert!(store
-        .saved_gmail_management_grants()
+        .remove_protected_gmail_desktop_grant("gmail", grant)
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap());
+    assert!(store.replace_token(&readonly).await.is_ok());
 }
 
 #[tokio::test]

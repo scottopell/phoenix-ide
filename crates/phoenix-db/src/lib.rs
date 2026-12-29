@@ -1052,6 +1052,7 @@ use phoenix_core::mcp_oauth_grant::{
 pub use phoenix_core::mcp_oauth_grant::{
     GmailDesktopBinding, McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
 };
+use phoenix_core::mcp_oauth_grant::{RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind};
 
 /// OAuth credentials for one MCP server, audience-bound to `resource_uri`.
 /// `scopes` is space-separated; `expires_at` is Unix seconds.
@@ -5472,14 +5473,22 @@ impl Database {
         Ok(())
     }
 
-    /// List saved management grants without reading OAuth credentials.
+    /// List protected Gmail Desktop grants without reading OAuth credentials.
     ///
     /// # Errors
     /// Returns a database error if the grant identities cannot be read.
-    pub async fn saved_gmail_management_grants(&self) -> DbResult<Vec<(String, McpOAuthGrantId)>> {
+    pub async fn removable_gmail_desktop_grants(
+        &self,
+    ) -> DbResult<Vec<(String, RemovableGmailDesktopGrant)>> {
+        let [read, read_reversed] = Self::desktop_read_scope_texts();
         let rows = sqlx::query(
-            "SELECT server_name, grant_id FROM mcp_oauth_tokens WHERE gmail_desktop_management = 1 ORDER BY server_name",
+            "SELECT server_name, grant_id, gmail_desktop_management FROM mcp_oauth_tokens
+             WHERE gmail_desktop_binding IS NOT NULL
+               AND (gmail_desktop_management = 1 OR scopes NOT IN (?1, ?2))
+             ORDER BY server_name",
         )
+        .bind(read)
+        .bind(read_reversed)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -5487,29 +5496,44 @@ impl Database {
             .map(|row| {
                 Ok((
                     row.try_get("server_name")?,
-                    decode_mcp_oauth_grant_id(row.try_get("grant_id")?)?,
+                    RemovableGmailDesktopGrant {
+                        grant_id: decode_mcp_oauth_grant_id(row.try_get("grant_id")?)?,
+                        kind: if row.try_get::<bool, _>("gmail_desktop_management")? {
+                            RemovableGmailDesktopGrantKind::Management
+                        } else {
+                            RemovableGmailDesktopGrantKind::BlockedLegacy
+                        },
+                    },
                 ))
             })
             .collect::<Result<_, sqlx::Error>>()?)
     }
 
-    /// Remove only the identified local management grant.
+    /// Remove only the matching slot, current ID, and protected grant kind.
     ///
     /// # Errors
     /// Returns a database error if the deletion cannot be performed.
-    pub async fn remove_gmail_management_grant(
+    pub async fn remove_protected_gmail_desktop_grant(
         &self,
         name: &str,
-        grant: McpOAuthGrantId,
+        grant: RemovableGmailDesktopGrant,
     ) -> DbResult<bool> {
+        let [read, read_reversed] = Self::desktop_read_scope_texts();
         Ok(sqlx::query(
-            "DELETE FROM mcp_oauth_tokens WHERE server_name = ?1 AND grant_id = ?2 AND gmail_desktop_management = 1",
+            "DELETE FROM mcp_oauth_tokens
+             WHERE server_name = ?1 AND grant_id = ?2 AND gmail_desktop_management = ?3
+               AND gmail_desktop_binding IS NOT NULL
+               AND (gmail_desktop_management = 1 OR scopes NOT IN (?4, ?5))",
         )
         .bind(name)
-        .bind(grant.as_bytes().as_slice())
+        .bind(grant.grant_id.as_bytes().as_slice())
+        .bind(grant.kind == RemovableGmailDesktopGrantKind::Management)
+        .bind(read)
+        .bind(read_reversed)
         .execute(&self.pool)
         .await?
-        .rows_affected() == 1)
+        .rows_affected()
+            == 1)
     }
 
     /// Delete the OAuth token unless it is a protected Gmail Desktop grant.
@@ -21942,7 +21966,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broader_configured_desktop_grant_survives_ordinary_credential_cleanup() {
+    async fn blocked_legacy_desktop_grant_requires_exact_owner_removal() {
         let (readonly, _, _) = gmail_desktop_management_tokens();
         let db = Database::open_in_memory().await.unwrap();
         let slot = &readonly.server_name;
@@ -21965,8 +21989,105 @@ mod tests {
         let retained = db.get_mcp_oauth_token(slot).await.unwrap().unwrap();
         assert_eq!(retained.grant_id, saved);
         assert!(retained.token == broad);
-        assert!(db.saved_gmail_management_grants().await.unwrap().is_empty());
-        assert!(!db.remove_gmail_management_grant(slot, saved).await.unwrap());
+        let legacy = RemovableGmailDesktopGrant {
+            grant_id: saved,
+            kind: RemovableGmailDesktopGrantKind::BlockedLegacy,
+        };
+        let unrelated = McpOAuthTokenWrite {
+            server_name: "unrelated".into(),
+            gmail_desktop_binding: None,
+            ..broad.clone()
+        };
+        let unrelated_id = db.replace_mcp_oauth_token(&unrelated).await.unwrap();
+        assert_eq!(
+            db.removable_gmail_desktop_grants().await.unwrap(),
+            [(slot.clone(), legacy)]
+        );
+        for (name, grant) in [
+            (
+                slot.as_str(),
+                RemovableGmailDesktopGrant {
+                    grant_id: McpOAuthGrantId::generate(),
+                    ..legacy
+                },
+            ),
+            (
+                slot.as_str(),
+                RemovableGmailDesktopGrant {
+                    kind: RemovableGmailDesktopGrantKind::Management,
+                    ..legacy
+                },
+            ),
+            ("unrelated", legacy),
+            (
+                "unrelated",
+                RemovableGmailDesktopGrant {
+                    grant_id: unrelated_id,
+                    ..legacy
+                },
+            ),
+        ] {
+            assert!(!db
+                .remove_protected_gmail_desktop_grant(name, grant)
+                .await
+                .unwrap());
+        }
+        assert_eq!(
+            db.get_mcp_oauth_token(slot)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            saved
+        );
+        assert_eq!(
+            db.get_mcp_oauth_token("unrelated")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            unrelated_id
+        );
+        assert!(db
+            .remove_protected_gmail_desktop_grant(slot, legacy)
+            .await
+            .unwrap());
+        assert!(db.get_mcp_oauth_token(slot).await.unwrap().is_none());
+
+        let current = db.replace_mcp_oauth_token(&readonly).await.unwrap();
+        assert_ne!(saved, current);
+        assert!(db
+            .removable_gmail_desktop_grants()
+            .await
+            .unwrap()
+            .is_empty());
+        for kind in [
+            RemovableGmailDesktopGrantKind::BlockedLegacy,
+            RemovableGmailDesktopGrantKind::Management,
+        ] {
+            assert!(!db
+                .remove_protected_gmail_desktop_grant(
+                    slot,
+                    RemovableGmailDesktopGrant {
+                        grant_id: current,
+                        kind
+                    }
+                )
+                .await
+                .unwrap());
+        }
+        assert!(!db
+            .remove_protected_gmail_desktop_grant(slot, legacy)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.get_mcp_oauth_token(slot)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            current
+        );
     }
 
     fn gmail_desktop_management_tokens() -> (
@@ -22355,16 +22476,31 @@ mod tests {
         assert_eq!(saved.grant_id, current_id);
         assert!(saved.token == rotated);
         assert!(db.pending_mcp_oauth_removals().await.unwrap().is_empty());
-        assert!(!db
-            .remove_gmail_management_grant(slot, predecessor)
-            .await
-            .unwrap());
+        let management = RemovableGmailDesktopGrant {
+            grant_id: current_id,
+            kind: RemovableGmailDesktopGrantKind::Management,
+        };
+        for grant in [
+            RemovableGmailDesktopGrant {
+                grant_id: predecessor,
+                ..management
+            },
+            RemovableGmailDesktopGrant {
+                kind: RemovableGmailDesktopGrantKind::BlockedLegacy,
+                ..management
+            },
+        ] {
+            assert!(!db
+                .remove_protected_gmail_desktop_grant(slot, grant)
+                .await
+                .unwrap());
+        }
         assert_eq!(
-            db.saved_gmail_management_grants().await.unwrap(),
-            [(slot.to_owned(), current_id)]
+            db.removable_gmail_desktop_grants().await.unwrap(),
+            [(slot.to_owned(), management)]
         );
         assert!(db
-            .remove_gmail_management_grant(slot, current_id)
+            .remove_protected_gmail_desktop_grant(slot, management)
             .await
             .unwrap());
         assert!(db.get_mcp_oauth_token(slot).await.unwrap().is_none());

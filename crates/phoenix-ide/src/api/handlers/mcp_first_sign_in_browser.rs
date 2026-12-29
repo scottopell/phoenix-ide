@@ -284,6 +284,16 @@ async fn desktop_token(Form(form): Form<HashMap<String, String>>) -> Response {
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if form.get("code").map(String::as_str) == Some("fixture-desktop-read-only-code") {
+        return Json(json!({
+            "access_token": "fixture-desktop-original-access",
+            "refresh_token": "fixture-desktop-original-refresh",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "scope": phoenix_core::mcp_oauth_grant::GMAIL_DESKTOP_READ_SCOPES.join(" "),
+        }))
+        .into_response();
+    }
     if form.get("code").map(String::as_str) != Some("fixture-desktop-code") {
         return (
             StatusCode::BAD_REQUEST,
@@ -426,6 +436,13 @@ fn desktop_provider(traffic: DesktopProvider) -> Router {
                 next.run(request).await
             },
         ))
+        .route(
+            "/fixture/traffic",
+            get(|State(traffic): State<DesktopProvider>| async move {
+                let seen = traffic.lock().unwrap();
+                Json([seen.requests, seen.token_requests, seen.management_deletes])
+            }),
+        )
         .with_state(traffic)
 }
 
@@ -461,7 +478,7 @@ fn serve_desktop_settings(app: TcpListener, state: AppState) -> tokio::task::Joi
 async fn qualify_gmail_desktop_management(_isolation: DesktopBrowserIsolation) {
     use phoenix_core::mcp_oauth_grant::{
         GmailDesktopManagementUpgrade, McpOAuthGrantId, McpOAuthRefreshTarget,
-        GMAIL_DESKTOP_READ_SCOPES,
+        RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind, GMAIL_DESKTOP_READ_SCOPES,
     };
     use phoenix_db::{Database, McpOAuthTokenWrite};
     use phoenix_mcp::{CachedOrdinaryAccess, NativeOAuthGrantReview};
@@ -1012,12 +1029,24 @@ gmailDesktopManagement = {management}
         .await
         .is_err());
     assert!(!serving
-        .remove_saved_gmail_management_grant(GMAIL_SLOT, saved.grant_id)
+        .remove_saved_gmail_desktop_grant(
+            GMAIL_SLOT,
+            RemovableGmailDesktopGrant {
+                grant_id: saved.grant_id,
+                kind: RemovableGmailDesktopGrantKind::Management
+            }
+        )
         .await
         .unwrap());
     assert_eq!(serving.status().await[0].state, McpConnState::Ready);
     assert!(serving
-        .remove_saved_gmail_management_grant(GMAIL_SLOT, replacement)
+        .remove_saved_gmail_desktop_grant(
+            GMAIL_SLOT,
+            RemovableGmailDesktopGrant {
+                grant_id: replacement,
+                kind: RemovableGmailDesktopGrantKind::Management
+            }
+        )
         .await
         .unwrap());
     assert_eq!(serving.status().await[0].state, McpConnState::Failed);
@@ -1031,7 +1060,118 @@ gmailDesktopManagement = {management}
     assert!(db.get_mcp_oauth_token(GMAIL_SLOT).await.unwrap().is_none());
     assert_eq!(traffic.lock().unwrap().management_deletes, 0);
     serving.shutdown().await;
+    qualify_gmail_desktop_legacy_recovery(
+        &db,
+        readonly,
+        &path,
+        &config(false).replace("share_ember_tools = true", "share_ember_tools = false"),
+        &redirect,
+        &upstream,
+        &traffic,
+    )
+    .await;
     provider.abort();
+}
+
+async fn qualify_gmail_desktop_legacy_recovery(
+    db: &phoenix_db::Database,
+    readonly: phoenix_db::McpOAuthTokenWrite,
+    path: &Path,
+    config: &str,
+    redirect: &str,
+    upstream: &str,
+    traffic: &DesktopProvider,
+) {
+    use phoenix_core::mcp_oauth_grant::{
+        RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind, GMAIL_DESKTOP_READ_SCOPES,
+    };
+
+    let before = traffic.lock().unwrap().requests;
+    let broad = phoenix_db::McpOAuthTokenWrite {
+        scopes: format!(
+            "{} https://www.googleapis.com/auth/gmail.messages.modify",
+            readonly.scopes
+        ),
+        ..readonly
+    };
+    let broad_id = db.replace_mcp_oauth_token(&broad).await.unwrap();
+    db.delete_non_management_mcp_oauth_token(GMAIL_SLOT)
+        .await
+        .unwrap();
+    db.disable_mcp_server(GMAIL_SLOT).await.unwrap();
+    std::fs::write(path, "version = 1\n").unwrap();
+    let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", app.local_addr().unwrap());
+    let mut state = make_test_state_with_db(db.clone());
+    state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
+    state.sessions = crate::api::auth::SessionStore::new(
+        db.clone(),
+        crate::api::auth::password_fingerprint(OWNER),
+    );
+    let manager = state.mcp_manager.clone();
+    manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
+        db.clone(),
+    )));
+    manager.set_gmail_desktop_config_path(path.to_owned());
+    manager.set_native_oauth_config_reader(native_config_reader(state.runtime_env.home(), path));
+    manager.set_oauth_redirect_base(base.clone());
+    manager
+        .set_disabled_servers(db.get_disabled_mcp_servers().await.unwrap())
+        .await;
+    manager.reload().await.unwrap();
+    assert!(manager.status().await.is_empty());
+    let legacy = RemovableGmailDesktopGrant {
+        grant_id: broad_id,
+        kind: RemovableGmailDesktopGrantKind::BlockedLegacy,
+    };
+    assert_eq!(
+        manager.status_with_owner_replacement(true).await[0].saved_desktop_grant,
+        Some(legacy)
+    );
+    assert!(manager
+        .remove_saved_gmail_desktop_grant(GMAIL_SLOT, legacy)
+        .await
+        .unwrap());
+    assert!(manager.status_with_owner_replacement(true).await.is_empty());
+    assert!(db.get_mcp_oauth_token(GMAIL_SLOT).await.unwrap().is_none());
+    assert_eq!(traffic.lock().unwrap().requests, before);
+
+    let broad_id = db.replace_mcp_oauth_token(&broad).await.unwrap();
+    let callback = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fresh_redirect = format!("http://{}/oauth/callback", callback.local_addr().unwrap());
+    std::fs::write(path, config.replace(redirect, &fresh_redirect)).unwrap();
+    drop(callback);
+    manager.reload().await.unwrap();
+    manager.wait_for_servers_settled().await;
+    assert!(manager.tool_definitions().await.is_empty());
+    assert_eq!(traffic.lock().unwrap().requests, before);
+    let browser_app = serve_desktop_settings(app, state);
+    run_browser(
+        "gmail-desktop-legacy-recovery",
+        &base,
+        &fresh_redirect,
+        upstream,
+    )
+    .await;
+    manager.wait_for_servers_settled().await;
+    let saved = db.get_mcp_oauth_token(GMAIL_SLOT).await.unwrap().unwrap();
+    assert_ne!(saved.grant_id, broad_id);
+    assert!(!saved.token.gmail_desktop_binding.unwrap().is_management());
+    assert_eq!(
+        saved.token.scopes.split_ascii_whitespace().count(),
+        GMAIL_DESKTOP_READ_SCOPES.len()
+    );
+    assert!(GMAIL_DESKTOP_READ_SCOPES.iter().all(|scope| saved
+        .token
+        .scopes
+        .split_ascii_whitespace()
+        .any(|actual| actual == *scope)));
+    assert!(manager.status_with_owner_replacement(true).await[0]
+        .saved_desktop_grant
+        .is_none());
+    assert_eq!(manager.tool_definitions().await.len(), 4);
+    manager.shutdown().await;
+    browser_app.abort();
 }
 
 const ISOLATED_SCENARIO: &str = "PHOENIX_MCP_BROWSER_ISOLATED";
@@ -1254,9 +1394,11 @@ async fn qualify_browser_children() {
         assert!(stdout.lines().any(|line| line == marker));
         println!("{marker}");
         if scenario == GMAIL_SCENARIO {
-            let removal = "Chromium MCP scenario passed: gmail-desktop-removal";
-            assert!(stdout.lines().any(|line| line == removal));
-            println!("{removal}");
+            for name in ["gmail-desktop-removal", "gmail-desktop-legacy-recovery"] {
+                let marker = format!("Chromium MCP scenario passed: {name}");
+                assert!(stdout.lines().any(|line| line == marker));
+                println!("{marker}");
+            }
         }
     }
 }

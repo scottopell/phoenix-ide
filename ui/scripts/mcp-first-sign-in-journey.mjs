@@ -161,7 +161,7 @@ async function qualifyDesktopManagement(browser, baseURL, password) {
   const [slot] = await response.json();
   assert.equal(slot.name, 'gmail-desktop');
   assert.equal(slot.state, 'dormant');
-  assert.equal(slot.saved_management_grant, saved);
+  assert.deepEqual(slot.saved_desktop_grant, { kind: 'management', grant_id: saved });
   assert.equal(slot.ready_reauthorization_attempt_id, undefined);
   assert.equal(slot.tool_count, 0);
   assert.equal(slot.pending_oauth_url, null);
@@ -178,7 +178,7 @@ async function qualifyDesktopRemoval(browser, baseURL, password) {
     ? route.continue() : route.abort());
   const login = await context.request.post('/api/auth/login', { headers, data: { password } });
   assert.equal(login.status(), 200);
-  const apiPath = '/api/mcp/servers/gmail-desktop/saved-management-grant/';
+  const apiPath = '/api/mcp/servers/gmail-desktop/saved-desktop-grant/management/';
   const status = await context.request.get('/api/mcp/status', { headers });
   assert.equal(status.status(), 200);
   assert.equal(status.headers()['cache-control'], 'no-store');
@@ -187,24 +187,25 @@ async function qualifyDesktopRemoval(browser, baseURL, password) {
   assert.equal(slot.state, 'dormant');
   assert.equal(slot.tool_count, 0);
   assert.equal(slot.pending_oauth_url, null);
-  assert.match(slot.saved_management_grant, new RegExp(`^${UUID_PATTERN}$`));
+  assert.equal(slot.saved_desktop_grant.kind, 'management');
+  assert.match(slot.saved_desktop_grant.grant_id, new RegExp(`^${UUID_PATTERN}$`));
 
   phase = 'Desktop removal rejects stale and forwarded requests';
   assert.equal((await context.request.delete(`${apiPath}00000000-0000-4000-8000-000000000000`, { headers })).status(), 409);
-  const exactPath = `${apiPath}${slot.saved_management_grant}`;
+  const exactPath = `${apiPath}${slot.saved_desktop_grant.grant_id}`;
   const forwarded = { ...headers, 'x-real-ip': '127.0.0.1' };
   assert.equal((await context.request.delete(exactPath, { headers: forwarded })).status(), 403);
   assert.deepEqual(await (await context.request.get('/api/mcp/status', { headers: forwarded })).json(), []);
 
   const page = await context.newPage();
   await page.goto('/settings/mcp');
-  await page.getByText('Saved Gmail login · not serving').waitFor();
-  const remove = page.getByRole('button', { name: 'Remove saved Gmail login for gmail-desktop' });
+  await page.getByText('Saved Gmail management login · not serving').waitFor();
+  const remove = page.getByRole('button', { name: 'Remove saved Gmail management login for gmail-desktop' });
   phase = 'Desktop removal requires owner confirmation, even when unconfigured';
   page.once('dialog', dialog => dialog.dismiss());
   await remove.click();
-  assert.equal((await (await context.request.get('/api/mcp/status', { headers })).json())[0].saved_management_grant,
-    slot.saved_management_grant);
+  assert.equal((await (await context.request.get('/api/mcp/status', { headers })).json())[0].saved_desktop_grant.grant_id,
+    slot.saved_desktop_grant.grant_id);
   page.once('dialog', dialog => dialog.accept());
   const [deleted] = await Promise.all([
     page.waitForResponse(response => response.url() === `${origin}${exactPath}` && response.request().method() === 'DELETE'),
@@ -216,7 +217,111 @@ async function qualifyDesktopRemoval(browser, baseURL, password) {
   await context.close();
 }
 
+async function qualifyDesktopLegacyRecovery(browser, baseURL, password) {
+  const context = await browser.newContext({ baseURL, serviceWorkers: 'block' });
+  context.setDefaultTimeout(10000);
+  const origin = new URL(baseURL).origin;
+  const headers = { origin };
+  const callback = new URL(process.env.PHOENIX_MCP_FIXTURE_CALLBACK);
+  const scopes = ['gmail.messages.readonly', 'gmail.labels.readonly']
+    .map(scope => `https://www.googleapis.com/auth/${scope}`).sort();
+  let consents = 0;
+  await context.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (url.origin === origin || url.href.split('?')[0] === callback.href) {
+      await route.continue();
+    } else if (url.href.split('?')[0] === 'https://accounts.google.com/o/oauth2/v2/auth') {
+      assert.equal(url.searchParams.get('redirect_uri'), callback.href);
+      assert.equal(url.searchParams.get('client_id'), 'synthetic-public-client');
+      assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
+      assert.ok(url.searchParams.get('code_challenge'));
+      assert.deepEqual(url.searchParams.get('scope').split(' ').sort(), scopes);
+      const state = url.searchParams.get('state');
+      assert.ok(state);
+      const redirect = new URL(callback);
+      redirect.searchParams.set('state', state);
+      redirect.searchParams.set('code', 'fixture-desktop-read-only-code');
+      consents++;
+      await route.fulfill({ status: 302, headers: { location: redirect.href } });
+    } else {
+      await route.abort();
+    }
+  });
+  assert.equal((await context.request.post('/api/auth/login', { headers, data: { password } })).status(), 200);
+  const inspect = async () => {
+    const response = await context.request.get('/api/mcp/status', { headers });
+    assert.equal(response.status(), 200);
+    assert.equal(response.headers()['cache-control'], 'no-store');
+    const [server] = await response.json();
+    assert.equal(server.name, 'gmail-desktop');
+    return server;
+  };
+  const provider = new URL(process.env.PHOENIX_MCP_FIXTURE_PROVIDER);
+  const traffic = async () => {
+    const response = await context.request.get(new URL('/fixture/traffic', provider).href);
+    assert.equal(response.status(), 200);
+    return response.json();
+  };
+  const before = await traffic();
+  const blocked = await inspect();
+  assert.notEqual(blocked.state, 'ready');
+  assert.equal(blocked.enabled, false);
+  assert.deepEqual(blocked.tools, []);
+  assert.equal(blocked.pending_oauth_url, null);
+  assert.equal(blocked.saved_desktop_grant.kind, 'blocked_legacy');
+  const id = blocked.saved_desktop_grant.grant_id;
+  assert.match(id, new RegExp(`^${UUID_PATTERN}$`));
+  const stem = '/api/mcp/servers/gmail-desktop/saved-desktop-grant';
+  for (const path of [`${stem}/management/${id}`, `${stem}/blocked_legacy/00000000-0000-4000-8000-000000000000`]) {
+    assert.equal((await context.request.delete(path, { headers })).status(), 409);
+  }
+  const forwarded = { ...headers, 'x-real-ip': '127.0.0.1' };
+  const forwardedStatus = await context.request.get('/api/mcp/status', { headers: forwarded });
+  assert.equal(forwardedStatus.status(), 200);
+  assert.ok((await forwardedStatus.json()).every(server => server.saved_desktop_grant === undefined));
+  assert.equal((await context.request.delete(`${stem}/blocked_legacy/${id}`, { headers: forwarded })).status(), 403);
+  const page = await context.newPage();
+  await page.goto('/settings/mcp');
+  await page.getByText('Blocked legacy Gmail login · not serving', { exact: true }).waitFor();
+  const signIn = page.getByRole('link', { name: /^Sign in to gmail-desktop/ });
+  assert.equal(await signIn.count(), 0);
+  const remove = page.getByRole('button', { name: 'Remove blocked legacy Gmail login for gmail-desktop' });
+  await remove.waitFor();
+  page.once('dialog', async dialog => {
+    assert.match(dialog.message(), /does not revoke access at Google/);
+    await dialog.accept();
+  });
+  const [deleted] = await Promise.all([
+    page.waitForResponse(response => response.url() === `${origin}${stem}/blocked_legacy/${id}`
+      && response.request().method() === 'DELETE'),
+    remove.click(),
+  ]);
+  assert.equal(deleted.status(), 204);
+  await remove.waitFor({ state: 'detached' });
+  const removed = await inspect();
+  assert.equal(removed.saved_desktop_grant, undefined);
+  assert.equal(removed.enabled, false);
+  assert.equal(removed.pending_oauth_url, null);
+  assert.equal(consents, 0);
+  assert.deepEqual(await traffic(), before);
+
+  phase = 'legacy recovery enables fresh read-only sign-in';
+  const enable = await context.request.post('/api/mcp/servers/gmail-desktop/enable', { headers });
+  assert.ok(enable.ok());
+  await page.getByRole('button', { name: 'Reload configuration' }).click();
+  const [popup] = await Promise.all([page.waitForEvent('popup'), signIn.click()]);
+  await popup.getByRole('heading', { name: 'Authorization complete' }).waitFor();
+  assert.equal(new URL(popup.url()).origin, origin);
+  assert.equal(consents, 1);
+  const [, tokensAfter, deletesAfter] = await traffic();
+  assert.equal(tokensAfter, before[1] + 1);
+  assert.equal(deletesAfter, before[2]);
+  assert.equal((await context.request.delete(`${stem}/blocked_legacy/${id}`, { headers })).status(), 409);
+  await context.close();
+}
+
 async function qualifyPublicClient(browser, baseURL, password) {
+
   const callbackUrl = new URL(process.env.PHOENIX_MCP_FIXTURE_CALLBACK);
   const providerOrigin = new URL(process.env.PHOENIX_MCP_FIXTURE_PROVIDER).origin;
   const fixtureOrigin = new URL(baseURL).origin;
@@ -693,7 +798,7 @@ try {
   const scenario = process.env.PHOENIX_MCP_FIXTURE_SCENARIO ?? 'public-client';
   if (scenario !== 'public-client') {
     phase = 'Desktop isolation';
-    assert.ok(scenario === 'gmail-desktop-management' || scenario === 'gmail-desktop-removal');
+    assert.ok(['gmail-desktop-management', 'gmail-desktop-removal', 'gmail-desktop-legacy-recovery'].includes(scenario));
     requireDesktopIsolation();
     phase = 'launch';
   }
@@ -715,6 +820,9 @@ try {
   } else if (scenario === 'gmail-desktop-removal') {
     phase = 'management inventory after config loss';
     await qualifyDesktopRemoval(browser, baseURL, password);
+  } else if (scenario === 'gmail-desktop-legacy-recovery') {
+    phase = 'legacy owner recovery';
+    await qualifyDesktopLegacyRecovery(browser, baseURL, password);
   } else {
     assert.equal(scenario, 'public-client');
     await qualifyPublicClient(browser, baseURL, password);

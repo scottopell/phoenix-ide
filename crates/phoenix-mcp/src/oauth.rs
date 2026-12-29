@@ -17,6 +17,7 @@ use phoenix_core::domain::mcp_consent::{
 use phoenix_core::mcp_oauth_grant::{
     exact_gmail_desktop_scopes, GMAIL_DESKTOP_MANAGEMENT_SCOPES, GMAIL_DESKTOP_READ_SCOPES,
 };
+use phoenix_core::mcp_oauth_grant::{RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -258,21 +259,21 @@ pub trait OAuthStore: Send + Sync {
         server_name: &str,
         predecessor: McpOAuthGrantId,
     ) -> Result<(), String>;
-    async fn saved_gmail_management_grants(
+    async fn removable_gmail_desktop_grants(
         &self,
-    ) -> Result<Vec<(String, McpOAuthGrantId)>, String> {
+    ) -> Result<Vec<(String, RemovableGmailDesktopGrant)>, String> {
         Ok(Vec::new())
     }
 
-    async fn remove_gmail_management_grant(
+    async fn remove_protected_gmail_desktop_grant(
         &self,
         _server_name: &str,
-        _grant: McpOAuthGrantId,
+        _grant: RemovableGmailDesktopGrant,
     ) -> Result<bool, String> {
-        Err("Gmail Desktop management grant removal is unsupported by this store".into())
+        Err("Protected Gmail Desktop grant removal is unsupported by this store".into())
     }
 
-    /// Automatic slot cleanup; leaves saved Gmail Desktop management grants intact.
+    /// Automatic slot cleanup; leaves protected Gmail Desktop grants intact.
     /// Configuration removal uses `record_removal` and `complete_removal`.
     async fn delete_token(&self, server_name: &str) -> Result<(), String>;
     async fn record_removal(&self, server_name: &str) -> Result<(), String>;
@@ -316,10 +317,24 @@ fn exact_management_scopes(scopes: &[String]) -> bool {
     )
 }
 
+pub(super) fn protected_desktop_grant_kind(
+    token: &OAuthTokenWrite,
+) -> Option<RemovableGmailDesktopGrantKind> {
+    match token.gmail_desktop_binding? {
+        GmailDesktopBinding::SharedManagement(_) => {
+            Some(RemovableGmailDesktopGrantKind::Management)
+        }
+        GmailDesktopBinding::Configured(_)
+            if !crate::ember_desktop_read_only_scopes(&token.scopes) =>
+        {
+            Some(RemovableGmailDesktopGrantKind::BlockedLegacy)
+        }
+        GmailDesktopBinding::Configured(_) => None,
+    }
+}
+
 fn protects_saved_desktop_grant(token: &OAuthTokenWrite) -> bool {
-    token.gmail_desktop_binding.is_some_and(|binding| {
-        binding.is_management() || !crate::ember_desktop_read_only_scopes(&token.scopes)
-    })
+    protected_desktop_grant_kind(token).is_some()
 }
 
 #[async_trait]
@@ -670,34 +685,34 @@ impl OAuthStore for MemoryOAuthStore {
         Ok(())
     }
 
-    async fn saved_gmail_management_grants(
+    async fn removable_gmail_desktop_grants(
         &self,
-    ) -> Result<Vec<(String, McpOAuthGrantId)>, String> {
+    ) -> Result<Vec<(String, RemovableGmailDesktopGrant)>, String> {
         let tokens = self.tokens.lock().unwrap();
         Ok(tokens
             .iter()
-            .filter(|(_, record)| {
-                record
-                    .token
-                    .gmail_desktop_binding
-                    .is_some_and(GmailDesktopBinding::is_management)
+            .filter_map(|(name, record)| {
+                let kind = protected_desktop_grant_kind(&record.token)?;
+                Some((
+                    name.clone(),
+                    RemovableGmailDesktopGrant {
+                        grant_id: record.grant_id,
+                        kind,
+                    },
+                ))
             })
-            .map(|(name, record)| (name.clone(), record.grant_id))
             .collect())
     }
 
-    async fn remove_gmail_management_grant(
+    async fn remove_protected_gmail_desktop_grant(
         &self,
         server_name: &str,
-        grant: McpOAuthGrantId,
+        grant: RemovableGmailDesktopGrant,
     ) -> Result<bool, String> {
         let mut tokens = self.tokens.lock().unwrap();
         if tokens.get(server_name).is_some_and(|record| {
-            record.grant_id == grant
-                && record
-                    .token
-                    .gmail_desktop_binding
-                    .is_some_and(GmailDesktopBinding::is_management)
+            record.grant_id == grant.grant_id
+                && protected_desktop_grant_kind(&record.token) == Some(grant.kind)
         }) {
             tokens.remove(server_name);
             Ok(true)
