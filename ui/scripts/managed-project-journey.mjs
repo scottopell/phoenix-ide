@@ -12,10 +12,25 @@ try {
   assert.equal((await context.request.post('/api/auth/login', { data: { password } })).status(), 200);
   const page = await context.newPage();
   const recentResponses = [];
+  const browserErrors = [];
+  let latestSnapshot = null;
+  page.on('pageerror', error => browserErrors.push(error.message.slice(0, 500)));
+  page.on('requestfailed', request => {
+    if (new URL(request.url()).pathname.startsWith('/api/conversation-reads/')) {
+      recentResponses.push({ path: new URL(request.url()).pathname, failure: request.failure()?.errorText });
+      if (recentResponses.length > 30) recentResponses.shift();
+    }
+  });
   page.on('response', response => {
-    if (response.url().includes('/api/product-conversations/')) {
-      recentResponses.push({ url: response.url(), status: response.status() });
-      if (recentResponses.length > 10) recentResponses.shift();
+    const path = new URL(response.url()).pathname;
+    if (path.startsWith('/api/conversation-reads/') || path.startsWith('/api/product-conversation-reads/')) {
+      recentResponses.push({ path, status: response.status() });
+      if (recentResponses.length > 30) recentResponses.shift();
+      if (path === '/api/product-conversation-reads/snapshot' && response.ok()) {
+        response.json().then(snapshot => {
+          latestSnapshot = { lifecycle: snapshot.ordinary_lifecycle, transcript: snapshot.latest_transcript_row_id, opening: snapshot.latest_opening };
+        }).catch(() => {});
+      }
     }
   });
   page.setDefaultTimeout(30000);
@@ -54,7 +69,9 @@ try {
   } catch (error) {
     console.error('managed journey composer diagnostics:', JSON.stringify({
       requestId: body.request_id, productId: body.product_conversation_id, url: page.url(),
-      body: (await page.locator('body').innerText()).slice(0, 4000), recentResponses,
+      body: (await page.locator('body').innerText()).slice(0, 4000), recentResponses, latestSnapshot,
+      composerOwnerCount: await page.getByTestId('product-conversation-composer').count(),
+      inputCount: await page.locator('#message-input').count(), browserErrors: browserErrors.slice(-10),
     }));
     throw error;
   }
