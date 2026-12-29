@@ -6566,6 +6566,7 @@ impl RuntimeManager {
             );
         Ok(ToolRegistryExecutor::builtin_only(registry, agent_catalog)
             .with_coordinator_skill_catalog(coordinator_catalog)
+            .with_coordinator_user_skills_home(self.runtime_home.clone())
             .with_coordinator_extensions(coordinator_extensions))
     }
 
@@ -6606,7 +6607,11 @@ impl RuntimeManager {
             self,
             conversation_id.to_owned(),
         ));
-        Ok(ToolRegistry::coordinator(coordinator_tools, catalog))
+        Ok(ToolRegistry::coordinator_with_user_skills(
+            coordinator_tools,
+            catalog,
+            self.runtime_home.clone(),
+        ))
     }
 
     async fn project_mapping_request(

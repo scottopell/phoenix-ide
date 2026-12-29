@@ -1071,6 +1071,29 @@ impl ToolRegistry {
         Self { tools }
     }
 
+    /// Combine the core Coordinator tools, host-supplied tools, authenticated
+    /// built-in catalog, and user-level home skill directory (Ember only).
+    #[must_use]
+    pub fn coordinator_with_user_skills(
+        mut global_read_tools: Vec<Arc<dyn Tool>>,
+        coordinator_catalog: Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog>,
+        user_skills_home: std::path::PathBuf,
+    ) -> Self {
+        let mut tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(ThinkTool),
+            Arc::new(SpawnAgentsTool::new().for_coordinator()),
+            Arc::new(ContinueSubagentTool),
+        ];
+        tools.push(Arc::new(
+            SkillTool::for_global_coordinator_with_user_skills(
+                coordinator_catalog,
+                user_skills_home,
+            ),
+        ));
+        tools.append(&mut global_read_tools);
+        Self { tools }
+    }
+
     /// Add the operator-installed skill reader. The authenticated `skill` tool
     /// and its catalog are not touched.
     #[must_use]

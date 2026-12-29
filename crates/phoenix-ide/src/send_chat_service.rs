@@ -288,12 +288,13 @@ impl SendChatApplicationService {
             .get_conversation(conversation_id)
             .await
             .map_err(|error| SendChatServiceError::Internal(error.to_string()))?;
-        let expanded = expand_message(
+        let expanded = expand_message_with_home(
             &self.db,
             &conversation.id,
             &conversation.cwd,
             text,
             expansion_policy,
+            Some(self.runtime.runtime_home()),
         )
         .await?;
         let submitted = SubmittedDirectTurnIdentity {
@@ -902,7 +903,13 @@ impl SendChatApplicationService {
         }
 
         let validated_files = validate_files(&self.db, &req).await?;
-        let expanded = expand_request(&self.db, &conversation, &req).await?;
+        let expanded = expand_request(
+            &self.db,
+            &conversation,
+            &req,
+            Some(self.runtime.runtime_home()),
+        )
+        .await?;
         let acceptance_state = match self
             .effective_state(&conversation.id, &conversation.state)
             .await
@@ -1493,13 +1500,15 @@ async fn expand_request(
     db: &crate::db::Database,
     conversation: &crate::db::Conversation,
     req: &SendChatRequest,
+    user_skills_home: Option<&std::path::Path>,
 ) -> Result<ExpandedDispatchMessage, SendChatServiceError> {
-    expand_message(
+    expand_message_with_home(
         db,
         &conversation.id,
         &conversation.cwd,
         &req.text,
         req.expansion_policy,
+        user_skills_home,
     )
     .await
 }
@@ -1521,6 +1530,17 @@ pub(crate) async fn expand_message(
     text: &str,
     policy: MessageExpansionPolicy,
 ) -> Result<ExpandedDispatchMessage, SendChatServiceError> {
+    expand_message_with_home(db, conversation_id, cwd, text, policy, None).await
+}
+
+pub(crate) async fn expand_message_with_home(
+    db: &crate::db::Database,
+    conversation_id: &str,
+    cwd: &str,
+    text: &str,
+    policy: MessageExpansionPolicy,
+    user_skills_home: Option<&std::path::Path>,
+) -> Result<ExpandedDispatchMessage, SendChatServiceError> {
     let expanded = if policy == MessageExpansionPolicy::GeneratedPredecessorContext {
         crate::message_expander::ExpandedMessage {
             display_text: text.to_string(),
@@ -1530,15 +1550,38 @@ pub(crate) async fn expand_message(
     } else if matches!(
         policy,
         MessageExpansionPolicy::LiteralText | MessageExpansionPolicy::RemoteLiteralText { .. }
-    ) || db
-        .is_coordinator_conversation(conversation_id)
-        .await
-        .map_err(|e| SendChatServiceError::Internal(e.to_string()))?
-    {
+    ) {
         crate::message_expander::ExpandedMessage {
             display_text: text.to_string(),
             llm_text: text.to_string(),
             skill_invocation: None,
+        }
+    } else if db
+        .is_coordinator_conversation(conversation_id)
+        .await
+        .map_err(|e| SendChatServiceError::Internal(e.to_string()))?
+    {
+        let is_ember = match db.get_conversation(conversation_id).await {
+            Ok(conv) => matches!(
+                db.coordinator_identity(&conv.product_conversation_id).await,
+                Ok(phoenix_db::named_coordinators::CoordinatorIdentity::Ember)
+            ),
+            Err(_) => false,
+        };
+        if is_ember {
+            crate::message_expander::expand_user_skills(text, user_skills_home).map_err(
+                |error| SendChatServiceError::Expansion {
+                    message: error.to_string(),
+                    error_type: error.error_type(),
+                    reference: error.reference(),
+                },
+            )?
+        } else {
+            crate::message_expander::ExpandedMessage {
+                display_text: text.to_string(),
+                llm_text: text.to_string(),
+                skill_invocation: None,
+            }
         }
     } else {
         let resolution_root = crate::resolution_root::ResolutionRoot::working_dir(cwd);
@@ -3009,6 +3052,54 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn ember_expands_user_level_slash_skills_only_on_expand_references() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let ember = db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let skill_dir = home.path().join(".agents/skills/question-restrictions");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: question-restrictions\ndescription: Reset\n---\n\nAudit $ARGUMENTS",
+        )
+        .unwrap();
+
+        let expanded = super::expand_message_with_home(
+            &db,
+            &ember.id,
+            &ember.cwd,
+            "/question-restrictions NGPEA",
+            MessageExpansionPolicy::ExpandReferences,
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expanded.display_text, "/question-restrictions NGPEA");
+        assert!(expanded
+            .llm_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("Audit NGPEA"));
+        assert!(expanded.skill_invocation.is_some());
+
+        let literal = super::expand_message_with_home(
+            &db,
+            &ember.id,
+            &ember.cwd,
+            "/question-restrictions NGPEA",
+            MessageExpansionPolicy::LiteralText,
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(literal.llm_text, None);
+        assert!(literal.skill_invocation.is_none());
     }
 
     #[tokio::test]

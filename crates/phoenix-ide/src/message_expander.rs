@@ -197,6 +197,18 @@ fn tokenize_references(text: &str, sigils: &[char]) -> Vec<InlineReference> {
     refs
 }
 
+/// Expand a `/skill-name` invocation in `text` against user-level home skills
+/// (`$HOME/.claude/skills` and `$HOME/.agents/skills`). Used for Ember so the
+/// user can invoke personal skills with `/skill-name` without exposing project
+/// directories or built-in skills.
+pub fn expand_user_skills(
+    text: &str,
+    home_override: Option<&std::path::Path>,
+) -> Result<ExpandedMessage, ExpansionError> {
+    let skills = crate::skills::discover_user_skills(home_override);
+    expand_from_skills(text, &skills)
+}
+
 /// Expand a `/skill-name` invocation in `text` against `root`.
 ///
 /// When the first unmasked `/` token names a conversation skill discovered
@@ -204,10 +216,17 @@ fn tokenize_references(text: &str, sigils: &[char]) -> Vec<InlineReference> {
 /// arguments) replace the message for the model. Otherwise the text is
 /// delivered unchanged.
 pub fn expand(text: &str, root: &ResolutionRoot) -> Result<ExpandedMessage, ExpansionError> {
+    let skills = discover_skills(root.dir());
+    expand_from_skills(text, &skills)
+}
+
+fn expand_from_skills(
+    text: &str,
+    skills: &[crate::skills::SkillMetadata],
+) -> Result<ExpandedMessage, ExpansionError> {
     let refs = tokenize_references(text, &['/']);
 
     if let Some(skill_ref) = refs.first() {
-        let skills = discover_skills(root.dir());
         if skills.iter().any(|skill| {
             skill.name == skill_ref.token
                 && skill.audience == crate::skills::SkillAudience::Conversation
@@ -221,7 +240,7 @@ pub fn expand(text: &str, root: &ResolutionRoot) -> Result<ExpandedMessage, Expa
                 &skill_ref.token,
                 arguments,
                 crate::skills::SkillAudience::Conversation,
-                &skills,
+                skills,
             ) {
                 Ok(invocation) => Ok(ExpandedMessage {
                     display_text: text.to_string(),
