@@ -1,33 +1,30 @@
-# Voice Input - Executive Summary
+# Dictation status
 
-## Requirements Summary
+Web, iPhone and iPad can dictate on a connected Apple Silicon Mac. The macOS app can also use its own processor when attached to a remote workspace. Choose a model and a location together. The last Phoenix choice is remembered for that server. If it disappears, choose again; neither a chat plan, Codex, a cloud service nor another peer substitutes for it. Keyboard entry remains available.
 
-Voice input enables users to dictate messages instead of typing, particularly valuable on mobile devices. The system provides a microphone button that activates speech recognition with clear visual feedback for recording and processing states. Transcribed text appears in the input field for review and editing before sending. The feature handles permissions and browser limitations gracefully. On mobile, it attempts to prevent keyboard conflicts and handles interruptions. The implementation seamlessly integrates with existing message composition, preserving drafts and image attachments.
+**Browser speech (legacy)** is separate. Each use requires confirmation that the browser may transmit audio as soon as it starts. It cannot use or retry a buffered recording. The legacy `design.md` is not the current interaction contract; see ADR-408.
 
-## Technical Summary
+## Host setup
 
-Implementation uses the Web Speech API where available, with automatic fallback to native keyboard voice input. A progressive enhancement approach shows the microphone button only on supported browsers. The architecture introduces a VoiceRecorder component that manages speech recognition lifecycle and integrates with InputArea via callbacks. Visual states (idle, listening, processing, error) provide clear feedback. Mobile optimizations include keyboard suppression during recording and touch-friendly controls. No backend changes needed - voice produces text that follows existing message API flow. Browser compatibility varies, with Chrome offering full support and Firefox users relying on native keyboard features.
+Set `PHOENIX_DICTATION_MLX_PYTHON` to an absolute path to an installed, trusted Python interpreter with MLX, `mlx-whisper` and NumPy. At server startup enable either or both snapshots by absolute path:
 
-## Status Summary
+| Setting | Model ID | Required local snapshot |
+|---|---|---|
+| `PHOENIX_DICTATION_MLX_TURBO_DIR` | `whisper-large-v3-turbo` | `mlx-community/whisper-large-v3-turbo`, 4 decoder layers, `weights.safetensors` |
+| `PHOENIX_DICTATION_MLX_LARGE_V3_DIR` | `whisper-large-v3` | `mlx-community/whisper-large-v3-mlx`, 32 decoder layers, `weights.npz` |
 
-| Requirement | Status | Notes |
-|-------------|--------|-------|
-| **REQ-VOICE-001:** Voice Dictation Activation | ✅ Complete | `VoiceButton.tsx`; `isWebSpeechSupported()` hides button on unsupported browsers |
-| **REQ-VOICE-002:** Recording State Feedback | ✅ Complete | `VoiceState` union, pulse animation CSS, processing spinner in `VoiceRecorder.tsx` |
-| **REQ-VOICE-003:** Transcription Review | ✅ Complete | `voiceBase`/`voiceInterim` state in `InputArea.tsx` renders transcription as editable draft |
-| **REQ-VOICE-004:** Stop Recording Control | ✅ Complete | `recognition.abort()` on button re-tap; Escape key handler |
-| **REQ-VOICE-005:** Error Handling | ✅ Complete | `VoicePermission.tsx` with `permission`/`not-supported`/`unknown` error types and retry |
-| **REQ-VOICE-006:** Integration with Message Composition | ✅ Complete | `voiceBase` appended to existing draft on stop; cleared on send; image attachments preserved |
-| **REQ-VOICE-007:** Mobile Optimization | ⚠️ Manual verification only | CSS has `@media (max-width: 480px)` and 44×44px touch target; keyboard suppression and orientation/interruption handling not found in code |
-| **REQ-VOICE-008:** Voice Ownership During Late Expansion Recovery | Candidate — hosted verification pending | `InputArea` captures final + interim text and retires the submitted recorder; `VoiceRecorder` guards retired callbacks. Recovery produces an ordinary editable draft under REQ-IR-009. |
+Each snapshot must contain `config.json` and the matching weights. Use a fixed revision directory, not a mutable alias. Neither the app nor server installs, downloads or manages weights. Handy's selected Cohere GGUF is not an MLX Whisper snapshot. Configuration paths never come from the client. A passwordless or unconfigured server offers no models.
 
-**Progress:** 6 of 8 complete (1 partial, 1 candidate)
+`GET /api/dictation` probes loads with offline MLX and returns only model IDs. The client sends `POST /api/dictation?model=<id>` only after Stop or explicit transcription of an interrupted clip. Successful loads are cached per runtime, with file checks on each request. A fresh subprocess handles one clip at a time with a 45-second timeout. Retry stays on the selected model and destination. Failed or interrupted clips expire in two minutes. Cancel retires any pending result but cannot retract transmitted bytes.
 
-## Candidate Verification and Scope
+## Evidence and limits
 
-The implementation owner reports 83 focused tests plus a draft-lifetime regression passing. Hosted verification is pending; this is not a shipped or production-acceptance claim. Candidate coverage includes late expansion rejection, newer drafts and attachments, independent recording, retired callbacks, and scope/lifetime/revision guards. Transport retry queues and Close behavior are unchanged.
+- REQ-VOICE-001/009: `api::dictation::tests` covers owner authentication, size and disabled routes. The ignored `synthetic_mac_owner_roundtrip` accepts only operator-provided **synthetic** PCM at `PHOENIX_TEST_SYNTHETIC_PCM` (16 kHz PCM16LE mono, “Phoenix dictation test, seven blue pencils”), checks availability, malformed and silent input, then verifies the output through the authenticated router. `PHOENIX_TEST_EXPECT_MODELS` names the expected comma-separated IDs in table order (default Turbo). No live server required.
+- REQ-VOICE-002–008: `InputArea.voice-ownership.test.tsx` covers simulated capture, explicit release, late results, scoped drafts, recovery, interruption and retry. `VoiceRecorder.test.tsx` exercises worklet sample conversion at three rates. The integration replaces browser recognizer callback tests with final-only results under the approved interaction.
+- Headless Chromium with a synthetic Web Audio source and offline MLX replay is not physical iPhone, Safari or WebKit microphone qualification. No production deployment implied.
 
-## Adjacent TODOs — Outside This Candidate
+## This Mac (REQ-VOICE-010)
 
-- External draft insertion during an active recording can be overwritten by the existing voice-end composition path. Investigate separately; this candidate only fences submitted/retired recordings and late expansion recovery.
-- The existing asynchronous `addImages` path uses a captured attachment list and can lose a concurrent attachment update. Investigate separately; no attachment-upload redesign is included.
+Phoenix.app can transcribe on its own Apple Silicon Mac while attached to a remote workspace. Supply `PHOENIX_MAC_DICTATION_MLX_PYTHON` and one or both of `PHOENIX_MAC_DICTATION_MLX_TURBO_DIR` and `PHOENIX_MAC_DICTATION_MLX_LARGE_V3_DIR` to the **app**, not the workspace. They select the same runtime and snapshot layout as above. Only the authenticated primary document of the active remote connection gets the option. WebKit delivers PCM to the bundled worker; the server sees no audio. The reviewed text becomes an ordinary draft. No cross-host pairing, native cloud access or app registration is involved.
+
+`MacDictationTests` exercises the process and input limits. `InputArea.voice-ownership.test.tsx` exercises the JS side of the bridge with a simulated native handler, including explicit retry without server fallback. Native iOS 17+ uses the connected host only (REQ-IOS-032).

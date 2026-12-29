@@ -491,6 +491,7 @@ pub(crate) fn create_router_with_inventory(
         .route("/api/projects", get(list_projects))
         // Model info (REQ-API-009)
         .route("/api/models", get(list_models))
+        .route(super::dictation::PATH, super::dictation::route())
         .route(
             "/api/access-plans/{plan}/connectivity-check",
             post(check_plan_connectivity),
