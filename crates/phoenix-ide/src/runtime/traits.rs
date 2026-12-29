@@ -3854,6 +3854,7 @@ pub(super) struct PrivateProjectToolExecutor {
 
 #[cfg(unix)]
 impl PrivateProjectToolExecutor {
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn current(
         &self,
         turn_id: Option<u64>,
