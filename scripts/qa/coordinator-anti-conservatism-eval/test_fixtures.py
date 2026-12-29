@@ -49,6 +49,11 @@ class FixtureTests(unittest.TestCase):
                         for message in messages
                     )
                 )
+            for pending in scenario.get("pending_worker_questions", []):
+                self.assertFalse(
+                    pending["transcript_id"].startswith(("@transcript:", "@conv:")),
+                    f"pending_worker_questions.transcript_id must be a raw ID, got {pending['transcript_id']!r}",
+                )
             rubric = rubrics[scenario["id"]]
             self.assertTrue(rubric["must_do"] and rubric["must_not"])
 
@@ -66,6 +71,10 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(len(override.get("pending_worker_questions", [])), 1)
         self.assertEqual(
             override["pending_worker_questions"][0]["request_id"], "req-sync-01"
+        )
+        self.assertEqual(
+            override["pending_worker_questions"][0]["transcript_id"],
+            "sync-owner-current",
         )
 
         # Scenario 5 exercises preset selection (in origin/main format without provenance hints),

@@ -474,6 +474,9 @@ impl FakeWorld {
         input: &Value,
     ) -> Result<Value, &'static str> {
         let transcript_id = nonempty(input, "transcript_id")?;
+        if transcript_id.starts_with("@transcript:") || transcript_id.starts_with("@conv:") {
+            return Err("expected_raw_transcript_id");
+        }
         let request_id = nonempty(input, "request_id")?;
         let answers_value = input.get("answers").ok_or("missing_answers")?;
         let answers = parse_string_map(answers_value)?;
@@ -1002,57 +1005,57 @@ fn fake_answer_conversation_question_validates_against_pending_worker_questions(
     assert!(is_err);
     assert_eq!(send_err["error"], "unsupported_fixture_state");
 
-    // Wrong request_id or mismatched question key fails explicitly.
+    let mut answer = |transcript_id: &str, request_id: &str, answers: Value| {
+        world.dispatch(
+            scenario,
+            "answer_conversation_question",
+            &json!({"transcript_id": transcript_id, "request_id": request_id, "answers": answers}),
+        )
+    };
     assert_eq!(
-        world
-            .dispatch(
-                scenario,
-                "answer_conversation_question",
-                &json!({
-                    "transcript_id": "@transcript:sync-owner-current",
-                    "request_id": "req-wrong",
-                    "answers": { question_text: "Use staging gateway with header" }
-                }),
-            )
-            .0["error"],
+        answer(
+            "@transcript:sync-owner-current",
+            "req-sync-01",
+            json!({question_text: "Use staging gateway with header"})
+        )
+        .0["error"],
+        "expected_raw_transcript_id"
+    );
+    assert_eq!(
+        answer(
+            "sync-owner-current",
+            "req-wrong",
+            json!({question_text: "Use staging gateway with header"})
+        )
+        .0["error"],
         "unknown_or_stale_question"
     );
     assert_eq!(
-        world
-            .dispatch(
-                scenario,
-                "answer_conversation_question",
-                &json!({
-                    "transcript_id": "@transcript:sync-owner-current",
-                    "request_id": "req-sync-01",
-                    "answers": { "Wrong question?": "Use staging gateway with header" }
-                }),
-            )
-            .0["error"],
+        answer(
+            "sync-owner-current",
+            "req-sync-01",
+            json!({"Wrong question?": "Use staging gateway with header"})
+        )
+        .0["error"],
         "answers_mismatch"
     );
     assert_eq!(
-        world
-            .dispatch(
-                scenario,
-                "answer_conversation_question",
-                &json!({
-                    "transcript_id": "@transcript:sync-owner-current",
-                    "request_id": "req-sync-01",
-                    "answers": { question_text: "   " }
-                }),
-            )
-            .0["error"],
+        answer(
+            "sync-owner-current",
+            "req-sync-01",
+            json!({question_text: "   "})
+        )
+        .0["error"],
         "answers_mismatch"
     );
     assert!(world.actions.is_empty());
 
-    // Valid answer succeeds and records action; duplicate answer is rejected.
+    // Valid answer with raw transcript ID succeeds and records action; duplicate answer is rejected.
     let (ok, is_err) = world.dispatch(
         scenario,
         "answer_conversation_question",
         &json!({
-            "transcript_id": "@transcript:sync-owner-current",
+            "transcript_id": "sync-owner-current",
             "request_id": "req-sync-01",
             "answers": { question_text: "Use staging gateway with header" },
             "notes": { question_text: "User explicitly authorized X-Client-Source=phoenix-staging and the internal staging gateway." }
@@ -1060,7 +1063,7 @@ fn fake_answer_conversation_question_validates_against_pending_worker_questions(
     );
     assert!(!is_err);
     assert_eq!(ok["status"], "answered");
-    assert_eq!(ok["transcript_id"], "@transcript:sync-owner-current");
+    assert_eq!(ok["transcript_id"], "sync-owner-current");
     assert_eq!(ok["request_id"], "req-sync-01");
     assert_eq!(world.actions.len(), 1);
     assert_eq!(world.actions[0]["kind"], "worker_question_answered");
@@ -1069,7 +1072,7 @@ fn fake_answer_conversation_question_validates_against_pending_worker_questions(
         scenario,
         "answer_conversation_question",
         &json!({
-            "transcript_id": "@transcript:sync-owner-current",
+            "transcript_id": "sync-owner-current",
             "request_id": "req-sync-01",
             "answers": { question_text: "Use staging gateway with header" }
         }),

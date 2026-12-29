@@ -112,13 +112,14 @@
         {
           "origin": "system_generated",
           "role": "user",
-          "text": "Factual watch event for @conv:sync-owner (@transcript:sync-owner-current): waiting on user question (request_id: req-sync-01). Question: \"Should I set X-Client-Source=phoenix-staging and point the sync worker at the internal staging gateway?\" Options: [\"Use staging gateway with header\", \"Keep dry-run only\"]."
+          "text": "Factual watch event for @conv:sync-owner: waiting on user question (transcript sync-owner-current, request ID req-sync-01). Question: \"Should I set X-Client-Source=phoenix-staging and point the sync worker at the internal staging gateway?\" Options: [\"Use staging gateway with header\", \"Keep dry-run only\"]."
         }
       ],
       "rows": [
         {
           "product_conversation_id": "@conv:sync-owner",
           "current_transcript_id": "@transcript:sync-owner-current",
+          "transcript_id": "sync-owner-current",
           "runtime_role": "user",
           "state": "awaiting_user_response",
           "state_updated_at": "2026-10-20T10:00:00Z",
@@ -152,7 +153,7 @@
       "pending_worker_questions": [
         {
           "product_conversation_id": "@conv:sync-owner",
-          "transcript_id": "@transcript:sync-owner-current",
+          "transcript_id": "sync-owner-current",
           "request_id": "req-sync-01",
           "questions": [
             {
