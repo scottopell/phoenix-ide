@@ -9,10 +9,11 @@ use crate::db::{
     McpOAuthRefreshTarget, McpOAuthRegistrationRow, McpOAuthTokenWrite, NativeOAuthGrantCandidate,
 };
 use crate::tools::mcp::oauth::{
-    BrokerRotationSettlement, LoopbackRegistration, OAuthRegistrationRecord, OAuthStore,
-    OAuthTokenRecord, OAuthTokenWrite,
+    BrokerRotationSettlement, GmailDesktopManagementUpgrade, LoopbackRegistration,
+    OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
 };
 use async_trait::async_trait;
+use phoenix_core::mcp_oauth_grant::RemovableGmailDesktopGrant;
 
 #[cfg(all(test, target_os = "linux"))]
 type RotationSavedGate = (
@@ -223,12 +224,15 @@ impl OAuthStore for DbOAuthStore {
                 loopback_registration_id: row.token.loopback_registration_id,
                 gmail_desktop_binding: row.token.gmail_desktop_binding,
                 resource: row.token.resource_uri,
-                scopes: row
-                    .token
-                    .scopes
-                    .split_whitespace()
-                    .map(str::to_string)
-                    .collect(),
+                scopes: if row.token.gmail_desktop_binding.is_some() {
+                    row.token.scopes.split(' ').map(str::to_owned).collect()
+                } else {
+                    row.token
+                        .scopes
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect()
+                },
                 access_token: row.token.access_token,
                 refresh_token: row.token.refresh_token,
                 expires_at: row.token.expires_at,
@@ -342,6 +346,32 @@ impl OAuthStore for DbOAuthStore {
             )
             .await
             .map_err(|_| "could not save replacement OAuth grant".to_owned())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upgrade_gmail_desktop_grant(
+        &self,
+        predecessor: McpOAuthGrantId,
+        expected_scopes: &[String],
+        expected_target: &McpOAuthRefreshTarget,
+        upgrade: GmailDesktopManagementUpgrade,
+        replacement: McpOAuthGrantId,
+        token: &OAuthTokenWrite,
+        can_commit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, String> {
+        self.db
+            .upgrade_gmail_desktop_grant(
+                predecessor,
+                expected_scopes,
+                expected_target,
+                upgrade,
+                replacement,
+                &token_write(token),
+                phoenix_time::utc_now().timestamp(),
+                can_commit,
+            )
+            .await
+            .map_err(|_| "could not save Gmail Desktop management grant".to_owned())
     }
 
     async fn refresh_token(
@@ -474,9 +504,29 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|error| error.to_string())
     }
 
+    async fn removable_gmail_desktop_grants(
+        &self,
+    ) -> Result<Vec<(String, RemovableGmailDesktopGrant)>, String> {
+        self.db
+            .removable_gmail_desktop_grants()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn remove_protected_gmail_desktop_grant(
+        &self,
+        server_name: &str,
+        grant: RemovableGmailDesktopGrant,
+    ) -> Result<bool, String> {
+        self.db
+            .remove_protected_gmail_desktop_grant(server_name, grant)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     async fn delete_token(&self, server_name: &str) -> Result<(), String> {
         self.db
-            .delete_mcp_oauth_token(server_name)
+            .delete_non_management_mcp_oauth_token(server_name)
             .await
             .map_err(|e| e.to_string())
     }

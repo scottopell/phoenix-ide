@@ -3163,6 +3163,7 @@ fn map_db_not_found(e: DbError) -> AppError {
         | DbError::NamedCoordinatorInputRejected
         | DbError::ProductCreationClaimLost
         | DbError::ProductCreationRequestConflict
+        | DbError::McpManagementGrantProtected
         | DbError::CreationCustodyContended
         | DbError::CloseFoundationPrecondition(_)
         | DbError::CloseFoundationStaleLatest { .. }

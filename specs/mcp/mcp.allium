@@ -263,18 +263,21 @@ rule ServerDiscovered {
         -- or an unopted slot. The fixed resource, issuer and token endpoint are
         -- exact and redirect-free; ordinary public-client/DCR discovery is
         -- unchanged. The explicit configured loopback redirect is not replaced.
-        -- Desktop consent requests only its nonempty configured scope set.
-        -- Exchange, refresh and restore require exactly that set. Omitted scope
-        -- inherits the requested set on exchange and the prior set on refresh.
+        -- Desktop oauth.scopes and ordinary consent use the exact messages/labels
+        -- readonly scope set. A separate ready replacement is the only source of
+        -- the exact management scope set (REQ-MCP-025). Exchange, refresh and
+        -- restore require the exact set for the grant being saved or used,
+        -- including when the management opt-in is absent or false.
+        -- Omitted scope inherits the request on exchange and prior set on refresh.
         -- Exchange and refresh require a positive, representable lifetime.
         -- An initial grant without a refresh token needs explicit sign-in after
         -- expiry; omission during refresh retains the prior refresh token.
         -- A stored nonsecret grant binding includes current slot config and
         -- sidecar revision. Gmail Desktop grants are excluded from the broker.
-        -- Explicit ready replacement preserves the file binding and scope set.
-        -- Ember's generic exact reference may
-        -- pin only the exact Gmail messages/labels readonly scope set (REQ-CEXT-010).
-        -- The opt-in itself does not qualify or activate tools.
+        -- The separate management opt-in is read only from the trusted native
+        -- user source; it does not alter first sign-in or activate tools.
+        -- The management replacement preserves the protected source and sidecar
+        -- revision while saving a fresh management binding and grant identity.
 }
 
 -- Discovery of an HTTP server that has no config credential but DOES have a
@@ -741,6 +744,7 @@ rule OAuthAuthorized {
     requires: srv.oauth_phase = awaiting_user
     requires: callback_state_matches(srv, code)
     requires: redirect_issuer_valid(srv, code)
+    requires: not saved_desktop_protected(srv.name)
 
     ensures:
         if exists OAuthToken{server_name: srv.name}:
@@ -807,6 +811,7 @@ rule FreshOAuthGrantRejected {
     requires: srv.auth_scheme = oauth
     requires: srv.oauth_phase = authorized
     requires: fresh_grant_rejected(srv)
+    requires: not saved_desktop_protected(srv.name)
 
     ensures: srv.state = unauthorized
     ensures: srv.oauth_phase = awaiting_user
@@ -838,8 +843,10 @@ rule TokenRefreshed {
         -- Persist rotated credentials and initialize the replacement. Remote
         -- cleanup has no remaining ownership obligation. Transient later failure
         -- resumes connection with that grant rather than exchanging it again.
-        -- A new handshake authorization challenge preserves its required scopes;
-        -- rejection of a freshly recovered grant requests owned authorization.
+        -- For a saved management grant, refresh requires the current protected
+        -- opt-in, the current exact reviewed pin, and the exact granted scope set. Recover with that
+        -- saved grant only, without a browser flow or request replay.
+        -- Other handshake authorization challenges preserve required scopes.
 }
 
 -- Refresh failed: discard the stale token so it cannot be reused or
@@ -850,6 +857,7 @@ rule TokenRefreshFailed {
     when: OAuthRefreshFailed(srv)
 
     requires: srv.oauth_phase = refreshing
+    requires: not saved_desktop_protected(srv.name)
 
     ensures: not exists OAuthToken{server_name: srv.name}
     ensures: srv.state = unauthorized
@@ -873,6 +881,7 @@ rule InsufficientScopeStepUp {
 
     requires: srv.auth_scheme = oauth
     requires: srv.oauth_phase = authorized
+    requires: not saved_desktop_protected(srv.name)
 
     ensures: not exists OAuthToken{server_name: srv.name}
     ensures: srv.state = unauthorized
@@ -947,7 +956,9 @@ rule StartReadyReauthorization {
         -- A pending receipt without a link gives wait/original-tab guidance;
         -- checking status never starts another attempt.
         -- Verify ingress, exact predecessor and any separately reviewed scope
-        -- ceiling before discovery. Send the selected explicit scope set, without
+        -- ceiling before discovery. Before preparing the exact Gmail management
+        -- replacement (REQ-MCP-025), show its additional permissions.
+        -- Send the selected explicit scope set, without
         -- provider defaults or challenge scopes. Refuse to publish a link if a key on
         -- the endpoint already decodes to scope (ASCII case-insensitive).
         -- Preserve other parameters. The live connection stays ready and callable.
@@ -1027,8 +1038,10 @@ rule CommitReadyReplacement {
         -- grant check, conditional store write, old retirement and installation
         -- against recovery. Hold the slot mutation fence through this operation.
         -- The conditional saved-grant write is the commit boundary: match the
-        -- eligible predecessor atomically with writing the fresh grant. After
-        -- the conditional update, reobserve source and expiry and check the
+        -- eligible predecessor atomically with writing the fresh grant into the
+        -- same slot. For management, match the exact read-only source binding,
+        -- exchange target and scopes, and recheck the current opt-in. After the
+        -- conditional update, reobserve source and expiry and check the
         -- unchanged installed refresh-bound bearer remains usable before commit.
         -- A stale
         -- predecessor or save failure takes DiscardReadyReauthorization instead;
@@ -1139,6 +1152,7 @@ rule ReloadInvalidatesOAuth {
     requires: srv.transport = http
     requires: srv.auth_scheme = oauth
     requires: oauth_invalidated_by_reload(srv)
+    requires: not saved_desktop_protected(srv.name)
 
     ensures: not exists OAuthToken{server_name: srv.name}
     ensures: PendingAuthorizationCancelled(srv)
@@ -1203,14 +1217,17 @@ rule ReloadRetriesDeniedAuthorization {
 rule ReloadRemovesServer {
     when: ReloadRemovedServer(srv)
 
-    ensures: not exists OAuthToken{server_name: srv.name}
+    ensures: if not saved_desktop_protected(srv.name):
+        not exists OAuthToken{server_name: srv.name}
     ensures: not exists srv
 
     @guidance
         -- Persist local credential-removal intent, stop local transport work,
         -- attempt remote DELETE once with usable credentials, then delete the
-        -- local grant and commit removal intent atomically. Failed local storage
-        -- remains visible/retryable. Never refresh or prompt solely for DELETE.
+        -- unprotected local grant and commit removal intent atomically. Keep
+        -- protected Desktop grants; retire management transports locally.
+        -- Failed local storage remains visible/retryable. Never refresh or
+        -- prompt solely for DELETE.
 }
 
 -- Removing a session-bearing HTTP server attempts one bounded remote DELETE
@@ -1313,6 +1330,7 @@ invariant TokenHasOAuthOwner {
     for t in OAuthTokens:
         exists s in McpServers where s.name = t.server_name and s.auth_scheme = oauth
         or exists r in OAuthTokenRemovals where r.server_name = t.server_name
+        or saved_desktop_protected(t.server_name)
 }
 
 -- A saved slot contains at most one grant (REQ-MCP-012).
@@ -1386,8 +1404,18 @@ invariant OneReadyReauthorizationPerSlot {
 --   pending authorization. The live installed bearer and saved grant pass the
 --   same source, resource and matching-grant checks as owner grant inspection.
 --   The saved grant has a valid nonempty scope set covering configured
---   requirements. A bound predecessor must be installed and usable. This is
---   an advisory, read-only projection.
+--   requirements. A bound predecessor must be installed and usable. A saved
+--   management grant cannot be a predecessor. This is a read-only projection.
+-- saved_desktop_protected(name): Bool
+--   The saved row at that exact slot is a Gmail Desktop grant which is either
+--   explicitly bound to management or falls outside the ordinary read-only
+--   scope set. This is independent of readiness, pin eligibility, or opt-in.
+--   A configured grant outside the read-only scope set cannot serve, refresh,
+--   or become management authority. The direct same-host owner inventory
+--   distinguishes this blocked legacy kind from saved management even without
+--   configuration or while disabled. Explicit local removal of either kind
+--   requires the exact slot, current grant ID, and matching kind. Removal
+--   neither initiates consent nor revokes provider authorization.
 -- owner_confirmed_ready_predecessor(srv, confirmed_predecessor, reviewed_request): Bool
 --   A bound grant and a separate legacy request require credential-verified
 --   direct local ingress and the exact grant ID. The legacy compatibility
@@ -1395,7 +1423,9 @@ invariant OneReadyReauthorizationPerSlot {
 --   a nonempty literal subset of the saved ceiling covering configured scopes.
 -- ready_requested_scopes(srv, reviewed_request): Set<String>
 --   Use the exact separately reviewed request when provided; otherwise use
---   the saved scopes. An invalid fresh request is refused, never defaulted.
+--   the saved scopes. A separately confirmed Gmail Desktop management upgrade
+--   requests the exact four scopes in REQ-MCP-025, not a legacy subset.
+--   A stale or invalid request is refused, never defaulted.
 -- ready_owner_key(srv): String
 --   The current exact source, configuration, supervisor incarnation and epoch.
 -- ready_consent_prepared(srv): Bool
@@ -1415,7 +1445,8 @@ invariant OneReadyReauthorizationPerSlot {
 --   This code yielded a usable grant and completed a finite private initialize
 --   and initial tools/list; the bearer remains usable at commit. The returned
 --   scope set is valid, nonempty, no wider than the explicit request and covers
---   configured scopes. Omitted scope means the explicit request. Scope tokens
+--   configured scopes. For management the response must match the exact
+--   explicit request. Omitted scope means the explicit request. Scope tokens
 --   use OAuth syntax, not broker limits; a comma remains part of the token.
 --   Replacement never inherits either old credential. A bound predecessor
 --   requires a new refresh credential for the exact same exchange target;
@@ -1628,12 +1659,10 @@ invariant NativeOAuthInvocationKeepsItsGrantAndServingConnection {
     -- substitution or grant removal/replacement makes the reference unavailable.
     -- Eligibility requires the original authorization-code exchange target
     -- (issuer, token endpoint, client ID). A legacy grant without that target
-    -- still serves ordinary MCP but cannot be pinned by a Coordinator. A Gmail
-    -- Desktop grant additionally requires exactly the
-    -- https://www.googleapis.com/auth/gmail.messages.readonly and
-    -- https://www.googleapis.com/auth/gmail.labels.readonly scopes; no other
-    -- Gmail scope set is admitted. This is
-    -- generic native OAuth eligibility, not a Gmail-specific extension catalog.
+    -- still serves ordinary MCP but cannot be pinned by a Coordinator. Gmail
+    -- Desktop requires the exact read-only scope set or, for Ember alone, the
+    -- exact management grant and current opt-in in REQ-MCP-025. This is generic
+    -- native OAuth eligibility, not a Gmail-specific extension catalog.
     -- Recovery from an observed rejection can refresh only the same grant at
     -- its saved target, without challenge rediscovery or browser sign-in.
     -- It retires the serving epoch. A later selection requires a fresh
@@ -1647,13 +1676,32 @@ invariant GmailDesktopGrantStaysBoundToOptedInNativeConfig {
     -- nonsecret binding must match the current config and sidecar file revision
     -- observed for the attempt. This states no detection guarantee while the
     -- Phoenix process is stopped. Such grants are ineligible for the broker.
-    -- Explicit replacement uses the same bound native OAuth path.
-    -- Ember may reference one only through its
-    -- normal exact grant pin and only with the exact Gmail readonly scope set.
+    -- Explicit replacement uses the same protected source and bound OAuth path.
+    -- A Coordinator reference still uses its normal exact grant pin.
     -- The option alone does not qualify or activate any live tool. Removing the
-    -- source takes effect through ordinary MCP reconciliation; removing the
-    -- Ember pin also requires activation snapshot restart. No dispatched call
-    -- is recalled.
+    -- source takes effect through ordinary MCP reconciliation. Removing the
+    -- Ember pin from the activation snapshot requires restart; management also
+    -- requires a matching live pin. No dispatched call is recalled.
+}
+
+invariant SavedGmailDesktopManagementHasNoFallback {
+    -- REQ-MCP-025. Only the owner's ready replacement of the exact read-only
+    -- grant may save a management grant. Before the conditional save, failures
+    -- retain the predecessor; after it, recovery uses only the replacement.
+    -- A saved management grant remains saved and locally inspectable/removable
+    -- by the direct owner when non-serving, including across opt-out and restart.
+    -- No ordinary consent, challenge, or reconfiguration may overwrite it or
+    -- replace it with read-only credentials. Explicit local removal does not
+    -- revoke provider authorization.
+    -- Management discovery, dispatch, and refresh require current protected
+    -- opt-in and matching startup and current trusted Ember pins (endpoint,
+    -- grant ID, and tool set). A live mismatch withdraws eligibility at the
+    -- next check; only restart activates a new or changed selection. Ordinary
+    -- and Ember discovery and dispatch also require the current catalog;
+    -- ordinary use additionally requires the shared selection flag. No stale,
+    -- direct, or unpinned call bypasses those checks. Only the existing pin
+    -- supplies names;
+    -- neither the broker nor named Coordinators may use the management grant.
 }
 
 ------------------------------------------------------------

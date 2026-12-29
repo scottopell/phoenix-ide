@@ -894,8 +894,9 @@ recorded exchange target. In this case the exact predecessor must be installed,
 usable, and not rejected or suspended. The attempt SHALL preserve the exact
 exchange target and source binding and require a fresh refresh credential.
 Neither the predecessor's access token nor its refresh token SHALL be inherited.
-Gmail Desktop replacement SHALL use the same protected-file checks and exact
-scope set as REQ-MCP-023, including through validation, save and dispatch.
+Gmail Desktop replacement SHALL use the protected-file checks in REQ-MCP-023
+through validation, save and dispatch. REQ-MCP-025 is the sole exception to this
+requirement's same-binding and no-scope-expansion rules.
 
 Ordinary owner status SHALL expose `can_reauthorize: true` when available and
 `reauthorization_login_expired: true` if that eligible saved login is expired.
@@ -1067,10 +1068,22 @@ This Desktop path SHALL require an explicit loopback callback (`callbackUrl`
 or `callbackPort`); it SHALL NOT substitute the deployment's default callback
 for an omitted or invalid one.
 
-Desktop consent SHALL require and request only an explicit nonempty `oauth.scopes`
-set. It SHALL NOT add scopes from discovery, challenges, or previous grants.
-A new, refreshed, or restored Desktop grant SHALL contain the configured required
-scopes and no scopes outside that set. If an initial response omits `scope`, the
+`oauth.scopes` SHALL specify the exact Gmail Desktop read-only scope set:
+`https://www.googleapis.com/auth/gmail.messages.readonly` and
+`https://www.googleapis.com/auth/gmail.labels.readonly`. Except for the explicit
+replacement in REQ-MCP-025, Desktop consent SHALL request only that set and
+Desktop exchange, refresh, and restore SHALL require it, even when
+`oauth.gmailDesktopManagement` is absent or false. A previously saved Desktop
+grant outside that scope set which is not an explicit management replacement
+SHALL be preserved without serving, refresh, automatic deletion, or ordinary
+consent that would overwrite it. The direct same-host owner inventory SHALL
+identify it as blocked legacy, distinct from a reviewed management grant, even
+when configuration is missing or disabled. The explicit local removal action
+SHALL require the exact slot, current grant ID, and blocked legacy kind. It
+SHALL NOT revoke provider authorization or initiate sign-in; an enabled
+configured slot can sign in fresh with the read-only scope set after removal.
+Desktop consent SHALL NOT add scopes from
+discovery, challenges, or previous grants. If an initial response omits `scope`, the
 requested set applies; if a refresh response omits it, the previous granted set
 applies. Desktop code exchange and refresh responses SHALL specify a positive
 integer `expires_in` that yields a representable expiration time. If a Desktop
@@ -1106,15 +1119,13 @@ native slot's current config and the sidecar file revision used for authorizatio
 A grant is eligible for this path only while that recorded binding matches the
 configuration and file revision observed for the attempt. This requirement does
 not specify detection while Phoenix is stopped. Gmail Desktop grants SHALL NOT
-be eligible for the local MCP broker. They MAY use explicit ready replacement
-under REQ-MCP-022 and MAY be eligible for the Coordinator reference in
-REQ-CEXT-010 only when the exact Gmail readonly scope set is granted:
-`https://www.googleapis.com/auth/gmail.messages.readonly` and
-`https://www.googleapis.com/auth/gmail.labels.readonly`. No other Gmail scope
-set is eligible. This is generic native OAuth grant eligibility; it SHALL NOT add
-Gmail-specific Coordinator permissions, catalog entries, or UI. The existing
-owner-only direct same-host `ember_grant` inspection remains unchanged and
-reports the same response shape. A successful native sign-in returning directly
+be eligible for the local MCP broker. Read-only grants MAY use explicit ready
+replacement under REQ-MCP-022 and MAY be eligible for the Coordinator reference
+in REQ-CEXT-010. A management grant under REQ-MCP-025 MAY be eligible only for
+Ember's existing native reference. This is generic native OAuth grant eligibility;
+it SHALL NOT add Gmail-specific Coordinator permissions, catalog entries, or UI.
+The owner-only direct same-host `ember_grant` inspection verifies eligible pins on
+the existing response shape. A successful native sign-in returning directly
 on the same host MAY link to a short-lived receipt for that exact save. The
 callback page SHALL NOT show the grant ID, add callback URL parameters or
 expose credentials. The receipt selector confers no authority. The receipt
@@ -1139,7 +1150,8 @@ directly in `[mcp_servers.<slot>]`, THE SYSTEM SHALL use the tool selection from
 Ember’s independently activated [REQ-CEXT-010](../coordinator-extensions/requirements.md)
 reference for ordinary conversation discovery and invocation. The flag supplies no
 selection or authorization to Ember. False or omission preserves independent
-admission. A non-boolean value, use in any other native slot type, or placement
+admission except for saved Gmail Desktop management grants governed by
+REQ-MCP-025. A non-boolean value, use in any other native slot type, or placement
 inside `oauth` or `auth` SHALL reject the native MCP configuration load. The flag
 is not supported by compatibility JSON sources.
 
@@ -1155,3 +1167,58 @@ WHEN an operator changes only the trusted tool selection, THE SYSTEM SHALL apply
 it to both consumers at Phoenix restart without replacing or deleting the saved
 grant. A selection change does not recall already-dispatched calls. Tool-name
 admission does not grant OAuth scopes, constrain arguments, or attest to effects.
+
+
+---
+
+### REQ-MCP-025: Explicit Gmail Desktop Management Replacement
+
+WHERE the trusted native-user Gmail Desktop source explicitly opts into management,
+THE SYSTEM SHALL permit the direct credential-verified local owner to request
+management only via **Sign in again** for the exact eligible installed and saved
+read-only predecessor under REQ-MCP-022. The management opt-in is independent of
+`share_ember_tools`: neither flag substitutes for the other, starts consent, or
+activates Ember. First sign-in continues to request exactly the read-only set.
+Editing config, refresh, challenge recovery, and inspection SHALL NOT request a
+management grant. Settings SHALL tell the owner that this replacement requests
+additional Gmail permissions before the owner prepares the consent link.
+
+The replacement SHALL request a separate exact set consisting of the two read-only
+scopes in REQ-MCP-023 and exactly these two additional scopes:
+
+- `https://www.googleapis.com/auth/gmail.messages.modify`
+- `https://www.googleapis.com/auth/gmail.settings.filters.readonly`
+
+THE SYSTEM SHALL reject any different returned scope set; an omitted exchange
+scope means exactly the requested set. The candidate SHALL have a fresh refresh
+credential and use the same exact protected source, sidecar revision, OAuth client,
+resource, issuer, token endpoint, and callback as the predecessor. Apply
+REQ-MCP-022's private validation and source/epoch fences; only the grant kind and
+scope set may intentionally change as part of this replacement.
+
+THE SYSTEM SHALL conditionally replace the single saved row, matching the exact
+read-only predecessor and still-current opt-in under the slot mutation fence.
+Before that save commits, a failed, canceled, or abandoned attempt SHALL leave the
+old local grant and serving connection in place. After commit only the new grant
+is saved; the old grant SHALL NOT be restored or used as a fallback, even if the
+new transport cannot be published. No previous pin follows the new grant ID.
+
+THE SYSTEM SHALL restore or refresh management credentials only from the exact
+saved management grant while its protected source and management opt-in remain
+current. Refresh SHALL preserve its scope set and grant ID. A saved management
+grant SHALL NOT start fresh consent, fall back to a read-only, unpinned, or generic
+OAuth path, or be silently overwritten or removed when the opt-in is withdrawn
+or the source changes. Owner-only direct same-host inspection and explicit local
+removal of the saved grant SHALL remain possible after opt-out or restart, even
+when it cannot serve. Inspection SHALL NOT expose credentials or authorize a pin
+for an ineligible grant. Removal SHALL NOT revoke provider authorization.
+
+Management discovery, dispatch, and refresh SHALL require the current protected
+management opt-in and the exact match between the startup and current trusted
+Ember pin under REQ-CEXT-010. Ordinary and Ember discovery and dispatch SHALL
+use the pin's one exact `tools` list and the current serving catalog under
+REQ-MCP-024; ordinary access SHALL also require `share_ember_tools = true`.
+Without the required opt-in, sharing, pin, or current catalog, the corresponding
+consumer SHALL expose and invoke no
+management tools, including through a retained selection or a direct call.
+Management grants SHALL NOT serve named Coordinators or the local MCP broker.

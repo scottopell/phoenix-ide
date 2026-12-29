@@ -7,6 +7,7 @@ use crate::{
     GmailDesktopMode, McpClientManager, McpServerConfig, OAuthBearer, OAuthCallbackError,
     OAuthHandshakeAction, OAuthRuntime, PendingAuthFlow, SupervisorHandle, SupervisorState,
 };
+use phoenix_core::mcp_oauth_grant::{RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -551,22 +552,94 @@ async fn refresh_never_saves_a_broader_or_malformed_response_scope() {
     assert_eq!(restored.access_token, old.access_token);
 }
 
+#[test]
+fn desktop_configuration_requests_only_read_scope_with_any_management_option() {
+    let (_dir, path, _) = fixture();
+    for option in [
+        "",
+        "gmailDesktopManagement = false\n",
+        "gmailDesktopManagement = true\n",
+    ] {
+        let source = format!("{CONFIG_TEXT}{option}");
+        std::fs::write(&path, &source).unwrap();
+        let mut parsed = McpClientManager::parse_native_mcp_config(&source, &path).unwrap();
+        let mut config = parsed.remove("gmail").unwrap();
+        let (binding, _) = crate::read_gmail_desktop(&path, "gmail", &config)
+            .unwrap()
+            .unwrap();
+        assert!(!binding.is_management());
+        assert_eq!(crate::required_sign_in(&config).unwrap().scopes, SCOPES);
+        set_bound(&mut config, binding);
+        let upgrade = crate::gmail_desktop_management_upgrade(&config);
+        if option.contains("true") {
+            let upgrade = upgrade.unwrap();
+            assert_eq!(upgrade.predecessor(), binding);
+            assert!(upgrade.target().is_management());
+            assert_ne!(upgrade.target().as_bytes(), binding.as_bytes());
+        } else {
+            assert!(upgrade.is_none());
+        }
+
+        let broad = source.replace(&SCOPES.join(" "), &broader_scope());
+        assert!(McpClientManager::parse_native_mcp_config(&broad, &path).is_err());
+    }
+}
+
 #[tokio::test]
-async fn restore_discards_a_saved_broader_grant_without_refreshing() {
+async fn restore_preserves_a_saved_broader_configured_grant_without_using_it() {
     let (_dir, config_path, config, binding) = bound_fixture();
     let manager = McpClientManager::new();
     manager.set_gmail_desktop_config_path(config_path);
     let store = manager.oauth.store();
-    let mut saved = OAuthTokenWrite {
-        consent_request: None,
-        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
+    let readonly = OAuthTokenWrite {
         expires_at: i64::MAX,
         ..token(binding)
     };
-    saved.scopes.push(BROADER_SCOPE.into());
-    store.replace_token(&saved).await.unwrap();
-    assert!(restore_bearer(&manager.oauth, &config).await.is_none());
-    assert!(store.token("gmail").await.unwrap().is_none());
+    store.replace_token(&readonly).await.unwrap();
+    assert!(restore_bearer(&manager.oauth, &config).await.is_some());
+    let mut broad = readonly.clone();
+    broad.scopes.push(BROADER_SCOPE.into());
+    let broad_id = store.replace_token(&broad).await.unwrap();
+    let mut broad_config = config.clone();
+    let McpServerConfig::Http {
+        auth: crate::HttpAuth::OAuth(oauth),
+        ..
+    } = &mut broad_config
+    else {
+        unreachable!("fixture is HTTP OAuth");
+    };
+    oauth.scopes.clone_from(&broad.scopes);
+    for config in [&config, &broad_config] {
+        let result = McpClientManager::required_bearer(
+            &manager.oauth,
+            "gmail",
+            config,
+            OAuthHandshakeAction::Refresh,
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+    }
+    assert!(store.replace_token(&readonly).await.is_err());
+    store.delete_grant("gmail", broad_id).await.unwrap();
+    store.record_removal("gmail").await.unwrap();
+    store.complete_removal("gmail").await.unwrap();
+    let retained = store.token("gmail").await.unwrap().unwrap();
+    assert_eq!(retained.grant_id, broad_id);
+    assert_eq!(retained.token.scopes, broad.scopes);
+    let grant = RemovableGmailDesktopGrant {
+        grant_id: broad_id,
+        kind: RemovableGmailDesktopGrantKind::BlockedLegacy,
+    };
+    assert_eq!(
+        store.removable_gmail_desktop_grants().await.unwrap(),
+        [("gmail".into(), grant)]
+    );
+    assert!(store
+        .remove_protected_gmail_desktop_grant("gmail", grant)
+        .await
+        .unwrap());
+    assert!(store.replace_token(&readonly).await.is_ok());
 }
 
 #[tokio::test]

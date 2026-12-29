@@ -65,6 +65,30 @@ An invalid native configuration causes MCP reload to report an error and
 retain the current configuration. The bundled `--validate-user-config`
 command validates the MCP tables without connecting to the servers.
 
+### Gmail Desktop management
+
+Keep one trusted native-user Gmail Desktop slot. Leave its serving `oauth.scopes`
+set to `https://www.googleapis.com/auth/gmail.messages.readonly` and
+`https://www.googleapis.com/auth/gmail.labels.readonly`. Setting
+`oauth.gmailDesktopManagement = true` lets the direct local owner use **Sign in
+again** in MCP Settings to request a replacement with `gmail.messages.modify`
+and `gmail.settings.filters.readonly` in addition to the two serving scopes.
+The setting does not start consent or enable tools by itself.
+
+After replacement, review the saved grant and the provider’s actual tool catalog.
+Use the existing Ember `native_http_oauth` entry to pin the exact endpoint,
+new grant ID, and reviewed tool names. With `share_ember_tools = true`, ordinary
+conversations and Ember use that same selection. Review the read tools, label
+updates, and filter listing individually; do not include send, trash, delete, or
+filter changes. Archiving one message is a label update that removes `INBOX`
+from its exact `messageId`, not a thread operation. Verify that contract against
+the current provider schema before selecting the tool.
+
+An old pin does not apply to the replacement. Missing or stale pins and loss of
+the trusted opt-in leave management tools unavailable, including after restart.
+**Remove saved Gmail login** in MCP Settings removes only the local saved grant,
+even if the server is no longer configured. It does not revoke access at Google.
+
 ## Access plans (`[access]` and `[routing]`)
 
 An access plan is one authenticated, billable way to reach models: which account

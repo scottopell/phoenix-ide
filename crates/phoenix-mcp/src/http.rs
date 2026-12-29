@@ -93,6 +93,7 @@ pub(crate) fn match_reply(message: &Value, id: u64) -> ReplyMatch {
 
 struct PinnedHandshake {
     guard: NativeDispatchGuard,
+    management: bool,
     published: AtomicBool,
 }
 
@@ -197,11 +198,14 @@ impl HttpTransport {
         let bearer_policy = BearerPolicy::for_endpoint(auth, url)?;
         let base_headers = build_request_headers(name, headers, auth)?;
 
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|e| format!("MCP server '{name}': failed to build HTTP client: {e}"))?;
-
-        let exact_endpoint_client = if matches!(bearer_policy, BearerPolicy::GmailDesktop(_)) {
+        #[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+        let transport_url = fixture_checked_transport_url(url, bearer_policy)?;
+        #[cfg(all(not(test), not(feature = "gmail-desktop-test-support")))]
+        let transport_url = url.to_owned();
+        #[cfg(test)]
+        let transport_url = synthetic_transport_url(url, bearer_policy)?;
+        let desktop = matches!(bearer_policy, BearerPolicy::GmailDesktop(_));
+        let exact_endpoint_client = if desktop {
             crate::gmail_desktop::http_client_builder()
         } else {
             reqwest::Client::builder()
@@ -211,6 +215,13 @@ impl HttpTransport {
         let exact_endpoint_client = exact_endpoint_client.build().map_err(|e| {
             format!("MCP server '{name}': failed to build exact-endpoint HTTP client: {e}")
         })?;
+        let client = if desktop {
+            exact_endpoint_client.clone()
+        } else {
+            reqwest::Client::builder()
+                .build()
+                .map_err(|e| format!("MCP server '{name}': failed to build HTTP client: {e}"))?
+        };
         Ok(Self {
             name: name.to_string(),
             client,
@@ -218,10 +229,7 @@ impl HttpTransport {
             bearer_policy,
             pinned_handshake: None,
             defer_stream: false,
-            #[cfg(not(test))]
-            url: url.to_string(),
-            #[cfg(test)]
-            url: synthetic_transport_url(url, bearer_policy)?,
+            url: transport_url,
             base_headers,
             session_id: std::sync::Mutex::new(None),
             protocol_version: std::sync::Mutex::new(None),
@@ -244,9 +252,14 @@ impl HttpTransport {
         self
     }
 
-    pub(crate) fn with_pinned_handshake(mut self, guard: NativeDispatchGuard) -> Self {
+    pub(crate) fn with_pinned_handshake(
+        mut self,
+        guard: NativeDispatchGuard,
+        management: bool,
+    ) -> Self {
         self.pinned_handshake = Some(PinnedHandshake {
             guard,
+            management,
             published: AtomicBool::new(false),
         });
         self
@@ -284,6 +297,10 @@ impl HttpTransport {
             base_headers: self.base_headers.clone(),
             oauth_bearer: self.oauth_bearer.clone(),
             bearer_policy: self.bearer_policy,
+            desktop_guard: self.pinned_handshake.as_ref().and_then(|pin| {
+                (pin.management || matches!(self.bearer_policy, BearerPolicy::GmailDesktop(_)))
+                    .then(|| pin.guard.clone())
+            }),
             reset_on_bearer_rejection: self.pinned_handshake.is_some()
                 || self.bearer_policy.requires_bearer(),
             session_id: self.session_id.lock().unwrap().clone(),
@@ -711,6 +728,11 @@ impl HttpTransport {
         &self,
         authority: HttpRequestAuthority<'_>,
     ) -> Result<(&reqwest::Client, Option<OAuthBearer>, Option<HeaderValue>), TransportError> {
+        if self.requires_reviewed_pin() && !matches!(authority, HttpRequestAuthority::Bound(..)) {
+            return Err(TransportError::NotDispatched(
+                "Gmail Desktop management requires the current reviewed pin".into(),
+            ));
+        }
         let snapshot = match authority {
             HttpRequestAuthority::Current => checked_bearer_snapshot(self.oauth_bearer.as_ref())?,
             HttpRequestAuthority::Admitted(expected) => {
@@ -1017,6 +1039,12 @@ impl McpTransport for HttpTransport {
         !self.retired.is_cancelled()
     }
 
+    fn requires_reviewed_pin(&self) -> bool {
+        self.pinned_handshake
+            .as_ref()
+            .is_some_and(|pin| pin.management)
+    }
+
     fn remote_session_id(&self) -> Option<String> {
         self.session_id.lock().unwrap().clone()
     }
@@ -1058,10 +1086,11 @@ impl McpTransport for HttpTransport {
     }
 
     async fn shutdown(&self) -> Result<(), TransportError> {
-        if self
-            .pinned_handshake
-            .as_ref()
-            .is_some_and(|pinned| !pinned.published.load(Ordering::Acquire))
+        if self.requires_reviewed_pin()
+            || self
+                .pinned_handshake
+                .as_ref()
+                .is_some_and(|pinned| !pinned.published.load(Ordering::Acquire))
         {
             return self.shutdown_pinned().await;
         }
@@ -1168,6 +1197,7 @@ struct ServerStream {
     base_headers: HeaderMap,
     oauth_bearer: Option<SharedBearer>,
     bearer_policy: BearerPolicy,
+    desktop_guard: Option<NativeDispatchGuard>,
     reset_on_bearer_rejection: bool,
     session_id: Option<String>,
     protocol_version: Option<String>,
@@ -1316,6 +1346,17 @@ impl ServerStream {
             .build()
             .map_err(|e| format!("GET stream request failed: {}", e.without_url()))?;
         let endpoint = request.url().clone();
+        if let Some(guard) = &self.desktop_guard {
+            if sent
+                .as_ref()
+                .is_none_or(|bearer| bearer.grant_id != guard.grant_id())
+                || !guard.is_current().await
+            {
+                return Err(
+                    "pinned Gmail Desktop stream authorization is no longer current".into(),
+                );
+            }
+        }
         check_request_bearer(
             self.oauth_bearer.as_ref(),
             sent.as_ref(),
@@ -1647,6 +1688,18 @@ impl SseFramer {
     fn push_ok(&mut self, chunk: &[u8]) -> Vec<String> {
         self.push(chunk).expect("limits not exceeded")
     }
+}
+
+#[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+fn fixture_checked_transport_url(url: &str, policy: BearerPolicy) -> Result<String, String> {
+    if matches!(policy, BearerPolicy::GmailDesktop(_)) {
+        if let Some(endpoint) = gmail_desktop::fixture_url(url) {
+            return Ok(endpoint.to_string());
+        }
+    } else {
+        gmail_desktop::reject_non_desktop_fixture_http()?;
+    }
+    Ok(url.to_owned())
 }
 
 #[cfg(test)]
@@ -3780,7 +3833,7 @@ pub(crate) mod tests {
             };
             let retained = |issuer| RetainedOAuthRequest {
                 issuer,
-                owner_selected: false,
+                consent_source: crate::ConsentSource::SavedGrant,
                 scopes: vec!["mcp.read".into()],
                 loopback_registration_id: None,
             };

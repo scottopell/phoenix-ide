@@ -31,6 +31,7 @@ use oauth::{
 };
 pub use oauth::{McpOAuthGrantId, OAuthCallbackError, StandardTokenError, TokenHttpClass};
 use phoenix_core::domain::mcp_consent::{ConsentRequestV1, ConsentSource, EffectiveScopeV1};
+use phoenix_core::mcp_oauth_grant::{RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -383,6 +384,10 @@ pub trait McpTransport: Send + Sync {
     /// (stdio: the child process is running).
     fn is_alive(&self) -> bool;
 
+    fn requires_reviewed_pin(&self) -> bool {
+        false
+    }
+
     /// Mark this transport unsafe for another request after an abandoned
     /// exchange. Stdio uses this to fence already-queued writers before the
     /// manager can acquire exclusive ownership and rebuild the process.
@@ -436,9 +441,13 @@ async fn connect_transport(
     match config {
         McpServerConfig::Stdio {
             command, args, env, ..
-        } => Ok(Box::new(
-            StdioTransport::spawn(name, command, args, env, pending_oauth_urls).await?,
-        )),
+        } => {
+            #[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+            gmail_desktop::reject_non_desktop_fixture_http()?;
+            Ok(Box::new(
+                StdioTransport::spawn(name, command, args, env, pending_oauth_urls).await?,
+            ))
+        }
         McpServerConfig::Http {
             url, headers, auth, ..
         } => {
@@ -447,7 +456,8 @@ async fn connect_transport(
             Ok(Box::new(match routing {
                 HttpRouting::Ordinary => transport,
                 HttpRouting::Prepare => transport.defer_stream(),
-                HttpRouting::Pinned(guard) => transport.with_pinned_handshake(guard),
+                HttpRouting::Pinned(guard) => transport.with_pinned_handshake(guard, false),
+                HttpRouting::GmailManagement(guard) => transport.with_pinned_handshake(guard, true),
             }))
         }
     }
@@ -457,6 +467,7 @@ enum HttpRouting {
     Ordinary,
     Prepare,
     Pinned(NativeDispatchGuard),
+    GmailManagement(NativeDispatchGuard),
 }
 
 type ServerMap = HashMap<String, SupervisorHandle>;
@@ -500,6 +511,7 @@ pub enum McpConnState {
     Ready,
     Unauthorized,
     Failed,
+    Dormant,
 }
 
 /// Which transport a configured server uses, surfaced for the status panel.
@@ -542,6 +554,7 @@ pub enum CachedOrdinaryAccess {
 /// A failed server is retained here with its error rather than vanishing, so a
 /// misconfiguration is distinguishable from a server merely awaiting auth.
 #[derive(Debug, Clone, serde::Serialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent wire flags.
 pub struct McpServerStatus {
     pub name: String,
     pub state: McpConnState,
@@ -552,10 +565,13 @@ pub struct McpServerStatus {
     pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_reauthorize: bool,
+    pub reauthorization_adds_gmail_permissions: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fresh_permissions_predecessor: Option<McpOAuthGrantId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replacement_predecessor: Option<McpOAuthGrantId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_desktop_grant: Option<RemovableGmailDesktopGrant>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reauthorization_login_expired: bool,
     #[serde(flatten)]
@@ -1830,11 +1846,9 @@ fn matches_required_grant(config: &OAuthConfig, url: &str, record: &OAuthTokenWr
         GmailDesktopMode::Bound(expected) => {
             url == gmail_desktop::RESOURCE
                 && record.gmail_desktop_binding == Some(expected)
-                && valid_gmail_desktop_scopes(&config.scopes)
-                && record
-                    .scopes
-                    .iter()
-                    .all(|scope| config.scopes.contains(scope))
+                && matches!(expected, GmailDesktopBinding::Configured(_))
+                && ember_desktop_read_only_scopes(&config.scopes)
+                && ember_desktop_read_only_scopes(&record.scopes)
                 && record.loopback_registration_id.is_none()
                 && record.refresh_target.as_ref().is_some_and(|target| {
                     target.issuer == gmail_desktop::ISSUER
@@ -2176,9 +2190,19 @@ impl OAuthRuntime {
         desktop: Option<Arc<GmailDesktopDispatch>>,
         settlement: oauth::BrokerRotationSettlement,
     ) -> Result<OAuthBearer, RefreshFailure> {
-        if refresh.token.gmail_desktop_binding != desktop.as_ref().map(|guard| guard.binding)
-            || desktop.as_ref().is_some_and(|guard| !guard.is_current())
-        {
+        let matches_desktop =
+            match (&desktop, refresh.token.gmail_desktop_binding) {
+                (None, None) => true,
+                (Some(guard), Some(binding)) => guard.is_current()
+                    && (guard.binding == binding
+                        || (binding.is_management()
+                            && phoenix_core::mcp_oauth_grant::GmailDesktopManagementUpgrade::new(
+                                guard.binding,
+                            )
+                            .is_some_and(|upgrade| upgrade.target() == binding))),
+                _ => false,
+            };
+        if !matches_desktop {
             self.unpersisted_refresh_tokens
                 .lock()
                 .unwrap()
@@ -3025,6 +3049,15 @@ async fn begin_oauth_flow(
     www_authenticate: Option<&str>,
     extra_scopes: Vec<String>,
 ) -> Result<String, oauth::OAuthRequestError> {
+    if let Some(error) = oauth_rt
+        .store()
+        .token(name)
+        .await
+        .map_err(oauth::OAuthRequestError::Permanent)?
+        .and_then(|saved| saved_desktop_blocks_ordinary_restore(&saved.token))
+    {
+        return Err(oauth::OAuthRequestError::Permanent(error.into()));
+    }
     let (flow, auth_url) =
         prepare_oauth_flow(oauth_rt, name, entry, www_authenticate, extra_scopes, None).await?;
     publish_oauth_flow(oauth_rt, name, flow).await?;
@@ -3042,7 +3075,7 @@ async fn begin_oauth_flow(
 
 struct RetainedOAuthRequest {
     issuer: Option<String>,
-    owner_selected: bool,
+    consent_source: ConsentSource,
     scopes: Vec<String>,
     loopback_registration_id: Option<i64>,
 }
@@ -3069,11 +3102,7 @@ fn matches_retained_oauth_registration(
 }
 
 fn retained_consent_source(request: &RetainedOAuthRequest) -> ConsentSource {
-    if request.owner_selected {
-        ConsentSource::OwnerReviewedFreshRequest
-    } else {
-        ConsentSource::SavedGrant
-    }
+    request.consent_source
 }
 
 fn ordinary_oauth_scopes(
@@ -3477,6 +3506,28 @@ enum RefreshServerOutcome {
 // McpClientManager
 // ---------------------------------------------------------------------------
 
+/// Redirect fixed Gmail Desktop requests to numeric loopback in an isolated test executable.
+#[cfg(feature = "gmail-desktop-test-support")]
+#[doc(hidden)]
+pub fn install_gmail_desktop_fixture_origin(addr: std::net::SocketAddrV4) {
+    gmail_desktop::install_fixture_origin(addr);
+}
+
+/// Derive a synthetic fixture grant's binding using the real Desktop trust loader.
+#[cfg(feature = "gmail-desktop-test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn gmail_desktop_fixture_binding(path: &Path, name: &str) -> GmailDesktopBinding {
+    let config = McpClientManager::read_native_mcp_config(path)
+        .expect("valid fixture config")
+        .remove(name)
+        .expect("fixture slot");
+    read_gmail_desktop(path, name, &config)
+        .expect("protected Desktop fixture")
+        .expect("admitted Desktop sidecar")
+        .0
+}
+
 /// An operator-owned selection for one exact native OAuth login.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeOAuthToolPin {
@@ -3491,6 +3542,9 @@ impl NativeOAuthToolPin {
         self.tools.contains(tool)
     }
 }
+
+/// Reopens the trusted policy for the provisioned Ember identity.
+pub type SharedEmberPinReader = Arc<dyn Fn(&str) -> Option<Arc<NativeOAuthToolPin>> + Send + Sync>;
 
 const SHARED_EMBER_UNAVAILABLE: &str = "EUNAVAIL: shared Ember MCP tool or grant is not available";
 
@@ -3516,6 +3570,7 @@ impl McpConnectionBinding {
 #[derive(Debug, PartialEq, Eq)]
 pub enum NativeOAuthGrantReview {
     ReviewRequired(McpOAuthGrantId),
+    SavedManagementIneligible(McpOAuthGrantId),
     ReauthorizationRequired,
     Unavailable,
 }
@@ -3531,9 +3586,15 @@ pub struct CompletedOAuthAuthorization {
 enum OAuthCompletionConnection {
     Normal,
     ReadyReconnect,
+    SavedManagement,
 }
 
 impl CompletedOAuthAuthorization {
+    #[must_use]
+    pub fn saved_management(&self) -> bool {
+        matches!(self.connection, OAuthCompletionConnection::SavedManagement)
+    }
+
     #[must_use]
     pub fn needs_ready_reconnect(&self) -> bool {
         matches!(self.connection, OAuthCompletionConnection::ReadyReconnect)
@@ -3561,6 +3622,7 @@ pub struct McpClientManager {
     removal_errors: Arc<RwLock<HashMap<String, String>>>,
     native_oauth_config_reader: Arc<std::sync::RwLock<Option<NativeOAuthConfigReader>>>,
     shared_ember_pins: Arc<OnceLock<BTreeMap<String, Arc<NativeOAuthToolPin>>>>,
+    shared_ember_pin_reader: Arc<OnceLock<SharedEmberPinReader>>,
     #[cfg(test)]
     background_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// OAuth lifecycle state: the token/registration store, the local
@@ -3576,6 +3638,8 @@ struct NativeSlotAccess {
     oauth: std::sync::Weak<OAuthRuntime>,
     pending_urls: Arc<RwLock<HashMap<String, String>>>,
     config_reader: Arc<std::sync::RwLock<Option<NativeOAuthConfigReader>>>,
+    shared_ember_pins: Arc<OnceLock<BTreeMap<String, Arc<NativeOAuthToolPin>>>>,
+    shared_ember_pin_reader: Arc<OnceLock<SharedEmberPinReader>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3663,9 +3727,32 @@ impl NativeSlotAccess {
                     token_endpoint: gmail_desktop::TOKEN_ENDPOINT.to_owned(),
                     client_id: client_id.to_owned(),
                 };
-                store
+                let configured = store
                     .ember_desktop_candidate(name, &resource, binding, &target, scopes)
-                    .await
+                    .await;
+                match configured {
+                    Ok(None) if matches!(audience, NativeGrantAudience::Ember) => {
+                        match self.management_pin(name, url, config).await {
+                            Some((upgrade, pin)) => store
+                                .ember_desktop_candidate(
+                                    name,
+                                    &resource,
+                                    upgrade.target(),
+                                    &target,
+                                    &management_scopes(),
+                                )
+                                .await
+                                .map(|candidate| {
+                                    candidate.filter(|candidate| {
+                                        *candidate
+                                            == NativeOAuthGrantCandidate::RefreshBound(pin.grant_id)
+                                    })
+                                }),
+                            _ => Ok(None),
+                        }
+                    }
+                    result => result,
+                }
             }
             (GmailDesktopMode::Unavailable | GmailDesktopMode::Bound(_), _) => return Ok(None),
         };
@@ -3678,6 +3765,45 @@ impl NativeSlotAccess {
         Ok(candidate
             .map_err(|_| NativeEligibilityStoreUnavailable)?
             .map(|candidate| (candidate, snapshot)))
+    }
+
+    async fn management_pin(
+        &self,
+        name: &str,
+        url: &str,
+        config: &McpServerConfig,
+    ) -> Option<(
+        phoenix_core::mcp_oauth_grant::GmailDesktopManagementUpgrade,
+        Arc<NativeOAuthToolPin>,
+    )> {
+        let upgrade = gmail_desktop_management_upgrade(config)?;
+        let pin = self.read_ember_pin(name)?;
+        if pin.endpoint != url
+            || pin.tools.is_empty()
+            || !pin.tools.iter().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "search_threads"
+                        | "get_thread"
+                        | "get_message"
+                        | "list_labels"
+                        | "update_message_labels"
+                        | "list_filters"
+                )
+            })
+        {
+            return None;
+        }
+        let reader = self.shared_ember_pin_reader.get()?.clone();
+        let name = name.to_owned();
+        let live = tokio::task::spawn_blocking(move || reader(&name))
+            .await
+            .ok()??;
+        (live == pin).then_some((upgrade, pin))
+    }
+
+    fn read_ember_pin(&self, name: &str) -> Option<Arc<NativeOAuthToolPin>> {
+        self.shared_ember_pins.get()?.get(name).cloned()
     }
 
     fn native_source_matches(
@@ -3818,6 +3944,7 @@ impl McpClientManager {
             removal_errors: Arc::default(),
             native_oauth_config_reader: Arc::new(std::sync::RwLock::new(None)),
             shared_ember_pins: Arc::new(OnceLock::new()),
+            shared_ember_pin_reader: Arc::default(),
             #[cfg(test)]
             background_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             oauth: Arc::new(OAuthRuntime::default()),
@@ -3839,6 +3966,12 @@ impl McpClientManager {
         if self.shared_ember_pins.set(pins).is_err() {
             tracing::debug!("retaining installed shared Ember policy on manager attachment");
         }
+    }
+
+    /// Install the read-only authority check for management use; without it, a
+    /// startup pin alone cannot authorize a management grant.
+    pub fn install_shared_ember_pin_reader(&self, reader: SharedEmberPinReader) {
+        let _ = self.shared_ember_pin_reader.set(reader);
     }
 
     /// Install the user config path resolved at application startup. This does not
@@ -5053,8 +5186,12 @@ impl McpClientManager {
             Err(_) => return Err(retry(Duration::ZERO, step)),
             Ok(Some(stored))
                 if stored.grant_id == grant
-                    && stored.token.gmail_desktop_binding
+                    && (stored.token.gmail_desktop_binding
                         == desktop.as_ref().map(|d| d.binding)
+                        || stored
+                            .token
+                            .gmail_desktop_binding
+                            .is_some_and(GmailDesktopBinding::is_management))
                     && stored.token.resource == oauth::canonical_resource(url) =>
             {
                 stored
@@ -5062,9 +5199,16 @@ impl McpClientManager {
             _ => return Err(unavailable().into()),
         };
         let required = required_sign_in(config);
-        if required.is_some_and(|required| !matches_required_grant(required, url, &token.token)) {
+        if required
+            .is_some_and(|required| !matches_pinned_required_grant(required, url, &token.token))
+        {
             return Err(unavailable().into());
         }
+        let routing = if is_management_grant(&token.token) {
+            HttpRouting::GmailManagement(guard.clone())
+        } else {
+            HttpRouting::Pinned(guard.clone())
+        };
         let step = if token.is_expired() && token.token.refresh_token.is_some() {
             PinnedRecoveryStep::Refresh
         } else {
@@ -5112,7 +5256,7 @@ impl McpClientManager {
                 let result = match refreshed {
                     Ok(refresh)
                         if required.is_some_and(|required| {
-                            !matches_required_grant(required, url, &refresh.token)
+                            !matches_pinned_required_grant(required, url, &refresh.token)
                                 || (refresh.token.expires_at <= oauth::now_unix()
                                     && !allow_expired_rotation)
                         }) =>
@@ -5199,7 +5343,7 @@ impl McpClientManager {
             config.clone(),
             Arc::clone(&self.pending_oauth_urls),
             Arc::new(std::sync::RwLock::new(Some(bearer))),
-            HttpRouting::Pinned(guard.clone()),
+            routing,
         )
         .await?;
         let handshake = fence.network(server.handshake_guarded(Some(&guard))).await;
@@ -5265,14 +5409,27 @@ impl McpClientManager {
         ))
     }
 
+    fn clear_unpersisted_refresh_for(&self, name: &str, grant: McpOAuthGrantId) {
+        self.oauth
+            .unpersisted_refresh_tokens
+            .lock()
+            .unwrap()
+            .retain(|slot, refresh| slot != name || refresh.predecessor != grant);
+    }
+
     async fn retire_pinned_grant(&self, name: &str, pin: NativeGrantPin) -> ConnectFailure {
-        match self.oauth.store().delete_grant(name, pin.id).await {
+        let store = self.oauth.store();
+        let retirement = match store.token(name).await {
+            Ok(Some(saved)) if saved.grant_id == pin.id && is_management_grant(&saved.token) => {
+                self.clear_unpersisted_refresh_for(name, pin.id);
+                return "Pinned Gmail Desktop management grant was rejected; the local grant was retained".to_owned().into();
+            }
+            Ok(_) => store.delete_grant(name, pin.id).await,
+            Err(error) => Err(error),
+        };
+        match retirement {
             Ok(()) => {
-                self.oauth
-                    .unpersisted_refresh_tokens
-                    .lock()
-                    .unwrap()
-                    .retain(|slot, refresh| slot != name || refresh.predecessor != pin.id);
+                self.clear_unpersisted_refresh_for(name, pin.id);
                 "Pinned native MCP OAuth grant was rejected"
                     .to_owned()
                     .into()
@@ -5305,6 +5462,7 @@ impl McpClientManager {
         let removal_errors = Arc::clone(&self.removal_errors);
         let native_oauth_config_reader = Arc::clone(&self.native_oauth_config_reader);
         let shared_ember_pins = Arc::clone(&self.shared_ember_pins);
+        let shared_ember_pin_reader = Arc::clone(&self.shared_ember_pin_reader);
         let oauth = Arc::clone(&self.oauth);
         #[cfg(test)]
         let background_tasks = Arc::clone(&self.background_tasks);
@@ -5344,6 +5502,7 @@ impl McpClientManager {
                     removal_errors: removal_errors.clone(),
                     native_oauth_config_reader: native_oauth_config_reader.clone(),
                     shared_ember_pins: shared_ember_pins.clone(),
+                    shared_ember_pin_reader: shared_ember_pin_reader.clone(),
                     #[cfg(test)]
                     background_tasks: background_tasks.clone(),
                     oauth: oauth.clone(),
@@ -5522,6 +5681,25 @@ impl McpClientManager {
         Err(error)
     }
 
+    async fn reviewed_management_restore(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+    ) -> Option<NativeGrantPin> {
+        let url = oauth_resource_url(config)?;
+        let (_, pin) = self
+            .native_slot_access()
+            .management_pin(name, url, config)
+            .await?;
+        let saved = self.oauth.store().token(name).await.ok()??;
+        (saved.grant_id == pin.grant_id && is_management_grant(&saved.token)).then_some(
+            NativeGrantPin {
+                id: pin.grant_id,
+                audience: NativeGrantAudience::Ember,
+            },
+        )
+    }
+
     async fn begin_actor_connect(
         &self,
         name: String,
@@ -5577,14 +5755,13 @@ impl McpClientManager {
             }
         }
         let epoch = handle.reconfigure(config.clone()).await?;
-        Ok(self.begin_actor_connect_at_epoch(
-            name,
-            &config,
-            handle,
-            epoch,
-            OAuthHandshakeAction::Refresh,
-            None,
-        ))
+        let action = self
+            .reviewed_management_restore(&name, &config)
+            .await
+            .map_or(OAuthHandshakeAction::Refresh, |pin| {
+                OAuthHandshakeAction::Pinned(pin, PinnedRecoveryStep::Reconnect)
+            });
+        Ok(self.begin_actor_connect_at_epoch(name, &config, handle, epoch, action, None))
     }
 
     #[must_use = "await the handle when MCP tools must be ready before continuing"]
@@ -5658,6 +5835,17 @@ impl McpClientManager {
         let disabled = self.disabled_servers.read().await.clone();
         let redirect_warning = self.oauth.redirect_warning();
         let pending_urls = self.pending_oauth_urls.read().await.clone();
+        let mut saved_desktop: std::collections::BTreeMap<_, _> = if direct_owner {
+            match self.oauth.store().removable_gmail_desktop_grants().await {
+                Ok(entries) => entries.into_iter().collect(),
+                Err(error) => {
+                    tracing::warn!(%error, "Could not read saved Gmail Desktop grant inventory");
+                    BTreeMap::new()
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
         let mut statuses = Vec::new();
         for (name, handle) in handles {
             let Some(snapshot) = handle.status().await else {
@@ -5672,8 +5860,11 @@ impl McpClientManager {
                     .cached_shared_ember_tools(&name)
                     .await
                     .unwrap_or_default(),
-                SupervisorState::Ready(server) => server.tools(),
-                SupervisorState::Connecting
+                SupervisorState::Ready(server) if !server.transport.requires_reviewed_pin() => {
+                    server.tools()
+                }
+                SupervisorState::Ready(_)
+                | SupervisorState::Connecting
                 | SupervisorState::Recovering
                 | SupervisorState::Failed
                 | SupervisorState::Removed => Vec::new(),
@@ -5699,6 +5890,12 @@ impl McpClientManager {
                     (McpConnState::Recovering, snapshot.last_error.clone())
                 }
                 SupervisorState::Removed => continue,
+            };
+            let saved_desktop_grant = saved_desktop.remove(&name);
+            let (state, pending_url) = if saved_desktop_grant.is_some() && tools.is_empty() {
+                (McpConnState::Dormant, None)
+            } else {
+                (state, pending_url)
             };
             let ready_reauthorization = if state == McpConnState::Ready {
                 self.ready_reauthorization_status(&name, &handle, snapshot.epoch)
@@ -5738,9 +5935,13 @@ impl McpClientManager {
                 enabled: !disabled.contains(&name),
                 can_reauthorize: repair.is_some(),
                 fresh_permissions_predecessor,
+                reauthorization_adds_gmail_permissions: repair
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.management_upgrade().is_some()),
                 replacement_predecessor: repair
                     .as_ref()
                     .and_then(reauthorize::ReadyReauthorization::replacement_predecessor),
+                saved_desktop_grant,
                 reauthorization_login_expired: repair.is_some_and(|attempt| attempt.login_expired),
                 ready_reauthorization,
                 pending_oauth_url: pending_url,
@@ -5751,22 +5952,42 @@ impl McpClientManager {
                     .flatten(),
             });
         }
-        for (name, error) in self.removal_errors.read().await.iter() {
+        let removal_errors = self.removal_errors.read().await;
+        let names: std::collections::BTreeSet<_> = removal_errors
+            .keys()
+            .chain(saved_desktop.keys())
+            .cloned()
+            .collect();
+        for name in names {
+            let grant = saved_desktop.remove(&name);
+            let error = removal_errors.get(&name).cloned();
+            if let Some(status) = statuses.iter_mut().find(|status| status.name == name) {
+                if status.last_error.is_none() {
+                    status.last_error = error;
+                }
+                continue;
+            }
             statuses.push(McpServerStatus {
-                name: name.clone(),
-                state: McpConnState::Failed,
+                enabled: grant.is_none() && !disabled.contains(&name),
+                name,
+                state: if grant.is_some() {
+                    McpConnState::Dormant
+                } else {
+                    McpConnState::Failed
+                },
                 transport: McpTransportKind::Http,
                 auth: McpAuthKind::Oauth,
                 tool_count: 0,
                 tools: vec![],
-                enabled: !disabled.contains(name),
                 can_reauthorize: false,
                 fresh_permissions_predecessor: None,
+                reauthorization_adds_gmail_permissions: false,
                 replacement_predecessor: None,
                 reauthorization_login_expired: false,
+                saved_desktop_grant: grant,
                 ready_reauthorization: ReadyReauthorizationStatus::NoPendingAttempt,
                 pending_oauth_url: None,
-                last_error: Some(error.clone()),
+                last_error: error,
                 next_retry_at: None,
                 auth_redirect_warning: None,
             });
@@ -5785,11 +6006,12 @@ impl McpClientManager {
                 SupervisorState::Ready(_) if snapshot.config.shares_ember_tools() => {
                     self.cached_shared_ember_tools(&name).await
                 }
-                SupervisorState::Ready(server) => {
+                SupervisorState::Ready(server) if !server.transport.requires_reviewed_pin() => {
                     let tools = server.tools();
                     (!server.tools_changed.load(Ordering::Acquire)).then_some(tools)
                 }
-                SupervisorState::Connecting
+                SupervisorState::Ready(_)
+                | SupervisorState::Connecting
                 | SupervisorState::Recovering
                 | SupervisorState::Failed
                 | SupervisorState::Removed => None,
@@ -5897,13 +6119,89 @@ impl McpClientManager {
         arguments: Value,
         expected_schema: Value,
     ) -> Result<String, McpOneShotError> {
-        let binding = self.bind_connection(server_name).await?;
+        let binding = self.bind_slot(server_name).await?;
         self.call_tool_once_bound(&binding, tool_name, arguments, expected_schema)
             .await
     }
 
+    /// Remove an explicitly identified local protected Gmail Desktop grant. A connected actor
+    /// is not required; deleting the row fences every management dispatch.
+    ///
+    /// # Errors
+    /// Returns an error if the credential store cannot read or delete the grant.
+    pub async fn remove_saved_gmail_desktop_grant(
+        &self,
+        name: &str,
+        expected: RemovableGmailDesktopGrant,
+    ) -> Result<bool, String> {
+        let gate = self.oauth.mutation_gate(name);
+        let _serial = gate.lock().await;
+        if !self
+            .oauth
+            .store()
+            .remove_protected_gmail_desktop_grant(name, expected)
+            .await?
+        {
+            return Ok(false);
+        }
+        if expected.kind == RemovableGmailDesktopGrantKind::BlockedLegacy {
+            return Ok(true);
+        }
+        self.clear_unpersisted_refresh_for(name, expected.grant_id);
+        let handle = self.servers.read().await.get(name).cloned();
+        if let Some(handle) = handle {
+            let snapshot = handle.snapshot();
+            if matches!(snapshot.state, SupervisorState::Ready(server)
+                if server.transport.requires_reviewed_pin()
+                    && server.installed_grant() == Some(expected.grant_id))
+            {
+                handle
+                    .fail(
+                        snapshot.epoch,
+                        "Saved Gmail Desktop management login removed".into(),
+                    )
+                    .await;
+            }
+        }
+        Ok(true)
+    }
+
     /// Identify the grant currently saved for a trusted, native HTTP OAuth server.
     pub async fn review_native_oauth_grant(&self, server: &str) -> NativeOAuthGrantReview {
+        if let Ok(Some(saved)) = self.oauth.store().token(server).await {
+            if is_management_grant(&saved.token) {
+                if self.disabled_servers.read().await.contains(server)
+                    || !self
+                        .oauth
+                        .store()
+                        .pending_removals()
+                        .await
+                        .is_ok_and(|names| !names.iter().any(|name| name == server))
+                {
+                    return NativeOAuthGrantReview::SavedManagementIneligible(saved.grant_id);
+                }
+                let Some(config) = self
+                    .read_trusted_native_config()
+                    .and_then(|mut configs| configs.remove(server))
+                else {
+                    return NativeOAuthGrantReview::SavedManagementIneligible(saved.grant_id);
+                };
+                let (Some(required), Some(url)) =
+                    (required_sign_in(&config), oauth_resource_url(&config))
+                else {
+                    return NativeOAuthGrantReview::SavedManagementIneligible(saved.grant_id);
+                };
+                if matches_pinned_required_grant(required, url, &saved.token)
+                    && self
+                        .oauth
+                        .gmail_desktop_dispatch(server, &config)
+                        .is_some_and(|desktop| desktop.is_current())
+                {
+                    return NativeOAuthGrantReview::ReviewRequired(saved.grant_id);
+                }
+                return NativeOAuthGrantReview::SavedManagementIneligible(saved.grant_id);
+            }
+        }
         let Ok(binding) = self.bind_connection(server).await else {
             return NativeOAuthGrantReview::Unavailable;
         };
@@ -5962,19 +6260,17 @@ impl McpClientManager {
         endpoint: &str,
         grant: McpOAuthGrantId,
     ) -> Option<McpConnectionBinding> {
-        let binding = self.bind_connection(server).await.ok()?;
+        let binding = self.bind_slot(server).await.ok()?;
         self.pin_native_oauth(binding, endpoint, grant, NativeGrantAudience::Ember)
             .await
     }
 
-    fn shared_ember_pin(&self, binding: &McpConnectionBinding) -> Option<&NativeOAuthToolPin> {
+    fn shared_ember_pin(&self, binding: &McpConnectionBinding) -> Option<Arc<NativeOAuthToolPin>> {
         if !binding.config.shares_ember_tools() {
             return None;
         }
-        self.shared_ember_pins
-            .get()?
-            .get(&binding.server_name)
-            .map(Arc::as_ref)
+        self.native_slot_access()
+            .read_ember_pin(&binding.server_name)
     }
 
     /// Passive ordinary tool observation. Never fetches a catalog or starts recovery.
@@ -6026,6 +6322,7 @@ impl McpClientManager {
         let catalog = server.tools.read().unwrap();
         if snapshot.epoch == binding.epoch
             && server.is_alive()
+            && !server.transport.requires_reviewed_pin()
             && catalog
                 .current(catalog.listing.as_ref())
                 .is_some_and(|tools| tools.iter().any(|candidate| candidate.name == tool))
@@ -6143,7 +6440,7 @@ impl McpClientManager {
 
     async fn shared_ember_definitions(self: &Arc<Self>, name: &str) -> Option<Vec<McpToolDef>> {
         let binding = self
-            .shared_ember_binding(self.bind_connection(name).await.ok()?, None)
+            .shared_ember_binding(self.bind_slot(name).await.ok()?, None)
             .await?;
         let mut tools = self.bound_tool_definitions(&binding).await.ok()?;
         let pin = self.shared_ember_pin(&binding)?;
@@ -6199,6 +6496,27 @@ impl McpClientManager {
             id: grant,
             audience,
         });
+        if matches!(binding.handle.snapshot().state, SupervisorState::Failed)
+            && matches!(audience, NativeGrantAudience::Ember)
+            && self
+                .native_slot_access()
+                .management_pin(&binding.server_name, endpoint, &binding.config)
+                .await
+                .is_some_and(|(_, pin)| pin.grant_id == grant)
+        {
+            self.recover_pinned_binding(&binding, PinnedRecoveryStep::Reconnect)
+                .await;
+            let current = self.bind_connection(&binding.server_name).await.ok()?;
+            if current.handle.incarnation != binding.handle.incarnation
+                || current.config != binding.config
+            {
+                return None;
+            }
+            binding = McpConnectionBinding {
+                native_grant: binding.native_grant,
+                ..current
+            };
+        }
         let actor = self.visible_native_binding_server(&binding).await.ok()?;
         if actor.installed_grant() != Some(grant) {
             self.recover_pinned_binding(&binding, PinnedRecoveryStep::Refresh)
@@ -6258,9 +6576,14 @@ impl McpClientManager {
             }
         })?;
         let server = self.verify_native_binding(binding).await?;
-        server.current_native_tools().ok_or_else(|| {
+        let mut tools = server.current_native_tools().ok_or_else(|| {
             McpOneShotError::NotDispatched("Verified MCP catalog is not current".into())
-        })
+        })?;
+        let selection = self
+            .native_slot_access()
+            .read_ember_pin(&binding.server_name);
+        tools.retain(|tool| Self::allows_bound_tool(binding, selection.as_deref(), &tool.name));
+        Ok(tools)
     }
 
     async fn verify_native_binding(
@@ -6334,6 +6657,29 @@ impl McpClientManager {
             oauth: Arc::downgrade(&self.oauth),
             pending_urls: Arc::clone(&self.pending_oauth_urls),
             config_reader: Arc::clone(&self.native_oauth_config_reader),
+            shared_ember_pins: Arc::clone(&self.shared_ember_pins),
+            shared_ember_pin_reader: Arc::clone(&self.shared_ember_pin_reader),
+        }
+    }
+
+    fn allows_bound_tool(
+        binding: &McpConnectionBinding,
+        selection: Option<&NativeOAuthToolPin>,
+        tool: &str,
+    ) -> bool {
+        let Some(grant) = binding.native_grant else {
+            return false;
+        };
+        if !matches!(grant.audience, NativeGrantAudience::Ember) {
+            return true;
+        }
+        match selection {
+            Some(pin) => {
+                oauth_resource_url(&binding.config) == Some(pin.endpoint.as_str())
+                    && pin.grant_id == grant.id
+                    && pin.allows_tool(tool)
+            }
+            None => !binding.config.shares_ember_tools(),
         }
     }
 
@@ -6353,14 +6699,19 @@ impl McpClientManager {
                 let binding = binding.clone();
                 let tool = tool.clone();
                 Box::pin(async move {
-                    Ok(manager
-                        .verify_native_binding(&binding)
-                        .await
-                        .is_ok_and(|server| {
-                            tool.as_deref().is_none_or(|(name, schema)| {
-                                server.matches_current_schema(name, schema)
-                            })
-                        }))
+                    let Ok(server) = manager.verify_native_binding(&binding).await else {
+                        return Ok(false);
+                    };
+                    let Some((name, schema)) = tool.as_deref() else {
+                        return Ok(true);
+                    };
+                    let selection = manager
+                        .native_slot_access()
+                        .read_ember_pin(&binding.server_name);
+                    Ok(
+                        Self::allows_bound_tool(&binding, selection.as_deref(), name)
+                            && server.matches_current_schema(name, schema),
+                    )
                 })
             }),
         })
@@ -6373,6 +6724,17 @@ impl McpClientManager {
         &self,
         server_name: &str,
     ) -> Result<McpConnectionBinding, McpOneShotError> {
+        let binding = self.bind_slot(server_name).await?;
+        let snapshot = binding.handle.snapshot();
+        if snapshot.epoch != binding.epoch || !snapshot.is_ready() {
+            return Err(McpOneShotError::NotDispatched(
+                "MCP connection is not ready".into(),
+            ));
+        }
+        Ok(binding)
+    }
+
+    async fn bind_slot(&self, server_name: &str) -> Result<McpConnectionBinding, McpOneShotError> {
         if self.disabled_servers.read().await.contains(server_name) {
             return Err(McpOneShotError::NotDispatched(format!(
                 "MCP server '{server_name}' is disabled"
@@ -6390,11 +6752,6 @@ impl McpClientManager {
                 ))
             })?;
         let snapshot = handle.snapshot();
-        if !matches!(snapshot.state, SupervisorState::Ready(_)) {
-            return Err(McpOneShotError::NotDispatched(
-                "MCP connection is not ready".into(),
-            ));
-        }
         Ok(McpConnectionBinding {
             server_name: server_name.into(),
             handle,
@@ -6623,19 +6980,33 @@ impl McpClientManager {
             Err(NativeEligibilityStoreUnavailable) => binding.handle.snapshot(),
             Ok(_) => return,
         };
-        let SupervisorState::Ready(server) = snapshot.state else {
-            return;
+        let needs_refresh = match &snapshot.state {
+            SupervisorState::Ready(server) => server
+                .oauth_bearer
+                .read()
+                .unwrap()
+                .as_ref()
+                .filter(|bearer| bearer.grant_id == grant)
+                .map(|bearer| {
+                    bearer.rejected
+                        || (required_sign_in(&binding.config).is_some() && !bearer.is_unexpired())
+                }),
+            SupervisorState::Failed if matches!(pin.audience, NativeGrantAudience::Ember) => {
+                if let Some(url) = oauth_resource_url(&binding.config) {
+                    self.native_slot_access()
+                        .management_pin(name, url, &binding.config)
+                        .await
+                        .filter(|(_, expected)| expected.grant_id == grant)
+                        .map(|_| false)
+                } else {
+                    None
+                }
+            }
+            SupervisorState::Connecting
+            | SupervisorState::Recovering
+            | SupervisorState::Failed
+            | SupervisorState::Removed => None,
         };
-        let needs_refresh = server
-            .oauth_bearer
-            .read()
-            .unwrap()
-            .as_ref()
-            .filter(|bearer| bearer.grant_id == grant)
-            .map(|bearer| {
-                bearer.rejected
-                    || (required_sign_in(&binding.config).is_some() && !bearer.is_unexpired())
-            });
         let step = match needs_refresh {
             Some(true) => PinnedRecoveryStep::Refresh,
             Some(false) if matches!(step, PinnedRecoveryStep::Reconnect) => step,
@@ -7895,7 +8266,10 @@ impl McpClientManager {
             // later flips back (ReloadInvalidatesOAuth's invariant, applied
             // at connect time).
             match oauth_rt.store().token(name).await {
-                Ok(Some(_)) => {
+                Ok(Some(token)) => {
+                    if let Some(error) = saved_desktop_blocks_ordinary_restore(&token.token) {
+                        return Err(error.to_owned().into());
+                    }
                     tracing::info!(
                         server = %name,
                         "Config no longer selects OAuth; discarding the stored token"
@@ -7929,6 +8303,9 @@ impl McpClientManager {
         } else if let Some(url) = oauth_resource_url(entry) {
             match oauth_rt.store().token(name).await {
                 Ok(Some(token)) => {
+                    if let Some(error) = saved_desktop_blocks_ordinary_restore(&token.token) {
+                        return Err(error.to_owned().into());
+                    }
                     let resource = oauth::canonical_resource(url);
                     if token.token.gmail_desktop_binding.is_some()
                         || token.token.resource != resource
@@ -8226,6 +8603,9 @@ impl McpClientManager {
         else {
             return Ok(None);
         };
+        if let Some(error) = saved_desktop_blocks_ordinary_restore(&token.token) {
+            return Err(error.to_owned().into());
+        }
         let desktop = oauth_rt.gmail_desktop_dispatch(name, config);
         if token.token.server_name == name
             && matches_required_grant(required, url, &token.token)
@@ -8457,9 +8837,7 @@ impl McpClientManager {
         Some(())
     }
 
-    fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
-        let mut config = Self::classify_config_entry_inner(name, entry, true)?;
-        Self::apply_native_ember_sharing(entry, &mut config)?;
+    fn apply_native_required_sign_in(entry: &Value, config: &mut McpServerConfig) -> Option<()> {
         if let Some(value) = entry
             .get("oauth")
             .and_then(|oauth| oauth.get("requireSignIn"))
@@ -8468,7 +8846,7 @@ impl McpClientManager {
                 let McpServerConfig::Http {
                     auth: HttpAuth::OAuth(oauth),
                     ..
-                } = &mut config
+                } = config
                 else {
                     return None;
                 };
@@ -8479,6 +8857,13 @@ impl McpClientManager {
                 oauth.require_sign_in = true;
             }
         }
+        Some(())
+    }
+
+    fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
+        let mut config = Self::classify_config_entry_inner(name, entry, true)?;
+        Self::apply_native_ember_sharing(entry, &mut config)?;
+        Self::apply_native_required_sign_in(entry, &mut config)?;
         if let Some(value) = entry
             .get("oauth")
             .and_then(|oauth| oauth.get("gmailDesktop"))
@@ -8497,7 +8882,7 @@ impl McpClientManager {
                     || !oauth.require_sign_in
                     || oauth.callback.is_none()
                     || entry.get("auth").is_some()
-                    || !valid_gmail_desktop_scopes(&oauth.scopes)
+                    || !ember_desktop_read_only_scopes(&oauth.scopes)
                     || entry.get("command").is_some()
                     || !headers.is_empty()
                     || entry
@@ -8514,6 +8899,7 @@ impl McpClientManager {
                                     | "scopes"
                                     | "requireSignIn"
                                     | "gmailDesktop"
+                                    | "gmailDesktopManagement"
                             )
                         })
                 {
@@ -8521,6 +8907,22 @@ impl McpClientManager {
                 }
                 oauth.gmail_desktop = GmailDesktopMode::Unavailable;
             }
+        }
+        if let Some(value) = entry
+            .get("oauth")
+            .and_then(|oauth| oauth.get("gmailDesktopManagement"))
+        {
+            let McpServerConfig::Http {
+                auth: HttpAuth::OAuth(oauth),
+                ..
+            } = &mut config
+            else {
+                return None;
+            };
+            if oauth.gmail_desktop != GmailDesktopMode::Unavailable {
+                return None;
+            }
+            oauth.gmail_desktop_management = value.as_bool()?;
         }
         let valid_string_map = |key| {
             entry.get(key).is_none_or(|raw| {
@@ -8569,6 +8971,13 @@ impl McpClientManager {
         cfg: &Value,
         native: bool,
     ) -> Option<McpServerConfig> {
+        if !native
+            && cfg
+                .get("oauth")
+                .is_some_and(|oauth| oauth.get("gmailDesktopManagement").is_some())
+        {
+            return None;
+        }
         if !native && cfg.get("share_ember_tools").is_some() {
             tracing::warn!(server = %name, "share_ember_tools is only supported in native MCP config; skipping server");
             return None;
@@ -8941,6 +9350,7 @@ pub struct OAuthConfig {
     pub scopes: Vec<String>,
     require_sign_in: bool,
     gmail_desktop: GmailDesktopMode,
+    gmail_desktop_management: bool,
     share_ember_tools: bool,
 }
 
@@ -8967,21 +9377,81 @@ pub fn valid_native_tool_name(name: &str) -> bool {
 }
 
 fn ember_desktop_read_only_scopes(scopes: &[String]) -> bool {
-    const ALLOWED: [&str; 2] = [
-        "https://www.googleapis.com/auth/gmail.messages.readonly",
-        "https://www.googleapis.com/auth/gmail.labels.readonly",
-    ];
-    scopes.len() == ALLOWED.len()
-        && ALLOWED
-            .iter()
-            .all(|allowed| scopes.iter().any(|scope| scope.as_str() == *allowed))
+    use phoenix_core::mcp_oauth_grant::{exact_gmail_desktop_scopes, GMAIL_DESKTOP_READ_SCOPES};
+    exact_gmail_desktop_scopes(
+        scopes.iter().map(String::as_str),
+        &GMAIL_DESKTOP_READ_SCOPES,
+    )
 }
 
-fn valid_gmail_desktop_scopes(scopes: &[String]) -> bool {
-    !scopes.is_empty()
-        && scopes
-            .iter()
-            .all(|scope| oauth::is_exact_scope_token(scope))
+fn gmail_desktop_management_upgrade(
+    config: &McpServerConfig,
+) -> Option<phoenix_core::mcp_oauth_grant::GmailDesktopManagementUpgrade> {
+    let oauth = required_sign_in(config)?;
+    let GmailDesktopMode::Bound(predecessor) = oauth.gmail_desktop else {
+        return None;
+    };
+    if !oauth.gmail_desktop_management || !ember_desktop_read_only_scopes(&oauth.scopes) {
+        return None;
+    }
+    phoenix_core::mcp_oauth_grant::GmailDesktopManagementUpgrade::new(predecessor)
+}
+
+const SAVED_GMAIL_MANAGEMENT: &str =
+    "Gmail Desktop management login saved; the connection requires the exact Ember grant pin";
+
+fn is_management_grant(record: &OAuthTokenWrite) -> bool {
+    record
+        .gmail_desktop_binding
+        .is_some_and(GmailDesktopBinding::is_management)
+}
+
+fn saved_desktop_blocks_ordinary_restore(record: &OAuthTokenWrite) -> Option<&'static str> {
+    match oauth::protected_desktop_grant_kind(record)? {
+        RemovableGmailDesktopGrantKind::Management => Some(SAVED_GMAIL_MANAGEMENT),
+        RemovableGmailDesktopGrantKind::BlockedLegacy => {
+            Some("Saved Gmail Desktop login has scopes outside the configured read-only profile")
+        }
+    }
+}
+
+fn management_scopes() -> Vec<String> {
+    phoenix_core::mcp_oauth_grant::GMAIL_DESKTOP_MANAGEMENT_SCOPES
+        .map(str::to_owned)
+        .to_vec()
+}
+
+fn matches_pinned_required_grant(
+    config: &OAuthConfig,
+    url: &str,
+    record: &OAuthTokenWrite,
+) -> bool {
+    use phoenix_core::mcp_oauth_grant::{
+        exact_gmail_desktop_scopes, GmailDesktopManagementUpgrade, GMAIL_DESKTOP_MANAGEMENT_SCOPES,
+    };
+    if !is_management_grant(record) {
+        return matches_required_grant(config, url, record);
+    }
+    let GmailDesktopMode::Bound(configured) = config.gmail_desktop else {
+        return false;
+    };
+    config.gmail_desktop_management
+        && ember_desktop_read_only_scopes(&config.scopes)
+        && GmailDesktopManagementUpgrade::new(configured).map(GmailDesktopManagementUpgrade::target)
+            == record.gmail_desktop_binding
+        && url == gmail_desktop::RESOURCE
+        && record.resource == oauth::canonical_resource(url)
+        && record.loopback_registration_id.is_none()
+        && exact_gmail_desktop_scopes(
+            record.scopes.iter().map(String::as_str),
+            &GMAIL_DESKTOP_MANAGEMENT_SCOPES,
+        )
+        && record.refresh_target.as_ref().is_some_and(|target| {
+            target.issuer == gmail_desktop::ISSUER
+                && target.token_endpoint == gmail_desktop::TOKEN_ENDPOINT
+                && config.client_id.as_deref() == Some(target.client_id.as_str())
+        })
+        && http::valid_access_token(&record.access_token)
 }
 
 fn configured_gmail_desktop(
@@ -8995,7 +9465,7 @@ fn configured_gmail_desktop(
     }
     let id = oauth.client_id.as_deref()?;
     let callback = oauth.callback.as_ref()?;
-    valid_gmail_desktop_scopes(&oauth.scopes).then_some((id, callback, &oauth.scopes[..]))
+    ember_desktop_read_only_scopes(&oauth.scopes).then_some((id, callback, &oauth.scopes[..]))
 }
 
 fn admit_gmail_desktop(
@@ -9019,7 +9489,9 @@ fn admit_gmail_desktop(
     Ok((id == verified_id
         && callback == verified_callback
         && scopes == verified_scopes
-        && config.tool_call_timeout() == verified_config.tool_call_timeout())
+        && config.tool_call_timeout() == verified_config.tool_call_timeout()
+        && required_sign_in(config).map(|oauth| oauth.gmail_desktop_management)
+            == required_sign_in(verified_config).map(|oauth| oauth.gmail_desktop_management))
     .then(|| id.to_owned()))
 }
 
@@ -9325,6 +9797,7 @@ mod tests {
         let config = OAuthConfig {
             require_sign_in: true,
             gmail_desktop: GmailDesktopMode::Off,
+            gmail_desktop_management: false,
             client_id: Some("public-app".into()),
             share_ember_tools: false,
             scopes: vec!["fixture.read".into(), "fixture.write".into()],

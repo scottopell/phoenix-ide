@@ -940,7 +940,6 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
         mcp_manager.set_oauth_redirect_base(redirect_base);
     }
-    std::mem::drop(mcp_manager.start_background_discovery());
 
     // Static deployment facts served read-only by GET /api/deployment
     // (specs/deployment-info/).
@@ -964,6 +963,17 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     startup.enter("coordinator_extensions");
     let named = named_coordinators::NamedCoordinators::load_production(auth_enabled);
     named.provision(&db, &llm_registry).await?;
+    if let Some(ember) = db
+        .coordinator_product_id_by_name(phoenix_db::named_coordinators::EMBER_COORDINATOR_NAME)
+        .await?
+    {
+        mcp_manager.install_shared_ember_pin_reader(Arc::new(move |server| {
+            coordinator_extensions::ExtensionSnapshot::load_production()
+                .policy_for(&ember)?
+                .native_oauth_server(server)
+                .cloned()
+        }));
+    }
     let mut coordinator_extensions =
         coordinator_extensions::ExtensionRuntime::for_provisioned_coordinators(
             &db,
@@ -972,6 +982,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?
         .with_native_manager(Arc::clone(&mcp_manager));
+    std::mem::drop(mcp_manager.start_background_discovery());
     if let Err(error) = coordinator_extensions
         .configure_observations(&db, auth_enabled)
         .await
