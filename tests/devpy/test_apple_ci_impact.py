@@ -73,6 +73,21 @@ class AppleImpactGitTests(unittest.TestCase):
         self.assertEqual(result.suites, RUST)
         self.assertEqual(result.premerge_suites, {"bash-launch"})
 
+    def test_launchd_crate_recommends_real_restart_not_just_app_packaging(self):
+        self.write("crates/phoenix-launchd/src/restart.rs")
+        result = impact.compare(self.base, self.commit(), cwd=self.repo)
+        self.assertEqual(result.suites, {"macos-app", *RUST})
+        self.assertEqual(result.premerge_suites, {"macos-app", "native-launchd"})
+
+    def test_gmail_desktop_recommends_only_its_native_suite(self):
+        for filename in ("gmail_desktop.rs", "gmail_desktop/macos_acl.rs"):
+            with self.subTest(filename=filename):
+                before = self.git("rev-parse", "HEAD")
+                self.write(f"crates/phoenix-mcp/src/{filename}")
+                result = impact.compare(before, self.commit(), cwd=self.repo)
+                self.assertEqual(result.suites, RUST)
+                self.assertEqual(result.premerge_suites, {"native-launchd"})
+
     def test_suite_scopes_and_transitive_inputs(self):
         cases = {
             "macos/Phoenix/Phoenix/ServerManager.swift": {"macos-app"},
