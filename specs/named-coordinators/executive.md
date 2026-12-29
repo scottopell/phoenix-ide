@@ -14,6 +14,26 @@ Implemented and verified with disposable SQLite databases, a deterministic model
 
 **Trust boundary:** Names separate prompts, transcripts, background activity and model tool grants; they are not private storage. Ordinary Work and enrolled peer callers that already have read-only SQL access can read named application rows under the existing SQL restrictions. Disabling a name does not hide its stored history. Typed peer reads still reject named transcript and message references, and a named runtime gets no SQL tool.
 
+## Exact model and access plan (REQ-NCO-005)
+
+Use the exact model and connection ID shown by `GET /api/models` for an already authorized route. Set the pair in the trusted `/etc/phoenix-ide/coordinators.toml` and restart:
+
+```toml
+version = 1
+[coordinators.helper]
+enabled = true
+instructions = "Use only the approved tools."
+model_route = { model = "example-model-id", access_plan = "example-plan-id" }
+```
+
+A fresh name is provisioned only if that exact pair is registered. It can exist with a null writable ID while the registry is still checking availability. An existing name is not migrated: add a pin only if it matches the persisted head, or use a separate name. The pin changes neither connector grants nor access plans. If the exact route disappears, owner history remains readable and lookup reports no writable transcript. New chat reports `409 named_model_unavailable`; the combined model/effort/tier upgrade returns `409 named_model_pinned` instead of replacing the route. Already-accepted exact retries still report their saved receipt. Retry a reserved continuation opening through its existing retry path after restoring the route.
+
+Accepted work that still owes its first outbound request can wait up to 15 seconds for an initial listing (or until an earlier retry deadline). Startup and unrelated conversations do not wait for that request. A matching listing releases the existing request; it does not issue a new owner turn. Stop still aborts the request. On timeout or confirmed mismatch, Phoenix refuses without sending. A failed turn stays addressable at its existing receipt; after restoring the route, retry an unaccepted opening through the existing opening retry or send a new deliberate owner turn rather than reusing a terminal accepted UUID. This wait does not change which requests recovery is allowed to resume: an interrupted ordinary provider request is not replayed, and summaries and overload retries retain their existing recovery rules.
+
+If Phoenix stops again **after materializing the input but before the first listing confirms**, the next startup treats that request as interrupted. There is no durable record that distinguishes this wait from a request that already reached a provider. The transcript shows a recoverable error; the original message and receipt remain readable, but an exact retry will not send it again. Send a new message after the route is ready. A continuation opening that already materialized follows the same rule; its context is already in the successor, so do not issue the opening again.
+
+To leave exact mode deliberately, remove `model_route` and restart; the ordinary model selection policy resumes with the saved pair. No numbered migration, automatic model reassignment, new grants, or restart-free config reload. If the plan has a model listing source, a successful fresh listing must match the exact route. The named history stays readable while an initial listing is pending or when the listing fails. Plans without a listing use the static registered pair. Phoenix rechecks the same selected service immediately before handing it owner content. That local check does not promise remote provider availability or bind the provider to a catalog snapshot.
+
 ## Synthetic workflow
 
 1. Add the following to `/etc/phoenix-ide/coordinators.toml` on an instance with owner authentication. Restart Phoenix to provision the name.

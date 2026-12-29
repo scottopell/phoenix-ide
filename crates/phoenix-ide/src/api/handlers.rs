@@ -5423,19 +5423,26 @@ pub(super) async fn require_configured_owner_for_transcript(
     Ok(())
 }
 
-async fn require_enabled_named_transcript(state: &AppState, id: &str) -> Result<bool, AppError> {
+async fn enabled_named_transcript_name(
+    state: &AppState,
+    id: &str,
+) -> Result<Option<String>, AppError> {
     if !state.db.is_coordinator_conversation(id).await? {
-        return Ok(false);
+        return Ok(None);
     }
     let conversation = state.db.get_conversation(id).await?;
     let Some(name) = named_coordinator_name(state, &conversation).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     super::product_conversations::require_configured_coordinator_auth(state)?;
     if !state.named_coordinator_enabled(&name) {
         return Err(AppError::NotFound(id.into()));
     }
-    Ok(true)
+    Ok(Some(name))
+}
+
+async fn require_enabled_named_transcript(state: &AppState, id: &str) -> Result<bool, AppError> {
+    Ok(enabled_named_transcript_name(state, id).await?.is_some())
 }
 
 pub(crate) fn named_opening_pending_conflict() -> AppError {
@@ -6977,7 +6984,11 @@ async fn stream_conversation(
         init_trace.record_open_id(open_id);
     }
     let mut conversation_for_runtime = state.runtime.db().get_conversation(&id).await?;
-    if conversation_for_runtime.service_tier == phoenix_core::domain::llm_types::ServiceTier::Fast {
+    if conversation_for_runtime.service_tier == phoenix_core::domain::llm_types::ServiceTier::Fast
+        && !named_coordinator_name(&state, &conversation_for_runtime)
+            .await?
+            .is_some_and(|name| state.runtime.named_model_is_pinned(&name))
+    {
         let stale_model = conversation_for_runtime.model.clone();
         let stored_model = stale_model
             .clone()
@@ -7980,7 +7991,7 @@ async fn upgrade_conversation_model(
     Path(id): Path<String>,
     Json(req): Json<UpgradeModelRequest>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    let named = require_enabled_named_transcript(&state, &id).await?;
+    let named = enabled_named_transcript_name(&state, &id).await?;
     let admission = state
         .runtime
         .mutation_admission(&id)
@@ -7988,8 +7999,16 @@ async fn upgrade_conversation_model(
         .map_err(map_admission_db_error)?;
     let _admission = admission.lock().await;
 
-    if named && state.db.has_pending_continuation_opening(&id).await? {
-        return Err(named_opening_pending_conflict());
+    if let Some(name) = named {
+        if state.db.has_pending_continuation_opening(&id).await? {
+            return Err(named_opening_pending_conflict());
+        }
+        if state.runtime.named_model_is_pinned(&name) {
+            return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
+                "The operator pins this Named Coordinator's model route; its model, access plan, effort, and service tier cannot be changed here.",
+                "named_model_pinned",
+            ))));
+        }
     }
 
     // Validate conversation exists and is in a state that allows model change
@@ -8315,6 +8334,22 @@ async fn trigger_continuation(
     let _admission = admission.lock().await;
     if named && state.db.has_pending_continuation_opening(&id).await? {
         return Err(named_opening_pending_conflict());
+    }
+    if named {
+        let conversation = state.db.get_conversation(&id).await?;
+        if let Some(name) = named_coordinator_name(&state, &conversation).await? {
+            if state
+                .runtime
+                .check_named_model_pin(&name, &conversation)
+                .await
+                .is_err()
+            {
+                return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
+                    "The configured model route for this Named Coordinator is unavailable.",
+                    "named_model_unavailable",
+                ))));
+            }
+        }
     }
     require_ordinary_mutation_admission(&state, &id, "continuation retry").await?;
     let effective_state = match state.runtime.effective_conversation_state(&id).await {

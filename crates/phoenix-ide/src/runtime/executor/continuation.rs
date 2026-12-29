@@ -315,7 +315,10 @@ pub(super) async fn dispatch(
     overload_deadline: Option<chrono::DateTime<chrono::Utc>>,
     _admitted: &crate::runtime::AdmittedOperation,
 ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
-    let provider = client.complete(request);
+    let provider = async {
+        client.await_initial_named_listing().await?;
+        client.complete(request).await
+    };
     let Some(deadline) = overload_deadline else {
         return provider.await;
     };

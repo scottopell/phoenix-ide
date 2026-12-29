@@ -735,11 +735,11 @@ async fn get_coordinator_by_name(
     } else {
         named_history_url(&product_id)
     };
-    let writable_transcript_row_id = coordinator_writable_transcript(
-        &snapshot,
-        true,
-        (!is_ember).then_some(state.runtime.as_ref()),
-    );
+    let writable_transcript_row_id = if is_ember {
+        coordinator_writable_transcript(&snapshot, true).map(|row| row.id.clone())
+    } else {
+        named_coordinator_writable_transcript(&state, &name, &snapshot).await
+    };
     Ok(Json(CoordinatorLookupResponse {
         name,
         product_conversation_id: product_id,
@@ -786,11 +786,7 @@ async fn get_named_coordinator_history(
         )
         .await
         .map_err(db_to_app)?;
-    let writable = if state.named_coordinator_enabled(&name) {
-        coordinator_writable_transcript(&snapshot, true, Some(&state.runtime))
-    } else {
-        None
-    };
+    let writable = named_coordinator_writable_transcript(&state, &name, &snapshot).await;
     coordinator_history_view(
         &state,
         snapshot,
@@ -812,20 +808,37 @@ fn coordinator_cursor(cursor: Option<&AggregateCursor>) -> Option<(i64, i64, Str
     })
 }
 
+async fn named_coordinator_writable_transcript(
+    state: &AppState,
+    name: &str,
+    snapshot: &crate::db::CoordinatorConversationSnapshotRead,
+) -> Option<String> {
+    if !state.named_coordinator_enabled(name) {
+        return None;
+    }
+    let latest = coordinator_writable_transcript(snapshot, true)?;
+    if state.runtime.named_model_is_pinned(name) {
+        state
+            .runtime
+            .check_named_model_pin(name, latest)
+            .await
+            .ok()?;
+    } else if !state.runtime.has_runtime_model_metadata(latest) {
+        return None;
+    }
+    Some(latest.id.clone())
+}
+
 fn coordinator_writable_transcript(
     snapshot: &crate::db::CoordinatorConversationSnapshotRead,
     check_steering_capacity: bool,
-    named_runtime: Option<&crate::runtime::RuntimeManager>,
-) -> Option<String> {
+) -> Option<&crate::db::Conversation> {
     let latest = &snapshot
         .aggregate
         .segments
         .last()?
         .transcript_row
         .conversation;
-    if named_runtime.is_some_and(|runtime| !runtime.has_runtime_model_metadata(latest)) {
-        return None;
-    }
     let accepts_input = if check_steering_capacity && snapshot.latest_steering_queue_full {
         crate::send_chat_service::accepts_fresh_input_at_steering_capacity(&latest.state)
     } else {
@@ -834,7 +847,7 @@ fn coordinator_writable_transcript(
     (accepts_input
         && latest.continued_in_conv_id.is_none()
         && !snapshot.latest_opening.is_pending())
-    .then(|| latest.id.clone())
+    .then_some(latest)
 }
 
 pub async fn get_coordinator_history(
@@ -874,7 +887,7 @@ async fn get_coordinator_history_snapshot(
         )
         .await
         .map_err(db_to_app)?;
-    let writable = coordinator_writable_transcript(&snapshot, false, None);
+    let writable = coordinator_writable_transcript(&snapshot, false).map(|row| row.id.clone());
     coordinator_history_view(&state, snapshot, cursor.as_ref(), limit, None, writable).await
 }
 
@@ -1853,7 +1866,6 @@ mod tests {
     const NAMED_TEST_OWNER: &str = "named-fixture-owner-password";
 
     async fn named_test_state() -> (AppState, ProductConversationId, String) {
-        use crate::coordinator_extensions::ExtensionRuntime;
         let mut state = make_test_state().await;
         let named = crate::named_coordinators::NamedCoordinators::parse(
             "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = \"Synthetic proposals only.\"",
@@ -1876,6 +1888,37 @@ mod tests {
             .unwrap()
             .aggregate
             .latest_transcript_row_id;
+        install_named_test_runtime(&mut state, named);
+        state.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse(NAMED_TEST_OWNER.into())
+                .unwrap(),
+        );
+        (state, product, transcript)
+    }
+
+    fn named_test_model_pin(
+        model: &str,
+        access_plan: &str,
+    ) -> crate::named_coordinators::NamedCoordinators {
+        crate::named_coordinators::NamedCoordinators::parse(&format!(
+            r#"
+            version = 1
+            [coordinators.helper]
+            enabled = true
+            instructions = "Synthetic proposals only."
+            [coordinators.helper.model_route]
+            model = "{model}"
+            access_plan = "{access_plan}"
+            "#,
+        ))
+        .unwrap()
+    }
+
+    fn install_named_test_runtime(
+        state: &mut AppState,
+        named: crate::named_coordinators::NamedCoordinators,
+    ) {
+        use crate::coordinator_extensions::ExtensionRuntime;
         state.runtime = std::sync::Arc::new(
             crate::runtime::RuntimeManager::new_with_coordinator_extensions(
                 state.db.clone(),
@@ -1888,11 +1931,6 @@ mod tests {
                 ExtensionRuntime::with_named_instructions_for_test(named),
             ),
         );
-        state.password = Some(
-            phoenix_core::domain::instance_identity::OwnerPassword::parse(NAMED_TEST_OWNER.into())
-                .unwrap(),
-        );
-        (state, product, transcript)
     }
 
     async fn named_test_request(
@@ -1921,6 +1959,95 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let data = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, data)
+    }
+
+    #[tokio::test]
+    async fn pinned_named_route_drift_leaves_history_readable_and_refuses_fresh_chat() {
+        let (mut state, product, transcript) = named_test_state().await;
+        let bearer = Some(NAMED_TEST_OWNER);
+        let model = state.llm_registry.default_model_id();
+        let plan = state.llm_registry.default_plan_for(&model).unwrap();
+        let upgrade = format!("/api/conversations/{transcript}/upgrade-model");
+        let effort_reset = serde_json::json!({"model": model, "effort": null});
+        assert_eq!(
+            named_test_request(&state, &upgrade, bearer, Some(&effort_reset))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        install_named_test_runtime(&mut state, named_test_model_pin(&model, plan.as_str()));
+        let lookup = "/api/coordinators/helper";
+        let (status, ready) = named_test_request(&state, lookup, bearer, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ready["writable_transcript_row_id"], transcript);
+        let (status, response) =
+            named_test_request(&state, &upgrade, bearer, Some(&effort_reset)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(response["error_type"], "named_model_pinned");
+        state
+            .db
+            .add_message(
+                "retained-history",
+                &transcript,
+                &MessageContent::user("A retained synthetic message."),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let changed = named_test_model_pin(&model, "fixture-missing-plan");
+        changed
+            .provision(&state.db, &state.llm_registry)
+            .await
+            .unwrap();
+        install_named_test_runtime(&mut state, changed);
+        let history = named_history_url(&product);
+        for path in [lookup, &history] {
+            let (status, response) = named_test_request(&state, path, bearer, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["product_conversation_id"], product.as_str());
+            assert_eq!(response["latest_transcript_row_id"], transcript);
+            assert!(response["writable_transcript_row_id"].is_null());
+            if path == history {
+                assert_eq!(
+                    response["segments"][0]["messages"][0]["message_id"],
+                    "retained-history"
+                );
+            }
+        }
+        let fresh = serde_json::json!({
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "text": "This message must not be accepted.", "expansion_policy": "literal_text",
+        });
+        let (status, response) = named_test_request(
+            &state,
+            &format!("/api/conversations/{transcript}/chat"),
+            bearer,
+            Some(&fresh),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(response["error_type"], "named_model_unavailable");
+        assert!(state.runtime.try_get_handle(&transcript).await.is_none());
+        assert_eq!(state.db.get_messages(&transcript).await.unwrap().len(), 1);
+        assert_eq!(state.db.steering_queue_depth(&transcript).await.unwrap(), 0);
+        assert!(state
+            .db
+            .workflow_repository()
+            .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(transcript.clone()))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            state
+                .db
+                .get_conversation_access_plan(&transcript)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(plan.as_str())
+        );
     }
 
     #[tokio::test]
@@ -2269,8 +2396,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn named_direct_retry_on_pending_successor_reports_idempotency_conflict() {
-        let (state, _, transcript) = named_test_state().await;
+    async fn named_direct_retry_and_opening_fence_take_precedence_over_pin_drift() {
+        use crate::send_chat_service::{
+            MessageExpansionPolicy, SendChatApplicationService, SendChatOutcome, SendChatRequest,
+        };
+        use phoenix_core::domain::db_schema::InputOrigin;
+
+        let (mut state, _, transcript) = named_test_state().await;
         let bearer = Some(NAMED_TEST_OWNER);
         let message = serde_json::json!({
             "message_id": uuid::Uuid::new_v4().to_string(), "text": "Synthetic proposal", "expansion_policy": "literal_text",
@@ -2297,13 +2429,13 @@ mod tests {
             ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
             summary.into(),
         );
-        let (ContinueOutcome::Created(next), _) = state
+        let (ContinueOutcome::Created(next), Some(intent)) = state
             .db
             .continue_conversation_with_intent(&transcript, reserved)
             .await
             .unwrap()
         else {
-            panic!("expected named successor");
+            panic!("expected named successor and reserved opening");
         };
         let (status, response) = named_test_request(
             &state,
@@ -2314,6 +2446,51 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(response["error_type"], "idempotency_conflict");
+
+        let model = state.llm_registry.default_model_id();
+        install_named_test_runtime(
+            &mut state,
+            named_test_model_pin(&model, "fixture-missing-plan"),
+        );
+        assert_eq!(
+            named_test_request(&state, &original, bearer, Some(&message))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let mut fresh = message;
+        fresh["message_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        for (path, expected) in [
+            (original, "stale_head"),
+            (
+                format!("/api/conversations/{}/chat", next.id),
+                "continuation_opening_pending",
+            ),
+        ] {
+            let (status, response) = named_test_request(&state, &path, bearer, Some(&fresh)).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(response["error_type"], expected);
+        }
+        let opening = SendChatApplicationService::new(state.db.clone(), state.runtime.clone())
+            .send(SendChatRequest {
+                conversation_id: next.id.clone(),
+                origin: InputOrigin::SystemGenerated,
+                text: intent.handoff,
+                message_id: intent.message_id.as_str().to_owned(),
+                images: Vec::new(),
+                files: Vec::new(),
+                user_agent: intent.user_agent,
+                expansion_policy: MessageExpansionPolicy::GeneratedPredecessorContext,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            opening,
+            SendChatOutcome::Rejected {
+                code: "named_model_unavailable",
+                ..
+            }
+        ));
         assert!(state
             .db
             .has_pending_continuation_opening(&next.id)

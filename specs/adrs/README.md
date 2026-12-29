@@ -112,6 +112,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [359](359_list-writes-go-through-one-path.md) | List writes go through one path | Accepted | REQ-API-035, REQ-IOS-005, REQ-CONV-001 |
 | [360](360_list-rows-name-what-they-wait-for.md) | List rows name what they wait for | Accepted | REQ-API-035, REQ-CONV-001 |
 | [361](361_enforce-owner-browser-origin.md) | Enforce the owner browser origin at admission | Accepted | REQ-AUTH-012 |
+| [407](407_pin-exact-model-routes-for-named-coordinators.md) | Exact named model routes refuse substitutions | Accepted; narrow opt-in exception to ADR-362 | REQ-NCO-001, REQ-NCO-005 |
 | [362](362_model-access-plans-separate-catalog-access-and-routing.md) | Model access plans separate catalog, access, and routing | Accepted | REQ-LLM-015, REQ-LLM-016, REQ-LLM-017, REQ-LLM-018, REQ-AG-012 |
 | [364](364_child-access-follows-the-delegating-conversation.md) | Child access follows the delegating conversation | Accepted | REQ-SA-012, REQ-BED-030, REQ-PROJ-WS-001, REQ-GR-007 |
 | [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md) | Prune superseded built-in models and qualify GPT-6.2 Sol for parallel Work | Accepted | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |

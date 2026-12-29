@@ -3008,6 +3008,19 @@ async fn accepts_browser_scope_event(
         .is_ok_and(|authority| authority.authority == crate::work_scope::ResourceAuthority::Work)
 }
 
+enum StartupLlmRecoveryError {
+    Initialization(String),
+    Acknowledgement(String),
+}
+
+impl StartupLlmRecoveryError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Initialization(message) | Self::Acknowledgement(message) => message,
+        }
+    }
+}
+
 impl RuntimeManager {
     pub(crate) fn enable_federation(&self, federation: crate::api::federation::FederationEnabled) {
         let _ = self.federation.set(federation);
@@ -3038,6 +3051,76 @@ impl RuntimeManager {
             return Err("Named Coordinator transcript is no longer current".into());
         }
         Ok(NamedRuntimeConfiguration { name, instructions })
+    }
+
+    pub(crate) fn named_model_is_pinned(&self, name: &str) -> bool {
+        self.coordinator_extensions.named_model_pin(name).is_some()
+    }
+
+    pub(crate) async fn check_named_model_pin(
+        &self,
+        name: &str,
+        conversation: &crate::db::Conversation,
+    ) -> Result<(), String> {
+        let route = self.checked_named_model_route(name, conversation).await?;
+        if let Some(route) = route {
+            if self
+                .llm_registry
+                .get_exact_named_execution_service(&route)
+                .is_none()
+            {
+                return Err(format!(
+                    "Named Coordinator '{name}' is waiting for confirmation of its pinned route"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn checked_named_model_route(
+        &self,
+        name: &str,
+        conversation: &crate::db::Conversation,
+    ) -> Result<Option<phoenix_llm::RouteId>, String> {
+        let Some(pin) = self.coordinator_extensions.named_model_pin(name) else {
+            return Ok(None);
+        };
+        let model = pin.model();
+        let plan = pin.access_plan();
+        if conversation.model.as_deref() != Some(model) {
+            return Err(format!(
+                "Named Coordinator '{name}' requires persisted model '{model}'"
+            ));
+        }
+        if persisted_overload_model(&conversation.state).is_some_and(|admitted| admitted != model) {
+            return Err(format!(
+                "Named Coordinator '{name}' cannot recover an overload retry for a different model than '{model}'"
+            ));
+        }
+        let persisted_plan = self
+            .db
+            .get_conversation_access_plan(&conversation.id)
+            .await
+            .map_err(|error| format!("Failed to load the conversation access plan: {error}"))?;
+        if persisted_plan.as_deref() != Some(plan) {
+            return Err(format!(
+                "Named Coordinator '{name}' requires persisted access plan '{plan}'"
+            ));
+        }
+        let plan = phoenix_llm::AccessPlanName::parse(plan)?;
+        let route = phoenix_llm::RouteId::new(model, plan);
+        if self
+            .llm_registry
+            .get_execution_service(&route.model, route.plan.as_str())
+            .is_none()
+        {
+            return Err(format!(
+                "named model route unavailable: '{}' via '{}'",
+                pin.model(),
+                pin.access_plan()
+            ));
+        }
+        Ok(Some(route))
     }
 
     fn resolve_runtime_model_id(
@@ -4590,7 +4673,7 @@ impl RuntimeManager {
                 .get_conversation(&conversation_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            let named_disabled = match coordinator_identity_for_runtime(&self.db, &conversation)
+            let named_name = match coordinator_identity_for_runtime(&self.db, &conversation)
                 .await
                 .map_err(|error| error.to_string())?
             {
@@ -4607,9 +4690,9 @@ impl RuntimeManager {
                         tracing::warn!(conv_id = %conversation_id, "Skipping restart recovery for a noncurrent Named Coordinator transcript");
                         continue;
                     }
-                    !self.named_coordinator_enabled(&name)
+                    Some(name)
                 }
-                Some(CoordinatorIdentity::Ember) | None => false,
+                Some(CoordinatorIdentity::Ember) | None => None,
             };
             let baton_recovery = self.owned_baton_recovery(&conversation_id).await?;
             let has_queued_steering = self.has_queued_steering(&conversation_id).await?;
@@ -4638,41 +4721,60 @@ impl RuntimeManager {
                     has_resumable_occurrence,
                 )
                 .await?;
-            if named_disabled {
-                let error = "Named Coordinator is disabled or not configured";
-                tracing::warn!(conv_id = %conversation_id, %error, "Named Coordinator restart recovery blocked");
-                let _owner = self.acquire_local_authority_pass().map_err(|()| {
-                    "local authority closed before startup recovery fallback".to_string()
-                })?;
-                self.persist_startup_llm_initialization_failure(
-                    &conversation_id,
-                    error,
-                    resumable_owner,
-                    baton_recovery.as_ref(),
-                    occurrence_recovery.as_ref(),
+            let exact_named_route = match named_name.as_deref() {
+                Some(name) if !self.named_coordinator_enabled(name) => {
+                    Err("Named Coordinator is disabled or not configured".to_owned())
+                }
+                Some(name) => self.checked_named_model_route(name, &conversation).await,
+                None => Ok(None),
+            };
+            let exact_named_route = match exact_named_route {
+                Ok(route) => route,
+                Err(error) => {
+                    tracing::warn!(conv_id = %conversation_id, %error, "Named Coordinator restart recovery blocked");
+                    let _owner = self.acquire_local_authority_pass().map_err(|()| {
+                        "local authority closed before startup recovery fallback".to_string()
+                    })?;
+                    self.persist_startup_llm_initialization_failure(
+                        &conversation_id,
+                        &error,
+                        resumable_owner,
+                        baton_recovery.as_ref(),
+                        occurrence_recovery.as_ref(),
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+            if exact_named_route.is_none()
+                && matches!(
+                    &conversation.state,
+                    ConvState::ServerOverloadRetrying { retry } if retry.deadline_at <= phoenix_time::utc_now()
                 )
-                .await?;
+            {
+                self.settle_persisted_llm_request(&conversation_id)
+                    .await
+                    .map_err(StartupLlmRecoveryError::into_message)?;
                 continue;
             }
-            if matches!(
-                &conversation.state,
-                ConvState::ServerOverloadRetrying { retry } if retry.deadline_at <= phoenix_time::utc_now()
-            ) {
-                self.settle_persisted_llm_request(&conversation_id).await?;
-                continue;
-            }
-            let stored_model_id = conversation
-                .model
-                .unwrap_or_else(|| self.llm_registry.default_model_id());
-            let persisted_overload_model = persisted_overload_model(&conversation.state);
-            let model_to_initialize = persisted_overload_model.unwrap_or(&stored_model_id);
-            let model_resolution = self.llm_registry.resolve_model_id(model_to_initialize);
-            let initialization_error = match (&model_resolution, persisted_overload_model) {
-                (Err(error), _) => Some(error.clone()),
-                (Ok(resolved), Some(exact)) if resolved != exact => Some(format!(
-                    "Overload recovery cannot replace selected model '{exact}' with '{resolved}'"
-                )),
-                _ => None,
+            let initialization_error = if exact_named_route.is_some() {
+                None
+            } else {
+                let stored_model_id = conversation
+                    .model
+                    .unwrap_or_else(|| self.llm_registry.default_model_id());
+                let persisted_overload_model = persisted_overload_model(&conversation.state);
+                let model_to_initialize = persisted_overload_model.unwrap_or(&stored_model_id);
+                match (
+                    self.llm_registry.resolve_model_id(model_to_initialize),
+                    persisted_overload_model,
+                ) {
+                    (Err(error), _) => Some(error),
+                    (Ok(resolved), Some(exact)) if resolved != exact => Some(format!(
+                        "Overload recovery cannot replace selected model '{exact}' with '{resolved}'"
+                    )),
+                    _ => None,
+                }
             };
             if let Some(error) = initialization_error {
                 tracing::error!(
@@ -4712,7 +4814,27 @@ impl RuntimeManager {
                     continue;
                 }
             }
-            self.settle_persisted_llm_request(&conversation_id).await?;
+            if let Err(error) = self.settle_persisted_llm_request(&conversation_id).await {
+                let error = match error {
+                    StartupLlmRecoveryError::Initialization(error)
+                        if exact_named_route.is_some() =>
+                    {
+                        error
+                    }
+                    other => return Err(other.into_message()),
+                };
+                let _owner = self.acquire_local_authority_pass().map_err(|()| {
+                    "local authority closed before settling unavailable named model".to_owned()
+                })?;
+                self.persist_startup_llm_initialization_failure(
+                    &conversation_id,
+                    &error,
+                    resumable_owner,
+                    baton_recovery.as_ref(),
+                    occurrence_recovery.as_ref(),
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -4720,20 +4842,32 @@ impl RuntimeManager {
     async fn settle_persisted_llm_request(
         self: &Arc<Self>,
         conversation_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), StartupLlmRecoveryError> {
         if self.try_get_handle(conversation_id).await.is_some() {
             return Ok(());
         }
-        let handle = self.get_or_create(conversation_id).await?;
+        let handle = self
+            .get_or_create(conversation_id)
+            .await
+            .map_err(StartupLlmRecoveryError::Initialization)?;
         let receipt = handle
             .startup_llm_recovery_ack
             .lock()
             .await
             .take()
-            .ok_or_else(|| "startup LLM recovery receipt was already consumed".to_string())?;
+            .ok_or_else(|| {
+                StartupLlmRecoveryError::Acknowledgement(
+                    "startup LLM recovery receipt was already consumed".to_owned(),
+                )
+            })?;
         receipt
             .await
-            .map_err(|_| "runtime exited before acknowledging startup LLM recovery".to_string())?
+            .map_err(|_| {
+                StartupLlmRecoveryError::Acknowledgement(
+                    "runtime exited before acknowledging startup LLM recovery".to_owned(),
+                )
+            })?
+            .map_err(StartupLlmRecoveryError::Acknowledgement)
     }
 
     async fn settle_startup_recovery_owners(
@@ -7841,55 +7975,54 @@ impl RuntimeManager {
             )
         };
 
-        // An overload incident owns its already-resolved model identity. Do not
-        // run that identity through catalog replacement after restart: doing so
-        // would silently move the admitted request to another selected model.
-        let model_id = self.resolve_runtime_model_id(&conv)?;
-        if let Some(stored) = conv
-            .model
-            .as_deref()
-            .filter(|stored| private_project_request.is_some() && *stored != model_id)
-        {
-            return Err(format!(
-                "private Project model selection cannot be replaced: '{stored}' is not available unchanged"
-            ));
-        }
-        let stored_plan = self
-            .db
-            .get_conversation_access_plan(conversation_id)
-            .await
-            .map_err(|error| format!("Failed to load the conversation access plan: {error}"))?;
-        let access_plan = if let Some(plan) = stored_plan {
-            Some(plan)
-        } else {
-            let chosen = self
-                .unpinned_access_plan_choice(conversation_id, &model_id)
-                .await?;
-            match chosen {
-                Some(plan) => self
-                    .db
-                    .pin_conversation_access_plan_if_unset(conversation_id, &plan)
-                    .await
-                    .map_err(|error| {
-                        format!("Failed to pin the conversation access plan: {error}")
-                    })?,
-                None => None,
-            }
+        let exact_named_route = match &named {
+            Some(named) => self.checked_named_model_route(&named.name, &conv).await?,
+            None => None,
         };
-        let route = access_plan
-            .as_deref()
-            .and_then(|plan| phoenix_llm::AccessPlanName::parse(plan).ok())
-            .map(|plan| phoenix_llm::RouteId::new(model_id.clone(), plan))
-            .filter(|route| self.llm_registry.context_window_for_route(route).is_some());
+        let (model_id, access_plan) = if let Some(route) = &exact_named_route {
+            (route.model.clone(), Some(route.plan.as_str().to_owned()))
+        } else {
+            let model_id = self.resolve_runtime_model_id(&conv)?;
+            if let Some(stored) = conv
+                .model
+                .as_deref()
+                .filter(|stored| private_project_request.is_some() && *stored != model_id)
+            {
+                return Err(format!(
+                    "private Project model selection cannot be replaced: '{stored}' is not available unchanged"
+                ));
+            }
+            let access_plan = self.runtime_access_plan(conversation_id, &model_id).await?;
+            (model_id, access_plan)
+        };
+        let route = exact_named_route.clone().or_else(|| {
+            access_plan
+                .as_deref()
+                .and_then(|plan| phoenix_llm::AccessPlanName::parse(plan).ok())
+                .map(|plan| phoenix_llm::RouteId::new(model_id.clone(), plan))
+                .filter(|route| self.llm_registry.context_window_for_route(route).is_some())
+        });
         let context_window = route
             .as_ref()
             .and_then(|route| self.llm_registry.context_window_for_route(route))
-            .unwrap_or_else(|| self.llm_registry.context_window(&model_id));
+            .or_else(|| {
+                exact_named_route
+                    .is_none()
+                    .then(|| self.llm_registry.context_window(&model_id))
+            })
+            .ok_or_else(|| {
+                format!("Pinned model '{model_id}' has no context window for its access plan")
+            })?;
         let output_budget = usize::try_from(
             route
                 .as_ref()
                 .and_then(|route| self.llm_registry.output_token_limit_for_route(route))
-                .or_else(|| self.llm_registry.output_token_limit(&model_id))
+                .or_else(|| {
+                    if exact_named_route.is_some() {
+                        return None;
+                    }
+                    self.llm_registry.output_token_limit(&model_id)
+                })
                 .ok_or_else(|| {
                     format!("Model '{model_id}' has no declared output-token maximum")
                 })?,
@@ -8071,8 +8204,14 @@ impl RuntimeManager {
 
         // Create production adapters
         let storage = DatabaseStorage::new(self.db.clone());
-        let llm_client =
-            RegistryLlmClient::new(self.llm_registry.clone(), model_id, access_plan.clone());
+        let llm_client = match exact_named_route {
+            Some(route) => {
+                RegistryLlmClient::for_exact_named_route(self.llm_registry.clone(), route)
+            }
+            None => {
+                RegistryLlmClient::new(self.llm_registry.clone(), model_id, access_plan.clone())
+            }
+        };
 
         let agent_config = if is_sub_agent || named.is_some() {
             phoenix_agents::AgentConfig::default()
@@ -8878,6 +9017,32 @@ impl RuntimeManager {
             },
         );
         event_rx
+    }
+
+    async fn runtime_access_plan(
+        &self,
+        conversation_id: &str,
+        model_id: &str,
+    ) -> Result<Option<String>, String> {
+        let stored_plan = self
+            .db
+            .get_conversation_access_plan(conversation_id)
+            .await
+            .map_err(|error| format!("Failed to load the conversation access plan: {error}"))?;
+        if stored_plan.is_some() {
+            return Ok(stored_plan);
+        }
+        match self
+            .unpinned_access_plan_choice(conversation_id, model_id)
+            .await?
+        {
+            Some(plan) => self
+                .db
+                .pin_conversation_access_plan_if_unset(conversation_id, &plan)
+                .await
+                .map_err(|error| format!("Failed to pin the conversation access plan: {error}")),
+            None => Ok(None),
+        }
     }
 
     /// Plan an unpinned conversation takes when pinned: its continuation
@@ -17894,7 +18059,7 @@ mod scope_liveness_tests {
         materialize_restart_direct_turn_on_existing_conversation(manager, conversation_id).await;
     }
 
-    async fn materialize_restart_direct_turn_on_existing_conversation(
+    pub(super) async fn materialize_restart_direct_turn_on_existing_conversation(
         manager: &RuntimeManager,
         conversation_id: &str,
     ) {

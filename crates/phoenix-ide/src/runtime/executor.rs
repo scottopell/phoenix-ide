@@ -10783,10 +10783,18 @@ where
         );
         if let Some(turn) = self.active_direct_turn.take() {
             let _owner = self.live_state_owner()?;
-            let state = ConvState::Idle;
+            let state = if self.llm_client.has_exact_named_route() {
+                ConvState::Error {
+                    message: "The server restarted after accepting this model request. It was not replayed. Send a new message to continue.".to_owned(),
+                    error_kind: crate::db::ErrorKind::InvalidRequest,
+                    resets_at: None,
+                }
+            } else {
+                ConvState::Idle
+            };
             let state_updated_at = phoenix_time::utc_now();
             self.storage
-                .settle_active_direct_turn(&ActiveDirectTurnSettlement {
+                .settle_interrupted_direct_turn(&ActiveDirectTurnSettlement {
                     conversation_id: self.context.conversation_id.clone(),
                     turn: *turn,
                     terminal: crate::runtime::traits::ActiveDirectTurnTerminal::Failed {
@@ -10804,8 +10812,8 @@ where
                 .broadcast_tx
                 .send_seq(|sequence_id| SseEvent::StateChange {
                     sequence_id,
+                    presentation_mode: state.presentation_mode().to_owned(),
                     state,
-                    presentation_mode: "normal".to_string(),
                     runtime_stop: None,
                     state_updated_at,
                 });
@@ -11699,7 +11707,10 @@ where
             let attempt_capture = task_attempt_capture;
 
             // Use streaming — chunk_tx forwards text tokens to SSE clients.
-            let provider = llm_client.complete_streaming(&request, &chunk_tx);
+            let provider = async {
+                llm_client.await_initial_named_listing().await?;
+                llm_client.complete_streaming(&request, &chunk_tx).await
+            };
             let result = if let Some(deadline) = overload_deadline {
                 let started_at = phoenix_time::Instant::now();
                 let remaining = (deadline - phoenix_time::utc_now())
