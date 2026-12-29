@@ -2929,6 +2929,22 @@ impl Database {
         entry: &phoenix_core::domain::sm_event::SteerEntry,
         request_fingerprint: &str,
     ) -> DbResult<usize> {
+        self.append_product_creation_steering_entry_inner(
+            delivery,
+            entry,
+            request_fingerprint,
+            || {},
+        )
+        .await
+    }
+
+    async fn append_product_creation_steering_entry_inner(
+        &self,
+        delivery: &ClaimedProductCreationJob,
+        entry: &phoenix_core::domain::sm_event::SteerEntry,
+        request_fingerprint: &str,
+        after_append: impl FnOnce() + Send,
+    ) -> DbResult<usize> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -2966,6 +2982,23 @@ impl Database {
         let position = self
             .append_steering_entry_tx(&mut tx, &conversation_id, entry, request_fingerprint)
             .await?;
+        after_append();
+        let claim_is_live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id = ?1
+               AND status = 'delivery_pending' AND claim_generation = ?2
+               AND claim_worker_id = ?3 AND claim_token = ?4
+               AND claim_lease_until_unix_micros > ?5)",
+        )
+        .bind(&delivery.job.request_id)
+        .bind(delivery.claim.generation)
+        .bind(&delivery.claim.worker_id)
+        .bind(&delivery.claim.token)
+        .bind(self.product_creation_fence_now())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !claim_is_live {
+            return Err(DbError::ProductCreationClaimLost);
+        }
         tx.commit().await?;
         Ok(position)
     }
@@ -8086,6 +8119,31 @@ mod product_creation_tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn delivery_sink_rolls_back_when_claim_expires_during_append() {
+        let db = Database::open_in_memory().await.unwrap();
+        let delivery = staged_delivery(&db, "sink-expiry-during-append").await;
+        let conversation_id = delivery.job.published_conversation_id.as_deref().unwrap();
+        let entry = delivery_entry(&delivery);
+        db.test_set_product_creation_now(delivery.claim.lease_until - chrono::Duration::seconds(1));
+        let result = db
+            .append_product_creation_steering_entry_inner(&delivery, &entry, "fp", || {
+                db.test_set_product_creation_now(delivery.claim.lease_until);
+            })
+            .await;
+        assert!(matches!(result, Err(DbError::ProductCreationClaimLost)));
+        assert!(db
+            .get_steering_queue(conversation_id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_steering_acceptance_fingerprint(conversation_id, &delivery.job.request_id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
