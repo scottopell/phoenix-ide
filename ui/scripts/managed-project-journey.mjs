@@ -24,7 +24,8 @@ try {
   const saved = await savedPromise;
   assert.equal(saved.status(), 201);
   const project = await saved.json();
-  assert.equal(await panel.getByLabel('Project', { exact: true }).inputValue(), project.id);
+  await page.waitForFunction(id => document.querySelector('section[aria-label="Managed Projects"] select')?.value === id, project.id);
+  assert.equal(await panel.getByRole('combobox').inputValue(), project.id);
   await page.locator('textarea.new-conv-textarea:visible').fill('Analyze the managed Project journey.');
   const acceptedPromise = page.waitForResponse(response => new URL(response.url()).pathname === `/api/managed-projects/${project.id}/members` && response.request().method() === 'POST');
   await page.locator('button.new-conv-send:visible').click();
