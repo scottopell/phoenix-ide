@@ -49,7 +49,15 @@ try {
     }));
     throw error;
   }
-  await page.locator('#message-input').waitFor({ state: 'visible', timeout: 120000 });
+  try {
+    await page.locator('#message-input').waitFor({ state: 'visible', timeout: 120000 });
+  } catch (error) {
+    console.error('managed journey composer diagnostics:', JSON.stringify({
+      requestId: body.request_id, productId: body.product_conversation_id, url: page.url(),
+      body: (await page.locator('body').innerText()).slice(0, 4000), recentResponses,
+    }));
+    throw error;
+  }
   console.log(JSON.stringify({ phase: 'managed-first-response', requestId: body.request_id, productId: body.product_conversation_id }));
   await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
   await page.reload();
