@@ -23,6 +23,8 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     label: 'Global',
     shortcuts: [
       { key: 'Ctrl+P', description: 'Command palette' },
+      { key: 'Ctrl+[', description: 'Back to previous conversation' },
+      { key: 'Ctrl+]', description: 'Forward to next conversation' },
       { key: '?', description: 'Toggle this help panel' },
       { key: 'Escape', description: 'Close panel / navigate back' },
     ],

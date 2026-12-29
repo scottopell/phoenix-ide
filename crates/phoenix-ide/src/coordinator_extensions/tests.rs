@@ -453,6 +453,8 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
     };
     let grant = db
         .replace_mcp_oauth_token(&crate::db::McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: "ember-mail".into(),
             refresh_target: Some(refresh_target.clone()),
             loopback_registration_id: None,
@@ -739,6 +741,8 @@ async fn exercise_ember_native_oauth_pin(restricted: bool) {
 
     // Replacing the persisted grant invalidates the discovered binding before dispatch.
     db.replace_mcp_oauth_token(&crate::db::McpOAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
         server_name: "ember-mail".into(),
         refresh_target: Some(refresh_target.clone()),
         loopback_registration_id: None,
@@ -1013,6 +1017,13 @@ async fn skills_follow_the_same_source_binding_and_are_not_trusted_instructions(
         .any(|l| l.contains("skill 'tidy'")));
     let runtime = runtime_for(snapshot);
     let executor = executor_for(&runtime, "ember");
+    assert!(names(&executor)
+        .await
+        .contains(&"external_skill".to_string()));
+    assert!(executor
+        .coordinator_extension_prompt()
+        .unwrap()
+        .contains("External skills (read one with `external_skill`"));
     let out = call(
         &executor,
         "external_skill",

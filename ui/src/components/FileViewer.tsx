@@ -5,6 +5,7 @@ import { MetaViewer } from './viewer/MetaViewer';
 import { classifyViewerFile } from './viewer/viewerFileTypes';
 import type { MetaViewerPayload, PatchContext, TextRenderMode, ViewerFocus } from './viewer/metaViewerTypes';
 import type { TextCategory } from '../generated/TextCategory';
+import { encodedPreviewUrlForAbsolutePath } from '../utils/filePathTarget';
 
 /**
  * FileViewer — the file loader/adapter.
@@ -220,7 +221,7 @@ function buildPayload(data: ReadFileResult, ctx: PayloadContext): MetaViewerPayl
     case 'code':
       return { kind: 'code', ...textCommon, language };
     case 'html':
-      return { kind: 'html', ...textCommon, language, previewUrl: `/preview${ctx.absolutePath}` };
+      return { kind: 'html', ...textCommon, language, previewUrl: encodedPreviewUrlForAbsolutePath(ctx.absolutePath) };
     case 'text':
       return { kind: 'text', ...textCommon };
   }

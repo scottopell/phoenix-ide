@@ -79,10 +79,23 @@ enum MarkdownLayout {
 /// What a selection covers (REQ-IOS-025).
 struct MarkdownSelection: Equatable {
     var messageID: String
-    var blockIndex: UInt32
-    /// UTF-16 range within the block's rendered text.
-    var range: NSRange
+    var start: MarkdownPoint
+    var end: MarkdownPoint
     var text: String
+
+    init(messageID: String, start: MarkdownPoint, end: MarkdownPoint, text: String) {
+        self.messageID = messageID
+        self.start = start
+        self.end = end
+        self.text = text
+    }
+
+    /// Within one block, at a UTF-16 range of its rendered text.
+    init(messageID: String, blockIndex: UInt32, range: NSRange, text: String) {
+        self.init(
+            messageID: messageID, start: MarkdownPoint(block: Int(blockIndex), offset: range.location),
+            end: MarkdownPoint(block: Int(blockIndex), offset: NSMaxRange(range)), text: text)
+    }
 }
 
 extension MarkdownSelection {
@@ -122,6 +135,9 @@ struct MarkdownAnnotationMark: Equatable {
     var note: String
     /// The passage's text when the annotation was made.
     var quotation: String
+    /// Whether the passage ends here, where its number is drawn: one that runs on into
+    /// another block has a mark for each block.
+    var isEnd = true
 
     /// Whether the passage is still the text at its range of `block`: one that no
     /// longer matches is drawn nowhere, rather than on other text.
@@ -214,7 +230,8 @@ struct MarkdownAnnotationBadge: Equatable {
         }
         var byEnd: [Int: [MarkdownAnnotationMark]] = [:]
         var rightToLeft: Set<Int> = []
-        for mark in MarkdownAnnotationMark.drawn(marks, messageID: messageID, blockIndex: blockIndex, in: whole ?? string) {
+        for mark in MarkdownAnnotationMark.drawn(marks, messageID: messageID, blockIndex: blockIndex, in: whole ?? string)
+        where mark.isEnd {
             let range = NSIntersectionRange(mark.range, NSRange(location: 0, length: text.length))
             guard range.length > 0 else { continue }
             var end = NSMaxRange(range) - 1
@@ -261,6 +278,9 @@ struct MarkdownJump: Equatable {
     var range: NSRange
     /// A call of the message to open, as a link to it names.
     var toolCallID: String?
+    /// Exact historical continuation segment (`transcript_row_id`) when the jump targets
+    /// an earlier-context row rather than the live transcript.
+    var segmentRowID: String? = nil
     var token = UUID()
 }
 
@@ -324,9 +344,29 @@ extension EnvironmentValues {
 }
 
 /// A text view that only shows, selects and copies plain text.
-final class MarkdownTextView: UITextView, MarkdownJumpTarget {
+final class MarkdownTextView: UITextView, MarkdownJumpTarget, MarkdownTextSource {
     var opensLink: (URL) -> Void = { _ in }
     func follow(_ url: URL) { opensLink(url) }
+
+    /// The transcript selects in this text with the rest of its message, and handles its
+    /// links. This view takes no touches then: a text view's own link gestures stay, and
+    /// select the link, even when it does not select.
+    var isSelectedByTranscript = false {
+        didSet {
+            guard isSelectedByTranscript != oldValue else { return }
+            isSelectable = !isSelectedByTranscript
+            isUserInteractionEnabled = !isSelectedByTranscript
+        }
+    }
+
+    var sourceMessageID: String? { isSelectedByTranscript ? block?.messageID : nil }
+    var blockIndices: [Int] { block.map { [$0.index] } ?? [] }
+
+    func geometry(ofBlock index: Int) -> (MarkdownTextGeometry, CGRect)? {
+        block?.index == index ? (geometry, bounds) : nil
+    }
+
+    func hasLink(at point: CGPoint) -> Bool { geometry.link(at: point) != nil }
 
     /// Told when the view gives up being first responder: a tap elsewhere clears a
     /// selection that way, without a selection change.
@@ -575,6 +615,8 @@ struct SelectableTextBlock: UIViewRepresentable {
     @Environment(\.markdownJump) private var jump
     @Environment(\.markdownJumpTargets) private var jumpTargets
     @Environment(\.markdownNotes) private var notes
+    @Environment(\.transcriptSelects) private var transcriptSelects
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     private var metrics: MarkdownMetrics { MarkdownMetrics(size, legibility: legibility) }
 
@@ -636,6 +678,8 @@ struct SelectableTextBlock: UIViewRepresentable {
         view.emphasized = shown(drawn.filter { emphasized.contains($0.number) })
         view.emphasizedNumbers = emphasized
         view.block = text.blockIndex.map { (messageID, Int($0), whole != nil) }
+        // With VoiceOver, which selects by itself in a text view, each block's does.
+        view.isSelectedByTranscript = transcriptSelects && !voiceOver && view.block != nil && sizing != .scrolls
         if let jumpTargets, let block = view.block {
             jumpTargets.register(view, messageID: block.messageID, blockIndex: block.index)
         } else if let jump, !MarkdownJump.isHandled(jump), view.accept(jump, claim: { true }) {

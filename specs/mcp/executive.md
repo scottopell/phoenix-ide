@@ -113,6 +113,42 @@ exact URI matching at registration and code exchange, the Slack port shape, and
 occupied-port failure.
 Live Snowflake sign-in and token renewal remain unverified.
 
+## OAuth scope evidence
+
+New code exchanges record the effective request and inputs to scope selection
+on the existing grant row (migration 237). Old rows have no request evidence.
+Refresh preserves the original request and updates evidence for the current
+issued permissions in the same write, including for staged broker rotation.
+The exact-grant evidence reader exposes fixed diagnostic guidance without
+credential fields. No consumer uses the new evidence for admission; existing
+owner receipts, approval files and status are unchanged.
+
+The comparison-only evaluator separates saved expiry, recorded renewal details,
+issued-scope evidence, and review matching. A named or Ember reference compares
+its endpoint, grant and selected tool; a broker review also compares the entire
+literal scope set. Independent ordinary use does not require either review;
+ordinary sharing uses the Ember selection. A match is not permission to
+send: the existing caller, serving-session, catalog, input and result checks
+remain at their respective boundaries. The owner status uses the comparison;
+dispatch does not.
+
+The offline recovery planner requires the original explicit request and
+checks it against the reviewed ceiling and current proven grant. It distinguishes
+missing intent from omitted/provider-default scope. Account verification,
+target, lineage, provider-reported lifetime, and the provenance of a refresh
+credential are separate inputs: a saved timestamp does not prove lifetime and
+a retained refresh token is not a newly issued one. The status projection
+translates a consumer's local check and established recovery options into fixed
+next-step copy. An expired grant with unverified renewal does not imply a
+missing refresh token, and Connected is not an input to this judgment.
+
+In **MCP connections → Check local tool access**, a same-host owner can pick an
+ordinary or named Coordinator operation. The check uses local metadata and a
+cached catalog; it never fetches provider tools, starts sign-in or changes
+access. Broker clients still use their own local check. The planner is not wired
+into live recovery: current OAuth exchanges do not establish a trustworthy
+account subject and tenant for the same-account check.
+
 ## Native OAuth grant inspection and Coordinator references
 
 On the canonical Phoenix origin, a direct same-host native sign-in callback can
@@ -182,6 +218,17 @@ what it can safely tell you: sign-in was refused, the permissions or app setting
 were rejected, browser interaction is required, or the provider reported a
 service problem. An unrecognized code stays generic. No code exchange or local
 grant replacement ran. Report the displayed message, not the callback URL.
+
+If a legacy replacement failed because the provider would not accept the
+previous permissions as a request, a direct owner can choose **Use a separately
+reviewed permissions request**, then **View saved permissions**. This no-store
+view is bound to the exact predecessor and can show an expired login's literal
+ceiling without making it eligible for use. It does not populate the request.
+Enter only current, documented requestable permissions that fit the ceiling and
+configured requirements. If they do not fit, ask the provider or administrator
+what is supported. Do not split comma-bearing tokens or retry with defaults.
+Success saves a new grant, not proof of the account or transferred approvals.
+See [provider and broker limits](../../docs/design/mcp-recovery-provider-boundaries.md).
 
 An ordinary 401-driven connection can restore or refresh its saved login after
 you add `oauth = true` to the same native slot. Reconnect can contact the provider;

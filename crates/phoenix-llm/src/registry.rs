@@ -2772,7 +2772,7 @@ pub struct CodexReloadOutcome {
 }
 
 mod listing;
-pub use listing::{ListingState, ListingStatus};
+pub use listing::{ExactNamedExecutionRoute, ListingState, ListingStatus};
 
 #[cfg(test)]
 mod access_plan_tests;

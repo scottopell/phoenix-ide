@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Ellipsis } from 'lucide-react';
-import { useLocation, useParams } from 'react-router-dom';
+import { Link, useLocation, useParams } from 'react-router-dom';
 import { decodedRouteReference } from '../transcriptReference';
 import { ConversationNavStack } from '../components/ConversationNavStack';
 import { ChainWorkIdentityBlock } from '../components/ChainWorkIdentityBlock';
@@ -872,9 +872,9 @@ function ProductConversationHeader({
         {source?.status === 'present' && (
           <span className="product-conversation-page__source" data-testid="product-conversation-source">
             {sourceRelationLabel(source)} from{' '}
-            <a href={`/c/${encodeURIComponent(source.source_product_conversation_id)}`}>
+            <Link to={`/c/${encodeURIComponent(source.source_product_conversation_id)}`}>
               source conversation
-            </a>
+            </Link>
           </span>
         )}
         {source?.status === 'deleted' && (
@@ -1806,6 +1806,7 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
               presentation={aggregateMessageSlot.presentation}
               canTogglePresentation={isWideDesktop}
               onPresentationChange={viewerSlot.setPresentation}
+              rootDir={currentLatestProjection?.filePathRootDir}
               inline={showAggregateMessagePane}
             />
           </div>

@@ -855,11 +855,15 @@ rule InvalidContinuationDoesNotAdmitWork {
 
 -- Ordinary fresh spawn: the registry is determined by the sub-agent's mode.
 -- Explore => `subagent_read_only` (read-only information tools + browser +
--- sandboxed bash when the platform capability is available +
--- submit_result/submit_partial/submit_error). Work => `subagent_write_capable`
--- (Explore set + Work bash + patch). Both modes get the parent's MCP tool set.
+-- conversation-audience skill + sandboxed bash when available + terminal tools).
+-- Work => `subagent_write_capable` (Explore set + Work bash + patch). Both modes
+-- get the parent's MCP tool set. Skill reads use the child's own cwd, return
+-- ordinary tool results and grant no additional execution or write authority.
 -- Only the owning grace request can call submit_partial. Provider context may
 -- retain its declaration independently from current execution eligibility.
+-- The terminal-only grace request cannot invoke skill or advertise its catalog.
+-- Named Coordinators do not spawn children; Coordinator research uses its own
+-- filesystem-free registry and has no ordinary skill capability.
 --
 -- Top-level Explore delegation is independent of sandbox support: the parent may
 -- call `spawn_agents` even when platform capability omits bash. The spawned

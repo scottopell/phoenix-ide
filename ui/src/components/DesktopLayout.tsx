@@ -1,7 +1,7 @@
 import { useCoordinatorQuestionFeed } from '../coordinator/coordinatorQuestions';
 import { useReminderDueNotifications } from '../reminders/useReminderDueNotifications';
 import { useDesktopRouteOwner } from './useDesktopRouteOwner';
-import { extractProductRouteReference, isCoordinatorRoute } from './desktopRouteReference';
+import { extractProductRouteReference, isCoordinatorRoute } from '../desktopRouteReference';
 import { conversationGroundingContext } from './FileExplorer/groundingContext';
 import { useLocation } from 'react-router-dom';
 import { lazy, Suspense, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useState } from 'react';

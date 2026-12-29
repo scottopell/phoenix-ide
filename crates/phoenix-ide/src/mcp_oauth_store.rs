@@ -131,6 +131,8 @@ fn registration_row(record: &OAuthRegistrationRecord) -> McpOAuthRegistrationRow
 
 fn token_write(record: &OAuthTokenWrite) -> McpOAuthTokenWrite {
     McpOAuthTokenWrite {
+        consent_request: record.consent_request.clone(),
+        scope_observation: record.scope_observation,
         server_name: record.server_name.clone(),
         refresh_target: record.refresh_target.clone(),
         loopback_registration_id: record.loopback_registration_id,
@@ -214,6 +216,8 @@ impl OAuthStore for DbOAuthStore {
         Ok(row.map(|row| OAuthTokenRecord {
             grant_id: row.grant_id,
             token: OAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 server_name: row.token.server_name,
                 refresh_target: row.token.refresh_target,
                 loopback_registration_id: row.token.loopback_registration_id,
@@ -288,6 +292,18 @@ impl OAuthStore for DbOAuthStore {
             .replace_mcp_oauth_token(&token_write(record))
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn legacy_scope_snapshot(
+        &self,
+        name: &str,
+        resource: &str,
+        grant: McpOAuthGrantId,
+    ) -> Result<Option<phoenix_core::domain::mcp_consent::LegacyScopeSnapshot>, String> {
+        self.db
+            .mcp_oauth_legacy_scope_snapshot(name, resource, grant)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn ready_replacement_grant(

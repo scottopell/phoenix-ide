@@ -68,6 +68,7 @@ export interface MarkdownViewerPayload extends CommonPayload {
   kind: 'markdown';
   source: MarkdownViewerSource;
   content: string;
+  rootDir?: string | undefined;
 }
 
 export interface CodeViewerPayload extends CommonPayload {

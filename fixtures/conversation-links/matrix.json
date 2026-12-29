@@ -1,0 +1,286 @@
+{
+  "schema_version": 1,
+  "origin": "https://phoenix.example:8031",
+  "peer_origin": "https://peer.example:8031",
+  "coordinator_root": "/Users/example/.phoenix-ide/coordinator",
+  "cases": [
+    {
+      "id": "reported-file-url-coordinator-evidence",
+      "label": "The Phoenix mapping",
+      "href": "file:///Users/example/.phoenix-ide/coordinator/evidence/example/design.md",
+      "web_kind": "unsupported",
+      "web_unsupported_scheme": "file",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text",
+      "macos_literal_action": "cancel"
+    },
+    {
+      "id": "reported-file-url-permission-model",
+      "label": "The permission model",
+      "href": "file:///Users/example/.phoenix-ide/coordinator/evidence/example/permissions.md",
+      "web_kind": "unsupported",
+      "web_unsupported_scheme": "file",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text",
+      "macos_literal_action": "cancel"
+    },
+    {
+      "id": "relative-coordinator-evidence-doc",
+      "label": "The Phoenix mapping",
+      "href": "evidence/example/design.md",
+      "web_kind": "file_path",
+      "web_file_path": "evidence/example/design.md",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "evidence/example/design.md",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "dot-relative-coordinator-notes",
+      "label": "Coordinator notes",
+      "href": "./notes.md",
+      "web_kind": "file_path",
+      "web_file_path": "./notes.md",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "./notes.md",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "absolute-coordinator-evidence-doc",
+      "label": "Design doc",
+      "href": "/Users/example/.phoenix-ide/coordinator/evidence/example/design.md",
+      "web_kind": "file_path",
+      "web_file_path": "/Users/example/.phoenix-ide/coordinator/evidence/example/design.md",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "/Users/example/.phoenix-ide/coordinator/evidence/example/design.md",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "file-path-with-line",
+      "label": "Main entry",
+      "href": "src/main.rs:42",
+      "web_kind": "file_path",
+      "web_file_path": "src/main.rs",
+      "web_line": 42,
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "src/main.rs:42",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "file-path-with-line-and-col",
+      "label": "Main column",
+      "href": "src/main.rs:42:10",
+      "web_kind": "file_path",
+      "web_file_path": "src/main.rs",
+      "web_line": 42,
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "src/main.rs:42:10",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "file-path-with-hash-range",
+      "label": "Design section",
+      "href": "evidence/example/design.md#L10-L24",
+      "web_kind": "file_path",
+      "web_file_path": "evidence/example/design.md",
+      "web_line": 10,
+      "web_end_line": 24,
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "evidence/example/design.md#L10-L24",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "bare-filename-with-line-range",
+      "label": "Root README range",
+      "href": "README.md:10-24",
+      "web_kind": "file_path",
+      "web_file_path": "README.md",
+      "web_line": 10,
+      "web_end_line": 24,
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "./README.md:10-24",
+      "ios_action": "in_app_document_sheet"
+    },
+    {
+      "id": "typed-conv-uuid",
+      "label": "Product conversation",
+      "href": "@conv:58cff20d-81c3-4655-b9d8-61fe615bda28",
+      "web_kind": "app_route",
+      "web_destination": "/c/58cff20d-81c3-4655-b9d8-61fe615bda28",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "/c/58cff20d-81c3-4655-b9d8-61fe615bda28",
+      "ios_action": "in_app_conversation"
+    },
+    {
+      "id": "typed-transcript-with-message",
+      "label": "Exact turn",
+      "href": "@transcript:aceb02b4-0735-491e-bd5c-854e844f1591#message-ee6445ef-fc3e-451b-989a-1fa18225aaa2",
+      "web_kind": "app_route",
+      "web_destination": "/transcript?source_transcript=aceb02b4-0735-491e-bd5c-854e844f1591#message-ee6445ef-fc3e-451b-989a-1fa18225aaa2",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "/transcript?source_transcript=aceb02b4-0735-491e-bd5c-854e844f1591#message-ee6445ef-fc3e-451b-989a-1fa18225aaa2",
+      "ios_action": "in_app_transcript"
+    },
+    {
+      "id": "same-origin-absolute-conversation-url",
+      "label": "Same origin conversation",
+      "href": "https://phoenix.example:8031/c/alpha-task?source_transcript=row-1#message-msg-2",
+      "web_kind": "app_route",
+      "web_destination": "/c/alpha-task?source_transcript=row-1#message-msg-2",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "https://phoenix.example:8031/c/alpha-task?source_transcript=row-1#message-msg-2",
+      "ios_action": "in_app_transcript"
+    },
+    {
+      "id": "peer-instance-conversation-url",
+      "label": "Peer conversation",
+      "href": "https://peer.example:8031/c/alpha-task",
+      "web_kind": "external",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "https://peer.example:8031/c/alpha-task",
+      "ios_action": "external_browser",
+      "macos_literal_action": "externalize"
+    },
+    {
+      "id": "external-https-docs",
+      "label": "External docs",
+      "href": "https://example.com/docs/guide",
+      "web_kind": "external",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "https://example.com/docs/guide",
+      "ios_action": "external_browser",
+      "macos_literal_action": "externalize"
+    },
+    {
+      "id": "mailto-link",
+      "label": "Email support",
+      "href": "mailto:user@example.com",
+      "web_kind": "external",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "mailto:user@example.com",
+      "ios_action": "external_browser",
+      "macos_literal_action": "externalize"
+    },
+    {
+      "id": "settings-mcp-spa-route",
+      "label": "MCP settings",
+      "href": "/settings/mcp",
+      "web_kind": "app_route",
+      "web_destination": "/settings/mcp",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "/settings/mcp",
+      "ios_action": "explicit_web_handoff"
+    },
+    {
+      "id": "same-origin-settings-mcp-route",
+      "label": "Same-origin MCP settings",
+      "href": "https://phoenix.example:8031/settings/mcp",
+      "web_kind": "app_route",
+      "web_destination": "/settings/mcp",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "https://phoenix.example:8031/settings/mcp",
+      "ios_action": "explicit_web_handoff"
+    },
+    {
+      "id": "same-conversation-message-anchor",
+      "label": "Earlier turn",
+      "href": "#message-turn-4",
+      "web_kind": "same_conversation_message",
+      "web_destination": "#message-turn-4",
+      "phoenix_markdown_emits_link": true,
+      "phoenix_markdown_target": "#message-turn-4",
+      "ios_action": "in_app_current_message"
+    },
+    {
+      "id": "bare-transcript-without-selector",
+      "label": "Broken transcript route",
+      "href": "/transcript",
+      "web_kind": "app_route",
+      "web_destination": "/transcript",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text"
+    },
+    {
+      "id": "conversation-with-non-message-fragment",
+      "label": "Invalid fragment",
+      "href": "/c/alpha#section",
+      "web_kind": "app_route",
+      "web_destination": "/c/alpha#section",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text"
+    },
+    {
+      "id": "javascript-scheme",
+      "label": "XSS attempt",
+      "href": "javascript:alert(1)",
+      "web_kind": "unsupported",
+      "web_unsupported_scheme": "javascript",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text",
+      "macos_literal_action": "cancel"
+    },
+    {
+      "id": "data-scheme",
+      "label": "Data payload",
+      "href": "data:text/html,<script>alert(1)</script>",
+      "web_kind": "unsupported",
+      "web_unsupported_scheme": "data",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text",
+      "macos_literal_action": "cancel"
+    },
+    {
+      "id": "phoenix-custom-scheme",
+      "label": "Desktop URI",
+      "href": "phoenix://conversation/58cff20d-81c3-4655-b9d8-61fe615bda28",
+      "web_kind": "unsupported",
+      "web_unsupported_scheme": "phoenix",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text",
+      "macos_literal_action": "cancel"
+    },
+    {
+      "id": "vscode-custom-scheme",
+      "label": "VS Code URI",
+      "href": "vscode://file/workspace/src/main.rs",
+      "web_kind": "unsupported",
+      "web_unsupported_scheme": "vscode",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text",
+      "macos_literal_action": "cancel"
+    },
+    {
+      "id": "credential-bearing-https-url",
+      "label": "Credential URL",
+      "href": "https://user:secret@example.com/private",
+      "web_kind": "unsupported",
+      "web_unsupported_scheme": "credentials",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text"
+    },
+    {
+      "id": "api-path-not-local-file",
+      "label": "API endpoint",
+      "href": "/api/files/read",
+      "web_kind": "unsupported",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text"
+    },
+    {
+      "id": "nonexistent-projects-route",
+      "label": "Projects route",
+      "href": "/projects/demo",
+      "web_kind": "file_path",
+      "web_file_path": "/projects/demo",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text"
+    },
+    {
+      "id": "unrecognized-relative-path",
+      "label": "Relative non-file",
+      "href": "product-conversations/source",
+      "web_kind": "unsupported",
+      "phoenix_markdown_emits_link": false,
+      "ios_action": "plain_text"
+    }
+  ]
+}

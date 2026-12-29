@@ -964,7 +964,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     startup.enter("coordinator_extensions");
     let named = named_coordinators::NamedCoordinators::load_production(auth_enabled);
     named.provision(&db, &llm_registry).await?;
-    let coordinator_extensions =
+    let mut coordinator_extensions =
         coordinator_extensions::ExtensionRuntime::for_provisioned_coordinators(
             &db,
             coordinator_extensions::ExtensionSnapshot::load_production(),
@@ -972,6 +972,12 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?
         .with_native_manager(Arc::clone(&mcp_manager));
+    if let Err(error) = coordinator_extensions
+        .configure_observations(&db, auth_enabled)
+        .await
+    {
+        tracing::warn!(%error, "Named observations disabled");
+    }
 
     let started_extensions = coordinator_extensions.prepare_named_recovery().await;
 

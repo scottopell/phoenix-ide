@@ -3780,6 +3780,7 @@ pub(crate) mod tests {
             };
             let retained = |issuer| RetainedOAuthRequest {
                 issuer,
+                owner_selected: false,
                 scopes: vec!["mcp.read".into()],
                 loopback_registration_id: None,
             };
@@ -5184,6 +5185,8 @@ pub(crate) mod tests {
         expires_at: i64,
     ) -> OAuthTokenWrite {
         OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             loopback_registration_id: None,
             gmail_desktop_binding: None,
@@ -7173,6 +7176,8 @@ pub(crate) mod tests {
             );
 
             let replacement = OAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 access_token: "replacement-at".into(),
                 refresh_token: None,
                 ..original.token.clone()

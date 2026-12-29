@@ -35,8 +35,12 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private var dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRow>!
 
     private var units: [String: TranscriptUnit] = [:]
+    /// Selecting in the agent messages.
+    private(set) var textSelection: TranscriptSelection?
     /// The units of the earlier contexts shown, by id.
     private var earlierUnits: [String: TranscriptUnit] = [:]
+    /// The earlier segment (`transcript_row_id`) owning each unit in `earlierUnits`.
+    private var earlierUnitSegment: [String: String] = [:]
     private var earlier = EarlierContexts.none
     /// The earlier contexts' own tool calls, which draw their results.
     private var earlierToolIndex: [String: ToolUseRef] = [:]
@@ -46,6 +50,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// The first live message's sequence, to tell older messages from new ones.
     private var firstSequence: Int64?
     private var loadEarlier: () -> Void = {}
+    private var onJumpFailed: (MarkdownJump) -> Void = { _ in }
     private var rows: [TranscriptRow] = []
     /// The reply as it streams, observed by its one cell.
     private let streaming = StreamingReply()
@@ -140,6 +145,13 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         collectionView.accessibilityIdentifier = "conversation.transcript"
         view.addSubview(collectionView)
         self.collectionView = collectionView
+        textSelection = TranscriptSelection(collectionView, reader: .init(
+            began: { [weak self] in
+                guard let self else { return }
+                scrollViewWillBeginDragging(self.collectionView)
+            },
+            stopped: { [weak self] in self?.readerStopped() }
+        )) { [weak self] row, id in self?.drawn(row, messageID: id) }
 
         let registration = UICollectionView.CellRegistration<TranscriptHostingCell, TranscriptRow> { [weak self] cell, _, row in
             self?.configure(cell, row)
@@ -168,12 +180,14 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         streamingRequestId: String?, environment: TranscriptRowEnvironment, compact: Bool = false,
         outboxSession: ConversationSession? = nil, queuedIds: [String] = [],
         streamStartSequence: Int64? = nil, jump: MarkdownJump? = nil,
+        onJumpFailed: @escaping (MarkdownJump) -> Void = { _ in },
         earlier: EarlierContexts = .none, loadEarlier: @escaping () -> Void = {},
         older: OlderMessages = .none, loadOlder: @escaping () -> Void = {}
     ) {
         loadViewIfNeeded()
         self.loadEarlier = loadEarlier
         self.loadOlder = loadOlder
+        self.onJumpFailed = onJumpFailed
         let olderChanged = older != self.older
         self.older = older
         // Messages put before the first one are older ones: they are not arrivals, and the
@@ -216,7 +230,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         for id in units.keys where next[id] == nil { heights[.unit(id)] = nil }
         if streamingText.isEmpty { heights[.streaming] = nil }
         units = next
-        context.jumpTargets.keepPending { id in next.values.contains { $0.contains(id) } }
+        context.jumpTargets.keepPending { id in
+            next.values.contains { $0.contains(id) }
+                || (!older.available && earlierUnits.values.contains { $0.contains(id) })
+        }
         self.outboxSession = outboxSession
         let queued = outboxSession != nil && !queuedIds.isEmpty
         if !queued { heights[.queue] = nil }
@@ -293,10 +310,12 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         var result: [TranscriptRow] = earlier.offersMore || earlier.status != .ready ? [.loadEarlier] : []
         var changed: [TranscriptRow] = []
         var next: [String: TranscriptUnit] = [:]
+        var nextSegments: [String: String] = [:]
         for segment in earlier.shown {
             result.append(.contextBoundary(segment.transcript_row_id))
             for unit in TranscriptUnit.build(segment.messages, compact: compact) {
                 next[unit.id] = unit
+                nextSegments[unit.id] = segment.transcript_row_id
                 result.append(.earlierUnit(unit.id))
                 // A unit keeps its first message's id as its grouping changes: drawn again.
                 if let old = earlierUnits[unit.id], unit.differs(from: old) { changed.append(.earlierUnit(unit.id)) }
@@ -305,6 +324,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         if !earlier.shown.isEmpty { result.append(.contextBoundary(earlier.currentRowId)) }
         for id in earlierUnits.keys where next[id] == nil { heights[.earlierUnit(id)] = nil }
         earlierUnits = next
+        earlierUnitSegment = nextSegments
         return (result, changed)
     }
 
@@ -358,7 +378,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private func jumpIfNew(_ jump: MarkdownJump?, compact: Bool) {
         guard let jump, jump.token != jumpToken else { return }
         jumpToken = jump.token
-        show(jump, compact: compact)
+        if !show(jump, compact: compact) {
+            onJumpFailed(jump)
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -384,6 +406,23 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         measuredWidth = width
         heights = [:]
         layout.invalidateLayout()
+    }
+
+    /// What the row draws of an agent message, for a selection in it. One of an earlier
+    /// context takes no notes.
+    private func drawn(_ row: TranscriptRow, messageID: String) -> TranscriptSelection.Drawn? {
+        let unit: TranscriptUnit?
+        let notes: ((MarkdownNoteRequest) -> Void)?
+        switch row {
+        case .unit(let id): (unit, notes) = (units[id], context.notesAction)
+        case .earlierUnit(let id): (unit, notes) = (earlierUnits[id], nil)
+        default: return nil
+        }
+        guard let unit, let message = unit.messages.first(where: { $0.message_id == messageID }),
+              message.message_type == "agent" else { return nil }
+        var hidesToolCalls = false
+        if case .agentTurn = unit { hidesToolCalls = true }
+        return TranscriptSelection.Drawn(content: message.content, hidesToolCalls: hidesToolCalls, notes: notes)
     }
 
     private func configure(_ cell: TranscriptHostingCell, _ row: TranscriptRow) {
@@ -581,6 +620,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
 
     /// After each layout pass.
     private func laidOut() {
+        textSelection?.follow()
         guard !rows.isEmpty, collectionView.bounds.height > 0 else { return }
         send(.layoutPassed(geometry))
     }
@@ -611,10 +651,35 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         laidOut()
     }
 
+    private func resolveJumpTarget(_ jump: MarkdownJump) -> (unit: TranscriptUnit, row: TranscriptRow)? {
+        if let segmentRowID = jump.segmentRowID {
+            guard let unit = earlierUnits.values.first(where: {
+                earlierUnitSegment[$0.id] == segmentRowID && $0.contains(jump.messageID)
+            }) else {
+                return nil
+            }
+            return (unit, .earlierUnit(unit.id))
+        }
+        if let liveUnit = units.values.first(where: { $0.contains(jump.messageID) }) {
+            return (liveUnit, .unit(liveUnit.id))
+        }
+        if let historicalUnit = earlierUnits.values.first(where: { $0.contains(jump.messageID) }) {
+            return (historicalUnit, .earlierUnit(historicalUnit.id))
+        }
+        return nil
+    }
+
     /// A passage the reader asked for, in the middle of the view: they read there.
-    private func show(_ jump: MarkdownJump, compact: Bool) {
+    /// Returns false when the target row (including an exact historical `segmentRowID`)
+    /// is not present in the applied snapshot, leaving follow placement untouched.
+    @discardableResult
+    private func show(_ jump: MarkdownJump, compact: Bool) -> Bool {
+        guard let (unit, row) = resolveJumpTarget(jump),
+              let path = dataSource.indexPath(for: row)
+        else {
+            return false
+        }
         send(.jumped)
-        let unit = units.values.first { $0.contains(jump.messageID) }
         if case .toolRun(let run) = unit { context.rowState.set(.collapsed(run.id), open: true) }
         // A collapsed input, such as a sub-agent's result or a handoff, opens to show it.
         if case .message(let message) = unit { context.rowState.set(.collapsed(message.message_id), open: true) }
@@ -625,7 +690,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         {
             context.rowState.selection(.turnCall(turn.agent.message_id)).selected = call
         }
-        guard let unit, let path = dataSource.indexPath(for: .unit(unit.id)) else { return }
         // Rows drawn for the first time take their heights as they are laid out, which moves
         // the row: it is scrolled to again until it stays.
         var offset = CGFloat.nan
@@ -639,6 +703,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         // The row is in: its block centres the passage as the row is laid out.
         context.jumpTargets.jump(jump)
         collectionView.layoutIfNeeded()
+        return true
     }
 
     // MARK: - The reader
@@ -755,6 +820,7 @@ private struct ContextualRow<Content: View>: View {
             .environment(\.markdownAnnotationMarks, context.annotationMarks)
             .environment(\.markdownEmphasized, context.emphasized)
             .environment(\.markdownJumpTargets, context.jumpTargets)
+            .environment(\.isInTranscript, true)
             .environment(\.sourceServerURL, context.sourceServerURL)
             .environment(\.questionSettlements, context.questionSettlements)
             .environment(\.openURL, context.openURLAction)
@@ -763,14 +829,17 @@ private struct ContextualRow<Content: View>: View {
     }
 }
 
-/// A row of an earlier context: the transcript's environment without its notes or its
-/// jumps, so nothing is added to or jumped into it (43012).
+/// A row of an earlier context: the transcript's environment without its notes,
+/// while still participating in citation jumps so `#message-` citations can centre
+/// historical passages (43012).
 private struct ReadOnlyRow<Content: View>: View {
     let context: TranscriptRowContext
     @ViewBuilder let content: (TranscriptRowContext) -> Content
 
     var body: some View {
         content(context)
+            .environment(\.markdownJumpTargets, context.jumpTargets)
+            .environment(\.isInTranscript, true)
             .environment(\.sourceServerURL, context.sourceServerURL)
             .environment(\.questionSettlements, context.questionSettlements)
             .environment(\.openURL, context.openURLAction)
@@ -805,6 +874,8 @@ private struct StreamingReplyRow: View {
 final class TranscriptHostingCell: UICollectionViewCell {
     private var hosting: UIHostingController<AnyView>?
     private var hostedRow: TranscriptRow?
+    /// The row it draws.
+    var row: TranscriptRow? { hostedRow }
     /// The row's height as last sized at this width, if it still holds.
     var knownHeight: () -> CGFloat? = { nil }
 

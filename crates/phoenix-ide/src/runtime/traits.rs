@@ -12,6 +12,8 @@ use phoenix_db::SubAgentTerminalCause;
 use phoenix_llm::{LlmError, LlmRequest, LlmResponse};
 use serde_json::Value;
 
+mod named_observations;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveDirectTurn {
     pub turn_id: phoenix_workflow::TurnAuthorityId,
@@ -428,6 +430,13 @@ pub trait MessageStore: Send + Sync {
         settlement: &ActiveDirectTurnSettlement,
     ) -> Result<(), String>;
 
+    async fn settle_interrupted_direct_turn(
+        &self,
+        settlement: &ActiveDirectTurnSettlement,
+    ) -> Result<(), String> {
+        self.settle_active_direct_turn(settlement).await
+    }
+
     async fn settle_question(
         &self,
         write: &QuestionSettlementWrite,
@@ -801,6 +810,15 @@ pub trait StateStore: Send + Sync {
 /// Client for making LLM requests
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    fn has_exact_named_route(&self) -> bool {
+        false
+    }
+
+    /// Only awaited by a cancellable outbound task; not part of actor preflight.
+    async fn await_initial_named_listing(&self) -> Result<(), LlmError> {
+        Ok(())
+    }
+
     fn max_input_tokens(&self) -> Option<usize> {
         None
     }
@@ -865,6 +883,10 @@ use crate::tools::ToolContext;
 /// Executor for tools
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
+    fn has_conversation_skill(&self) -> bool {
+        false
+    }
+
     fn permits_self_goal_tools(&self) -> bool {
         true
     }
@@ -1332,6 +1354,13 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         (**self).settle_active_direct_turn(settlement).await
     }
 
+    async fn settle_interrupted_direct_turn(
+        &self,
+        settlement: &ActiveDirectTurnSettlement,
+    ) -> Result<(), String> {
+        (**self).settle_interrupted_direct_turn(settlement).await
+    }
+
     async fn settle_continuation_direct_turn(
         &self,
         settlement: &ContinuationDirectTurnSettlement,
@@ -1796,6 +1825,14 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
 
 #[async_trait]
 impl<T: LlmClient + ?Sized> LlmClient for Arc<T> {
+    fn has_exact_named_route(&self) -> bool {
+        (**self).has_exact_named_route()
+    }
+
+    async fn await_initial_named_listing(&self) -> Result<(), LlmError> {
+        (**self).await_initial_named_listing().await
+    }
+
     fn max_input_tokens(&self) -> Option<usize> {
         (**self).max_input_tokens()
     }
@@ -1851,6 +1888,10 @@ impl<T: LlmClient + ?Sized> LlmClient for Arc<T> {
 
 #[async_trait]
 impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
+    fn has_conversation_skill(&self) -> bool {
+        (**self).has_conversation_skill()
+    }
+
     fn permits_self_goal_tools(&self) -> bool {
         (**self).permits_self_goal_tools()
     }
@@ -1915,6 +1956,31 @@ pub struct DatabaseStorage {
 }
 
 impl DatabaseStorage {
+    async fn commit_direct_turn_settlement(
+        &self,
+        settlement: &ActiveDirectTurnSettlement,
+        provider_replay_settlement: phoenix_core::domain::provider_replay::ProviderReplaySettlement,
+    ) -> Result<(), String> {
+        let repo = self.db.workflow_repository();
+        repo.terminalize_authoritative_turn_with_occurrence(
+            &phoenix_db::workflow::TerminalizeAuthoritativeTurnInput {
+                command: direct_turn_terminal_command(
+                    &settlement.turn,
+                    settlement.terminal.clone(),
+                ),
+                projection: Some(phoenix_db::workflow::PersistedConversationProjection {
+                    state: settlement.state.clone(),
+                    state_updated_at: settlement.state_updated_at,
+                }),
+                provider_replay_settlement,
+            },
+            settlement.execution_occurrence_message_id.as_deref(),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    }
+
     pub fn new(db: Database) -> Self {
         Self {
             db,
@@ -2670,27 +2736,27 @@ impl MessageStore for DatabaseStorage {
         &self,
         settlement: &ActiveDirectTurnSettlement,
     ) -> Result<(), String> {
-        let repo = self.db.workflow_repository();
-        repo.terminalize_authoritative_turn_with_occurrence(
-            &phoenix_db::workflow::TerminalizeAuthoritativeTurnInput {
-                command: direct_turn_terminal_command(
-                    &settlement.turn,
-                    settlement.terminal.clone(),
-                ),
-                projection: Some(phoenix_db::workflow::PersistedConversationProjection {
-                    state: settlement.state.clone(),
-                    state_updated_at: settlement.state_updated_at,
-                }),
-                provider_replay_settlement: phoenix_core::domain::provider_replay::ProviderReplaySettlement::for_conversation_state(
-                    &settlement.conversation_id,
-                    &settlement.state,
-                ),
-            },
-            settlement.execution_occurrence_message_id.as_deref(),
+        self.commit_direct_turn_settlement(
+            settlement,
+            phoenix_core::domain::provider_replay::ProviderReplaySettlement::for_conversation_state(
+                &settlement.conversation_id,
+                &settlement.state,
+            ),
         )
         .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    }
+
+    async fn settle_interrupted_direct_turn(
+        &self,
+        settlement: &ActiveDirectTurnSettlement,
+    ) -> Result<(), String> {
+        self.commit_direct_turn_settlement(
+            settlement,
+            phoenix_core::domain::provider_replay::ProviderReplaySettlement::Clear {
+                conversation_id: settlement.conversation_id.clone(),
+            },
+        )
+        .await
     }
 
     async fn settle_continuation_direct_turn(
@@ -3468,10 +3534,33 @@ impl StateStore for DatabaseStorage {
 /// Adapter to use `ModelRegistry` as `LlmClient`
 pub struct RegistryLlmClient {
     registry: Arc<ModelRegistry>,
-    model_id: String,
-    /// `None` when no plan served the model at runtime build: every request
-    /// fails as unavailable instead of falling back to some other route.
-    access_plan: Option<String>,
+    route: RegistryLlmRoute,
+}
+
+enum RegistryLlmRoute {
+    Persisted {
+        model_id: String,
+        /// `None` when no plan served the model at runtime build: every request
+        /// fails as unavailable instead of falling back to some other route.
+        access_plan: Option<String>,
+    },
+    NamedExact(phoenix_llm::RouteId),
+}
+
+impl RegistryLlmRoute {
+    fn model_id(&self) -> &str {
+        match self {
+            Self::Persisted { model_id, .. } => model_id,
+            Self::NamedExact(route) => &route.model,
+        }
+    }
+
+    fn access_plan(&self) -> Option<&str> {
+        match self {
+            Self::Persisted { access_plan, .. } => access_plan.as_deref(),
+            Self::NamedExact(route) => Some(route.plan.as_str()),
+        }
+    }
 }
 
 impl RegistryLlmClient {
@@ -3482,27 +3571,56 @@ impl RegistryLlmClient {
     ) -> Self {
         Self {
             registry,
-            model_id,
-            access_plan,
+            route: RegistryLlmRoute::Persisted {
+                model_id,
+                access_plan,
+            },
+        }
+    }
+
+    pub(super) fn for_exact_named_route(
+        registry: Arc<ModelRegistry>,
+        route: phoenix_llm::RouteId,
+    ) -> Self {
+        Self {
+            registry,
+            route: RegistryLlmRoute::NamedExact(route),
+        }
+    }
+
+    fn completion_service(&self) -> Result<Arc<dyn phoenix_llm::LlmService>, LlmError> {
+        match &self.route {
+            RegistryLlmRoute::NamedExact(route) => self
+                .registry
+                .get_exact_named_execution_service(route)
+                .ok_or_else(|| pinned_route_unavailable(route)),
+            RegistryLlmRoute::Persisted { .. } => self.service(),
         }
     }
 
     fn service(&self) -> Result<Arc<dyn phoenix_llm::LlmService>, LlmError> {
-        let Some(plan) = self.access_plan.as_deref() else {
+        if let RegistryLlmRoute::NamedExact(route) = &self.route {
+            return match self.registry.exact_named_execution_route(route) {
+                Some(
+                    phoenix_llm::ExactNamedExecutionRoute::Ready(service)
+                    | phoenix_llm::ExactNamedExecutionRoute::Pending(service),
+                ) => Ok(service),
+                None => Err(pinned_route_unavailable(route)),
+            };
+        }
+        let model = self.route.model_id();
+        let Some(plan) = self.route.access_plan() else {
             // Recoverable: a plan may start serving the model (e.g. after sign-in).
             return Err(LlmError::network(format!(
-                "Model '{}' is unavailable: no access plan serves it",
-                self.model_id
+                "Model '{model}' is unavailable: no access plan serves it"
             )));
         };
         self.registry
-            .get_execution_service(&self.model_id, plan)
+            .get_execution_service(model, plan)
             .ok_or_else(|| {
-                let available = self.registry.plans_for_model(&self.model_id);
-                let mut message = format!(
-                    "Model '{}' is unavailable via access plan '{plan}'",
-                    self.model_id
-                );
+                let available = self.registry.plans_for_model(model);
+                let mut message =
+                    format!("Model '{model}' is unavailable via access plan '{plan}'");
                 if !available.is_empty() {
                     message.push_str("; available via: ");
                     message.push_str(
@@ -3520,6 +3638,10 @@ impl RegistryLlmClient {
 
 #[async_trait]
 impl LlmClient for RegistryLlmClient {
+    fn has_exact_named_route(&self) -> bool {
+        matches!(self.route, RegistryLlmRoute::NamedExact(_))
+    }
+
     fn max_input_tokens(&self) -> Option<usize> {
         self.service()
             .ok()
@@ -3532,9 +3654,16 @@ impl LlmClient for RegistryLlmClient {
         self.service().map(|service| service.tool_discovery_mode())
     }
     fn freeze_for_request(self: Arc<Self>) -> Result<Arc<dyn LlmClient>, LlmError> {
+        let exact_named_route = match &self.route {
+            RegistryLlmRoute::NamedExact(route) => {
+                Some((Arc::clone(&self.registry), route.clone()))
+            }
+            RegistryLlmRoute::Persisted { .. } => None,
+        };
         Ok(Arc::new(FrozenServiceClient {
             service: self.service()?,
-            connection_id: self.access_plan.clone(),
+            exact_named_route,
+            connection_id: self.route.access_plan().map(str::to_owned),
         }))
     }
 
@@ -3544,7 +3673,7 @@ impl LlmClient for RegistryLlmClient {
     }
 
     async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
-        let llm = self.service()?;
+        let llm = self.completion_service()?;
         llm.complete(request).await
     }
 
@@ -3553,12 +3682,12 @@ impl LlmClient for RegistryLlmClient {
         request: &LlmRequest,
         chunk_tx: &tokio::sync::mpsc::Sender<phoenix_llm::TokenChunk>,
     ) -> Result<LlmResponse, LlmError> {
-        let llm = self.service()?;
+        let llm = self.completion_service()?;
         llm.complete_streaming(request, chunk_tx).await
     }
 
     fn model_id(&self) -> &str {
-        &self.model_id
+        self.route.model_id()
     }
 
     fn continuation_request_limits(&self) -> phoenix_llm::ContinuationRequestLimits {
@@ -3569,13 +3698,76 @@ impl LlmClient for RegistryLlmClient {
     }
 }
 
+fn pinned_route_unavailable(route: &phoenix_llm::RouteId) -> LlmError {
+    LlmError::invalid_request(format!(
+        "Named Coordinator pinned model '{}' is unavailable via access plan '{}'",
+        route.model,
+        route.plan.as_str()
+    ))
+}
+
 struct FrozenServiceClient {
     connection_id: Option<String>,
     service: Arc<dyn phoenix_llm::LlmService>,
+    exact_named_route: Option<(Arc<ModelRegistry>, phoenix_llm::RouteId)>,
+}
+
+impl FrozenServiceClient {
+    fn dispatch_ready(&self) -> Result<bool, LlmError> {
+        use phoenix_llm::ExactNamedExecutionRoute;
+
+        let Some((registry, route)) = &self.exact_named_route else {
+            return Ok(true);
+        };
+        match registry.exact_named_execution_route(route) {
+            Some(ExactNamedExecutionRoute::Ready(service))
+                if Arc::ptr_eq(&service, &self.service) =>
+            {
+                Ok(true)
+            }
+            Some(ExactNamedExecutionRoute::Pending(service))
+                if Arc::ptr_eq(&service, &self.service) =>
+            {
+                Ok(false)
+            }
+            _ => Err(pinned_route_unavailable(route)),
+        }
+    }
+
+    fn check_dispatch(&self) -> Result<(), LlmError> {
+        if self.dispatch_ready()? {
+            return Ok(());
+        }
+        let (_, route) = self
+            .exact_named_route
+            .as_ref()
+            .expect("only exact named routes wait");
+        Err(pinned_route_unavailable(route))
+    }
 }
 
 #[async_trait]
 impl LlmClient for FrozenServiceClient {
+    fn has_exact_named_route(&self) -> bool {
+        self.exact_named_route.is_some()
+    }
+
+    async fn await_initial_named_listing(&self) -> Result<(), LlmError> {
+        if self.dispatch_ready()? {
+            return Ok(());
+        }
+        let result = phoenix_time::timer::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                phoenix_time::timer::sleep(std::time::Duration::from_millis(100)).await;
+                if self.dispatch_ready()? {
+                    return Ok(());
+                }
+            }
+        })
+        .await;
+        result.unwrap_or_else(|_| Err(LlmError::invalid_request("Initial listing did not confirm the pinned Named Coordinator route; retry after the catalog has loaded")))
+    }
+
     fn max_input_tokens(&self) -> Option<usize> {
         self.service.max_input_tokens()
     }
@@ -3589,6 +3781,9 @@ impl LlmClient for FrozenServiceClient {
         &self,
         request: &LlmRequest,
     ) -> Result<Option<phoenix_llm::ProviderInputCount>, LlmError> {
+        if !self.dispatch_ready()? {
+            return Ok(None);
+        }
         self.service.count_input(request).await
     }
     fn freeze_for_request(self: Arc<Self>) -> Result<Arc<dyn LlmClient>, LlmError> {
@@ -3612,6 +3807,7 @@ impl LlmClient for FrozenServiceClient {
     }
 
     async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.check_dispatch()?;
         self.service.complete(request).await
     }
 
@@ -3620,6 +3816,7 @@ impl LlmClient for FrozenServiceClient {
         request: &LlmRequest,
         chunk_tx: &tokio::sync::mpsc::Sender<phoenix_llm::TokenChunk>,
     ) -> Result<LlmResponse, LlmError> {
+        self.check_dispatch()?;
         self.service.complete_streaming(request, chunk_tx).await
     }
 
@@ -3871,6 +4068,10 @@ impl PrivateProjectToolExecutor {
     }
 }
 
+pub(super) fn is_experimental_memory_tool(name: &str) -> bool {
+    named_observations::MemoryTool::for_name(name).is_some()
+}
+
 struct NamedCoordinatorToolExecutor {
     db: crate::db::Database,
     activation: Arc<crate::coordinator_extensions::ExtensionRuntime>,
@@ -3901,14 +4102,26 @@ impl NamedCoordinatorToolExecutor {
             tracing::debug!(conv_id = %self.transcript_id, %error, "Named Coordinator tool discovery blocked");
             return Vec::new();
         }
-        let Some(extensions) = &self.extensions else {
-            return Vec::new();
+        let mut definitions = if let Some(extensions) = &self.extensions {
+            extensions
+                .definitions(&std::collections::HashSet::new())
+                .await
+        } else {
+            Vec::new()
         };
-        let mut definitions = extensions
-            .definitions(&std::collections::HashSet::new())
-            .await;
         for definition in &mut definitions {
             definition.defer_loading = false;
+        }
+        if self
+            .activation
+            .experimental_memory(&self.product_id)
+            .is_some()
+        {
+            use named_observations::MemoryTool;
+            definitions.extend(MemoryTool::ALL.map(MemoryTool::definition));
+        }
+        if definitions.is_empty() {
+            return definitions;
         }
         if let Err(error) = self.require_current().await {
             tracing::debug!(conv_id = %self.transcript_id, %error, "Named Coordinator tool discovery blocked before publication");
@@ -3918,6 +4131,7 @@ impl NamedCoordinatorToolExecutor {
     }
 
     async fn execute(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
+        let trial_generation = call.trial_dispatch_generation();
         let (name, input, expected_schema) = call.into_bound_parts();
         let unavailable = || {
             Some(ToolOutput::error(
@@ -3926,6 +4140,21 @@ impl NamedCoordinatorToolExecutor {
         };
         if ctx.conversation_id != self.transcript_id {
             return unavailable();
+        }
+        if let Some(tool) = named_observations::MemoryTool::for_name(&name) {
+            if self.require_current().await.is_err() {
+                return unavailable();
+            }
+            return Some(
+                tool.execute(
+                    self,
+                    &input,
+                    expected_schema.as_ref(),
+                    &ctx,
+                    trial_generation,
+                )
+                .await,
+            );
         }
         let Some(extensions) = &self.extensions else {
             return unavailable();
@@ -4124,6 +4353,13 @@ impl ToolRegistryExecutor {
 
 #[async_trait]
 impl ToolExecutor for ToolRegistryExecutor {
+    fn has_conversation_skill(&self) -> bool {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(executor) => executor.has_conversation_skill(),
+            _ => false,
+        }
+    }
+
     fn permits_self_goal_tools(&self) -> bool {
         #[cfg(unix)]
         if matches!(&self.policy, ToolExecutionPolicy::ManagedProject(_)) {
@@ -4400,6 +4636,13 @@ impl RegistryToolExecutor {
 
 #[async_trait]
 impl ToolExecutor for RegistryToolExecutor {
+    fn has_conversation_skill(&self) -> bool {
+        self.registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_conversation_skill()
+    }
+
     fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
         let registered = self
             .registry

@@ -4,9 +4,13 @@ import type { Plugin } from 'unified';
 import { transcriptReferenceHref } from '../transcriptReference';
 import { defaultUrlTransform, type Components } from 'react-markdown';
 import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './conversationMarkdown';
+import { extractUnsupportedScheme } from '../utils/conversationLinks';
+import { BARE_FILENAME_LINE_REGEX, encodedPreviewUrlForAbsolutePath } from '../utils/filePathTarget';
 
 const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,/i;
 const BROWSER_SCREENSHOT_ATTACHMENT = /^attachment:\/\/\/(tmp\/phoenix-screenshot-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.png)$/i;
+const CONVERSATION_UUID_REF = /^@conv:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const ALLOWED_EXTERNAL_PROTOCOL = /^(?:https?|mailto)$/i;
 
 function browserScreenshotPreviewUrl(src: string): string | undefined {
   const match = BROWSER_SCREENSHOT_ATTACHMENT.exec(src);
@@ -15,18 +19,6 @@ function browserScreenshotPreviewUrl(src: string): string | undefined {
 
 function trimTrailingSlash(path: string): string {
   return path.endsWith('/') ? path.slice(0, -1) : path;
-}
-
-function encodePathSegment(segment: string): string {
-  try {
-    return encodeURIComponent(decodeURIComponent(segment));
-  } catch {
-    return encodeURIComponent(segment);
-  }
-}
-
-function encodedPreviewUrlForAbsolutePath(path: string): string {
-  return `/preview${path.split('/').map(encodePathSegment).join('/')}`;
 }
 
 function conversationMarkdownUrlTransform(url: string, key: string): string | null | undefined {
@@ -39,10 +31,38 @@ function conversationMarkdownUrlTransform(url: string, key: string): string | nu
     return trimmed;
   }
   if (key === 'href') {
-    const conversation = /^@conv:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(trimmed);
+    const conversation = CONVERSATION_UUID_REF.exec(trimmed);
     if (conversation) return `/c/${conversation[1]}`;
+    if (BARE_FILENAME_LINE_REGEX.test(trimmed)) return trimmed;
+    const colon = trimmed.indexOf(':');
+    if (colon !== -1) {
+      const firstDelimiter = trimmed.search(/[/?#]/);
+      if (firstDelimiter === -1 || colon < firstDelimiter) {
+        const protocol = trimmed.slice(0, colon);
+        if (!ALLOWED_EXTERNAL_PROTOCOL.test(protocol)) {
+          return '';
+        }
+      }
+    }
   }
   return defaultUrlTransform(url);
+}
+
+function annotateUnsupportedScheme<T extends Nodes>(node: T, rawUrl: string): T {
+  if (CONVERSATION_UUID_REF.test(rawUrl.trim())) return node;
+  const scheme = extractUnsupportedScheme(rawUrl);
+  if (!scheme) return node;
+  const existingData = (node as { data?: { hProperties?: Record<string, unknown> } }).data;
+  return {
+    ...node,
+    data: {
+      ...existingData,
+      hProperties: {
+        ...existingData?.hProperties,
+        'data-unsupported-scheme': scheme,
+      },
+    },
+  };
 }
 
 export const remarkConversationTranscriptLinks: Plugin<[], Root> = () => (tree) => {
@@ -57,12 +77,26 @@ export const remarkConversationTranscriptLinks: Plugin<[], Root> = () => (tree) 
   function rewrite(node: Nodes): Nodes {
     if (node.type === 'linkReference') {
       const definition = definitions.get(node.identifier.toUpperCase());
-      const href = definition && transcriptReferenceHref(definition.url);
-      if (definition && href) return { type: 'link', children: node.children, url: href, title: definition.title, position: node.position };
+      if (definition) {
+        const href = transcriptReferenceHref(definition.url);
+        if (href) {
+          return { type: 'link', children: node.children, url: href, title: definition.title, position: node.position };
+        }
+        const scheme = !CONVERSATION_UUID_REF.test(definition.url.trim())
+          ? extractUnsupportedScheme(definition.url)
+          : null;
+        if (scheme) {
+          return annotateUnsupportedScheme(
+            { type: 'link', children: node.children, url: definition.url, title: definition.title, position: node.position },
+            definition.url,
+          );
+        }
+      }
     }
     if (node.type === 'link') {
       const href = transcriptReferenceHref(node.url);
       if (href) return { ...node, url: href };
+      return annotateUnsupportedScheme(node, node.url);
     }
     return 'children' in node ? { ...node, children: node.children.map(rewrite) } as Nodes : node;
   }
@@ -100,7 +134,9 @@ export function resolveConversationMarkdownImageSrc(src: string | undefined, roo
 
 export interface ConversationMarkdownContext {
   rootDir?: string | undefined;
-  onFileClick?: ((filePath: string) => void) | undefined;
+  baseFilePath?: string | undefined;
+  onFileClick?: ((filePath: string, line?: number, endLine?: number) => void) | undefined;
+  onHashClick?: ((hash: string) => void) | undefined;
 }
 
 export function createConversationMarkdownComponents(ctx: ConversationMarkdownContext = {}): Components {
@@ -109,6 +145,8 @@ export function createConversationMarkdownComponents(ctx: ConversationMarkdownCo
       ...props,
       onFileClick: ctx.onFileClick,
       filePathCopyContext: ctx.rootDir ? { rootDir: ctx.rootDir } : undefined,
+      baseFilePath: ctx.baseFilePath,
+      onHashClick: ctx.onHashClick,
     }),
     img: ({ src, ...props }) => createElement(ConversationMarkdownImage, {
       ...props,

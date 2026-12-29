@@ -68,11 +68,13 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
+| [403](403_simple-client-verifies-local-tls.md) | The simple client verifies local TLS | Accepted | REQ-CLI-006, REQ-CLI-013 |
 | [390](390_constrain-gmail-desktop-ancestor-acls-and-consent.md) | Constrain Gmail Desktop ancestor ACLs and consent | Accepted; amends ADR-389 | REQ-MCP-023 |
 | [389](389_opt-in-gmail-desktop-oauth-for-native-mcp.md) | Opt in to Gmail Desktop OAuth for native MCP | Accepted for disabled-by-default implementation | REQ-MCP-010/011/012/020/023 |
 | [388](388_replace-a-ready-legacy-mcp-login-after-private-validation.md) | Replace a ready legacy MCP login after private validation | Accepted | REQ-MCP-005, REQ-MCP-007, REQ-MCP-011–014, REQ-MCP-022 |
 | [386](386_named-coordinators-pin-native-user-oauth-mcp-references.md) | Named Coordinators pin native-user OAuth MCP references under their own spelling | Accepted; extends ADR-385's reference contract to named identities | REQ-CEXT-010, REQ-CEXT-009, REQ-NCO-003, REQ-MCP-013, REQ-MCP-014 |
 | [385](385_ember-may-reference-a-pinned-native-user-oauth-mcp.md) | Ember may reference a pinned native-user OAuth MCP connection | Accepted; qualifies ADR-377's Coordinator-surface exclusion | REQ-CEXT-007/010, REQ-MCP-013 |
+| [405](405_named-observations-use-owner-turns-and-verified-archive-revisions.md) | Named observations are grounded in owner turns and verified archive revisions | Accepted | REQ-NCO-003, REQ-CEXT-009, REQ-NOBS-001–004 |
 | [381](381_named-coordinators-use-owner-chat-and-product-bound-tools.md) | Named Coordinators use owner chat and product-bound tools | Accepted | REQ-NCO-001–004, REQ-API-001/004/030/036/037, REQ-AUTH-001/004/005, REQ-BED-020/021, REQ-CEXT-003/006/008/009, REQ-GR-006/012/016–018, REQ-FED-005, REQ-MCP-014 |
 | [379](379_native-launchd-restart-command-in-the-installed-executable.md) | Restart the launchd production service from a native command of the installed executable | Accepted; supersedes the helper location in ADR-050 | REQ-LDD-004, REQ-LDD-014 through REQ-LDD-016, REQ-LDD-036; `RestartTransaction` |
 | [378](378_qualify-astra-lineage-for-parallel-work.md) | Qualify the GPT Astra lineage for parallel Work | Accepted; partially supersedes ADR-060 and ADR-365 | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |
@@ -111,6 +113,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [359](359_list-writes-go-through-one-path.md) | List writes go through one path | Accepted | REQ-API-035, REQ-IOS-005, REQ-CONV-001 |
 | [360](360_list-rows-name-what-they-wait-for.md) | List rows name what they wait for | Accepted | REQ-API-035, REQ-CONV-001 |
 | [361](361_enforce-owner-browser-origin.md) | Enforce the owner browser origin at admission | Accepted | REQ-AUTH-012 |
+| [407](407_pin-exact-model-routes-for-named-coordinators.md) | Exact named model routes refuse substitutions | Accepted; narrow opt-in exception to ADR-362 | REQ-NCO-001, REQ-NCO-005 |
 | [362](362_model-access-plans-separate-catalog-access-and-routing.md) | Model access plans separate catalog, access, and routing | Accepted | REQ-LLM-015, REQ-LLM-016, REQ-LLM-017, REQ-LLM-018, REQ-AG-012 |
 | [364](364_child-access-follows-the-delegating-conversation.md) | Child access follows the delegating conversation | Accepted | REQ-SA-012, REQ-BED-030, REQ-PROJ-WS-001, REQ-GR-007 |
 | [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md) | Prune superseded built-in models and qualify GPT-6.2 Sol for parallel Work | Accepted | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |
@@ -133,6 +136,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [311](311_desktop-annotations-sit-in-the-conversation-margin.md) | Desktop annotations sit in the conversation margin | Accepted; partially supersedes 255, 304 and 305 | REQ-PF-019, REQ-CONV-014, REQ-CONV-023 |
 | [310](310_bash-and-mcp-children-get-an-explicit-environment.md) | Bash and stdio MCP children get an explicit environment, with a named Coordinator credential grant | Proposed | REQ-BASH-019, REQ-MCP-021 |
 | [309](309_ios-feedback-starts-from-durable-transcript-annotations.md) | iOS feedback starts from durable transcript annotations | Accepted | REQ-IOS-010, REQ-IOS-011, REQ-IOS-024–026 |
+| [406](406_ios-tap-only-read-only-document-sheet-and-web-route-handoff.md) | iOS tap-only read-only document sheet and explicit web-route handoff | Accepted; extends ADR-309 | REQ-IOS-010 |
 | [339](339_native-markdown-shows-unreferenced-footnotes.md) | Native Markdown shows footnotes that nothing refers to | Accepted; amends ADR-312 | REQ-IOS-010, REQ-IOS-025 |
 | [341](341_startup-reconcile-compares-pages.md) | The startup reconcile compares pages | Proposed | REQ-RET-003 |
 | [312](312_native-markdown-is-parsed-in-rust.md) | Native conversation Markdown is parsed in Rust | Accepted; amended by 339 | REQ-IOS-010, REQ-IOS-025 |
@@ -306,7 +310,8 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [110](110_console-capture-tracks-document-incarnations.md) | Navigation console capture tracks document incarnations | Accepted | REQ-BT-004, REQ-BCLI-007 |
 | [111](111_console-capture-attaches-isolated-frame-targets.md) | Console capture attaches isolated frame targets | Accepted | REQ-BT-004, REQ-BCLI-007 |
 | [112](112_browser-cli-shares-verified-release-publication.md) | Browser CLI shares verified release publication | Accepted | REQ-DESKTOP-REL-005/009/010/011 |
-| [113](113_coordinator-api-recipes-are-non-exhaustive.md) | Coordinator API recipes are non-exhaustive | Accepted | REQ-GR-007, REQ-AUQ-009; Phoenix API guidance |
+| [113](113_coordinator-api-recipes-are-non-exhaustive.md) | Coordinator API recipes are non-exhaustive | Accepted; partially superseded by ADR-397 | REQ-GR-007, REQ-AUQ-009; Phoenix API guidance |
+| [397](397_coordinator-question-decisions-keep-their-origin.md) | Coordinator question decisions keep their origin | Accepted; partially supersedes ADR-113 | REQ-GR-007, REQ-BW-003 |
 | [114](114_admit-exact-target-ledger-for-prepared-current-schema-activation.md) | Admit the exact target ledger for prepared current-schema activation | Accepted; partially supersedes ADR-105's prepared-source restriction | REQ-COMP-012, REQ-LDD-019–022, REQ-PD-021 |
 | [115](115_protect-exact-114-to-128-published-release-activation.md) | Protect exact 114-to-128 published-release activation with an independently pinned controller | Accepted; partially supersedes ADR-102/105's protected-source restriction | REQ-COMP-012/013, REQ-LDD-004/011/019–024, REQ-PD-010/012/021–022 |
 | [116](116_protect-exact-65-to-128-systemd-published-release-activation.md) | Protect exact 65-to-128 systemd published-release activation | Accepted | REQ-COMP-014, REQ-PD-003/010/012/019, REQ-PD-023–027 |
@@ -638,3 +643,7 @@ Ready owner sign-in can replace an exact expired legacy OAuth predecessor withou
 A direct credential-verified local owner can explicitly replace a bound native MCP login without removing the slot. The exact-save receipt is not account continuity or transferable approval: [399](399_explicit-owner-replacement-of-a-bound-native-mcp-login.md), extending ADR-388 and affecting REQ-MCP-022/023 and REQ-CEXT-010.
 
 An explicitly shared native OAuth slot uses Ember's trusted exact grant pin as the only tool selection: [401](401_share-embers-native-oauth-tool-selection.md), affecting REQ-MCP-024 and REQ-CEXT-010.
+
+An iOS note's passage may run from one text block of an agent message to another, with one selection over the views that draw them: [402](402_ios-notes-span-the-text-blocks-of-a-message.md), extending ADR-309 and affecting REQ-IOS-010 and REQ-IOS-025.
+
+Ordinary Explore and Work sub-agents discover their own cwd's conversation skills without gaining extra authority: [404](404_ordinary-subagents-discover-their-own-skills.md), extending ADR-142 and affecting REQ-SK-007/009 and REQ-SA-002/010.

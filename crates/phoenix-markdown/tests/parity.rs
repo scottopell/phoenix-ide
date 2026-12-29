@@ -2,7 +2,9 @@
 //! states it, against this crate's. `ui/src/markdownParity.test.tsx` checks the
 //! same file against the web parser.
 
-use phoenix_markdown::{allowed_link, parse, Alignment, Block, SpanTarget, Style, Text};
+use phoenix_markdown::{
+    allowed_link, conversation_link, parse, Alignment, Block, SpanTarget, Style, Text,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -209,7 +211,9 @@ fn apply_link_policy(value: &mut Value) {
             if let Some(Value::Array(spans)) = fields.get_mut("spans") {
                 for span in spans.iter_mut() {
                     let refused = span[3].as_str().is_some_and(|url| {
-                        !url.starts_with("note:") && allowed_link(url).is_none()
+                        !url.starts_with("note:")
+                            && allowed_link(url).is_none()
+                            && conversation_link(url).is_none()
                     });
                     if refused {
                         span[3] = Value::Null;

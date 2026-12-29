@@ -150,6 +150,8 @@ pub(crate) fn build_coordinator_system_prompt_with_catalog(
     }
     prompt.push_str("\n\n");
     prompt.push_str(llm_language::mermaid_rendering_hint(language));
+    prompt.push_str("\n\n");
+    prompt.push_str(llm_language::link_formatting_hint(language));
     prompt
 }
 
@@ -165,6 +167,8 @@ pub(crate) fn build_coordinator_research_prompt(
         prompt.push_str("\n\n");
         prompt.push_str(llm_language::response_style_guidance(language));
     }
+    prompt.push_str("\n\n");
+    prompt.push_str(llm_language::link_formatting_hint(language));
     if let Some(persona) = persona {
         prompt.push_str("\n\nWorker instructions:\n");
         prompt.push_str(persona);
@@ -187,6 +191,15 @@ pub(crate) fn explore_bash_prompt_capability(
         }
         _ => phoenix_core::llm_language::ExploreBashPromptCapability::Unavailable,
     }
+}
+
+/// Catalog advertisement requires the native reader in the live request surface.
+#[must_use]
+pub(crate) fn conversation_skill_available(
+    native_skill: bool,
+    callable_tools: &[phoenix_llm::ToolDefinition],
+) -> bool {
+    native_skill && callable_tools.iter().any(|tool| tool.name == "skill")
 }
 
 /// Rendered ordinary metadata only; invocation discovery and bodies remain live.
@@ -240,6 +253,7 @@ impl OrdinarySkillCatalog {
 }
 
 /// Build the complete system prompt for a conversation.
+#[allow(clippy::too_many_arguments)]
 pub fn build_system_prompt(
     working_dir: &Path,
     tasks_dir_name: &str,
@@ -248,18 +262,19 @@ pub fn build_system_prompt(
     language: LlmLanguage,
     persona: Option<&str>,
     explore_bash: impl Into<phoenix_core::llm_language::ExploreBashPromptCapability>,
+    has_skill: bool,
 ) -> String {
-    let builtin_dir = crate::skills::builtin::default_extract_dir();
-    build_system_prompt_with_options(
+    let context = OrdinaryTurnContext::discover(working_dir);
+    build_system_prompt_with_turn_context(
         working_dir,
         tasks_dir_name,
         is_sub_agent,
         mode,
-        None,
-        builtin_dir.as_deref(),
         language,
         persona,
         explore_bash.into(),
+        has_skill,
+        &context,
     )
 }
 
@@ -268,6 +283,7 @@ pub fn build_system_prompt(
 /// filesystem-only behavior; production callers go through
 /// [`build_system_prompt`] which uses the live extract location.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // One match arm per ModeContext variant; splitting hurts readability
+#[cfg(test)]
 pub fn build_system_prompt_with_options(
     working_dir: &Path,
     tasks_dir_name: &str,
@@ -294,6 +310,7 @@ pub fn build_system_prompt_with_options(
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn build_system_prompt_with_catalog(
     working_dir: &Path,
     tasks_dir_name: &str,
@@ -314,6 +331,7 @@ pub fn build_system_prompt_with_catalog(
         language,
         persona,
         explore_bash,
+        true,
         catalog,
         &guidance_files,
     )
@@ -328,6 +346,7 @@ pub(crate) fn build_system_prompt_with_turn_context(
     language: LlmLanguage,
     persona: Option<&str>,
     explore_bash: impl Into<phoenix_core::llm_language::ExploreBashPromptCapability>,
+    has_skill: bool,
     context: &OrdinaryTurnContext,
 ) -> String {
     build_system_prompt_with_snapshot(
@@ -338,6 +357,7 @@ pub(crate) fn build_system_prompt_with_turn_context(
         language,
         persona,
         explore_bash,
+        has_skill,
         &context.catalog,
         &context.guidance_files,
     )
@@ -352,20 +372,24 @@ fn build_system_prompt_with_snapshot(
     language: LlmLanguage,
     persona: Option<&str>,
     explore_bash: impl Into<phoenix_core::llm_language::ExploreBashPromptCapability>,
+    has_skill: bool,
     catalog: &OrdinarySkillCatalog,
     guidance_files: &[GuidanceFile],
 ) -> String {
     let explore_bash = explore_bash.into();
 
-    // REQ-AG-006: a named agent's persona replaces the generic assistant
-    // preamble at the head of the prompt. Everything below (guidance, skills,
-    // mode context, sub-agent suffix) is appended regardless of persona.
+    // REQ-AG-006: a named agent's persona replaces the generic assistant preamble.
     let mut prompt = match persona {
         Some(p) => String::from(p),
+        None if is_sub_agent && matches!(mode, Some(ModeContext::Explore { .. })) => {
+            llm_language::base_explore_child_prompt(language)
+        }
         None => String::from(llm_language::base_prompt(language)),
     };
     prompt.push_str("\n\n");
     prompt.push_str(llm_language::mermaid_rendering_hint(language));
+    prompt.push_str("\n\n");
+    prompt.push_str(llm_language::link_formatting_hint(language));
 
     // Add guidance from discovered files
     if !guidance_files.is_empty() {
@@ -387,7 +411,9 @@ fn build_system_prompt_with_snapshot(
         prompt.push_str("</project_guidance>");
     }
 
-    prompt.push_str(&catalog.0);
+    if has_skill {
+        prompt.push_str(&catalog.0);
+    }
 
     let mode_states_worktree_boundary = matches!(
         mode,
@@ -398,7 +424,7 @@ fn build_system_prompt_with_snapshot(
                 | ModeContext::AttachedWorkChild
         )
     );
-    if !mode_states_worktree_boundary
+    if !(mode_states_worktree_boundary || is_sub_agent && matches!(mode, Some(ModeContext::Direct)))
         && crate::git_ops::repo_root_from_phoenix_worktree(working_dir).is_some()
     {
         let _ = write!(
@@ -421,7 +447,9 @@ fn build_system_prompt_with_snapshot(
             ModeContext::Explore {
                 next_taskmd_id_hint,
             } => {
-                if explore_bash
+                if is_sub_agent {
+                    prompt.push_str(&llm_language::mode_explore_child(language, explore_bash));
+                } else if explore_bash
                     == phoenix_core::llm_language::ExploreBashPromptCapability::Unsandboxed
                 {
                     prompt.push_str(&llm_language::mode_approved_explore_work(
@@ -471,10 +499,24 @@ fn build_system_prompt_with_snapshot(
             }
             ModeContext::AttachedWorkChild => {
                 prompt.push_str(llm_language::mode_attached_work_child(language));
+                let _ = write!(
+                    prompt,
+                    "\n\nYour starting directory is {}. It is not a filesystem boundary. It sets \
+                     where your work starts; follow your parent's assignment and applicable \
+                     project rules.",
+                    working_dir.display()
+                );
             }
             ModeContext::Direct => {
-                prompt.push_str(llm_language::mode_direct(language));
-                if !is_sub_agent {
+                if is_sub_agent {
+                    prompt.push_str(llm_language::mode_direct_child(language));
+                    let _ = write!(
+                        prompt,
+                        "\n\nYour starting directory is {}. It is not a filesystem boundary.",
+                        working_dir.display()
+                    );
+                } else {
+                    prompt.push_str(llm_language::mode_direct(language));
                     prompt.push_str(llm_language::mode_direct_plan_review(language));
                 }
             }
@@ -612,6 +654,7 @@ mod tests {
                 LlmLanguage::PhoenixNative,
                 None,
                 phoenix_core::llm_language::ExploreBashPromptCapability::Unavailable,
+                true,
                 context,
             )
         };
@@ -764,6 +807,17 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_and_research_prompts_include_link_formatting_guidance() {
+        for language in LlmLanguage::ALL {
+            let expected = llm_language::link_formatting_hint(*language);
+            let coordinator = build_coordinator_system_prompt_with_catalog(*language, None);
+            let research = build_coordinator_research_prompt(*language, None);
+            assert!(coordinator.contains(expected), "{language:?}: coordinator");
+            assert!(research.contains(expected), "{language:?}: research");
+        }
+    }
+
+    #[test]
     fn coordinator_prompt_references_skill_only_when_catalog_is_authenticated() {
         let without_skill =
             build_coordinator_system_prompt_with_catalog(LlmLanguage::default(), None);
@@ -877,6 +931,9 @@ mod tests {
 
         assert!(prompt.contains("helpful AI assistant"));
         assert!(prompt.contains(llm_language::mermaid_rendering_hint(
+            crate::llm_language::LlmLanguage::default()
+        )));
+        assert!(prompt.contains(llm_language::link_formatting_hint(
             crate::llm_language::LlmLanguage::default()
         )));
         assert!(!prompt.contains("<project_guidance>"));
@@ -1037,6 +1094,58 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_catalog_requires_live_native_skill_even_when_names_are_retained_or_deferred() {
+        use crate::tools::ToolRegistry;
+        let temp = TempDir::new().unwrap();
+        write_skill(
+            temp.path(),
+            ".agents/skills",
+            "sample",
+            "sample",
+            "Sample skill",
+        );
+        fs::write(temp.path().join("AGENTS.md"), "independent guidance").unwrap();
+        let turn = OrdinaryTurnContext::discover(temp.path());
+        let registry = ToolRegistry::for_subagent_explore_no_sandbox();
+        let mut tools = registry.definitions();
+        tools
+            .iter_mut()
+            .find(|tool| tool.name == "skill")
+            .unwrap()
+            .defer_loading = true;
+        assert!(conversation_skill_available(
+            registry.has_conversation_skill(),
+            &tools
+        ));
+        assert!(!conversation_skill_available(false, &tools));
+        let terminal: Vec<_> = tools
+            .into_iter()
+            .filter(|tool| tool.name == "submit_result")
+            .collect();
+        assert!(!conversation_skill_available(true, &terminal));
+        let render = |has_skill| {
+            build_system_prompt_with_turn_context(
+                temp.path(),
+                "tasks",
+                true,
+                None,
+                LlmLanguage::PhoenixNative,
+                None,
+                ExploreBashCapability::Unavailable,
+                has_skill,
+                &turn,
+            )
+        };
+        let with_skill = render(true);
+        let without = render(false);
+        assert!(with_skill.contains("**sample**"));
+        assert!(!without.contains("<available_skills>"));
+        assert!(!without.contains("Invoke them with the `skill` tool"));
+        assert!(without.contains("independent guidance"));
+        assert_eq!(with_skill, render(true));
+    }
+
+    #[test]
     fn ordinary_catalog_is_metadata_only_and_live_invocation_keeps_name_precedence() {
         let temp = TempDir::new().unwrap();
         let cwd = temp.path().join("project");
@@ -1136,6 +1245,364 @@ mod tests {
         assert!(prompt.contains("**deploy-skill**"));
         assert!(prompt.contains("Deploy the app"));
         assert!(prompt.contains("SKILL.md"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Checks the complete role and language matrix"
+    )]
+    fn ordinary_skill_catalog_matches_parent_and_child_registries() {
+        use crate::tools::{ExploreToolPolicy, ToolRegistry};
+        use phoenix_core::platform::PlatformCapability;
+
+        let temp = TempDir::new().unwrap();
+        write_skill(
+            temp.path(),
+            ".agents/skills",
+            "sample",
+            "sample",
+            "Sample skill",
+        );
+        let guidance = "Repository guidance: invoke `skill` when a skill is relevant.\n";
+        fs::write(temp.path().join("AGENTS.md"), guidance).unwrap();
+        let turn = OrdinaryTurnContext::discover(temp.path());
+        let sandbox = ExploreToolPolicy::from_platform(&PlatformCapability::Nono {
+            platform: "test".into(),
+            details: "test".into(),
+        });
+        let no_sandbox = ExploreToolPolicy::from_platform(&PlatformCapability::None {
+            details: "test".into(),
+        });
+        let cases = [
+            (false, ModeContext::Direct, ToolRegistry::direct(vec![])),
+            (
+                false,
+                ModeContext::Work {
+                    branch_name: "feature".into(),
+                    base_branch: "main".into(),
+                    worktree_path: temp.path().display().to_string(),
+                },
+                ToolRegistry::direct(vec![]),
+            ),
+            (
+                false,
+                ModeContext::Branch {
+                    branch_name: "feature".into(),
+                    base_branch: "main".into(),
+                    worktree_path: temp.path().display().to_string(),
+                },
+                ToolRegistry::direct(vec![]),
+            ),
+            (
+                false,
+                ModeContext::Explore {
+                    next_taskmd_id_hint: None,
+                },
+                ToolRegistry::explore("tasks", vec![], sandbox),
+            ),
+            (
+                false,
+                ModeContext::Explore {
+                    next_taskmd_id_hint: None,
+                },
+                ToolRegistry::explore("tasks", vec![], no_sandbox),
+            ),
+            (true, ModeContext::Direct, ToolRegistry::for_subagent_work()),
+            (
+                true,
+                ModeContext::AttachedWorkChild,
+                ToolRegistry::for_subagent_work(),
+            ),
+            (
+                true,
+                ModeContext::Explore {
+                    next_taskmd_id_hint: None,
+                },
+                ToolRegistry::for_subagent_explore(sandbox),
+            ),
+            (
+                true,
+                ModeContext::Explore {
+                    next_taskmd_id_hint: None,
+                },
+                ToolRegistry::for_subagent_explore(no_sandbox),
+            ),
+        ];
+        for (is_child, mode, registry) in cases {
+            let bash = if matches!(mode, ModeContext::Explore { .. })
+                && registry.definitions().iter().any(|def| def.name == "bash")
+            {
+                ExploreBashCapability::Sandboxed
+            } else {
+                ExploreBashCapability::Unavailable
+            };
+            for &language in LlmLanguage::ALL {
+                let prompt = build_system_prompt_with_turn_context(
+                    temp.path(),
+                    "tasks",
+                    is_child,
+                    Some(&mode),
+                    language,
+                    Some("Worker persona"),
+                    bash,
+                    registry.has_conversation_skill(),
+                    &turn,
+                );
+                let definitions = registry.definitions_for_language(language);
+                let has_skill = definitions.iter().any(|def| def.name == "skill");
+                assert!(has_skill, "{mode:?} {language:?}");
+                assert_eq!(
+                    prompt.contains("<available_skills>"),
+                    has_skill,
+                    "{mode:?} {language:?}"
+                );
+                assert_eq!(
+                    prompt.contains("**sample**"),
+                    has_skill,
+                    "{mode:?} {language:?}"
+                );
+                assert!(!prompt.contains("You do not have the native `skill` tool"));
+                assert_eq!(
+                    prompt.contains("Invoke them with the `skill` tool"),
+                    has_skill,
+                    "{mode:?} {language:?}"
+                );
+                assert!(prompt.contains(guidance));
+                assert!(prompt.contains("Worker persona"));
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Checks both registries across languages and sandbox policies"
+    )]
+    fn explore_role_prompts_match_tool_registries_in_every_language() {
+        use crate::tools::{ExploreToolPolicy, ToolRegistry};
+        use phoenix_core::platform::PlatformCapability;
+
+        let temp = TempDir::new().unwrap();
+        let turn = OrdinaryTurnContext {
+            catalog: OrdinarySkillCatalog(String::new()),
+            guidance_files: Vec::new(),
+        };
+        let mode = ModeContext::Explore {
+            next_taskmd_id_hint: Some("73511".into()),
+        };
+        for platform in [
+            PlatformCapability::Nono {
+                platform: "test".into(),
+                details: "test".into(),
+            },
+            PlatformCapability::None {
+                details: "test".into(),
+            },
+        ] {
+            let policy = ExploreToolPolicy::from_platform(&platform);
+            let sandboxed = policy.bash() == ExploreBashCapability::Sandboxed;
+            for is_child in [false, true] {
+                let registry = if is_child {
+                    ToolRegistry::for_subagent_explore(policy)
+                } else {
+                    ToolRegistry::explore("tasks", vec![], policy)
+                };
+                for &language in LlmLanguage::ALL {
+                    let prompt = build_system_prompt_with_turn_context(
+                        temp.path(),
+                        "tasks",
+                        is_child,
+                        Some(&mode),
+                        language,
+                        None,
+                        policy.bash(),
+                        registry.has_conversation_skill(),
+                        &turn,
+                    );
+                    let definitions = registry.definitions_for_language(language);
+                    let definition = |name: &str| definitions.iter().find(|d| d.name == name);
+                    let label = format!("{language:?} child={is_child} sandboxed={sandboxed}");
+                    for tool in ["read_file", "search"] {
+                        assert!(definition(tool).is_some(), "{label} {tool}");
+                    }
+                    for tool in [
+                        "read_file",
+                        "search",
+                        "patch",
+                        "propose_task",
+                        "submit_result",
+                        "skill",
+                    ] {
+                        if let Some(def) = definition(tool) {
+                            assert!(!def.description.is_empty(), "{label} {tool}");
+                        }
+                    }
+                    assert_eq!(definition("patch").is_some(), !is_child, "{label}");
+                    assert_eq!(definition("propose_task").is_some(), !is_child, "{label}");
+                    assert_eq!(definition("submit_result").is_some(), is_child, "{label}");
+                    assert!(definition("skill").is_some(), "{label}");
+                    assert_eq!(definition("bash").is_some(), sandboxed, "{label}");
+                    if let Some(bash) = definition("bash") {
+                        assert!(
+                            bash.description.contains("OS-enforced nono sandbox"),
+                            "{label}"
+                        );
+                        assert!(
+                            bash.description.contains("network access is blocked"),
+                            "{label}"
+                        );
+                    }
+                    if is_child {
+                        assert!(prompt.contains("parent"), "{label}");
+                        assert!(prompt.contains("submit_result"), "{label}");
+                        assert!(prompt.contains("`bash`"), "{label}");
+                        let read_only = if language == LlmLanguage::Caveman {
+                            "Investigate without changing project files"
+                        } else {
+                            "Investigate without modifying project files"
+                        };
+                        assert!(prompt.contains(read_only), "{label}");
+                        assert!(!prompt.contains("editing files"), "{label}");
+                        assert!(!prompt.contains("propose_task"), "{label}");
+                        assert!(!prompt.contains("patch"), "{label}");
+                        assert!(!prompt.contains("73511"), "{label}");
+                        let unavailable_bash = if language == LlmLanguage::Caveman {
+                            "`bash` unavailable"
+                        } else {
+                            "`bash` is unavailable"
+                        };
+                        assert_eq!(prompt.contains(unavailable_bash), !sandboxed, "{label}");
+                        if sandboxed {
+                            assert!(prompt.contains("sandbox"), "{label}");
+                            assert!(prompt.contains("scratch"), "{label}");
+                        }
+                    } else {
+                        assert!(prompt.contains("propose_task"), "{label}");
+                        assert!(prompt.contains("patch"), "{label}");
+                        assert!(prompt.contains("73511"), "{label}");
+                    }
+                    if language == LlmLanguage::Adhd {
+                        assert!(prompt.contains(llm_language::response_style_guidance(language)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn approved_explore_parent_keeps_unsandboxed_writing_tools() {
+        use crate::tools::ToolRegistry;
+        use phoenix_core::llm_language::ExploreBashPromptCapability;
+
+        let temp = TempDir::new().unwrap();
+        let turn = OrdinaryTurnContext {
+            catalog: OrdinarySkillCatalog(String::new()),
+            guidance_files: Vec::new(),
+        };
+        let registry = ToolRegistry::direct(vec![]).with_propose_task();
+        let mode = ModeContext::Explore {
+            next_taskmd_id_hint: Some("73511".into()),
+        };
+        for &language in LlmLanguage::ALL {
+            let prompt = build_system_prompt_with_turn_context(
+                temp.path(),
+                "tasks",
+                false,
+                Some(&mode),
+                language,
+                None,
+                ExploreBashPromptCapability::Unsandboxed,
+                registry.has_conversation_skill(),
+                &turn,
+            );
+            let definitions = registry.definitions_for_language(language);
+            for tool in ["bash", "patch", "propose_task"] {
+                let definition = definitions.iter().find(|def| def.name == tool).unwrap();
+                assert!(!definition.description.is_empty(), "{language:?} {tool}");
+                if tool == "bash" {
+                    assert!(!definition.description.contains("OS-enforced nono sandbox"));
+                }
+            }
+            assert!(!definitions.iter().any(|def| def.name == "submit_result"));
+            let approved = if language == LlmLanguage::Caveman {
+                "Task approved"
+            } else {
+                "approved WorkScope grants full write authority"
+            };
+            assert!(prompt.contains(approved), "{language:?}");
+            assert!(!prompt.contains("73511"), "{language:?}");
+        }
+    }
+
+    #[test]
+    fn work_child_prompt_uses_resolved_starting_directory() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("project/checkout");
+        let nested = root.join("crates/worker");
+        let direct = temp.path().join("unscoped/other");
+        let direct_worktree = temp.path().join("project/.phoenix/worktrees/existing/src");
+        for cwd in [&root, &nested, &direct, &direct_worktree] {
+            fs::create_dir_all(cwd).unwrap();
+        }
+        for language in [
+            LlmLanguage::PhoenixNative,
+            LlmLanguage::Adhd,
+            LlmLanguage::Caveman,
+        ] {
+            for (cwd, mode) in [
+                (&root, ModeContext::AttachedWorkChild),
+                (&nested, ModeContext::AttachedWorkChild),
+                (&direct, ModeContext::Direct),
+                (&direct_worktree, ModeContext::Direct),
+            ] {
+                let prompt = build_system_prompt_with_options(
+                    cwd,
+                    "tasks",
+                    true,
+                    Some(&mode),
+                    Some(temp.path()),
+                    None,
+                    language,
+                    None,
+                    ExploreBashCapability::Unavailable,
+                );
+                let grounding = format!(
+                    "Your starting directory is {}. It is not a filesystem boundary.",
+                    cwd.display()
+                );
+                assert!(prompt.contains(&grounding), "{mode:?} {language:?}");
+                assert_eq!(prompt.matches("Your starting directory is").count(), 1);
+                assert!(!prompt.contains("MUST stay inside this worktree"));
+                assert!(!prompt.contains("You have full tool access"));
+                if matches!(mode, ModeContext::AttachedWorkChild) {
+                    assert!(prompt.contains(
+                        "It sets where your work starts; follow your parent's assignment and applicable project rules."
+                    ));
+                    assert!(!prompt.contains("worktree root"));
+                } else {
+                    assert!(!prompt.contains("It sets where your work starts"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coordinator_skill_catalog_matches_its_registry() {
+        use crate::tools::ToolRegistry;
+        let catalog = crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(None)
+            .expect("embedded Coordinator catalog");
+        let parent = build_coordinator_system_prompt(
+            LlmLanguage::PhoenixNative,
+            Some(&catalog),
+            &CoordinatorAuthority::default(),
+        );
+        let parent_registry = ToolRegistry::coordinator(Vec::new(), Some(catalog));
+        assert!(parent.contains("Coordinator-only built-in skills"));
+        assert!(parent_registry
+            .definitions()
+            .iter()
+            .any(|def| def.name == "skill"));
     }
 
     #[test]

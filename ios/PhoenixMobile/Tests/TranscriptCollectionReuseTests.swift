@@ -39,7 +39,11 @@ final class TranscriptCollectionReuseTests: XCTestCase {
         spin(0.8)
 
         let selected = try XCTUnwrap(textViews().first { $0.text.hasPrefix("Message 79") }, "the last row is drawn")
-        selected.selectedRange = NSRange(location: 0, length: 7)
+        let selection = try XCTUnwrap(controller.textSelection)
+        let selecting = try XCTUnwrap(
+            selection.begin(at: selected.convert(CGPoint(x: 8, y: 8), to: controller.collectionView)))
+        selecting.select(NSRange(location: 0, length: 7))
+        XCTAssertEqual(selecting.selectedText, "Message")
 
         // Up through the transcript: the last rows' cells are reused for earlier rows.
         let view = controller.collectionView!
@@ -47,9 +51,17 @@ final class TranscriptCollectionReuseTests: XCTestCase {
         for step in 1...12 {
             view.contentOffset.y = max(0, view.contentOffset.y - 600)
             spin(0.15)
-            let leaked = textViews().filter { $0.selectedRange.length > 0 && !$0.text.hasPrefix("Message 79") }
-            XCTAssertTrue(leaked.isEmpty, "step \(step): selected in another row: \(leaked.map { String($0.text.prefix(12)) })")
+            let isDrawn = textViews().contains { $0.text.hasPrefix("Message 79") }
+            XCTAssertTrue(isDrawn || selection.current == nil, "step \(step): selected in another row")
         }
+        // The row selected in is kept while it is, and its cell is reused once it is not.
+        XCTAssertEqual(selection.current?.selectedText, "Message")
+        selection.end()
+        for _ in 1...3 {
+            view.contentOffset.y = max(0, view.contentOffset.y - 600)
+            spin(0.15)
+        }
+        XCTAssertNil(selection.current)
         XCTAssertFalse(textViews().contains { $0.text.hasPrefix("Message 79") }, "the last row's cell was reused")
     }
 }

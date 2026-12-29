@@ -6,6 +6,7 @@ use phoenix_db::{named_coordinators::is_valid_coordinator_name, Database, DbResu
 use phoenix_llm::ModelRegistry;
 use serde::Deserialize;
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
@@ -14,9 +15,54 @@ use std::{
 const FILE: &str = "coordinators.toml";
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_INSTRUCTION_BYTES: usize = 8 * 1024;
+const MAX_MODEL_ID_BYTES: usize = 256;
 
 #[derive(Default)]
-pub(crate) struct NamedCoordinators(BTreeMap<String, Arc<str>>);
+pub(crate) struct NamedCoordinators(BTreeMap<String, EnabledCoordinator>);
+
+struct EnabledCoordinator {
+    instructions: Arc<str>,
+    model_pin: Option<NamedModelPin>,
+}
+
+pub(crate) struct NamedModelPin {
+    model: String,
+    access_plan: phoenix_llm::AccessPlanName,
+}
+
+impl NamedModelPin {
+    fn from_config(route: ModelRoute) -> Result<Self, String> {
+        let invalid = || format!("invalid model route in {FILE}");
+        if route.model.is_empty()
+            || route.model.len() > MAX_MODEL_ID_BYTES
+            || route
+                .model
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            model: route.model,
+            access_plan: phoenix_llm::AccessPlanName::parse(&route.access_plan)
+                .map_err(|_| invalid())?,
+        })
+    }
+
+    pub(crate) fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub(crate) fn access_plan(&self) -> &str {
+        self.access_plan.as_str()
+    }
+
+    fn is_registered(&self, models: &ModelRegistry) -> bool {
+        models
+            .get_execution_service(self.model(), self.access_plan())
+            .is_some()
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +77,14 @@ struct Config {
 struct Entry {
     enabled: bool,
     instructions: Option<String>,
+    model_route: Option<ModelRoute>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelRoute {
+    model: String,
+    access_plan: String,
 }
 
 impl NamedCoordinators {
@@ -74,20 +128,30 @@ impl NamedCoordinators {
         if config.version != 1 {
             return Err(format!("unsupported {FILE} version"));
         }
-        let mut instructions = BTreeMap::new();
+        let mut enabled = BTreeMap::new();
         for (name, entry) in config.coordinators {
             if !is_valid_coordinator_name(&name) || name == "ember" {
                 return Err(format!("invalid or reserved name in {FILE}"));
             }
+            let model_pin = entry
+                .model_route
+                .map(NamedModelPin::from_config)
+                .transpose()?;
             if entry.enabled {
-                let content = entry
+                let instructions = entry
                     .instructions
                     .filter(|text| !text.trim().is_empty() && text.len() <= MAX_INSTRUCTION_BYTES)
                     .ok_or_else(|| format!("invalid instructions in {FILE}"))?;
-                instructions.insert(name, Arc::from(content));
+                enabled.insert(
+                    name,
+                    EnabledCoordinator {
+                        instructions: Arc::from(instructions),
+                        model_pin,
+                    },
+                );
             }
         }
-        Ok(Self(instructions))
+        Ok(Self(enabled))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -95,7 +159,13 @@ impl NamedCoordinators {
     }
 
     pub(crate) fn instructions(&self, name: &str) -> Option<Arc<str>> {
-        self.0.get(name).cloned()
+        self.0
+            .get(name)
+            .map(|entry| Arc::clone(&entry.instructions))
+    }
+
+    pub(crate) fn model_pin(&self, name: &str) -> Option<&NamedModelPin> {
+        self.0.get(name)?.model_pin.as_ref()
     }
 
     pub(crate) async fn bound_products(
@@ -112,22 +182,35 @@ impl NamedCoordinators {
     }
 
     pub(crate) async fn provision(&self, db: &Database, models: &ModelRegistry) -> DbResult<()> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        let model = models.default_model_id();
-        let Some(plan) = models.default_plan_for(&model) else {
-            tracing::warn!(
-                "No default model route; unprovisioned named Coordinators remain unavailable"
-            );
-            return Ok(());
-        };
-        for name in self.0.keys() {
+        let default_route = OnceCell::new();
+        for (name, entry) in &self.0 {
+            let (model, plan) = match &entry.model_pin {
+                Some(pin) if pin.is_registered(models) => (pin.model(), pin.access_plan()),
+                Some(_) => {
+                    tracing::warn!(
+                        "Exact model route unavailable; skipping named Coordinator provisioning"
+                    );
+                    continue;
+                }
+                None => {
+                    let Some((model, plan)) = default_route.get_or_init(|| {
+                        let model = models.default_model_id();
+                        let Some(plan) = models.default_plan_for(&model) else {
+                            tracing::warn!("No default model route; unprovisioned named Coordinators without a model pin remain unavailable");
+                            return None;
+                        };
+                        Some((model, plan))
+                    }) else {
+                        continue;
+                    };
+                    (model.as_str(), plan.as_str())
+                }
+            };
             db.provision_named_coordinator(
                 name,
-                &model,
+                model,
                 crate::llm_language::LlmLanguage::default(),
-                plan.as_str(),
+                plan,
             )
             .await?;
         }
@@ -138,6 +221,141 @@ impl NamedCoordinators {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_pin(model_route: &str) -> Result<NamedCoordinators, String> {
+        NamedCoordinators::parse(&format!(
+            "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = 'Fixture'\nmodel_route = {model_route}"
+        ))
+    }
+
+    #[test]
+    fn model_pin_preserves_the_literal_pair_and_is_visible_through_the_runtime() {
+        let config =
+            parse_pin("{ model = 'Gateway/Code-Model', access_plan = 'exact-plan' }").unwrap();
+        let runtime =
+            crate::coordinator_extensions::ExtensionRuntime::with_named_instructions_for_test(
+                config,
+            );
+        let pin = runtime.named_model_pin("helper").unwrap();
+        assert_eq!(pin.model(), "Gateway/Code-Model");
+        assert_eq!(pin.access_plan(), "exact-plan");
+        assert!(runtime.named_model_pin("Helper").is_none());
+    }
+
+    #[test]
+    fn incomplete_blank_or_oversized_model_routes_invalidate_the_config() {
+        for route in [
+            "{ model = 'private-fixture' }",
+            "{ access_plan = 'private-fixture' }",
+            "{ model = ' ', access_plan = 'private-fixture' }",
+            "{ model = 'private-fixture', access_plan = '' }",
+            "{ model = 'private-fixture', access_plan = 'Uppercase' }",
+            "{ model = 'private fixture', access_plan = 'exact-plan' }",
+            "{ model = 'private-fixture', access_plan = 'exact-plan', fallback = 'default' }",
+        ] {
+            let error = parse_pin(route).err().unwrap();
+            assert!(!error.contains("private-fixture"));
+        }
+        let model = "m".repeat(MAX_MODEL_ID_BYTES);
+        let plan = "p".repeat(64);
+        assert!(parse_pin(&format!("{{ model = '{model}', access_plan = '{plan}' }}")).is_ok());
+        assert!(parse_pin(&format!("{{ model = '{model}m', access_plan = '{plan}' }}")).is_err());
+        assert!(parse_pin(&format!("{{ model = '{model}', access_plan = '{plan}p' }}")).is_err());
+    }
+
+    async fn persisted_route(db: &Database, product: &ProductConversationId) -> (String, String) {
+        let snapshot = db
+            .read_coordinator_product_snapshot_by_id(product, None, 0)
+            .await
+            .unwrap();
+        let id = snapshot.aggregate.latest_transcript_row_id;
+        let model = db.get_conversation(&id).await.unwrap().model.unwrap();
+        let plan = db.get_conversation_access_plan(&id).await.unwrap().unwrap();
+        (model, plan)
+    }
+
+    #[tokio::test]
+    async fn provision_uses_exact_routes_without_fallback_or_rewriting_existing_rows() {
+        let registry = ModelRegistry::for_test_declared(
+            r#"
+            [access.primary]
+            auth = { kind = "env", var = "PRIMARY_KEY" }
+            endpoints = { anthropic = "https://example.test/v1/messages" }
+            include = ["claude-sonnet-5-5", "claude-haiku-5-5"]
+
+            [access.secondary]
+            auth = { kind = "env", var = "SECONDARY_KEY" }
+            endpoints = { anthropic = "https://example.test/v1/messages" }
+            include = ["claude-haiku-5-5"]
+
+            [routing]
+            default = ["primary", "secondary"]
+            "#,
+            &[
+                ("PRIMARY_KEY", "fake-primary"),
+                ("SECONDARY_KEY", "fake-secondary"),
+            ],
+        );
+        let db = Database::open_in_memory().await.unwrap();
+        let existing = db
+            .provision_named_coordinator(
+                "existing",
+                "fixture-model",
+                crate::llm_language::LlmLanguage::default(),
+                "fixture-plan",
+            )
+            .await
+            .unwrap();
+        let config = NamedCoordinators::parse(
+            r#"
+            version = 1
+            [coordinators.alias]
+            enabled = true
+            instructions = "Fixture"
+            model_route = { model = "claude-haiku-4-5", access_plan = "secondary" }
+            [coordinators.existing]
+            enabled = true
+            instructions = "Fixture"
+            model_route = { model = "claude-haiku-5-5", access_plan = "secondary" }
+            [coordinators.pinned]
+            enabled = true
+            instructions = "Fixture"
+            model_route = { model = "claude-haiku-5-5", access_plan = "secondary" }
+            [coordinators.unpinned]
+            enabled = true
+            instructions = "Fixture"
+            "#,
+        )
+        .unwrap();
+        config.provision(&db, &registry).await.unwrap();
+        assert!(db
+            .coordinator_product_id_by_name("alias")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.coordinator_product_id_by_name("existing").await.unwrap(),
+            Some(existing.clone())
+        );
+        assert_eq!(
+            persisted_route(&db, &existing).await,
+            ("fixture-model".into(), "fixture-plan".into())
+        );
+        for (name, model, plan) in [
+            ("pinned", "claude-haiku-5-5", "secondary"),
+            ("unpinned", "claude-sonnet-5-5", "primary"),
+        ] {
+            let product = db
+                .coordinator_product_id_by_name(name)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                persisted_route(&db, &product).await,
+                (model.into(), plan.into())
+            );
+        }
+    }
 
     #[tokio::test]
     async fn missing_default_model_route_does_not_block_startup_or_rebind_names() {
@@ -188,6 +406,7 @@ mod tests {
             instructions = "Only save a synthetic proposal."
             [coordinators.offline]
             enabled = false
+            model_route = { model = "fixture-model", access_plan = "fixture-plan" }
         "#,
         )
         .unwrap();
@@ -197,6 +416,8 @@ mod tests {
         );
         assert!(config.instructions("offline").is_none());
         assert!(config.instructions("Helper").is_none());
+        assert!(config.model_pin("helper").is_none());
+        assert!(config.model_pin("offline").is_none());
         assert!(
             NamedCoordinators::parse("version = 1\n[coordinators.ember]\nenabled = false").is_err()
         );

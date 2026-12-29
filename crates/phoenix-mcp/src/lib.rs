@@ -30,6 +30,7 @@ use oauth::{
     OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
 };
 pub use oauth::{McpOAuthGrantId, OAuthCallbackError, StandardTokenError, TokenHttpClass};
+use phoenix_core::domain::mcp_consent::{ConsentRequestV1, ConsentSource, EffectiveScopeV1};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -530,6 +531,13 @@ pub enum ReadyReauthorizationStatus {
     Unavailable,
 }
 
+/// Passive observation of one ordinary tool, not an admission result.
+pub enum CachedOrdinaryAccess {
+    Selected { saved_grant_matches: bool },
+    SharedReviewRequired,
+    Unavailable,
+}
+
 /// Status of one MCP server (for API responses, REQ-MCP-013, REQ-MCP-018).
 /// A failed server is retained here with its error rather than vanishing, so a
 /// misconfiguration is distinguishable from a server merely awaiting auth.
@@ -544,6 +552,8 @@ pub struct McpServerStatus {
     pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_reauthorize: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh_permissions_predecessor: Option<McpOAuthGrantId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replacement_predecessor: Option<McpOAuthGrantId>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1344,6 +1354,19 @@ impl McpServer {
             }
     }
 
+    fn matches_ordinary_saved_status(&self, grant: McpOAuthGrantId, resource: &str) -> bool {
+        let McpServerConfig::Http {
+            url,
+            auth: HttpAuth::None | HttpAuth::OAuth(_),
+            ..
+        } = &self.config
+        else {
+            return false;
+        };
+        oauth::canonical_resource(url) == resource
+            && (self.installed_grant() == Some(grant) || self.legacy_without_bearer == Some(grant))
+    }
+
     fn installed_grant(&self) -> Option<McpOAuthGrantId> {
         self.oauth_bearer
             .read()
@@ -1523,6 +1546,50 @@ impl McpServer {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ToolResultMode {
+    ProjectedText,
+    StrictText,
+}
+
+const MAX_STRICT_TOOL_TEXT_BYTES: usize = 16 * 1024;
+
+fn strict_tool_text(result: &Value) -> Result<String, McpRequestError> {
+    let invalid = || McpRequestError::Other("Invalid strict MCP tool result".into());
+    let result = result.as_object().ok_or_else(invalid)?;
+    if result.contains_key("structuredContent") {
+        return Err(invalid());
+    }
+    let is_error = match result.get("isError") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(invalid()),
+    };
+    let Some([block]) = result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return Err(invalid());
+    };
+    let text = block
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|_| block.get("type").and_then(Value::as_str) == Some("text"))
+        .ok_or_else(invalid)?;
+    if text.len() > MAX_STRICT_TOOL_TEXT_BYTES {
+        return Err(McpRequestError::Other(
+            "MCP tool text exceeds 16 KiB".into(),
+        ));
+    }
+    if is_error {
+        return Err(McpRequestError::ToolRejected(
+            "MCP tool reported an error".into(),
+        ));
+    }
+    Ok(text.to_owned())
+}
+
 #[derive(Clone)]
 pub(crate) struct CallContext {
     name: String,
@@ -1584,8 +1651,15 @@ impl CallContext {
         arguments: Value,
         cancel: &CancellationToken,
     ) -> Result<String, McpRequestError> {
-        self.call_tool_with_schema(tool_name, arguments, cancel, None, None)
-            .await
+        self.call_tool_with_schema(
+            tool_name,
+            arguments,
+            cancel,
+            None,
+            None,
+            ToolResultMode::ProjectedText,
+        )
+        .await
     }
 
     pub(crate) async fn call_tool_with_schema(
@@ -1595,6 +1669,7 @@ impl CallContext {
         cancel: &CancellationToken,
         expected_schema: Option<&Value>,
         guard: Option<&NativeDispatchGuard>,
+        result_mode: ToolResultMode,
     ) -> Result<String, McpRequestError> {
         if guard.is_none() && self.config.shares_ember_tools() {
             return Err(McpRequestError::NotDispatched(
@@ -1646,6 +1721,10 @@ impl CallContext {
             | TransportError::Rpc { .. }
             | TransportError::Protocol(_)) => McpRequestError::Transport(other),
         })?;
+
+        if matches!(result_mode, ToolResultMode::StrictText) {
+            return strict_tool_text(&resp);
+        }
 
         // MCP tools/call can signal failure via isError at the result level.
         let is_error = resp
@@ -1845,6 +1924,7 @@ fn oauth_resource_url(config: &McpServerConfig) -> Option<&str> {
 type OAuthFlowOwner = (SupervisorHandle, u64);
 
 struct PendingAuthFlow {
+    consent_request: Option<ConsentRequestV1>,
     ready_reauthorization: Option<reauthorize::ReadyReauthorization>,
     www_authenticate: Option<String>,
     owner: Option<OAuthFlowOwner>,
@@ -1868,6 +1948,7 @@ struct PendingAuthFlow {
 /// succeeds, so a failed exchange leaves the URL retryable).
 #[derive(Clone)]
 struct FlowSnapshot {
+    consent_request: Option<ConsentRequestV1>,
     issuer: String,
     config: McpServerConfig,
     pkce_verifier: String,
@@ -1959,6 +2040,7 @@ impl PendingAuthFlow {
 
     fn snapshot(&self) -> FlowSnapshot {
         FlowSnapshot {
+            consent_request: self.consent_request.clone(),
             issuer: self.issuer.clone(),
             config: self.config.clone(),
             pkce_verifier: self.pkce_verifier.clone(),
@@ -2438,6 +2520,8 @@ async fn exchange_desktop_refresh(
         exact_scope_encoding: response.exact_scope_encoding,
         predecessor: record.grant_id,
         token: OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: response.scope_observation,
             access_token: response.access_token,
             refresh_token: response
                 .refresh_token
@@ -2633,6 +2717,8 @@ async fn exchange_refresh(
         exact_scope_encoding: response.exact_scope_encoding,
         predecessor,
         token: OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: response.scope_observation,
             gmail_desktop_binding: None,
             server_name: token.server_name.clone(),
             refresh_target: token
@@ -2956,6 +3042,7 @@ async fn begin_oauth_flow(
 
 struct RetainedOAuthRequest {
     issuer: Option<String>,
+    owner_selected: bool,
     scopes: Vec<String>,
     loopback_registration_id: Option<i64>,
 }
@@ -2981,13 +3068,23 @@ fn matches_retained_oauth_registration(
         })
 }
 
+fn retained_consent_source(request: &RetainedOAuthRequest) -> ConsentSource {
+    if request.owner_selected {
+        ConsentSource::OwnerReviewedFreshRequest
+    } else {
+        ConsentSource::SavedGrant
+    }
+}
+
 fn ordinary_oauth_scopes(
     configured: Option<&OAuthConfig>,
     challenge: &HashMap<String, String>,
     advertised: Vec<String>,
     prior: &[String],
-) -> Vec<String> {
+) -> (Vec<String>, ConsentSource) {
     let mut scopes = configured.map_or_else(Vec::new, |oauth| oauth.scopes.clone());
+    let configured = !scopes.is_empty();
+    let before_challenge = scopes.len();
     extend_unique(
         &mut scopes,
         challenge
@@ -2995,11 +3092,23 @@ fn ordinary_oauth_scopes(
             .into_iter()
             .flat_map(|scope| scope.split_whitespace()),
     );
+    let challenge = scopes.len() > before_challenge;
+    let metadata = scopes.is_empty() && !advertised.is_empty();
     if scopes.is_empty() {
         scopes = advertised;
     }
+    let before_prior = scopes.len();
     extend_unique(&mut scopes, prior.iter().map(String::as_str));
-    scopes
+    let prior = scopes.len() > before_prior;
+    (
+        scopes,
+        ConsentSource::Ordinary {
+            configured,
+            challenge,
+            metadata,
+            prior,
+        },
+    )
 }
 
 async fn ready_resource_metadata_challenge(url: &str) -> Option<HashMap<String, String>> {
@@ -3043,7 +3152,28 @@ async fn discover_oauth_resource_metadata(
     }
 }
 
-#[allow(clippy::too_many_lines)] // Authorization discovery and the matching flow record share one scope.
+fn observe_effective_consent_scope(url: &str, intended: &[String]) -> EffectiveScopeV1 {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return EffectiveScopeV1::Unproven;
+    };
+    let mut scopes = url
+        .query_pairs()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("scope"));
+    match (scopes.next(), scopes.next()) {
+        (None, None) if intended.is_empty() => EffectiveScopeV1::Omitted,
+        (Some((key, value)), None)
+            if key == "scope"
+                && !intended.is_empty()
+                && oauth::exact_scope_evidence(&value)
+                && value.split(' ').eq(intended.iter().map(String::as_str)) =>
+        {
+            EffectiveScopeV1::Explicit(value.into_owned())
+        }
+        _ => EffectiveScopeV1::Unproven,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn prepare_oauth_flow(
     oauth_rt: &OAuthRuntime,
     name: &str,
@@ -3076,8 +3206,7 @@ async fn prepare_oauth_flow(
     let challenge = www_authenticate
         .map(oauth::parse_bearer_challenge)
         .unwrap_or_default();
-
-    let (metadata, registration, scopes) = if desktop {
+    let (metadata, registration, scopes, consent_source) = if desktop {
         let unavailable = || {
             oauth::OAuthRequestError::Permanent("Gmail Desktop client is unavailable; check the protected user configuration and reload".into())
         };
@@ -3103,6 +3232,9 @@ async fn prepare_oauth_flow(
             retained
                 .as_ref()
                 .map_or_else(|| scopes.to_vec(), |request| request.scopes.clone()),
+            retained
+                .as_ref()
+                .map_or(ConsentSource::DesktopConfiguration, retained_consent_source),
         )
     } else {
         let prm =
@@ -3171,7 +3303,7 @@ async fn prepare_oauth_flow(
             .await
             .map_err(oauth::OAuthRequestError::Permanent)?
         };
-        let scopes = retained.as_ref().map_or_else(
+        let (scopes, consent_source) = retained.as_ref().map_or_else(
             || {
                 ordinary_oauth_scopes(
                     configured_oauth,
@@ -3180,9 +3312,9 @@ async fn prepare_oauth_flow(
                     &extra_scopes,
                 )
             },
-            |request| request.scopes.clone(),
+            |request| (request.scopes.clone(), retained_consent_source(request)),
         );
-        (metadata, registration, scopes)
+        (metadata, registration, scopes, consent_source)
     };
 
     let pkce = oauth::generate_pkce();
@@ -3209,6 +3341,10 @@ async fn prepare_oauth_flow(
         auth_url = url.to_string();
     }
     let flow = PendingAuthFlow {
+        consent_request: Some(ConsentRequestV1 {
+            source: consent_source,
+            scope: observe_effective_consent_scope(&auth_url, &scopes),
+        }),
         www_authenticate: www_authenticate.map(str::to_owned),
         owner: None,
         ready_reauthorization: None,
@@ -3983,6 +4119,8 @@ impl McpClientManager {
         self.pending_oauth_urls.write().await.remove(&name);
 
         let record = OAuthTokenWrite {
+            consent_request: flow.consent_request,
+            scope_observation: response.scope_observation,
             gmail_desktop_binding: desktop.as_ref().map(|guard| guard.binding),
             refresh_target: Some(McpOAuthRefreshTarget {
                 issuer: resolved.issuer,
@@ -5577,6 +5715,15 @@ impl McpClientManager {
             } else {
                 None
             };
+            let fresh_permissions_predecessor = if let Some(grant) = repair
+                .as_ref()
+                .filter(|_| direct_owner)
+                .and_then(reauthorize::ReadyReauthorization::fresh_predecessor)
+            {
+                self.fresh_legacy_target(&name, grant).await.map(|_| grant)
+            } else {
+                None
+            };
             statuses.push(McpServerStatus {
                 name: name.clone(),
                 state,
@@ -5590,6 +5737,7 @@ impl McpClientManager {
                 tools: tools.iter().map(|tool| tool.name.clone()).collect(),
                 enabled: !disabled.contains(&name),
                 can_reauthorize: repair.is_some(),
+                fresh_permissions_predecessor,
                 replacement_predecessor: repair
                     .as_ref()
                     .and_then(reauthorize::ReadyReauthorization::replacement_predecessor),
@@ -5613,6 +5761,7 @@ impl McpClientManager {
                 tools: vec![],
                 enabled: !disabled.contains(name),
                 can_reauthorize: false,
+                fresh_permissions_predecessor: None,
                 replacement_predecessor: None,
                 reauthorization_login_expired: false,
                 ready_reauthorization: ReadyReauthorizationStatus::NoPendingAttempt,
@@ -5826,6 +5975,152 @@ impl McpClientManager {
             .get()?
             .get(&binding.server_name)
             .map(Arc::as_ref)
+    }
+
+    /// Passive ordinary tool observation. Never fetches a catalog or starts recovery.
+    ///
+    /// # Panics
+    /// Panics if the internal tool catalog lock is poisoned.
+    pub async fn observe_cached_ordinary_tool(
+        &self,
+        slot: &str,
+        tool: &str,
+        saved: Option<(McpOAuthGrantId, &str)>,
+    ) -> CachedOrdinaryAccess {
+        use CachedOrdinaryAccess::{Selected, SharedReviewRequired, Unavailable};
+        let Ok(binding) = self.bind_connection(slot).await else {
+            return Unavailable;
+        };
+        if binding.config.shares_ember_tools() {
+            let Some(pin) = self.shared_ember_pin(&binding) else {
+                return SharedReviewRequired;
+            };
+            let endpoint_matches = matches!(&binding.config, McpServerConfig::Http { url, .. } if url == &pin.endpoint);
+            if !endpoint_matches
+                || !pin.allows_tool(tool)
+                || saved.is_some_and(|(id, _)| id != pin.grant_id)
+            {
+                return SharedReviewRequired;
+            }
+            return if self
+                .cached_shared_ember_tools(slot)
+                .await
+                .is_some_and(|tools| tools.iter().any(|candidate| candidate.name == tool))
+            {
+                Selected {
+                    saved_grant_matches: saved.is_some_and(|(id, resource)| {
+                        id == pin.grant_id && oauth::canonical_resource(&pin.endpoint) == resource
+                    }),
+                }
+            } else {
+                Unavailable
+            };
+        }
+        if self.pending_oauth_urls.read().await.contains_key(slot) {
+            return Unavailable;
+        }
+        let snapshot = binding.handle.snapshot();
+        let SupervisorState::Ready(server) = &snapshot.state else {
+            return Unavailable;
+        };
+        let catalog = server.tools.read().unwrap();
+        if snapshot.epoch == binding.epoch
+            && server.is_alive()
+            && catalog
+                .current(catalog.listing.as_ref())
+                .is_some_and(|tools| tools.iter().any(|candidate| candidate.name == tool))
+        {
+            Selected {
+                saved_grant_matches: saved.is_some_and(|(id, resource)| {
+                    server.matches_ordinary_saved_status(id, resource)
+                }),
+            }
+        } else {
+            Unavailable
+        }
+    }
+
+    /// Check whether an expired saved grant still belongs to the current native slot.
+    /// No recovery, catalog fetch, or provider call is performed.
+    pub async fn observe_expired_named_binding(
+        &self,
+        slot: &str,
+        pin: &NativeOAuthToolPin,
+    ) -> bool {
+        let Ok(binding) = self.bind_connection(slot).await else {
+            return false;
+        };
+        if !matches!(&binding.config, McpServerConfig::Http {
+            url, auth: HttpAuth::OAuth(_), ..
+        } if url == &pin.endpoint)
+        {
+            return false;
+        }
+        let snapshot = self
+            .native_slot_access()
+            .current_native_snapshot(
+                &self.oauth,
+                slot,
+                &binding.config,
+                binding.handle.incarnation,
+                binding.epoch,
+            )
+            .await;
+        matches!(snapshot.as_ref().map(|snapshot| &snapshot.state),
+            Some(SupervisorState::Ready(server)) if server.matches_replacement_predecessor(pin.grant_id))
+    }
+
+    /// Observe a named tool's exact configured reference and cached serving
+    /// catalog. Unlike bind/dispatch, this cannot start provider recovery.
+    ///
+    /// # Panics
+    /// Panics if the internal bearer lock is poisoned.
+    pub async fn observe_cached_named_tool(
+        &self,
+        slot: &str,
+        tool: &str,
+        pin: &NativeOAuthToolPin,
+    ) -> bool {
+        if !pin.allows_tool(tool) {
+            return false;
+        }
+        let Ok(mut binding) = self.bind_connection(slot).await else {
+            return false;
+        };
+        let McpServerConfig::Http {
+            url,
+            auth: HttpAuth::OAuth(_),
+            ..
+        } = &binding.config
+        else {
+            return false;
+        };
+        if *url != pin.endpoint {
+            return false;
+        }
+        binding.native_grant = Some(NativeGrantPin {
+            id: pin.grant_id,
+            audience: NativeGrantAudience::Named,
+        });
+        let Ok(server) = self.verify_native_binding(&binding).await else {
+            return false;
+        };
+        let usable = server
+            .oauth_bearer
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|bearer| {
+                bearer.grant_id == pin.grant_id
+                    && bearer.is_unexpired()
+                    && !bearer.suspended
+                    && !bearer.rejected
+                    && bearer.can_dispatch()
+            });
+        usable
+            && server
+                .current_native_tools()
+                .is_some_and(|tools| tools.iter().any(|candidate| candidate.name == tool))
     }
 
     async fn shared_ember_binding(
@@ -6148,10 +6443,47 @@ impl McpClientManager {
             expected_schema,
             cancel,
             deadline,
+            ToolResultMode::ProjectedText,
         )
         .await
     }
 
+    /// Dispatch once on the verified binding and accept one text block of at most 16 KiB.
+    /// # Errors
+    /// Rejects connection or schema changes and invalid tool results. Errors omit provider details.
+    pub async fn call_tool_once_bound_strict_text_cancellable(
+        self: &Arc<Self>,
+        binding: &McpConnectionBinding,
+        tool_name: &str,
+        arguments: Value,
+        expected_schema: Value,
+        cancel: CancellationToken,
+    ) -> Result<String, McpOneShotError> {
+        let deadline = binding.config.tool_call_deadline()?;
+        self.dispatch_tool_once_bound(
+            binding,
+            tool_name,
+            arguments,
+            expected_schema,
+            cancel,
+            deadline,
+            ToolResultMode::StrictText,
+        )
+        .await
+        .map_err(|error| match error {
+            McpOneShotError::NotDispatched(_) => {
+                McpOneShotError::NotDispatched("Strict MCP tool call was not dispatched".into())
+            }
+            McpOneShotError::ToolRejected(_) => {
+                McpOneShotError::ToolRejected("Strict MCP tool call was rejected".into())
+            }
+            McpOneShotError::Uncertain(_) => {
+                McpOneShotError::Uncertain("Strict MCP tool call did not return valid text".into())
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_tool_once_bound(
         self: &Arc<Self>,
         binding: &McpConnectionBinding,
@@ -6160,6 +6492,7 @@ impl McpClientManager {
         expected_schema: Value,
         cancel: CancellationToken,
         deadline: phoenix_time::timer::Instant,
+        result_mode: ToolResultMode,
     ) -> Result<String, McpOneShotError> {
         let shared;
         let server_name = binding.server_name.as_str();
@@ -6213,6 +6546,7 @@ impl McpClientManager {
                 Some(expected_schema),
                 dispatch_guard,
                 deadline,
+                result_mode,
             )
             .await
         {
@@ -6436,9 +6770,17 @@ impl McpClientManager {
             result = preflight => result,
         }
         .ok_or_else(|| McpToolCallError::Failed(SHARED_EMBER_UNAVAILABLE.into()))?;
-        self.dispatch_tool_once_bound(&binding, tool, arguments, schema, cancel, deadline)
-            .await
-            .map_err(|e| McpToolCallError::Failed(e.message().into()))
+        self.dispatch_tool_once_bound(
+            &binding,
+            tool,
+            arguments,
+            schema,
+            cancel,
+            deadline,
+            ToolResultMode::ProjectedText,
+        )
+        .await
+        .map_err(|e| McpToolCallError::Failed(e.message().into()))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8904,6 +9246,48 @@ mod tests {
     }
 
     #[test]
+    fn consent_observation_identifies_effective_request_without_reinterpreting_scope() {
+        let endpoint = "https://fixture.example/authorize";
+        assert_eq!(
+            observe_effective_consent_scope(endpoint, &[]),
+            EffectiveScopeV1::Omitted
+        );
+        for ambiguous in [
+            "scope=other",
+            "SCOPE=read",
+            "scope=read&sc%6Fpe=other",
+            "scope=",
+        ] {
+            assert_eq!(
+                observe_effective_consent_scope(
+                    &format!("{endpoint}?{ambiguous}"),
+                    &["read".into()]
+                ),
+                EffectiveScopeV1::Unproven
+            );
+        }
+        let token = "scope-a,scope-b".to_owned();
+        assert_eq!(
+            observe_effective_consent_scope(
+                &format!("{endpoint}?scope=scope-a%2Cscope-b"),
+                std::slice::from_ref(&token)
+            ),
+            EffectiveScopeV1::Explicit(token)
+        );
+        assert_eq!(
+            observe_effective_consent_scope(&format!("{endpoint}?scope=some-default"), &[]),
+            EffectiveScopeV1::Unproven
+        );
+        assert_eq!(
+            observe_effective_consent_scope(
+                &format!("{endpoint}?scope=read+read"),
+                &["read".into(), "read".into()]
+            ),
+            EffectiveScopeV1::Unproven
+        );
+    }
+
+    #[test]
     fn first_sign_in_opt_in_is_native_http_public_client_only() {
         let native = |json: &Value| McpClientManager::classify_native_config_entry("s", json);
         let http = serde_json::json!({
@@ -8947,6 +9331,8 @@ mod tests {
             callback: None,
         };
         let token = OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             gmail_desktop_binding: None,
             server_name: "fixture".into(),
             resource: url.into(),
@@ -9888,6 +10274,7 @@ args = ["\u0000"]
                 &CancellationToken::new(),
                 Some(&original),
                 None,
+                ToolResultMode::ProjectedText,
             )
             .await
             .unwrap_err();
@@ -9900,6 +10287,7 @@ args = ["\u0000"]
                 &CancellationToken::new(),
                 Some(&current),
                 None,
+                ToolResultMode::ProjectedText,
             )
             .await
             .unwrap();
@@ -9912,6 +10300,7 @@ args = ["\u0000"]
                 &CancellationToken::new(),
                 Some(&current),
                 None,
+                ToolResultMode::ProjectedText,
             )
             .await
             .is_err());
@@ -10100,6 +10489,55 @@ args = ["\u0000"]
             Err(McpOneShotError::NotDispatched(_))
         ));
         assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn strict_tool_text_preserves_one_text_block_and_caps_utf8_bytes() {
+        use serde_json::json;
+
+        let result = json!({"content": [{"type": "text", "text": "one\ntwo\n"}]});
+        assert_eq!(strict_tool_text(&result).unwrap(), "one\ntwo\n");
+
+        let text = "é".repeat(MAX_STRICT_TOOL_TEXT_BYTES / 2);
+        let mut result = json!({"content": [{"type": "text", "text": text}], "isError": false});
+        assert_eq!(strict_tool_text(&result).unwrap(), text);
+        result["content"][0]["text"] = json!(format!("{text}x"));
+        assert!(matches!(
+            strict_tool_text(&result),
+            Err(McpRequestError::Other(_))
+        ));
+    }
+
+    #[test]
+    fn strict_tool_text_rejects_non_text_and_malformed_results_without_echoing_content() {
+        use serde_json::json;
+
+        let private = "do not echo this provider data";
+        let text = json!({"type": "text", "text": private});
+        let image = json!({"type": "image", "data": private, "mimeType": "image/png"});
+        for result in [
+            json!(private),
+            json!({"content": private}),
+            json!({"content": []}),
+            json!({"content": [text, text]}),
+            json!({"content": [image]}),
+            json!({"content": [text, image]}),
+            json!({"content": [{"type": "text", "text": 1}]}),
+            json!({"content": [{"type": "text"}]}),
+            json!({"content": [text], "structuredContent": null}),
+            json!({"content": [text], "structuredContent": {"secret": private}}),
+            json!({"content": [text], "isError": private}),
+            json!({"content": [text], "isError": null}),
+            json!({"isError": true}),
+        ] {
+            let error = strict_tool_text(&result).unwrap_err();
+            assert!(matches!(&error, McpRequestError::Other(_)));
+            assert!(!error.into_message("fake").contains(private));
+        }
+        let result = json!({"content": [text], "isError": true});
+        let error = strict_tool_text(&result).unwrap_err();
+        assert!(matches!(&error, McpRequestError::ToolRejected(_)));
+        assert!(!error.into_message("fake").contains(private));
     }
 
     #[tokio::test]
@@ -10302,6 +10740,7 @@ args = ["\u0000"]
         manager.oauth.pending.lock().unwrap().insert(
             "fixture".into(),
             PendingAuthFlow {
+                consent_request: None,
                 ready_reauthorization: None,
                 www_authenticate: None,
                 owner: Some((owner, permit.epoch)),
@@ -10622,6 +11061,14 @@ args = ["\u0000"]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn shared_ember_inspection_tracks_guarded_catalog_after_invalidation() {
+        use phoenix_core::domain::{
+            mcp_consent::IssuedScopeEvidence,
+            mcp_permission_comparison::{
+                compare, Consumer, GrantBinding, RenewalEvidence, Review, ReviewComparison,
+                SavedFacts, ToolReference,
+            },
+        };
+
         const SLOT: &str = "shared-fixture";
         const ENDPOINT: &str = "https://provider.invalid/mcp";
 
@@ -10682,6 +11129,8 @@ args = ["\u0000"]
         let store = manager.oauth.store();
         let grant = store
             .replace_token(&OAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 server_name: SLOT.into(),
                 resource: ENDPOINT.into(),
                 access_token: "synthetic".into(),
@@ -10733,6 +11182,48 @@ args = ["\u0000"]
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].0, SLOT);
         assert_eq!(definitions[0].1.name, "read");
+        let pin_tools = BTreeSet::from(["read".into(), "retired".into()]);
+        let grant_binding = GrantBinding {
+            slot: SLOT,
+            resource: ENDPOINT,
+            grant,
+        };
+        let reference = Some(Review::Ember(ToolReference {
+            binding: grant_binding,
+            tools: &pin_tools,
+        }));
+        let saved = store.token(SLOT).await.unwrap().unwrap();
+        let facts = Some(SavedFacts {
+            binding: grant_binding,
+            scopes: None,
+            scope_evidence: IssuedScopeEvidence::Unproven,
+            expires_at: Some(saved.token.expires_at),
+            renewal_evidence: RenewalEvidence::Unverified,
+        });
+        let compare_shared = |tool| {
+            let comparison = compare(
+                Consumer::OrdinarySharingEmber,
+                reference,
+                facts,
+                tool,
+                oauth::now_unix(),
+            );
+            assert_eq!(
+                comparison.saved_expiry,
+                phoenix_core::domain::mcp_permission_comparison::SavedExpiry::NotExpired
+            );
+            comparison.review
+        };
+        assert_eq!(compare_shared("read"), ReviewComparison::ReferenceMatches);
+        assert_eq!(
+            compare_shared("unselected"),
+            ReviewComparison::ToolNotSelected
+        );
+        // Review still names the tool; the real guarded catalog separately rejects it.
+        assert_eq!(
+            compare_shared("retired"),
+            ReviewComparison::ReferenceMatches
+        );
         assert_inspection(&manager, Some(&["read"])).await;
         for denied in ["unselected", "retired"] {
             assert!(manager
@@ -10803,6 +11294,42 @@ args = ["\u0000"]
     }
 
     #[tokio::test]
+    async fn cached_ordinary_status_does_not_attach_an_unrelated_saved_expiry() {
+        let slot = "fixture";
+        let endpoint = "https://provider.invalid/mcp";
+        let config = McpServerConfig::Http {
+            url: endpoint.into(),
+            auth: HttpAuth::None,
+            headers: HashMap::new(),
+            tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
+        };
+        let (mut server, _, _) = fake_server_with_config(
+            vec![exchange(Ok(serde_json::json!({
+                "tools":[{"name":"read", "inputSchema":{"type":"object"}}],
+            })))],
+            config,
+        );
+        server.name = slot.into();
+        server.list_tools().await.unwrap();
+        let handle = SupervisorHandle::connecting(server.config.clone());
+        assert!(handle.publish(handle.snapshot().epoch, server).await);
+        let manager = McpClientManager::new();
+        manager.servers.write().await.insert(slot.into(), handle);
+        assert!(matches!(
+            manager
+                .observe_cached_ordinary_tool(
+                    slot,
+                    "read",
+                    Some((McpOAuthGrantId::generate(), endpoint))
+                )
+                .await,
+            CachedOrdinaryAccess::Selected {
+                saved_grant_matches: false
+            }
+        ));
+    }
+
+    #[tokio::test]
     async fn ordinary_startup_retry_does_not_request_retained_expired_legacy_scopes() {
         let manager = McpClientManager::new();
         let url = "https://native.example/mcp";
@@ -10816,6 +11343,8 @@ args = ["\u0000"]
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
         };
         let row = OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             server_name: "fixture".into(),
             resource: url.into(),
             access_token: "synthetic".into(),
@@ -11962,6 +12491,8 @@ for line in sys.stdin:
                 .await
                 .unwrap();
             let original = oauth::OAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 gmail_desktop_binding: None,
                 server_name: name.into(),
                 refresh_target: Some(refresh_target),
@@ -12021,6 +12552,8 @@ for line in sys.stdin:
             exact_scope_encoding: true,
             predecessor: grant,
             token: oauth::OAuthTokenWrite {
+                consent_request: None,
+                scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                 access_token: "rotated-access-retained".into(),
                 refresh_token: Some("rotated-refresh-retained".into()),
                 expires_at: phoenix_time::utc_now().timestamp() + 3600,

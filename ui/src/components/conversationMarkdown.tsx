@@ -1,85 +1,172 @@
 import React from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useInRouterContext, useLocation } from 'react-router-dom';
 import { FilePathLink } from '../utils/FilePathLink';
-import { isConversationFilePath, type FilePathCopyContext } from '../utils/linkify';
+import { type FilePathCopyContext } from '../utils/linkify';
+import { classifyConversationLink } from '../utils/conversationLinks';
 import { coordinatorConversationLinkState } from './conversationReturnOrigin';
 import './conversationMarkdown.css';
 
 const INLINE_LINK_CLASS = 'conversation-markdown-link';
+const UNSUPPORTED_LINK_CLASS = 'conversation-markdown-unsupported-link';
 
 export type MarkdownAnchorProps = React.ComponentPropsWithoutRef<'a'> & {
   node?: unknown;
-  onFileClick?: ((filePath: string) => void) | undefined;
+  onFileClick?: ((filePath: string, line?: number, endLine?: number) => void) | undefined;
   filePathCopyContext?: FilePathCopyContext | undefined;
+  baseFilePath?: string | undefined;
+  onHashClick?: ((hash: string) => void) | undefined;
+  'data-unsupported-scheme'?: string | undefined;
 };
 export type MarkdownImageProps = React.ComponentPropsWithoutRef<'img'> & { node?: unknown };
 
-function isPhoenixConversationDestination(path: string): boolean {
-  return /^\/(?:(?:c|product-conversations|chains)\/[^/]+|transcript|global(?:\/[^/]+)?)\/?$/.test(path);
-}
-
-function appLocalDestination(href: string | undefined): string | undefined {
-  if (!href || typeof window === 'undefined') return undefined;
-  if (href.startsWith('//')) return undefined;
-  if (!href.startsWith('/') && !/^[a-z][a-z0-9+.-]*:/i.test(href)) return undefined;
-  try {
-    const destination = new URL(href, window.location.origin);
-    return destination.origin === window.location.origin && isPhoenixConversationDestination(destination.pathname)
-      ? `${destination.pathname.replace(/\/$/, '')}${destination.search}${destination.hash}`
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function ConversationMarkdownAnchor({
-  node,
-  children,
-  href,
-  onFileClick,
-  filePathCopyContext,
-  ...props
-}: MarkdownAnchorProps) {
+function renderClassifiedAnchor(
+  props: MarkdownAnchorProps,
+  location: { pathname: string; search: string; hash: string; state?: unknown } | null,
+) {
+  const {
+    node,
+    children,
+    href,
+    onFileClick,
+    filePathCopyContext,
+    baseFilePath,
+    onHashClick,
+    'data-unsupported-scheme': unsupportedSchemeHint,
+    ...rest
+  } = props;
   void node;
+
+  const classified = classifyConversationLink(href, {
+    currentPathname: location?.pathname,
+    baseFilePath,
+    allowViewerHeading: onHashClick !== undefined,
+    unsupportedSchemeHint,
+  });
+
+  switch (classified.kind) {
+    case 'app_route': {
+      const className = [rest.className, INLINE_LINK_CLASS].filter(Boolean).join(' ');
+      if (classified.fullReload || !location) {
+        return (
+          <a {...rest} className={className} href={classified.to}>
+            {children}
+          </a>
+        );
+      }
+      return (
+        <Link
+          {...rest}
+          to={classified.to}
+          className={className}
+          state={coordinatorConversationLinkState(
+            `${location.pathname}${location.search}${location.hash}`,
+            classified.to,
+          )}
+        >
+          {children}
+        </Link>
+      );
+    }
+
+    case 'same_conversation_message': {
+      const className = [rest.className, INLINE_LINK_CLASS].filter(Boolean).join(' ');
+      if (!location) {
+        return (
+          <a {...rest} className={className} href={classified.hash}>
+            {children}
+          </a>
+        );
+      }
+      return (
+        <Link
+          {...rest}
+          to={`${location.pathname}${location.search}${classified.hash}`}
+          state={location.state}
+          className={className}
+        >
+          {children}
+        </Link>
+      );
+    }
+
+    case 'footnote_anchor':
+      return (
+        <a {...rest} className={[rest.className, INLINE_LINK_CLASS].filter(Boolean).join(' ')} href={classified.hash}>
+          {children}
+        </a>
+      );
+
+    case 'viewer_heading': {
+      const className = [rest.className, INLINE_LINK_CLASS].filter(Boolean).join(' ');
+      return (
+        <a
+          {...rest}
+          className={className}
+          href={classified.hash}
+          onClick={(event) => {
+            rest.onClick?.(event);
+            if (!event.defaultPrevented && onHashClick) {
+              event.preventDefault();
+              onHashClick(classified.hash);
+            }
+          }}
+        >
+          {children}
+        </a>
+      );
+    }
+
+    case 'file_path':
+      return (
+        <FilePathLink
+          filePath={classified.filePath}
+          line={classified.line}
+          endLine={classified.endLine}
+          onFileClick={onFileClick}
+          filePathCopyContext={filePathCopyContext}
+        >
+          {children}
+        </FilePathLink>
+      );
+
+    case 'external':
+      return (
+        <a
+          {...rest}
+          className={[rest.className, INLINE_LINK_CLASS].filter(Boolean).join(' ')}
+          href={classified.href}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {children}
+        </a>
+      );
+
+    case 'unsupported':
+      return (
+        <span
+          className={[rest.className, UNSUPPORTED_LINK_CLASS].filter(Boolean).join(' ')}
+          data-unsupported-link="true"
+          {...(classified.scheme ? { 'data-unsupported-scheme': classified.scheme } : {})}
+          title={classified.reason}
+        >
+          {children}
+        </span>
+      );
+  }
+}
+
+function RouterConversationMarkdownAnchor(props: MarkdownAnchorProps) {
   const location = useLocation();
-  const appDestination = appLocalDestination(href);
-  if (appDestination) {
-    return (
-      <Link
-        {...props}
-        to={appDestination}
-        className={[props.className, INLINE_LINK_CLASS].filter(Boolean).join(' ')}
-        state={coordinatorConversationLinkState(
-          `${location.pathname}${location.search}${location.hash}`,
-          appDestination,
-        )}
-      >
-        {children}
-      </Link>
-    );
+  return renderClassifiedAnchor(props, location);
+}
+
+export function ConversationMarkdownAnchor(props: MarkdownAnchorProps) {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <RouterConversationMarkdownAnchor {...props} />;
   }
-  if (href && isConversationFilePath(href)) {
-    return (
-      <FilePathLink
-        filePath={href}
-        onFileClick={onFileClick}
-        filePathCopyContext={filePathCopyContext}
-      >
-        {children}
-      </FilePathLink>
-    );
-  }
-  return (
-    <a
-      {...props}
-      className={[props.className, INLINE_LINK_CLASS].filter(Boolean).join(' ')}
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-    >
-      {children}
-    </a>
-  );
+  return renderClassifiedAnchor(props, null);
 }
 
 export function ConversationMarkdownImage({ node, src, alt, ...props }: MarkdownImageProps) {

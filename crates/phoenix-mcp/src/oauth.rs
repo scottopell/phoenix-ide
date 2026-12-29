@@ -11,6 +11,9 @@
 
 use async_trait::async_trait;
 use base64::Engine as _;
+use phoenix_core::domain::mcp_consent::{
+    exact_scope_tokens_v1, ConsentRequestV1, LegacyScopeSnapshot, ScopeObservation,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -63,6 +66,8 @@ pub use phoenix_core::mcp_oauth_grant::{
 /// `expires_at` is Unix seconds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthTokenWrite {
+    pub consent_request: Option<ConsentRequestV1>,
+    pub scope_observation: ScopeObservation,
     pub gmail_desktop_binding: Option<GmailDesktopBinding>,
     pub server_name: String,
     pub refresh_target: Option<McpOAuthRefreshTarget>,
@@ -139,6 +144,16 @@ pub trait OAuthStore: Send + Sync {
         self.native_grant_candidate(server_name, resource).await
     }
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
+    /// Raw, bounded legacy scope text; stores without exact evidence fail closed.
+    async fn legacy_scope_snapshot(
+        &self,
+        _name: &str,
+        _resource: &str,
+        _grant: McpOAuthGrantId,
+    ) -> Result<Option<LegacyScopeSnapshot>, String> {
+        Ok(None)
+    }
+
     /// Identify the exact row for owner replacement only, regardless of expiry.
     async fn ready_replacement_grant(
         &self,
@@ -1287,6 +1302,7 @@ pub(crate) fn is_exact_scope_token(scope: &str) -> bool {
 /// to an absolute expiry.
 #[derive(Clone)]
 pub struct TokenResponse {
+    pub(crate) scope_observation: ScopeObservation,
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: i64,
@@ -1588,6 +1604,28 @@ enum TokenResponsePolicy {
     GmailDesktop,
 }
 
+pub(super) fn exact_scope_evidence(scope: &str) -> bool {
+    exact_scope_tokens_v1(scope).is_some()
+}
+
+fn observe_response_scope(body: &[u8], scope: Option<&Value>) -> ScopeObservation {
+    #[derive(serde::Deserialize)]
+    struct UniqueScope {
+        #[serde(rename = "scope")]
+        _scope: Option<serde::de::IgnoredAny>,
+    }
+    match scope {
+        None => ScopeObservation::Omitted,
+        Some(Value::String(scope))
+            if exact_scope_evidence(scope)
+                && serde_json::from_slice::<UniqueScope>(body).is_ok() =>
+        {
+            ScopeObservation::Reported
+        }
+        Some(_) => ScopeObservation::Unproven,
+    }
+}
+
 fn decode_token_grant(
     body: &[u8],
     policy: TokenResponsePolicy,
@@ -1630,6 +1668,7 @@ fn decode_token_grant(
         ),
     };
     Ok(TokenResponse {
+        scope_observation: observe_response_scope(body, doc.get("scope")),
         access_token: access_token.to_string(),
         refresh_token: refresh_token.map(str::to_string),
         expires_at,
@@ -2035,6 +2074,7 @@ fn decode_broker_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str>
     let mut token = match decode_token_grant(body, TokenResponsePolicy::Ordinary) {
         Ok(token) if bearer_fields_valid => token,
         Ok(_) | Err(_) => TokenResponse {
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             access_token: String::new(),
             refresh_token: refresh_token.clone(),
             expires_at: now_unix(),
@@ -2050,6 +2090,9 @@ fn decode_broker_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str>
                 .len()
                 == scopes.len()
         });
+    if !token.exact_scope_encoding || !usable_broker_bearer(&token.access_token) {
+        token.scope_observation = ScopeObservation::Unproven;
+    }
     if !unique_bearer_members {
         token.access_token.clear();
     }
@@ -2064,6 +2107,36 @@ fn decode_broker_token_grant(body: &[u8]) -> Result<TokenResponse, &'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_observation_does_not_change_compatible_token_decoding() {
+        for (raw, expected) in [
+            (r#"{"access_token":"fixture"}"#, ScopeObservation::Omitted),
+            (
+                r#"{"access_token":"fixture","scope":"read,write"}"#,
+                ScopeObservation::Reported,
+            ),
+            (
+                r#"{"access_token":"fixture","scope":null}"#,
+                ScopeObservation::Unproven,
+            ),
+            (
+                r#"{"access_token":"fixture","scope":null,"scope":"read"}"#,
+                ScopeObservation::Unproven,
+            ),
+            (
+                r#"{"access_token":"fixture","scope":"read read"}"#,
+                ScopeObservation::Unproven,
+            ),
+            (
+                r#"{"access_token":"fixture","scope":"read  write"}"#,
+                ScopeObservation::Unproven,
+            ),
+        ] {
+            let token = decode_token_grant(raw.as_bytes(), TokenResponsePolicy::Ordinary).unwrap();
+            assert_eq!(token.scope_observation, expected);
+        }
+    }
 
     #[test]
     fn broker_token_scope_evidence_is_unambiguous() {

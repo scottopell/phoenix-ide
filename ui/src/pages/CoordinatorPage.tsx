@@ -5,6 +5,7 @@ import { AutomaticContinuationControl } from '../components/AutomaticContinuatio
 import { CoordinatorLanguageControl } from '../components/CoordinatorLanguageControl';
 import { CoordinatorQuestionDock } from '../components/CoordinatorQuestionDock';
 import { EmberRecapPanel } from '../components/EmberRecapPanel';
+import { coordinatorConversationLinkState } from '../components/conversationReturnOrigin';
 import { COORDINATOR_QUICK_ACTION } from './coordinatorBriefing';
 import './CoordinatorPage.css';
 import { useConversationViewJourney } from '../hooks/useConversationViewJourney';
@@ -28,6 +29,7 @@ type ActivityCount = number | null;
 const WATCH_POLL_INTERVAL_MS = 12_000;
 
 function GlobalActiveWatches({ onCount }: { onCount: (count: ActivityCount) => void }) {
+  const location = useLocation();
   const [watches, setWatches] = useState<ActiveCoordinatorWatch[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -75,20 +77,25 @@ function GlobalActiveWatches({ onCount }: { onCount: (count: ActivityCount) => v
     <section className="global-active-watches" aria-label="Active watches">
       <strong>Watching</strong>
       {error && <span className="coordinator-error" role="status">{error}</span>}
-      {watches.map((watch) => (
+      {watches.map((watch) => {
+        const originPath = `${location.pathname}${location.search}${location.hash}`;
+        const convTo = `/c/${encodeURIComponent(watch.product_conversation_id)}`;
+        const transcriptTo = `/c/${encodeURIComponent(watch.transcript_slug || watch.transcript_id)}`;
+        return (
         <div className="global-active-watch" key={watch.product_conversation_id}>
           <div>
-            <Link to={`/c/${watch.product_conversation_id}`}>{watch.display_name}</Link>
+            <Link to={convTo} state={coordinatorConversationLinkState(originPath, convTo)}>{watch.display_name}</Link>
             <span>{humanizeState(watch.state)}</span>
           </div>
-          <Link to={`/c/${encodeURIComponent(watch.transcript_slug || watch.transcript_id)}`}>current transcript</Link>
+          <Link to={transcriptTo} state={coordinatorConversationLinkState(originPath, transcriptTo)}>current transcript</Link>
           <details className="global-activity-metadata">
             <summary>Details</summary>
             {watch.project_path && <code>{watch.project_path}</code>}
             <code title="ProductConversation ID">{watch.product_conversation_id}</code>
           </details>
         </div>
-      ))}
+        );
+      })}
     </section>
   );
 }

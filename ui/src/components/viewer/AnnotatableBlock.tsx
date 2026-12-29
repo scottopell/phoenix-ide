@@ -91,4 +91,6 @@ export interface ViewerBodyProps {
   registerLineRef: (lineNumber: number, el: HTMLElement | null) => void;
   findQuery?: string | undefined;
   activeFindOccurrence?: number | null | undefined;
+  rootDir?: string | undefined;
+  baseFilePath?: string | undefined;
 }

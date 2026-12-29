@@ -18,6 +18,36 @@ struct FixtureNotesScreen: View {
     /// A short table whose cells are several words, for selecting within a cell.
     static let wordsTableFlag = "-fixture-notes-table-words"
 
+    /// A reply with a heading, a paragraph and a list, with a note from the heading to the
+    /// list's second item, and one on a passage within the first note's.
+    static let acrossFlag = "-fixture-notes-across"
+
+    /// A reply of every kind of block, longer than the screen, for selecting across them.
+    static let selectFlag = "-fixture-notes-select"
+
+    static let everyBlock = """
+        ## Rollout
+
+        Ship the release on Friday at noon, as [the plan](https://example.com/plan) says.
+
+        - Drain the old hosts first
+        - Watch the error rate for an hour
+
+        > Nobody deploys while the alarm is on.
+
+        ```
+        ./dev.py prod deploy --host east --wait-for-green --then-host west --and-notify everyone
+        ```
+
+        | Host | Region | State | Owner | Last checked |
+        | --- | --- | --- | --- | --- |
+        | alpha | the east region | ready after migration | the platform team | this morning |
+        | beta | the west region | waiting for staging | the storage team | yesterday |
+
+
+        """ + (1...12).map { "Step \($0) waits for the one before it to finish, and is reported when it does." }
+        .joined(separator: "\n\n")
+
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
 
@@ -68,6 +98,14 @@ struct FixtureNotesScreen: View {
                 (["Ship the release on Friday at noon.", "", "| Host | State |", "|---|---|"] + rows)
                     .joined(separator: "\n"))])])
         }
+        let across = ProcessInfo.processInfo.arguments.contains(Self.acrossFlag)
+        if across {
+            messages[1].content = .array([.object(["type": .string("text"), "text": .string(
+                "## Rollout\n\nShip the release on Friday at noon, after the migration has run on staging.\n\n- Drain the old hosts first\n- Watch the error rate for an hour\n- Remove the old build")])])
+        }
+        if ProcessInfo.processInfo.arguments.contains(Self.selectFlag) {
+            messages[1].content = .array([.object(["type": .string("text"), "text": .string(Self.everyBlock)])])
+        }
         session.receive(.initSnapshot(.init(
             conversation: conversation, messages: messages, agentWorking: false,
             presentationMode: "idle", lastSequenceId: 2,
@@ -111,6 +149,20 @@ struct FixtureNotesScreen: View {
                 utf16_start: 0, utf16_end: (cell.string as NSString).length, quotation: cell.string))
             session.draft.editUnfinishedNote("Is this host in the first wave?")
             session.draft.addUnfinishedNote()
+        }
+        if across {
+            let text = MarkdownMessageText(MarkdownMessage.contents(AgentMessageView.texts(messages[1].content)))
+            for (start, end, note) in [
+                (MarkdownPoint(block: 0, offset: 0), MarkdownPoint(block: 3, offset: 20), "Do these on Thursday."),
+                (MarkdownPoint(block: 1, offset: 20), MarkdownPoint(block: 1, offset: 26), "A holiday here."),
+            ] {
+                session.draft.startNote(at: DraftTextAnchor(
+                    message_id: "fixture-notes-agent", sequence_id: 2, block_index: start.block,
+                    utf16_start: start.offset, end_block_index: end.block, utf16_end: end.offset,
+                    quotation: text.quotation(from: start, to: end) ?? ""))
+                session.draft.editUnfinishedNote(note)
+                session.draft.addUnfinishedNote()
+            }
         }
         if arguments.contains(Self.missingFlag) {
             session.draft.startNote(at: DraftTextAnchor(

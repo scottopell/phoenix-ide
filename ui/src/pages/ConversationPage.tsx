@@ -1,7 +1,8 @@
 import { conversationGroundingContext } from '../components/FileExplorer/groundingContext';
+import { resolveFilePathAgainstRoot } from '../utils/filePathTarget';
 import { defaultAccessPlan, hasPlanChoice, resolvePlanRoute } from '../accessPlans';
-import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useReducer, type MouseEvent as ReactMouseEvent } from 'react';
-import { useParams, useNavigate, useLocation } from 'react-router-dom';
+import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useReducer } from 'react';
+import { Link, useParams, useNavigate, useLocation } from 'react-router-dom';
 import { api, canChangeModelInState, isTerminalConversationState, ExpansionError, type Conversation, type ConversationRouteResponse, type ContinueHandoffSource, type FileAttachment, type ImageData } from '../api';
 import { refreshModels } from '../modelsPoller';
 import {
@@ -171,7 +172,7 @@ export interface EmbeddedConversationProjection {
   serverArchived: boolean;
   onRetryPending: (localId: string) => void;
   onCancelSteering: (localId: string) => void;
-  onOpenFile: (filePath: string, modifiedLines: Set<number>, firstModifiedLine: number) => void;
+  onOpenFile: (filePath: string, modifiedLines: Set<number>, firstModifiedLine: number, focusEndLine?: number) => void;
   appendReviewNotesToComposer?: ((formattedNotes: string) => void) | undefined;
   annotationDraft: AnnotationDraft;
   canAnnotate: boolean;
@@ -1230,10 +1231,16 @@ function ConversationPageContent({
   // Fetch system prompt once when conversationId is known
   useEffect(() => {
     if (!conversationId) return;
+    let active = true;
     api
       .getSystemPrompt(conversationId)
-      .then((sp) => dispatch({ type: 'set_system_prompt', systemPrompt: sp, expectedConversationId: conversationId }))
-      .catch((err) => console.warn('Failed to load system prompt:', err));
+      .then((sp) => {
+        if (active) dispatch({ type: 'set_system_prompt', systemPrompt: sp, expectedConversationId: conversationId });
+      })
+      .catch((err) => {
+        if (active) console.warn('Failed to load system prompt:', err);
+      });
+    return () => { active = false; };
   }, [conversationId, dispatch]);
 
   // availableModels is populated by the shared useModels() poller above.
@@ -1792,7 +1799,7 @@ function ConversationPageContent({
   const handleOpenFileFromPatch = useCallback(
     (filePath: string, modifiedLines: Set<number>, firstModifiedLine: number, focusEndLine?: number) => {
       const rootDir = conversation?.worktree_path ?? conversation?.cwd ?? '/';
-      const fullPath = filePath.startsWith('/') ? filePath : `${rootDir}/${filePath}`;
+      const fullPath = resolveFilePathAgainstRoot(filePath, rootDir);
       if (focusEndLine !== undefined && firstModifiedLine > 0) {
         fileExplorer.openFile(fullPath, rootDir, {
           kind: 'range',
@@ -1801,30 +1808,17 @@ function ConversationPageContent({
         });
         return;
       }
+      if (modifiedLines.size === 0 && firstModifiedLine > 0) {
+        fileExplorer.openFile(fullPath, rootDir, {
+          kind: 'line',
+          lineNumber: firstModifiedLine,
+        });
+        return;
+      }
       fileExplorer.openFile(fullPath, rootDir, { kind: 'patch', patchContext: { modifiedLines, firstModifiedLine } });
     },
     [conversation?.worktree_path, conversation?.cwd, fileExplorer]
   );
-
-  // REQ-SEED-003: click handler for the seed-parent breadcrumb link.
-  // Defined here (before any conditional early returns) so the hook order is
-  // stable across the !conversation / error branches below.
-  const seedParentSlugForCallback = conversation?.seed_parent_slug;
-  const handleSeedParentClick = useCallback((e: ReactMouseEvent) => {
-    if (!seedParentSlugForCallback) return;
-    e.preventDefault();
-    navigate(`/c/${seedParentSlugForCallback}`);
-  }, [seedParentSlugForCallback, navigate]);
-
-  // Sub-agent parent breadcrumb: mirrors the seed-parent link so a sub-agent
-  // opened as a full page (deep link, or the panel's "open as full page"
-  // escape hatch) still has a way back to the conversation that spawned it.
-  const parentConvSlugForCallback = conversation?.parent_conversation_slug;
-  const handleParentConvClick = useCallback((e: ReactMouseEvent) => {
-    if (!parentConvSlugForCallback) return;
-    e.preventDefault();
-    navigate(`/c/${parentConvSlugForCallback}`);
-  }, [parentConvSlugForCallback, navigate]);
 
   const convStateForChildren = atom.phase;
   const ordinaryComposerEligible = !isArchived
@@ -2135,6 +2129,7 @@ function ConversationPageContent({
     messageViewerOpen,
     messageSlot,
     viewableMessages,
+    rootDir: fileRootPath ?? undefined,
     writableComposerMounted,
     onCloseFileViewer: handleCloseFileViewer,
     onCloseDiff: handleCloseDiff,
@@ -2154,15 +2149,12 @@ function ConversationPageContent({
   // when this conversation was spawned from another via a seed action.
   // If `seed_parent_slug` is present we link to it; if not (parent deleted),
   // we render unlinked text.
-  // NB: `seedParentSlug` and `handleSeedParentClick` are defined up near the
-  //     other `useCallback`s (before any conditional early returns) to keep
-  //     hooks in a stable order.
   const seedBreadcrumb = conversation.seed_parent_id ? (
     <div className="conversation-seed-breadcrumb">
       {conversation.seed_parent_slug ? (
-        <a href={`/c/${conversation.seed_parent_slug}`} onClick={handleSeedParentClick}>
+        <Link to={`/c/${encodeURIComponent(conversation.seed_parent_slug)}`}>
           {'\u2190'} from: {conversation.seed_label ?? conversation.seed_parent_slug}
-        </a>
+        </Link>
       ) : (
         <span>
           {'\u2190'} from: {conversation.seed_label ?? '(parent deleted)'}
@@ -2174,9 +2166,9 @@ function ConversationPageContent({
   const parentConvBreadcrumb = conversation.parent_conversation_id ? (
     <div className="conversation-seed-breadcrumb">
       {conversation.parent_conversation_slug ? (
-        <a href={`/c/${conversation.parent_conversation_slug}`} onClick={handleParentConvClick}>
+        <Link to={`/c/${encodeURIComponent(conversation.parent_conversation_slug)}`}>
           {'\u2190'} sub-agent of: {conversation.parent_conversation_slug}
-        </a>
+        </Link>
       ) : (
         <span>
           {'\u2190'} sub-agent of: (parent deleted)

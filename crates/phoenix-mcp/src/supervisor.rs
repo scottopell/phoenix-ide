@@ -1,6 +1,6 @@
 use crate::{
     CallContext, McpOneShotError, McpRequestError, McpServer, McpServerConfig, McpToolDef,
-    NativeDispatchGuard, OAuthBearer, OAuthRecoveryKind, TransportError,
+    NativeDispatchGuard, OAuthBearer, OAuthRecoveryKind, ToolResultMode, TransportError,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -338,6 +338,7 @@ impl SupervisorHandle {
             expected_schema,
             None,
             deadline,
+            ToolResultMode::ProjectedText,
         )
         .await
         .map_err(|failure| failure.error)
@@ -354,6 +355,7 @@ impl SupervisorHandle {
         expected_schema: Option<Value>,
         dispatch_guard: Option<NativeDispatchGuard>,
         deadline: phoenix_time::timer::Instant,
+        result_mode: ToolResultMode,
     ) -> Result<CallOutcome, CallFailure> {
         let (reply, mut receive) = oneshot::channel();
         let call_cancel = cancel.child_token();
@@ -364,6 +366,7 @@ impl SupervisorHandle {
             tool,
             arguments,
             dispatch_guard,
+            result_mode,
             cancel: call_cancel.clone(),
             reply,
         };
@@ -815,6 +818,7 @@ enum RecoveryKind {
 
 struct QueuedCall {
     expected_schema: Option<Value>,
+    result_mode: ToolResultMode,
     epoch: u64,
     context: CallContext,
     call_id: u64,
@@ -891,6 +895,7 @@ enum Command {
         tool: String,
         arguments: Value,
         dispatch_guard: Option<NativeDispatchGuard>,
+        result_mode: ToolResultMode,
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<CallOutcome, McpOneShotError>>,
     },
@@ -1302,6 +1307,7 @@ impl Actor {
                 tool,
                 arguments,
                 dispatch_guard,
+                result_mode,
                 cancel,
                 reply,
             } => {
@@ -1367,6 +1373,7 @@ impl Actor {
                                 &cancel,
                                 expected_schema.as_ref(),
                                 dispatch_guard.as_ref(),
+                                result_mode,
                             )
                             .await;
                         if dispatch_guard.is_some()
@@ -1405,6 +1412,7 @@ impl Actor {
                     });
                     self.stdio_queue.push_back(QueuedCall {
                         expected_schema,
+                        result_mode,
                         epoch,
                         context,
                         call_id,
@@ -1907,6 +1915,7 @@ impl Actor {
                         &call.cancel,
                         call.expected_schema.as_ref(),
                         None,
+                        call.result_mode,
                     )
                     .await;
                 if let Err(error) = mailbox
@@ -2383,6 +2392,7 @@ mod epoch_tests {
                 None,
                 Some(guard),
                 handle.snapshot().config.tool_call_deadline().unwrap(),
+                ToolResultMode::ProjectedText,
             )
             .await;
         let Err(failure) = failure else {
@@ -2430,6 +2440,7 @@ mod epoch_tests {
                 tool: "report".into(),
                 arguments: serde_json::json!({}),
                 dispatch_guard: None,
+                result_mode: ToolResultMode::ProjectedText,
                 cancel: CancellationToken::new(),
                 reply,
             })

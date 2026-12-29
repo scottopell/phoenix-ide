@@ -10,7 +10,8 @@ final class TranscriptRowStateRatchetTests: XCTestCase {
     /// not rows. Every other view file is taken to draw rows, so a new one is counted.
     static let screenFiles: Set<String> = [
         "AnnotationSheet.swift", "ComposerView.swift", "ConversationListState.swift",
-        "ConversationListView.swift", "ConversationView.swift", "NewConversationView.swift",
+        "ConversationListView.swift", "ConversationView.swift", "DocumentSheetView.swift",
+        "NewConversationView.swift",
         "NoteDock.swift", "QuestionCard.swift", "RootView.swift", "SettingsView.swift",
         "SetupView.swift", "StateDetail.swift", "StateViews.swift", "ThirdPartyNoticesView.swift",
         "Transcript/TranscriptRowState.swift", "Transcript/TranscriptScroll.swift",

@@ -19,11 +19,20 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { ConfirmDialog } from './ConfirmDialog';
 import { useRegisterFocusScope } from '../hooks/useFocusScope';
 import { formatShortcut } from '../utils';
 import type { QuestionPanelActions } from './questionPanelActions';
+import {
+  CONVERSATION_MARKDOWN_COMPONENTS,
+  CONVERSATION_MARKDOWN_URL_TRANSFORM,
+  remarkConversationTranscriptLinks,
+} from './conversationMarkdownImages';
+import { useScopedFootnoteProps } from '../utils/footnoteScope';
 import './QuestionPanel.css';
+
+const QUESTION_REMARK_PLUGINS = [remarkGfm, remarkConversationTranscriptLinks];
 
 export interface QuestionPanelProps {
   questions: UserQuestion[];
@@ -750,6 +759,7 @@ function QuestionItem({
 }: QuestionItemProps) {
   const isPreviewMode = hasPreviewOptions(q);
   const isMulti = q.multiSelect;
+  const scopedFootnotes = useScopedFootnoteProps();
 
   // Determine which preview to show: focused option's preview takes priority
   const activePreview = (() => {
@@ -933,7 +943,15 @@ function QuestionItem({
     <div className="question-item" aria-readonly={readOnly}>
       <span className="question-header">{q.header}</span>
       <div className="question-text">
-        <ReactMarkdown>{q.question}</ReactMarkdown>
+        <ReactMarkdown
+          remarkPlugins={QUESTION_REMARK_PLUGINS}
+          remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
+          rehypePlugins={scopedFootnotes.rehypePlugins}
+          components={CONVERSATION_MARKDOWN_COMPONENTS}
+          urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+        >
+          {q.question}
+        </ReactMarkdown>
       </div>
 
       {isPreviewMode ? (

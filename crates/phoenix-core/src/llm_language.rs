@@ -212,6 +212,25 @@ pub fn base_prompt(lang: LlmLanguage) -> &'static str {
 }
 
 #[must_use]
+pub fn base_explore_child_prompt(lang: LlmLanguage) -> String {
+    let mut prompt = match lang {
+        LlmLanguage::PhoenixNative | LlmLanguage::Adhd => {
+            "You are a helpful AI assistant. Use the available tools to investigate the task. \
+             Be concise; briefly explain tool use."
+        }
+        LlmLanguage::Caveman => {
+            "You smart caveman. Use available tools to investigate. Talk short."
+        }
+    }
+    .to_string();
+    if lang == LlmLanguage::Adhd {
+        prompt.push_str("\n\n");
+        prompt.push_str(response_style_guidance(lang));
+    }
+    prompt
+}
+
+#[must_use]
 #[allow(clippy::too_many_lines)] // Prompt literals are source-wrapped for 100-column review.
 pub fn coordinator_prompt(lang: LlmLanguage) -> &'static str {
     match lang {
@@ -438,6 +457,31 @@ pub fn mermaid_rendering_hint(lang: LlmLanguage) -> &'static str {
     }
 }
 
+/// Appended to every system prompt: tells the agent which Markdown link shapes
+/// Phoenix navigates across Web, macOS Desktop, and iOS, and forbids `file://`
+/// and custom schemes that Phoenix rejects as non-navigable.
+#[must_use]
+pub fn link_formatting_hint(lang: LlmLanguage) -> &'static str {
+    match lang {
+        LlmLanguage::PhoenixNative | LlmLanguage::Adhd => {
+            "When emitting links in Phoenix messages: cite conversations with `@conv:<uuid>` (or \
+                `/c/<slug>`) and exact turns with `@transcript:<id>#message-<message_id>`; link \
+                workspace or Coordinator-home files with plain relative or server paths (e.g. \
+                `[design](evidence/example/design.md)`, `./notes.md`, or `src/main.rs:42`), which \
+                open in Phoenix's authorized in-app viewer across Web, macOS Desktop, and iOS; use \
+                `https://` for external and peer URLs. Never emit `file://` URLs or custom schemes \
+                (`phoenix://`, `vscode://`, `javascript:`) — Phoenix rejects them as non-navigable."
+        }
+        LlmLanguage::Caveman => {
+            "Phoenix links: cite chats with `@conv:<uuid>` or `/c/<slug>`, exact turn with \
+                `@transcript:<id>#message-<message_id>`. Link repo or home files with plain path \
+                like `[design](evidence/example/design.md)`, `./notes.md`, or `src/main.rs:42` \
+                (opens in Phoenix viewer on Web, Desktop, and iOS). Use `https://` for external \
+                links. Never write `file://` or custom schemes — Phoenix blocks them."
+        }
+    }
+}
+
 #[must_use]
 pub fn sub_agent_suffix(lang: LlmLanguage) -> &'static str {
     match lang {
@@ -524,6 +568,54 @@ pub fn mode_explore(
                 `{tasks_dir_name}/` (file like `12345-p2-ready--slug.md`), then call propose_task \
                 with that file. Big caveman say yes? You get write power in same cave. \
                 {bash_guidance} patch only in `{tasks_dir_name}/`."
+        ),
+    }
+}
+
+#[must_use]
+pub fn mode_explore_child(
+    lang: LlmLanguage,
+    bash: impl Into<ExploreBashPromptCapability>,
+) -> String {
+    let bash_guidance = match (lang, bash.into()) {
+        (
+            LlmLanguage::PhoenixNative | LlmLanguage::Adhd,
+            ExploreBashPromptCapability::Sandboxed,
+        ) => {
+            "`bash` is available for investigation under an OS sandbox. Repository, Git metadata, \
+             and task files are read-only; network access is blocked. Only Phoenix-owned scratch \
+             and platform temp are writable."
+        }
+        (
+            LlmLanguage::PhoenixNative | LlmLanguage::Adhd,
+            ExploreBashPromptCapability::Unavailable,
+        ) => {
+            "`bash` is unavailable because this host cannot enforce the Explore sandbox; use other \
+             read-only tools."
+        }
+        (
+            LlmLanguage::PhoenixNative | LlmLanguage::Adhd,
+            ExploreBashPromptCapability::Unsandboxed,
+        ) => "Follow your read-only assignment.",
+        (LlmLanguage::Caveman, ExploreBashPromptCapability::Sandboxed) => {
+            "`bash` runs in OS sandbox. No repository, Git metadata, or task writes; no network. \
+             Only Phoenix scratch and platform temp writable."
+        }
+        (LlmLanguage::Caveman, ExploreBashPromptCapability::Unavailable) => {
+            "`bash` unavailable: host cannot enforce Explore sandbox. Use other read-only tools."
+        }
+        (LlmLanguage::Caveman, ExploreBashPromptCapability::Unsandboxed) => {
+            "Follow read-only task."
+        }
+    };
+    match lang {
+        LlmLanguage::PhoenixNative | LlmLanguage::Adhd => format!(
+            "\n\nYou are an Explore sub-agent. Investigate without modifying project files; \
+             return your findings to your parent. {bash_guidance}"
+        ),
+        LlmLanguage::Caveman => format!(
+            "\n\nYou Explore helper. Investigate without changing project files; return findings \
+             to parent. {bash_guidance}"
         ),
     }
 }
@@ -665,6 +757,16 @@ pub fn mode_direct(lang: LlmLanguage) -> &'static str {
                 branch isolation. Changes happen on the current branch."
         }
         LlmLanguage::Caveman => "\n\nAll tool yours. Work here. Change land on current branch.",
+    }
+}
+
+#[must_use]
+pub fn mode_direct_child(lang: LlmLanguage) -> &'static str {
+    match lang {
+        LlmLanguage::PhoenixNative | LlmLanguage::Adhd => {
+            "\n\nYou are working directly with no branch isolation. Changes happen on the current branch."
+        }
+        LlmLanguage::Caveman => "\n\nWork here. Change land on current branch.",
     }
 }
 
@@ -1142,6 +1244,18 @@ mod tests {
         assert!(!caveman.to_lowercase().contains("push"));
         assert!(caveman.contains("thread_id"));
         assert!(caveman.contains("resolveReviewThread"));
+    }
+
+    #[test]
+    fn link_formatting_hint_covers_supported_forms_and_forbids_file_urls() {
+        for lang in LlmLanguage::ALL {
+            let hint = link_formatting_hint(*lang);
+            assert!(hint.contains("@conv:<uuid>"));
+            assert!(hint.contains("@transcript:<id>#message-<message_id>"));
+            assert!(hint.contains("evidence/example/design.md"));
+            assert!(hint.contains("file://"));
+            assert!(hint.contains("https://"));
+        }
     }
 
     #[test]

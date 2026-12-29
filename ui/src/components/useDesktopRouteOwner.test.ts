@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiResponseError, type ProductConversationSnapshotView } from '../api';
 import { notifyProductConversationSnapshotChanged } from '../notifications';
 import { useDesktopRouteOwner } from './useDesktopRouteOwner';
-import { extractProductRouteReference } from './desktopRouteReference';
+import { extractProductRouteReference } from '../desktopRouteReference';
 const snapshot = (product: string, member: string) => ({ product_conversation_id: product, requested_transcript_row_id: member, latest_transcript_row_id: 'latest' }) as ProductConversationSnapshotView;
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 describe('desktop validated route ownership', () => {

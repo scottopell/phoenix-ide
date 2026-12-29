@@ -89,9 +89,10 @@ final class MarkdownAddNoteTests: XCTestCase {
             XCTAssertTrue(action.actionHandler?(action) ?? false)
         }
         XCTAssertEqual(chosen.map(\.messageID), ["m-1", "m-1"])
-        XCTAssertEqual(chosen.map(\.blockIndex), [0, 1])
+        XCTAssertEqual(chosen.map(\.start.block), [0, 1])
         XCTAssertEqual(chosen.map(\.text), ["Hello world.", "Second paragraph."])
-        XCTAssertEqual(chosen.map(\.range), [NSRange(location: 0, length: 12), NSRange(location: 0, length: 17)])
+        XCTAssertEqual(chosen.map(\.start.offset), [0, 0])
+        XCTAssertEqual(chosen.map(\.end), [MarkdownPoint(block: 0, offset: 12), MarkdownPoint(block: 1, offset: 17)])
     }
 
     func testTheEditMenuOfASelectionLeadsWithAddNote() throws {
@@ -122,7 +123,7 @@ final class MarkdownAddNoteTests: XCTestCase {
         view.delegate?.textViewDidChangeSelection?(view)
         guard case .follow(let selection) = requests.last else { return XCTFail("\(requests)") }
         XCTAssertEqual(selection.text, "world")
-        XCTAssertEqual(selection.range, NSRange(location: 6, length: 5))
+        XCTAssertEqual([selection.start.offset, selection.end.offset], [6, 11])
         // A tap elsewhere clears the selection by taking first responder away.
         view.resigned()
         XCTAssertEqual(requests.last, .cleared(messageID: "m-1", blockIndex: 0))
@@ -149,7 +150,7 @@ final class MarkdownAddNoteTests: XCTestCase {
         let action = try XCTUnwrap(view.accessibilityCustomActions?.first { $0.name == "Add note" })
         XCTAssertTrue(action.actionHandler?(action) ?? false)
         XCTAssertEqual(chosen.map(\.text), [paragraph])
-        XCTAssertEqual(chosen.map(\.range), [NSRange(location: 0, length: paragraph.utf16.count)])
+        XCTAssertEqual(chosen.map { [$0.start.offset, $0.end.offset] }, [[0, paragraph.utf16.count]])
     }
 
     /// Text that still streams is not yet a message.
@@ -170,7 +171,7 @@ final class MarkdownAddNoteTests: XCTestCase {
             _ = (action.target as? NSObject)?.perform(action.selector, with: action)
         }
         XCTAssertEqual(chosen.map(\.text), ["Release steps"])
-        XCTAssertEqual(chosen.map(\.range), [NSRange(location: 0, length: 13)])
+        XCTAssertEqual(chosen.map { [$0.start.offset, $0.end.offset] }, [[0, 13]])
     }
 
     /// A table cell too long to be drawn whole is shown in part; its note is on all of it.

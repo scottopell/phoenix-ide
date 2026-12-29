@@ -4,8 +4,14 @@ import remarkGfm from 'remark-gfm';
 import type { ChainView, ChainQaRow } from '../api';
 import type { InflightQa } from '../chain';
 import { formatShortDateTime } from '../utils';
+import {
+  CONVERSATION_MARKDOWN_COMPONENTS,
+  CONVERSATION_MARKDOWN_URL_TRANSFORM,
+  remarkConversationTranscriptLinks,
+} from './conversationMarkdownImages';
+import { useScopedFootnoteProps } from '../utils/footnoteScope';
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkConversationTranscriptLinks];
 
 interface ChainQaColumnProps {
   chain: ChainView;
@@ -224,6 +230,7 @@ function ActivePairCard({
 // in-flight entries keep theirs, so a shallow prop compare bails. Mirrors
 // PersistedPairCard's memoization for the same per-token re-parse problem.
 const InflightPairCard = memo(function InflightPairCard({ inflightEntry, onReask }: ChainQaPairCardProps) {
+  const scopedFootnotes = useScopedFootnoteProps();
   if (!inflightEntry) return null;
   const isFailed = inflightEntry.error !== null;
   const className = isFailed
@@ -244,7 +251,13 @@ const InflightPairCard = memo(function InflightPairCard({ inflightEntry, onReask
             <div className="chain-qa-answer chain-qa-answer--failed">
               {inflightEntry.answer.length > 0 && (
                 <div className="chain-qa-partial chain-qa-markdown">
-                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
+                  <ReactMarkdown
+                    remarkPlugins={REMARK_PLUGINS}
+                    remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
+                    rehypePlugins={scopedFootnotes.rehypePlugins}
+                    components={CONVERSATION_MARKDOWN_COMPONENTS}
+                    urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+                  >
                     {inflightEntry.answer}
                   </ReactMarkdown>
                 </div>
@@ -277,7 +290,13 @@ const InflightPairCard = memo(function InflightPairCard({ inflightEntry, onReask
               className="chain-qa-answer chain-qa-answer--streaming chain-qa-markdown"
               aria-live="polite"
             >
-              <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
+              <ReactMarkdown
+                remarkPlugins={REMARK_PLUGINS}
+                remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
+                rehypePlugins={scopedFootnotes.rehypePlugins}
+                components={CONVERSATION_MARKDOWN_COMPONENTS}
+                urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+              >
                 {inflightEntry.answer}
               </ReactMarkdown>
               <span className="chain-qa-cursor" aria-hidden="true">
@@ -292,6 +311,7 @@ const InflightPairCard = memo(function InflightPairCard({ inflightEntry, onReask
 });
 
 const PersistedPairCard = memo(function PersistedPairCard({ row, chain, onReask }: ChainQaPairCardProps) {
+  const scopedFootnotes = useScopedFootnoteProps(row ? `chain-qa-${row.id}` : undefined);
   if (!row || !chain) return null;
   const stale = stalenessLabel(row, chain);
   return (
@@ -305,7 +325,7 @@ const PersistedPairCard = memo(function PersistedPairCard({ row, chain, onReask 
       <div className="chain-qa-pair-row">
         <span className="chain-qa-pair-label">A:</span>
         <div className="chain-qa-pair-content">
-          {renderPersistedAnswer(row, onReask)}
+          {renderPersistedAnswer(row, onReask, scopedFootnotes)}
         </div>
       </div>
       <div className="chain-qa-meta">
@@ -319,11 +339,18 @@ const PersistedPairCard = memo(function PersistedPairCard({ row, chain, onReask 
 function renderPersistedAnswer(
   row: ChainQaRow,
   onReask: ((q: string) => void) | undefined,
+  scopedFootnotes: ReturnType<typeof useScopedFootnoteProps>,
 ): JSX.Element {
   if (row.status === 'completed') {
     return (
       <div className="chain-qa-answer chain-qa-markdown">
-        <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
+          rehypePlugins={scopedFootnotes.rehypePlugins}
+          components={CONVERSATION_MARKDOWN_COMPONENTS}
+          urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+        >
           {row.answer ?? ''}
         </ReactMarkdown>
       </div>
@@ -344,7 +371,13 @@ function renderPersistedAnswer(
       <div className="chain-qa-answer chain-qa-answer--failed">
         {row.answer && row.answer.length > 0 ? (
           <div className="chain-qa-partial chain-qa-markdown">
-            <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
+            <ReactMarkdown
+              remarkPlugins={REMARK_PLUGINS}
+              remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
+              rehypePlugins={scopedFootnotes.rehypePlugins}
+              components={CONVERSATION_MARKDOWN_COMPONENTS}
+              urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
+            >
               {row.answer}
             </ReactMarkdown>
           </div>

@@ -111,7 +111,7 @@ extension MarkdownTable {
     @MainActor func copy() { Clipboard.pasteboard.string = plainText }
 }
 
-/// Selection stays within a cell, so the whole table has its own copy control.
+/// The whole table's own copy control, for a table alone and one not drawn whole.
 private struct CopyTableButton: View {
     let table: MarkdownTable
     @RowLocal private var copied = false

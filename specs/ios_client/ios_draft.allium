@@ -81,6 +81,7 @@ value TextAnchor {
     sequence_id: Integer
     block_index: Integer
     utf16_start: Integer
+    end_block_index: Integer
     utf16_end: Integer
     quotation: String
 }

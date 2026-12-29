@@ -381,7 +381,7 @@ empty box for an empty fence
 AND show a footnote that nothing refers to where it is defined, after its label
 AND show raw HTML, and content nested deeper than the renderer's limit, as source
 text
-AND open only absolute http, https and mailto links
+AND open supported in-app conversation routes (relative Phoenix paths, `@conv:`/`@transcript:` citations, `#message-<id>` current-conversation anchors, and exact configured same-origin conversation URLs) internally, open eligible workspace/worktree/Coordinator-home file links on tap in a root-bound read-only document sheet (ADR-406; never auto-fetching on render, never acting as a file browser, and never accepting `file://`), hand off exact allowlisted non-conversation web-only SPA routes only after explicit same-origin confirmation without sharing app credentials, and open only credential-free external http, https and mailto links in the system browser/mail client (retaining explicit web escapes where offered and never capturing peer or unrelated origins)
 AND use the same block presentation for streaming and finalized text, so that
 finalizing a message does not change how its text is laid out
 AND lay out each paragraph, heading, list item and table cell in the direction
@@ -390,8 +390,16 @@ left, and code always left to right
 AND SHALL NOT run scripts, load remote images, or render raw HTML
 
 WHEN agent text is finalized
-THE SYSTEM SHALL make the text of every block selectable with native selection
-handles, to any sub-range within that block, and copyable
+THE SYSTEM SHALL make its text selectable with the system's selection handles, to any
+range of one message, from one block into others, and copyable
+AND scroll what is shown while a selecting finger is held at its edge
+AND leave scrolling, links and controls outside the handles as they are without a
+selection
+AND end the selectable range at a tool call or other block drawn between two texts
+AND copy a range of several blocks as an annotation quotes it (REQ-IOS-025)
+
+WHEN VoiceOver is running
+THE SYSTEM SHALL make each block's text selectable by itself instead
 
 WHEN rendering a tool invocation or result
 THE SYSTEM SHALL dispatch on the tool name to a native renderer when one
@@ -1034,8 +1042,8 @@ The pull request badge SHALL show the number and, when not open, its state, and 
 
 ### REQ-IOS-025: Annotate Agent Messages
 
-WHEN the user selects non-empty text wholly within one text block of a finalized
-agent message
+WHEN the user selects non-empty text of a finalized agent message, in one text block
+or across several
 AND the conversation accepts chat
 THE SYSTEM SHALL offer Add note in the native edit menu beside the system
 selection actions
@@ -1078,8 +1086,10 @@ AND SHALL NOT submit a message or focus the composer
 THE SYSTEM SHALL give each annotation a stable number in creation order
 AND SHALL NOT renumber the others or reuse a number while the draft or its
 unresolved submission holds any annotation
-AND highlight each annotated passage and show its number beside it without
-changing the message text, restoring both when the passage's row is rebuilt
+AND highlight each annotated passage in every text block it covers and show its
+number once, after the last of its text that is not whitespace, where the
+transcript draws that text, without changing the message text, restoring both when
+the passage's row is rebuilt
 AND expose every number where several annotations begin on the same line
 
 WHILE an annotation's sheet row has focus, it is open, or it was the target of a
@@ -1125,6 +1135,7 @@ no annotations remain, without scrolling the transcript
 WHEN the user requests a jump to a passage
 THE SYSTEM SHALL close the sheet only if the passage is found and the transcript
 draws it
+AND bring the beginning of a passage that covers several text blocks into view
 AND otherwise keep it open and explain why the passage is unavailable: that it
 is no longer in the conversation, or that it is in a part of a table that is not
 shown
@@ -1153,8 +1164,12 @@ AND send it through one ordinary queue entry together with any staged images,
 whether the conversation is idle, offline, or mid-turn
 AND accept annotations without draft text as a non-empty message
 
-An annotation's anchor is its message, block index, UTF-16 range within that
-block's rendered text, and quotation. The block index counts the message's
+An annotation's anchor is its message, its start and its end, each a block index
+and a UTF-16 offset within that block's rendered text, and its quotation. A
+quotation of several text blocks has a blank line between blocks, a line break
+between a list's items and between a table's rows, and a tab for each column
+between a table's cells. It leaves out text inside a closed disclosure, and has all
+of a block between its first and last, even one drawn only in part. The block index counts the message's
 selectable text blocks from zero in reading order, across all of its agent text
 content, and never restarts within a message. Each paragraph, heading, code block,
 table cell (header first, then row by row), disclosure summary and source block is

@@ -1,5 +1,9 @@
 # Simple Client - Design Document
 
+> **Historical document:** This legacy design is not the current endpoint or TLS contract.
+> See [requirements.md](requirements.md) (REQ-CLI-006 and REQ-CLI-013) and
+> [executive.md](executive.md) for current behavior and connection guidance.
+
 ## Overview
 
 A single-file Python CLI client for interacting with the Phoenix API. Designed for LLM agents to use as a tool, with clear structured output and single-shot execution.
@@ -254,6 +258,8 @@ def format_response(data: dict) -> str:
 ```
 
 ## Error Handling
+
+> Historical example only: it prints raw response bodies and is unsafe. See REQ-CLI-009 for the current error-handling contract.
 
 ```python
 class PhoenixError(Exception):

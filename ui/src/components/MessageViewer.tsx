@@ -17,6 +17,7 @@ interface MessageViewerProps {
   canTogglePresentation?: boolean | undefined;
   onPresentationChange?: ((presentation: 'pane' | 'fullscreen') => void) | undefined;
   inline?: boolean | undefined;
+  rootDir?: string | undefined;
 }
 
 /**
@@ -38,6 +39,7 @@ export function MessageViewer({
   canTogglePresentation = false,
   onPresentationChange,
   inline,
+  rootDir,
 }: MessageViewerProps) {
   const message = useMemo(() => {
     if (occurrenceToken) {
@@ -70,6 +72,7 @@ export function MessageViewer({
       canTogglePresentation,
       ...(onPresentationChange !== undefined ? { onPresentationChange } : {}),
       ...(inline !== undefined ? { inline } : {}),
+      ...(rootDir !== undefined ? { rootDir } : {}),
     };
     return <MetaViewer payload={payload} />;
   }

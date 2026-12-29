@@ -99,6 +99,7 @@ import {
 } from '../conversation/transcriptPositioning';
 import { OwnedTouchTargets, type OwnedTouchStop } from './ownedTouchTarget';
 import { findConversationFragmentElement } from './viewer-find/conversationFragmentElement';
+import './MessageList.css';
 
 
 const ChevronRight = () => (
@@ -192,7 +193,7 @@ interface MessageListProps {
   convState: ConversationState;
   onRetry: (localId: string) => void;
   onCancelSteering?: ((localId: string) => void) | undefined;
-  onOpenFile: ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number) => void) | undefined;
+  onOpenFile: ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number, focusEndLine?: number) => void) | undefined;
   systemPrompt?: string | undefined;
   conversationId?: string | undefined;
   slug?: string | undefined;
@@ -268,7 +269,7 @@ function SkillFileChips({
   );
 }
 
-type OnOpenFile = ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number) => void) | undefined;
+type OnOpenFile = ((filePath: string, modifiedLines: Set<number>, firstModifiedLine: number, focusEndLine?: number) => void) | undefined;
 
 function LiveAgentTurn({ slug, message, ...props }: Omit<React.ComponentProps<typeof AgentMessage>, 'liveBashProgress' | 'message'> & { slug: string | null; message: Message }) {
   const toolUseIds = useMemo(
@@ -455,7 +456,9 @@ function renderTailUnit(
             requestId={unit.key}
             isFirstInTurn={unit.isFirstInTurn}
             rootDir={filePathRootDir}
-            onOpenFile={onOpenFile ? (filePath) => onOpenFile(filePath, new Set(), 0) : undefined}
+            onOpenFile={onOpenFile
+              ? (filePath, line, endLine) => onOpenFile(filePath, new Set(), line ?? 0, endLine)
+              : undefined}
           />
         </RenderProfiler>
       );
@@ -526,19 +529,22 @@ const SystemPromptHeader = memo(function SystemPromptHeader({
   return (
     <div className="virtual-transcript-row">
       <div className={`system-prompt-block${expanded ? ' expanded' : ''}`}>
-        <div className="system-prompt-header" onClick={onToggle}>
-          <span className="system-prompt-label">System prompt</span>
+        <button type="button" className="system-prompt-header" onClick={onToggle} aria-label="System prompt preview" aria-expanded={expanded}>
+          <span className="system-prompt-label">System prompt preview</span>
           <span className="system-prompt-toggle">
             {expanded ? <ChevronDown /> : <ChevronRight />}
             {expanded ? ' hide' : ' show'}
           </span>
-        </div>
+        </button>
         {expanded && (
-          <pre ref={contentRef} className="system-prompt-content" data-fragment-id="system-prompt-text">
-            {activeHighlight
-              ? renderHighlightedText(systemPrompt, activeHighlight.start, activeHighlight.end)
-              : systemPrompt}
-          </pre>
+          <>
+            <p className="system-prompt-note">Preview captured when this conversation was opened. Reload to refresh. Live requests may differ.</p>
+            <pre ref={contentRef} className="system-prompt-content" data-fragment-id="system-prompt-text">
+              {activeHighlight
+                ? renderHighlightedText(systemPrompt, activeHighlight.start, activeHighlight.end)
+                : systemPrompt}
+            </pre>
+          </>
         )}
       </div>
     </div>

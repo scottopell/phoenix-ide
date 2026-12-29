@@ -277,6 +277,12 @@ const fn backend_key(backend: ModelBackend) -> &'static str {
     }
 }
 
+/// The selected static service, with or without confirmation from its first listing.
+pub enum ExactNamedExecutionRoute {
+    Ready(Arc<dyn crate::LlmService>),
+    Pending(Arc<dyn crate::LlmService>),
+}
+
 impl ModelRegistry {
     /// Routes that pass the advertising rule.
     pub(super) fn advertised_routes(&self) -> RouteMap {
@@ -292,6 +298,68 @@ impl ModelRegistry {
     #[must_use]
     pub fn route_is_advertised(&self, route: &super::RouteId) -> bool {
         self.advertised_routes().contains_key(route)
+    }
+
+    /// Select an exact named route without the regular advertisement fallbacks.
+    #[must_use]
+    pub fn exact_named_execution_route(
+        &self,
+        route: &super::RouteId,
+    ) -> Option<ExactNamedExecutionRoute> {
+        let routes = self.routes.read().ok()?;
+        let service = &routes.get(route)?.service;
+        if self.listing_sources.contains_key(&route.plan) {
+            let specs = self.specs.read().ok()?;
+            let spec = specs.get(&route.model)?;
+            let states = self.listings.read().ok()?;
+            let (ids, fetched_at) = match states.get(&route.plan)? {
+                ListingState::Pending => {
+                    return Some(ExactNamedExecutionRoute::Pending(Arc::clone(service)))
+                }
+                ListingState::Listed { ids, fetched_at } => (ids, fetched_at),
+                ListingState::NotConfigured | ListingState::Failed { .. } => return None,
+            };
+            if Instant::now().duration_since(*fetched_at) >= LISTING_STALE_AFTER {
+                return None;
+            }
+            let name = RequestModelName::from(
+                service
+                    .outbound_model_name()
+                    .unwrap_or(spec.default_request_name.as_str()),
+            );
+            if !crate::access::listing_id_matches(ids, spec, &name, spec.backend) {
+                return None;
+            }
+        }
+        Some(ExactNamedExecutionRoute::Ready(Arc::clone(service)))
+    }
+
+    /// Select only a confirmed exact service, or a static service on a plan without a listing source.
+    #[must_use]
+    pub fn get_exact_named_execution_service(
+        &self,
+        route: &super::RouteId,
+    ) -> Option<Arc<dyn crate::LlmService>> {
+        match self.exact_named_execution_route(route)? {
+            ExactNamedExecutionRoute::Ready(service) => Some(service),
+            ExactNamedExecutionRoute::Pending(_) => None,
+        }
+    }
+
+    /// Supply a complete synthetic listing without making an HTTP request.
+    ///
+    /// # Panics
+    /// Panics if the plan has no listing source or the test registry lock is poisoned.
+    #[cfg(feature = "test-support")]
+    pub fn set_listed_models_for_test(&self, plan: &AccessPlanName, ids: &[&str]) {
+        assert!(self.listing_sources.contains_key(plan));
+        self.listings.write().expect("test listing lock").insert(
+            plan.clone(),
+            ListingState::Listed {
+                ids: ids.iter().copied().map(str::to_owned).collect(),
+                fetched_at: Instant::now(),
+            },
+        );
     }
 
     /// Listing state of every route-bearing plan.

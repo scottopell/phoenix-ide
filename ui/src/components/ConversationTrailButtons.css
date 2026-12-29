@@ -1,0 +1,45 @@
+.conversation-trail-buttons {
+  display: flex;
+  flex-shrink: 0;
+}
+
+.sidebar .conversation-trail-buttons .sidebar-icon-btn {
+  width: 24px;
+  height: 32px;
+}
+
+.conversation-trail-buttons .sidebar-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+  background: none;
+  color: var(--text-muted);
+}
+
+/* Between the wrapped layout and this width the label would be cut to a letter or two. */
+@container sidebar (220px <= width < 320px) {
+  .sidebar .sidebar-header .sidebar-brand-text {
+    display: none;
+  }
+
+  /* With only the logo left there is nothing to shrink: wrap the row instead. */
+  .sidebar .sidebar-header .sidebar-brand {
+    flex: 1 0 auto;
+  }
+}
+
+@container sidebar (width < 220px) {
+  .sidebar .sidebar-header .conversation-trail-buttons {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (any-pointer: coarse) {
+  .sidebar .conversation-trail-buttons .sidebar-icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .sidebar-collapsed .conversation-trail-buttons {
+    flex-direction: column;
+  }
+}

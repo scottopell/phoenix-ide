@@ -76,6 +76,132 @@ struct TokenExchange {
     hold: Option<LatePage>,
 }
 
+#[test]
+#[allow(clippy::too_many_lines)]
+fn comparison_agrees_with_broker_saved_binding_without_replacing_its_check() {
+    use super::{validate_approval, validate_binding, AuthorizedGrant, Code, McpBrokerGrantFields};
+    use phoenix_core::domain::{
+        mcp_consent::IssuedScopeEvidence,
+        mcp_consumer_status::{consumer_status, ConsumerStatus, LocalCheck, RecoveryStatus},
+        mcp_permission_comparison::{
+            compare, Consumer, GrantBinding, RenewalEvidence, Review, ReviewComparison, SavedFacts,
+            ToolReference,
+        },
+    };
+    use phoenix_db::McpBrokerScopes;
+    use std::collections::BTreeSet;
+
+    let endpoint = "https://provider.invalid/mcp?fixture=1"
+        .parse::<reqwest::Url>()
+        .unwrap();
+    let resource = phoenix_mcp::oauth::canonical_resource(endpoint.as_str());
+    let grant_id = McpOAuthGrantId::from_bytes([1; 16]);
+    let changed = McpOAuthGrantId::from_bytes([2; 16]);
+    let scopes = McpBrokerScopes::from_approved(vec!["a.read,b.read".into()]).unwrap();
+    let tools = BTreeSet::from(["read".into()]);
+    let approval = AuthorizedGrant {
+        principal: "fixture-job",
+        alias: "calendar",
+        endpoint: &endpoint,
+        slot: "fixture",
+        scopes: &scopes,
+        grant_id: &grant_id,
+        tools: &tools,
+    };
+    let review = Review::Broker {
+        client: approval.principal,
+        scopes: scopes.as_set(),
+        reference: ToolReference {
+            binding: GrantBinding {
+                slot: approval.slot,
+                resource: &resource,
+                grant: grant_id,
+            },
+            tools: &tools,
+        },
+    };
+    let now = phoenix_time::utc_now().timestamp();
+    for (id, current_resource, scope, expected, expected_code) in [
+        (
+            grant_id,
+            resource.as_str(),
+            "a.read,b.read",
+            ReviewComparison::ReferenceMatches,
+            None,
+        ),
+        (
+            grant_id,
+            resource.as_str(),
+            "b.read,a.read",
+            ReviewComparison::DifferentScopes,
+            Some(Code::Denied),
+        ),
+        (
+            grant_id,
+            "https://other.invalid/mcp",
+            "a.read,b.read",
+            ReviewComparison::DifferentResource,
+            Some(Code::Denied),
+        ),
+        (
+            changed,
+            "https://other.invalid/mcp",
+            "b.read,a.read",
+            ReviewComparison::DifferentGrant,
+            Some(Code::ApprovalRequired),
+        ),
+    ] {
+        let current = McpBrokerGrantFields {
+            grant_id: id,
+            resource_uri: current_resource.into(),
+            expires_at: now - 1,
+            scopes: McpBrokerScopes::from_approved(vec![scope.into()]).unwrap(),
+        };
+        let observed = compare(
+            Consumer::Broker(approval.principal),
+            Some(review),
+            Some(SavedFacts {
+                binding: GrantBinding {
+                    slot: approval.slot,
+                    resource: &current.resource_uri,
+                    grant: id,
+                },
+                scopes: Some(current.scopes.as_set()),
+                scope_evidence: IssuedScopeEvidence::Unproven,
+                expires_at: Some(current.expires_at),
+                renewal_evidence: RenewalEvidence::Unverified,
+            }),
+            "read",
+            now,
+        );
+        assert_eq!(observed.review, expected);
+        assert_eq!(
+            observed.saved_expiry,
+            phoenix_core::domain::mcp_permission_comparison::SavedExpiry::Expired
+        );
+        assert_eq!(
+            validate_binding(&approval, &current)
+                .err()
+                .map(|failure| failure.0),
+            expected_code,
+        );
+        let actual = validate_approval(&approval, &current)
+            .err()
+            .map(|failure| failure.0);
+        assert_eq!(actual, Some(expected_code.unwrap_or(Code::ReauthRequired)));
+        if actual == Some(Code::ReauthRequired) {
+            assert_eq!(
+                consumer_status(
+                    observed,
+                    LocalCheck::SignInRequired,
+                    RecoveryStatus::NotEstablished
+                ),
+                ConsumerStatus::AccessExpiredRenewalUnverified
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct Transcript {
     requests: Mutex<Vec<RequestSeen>>,
@@ -632,6 +758,8 @@ tools = {tools}
 
     fn token(&self, bearer: &str) -> McpOAuthTokenWrite {
         McpOAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
             refresh_target: None,
             server_name: SLOT.into(),
             resource_uri: self.upstream.endpoint.clone(),
@@ -1354,6 +1482,9 @@ mod renewal {
                 .unwrap();
             let grant = store
                 .replace_token(&OAuthTokenWrite {
+                    consent_request: None,
+                    scope_observation:
+                        phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
                     server_name: SLOT.into(),
                     refresh_target: recorded_target.then(|| McpOAuthRefreshTarget {
                         issuer: issuer.into(),
@@ -1705,6 +1836,14 @@ mod renewal {
             let f = &run.fixture;
             let discovery = f.discover_with("initial").await;
             run.expire().await;
+            if !recorded_target {
+                // Startup served this short-lived grant. After expiry the row is
+                // still Ready, and has a refresh token but no verified target.
+                assert_eq!(run.manager.status().await[0].state, McpConnState::Ready);
+                f.assert_check_error(&discovery, CALENDAR, "reauth_required")
+                    .await;
+                assert_error(&f.discover().await, "reauth_required", "not_sent");
+            }
             let code = if recorded_target {
                 run.respond_to_refresh(SCOPES[0], None);
                 "denied"

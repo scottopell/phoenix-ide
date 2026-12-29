@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Which message a tool result is, for cards that link to it on the web.
 struct ToolResultOrigin: Equatable {
@@ -107,10 +108,14 @@ struct SvgArtifactCard: View {
                     .foregroundStyle(.tertiary)
                 Spacer(minLength: 0)
                 if let url = artifact.webURL(serverURL: serverURL, messageID: messageID) {
-                    Link(destination: url) {
+                    Button {
+                        UIApplication.shared.open(url)
+                    } label: {
                         Label("Open on the web", systemImage: "safari")
                             .font(.caption)
                     }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.tint)
                     .accessibilityIdentifier("tool.presentSvg.open")
                 } else {
                     Text("Shown on the web")
