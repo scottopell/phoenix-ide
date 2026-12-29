@@ -14,6 +14,7 @@ try {
   const recentResponses = [];
   const browserErrors = [];
   let latestSnapshot = null;
+  let streamFailureBody = null;
   page.on('pageerror', error => browserErrors.push(error.message.slice(0, 500)));
   page.on('requestfailed', request => {
     if (new URL(request.url()).pathname.startsWith('/api/conversation-reads/')) {
@@ -26,6 +27,9 @@ try {
     if (path.startsWith('/api/conversation-reads/') || path.startsWith('/api/product-conversation-reads/')) {
       recentResponses.push({ path, status: response.status() });
       if (recentResponses.length > 30) recentResponses.shift();
+      if (path === '/api/conversation-reads/stream' && !response.ok()) {
+        response.text().then(text => { streamFailureBody = text.slice(0, 1000); }).catch(() => {});
+      }
       if (path === '/api/product-conversation-reads/snapshot' && response.ok()) {
         response.json().then(snapshot => {
           latestSnapshot = { lifecycle: snapshot.ordinary_lifecycle, transcript: snapshot.latest_transcript_row_id, opening: snapshot.latest_opening };
@@ -71,7 +75,7 @@ try {
       requestId: body.request_id, productId: body.product_conversation_id, url: page.url(),
       body: (await page.locator('body').innerText()).slice(0, 4000), recentResponses, latestSnapshot,
       composerOwnerCount: await page.getByTestId('product-conversation-composer').count(),
-      inputCount: await page.locator('#message-input').count(), browserErrors: browserErrors.slice(-10),
+      inputCount: await page.locator('#message-input').count(), browserErrors: browserErrors.slice(-10), streamFailureBody,
     }));
     throw error;
   }
