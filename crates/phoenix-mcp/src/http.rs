@@ -3833,8 +3833,11 @@ pub(crate) mod tests {
             };
             let retained = |issuer| RetainedOAuthRequest {
                 issuer,
-                consent_source: crate::ConsentSource::SavedGrant,
-                scopes: vec!["mcp.read".into()],
+
+                scope_request: crate::RetainedScopeRequest::Explicit {
+                    scopes: vec!["mcp.read".into()],
+                    source: crate::ConsentSource::SavedGrant,
+                },
                 loopback_registration_id: None,
             };
 

@@ -946,8 +946,15 @@ repin any Ember, named Coordinator or broker permission tied to the old grant.
 THE SYSTEM SHALL send an explicit nonempty scope request no broader than the
 saved grant and sufficient for configured requirements. It SHALL treat OAuth
 scope tokens as space-delimited, case-sensitive strings, preserving each token
-without comma splitting or broker-specific limits. It SHALL NOT add provider
-defaults, challenge scopes, model input or step-up scopes. Before publishing a
+without comma splitting or broker-specific limits. For normal legacy replacement,
+THE SYSTEM SHALL select the request through ordinary first-login scope discovery
+(configured scopes, provider challenge, or protected-resource metadata), with
+no prior scope contribution. The selected set SHALL be a nonempty, literal subset
+of the exact saved ceiling and meet configured requirements. If discovery yields
+no such request, return `no_supported_legacy_request` without publishing consent.
+Do not fall back to the saved grant, omit scope, or ask the owner to type scope
+strings in Settings. Existing refresh-bound and Gmail Desktop scope selection
+is unchanged. Before publishing a
 ready sign-in, Phoenix SHALL reject an authorization endpoint with a query key
 that decodes to `scope` under ASCII case-insensitive comparison. The refusal
 SHALL return `provider_scope_conflict` without a consent URL or raw provider
@@ -956,8 +963,9 @@ current login. Other query parameters SHALL be preserved. This check does not
 change ordinary sign-in.
 An omitted response scope SHALL mean exactly the explicitly requested set.
 Phoenix SHALL accept a returned scope set only if valid, nonempty, no broader
-than the saved grant and sufficient for configured requirements. THE SYSTEM
-SHALL privately complete a bounded authenticated MCP initialize and initial
+than the saved grant and sufficient for configured requirements. A discovered
+legacy replacement or separately reviewed request SHALL also stay within its
+explicitly requested subset. THE SYSTEM SHALL privately complete a bounded authenticated MCP initialize and initial
 tool listing with the usable exchange result. If the candidate reports the same remote session ID as the
 serving connection, Phoenix SHALL refuse it before saving, without deleting
 that remote session. The candidate SHALL NOT advertise
@@ -966,9 +974,9 @@ The callback SHALL use the fixed diagnostics in REQ-MCP-011, distinguishing a
 failed private handshake from a saved replacement whose connection is not ready.
 
 A direct credential-authenticated same-host owner MAY select a separately
-reviewed fresh permissions request for a matching legacy predecessor. Settings
-SHALL show it only when owner status returns `fresh_permissions_predecessor`; the POST SHALL match that exact
-reviewed grant before preparing consent.
+reviewed fresh permissions request through the owner API for a matching legacy
+predecessor. The POST SHALL match the `fresh_permissions_predecessor` from
+owner status before preparing consent.
 The owner supplies one explicit, nonempty set of current provider-documented
 requestable permissions; Phoenix SHALL require exact space-delimited membership in the saved
 ceiling and coverage of configured requirements. Commas remain literal. A
@@ -986,11 +994,11 @@ tokens, at most 16 KiB of scope text, or refuse if the predecessor or ceiling
 cannot be verified. Reject mixed inspection selectors. This read SHALL NOT
 contact the provider, prepare a request, or change status, consent, or approval.
 Do not disclose the ceiling to delegated consumers, forwarded sessions, or peers.
-Settings SHALL identify it as a limit, not provider defaults or a new request.
-It SHALL NOT prefill or submit this value as consent. Settings SHALL remove the
-view when current status cannot confirm the exact predecessor; status SHALL
-withhold a fresh attempt receipt if the predecessor or literal ceiling is no
-longer current.
+The ceiling is not a request, provider defaults, or approval. The existing
+explicit inspection and request remain available via the owner API, not as a
+requirement for normal Settings recovery. Status SHALL withhold a discovered
+or explicitly reviewed legacy receipt if the predecessor or literal ceiling is
+no longer current.
 
 Before offering the consent link, Settings SHALL confirm its exact attempt ID
 with status requested after the start response. If revalidation is unavailable,
@@ -1010,7 +1018,8 @@ alone.
 If protected-resource metadata cannot be discovered directly, the ready start
 MAY request only an `initialize` challenge from the exact configured endpoint,
 without credentials, session ID, redirects, or follow-up MCP operations. The
-challenge SHALL supply only the metadata location, not scopes.
+challenge may contribute scope only to normal legacy first-login discovery,
+under the same saved ceiling check. Other ready paths use it only for metadata.
 
 THE SYSTEM SHALL bind the temporary attempt to the exact trusted source and
 configuration, predecessor grant and serving supervisor incarnation and epoch.

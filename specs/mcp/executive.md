@@ -263,16 +263,14 @@ were rejected, browser interaction is required, or the provider reported a
 service problem. An unrecognized code stays generic. No code exchange or local
 grant replacement ran. Report the displayed message, not the callback URL.
 
-If a legacy replacement failed because the provider would not accept the
-previous permissions as a request, a direct owner can choose **Use a separately
-reviewed permissions request**, then **View saved permissions**. This no-store
-view is bound to the exact predecessor and can show an expired login's literal
-ceiling without making it eligible for use. It does not populate the request.
-Enter only current, documented requestable permissions that fit the ceiling and
-configured requirements. If they do not fit, ask the provider or administrator
-what is supported. Do not split comma-bearing tokens or retry with defaults.
-Success saves a new grant, not proof of the account or transferred approvals.
-See [provider and broker limits](../../docs/design/mcp-recovery-provider-boundaries.md).
+For a legacy login, **Sign in again** uses first-login permission discovery
+instead of turning old granted permissions into a new request. It opens no
+consent unless the connector supplies an explicit request within the saved
+permissions. You do not need to enter scopes. If no supported request is found,
+ask the connector administrator what permissions the exact connector and client
+can request; do not retry with defaults. Phoenix does not replace the saved
+login on refusal. A successful replacement gets a new grant ID and does not
+transfer approvals. See [provider and broker limits](../../docs/design/mcp-recovery-provider-boundaries.md).
 
 An ordinary 401-driven connection can restore or refresh its saved login after
 you add `oauth = true` to the same native slot. Reconnect can contact the provider;

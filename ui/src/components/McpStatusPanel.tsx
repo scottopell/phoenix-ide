@@ -82,37 +82,8 @@ type Reauthorization =
   | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number; opened: boolean };
 
 type SignInStatus =
-  | { kind: 'current'; canStart: boolean; freshPredecessor: string | undefined; loginExpired: boolean; predecessor: string | undefined; addsGmailPermissions: boolean; attemptId: string | undefined; requestedAt: number }
+  | { kind: 'current'; canStart: boolean; loginExpired: boolean; predecessor: string | undefined; addsGmailPermissions: boolean; attemptId: string | undefined; requestedAt: number }
   | { kind: 'checking' | 'stale'; needsCheck: boolean };
-
-function McpSavedPermissionCeiling({ name, predecessor }: { name: string; predecessor: string }) {
-  const [view, setView] = useState<{ kind: 'idle' | 'loading' | 'unavailable' } | { kind: 'shown'; scopes: string[] }>({ kind: 'idle' });
-  async function inspect() {
-    setView({ kind: 'loading' });
-    try {
-      setView({ kind: 'shown', scopes: await api.getMcpFreshScopeCeiling(name, predecessor) });
-    } catch {
-      setView({ kind: 'unavailable' });
-    }
-  }
-  return (
-    <div className="mcp-saved-permissions">
-      <button type="button" className="btn-secondary" disabled={view.kind === 'loading'} onClick={inspect}>
-        {view.kind === 'shown' ? 'Recheck saved permissions' : 'View saved permissions'}
-      </button>
-      <div role="status">
-        {view.kind === 'loading' && 'Checking the saved grant…'}
-        {view.kind === 'unavailable' && 'Saved permissions aren’t available for this review. Check sign-in status before trying again.'}
-        {view.kind === 'shown' && <>
-          <p>Saved permissions limit what you can request. They are not a request, provider defaults, or tool approval.</p>
-          <ul aria-label="Saved permissions for this login">
-            {view.scopes.map(scope => <li key={scope}><code>{scope}</code></li>)}
-          </ul>
-        </>}
-      </div>
-    </div>
-  );
-}
 
 function McpReauthorization({ name, status, refreshStatus, showError }: {
   name: string;
@@ -121,9 +92,6 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   showError: McpStatusPanelProps['showError'];
 }) {
   const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
-  const [freshPredecessor, setFreshPredecessor] = useState<string>();
-  const fresh = freshPredecessor !== undefined;
-  const [permissions, setPermissions] = useState('');
   const confirmationDetails = useId();
   const confirmation = useRef<HTMLDivElement>(null);
   const signInButton = useRef<HTMLButtonElement>(null);
@@ -168,11 +136,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       if (!pending && (state.kind === 'idle' || state.kind === 'failed')) setState({ kind: 'ended' });
     }
   }
-  if (asking && fresh && current && current.freshPredecessor !== freshPredecessor) {
-    setFreshPredecessor(undefined);
-    setPermissions('');
-    setState({ kind: 'failed', message: 'A separately reviewed request is no longer available. Check sign-in status before trying again.' });
-  } else if (asking && current && !confirmationMatches) {
+  if (asking && current && !confirmationMatches) {
     setState({ kind: 'idle' });
   }
 
@@ -185,21 +149,18 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   async function start(event: React.MouseEvent<HTMLButtonElement>) {
     if (!confirmationMatches) return;
     const predecessor = state.predecessor;
-    if (fresh && (current?.freshPredecessor !== freshPredecessor || predecessor !== undefined || !permissions.trim())) return;
 
     focusStep.current = document.activeElement === event.currentTarget;
     setState({ kind: 'starting' });
     try {
-      const result = fresh
-        ? await api.reauthorizeMcpServer(name, undefined, { predecessor: freshPredecessor, permissions })
-        : predecessor === undefined
-          ? await api.reauthorizeMcpServer(name)
-          : await api.reauthorizeMcpServer(name, predecessor, state.addsGmailPermissions ? true : undefined);
+      const result = predecessor === undefined
+        ? await api.reauthorizeMcpServer(name)
+        : await api.reauthorizeMcpServer(name, predecessor, state.addsGmailPermissions ? true : undefined);
       if ('error' in result) {
-        if (result.error === 'fresh_request_not_within_saved_ceiling') {
-          const message = 'These permissions don’t fit the saved login. Use only provider-documented, space-separated permissions already granted to this connection, including any required in Settings. Phoenix didn’t replace the login.';
+        if (result.error === 'no_supported_legacy_request') {
+          const message = 'This connector did not provide a supported sign-in request within your saved permissions. No new login was saved. Ask the connector administrator to confirm which permissions this connection can request.';
           setState({ kind: 'failed', message });
-          showError(`Couldn’t prepare sign-in for ${name}: review the requested permissions.`, 8000);
+          showError(`Couldn’t prepare sign-in for ${name}: no supported permissions request.`, 8000);
           return;
         }
         setState({ kind: 'failed', message: 'The provider’s sign-in link already specifies access scopes. Phoenix didn’t replace your login.' });
@@ -242,20 +203,6 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
               working. Review and approve access again.</>
           )}
         </p>
-        {state.predecessor === undefined && current?.freshPredecessor && <>
-          <label><input type="checkbox" checked={fresh} onChange={event => setFreshPredecessor(event.target.checked ? current.freshPredecessor : undefined)} /> Use a separately reviewed permissions request</label>
-          {fresh && <>
-            {freshPredecessor === current.freshPredecessor &&
-              <McpSavedPermissionCeiling key={`${name}:${freshPredecessor}`} name={name} predecessor={current.freshPredecessor} />}
-            <label htmlFor={`${confirmationDetails}-fresh`}>Provider-documented permissions</label>
-            <input id={`${confirmationDetails}-fresh`} value={permissions} maxLength={16384}
-              onChange={event => setPermissions(event.target.value)} aria-describedby={`${confirmationDetails}-format`} />
-            <p className="mcp-reauthorize-details" id={`${confirmationDetails}-format`}>
-              Enter the exact provider-documented, space-separated values already within this login’s grant.
-              If the provider only supports defaults or needs different permissions, do not guess. Ask the provider or administrator to confirm a supported request.
-            </p>
-          </>}
-        </>}
         <div className="mcp-reauthorize-actions">
           {status.kind === 'stale' ? (
             <button type="button" className="btn-secondary" onClick={event => {
@@ -266,7 +213,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
               refreshStatus();
             }}>Check sign-in status</button>
           ) : (
-            <button type="button" className="btn-primary" disabled={!confirmationMatches || (fresh && (current?.freshPredecessor !== freshPredecessor || !permissions.trim()))} onClick={start}>{state.predecessor === undefined ? 'Prepare sign-in link' : 'Prepare replacement link'}</button>
+            <button type="button" className="btn-primary" disabled={!confirmationMatches} onClick={start}>{state.predecessor === undefined ? 'Prepare sign-in link' : 'Prepare replacement link'}</button>
           )}
           <button type="button" className="btn-secondary" onClick={() => {
             focusStep.current = false;
@@ -335,7 +282,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
         if (state.kind === 'failed' && canStart) setState({ kind: 'ended' });
         refreshStatus();
       }}>Check sign-in status</button>}
-      {action === 'start' && current && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => { setFreshPredecessor(undefined); setPermissions(''); setState({
+      {action === 'start' && current && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => { setState({
         kind: 'confirming', predecessor: current.predecessor, addsGmailPermissions: current.addsGmailPermissions,
       }); }} aria-label={`Sign in again to ${name}`}>Sign in again</button>}
     </div>
@@ -603,7 +550,6 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                       : {
                         kind: 'current',
                         canStart: server.can_reauthorize === true,
-                        freshPredecessor: server.fresh_permissions_predecessor,
                         loginExpired: server.reauthorization_login_expired === true,
                         predecessor: server.replacement_predecessor,
                         addsGmailPermissions: server.reauthorization_adds_gmail_permissions === true,

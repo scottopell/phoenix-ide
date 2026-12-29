@@ -273,88 +273,18 @@ describe('ready MCP reauthorization', () => {
     expect(fetchStub).not.toHaveBeenCalled();
   });
 
-  it('shows literal saved permissions only after a read, without copying them into consent', async () => {
+  it('keeps normal recovery one action and explains unsupported requests without retrying', async () => {
     getMcpStatus.mockResolvedValue([{ ...eligible, fresh_permissions_predecessor: 'legacy-fixture-id' }]);
-    fetchStub.mockResolvedValueOnce(Response.json({ predecessor: 'legacy-fixture-id', saved_scope_ceiling: ['read,events', 'profile'] }));
+    fetchStub.mockResolvedValueOnce(Response.json({ error: 'no_supported_legacy_request' }, { status: 409 }));
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', start));
-    fireEvent.click(screen.getByLabelText('Use a separately reviewed permissions request'));
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByText(/separately reviewed permissions/)).not.toBeInTheDocument();
     expect(fetchStub).not.toHaveBeenCalled();
-    const permissions = screen.getByLabelText('Provider-documented permissions');
-    fireEvent.click(screen.getByRole('button', { name: 'View saved permissions' }));
-    expect(await screen.findByText('read,events')).toBeVisible();
-    expect(screen.getByText(/They are not a request, provider defaults, or tool approval/)).toBeVisible();
-    expect(permissions).toHaveValue('');
-    expect(screen.getByRole('button', prepare)).toBeDisabled();
-    expect(fetchStub).toHaveBeenCalledExactlyOnceWith(
-      '/api/mcp/status?fresh_scope_slot=healthy&fresh_scope_predecessor=legacy-fixture-id',
-      expect.objectContaining({ cache: 'no-store' }),
-    );
-  });
-
-  it('never shows a delayed scope ceiling after the predecessor changes', async () => {
-    getMcpStatus.mockResolvedValue([{ ...eligible, fresh_permissions_predecessor: 'legacy-fixture-id' }]);
-    let complete!: (value: Response) => void;
-    fetchStub.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
-    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
-    fireEvent.click(await screen.findByRole('button', start));
-    fireEvent.click(screen.getByLabelText('Use a separately reviewed permissions request'));
-    fireEvent.click(screen.getByRole('button', { name: 'View saved permissions' }));
-    getMcpStatus.mockResolvedValue([{ ...eligible, fresh_permissions_predecessor: 'another-fixture-id' }]);
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
-    await screen.findByText(/A separately reviewed request is no longer available/);
-    await act(async () => complete(Response.json({ predecessor: 'legacy-fixture-id', saved_scope_ceiling: ['old.read'] })));
-    expect(screen.queryByText('old.read')).not.toBeInTheDocument();
-    expect(fetchStub).toHaveBeenCalledTimes(1);
-  });
-
-  it('withholds a scope response that names a different predecessor', async () => {
-    getMcpStatus.mockResolvedValue([{ ...eligible, fresh_permissions_predecessor: 'legacy-fixture-id' }]);
-    fetchStub.mockResolvedValueOnce(Response.json({ predecessor: 'other', saved_scope_ceiling: ['other.read'] }));
-    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
-    fireEvent.click(await screen.findByRole('button', start));
-    fireEvent.click(screen.getByLabelText('Use a separately reviewed permissions request'));
-    fireEvent.click(screen.getByRole('button', { name: 'View saved permissions' }));
-    expect(await screen.findByText(/Saved permissions aren’t available/)).toBeVisible();
-    expect(screen.queryByText('other.read')).not.toBeInTheDocument();
-    expect(screen.getByLabelText('Provider-documented permissions')).toHaveValue('');
-  });
-
-  it('requires explicit reviewed permissions and refuses without opening a link or retrying', async () => {
-    getMcpStatus.mockResolvedValue([{ ...eligible, fresh_permissions_predecessor: "legacy-fixture-id" }]);
-    fetchStub.mockResolvedValueOnce(Response.json({ error: 'fresh_request_not_within_saved_ceiling' }, { status: 409 }));
-    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
-    fireEvent.click(await screen.findByRole('button', start));
-    fireEvent.click(screen.getByLabelText('Use a separately reviewed permissions request'));
-    expect(screen.getByRole('button', prepare)).toBeDisabled();
-    expect(fetchStub).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByLabelText('Provider-documented permissions'), { target: { value: 'read,events read' } });
     fireEvent.click(screen.getByRole('button', prepare));
-    expect(await screen.findByText(/These permissions don’t fit the saved login/)).toBeVisible();
-    expect(fetchStub).toHaveBeenCalledExactlyOnceWith('/api/mcp/servers/healthy/reauthorize', expect.objectContaining({
-      method: 'POST', body: JSON.stringify({ fresh_permissions: 'read,events read', fresh_predecessor: 'legacy-fixture-id' }),
-    }));
+    expect(await screen.findByText(/No new login was saved. Ask the connector administrator/)).toBeVisible();
+    expect(fetchStub).toHaveBeenCalledExactlyOnceWith('/api/mcp/servers/healthy/reauthorize', { method: 'POST', cache: 'no-store' });
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
-  });
-
-  it('closes a fresh request when direct owner capability disappears, without falling back', async () => {
-    getMcpStatus.mockResolvedValue([{ ...eligible, fresh_permissions_predecessor: "legacy-fixture-id" }]);
-    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
-    fireEvent.click(await screen.findByRole('button', start));
-    fireEvent.click(screen.getByLabelText('Use a separately reviewed permissions request'));
-    fireEvent.change(screen.getByLabelText('Provider-documented permissions'), { target: { value: 'read' } });
-    getMcpStatus.mockResolvedValue([eligible]);
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
-    expect(await screen.findByText(/A separately reviewed request is no longer available/)).toBeVisible();
-    expect(screen.queryByLabelText('Provider-documented permissions')).not.toBeInTheDocument();
-    expect(fetchStub).not.toHaveBeenCalled();
-  });
-
-  it('does not offer fresh permissions without the direct owner capability', async () => {
-    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
-    fireEvent.click(await screen.findByRole('button', start));
-    expect(screen.queryByLabelText('Use a separately reviewed permissions request')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', prepare)).toBeEnabled();
   });
 
   it('explains what preparing the link does; cancellation sends nothing', async () => {

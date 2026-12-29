@@ -1,6 +1,11 @@
 # MCP recovery: provider and broker limits
 
-**Scope:** A direct owner can inspect the exact legacy grant's saved permissions and separately enter a documented, explicit request. The view is a literal ceiling, not defaults, an original request, or approval. A successful replacement has a new grant ID; review the account and independently approve each intended consumer. This is not recovery for a particular past incident.
+**Scope:** Normal **Sign in again** uses first-login discovery to obtain an
+explicit request, then checks it against the exact saved legacy ceiling. It
+never assumes provider defaults or asks an owner to type scopes. The separate
+owner API can inspect a literal ceiling or submit a reviewed explicit request.
+Neither route carries approvals to the new grant. This does not establish the
+cause or resolution of any past provider incident.
 
 | Published provider behavior | What it means for this flow |
 | --- | --- |

@@ -5,7 +5,7 @@ use super::{
     FlowSnapshot, HttpRouting, McpClientManager, McpConnectionBinding, McpOAuthGrantId,
     McpOAuthRefreshTarget, McpServer, NativeDispatchGuard, NativeEligibilityStoreUnavailable,
     NativeGrantAudience, NativeOAuthGrantCandidate, NativeSlotPurpose, OAuthBearer,
-    OAuthTokenWrite, RetainedOAuthRequest, SupervisorState,
+    OAuthTokenWrite, RetainedOAuthRequest, RetainedScopeRequest, SupervisorState,
 };
 use crate::oauth::OAuthCallbackError;
 use phoenix_core::mcp_oauth_grant::{
@@ -28,6 +28,7 @@ pub struct ReadyReauthorizationStart {
 pub enum ReadyReauthorizationStartError {
     ConnectionUnavailable,
     ProviderScopeConflict,
+    NoSupportedLegacyRequest,
     FreshRequestNotWithinSavedCeiling,
     StartFailed,
 }
@@ -371,50 +372,18 @@ impl McpClientManager {
         request: ReadyReauthorizationRequest<'_>,
     ) -> Result<ReadyReauthorizationStart, ReadyReauthorizationStartError> {
         use ReadyReauthorizationStartError::{ConnectionUnavailable, StartFailed};
-        let lookup = || async {
-            let target = match request {
-                ReadyReauthorizationRequest::Retained(predecessor) => self
-                    .ready_reauthorization_target(name, predecessor.is_some())
-                    .await
-                    .filter(|target| {
-                        target.replacement_predecessor() == predecessor
-                            && target.management_upgrade().is_none()
-                    }),
-                ReadyReauthorizationRequest::GmailManagement(predecessor) => self
-                    .ready_reauthorization_target(name, true)
-                    .await
-                    .filter(|target| {
-                        target.replacement_predecessor() == Some(predecessor)
-                            && target.management_upgrade().is_some()
-                    }),
-                ReadyReauthorizationRequest::FreshLegacy {
-                    predecessor,
-                    permissions,
-                } => {
-                    let mut target = self
-                        .fresh_legacy_target(name, predecessor)
-                        .await
-                        .ok_or(ConnectionUnavailable)?;
-                    let scopes = reviewed_legacy_request(
-                        permissions,
-                        &target.predecessor_scopes,
-                        configured_oauth_scopes(&target.binding.config),
-                    )?;
-                    target.mode = ReadyReauthorizationMode::FreshLegacy(scopes);
-                    Some(target)
-                }
-            };
-            target.ok_or(ConnectionUnavailable)
-        };
-        let target = lookup().await?;
+        let target = self.reviewed_ready_target(name, request).await?;
         let (mut flow, url) = self.prepare_reviewed_consent(name, &target).await?;
         let gate = self.oauth.mutation_gate(name);
         let _serial = gate.lock().await;
         let availability = self.oauth.ready_availability_gate(name);
         let _availability = availability.lock().await;
-        let current = lookup().await?;
+        let mut current = self.reviewed_ready_target(name, request).await?;
         if !target.same_target(&current) {
             return Err(ConnectionUnavailable);
+        }
+        if matches!(current.mode, ReadyReauthorizationMode::Legacy) {
+            current.mode = ReadyReauthorizationMode::FreshLegacy(flow.scopes.clone());
         }
         let nonce = flow.state_nonce.clone();
         let mut snapshots = current.binding.handle.subscribe();
@@ -463,13 +432,73 @@ impl McpClientManager {
         })
     }
 
+    async fn reviewed_ready_target(
+        &self,
+        name: &str,
+        request: ReadyReauthorizationRequest<'_>,
+    ) -> Result<ReadyReauthorization, ReadyReauthorizationStartError> {
+        use ReadyReauthorizationStartError::ConnectionUnavailable;
+        let target = match request {
+            ReadyReauthorizationRequest::Retained(predecessor) => {
+                let target = self
+                    .ready_reauthorization_target(name, predecessor.is_some())
+                    .await
+                    .filter(|target| {
+                        target.replacement_predecessor() == predecessor
+                            && target.management_upgrade().is_none()
+                    });
+                match target {
+                    Some(target) if matches!(target.mode, ReadyReauthorizationMode::Legacy) => {
+                        Some(
+                            self.fresh_legacy_target(name, target.predecessor)
+                                .await
+                                .ok_or(ReadyReauthorizationStartError::NoSupportedLegacyRequest)?,
+                        )
+                    }
+                    target => target,
+                }
+            }
+            ReadyReauthorizationRequest::GmailManagement(predecessor) => self
+                .ready_reauthorization_target(name, true)
+                .await
+                .filter(|target| {
+                    target.replacement_predecessor() == Some(predecessor)
+                        && target.management_upgrade().is_some()
+                }),
+            ReadyReauthorizationRequest::FreshLegacy {
+                predecessor,
+                permissions,
+            } => {
+                let mut target = self
+                    .fresh_legacy_target(name, predecessor)
+                    .await
+                    .ok_or(ConnectionUnavailable)?;
+                let scopes = reviewed_legacy_request(
+                    permissions,
+                    &target.predecessor_scopes,
+                    configured_oauth_scopes(&target.binding.config),
+                )?;
+                target.mode = ReadyReauthorizationMode::FreshLegacy(scopes);
+                Some(target)
+            }
+        };
+        target.ok_or(ConnectionUnavailable)
+    }
+
     async fn prepare_reviewed_consent(
         &self,
         name: &str,
         target: &ReadyReauthorization,
     ) -> Result<(super::PendingAuthFlow, String), ReadyReauthorizationStartError> {
         use ReadyReauthorizationStartError::{ConnectionUnavailable, StartFailed};
-        let scopes = target.requested_scopes();
+        let scope_request = if matches!(target.mode, ReadyReauthorizationMode::Legacy) {
+            RetainedScopeRequest::Discover
+        } else {
+            RetainedScopeRequest::Explicit {
+                scopes: target.requested_scopes(),
+                source: target.consent_source(),
+            }
+        };
         let (flow, url) = phoenix_time::timer::timeout(
             super::CONNECT_TIMEOUT,
             prepare_oauth_flow(
@@ -480,8 +509,7 @@ impl McpClientManager {
                 Vec::new(),
                 Some(RetainedOAuthRequest {
                     issuer: target.refresh_target().map(|target| target.issuer.clone()),
-                    scopes: scopes.clone(),
-                    consent_source: target.consent_source(),
+                    scope_request,
                     loopback_registration_id: target.loopback_registration_id,
                 }),
             ),
@@ -489,7 +517,21 @@ impl McpClientManager {
         .await
         .map_err(|_| StartFailed)?
         .map_err(|_| StartFailed)?;
-        check_consent_scope(&url, &scopes)?;
+        if matches!(target.mode, ReadyReauthorizationMode::Legacy)
+            && (!flow.consent_request.as_ref().is_some_and(|request| {
+                matches!(
+                    request.scope,
+                    phoenix_core::domain::mcp_consent::EffectiveScopeV1::Explicit(_)
+                )
+            }) || !supported_discovered_request(
+                &flow.scopes,
+                &target.predecessor_scopes,
+                configured_oauth_scopes(&target.binding.config),
+            ))
+        {
+            return Err(ReadyReauthorizationStartError::NoSupportedLegacyRequest);
+        }
+        check_consent_scope(&url, &flow.scopes)?;
         if target
             .refresh_target()
             .is_some_and(|expected| *expected != flow.snapshot().refresh_target())
@@ -964,6 +1006,14 @@ impl McpClientManager {
     }
 }
 
+fn supported_discovered_request(
+    scopes: &[String],
+    ceiling: &[String],
+    configured: &[String],
+) -> bool {
+    allowed_scopes(scopes, ceiling, configured) && oauth::exact_scope_evidence(&scopes.join(" "))
+}
+
 fn reviewed_legacy_request(
     text: &str,
     saved: &[String],
@@ -1211,6 +1261,47 @@ fn usable_replacement_bearer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_missing_advertisement_can_omit_scope_but_legacy_replacement_cannot() {
+        let empty = std::collections::HashMap::new();
+        let advertised = vec!["read,events".to_owned()];
+        let ceiling = vec!["read,events".to_owned(), "historical.extra".to_owned()];
+        let (scopes, _) = super::super::ordinary_oauth_scopes(None, &empty, advertised, &[]);
+        assert_eq!(scopes, ["read,events"]);
+        assert!(supported_discovered_request(&scopes, &ceiling, &[]));
+        let (scopes, _) = super::super::ordinary_oauth_scopes(None, &empty, vec![], &[]);
+        assert!(scopes.is_empty());
+        let metadata = oauth::AuthServerMetadata {
+            issuer: "https://fixture.invalid".into(),
+            authorization_endpoint: "https://fixture.invalid/authorize".into(),
+            token_endpoint: "https://fixture.invalid/token".into(),
+            registration_endpoint: None,
+            iss_parameter_supported: false,
+        };
+        let client = oauth::OAuthRegistrationRecord {
+            auth_server: metadata.issuer.clone(),
+            client_id: "fixture".into(),
+            client_secret: None,
+            token_endpoint_auth_method: "none".into(),
+            redirect_uri: None,
+        };
+        let url = oauth::build_authorization_url(
+            &metadata,
+            &client,
+            "https://localhost/callback",
+            "state",
+            "pkce",
+            "https://fixture.invalid/mcp",
+            &scopes,
+        )
+        .unwrap();
+        assert!(reqwest::Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .all(|(key, _)| key != "scope"));
+        assert!(!supported_discovered_request(&scopes, &ceiling, &[]));
+    }
 
     #[test]
     fn fresh_legacy_request_is_explicit_literal_and_bounded() {

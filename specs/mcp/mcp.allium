@@ -916,8 +916,8 @@ rule InsufficientScopeStepUp {
 -- Reading the fresh-legacy ceiling requires a credential-verified direct
 -- owner, exact eligible predecessor and bounded literal scope evidence.
 -- It is no-store and makes no provider call or change to grant or approval.
--- Settings never uses the ceiling as request input and removes the view
--- when the predecessor is no longer current.
+-- Settings does not ask the owner to enter scopes in normal recovery.
+-- The existing explicit request is an owner API, not a Settings fallback.
 
 rule StartReadyReauthorization {
     when: OwnerStartsReadyReauthorization(srv, confirmed_predecessor, reviewed_request)
@@ -958,8 +958,9 @@ rule StartReadyReauthorization {
         -- Verify ingress, exact predecessor and any separately reviewed scope
         -- ceiling before discovery. Before preparing the exact Gmail management
         -- replacement (REQ-MCP-025), show its additional permissions.
-        -- Send the selected explicit scope set, without
-        -- provider defaults or challenge scopes. Refuse to publish a link if a key on
+        -- Legacy discovery may use a provider challenge under the exact saved
+        -- ceiling; other modes keep their established explicit scope selection.
+        -- Never fall back to provider defaults. Refuse to publish a link if a key on
         -- the endpoint already decodes to scope (ASCII case-insensitive).
         -- Preserve other parameters. The live connection stays ready and callable.
 }
@@ -1422,10 +1423,10 @@ invariant OneReadyReauthorizationPerSlot {
 --   flow uses the bodyless owner action. A separate legacy request requires
 --   a nonempty literal subset of the saved ceiling covering configured scopes.
 -- ready_requested_scopes(srv, reviewed_request): Set<String>
---   Use the exact separately reviewed request when provided; otherwise use
---   the saved scopes. A separately confirmed Gmail Desktop management upgrade
---   requests the exact four scopes in REQ-MCP-025, not a legacy subset.
---   A stale or invalid request is refused, never defaulted.
+--   Ordinary legacy replacement uses an explicit request from first-login
+--   discovery without prior scopes and within the saved ceiling. A separately
+--   reviewed request uses its exact values; bound and management modes retain
+--   their explicit scope rules. Stale, invalid or empty requests never fall back.
 -- ready_owner_key(srv): String
 --   The current exact source, configuration, supervisor incarnation and epoch.
 -- ready_consent_prepared(srv): Bool

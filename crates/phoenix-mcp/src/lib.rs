@@ -3075,9 +3075,16 @@ async fn begin_oauth_flow(
 
 struct RetainedOAuthRequest {
     issuer: Option<String>,
-    consent_source: ConsentSource,
-    scopes: Vec<String>,
+    scope_request: RetainedScopeRequest,
     loopback_registration_id: Option<i64>,
+}
+
+enum RetainedScopeRequest {
+    Explicit {
+        scopes: Vec<String>,
+        source: ConsentSource,
+    },
+    Discover,
 }
 
 fn matches_retained_oauth_registration(
@@ -3099,10 +3106,6 @@ fn matches_retained_oauth_registration(
                 .is_none_or(|id| id == &credentials.client_id)
                 && (!config.require_sign_in || public_client(credentials))
         })
-}
-
-fn retained_consent_source(request: &RetainedOAuthRequest) -> ConsentSource {
-    request.consent_source
 }
 
 fn ordinary_oauth_scopes(
@@ -3153,15 +3156,16 @@ async fn ready_resource_metadata_challenge(url: &str) -> Option<HashMap<String, 
         .get(reqwest::header::WWW_AUTHENTICATE)?
         .to_str()
         .ok()?;
-    // Only use the metadata link, never challenge scopes or a bearer.
-    let metadata = oauth::parse_bearer_challenge(challenge).remove("resource_metadata")?;
-    Some(HashMap::from([("resource_metadata".into(), metadata)]))
+    let challenge = oauth::parse_bearer_challenge(challenge);
+    challenge
+        .contains_key("resource_metadata")
+        .then_some(challenge)
 }
 
 async fn discover_oauth_resource_metadata(
     client: &reqwest::Client,
     url: &str,
-    challenge: &HashMap<String, String>,
+    challenge: &mut HashMap<String, String>,
     retained: Option<&RetainedOAuthRequest>,
 ) -> Result<oauth::ProtectedResourceMetadata, oauth::OAuthRequestError> {
     use oauth::ResourceMetadataDiscovery::{AdvertisedOnly, AllowOriginFallback};
@@ -3175,7 +3179,15 @@ async fn discover_oauth_resource_metadata(
             let Some(discovered) = ready_resource_metadata_challenge(url).await else {
                 return Err(error);
             };
-            oauth::discover_protected_resource_metadata(client, url, &discovered, discovery).await
+            let prm =
+                oauth::discover_protected_resource_metadata(client, url, &discovered, discovery)
+                    .await?;
+            if retained.is_some_and(|request| {
+                matches!(request.scope_request, RetainedScopeRequest::Discover)
+            }) {
+                *challenge = discovered;
+            }
+            Ok(prm)
         }
         result => result,
     }
@@ -3232,7 +3244,7 @@ async fn prepare_oauth_flow(
     } else {
         oauth::oauth_http_client().map_err(oauth::OAuthRequestError::Permanent)?
     };
-    let challenge = www_authenticate
+    let mut challenge = www_authenticate
         .map(oauth::parse_bearer_challenge)
         .unwrap_or_default();
     let (metadata, registration, scopes, consent_source) = if desktop {
@@ -3258,16 +3270,18 @@ async fn prepare_oauth_flow(
         (
             metadata,
             registration,
-            retained
-                .as_ref()
-                .map_or_else(|| scopes.to_vec(), |request| request.scopes.clone()),
-            retained
-                .as_ref()
-                .map_or(ConsentSource::DesktopConfiguration, retained_consent_source),
+            match retained.as_ref().map(|request| &request.scope_request) {
+                Some(RetainedScopeRequest::Explicit { scopes, .. }) => scopes.clone(),
+                Some(RetainedScopeRequest::Discover) | None => scopes.to_vec(),
+            },
+            match retained.as_ref().map(|request| &request.scope_request) {
+                Some(RetainedScopeRequest::Explicit { source, .. }) => *source,
+                Some(RetainedScopeRequest::Discover) | None => ConsentSource::DesktopConfiguration,
+            },
         )
     } else {
-        let prm =
-            discover_oauth_resource_metadata(&client, url, &challenge, retained.as_ref()).await?;
+        let prm = discover_oauth_resource_metadata(&client, url, &mut challenge, retained.as_ref())
+            .await?;
         let bound = if let Some(id) = retained
             .as_ref()
             .and_then(|request| request.loopback_registration_id)
@@ -3332,17 +3346,16 @@ async fn prepare_oauth_flow(
             .await
             .map_err(oauth::OAuthRequestError::Permanent)?
         };
-        let (scopes, consent_source) = retained.as_ref().map_or_else(
-            || {
-                ordinary_oauth_scopes(
-                    configured_oauth,
-                    &challenge,
-                    prm.scopes_supported,
-                    &extra_scopes,
-                )
-            },
-            |request| (request.scopes.clone(), retained_consent_source(request)),
-        );
+        let (scopes, consent_source) = match retained.as_ref().map(|request| &request.scope_request)
+        {
+            Some(RetainedScopeRequest::Explicit { scopes, source }) => (scopes.clone(), *source),
+            Some(RetainedScopeRequest::Discover) | None => ordinary_oauth_scopes(
+                configured_oauth,
+                &challenge,
+                prm.scopes_supported,
+                &extra_scopes,
+            ),
+        };
         (metadata, registration, scopes, consent_source)
     };
 
@@ -3369,10 +3382,21 @@ async fn prepare_oauth_flow(
             .append_pair("prompt", "consent select_account");
         auth_url = url.to_string();
     }
+    let scope = if retained
+        .as_ref()
+        .is_some_and(|request| matches!(request.scope_request, RetainedScopeRequest::Discover))
+        && challenge
+            .get("scope")
+            .is_some_and(|raw| !oauth::exact_scope_evidence(raw))
+    {
+        EffectiveScopeV1::Unproven
+    } else {
+        observe_effective_consent_scope(&auth_url, &scopes)
+    };
     let flow = PendingAuthFlow {
         consent_request: Some(ConsentRequestV1 {
             source: consent_source,
-            scope: observe_effective_consent_scope(&auth_url, &scopes),
+            scope,
         }),
         www_authenticate: www_authenticate.map(str::to_owned),
         owner: None,
