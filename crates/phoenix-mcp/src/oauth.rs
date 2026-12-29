@@ -14,6 +14,9 @@ use base64::Engine as _;
 use phoenix_core::domain::mcp_consent::{
     exact_scope_tokens_v1, ConsentRequestV1, LegacyScopeSnapshot, ScopeObservation,
 };
+use phoenix_core::mcp_oauth_grant::{
+    exact_gmail_desktop_scopes, GMAIL_DESKTOP_MANAGEMENT_SCOPES, GMAIL_DESKTOP_READ_SCOPES,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -59,7 +62,8 @@ pub struct LoopbackRegistration {
 }
 
 pub use phoenix_core::mcp_oauth_grant::{
-    GmailDesktopBinding, McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
+    GmailDesktopBinding, GmailDesktopManagementUpgrade, McpOAuthGrantId, McpOAuthRefreshTarget,
+    NativeOAuthGrantCandidate,
 };
 
 /// OAuth credentials for one MCP server, audience-bound to `resource`.
@@ -179,6 +183,25 @@ pub trait OAuthStore: Send + Sync {
     ) -> Result<bool, String> {
         Err("Ready OAuth replacement is unsupported by this store".into())
     }
+
+    /// Save a management grant only over the exact configured read-only predecessor.
+    /// A mismatch, unsupported store, or rejected guard returns `false` without
+    /// changing the saved row. The synchronous guard runs at the final save
+    /// boundary while the store owns the write; it must not reenter the store.
+    #[allow(clippy::too_many_arguments)]
+    async fn upgrade_gmail_desktop_grant(
+        &self,
+        _predecessor: McpOAuthGrantId,
+        _expected_scopes: &[String],
+        _expected_target: &McpOAuthRefreshTarget,
+        _upgrade: GmailDesktopManagementUpgrade,
+        _replacement: McpOAuthGrantId,
+        _token: &OAuthTokenWrite,
+        _can_commit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     async fn refresh_token(
         &self,
         predecessor: McpOAuthGrantId,
@@ -235,6 +258,22 @@ pub trait OAuthStore: Send + Sync {
         server_name: &str,
         predecessor: McpOAuthGrantId,
     ) -> Result<(), String>;
+    async fn saved_gmail_management_grants(
+        &self,
+    ) -> Result<Vec<(String, McpOAuthGrantId)>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn remove_gmail_management_grant(
+        &self,
+        _server_name: &str,
+        _grant: McpOAuthGrantId,
+    ) -> Result<bool, String> {
+        Err("Gmail Desktop management grant removal is unsupported by this store".into())
+    }
+
+    /// Automatic slot cleanup; leaves saved Gmail Desktop management grants intact.
+    /// Configuration removal uses `record_removal` and `complete_removal`.
     async fn delete_token(&self, server_name: &str) -> Result<(), String>;
     async fn record_removal(&self, server_name: &str) -> Result<(), String>;
     async fn pending_removals(&self) -> Result<Vec<String>, String>;
@@ -259,6 +298,28 @@ pub struct MemoryOAuthStore {
     pub(crate) fail_next_refresh_write: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) before_ready_write_guard: std::sync::Mutex<Option<ReadyWriteProbe>>,
+}
+
+#[cfg(test)]
+impl MemoryOAuthStore {
+    fn run_ready_write_probe(&self) {
+        if let Some(probe) = self.before_ready_write_guard.lock().unwrap().take() {
+            probe();
+        }
+    }
+}
+
+fn exact_management_scopes(scopes: &[String]) -> bool {
+    exact_gmail_desktop_scopes(
+        scopes.iter().map(String::as_str),
+        &GMAIL_DESKTOP_MANAGEMENT_SCOPES,
+    )
+}
+
+fn protects_saved_desktop_grant(token: &OAuthTokenWrite) -> bool {
+    token.gmail_desktop_binding.is_some_and(|binding| {
+        binding.is_management() || !crate::ember_desktop_read_only_scopes(&token.scopes)
+    })
 }
 
 #[async_trait]
@@ -364,7 +425,8 @@ impl OAuthStore for MemoryOAuthStore {
         target: &McpOAuthRefreshTarget,
         scopes: &[String],
     ) -> Result<Option<NativeOAuthGrantCandidate>, String> {
-        if self.removals.lock().unwrap().contains(server) {
+        let removals = self.removals.lock().unwrap();
+        if removals.contains(server) {
             return Ok(None);
         }
         Ok(self.tokens.lock().unwrap().get(server).and_then(|record| {
@@ -374,15 +436,29 @@ impl OAuthStore for MemoryOAuthStore {
                 && token.refresh_target.as_ref() == Some(target)
                 && token.loopback_registration_id.is_none()
                 && (!record.is_expired() || token.refresh_token.is_some())
-                && scopes.iter().all(|scope| token.scopes.contains(scope))
-                && token.scopes.iter().all(|scope| scopes.contains(scope)))
+                && if binding.is_management() {
+                    exact_management_scopes(&token.scopes) && exact_management_scopes(scopes)
+                } else {
+                    scopes.iter().all(|scope| token.scopes.contains(scope))
+                        && token.scopes.iter().all(|scope| scopes.contains(scope))
+                })
             .then_some(NativeOAuthGrantCandidate::RefreshBound(record.grant_id))
         }))
     }
 
     async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
+        let mut tokens = self.tokens.lock().unwrap();
+        if token
+            .gmail_desktop_binding
+            .is_some_and(GmailDesktopBinding::is_management)
+            || tokens
+                .get(&token.server_name)
+                .is_some_and(|record| protects_saved_desktop_grant(&record.token))
+        {
+            return Err("Saved Gmail Desktop grant is protected from ordinary replacement".into());
+        }
         let grant_id = McpOAuthGrantId::generate();
-        self.tokens.lock().unwrap().insert(
+        tokens.insert(
             token.server_name.clone(),
             OAuthTokenRecord {
                 grant_id,
@@ -462,17 +538,73 @@ impl OAuthStore for MemoryOAuthStore {
                         .is_none_or(|token| token.trim().is_empty())
             })
             || old.token.gmail_desktop_binding != token.gmail_desktop_binding
-            || (token.gmail_desktop_binding.is_some()
-                && (expected_target.is_none() || token.loopback_registration_id.is_some()))
+            || token.gmail_desktop_binding.is_some_and(|binding| {
+                binding.is_management()
+                    || expected_target.is_none()
+                    || token.loopback_registration_id.is_some()
+            })
             || old.token.scopes != expected_scopes
             || expected_scopes.is_empty()
         {
             return Ok(false);
         }
         #[cfg(test)]
-        if let Some(probe) = self.before_ready_write_guard.lock().unwrap().take() {
-            probe();
+        self.run_ready_write_probe();
+        if !can_commit() {
+            return Ok(false);
         }
+        *old = OAuthTokenRecord {
+            grant_id: replacement,
+            token: token.clone(),
+        };
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upgrade_gmail_desktop_grant(
+        &self,
+        predecessor: McpOAuthGrantId,
+        expected_scopes: &[String],
+        expected_target: &McpOAuthRefreshTarget,
+        upgrade: GmailDesktopManagementUpgrade,
+        replacement: McpOAuthGrantId,
+        token: &OAuthTokenWrite,
+        can_commit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, String> {
+        if predecessor == replacement
+            || token.gmail_desktop_binding != Some(upgrade.target())
+            || token.refresh_target.as_ref() != Some(expected_target)
+            || token.loopback_registration_id.is_some()
+            || token.expires_at <= now_unix()
+            || token
+                .refresh_token
+                .as_deref()
+                .is_none_or(|refresh| refresh.trim().is_empty())
+            || !exact_gmail_desktop_scopes(
+                expected_scopes.iter().map(String::as_str),
+                &GMAIL_DESKTOP_READ_SCOPES,
+            )
+            || !exact_management_scopes(&token.scopes)
+        {
+            return Ok(false);
+        }
+        let removals = self.removals.lock().unwrap();
+        let mut tokens = self.tokens.lock().unwrap();
+        let Some(old) = tokens.get_mut(&token.server_name) else {
+            return Ok(false);
+        };
+        if removals.contains(&token.server_name)
+            || old.grant_id != predecessor
+            || old.token.resource != token.resource
+            || old.token.scopes != expected_scopes
+            || old.token.gmail_desktop_binding != Some(upgrade.predecessor())
+            || old.token.refresh_target.as_ref() != Some(expected_target)
+            || old.token.loopback_registration_id.is_some()
+        {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        self.run_ready_write_probe();
         if !can_commit() {
             return Ok(false);
         }
@@ -508,7 +640,19 @@ impl OAuthStore for MemoryOAuthStore {
         {
             return Ok(false);
         }
-        current.token = token.clone();
+        if token
+            .gmail_desktop_binding
+            .is_some_and(GmailDesktopBinding::is_management)
+        {
+            if !exact_management_scopes(&token.scopes) {
+                return Ok(false);
+            }
+            current.token.access_token.clone_from(&token.access_token);
+            current.token.refresh_token.clone_from(&token.refresh_token);
+            current.token.expires_at = token.expires_at;
+        } else {
+            current.token.clone_from(token);
+        }
         Ok(true)
     }
 
@@ -518,17 +662,58 @@ impl OAuthStore for MemoryOAuthStore {
         predecessor: McpOAuthGrantId,
     ) -> Result<(), String> {
         let mut tokens = self.tokens.lock().unwrap();
-        if tokens
-            .get(server_name)
-            .is_some_and(|token| token.grant_id == predecessor)
-        {
+        if tokens.get(server_name).is_some_and(|record| {
+            record.grant_id == predecessor && !protects_saved_desktop_grant(&record.token)
+        }) {
             tokens.remove(server_name);
         }
         Ok(())
     }
 
+    async fn saved_gmail_management_grants(
+        &self,
+    ) -> Result<Vec<(String, McpOAuthGrantId)>, String> {
+        let tokens = self.tokens.lock().unwrap();
+        Ok(tokens
+            .iter()
+            .filter(|(_, record)| {
+                record
+                    .token
+                    .gmail_desktop_binding
+                    .is_some_and(GmailDesktopBinding::is_management)
+            })
+            .map(|(name, record)| (name.clone(), record.grant_id))
+            .collect())
+    }
+
+    async fn remove_gmail_management_grant(
+        &self,
+        server_name: &str,
+        grant: McpOAuthGrantId,
+    ) -> Result<bool, String> {
+        let mut tokens = self.tokens.lock().unwrap();
+        if tokens.get(server_name).is_some_and(|record| {
+            record.grant_id == grant
+                && record
+                    .token
+                    .gmail_desktop_binding
+                    .is_some_and(GmailDesktopBinding::is_management)
+        }) {
+            tokens.remove(server_name);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     async fn delete_token(&self, server_name: &str) -> Result<(), String> {
-        self.tokens.lock().unwrap().remove(server_name);
+        let mut tokens = self.tokens.lock().unwrap();
+        if tokens
+            .get(server_name)
+            .is_some_and(|record| !protects_saved_desktop_grant(&record.token))
+        {
+            tokens.remove(server_name);
+        }
         Ok(())
     }
 
@@ -548,7 +733,9 @@ impl OAuthStore for MemoryOAuthStore {
 
     async fn complete_removal(&self, server_name: &str) -> Result<(), String> {
         let mut removals = self.removals.lock().unwrap();
-        self.tokens.lock().unwrap().remove(server_name);
+        self.tokens.lock().unwrap().retain(|name, record| {
+            name != server_name || protects_saved_desktop_grant(&record.token)
+        });
         removals.remove(server_name);
         Ok(())
     }
@@ -757,6 +944,8 @@ pub struct AuthServerMetadata {
 /// # Errors
 /// Returns a display string when the TLS backend cannot be initialized.
 pub fn oauth_http_client() -> Result<reqwest::Client, String> {
+    #[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+    super::gmail_desktop::reject_non_desktop_fixture_http()?;
     reqwest::Client::builder()
         .timeout(OAUTH_HTTP_TIMEOUT)
         .build()
@@ -764,6 +953,8 @@ pub fn oauth_http_client() -> Result<reqwest::Client, String> {
 }
 
 pub(crate) fn pinned_oauth_http_client() -> Result<reqwest::Client, String> {
+    #[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+    super::gmail_desktop::reject_non_desktop_fixture_http()?;
     reqwest::Client::builder()
         .timeout(OAUTH_HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -776,6 +967,8 @@ pub(super) fn usable_broker_bearer(token: &str) -> bool {
 }
 
 pub(crate) fn broker_oauth_http_client() -> Result<reqwest::Client, String> {
+    #[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+    super::gmail_desktop::reject_non_desktop_fixture_http()?;
     reqwest::Client::builder()
         .timeout(OAUTH_HTTP_TIMEOUT)
         .https_only(true)
@@ -1791,6 +1984,10 @@ tokio::task_local! {
 
 #[cfg(not(test))]
 fn gmail_desktop_token_endpoint() -> String {
+    #[cfg(feature = "gmail-desktop-test-support")]
+    if let Some(url) = super::gmail_desktop::fixture_url(super::gmail_desktop::TOKEN_ENDPOINT) {
+        return url.to_string();
+    }
     super::gmail_desktop::TOKEN_ENDPOINT.to_owned()
 }
 
@@ -1835,6 +2032,10 @@ async fn fetch_gmail_desktop_metadata(
         .expect("Gmail Desktop discovery tests must provide a synthetic origin");
     #[cfg(test)]
     let url = endpoint.as_str();
+    #[cfg(all(not(test), feature = "gmail-desktop-test-support"))]
+    if let Some(endpoint) = super::gmail_desktop::fixture_url(url) {
+        return fetch_json(client, endpoint.as_str()).await;
+    }
     fetch_json(client, url).await
 }
 

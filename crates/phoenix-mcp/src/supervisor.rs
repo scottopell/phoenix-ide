@@ -112,15 +112,23 @@ pub(crate) enum DispatchEpoch {
     OwnerGrant(Option<u64>),
 }
 
+pub(crate) enum ReadyCutover {
+    Serve,
+    SaveManagement,
+}
+
 pub(crate) enum ReadyReplacement {
     Refused(McpServer),
     SessionConflict(McpServer),
     SaveFailed(McpServer),
     Published(u64),
     CommittedButUnavailable(McpServer, u64),
+    SavedManagement(McpServer),
 }
 
 pub(crate) type CommitReady = futures::future::BoxFuture<'static, Result<bool, String>>;
+type CommitReadyReplacement =
+    futures::future::BoxFuture<'static, Result<Option<ReadyCutover>, String>>;
 
 pub(crate) enum BrokerReconciliation {
     Preserve(crate::BrokerRenewalError),
@@ -531,7 +539,7 @@ impl SupervisorHandle {
         epoch: u64,
         predecessor: crate::McpOAuthGrantId,
         server: McpServer,
-        commit: CommitReady,
+        commit: CommitReadyReplacement,
     ) -> Result<ReadyReplacement, String> {
         let (reply, receive) = oneshot::channel();
         if let Err(error) = self
@@ -880,7 +888,7 @@ enum Command {
         epoch: u64,
         predecessor: crate::McpOAuthGrantId,
         server: McpServer,
-        commit: CommitReady,
+        commit: CommitReadyReplacement,
         reply: oneshot::Sender<ReadyReplacement>,
     },
     Reconfigure {
@@ -1210,9 +1218,9 @@ impl Actor {
                     let _ = reply.send(ReadyReplacement::SessionConflict(server));
                     return;
                 }
-                match commit.await {
-                    Ok(true) => {}
-                    Ok(false) => {
+                let cutover = match commit.await {
+                    Ok(Some(cutover)) => cutover,
+                    Ok(None) => {
                         let _ = reply.send(ReadyReplacement::Refused(server));
                         return;
                     }
@@ -1221,7 +1229,7 @@ impl Actor {
                         let _ = reply.send(ReadyReplacement::SaveFailed(server));
                         return;
                     }
-                }
+                };
                 for cancellation in self.active_calls.values() {
                     cancellation.cancel();
                 }
@@ -1232,7 +1240,18 @@ impl Actor {
                 self.oauth_plan = None;
                 self.retry_attempt = 0;
                 self.snapshot.next_retry_at = None;
-                if let Err(error) = self.stop_server().await {
+                let teardown = self.stop_server().await;
+                if matches!(cutover, ReadyCutover::SaveManagement) {
+                    self.state = SupervisorState::Failed;
+                    let message = "Gmail Desktop management login saved; the connection requires the exact Ember grant pin";
+                    self.publish_snapshot(
+                        Some(compose_teardown_error(message.into(), teardown)),
+                        None,
+                    );
+                    let _ = reply.send(ReadyReplacement::SavedManagement(server));
+                    return;
+                }
+                if let Err(error) = teardown {
                     self.publish_snapshot(Some(error), None);
                     let _ = reply.send(ReadyReplacement::CommittedButUnavailable(
                         server, self.epoch,
@@ -1336,6 +1355,12 @@ impl Actor {
                     )));
                     return;
                 };
+                if server.transport.requires_reviewed_pin() && dispatch_guard.is_none() {
+                    let _ = reply.send(Err(McpOneShotError::NotDispatched(
+                        "Gmail Desktop management calls require a verified selection".into(),
+                    )));
+                    return;
+                }
                 if let Some(guard) = &dispatch_guard {
                     let current = server.installed_grant() == Some(guard.grant_id())
                         && tokio::select! {
@@ -1471,6 +1496,12 @@ impl Actor {
                     let _ = reply.send(Err(self.not_ready_message()));
                     return;
                 };
+                if server.transport.requires_reviewed_pin() && binding.is_none() {
+                    let _ = reply.send(Err(
+                        "Gmail Desktop management inspection requires a verified selection".into(),
+                    ));
+                    return;
+                }
                 let epoch = self.epoch;
                 let guard = if let Some((expected_epoch, guard)) = binding {
                     if epoch != expected_epoch
@@ -2856,7 +2887,7 @@ mod epoch_tests {
                         Box::pin(async move {
                             saving.send(()).unwrap();
                             save_allowed.await.unwrap();
-                            Ok(true)
+                            Ok(Some(ReadyCutover::Serve))
                         }),
                     )
                     .await
@@ -2953,7 +2984,12 @@ mod epoch_tests {
             let actor = actor.clone();
             async move {
                 actor
-                    .replace_ready(epoch, old_grant, candidate, Box::pin(async { Ok(true) }))
+                    .replace_ready(
+                        epoch,
+                        old_grant,
+                        candidate,
+                        Box::pin(async { Ok(Some(ReadyCutover::Serve)) }),
+                    )
                     .await
                     .unwrap()
             }
@@ -2982,6 +3018,44 @@ mod epoch_tests {
         );
         assert!(matches!(actor.snapshot().state, SupervisorState::Failed));
         actor.remove().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ready_management_save_stays_nonserving_even_when_predecessor_teardown_fails() {
+        for failures in [0, 1] {
+            let (mut old, retirements) = retry_shutdown_server(failures);
+            let config = http_config();
+            old.config = config.clone();
+            let old_bearer = OAuthBearer::for_test("read-only");
+            let predecessor = old_bearer.grant_id;
+            *old.oauth_bearer.write().unwrap() = Some(old_bearer);
+            let actor = SupervisorHandle::connected_from_source(old, true);
+
+            let (candidate, _, _) = server(config.clone());
+            *candidate.oauth_bearer.write().unwrap() = Some(OAuthBearer::for_test("management"));
+            let result = actor
+                .replace_ready(
+                    0,
+                    predecessor,
+                    candidate,
+                    Box::pin(async { Ok(Some(ReadyCutover::SaveManagement)) }),
+                )
+                .await
+                .unwrap();
+            let ReadyReplacement::SavedManagement(candidate) = result else {
+                panic!("a saved management candidate must not be published or reconnected");
+            };
+            candidate.transport.shutdown_pinned().await.unwrap();
+            let snapshot = actor.snapshot();
+            assert_eq!(snapshot.config, config);
+            assert_eq!(snapshot.epoch, 1);
+            assert!(matches!(snapshot.state, SupervisorState::Failed));
+            assert!(snapshot.pending_oauth_url.is_none());
+            assert!(snapshot.next_retry_at.is_none());
+            assert_eq!(retirements.load(Ordering::SeqCst), 1);
+            actor.remove().await.unwrap();
+            assert_eq!(retirements.load(Ordering::SeqCst), 1 + failures);
+        }
     }
 
     #[tokio::test]

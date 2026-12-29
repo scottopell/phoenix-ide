@@ -1157,7 +1157,7 @@ export class MessageSliceAlignmentError extends Error {
   }
 }
 
-export type McpConnState = 'connecting' | 'recovering' | 'ready' | 'unauthorized' | 'failed';
+export type McpConnState = 'connecting' | 'recovering' | 'ready' | 'unauthorized' | 'failed' | 'dormant';
 export type McpTransportKind = 'stdio' | 'http';
 export type McpAuthKind = 'none' | 'static' | 'oauth';
 
@@ -1176,7 +1176,10 @@ export interface McpServerStatus {
   can_reauthorize?: boolean;
   fresh_permissions_predecessor?: string;
   replacement_predecessor?: string;
+  saved_management_grant?: string;
   reauthorization_login_expired?: boolean;
+  /** Preparing this replacement requests additional Gmail permissions. */
+  reauthorization_adds_gmail_permissions?: boolean;
   ready_reauthorization_status?: 'no_pending_attempt' | 'pending' | 'unavailable';
   ready_reauthorization_attempt_id?: string;
   /** Failure cause when state = failed; cleared on a successful reconnect. */
@@ -2961,10 +2964,11 @@ export const api = {
     return ceiling;
   },
 
-  async reauthorizeMcpServer(name: string, replacePredecessor?: string, fresh?: { predecessor: string; permissions: string }): Promise<{ authorization_url: string; attempt_id: string } | { error: 'provider_scope_conflict' | 'fresh_request_not_within_saved_ceiling' }> {
-    if (replacePredecessor !== undefined && fresh !== undefined) throw new Error('Choose one sign-in request');
+  async reauthorizeMcpServer(name: string, replacePredecessor?: string, selection?: true | { predecessor: string; permissions: string }): Promise<{ authorization_url: string; attempt_id: string } | { error: 'provider_scope_conflict' | 'fresh_request_not_within_saved_ceiling' }> {
+    const fresh = selection === true ? undefined : selection;
+    if ((replacePredecessor !== undefined && fresh !== undefined) || (replacePredecessor === undefined && selection === true)) throw new Error('Choose one sign-in request');
     const review = fresh === undefined
-      ? (replacePredecessor === undefined ? undefined : { replace_predecessor: replacePredecessor })
+      ? (replacePredecessor === undefined ? undefined : { replace_predecessor: replacePredecessor, ...(selection === true && { gmail_management: true }) })
       : { fresh_permissions: fresh.permissions, fresh_predecessor: fresh.predecessor };
     const resp = await fetch(`/api/mcp/servers/${encodeURIComponent(name)}/reauthorize`, {
       method: 'POST', cache: 'no-store',
@@ -2980,6 +2984,13 @@ export const api = {
     }
     if (!resp.ok) throw new Error('Failed to start MCP sign-in');
     return resp.json();
+  },
+
+  async removeSavedMcpManagementGrant(name: string, grant: string): Promise<void> {
+    const resp = await fetch(`/api/mcp/servers/${encodeURIComponent(name)}/saved-management-grant/${encodeURIComponent(grant)}`, {
+      method: 'DELETE', cache: 'no-store',
+    });
+    if (!resp.ok) throw new Error('Failed to remove the saved Gmail login');
   },
 
   async disableMcpServer(name: string): Promise<void> {

@@ -42,17 +42,85 @@ impl FromStr for McpOAuthGrantId {
 
 /// Nonsecret fingerprint binding a Gmail Desktop grant to its opened-file facts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct GmailDesktopBinding([u8; 32]);
+pub enum GmailDesktopBinding {
+    Configured([u8; 32]),
+    SharedManagement([u8; 32]),
+}
 
 impl GmailDesktopBinding {
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self::Configured(bytes)
     }
 
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+        match self {
+            Self::Configured(bytes) | Self::SharedManagement(bytes) => bytes,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_management(self) -> bool {
+        matches!(self, Self::SharedManagement(_))
+    }
+}
+
+pub const GMAIL_DESKTOP_READ_SCOPES: [&str; 2] = [
+    "https://www.googleapis.com/auth/gmail.messages.readonly",
+    "https://www.googleapis.com/auth/gmail.labels.readonly",
+];
+
+pub const GMAIL_DESKTOP_MANAGEMENT_SCOPES: [&str; 4] = [
+    GMAIL_DESKTOP_READ_SCOPES[0],
+    GMAIL_DESKTOP_READ_SCOPES[1],
+    "https://www.googleapis.com/auth/gmail.messages.modify",
+    "https://www.googleapis.com/auth/gmail.settings.filters.readonly",
+];
+
+#[must_use]
+pub fn exact_gmail_desktop_scopes<'a>(
+    scopes: impl Iterator<Item = &'a str> + Clone,
+    expected: &[&str],
+) -> bool {
+    scopes.clone().count() == expected.len()
+        && expected
+            .iter()
+            .all(|scope| scopes.clone().any(|actual| actual == *scope))
+}
+
+/// The only cross-scope Desktop replacement. Its target is distinct from a
+/// Desktop grant saved by ordinary configured-scope consent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GmailDesktopManagementUpgrade {
+    predecessor: GmailDesktopBinding,
+}
+
+impl GmailDesktopManagementUpgrade {
+    #[must_use]
+    pub const fn new(predecessor: GmailDesktopBinding) -> Option<Self> {
+        match predecessor {
+            GmailDesktopBinding::Configured(_) => Some(Self { predecessor }),
+            GmailDesktopBinding::SharedManagement(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn predecessor(self) -> GmailDesktopBinding {
+        self.predecessor
+    }
+
+    #[must_use]
+    pub fn target(self) -> GmailDesktopBinding {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"phoenix-gmail-desktop-shared-management-v1\0");
+        hash.update(self.predecessor.as_bytes());
+        for scope in GMAIL_DESKTOP_MANAGEMENT_SCOPES {
+            hash.update(scope.as_bytes());
+            hash.update([0]);
+        }
+        GmailDesktopBinding::SharedManagement(hash.finalize().into())
     }
 }
 

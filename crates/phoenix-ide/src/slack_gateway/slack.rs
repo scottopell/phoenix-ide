@@ -215,7 +215,7 @@ impl Slack {
                     McpConnState::Connecting => "connecting",
                     McpConnState::Recovering => "recovering",
                     McpConnState::Unauthorized => "awaiting_authentication",
-                    McpConnState::Ready | McpConnState::Failed => "failed",
+                    McpConnState::Ready | McpConnState::Failed | McpConnState::Dormant => "failed",
                 },
                 None => "failed",
             }

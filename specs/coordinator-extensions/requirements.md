@@ -206,17 +206,20 @@ exact string equality. `grant_id` SHALL identify the currently saved OAuth grant
 for that exact native user slot; a server name, successful sign-in, ready
 connection or tool list alone SHALL NOT authorize a Coordinator. A grant is eligible
 only if its authorization-code exchange recorded the issuer, token endpoint,
-and client identity. A Gmail Desktop grant additionally requires exactly the
-`https://www.googleapis.com/auth/gmail.messages.readonly` and
-`https://www.googleapis.com/auth/gmail.labels.readonly` scopes. Before enabling a
-Gmail Desktop pin, the operator SHALL compare the exact grant ID from the
+and client identity. A Gmail Desktop grant additionally requires the exact
+read-only scope set in [REQ-MCP-023](../mcp/requirements.md), or, for Ember alone,
+the exact management scope set and current protected opt-in in REQ-MCP-025.
+Management eligibility SHALL NOT supply a second selection or allow a named
+Coordinator reference. Before enabling a Gmail Desktop pin, the operator SHALL
+compare the exact grant ID from the
 successful native sign-in receipt with the eligible grant ID returned by the
 owner-only direct same-host `ember_grant` inspection. A slot inspection alone
 SHALL NOT stand in for a reviewed sign-in. If the receipt is absent, expired,
 or does not match the eligible grant, the operator SHALL NOT enable a pin for
 that grant. For a working slot, use explicit owner replacement under
-REQ-MCP-022 when offered. Removing the slot and reloading can delete the saved
-grant; adding it back does not restore it. Ordinary refresh preserves the existing
+REQ-MCP-022 when offered. Removing the slot and reloading can delete an ordinary
+saved grant; adding it back does not restore it. A saved management grant follows
+REQ-MCP-025's local inspection and explicit removal rules. Ordinary refresh preserves the existing
 grant lineage and does not require a new sign-in or pin.
 A pinned refresh SHALL use that recorded target without redirects or discovery
 from a rejection response and SHALL retain the saved grant identity. A rejected
@@ -251,10 +254,16 @@ descriptions and results cannot grant it. Activation-policy changes SHALL take
 effect only at Phoenix restart; native source changes and removal SHALL follow
 ordinary MCP reconciliation, and changed or unavailable bindings SHALL fail closed
 at both discovery and dispatch. Disabling a native source takes effect through
-ordinary reconciliation; removing its pin also requires Phoenix restart to
-replace the activation snapshot. Neither action recalls a call already dispatched. A reference SHALL NOT introduce an extension UI,
-UI navigation requirement, OAuth broker dependency, broker configuration
-requirement or broker-runtime dependency. Ordinary MCP status and the existing
+ordinary reconciliation. Removing a pin requires Phoenix restart to replace the
+activation snapshot. For shared Gmail Desktop management under REQ-MCP-025,
+discovery, dispatch, and refresh SHALL require an exact match between the startup
+Ember pin and the current trusted Ember pin: endpoint, saved grant ID, and tool
+set. A missing or changed live pin SHALL withdraw management eligibility at the
+next check without waiting for restart; a new or changed selection SHALL NOT
+become eligible until Phoenix starts with that exact selection. Neither source
+nor pin changes recall a call already dispatched. A reference SHALL NOT introduce
+an extension UI, UI navigation requirement, OAuth broker dependency, broker
+configuration requirement or broker-runtime dependency. Ordinary MCP status and the existing
 broker status projection SHALL remain unchanged.
 
 Before configuring a pin, an operator SHALL verify the intended account through

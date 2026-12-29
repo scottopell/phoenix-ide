@@ -46,12 +46,13 @@ for the shared slot, remove the pin and restart while keeping the flag enabled.
 
 The flag alone does not activate Ember. With the flag set, a missing pin, changed
 grant, endpoint mismatch, or unavailable catalog withholds shared tools. With it
-omitted or false, ordinary tools and Ember's independent pin behave as before.
-A tool-name selection does not restrict arguments or enlarge provider OAuth scopes.
+omitted or false, ordinary tools and Ember's independent pin behave as before,
+except that a saved Gmail Desktop management grant never permits unshared ordinary
+access. A tool-name selection does not restrict arguments or enlarge provider OAuth scopes.
 
 ### Google Gmail Desktop client
 
-Native Phoenix TOML can opt in with `[mcp_servers.<slot>.oauth]`, `gmailDesktop = true`, `requireSignIn = true`, an explicit Desktop `clientId`, a nonempty `scopes` set, and either a loopback `callbackUrl` or `callbackPort`. This selects only `https://gmailmcp.googleapis.com/mcp/v1`, the Google Accounts issuer and authorization endpoint, and `https://oauth2.googleapis.com/token`. Phoenix does not follow redirects, substitute endpoints, or fall back to DCR for this mode. Phoenix requests only the configured scopes and rejects widened grants at exchange, refresh, and restore. PKCE and explicit first sign-in remain required. This does not establish live interoperability.
+Native Phoenix TOML can opt in with `[mcp_servers.<slot>.oauth]`, `gmailDesktop = true`, `requireSignIn = true`, an explicit Desktop `clientId`, the exact read-only `scopes` set below, and either a loopback `callbackUrl` or `callbackPort`. This selects only `https://gmailmcp.googleapis.com/mcp/v1`, the Google Accounts issuer and authorization endpoint, and `https://oauth2.googleapis.com/token`. Phoenix does not follow redirects, substitute endpoints, or fall back to DCR for this mode. PKCE and explicit first sign-in remain required. This does not establish live interoperability.
 
 Local configuration shape (placeholders only; this does not authorize a real account):
 
@@ -72,7 +73,43 @@ Only that opt-in reads `gmail-desktop-client.json` beside `$XDG_CONFIG_HOME/phoe
 
 If Google does not return a refresh token, the grant is usable only until the access token expires. Use **Sign in** on the Gmail slot when prompted to recover; the initial consent is not a promise of unattended refresh.
 
-A grant from this path is only eligible while its stored nonsecret binding matches the native slot's current config and the sidecar revision observed for the attempt. The contract makes no claim about detecting changes while Phoenix is stopped. Such grants are not eligible for broker use. Ember may reference one only through the existing generic native OAuth pin, and only when its saved grant has exactly `https://www.googleapis.com/auth/gmail.messages.readonly` and `https://www.googleapis.com/auth/gmail.labels.readonly`. This adds no Gmail-specific Ember permission or UI. The option itself does not qualify or activate tools. Existing public-client and DCR behavior remains unchanged when opted out.
+A grant from this path is only eligible while its stored nonsecret binding matches the native slot's current config and the sidecar revision observed for the attempt. The contract makes no claim about detecting changes while Phoenix is stopped. Such grants are not eligible for broker use. Ember uses the existing generic native OAuth pin; there is no Gmail-specific Ember permission or UI. Existing public-client and DCR behavior for other grants is unchanged.
+
+#### Gmail Desktop management: synthetic workflow only
+
+Use an isolated synthetic OAuth/MCP fixture, disposable Phoenix configuration and
+store, placeholder credentials, and fake tool names. Do not apply this procedure to
+Google or a real mailbox.
+
+1. Complete first sign-in with the exact two configured read-only scopes. Check
+   that management remains unavailable on first sign-in even with its separate
+   opt-in. Use the native user source's management opt-in; leave `oauth.scopes`
+   unchanged. Enable `share_ember_tools` separately if exercising ordinary calls.
+2. As the direct credential-verified local owner, use **Settings → MCP Connections → Sign in again**
+   and confirm the exact ready read-only predecessor. The separate consent asks
+   for the same two read-only scopes plus
+   `https://www.googleapis.com/auth/gmail.messages.modify` and
+   `https://www.googleapis.com/auth/gmail.settings.filters.readonly`. An abandoned
+   or failed attempt must not replace the old local login. A successful exact
+   replacement saves one grant with a fresh ID; do not expect the old grant or pin
+   to work afterward.
+3. Compare the exact-save receipt with eligible direct same-host `ember_grant`
+   inspection. If they match, replace the ID in the existing trusted Ember pin,
+   keep only reviewed synthetic names in its existing `tools` list, and restart
+   for the pin edit. Verify Ember and the ordinary shared path against their
+   current catalog; neither may send an unselected or unadvertised name. No
+   second allowlist or broad ordinary fallback is available.
+4. Withdraw the management opt-in or stale the pin and verify that the affected
+   tools are unavailable. Restart with management opted out and verify local
+   inspection and explicit removal still work without advertising or using that
+   grant. Removing local credentials does not revoke OAuth at the provider.
+
+Phoenix cannot compare provider accounts or keep a provider from revoking,
+rotating, or superseding the older authorization during consent. The fixed scope
+pair and its two management additions are Phoenix's requested sets, not evidence
+that Google accepts them, issues or renews a refresh token, or exposes any
+particular MCP tool. No live interoperability, tool effects, or hosted
+qualification is established by this workflow.
 
 | Requirement | Title | Status | Notes |
 |---|---|---|---|
@@ -98,8 +135,9 @@ A grant from this path is only eligible while its stored nonsecret binding match
 | REQ-MCP-020 | OAuth Redirect Origin Resolution | Complete | The redirect base is the canonical external origin: `PHOENIX_EXTERNAL_URL` override, else derived from the TLS host config (`ConfigSource::external_host`, first non-loopback host in order) + scheme + bind port (`resolve_external_origin`). Derived from trusted config, not request headers. A cached DCR client registered with a different `redirect_uri` is re-registered (`acquire_client_registration`; registrations carry the redirect_uri, phoenix-db migration 23). An all-interfaces bind that still resolves to loopback warns at startup and on every `unauthorized` status entry (`auth_redirect_warning`). A pre-configured client pinning a loopback `callbackPort` (its app allowlist Phoenix can't edit) uses an `http://localhost:<port>/callback` redirect and a loopback listener (`bind_loopback_listeners`/`run_loopback_redirect`, `OAuthRuntime::loopback_listeners`) — bound synchronously before the URL is surfaced (bind failure fails the flow), on both IP families, accepting until the flow resolves or 25 minutes expire — that 302-bounces the callback to the real route. An accepted callback with exactly one matching nonce retains thirty seconds for redirect completion without accepting new connections (`oauth_callback_near_deadline_retains_only_a_bounded_nonce_matched_grace`). |
 | REQ-MCP-021 | Explicit Environment for Stdio Servers | Implemented; local focused tests | `StdioTransport::spawn` builds its command with `env_clear`, the shared `phoenix_core::child_env::child_env` passthrough set, then the server's configured `env`. A spawn test asserts no test-process variable outside that set reaches the child and that configured entries do. Not yet deployed. ADR-310. |
 | REQ-MCP-022 | Owner Sign-In Again for a Ready Native OAuth Slot | Legacy path verified with a synthetic provider; bound replacement qualification pending | A direct credential-verified local owner confirms the exact saved predecessor for a bound login. Phoenix privately validates the candidate, rechecks the source before committing, then installs under the same supervisor. Status drops an exact stale attempt and distinguishes a temporary per-slot store failure. Synthetic coverage includes same-tab link recovery after a failed store read, a source change before callback, and a refused commit with the predecessor retained. ADR-388, ADR-396, ADR-399. |
-| REQ-MCP-023 | Opt-In Google Gmail Desktop OAuth Client | Implemented; synthetic macOS coverage; hosted qualification and live interoperability unverified | Native TOML opt-in, exact endpoints, protected fixed sibling sidecar, current-config/file-revision binding, broker exclusion; Ember eligibility is limited by ADR-394 to its generic exact pin and exact readonly scope set. |
+| REQ-MCP-023 | Opt-In Google Gmail Desktop OAuth Client | Implemented; synthetic macOS coverage; hosted qualification and live interoperability unverified | Native TOML opt-in, exact endpoints, protected fixed sibling sidecar, current-config/file-revision binding, broker exclusion, and the exact read-only default. See REQ-MCP-025 for the separate management path. |
 | REQ-MCP-024 | Use Ember's Native OAuth Tool Selection in Ordinary Conversations | Implemented; hosted verification required | `McpClientManager::shared_ember_binding`; parser, shared discovery/dispatch, and first-sign-in browser fixtures. |
+| REQ-MCP-025 | Explicit Gmail Desktop Management Replacement | Synthetic workflow documented; validation not established | Explicit owner replacement, single saved grant, and current opt-in and exact Ember pin at ordinary and Ember boundaries. No live-provider qualification. |
 
 Explicit loopback callbacks support `oauth.callbackUrl` for preconfigured and
 dynamically registered public clients, including a root path. Dynamic
@@ -157,8 +195,9 @@ grant ID or add it to the redirect URL. Open the link from that page in an
 owner-authenticated browser; the short-lived receipt shows the exact save, even
 if the slot is later replaced. Compare it with current `ember_grant` inspection
 before approving a pin. If the receipt is missing, expired, or does not match,
-do not pin the grant. Removing the slot and reloading deletes the saved grant;
-re-adding it is not recovery. Ordinary refresh preserves the saved grant lineage
+do not pin the grant. Removing the slot and reloading deletes ordinary saved
+credentials; re-adding it is not recovery. A saved Gmail Desktop management grant
+requires explicit local removal. Ordinary refresh preserves the saved grant lineage
 but does not issue a sign-in receipt.
 
 The owner-only same-host `ember_grant` status selector inspects an exact

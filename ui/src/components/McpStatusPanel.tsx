@@ -77,12 +77,12 @@ const REAUTHORIZATION_WINDOW_MS = 25 * 60 * 1000;
 
 type Reauthorization =
   | { kind: 'idle' | 'starting' | 'ended' }
-  | { kind: 'confirming'; predecessor: string | undefined }
+  | { kind: 'confirming'; predecessor: string | undefined; addsGmailPermissions: boolean }
   | { kind: 'failed'; message: string }
   | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number; opened: boolean };
 
 type SignInStatus =
-  | { kind: 'current'; canStart: boolean; freshPredecessor: string | undefined; loginExpired: boolean; predecessor: string | undefined; attemptId: string | undefined; requestedAt: number }
+  | { kind: 'current'; canStart: boolean; freshPredecessor: string | undefined; loginExpired: boolean; predecessor: string | undefined; addsGmailPermissions: boolean; attemptId: string | undefined; requestedAt: number }
   | { kind: 'checking' | 'stale'; needsCheck: boolean };
 
 function McpSavedPermissionCeiling({ name, predecessor }: { name: string; predecessor: string }) {
@@ -134,6 +134,8 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   const [observedPending, setObservedPending] = useState(false);
   const current = status.kind === 'current' ? status : undefined;
   const canStart = current?.canStart === true && current.attemptId === undefined;
+  const confirmationMatches = asking && canStart && current.predecessor === state.predecessor
+    && current.addsGmailPermissions === state.addsGmailPermissions;
 
   useEffect(() => {
     if (asking) confirmation.current?.focus();
@@ -170,7 +172,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     setFreshPredecessor(undefined);
     setPermissions('');
     setState({ kind: 'failed', message: 'A separately reviewed request is no longer available. Check sign-in status before trying again.' });
-  } else if (state.kind === 'confirming' && current && (!canStart || current.predecessor !== state.predecessor)) {
+  } else if (asking && current && !confirmationMatches) {
     setState({ kind: 'idle' });
   }
 
@@ -181,7 +183,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   }
 
   async function start(event: React.MouseEvent<HTMLButtonElement>) {
-    if (!canStart || state.kind !== 'confirming' || current?.predecessor !== state.predecessor) return;
+    if (!confirmationMatches) return;
     const predecessor = state.predecessor;
     if (fresh && (current?.freshPredecessor !== freshPredecessor || predecessor !== undefined || !permissions.trim())) return;
 
@@ -192,7 +194,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
         ? await api.reauthorizeMcpServer(name, undefined, { predecessor: freshPredecessor, permissions })
         : predecessor === undefined
           ? await api.reauthorizeMcpServer(name)
-          : await api.reauthorizeMcpServer(name, predecessor);
+          : await api.reauthorizeMcpServer(name, predecessor, state.addsGmailPermissions ? true : undefined);
       if ('error' in result) {
         if (result.error === 'fresh_request_not_within_saved_ceiling') {
           const message = 'These permissions don’t fit the saved login. Use only provider-documented, space-separated permissions already granted to this connection, including any required in Settings. Phoenix didn’t replace the login.';
@@ -216,12 +218,19 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   }
 
   if (asking) {
+    const describedBy = `${confirmationDetails}-step${state.addsGmailPermissions ? ` ${confirmationDetails}-permissions` : ''} ${confirmationDetails}-risks`;
     return (
       <div className="mcp-reauthorize mcp-reauthorize-notice" role="group" ref={confirmation} tabIndex={-1}
-        aria-label={`Prepare sign-in for ${name}`} aria-describedby={`${confirmationDetails}-step ${confirmationDetails}-risks`}>
+        aria-label={`Prepare sign-in for ${name}`} aria-describedby={describedBy}>
         <div className="mcp-reauthorize-message" id={`${confirmationDetails}-step`}>
           This only prepares a link. You’ll sign in on the provider’s site.
         </div>
+        {state.addsGmailPermissions && (
+          <p className="mcp-reauthorize-details" id={`${confirmationDetails}-permissions`}>
+            This replacement requests two additional Gmail permissions: modify Gmail messages, including changing their
+            labels, and read Gmail filter settings.
+          </p>
+        )}
         <p className="mcp-reauthorize-details" id={`${confirmationDetails}-risks`}>
           {state.predecessor !== undefined ? (
             <>This replaces the login ordinary conversations use for {name}. Choose the intended account at the provider;
@@ -257,7 +266,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
               refreshStatus();
             }}>Check sign-in status</button>
           ) : (
-            <button type="button" className="btn-primary" disabled={!canStart || (fresh && (current?.freshPredecessor !== freshPredecessor || !permissions.trim()))} onClick={start}>{state.predecessor === undefined ? 'Prepare sign-in link' : 'Prepare replacement link'}</button>
+            <button type="button" className="btn-primary" disabled={!confirmationMatches || (fresh && (current?.freshPredecessor !== freshPredecessor || !permissions.trim()))} onClick={start}>{state.predecessor === undefined ? 'Prepare sign-in link' : 'Prepare replacement link'}</button>
           )}
           <button type="button" className="btn-secondary" onClick={() => {
             focusStep.current = false;
@@ -326,8 +335,9 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
         if (state.kind === 'failed' && canStart) setState({ kind: 'ended' });
         refreshStatus();
       }}>Check sign-in status</button>}
-      {action === 'start' && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => { setFreshPredecessor(undefined); setPermissions(''); setState({ kind: 'confirming', predecessor: current?.predecessor }); }}
-        aria-label={`Sign in again to ${name}`}>Sign in again</button>}
+      {action === 'start' && current && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => { setFreshPredecessor(undefined); setPermissions(''); setState({
+        kind: 'confirming', predecessor: current.predecessor, addsGmailPermissions: current.addsGmailPermissions,
+      }); }} aria-label={`Sign in again to ${name}`}>Sign in again</button>}
     </div>
   );
 }
@@ -446,6 +456,19 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
     }
   }, [readOnly, fetchStatus, showToast, showError]);
 
+  const removeSavedManagementGrant = async (name: string, grant: string) => {
+    if (!window.confirm(`Remove the saved Gmail login for ${name} from Phoenix? This does not revoke access at Google.`)) return;
+    setStatus(revalidateStatus);
+    try {
+      await api.removeSavedMcpManagementGrant(name, grant);
+      showToast('Removed the saved Gmail login.', 3000);
+    } catch {
+      showError('Could not remove the saved Gmail login. Check the current status and try again.', 5000);
+    } finally {
+      void fetchStatus(true);
+    }
+  };
+
   const toggleServer = useCallback((name: string) => {
     setExpandedServers(prev => {
       const next = new Set(prev);
@@ -553,7 +576,9 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                     {server.transport}{server.auth !== 'none' ? ` \u00B7 ${server.auth}` : ''}
                   </span>
                   <span className="mcp-server-state">
-                    {server.state === 'failed'
+                    {server.state === 'dormant'
+                      ? 'Saved Gmail login · not serving'
+                      : server.state === 'failed'
                       ? <span className="mcp-state-failed">failed</span>
                       : server.state === 'connecting' || server.state === 'recovering'
                         ? server.state
@@ -568,8 +593,26 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                   status={!reloading && status.kind === 'current'
                     ? server.ready_reauthorization_status === 'unavailable'
                       ? { kind: 'stale', needsCheck: true }
-                      : { kind: 'current', canStart: server.can_reauthorize === true, freshPredecessor: server.fresh_permissions_predecessor, loginExpired: server.reauthorization_login_expired === true, predecessor: server.replacement_predecessor, attemptId: server.ready_reauthorization_attempt_id, requestedAt: status.requestedAt }
+                      : {
+                        kind: 'current',
+                        canStart: server.can_reauthorize === true,
+                        freshPredecessor: server.fresh_permissions_predecessor,
+                        loginExpired: server.reauthorization_login_expired === true,
+                        predecessor: server.replacement_predecessor,
+                        addsGmailPermissions: server.reauthorization_adds_gmail_permissions === true,
+                        attemptId: server.ready_reauthorization_attempt_id,
+                        requestedAt: status.requestedAt,
+                      }
                     : { kind: status.kind === 'stale' ? 'stale' : 'checking', needsCheck: server.ready_reauthorization_attempt_id !== undefined || server.ready_reauthorization_status === 'unavailable' }} />
+              )}
+              {management && !readOnly && canToggle && server.saved_management_grant !== undefined && (
+                <div className="mcp-reauthorize">
+                  <button type="button" className="btn-secondary"
+                    aria-label={`Remove saved Gmail login for ${server.name}`}
+                    onClick={() => { if (server.saved_management_grant) void removeSavedManagementGrant(server.name, server.saved_management_grant); }}>
+                    Remove saved Gmail login
+                  </button>
+                </div>
               )}
               {expandedServers.has(server.name) && (
                 server.state === 'failed' || server.state === 'connecting' || server.state === 'recovering' ? (
