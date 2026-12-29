@@ -68,10 +68,11 @@ export function emberTrackingObservation(message: Message): TrackingObservation 
     || !string(message.display_data['productOccurrenceToken']))) return null;
   const content: unknown = message.content;
   if (!record(content, ['text', 'is_meta']) || content.is_meta !== true || !string(content.text)) return null;
-  const matchedPrefix = PREFIXES.find(prefix => content.text.startsWith(prefix));
+  const text = content.text;
+  const matchedPrefix = PREFIXES.find(prefix => text.startsWith(prefix));
   if (!matchedPrefix) return null;
   try {
-    const parsed: unknown = JSON.parse(content.text.slice(matchedPrefix.length));
+    const parsed: unknown = JSON.parse(text.slice(matchedPrefix.length));
     return observation(parsed) ? parsed : null;
   } catch {
     return null;
