@@ -9757,7 +9757,23 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
+    use sqlx::Connection as _;
     use std::os::unix::fs::DirBuilderExt;
+    struct ProbeGuard(std::sync::Arc<crate::runtime::creation_worker::ManagedContentionProbe>);
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            self.0.proceed.close();
+            let mut slot = crate::runtime::creation_worker::MANAGED_CONTENTION_PROBE
+                .lock()
+                .unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|probe| std::sync::Arc::ptr_eq(probe, &self.0))
+            {
+                *slot = None;
+            }
+        }
+    }
     let temp = tempfile::tempdir().unwrap();
     let parent = temp.path().join("compositions");
     std::fs::DirBuilder::new()
@@ -9853,7 +9869,6 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
             .await
             .unwrap();
     assert_eq!(member, 1);
-    use sqlx::Connection as _;
     let mut blocker = sqlx::SqliteConnection::connect_with(
         &sqlx::sqlite::SqliteConnectOptions::new().filename(temp.path().join("worker.db")),
     )
@@ -9869,21 +9884,6 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
         finished: finished_tx,
         persistence_errors: errors_tx,
     });
-    struct ProbeGuard(std::sync::Arc<crate::runtime::creation_worker::ManagedContentionProbe>);
-    impl Drop for ProbeGuard {
-        fn drop(&mut self) {
-            self.0.proceed.close();
-            let mut slot = crate::runtime::creation_worker::MANAGED_CONTENTION_PROBE
-                .lock()
-                .unwrap();
-            if slot
-                .as_ref()
-                .is_some_and(|probe| std::sync::Arc::ptr_eq(probe, &self.0))
-            {
-                *slot = None;
-            }
-        }
-    }
     let _guard = ProbeGuard(probe.clone());
     {
         let mut slot = crate::runtime::creation_worker::MANAGED_CONTENTION_PROBE
@@ -10020,10 +10020,12 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
         .unwrap()
         .unwrap();
     assert_eq!(claimed.job.request_id, request);
-    let mut stale = claimed.clone();
-    stale.claim.token = "stale-token".into();
+    let mut obsolete_claim = claimed.clone();
+    obsolete_claim.claim.token = "stale-token".into();
     assert_eq!(
-        db.settle_exhausted_managed_delivery(&stale).await.unwrap(),
+        db.settle_exhausted_managed_delivery(&obsolete_claim)
+            .await
+            .unwrap(),
         phoenix_db::ManagedDeliverySettlement::ClaimLost
     );
     let conversation = claimed.job.published_conversation_id.as_deref().unwrap();

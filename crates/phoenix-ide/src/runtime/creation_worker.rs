@@ -1159,7 +1159,7 @@ fn observe_contention_persistence_error(
 ) {
     let code = match error {
         crate::db::DbError::Sqlx(sqlx::Error::Database(error)) => {
-            error.code().map(|code| code.into_owned())
+            error.code().map(std::borrow::Cow::into_owned)
         }
         _ => None,
     };
@@ -1220,6 +1220,7 @@ async fn settle_exhausted_managed_delivery(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 #[cfg(unix)]
 async fn deliver_direct_project_objective(
     manager: &Arc<RuntimeManager>,
