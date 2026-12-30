@@ -4038,14 +4038,14 @@ fn managed_create_under_guard<T>(
 
 #[cfg(unix)]
 async fn managed_create_with_custody<T: Send + 'static>(
-    owner: crate::runtime::AdmittedOperation,
+    owner: Arc<crate::runtime::AdmittedOperation>,
     guard: tokio::sync::OwnedMutexGuard<()>,
     cancel: tokio_util::sync::CancellationToken,
     create: impl FnOnce() -> T + Send + 'static,
-) -> Result<(crate::runtime::AdmittedOperation, Option<T>), tokio::task::JoinError> {
+) -> Result<Option<T>, tokio::task::JoinError> {
     tokio::task::spawn_blocking(move || {
-        let result = managed_create_under_guard(guard, &cancel, create);
-        (owner, result)
+        let _owner = owner;
+        managed_create_under_guard(guard, &cancel, create)
     })
     .await
 }
@@ -4092,7 +4092,7 @@ async fn managed_create_retains_guard_when_waiter_is_dropped() {
 #[tokio::test]
 async fn managed_create_dropped_waiter_keeps_shutdown_drain_until_settlement() {
     let fence = crate::runtime::FatalLocalAuthorityFence::new();
-    let owner = fence.try_acquire().unwrap();
+    let owner = Arc::new(fence.try_acquire().unwrap());
     let lock = Arc::new(tokio::sync::Mutex::new(()));
     let guard = Arc::clone(&lock).lock_owned().await;
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -4103,12 +4103,13 @@ async fn managed_create_dropped_waiter_keeps_shutdown_drain_until_settlement() {
     let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
     let waiter = tokio::spawn(async move {
         let worker = tokio::spawn(async move {
-            let (owner, result) = managed_create_with_custody(owner, guard, cancel, move || {
-                started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            })
-            .await
-            .unwrap();
+            let result =
+                managed_create_with_custody(Arc::clone(&owner), guard, cancel, move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .await
+                .unwrap();
             assert!(result.is_some());
             written_tx.send(()).unwrap();
             settle_rx.await.unwrap();
@@ -4135,6 +4136,31 @@ async fn managed_create_dropped_waiter_keeps_shutdown_drain_until_settlement() {
     ));
     settle_tx.send(()).unwrap();
     finished_rx.await.unwrap();
+    drain.await;
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_create_worker_panic_keeps_drain_until_settlement() {
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let owner = Arc::new(fence.try_acquire().unwrap());
+    let guard = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+    let result = managed_create_with_custody(
+        Arc::clone(&owner),
+        guard,
+        tokio_util::sync::CancellationToken::new(),
+        || panic!("simulated filesystem worker panic"),
+    )
+    .await;
+    assert!(result.is_err());
+    fence.close_for_process_shutdown();
+    let drain = fence.wait_for_owners();
+    tokio::pin!(drain);
+    assert!(matches!(
+        futures::poll!(drain.as_mut()),
+        std::task::Poll::Pending
+    ));
+    drop(owner);
     drain.await;
 }
 
@@ -4180,7 +4206,7 @@ impl PrivateProjectToolExecutor {
                     use std::fmt::Write as _;
                     let args: ManagedCreateInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
                     crate::tools::managed_project_files::validate_leaf(&args.name).map_err(|error| format!("creation refused: {error}"))?;
-                    let owner = manager.acquire_local_authority_pass().map_err(|()| "creation refused: local authority is shutting down")?;
+                    let owner = Arc::new(manager.acquire_local_authority_pass().map_err(|()| "creation refused: local authority is shutting down")?);
                     let tool_use_id = ctx.tool_use_id().ok_or("managed create requires a tool-use identity")?.to_owned();
                     let cancel = ctx.cancel.clone();
                     let conversation_id = self.conversation_id.clone();
@@ -4217,13 +4243,9 @@ impl PrivateProjectToolExecutor {
                             }
                             return Err("creation cancelled before file dispatch; no file was created".into());
                         }
-                        let write = managed_create_with_custody(owner, guard, cancel, move || {
+                        let write = managed_create_with_custody(Arc::clone(&owner), guard, cancel, move || {
                             crate::tools::managed_project_files::create(&expected, &identity, &args.name, args.content.as_bytes())
                         }).await;
-                        let (_owner, write) = match write {
-                            Ok((owner, result)) => (Some(owner), Ok(result)),
-                            Err(error) => (None, Err(error)),
-                        };
                         let (outcome, message) = match &write {
                             Ok(Some(Ok(()))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Created, None),
                             Ok(None) => (phoenix_db::workflow::ManagedFileEffectOutcome::Refused("cancelled before file dispatch"), Some("creation cancelled before file dispatch; no file was created".into())),
@@ -4241,6 +4263,7 @@ impl PrivateProjectToolExecutor {
                         if !repository.settle_managed_file_effect(&token, outcome).await.map_err(|error| format!("creation settlement uncertain: {error}; {inspect}"))? {
                             return Err(format!("creation settlement uncertain; {inspect}"));
                         }
+                        drop(owner);
                         if let Some(message) = message { return Err(message); }
                         Ok(ToolOutput::success("Created the new file in checkout two."))
                     });
