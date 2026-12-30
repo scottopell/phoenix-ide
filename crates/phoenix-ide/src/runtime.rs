@@ -8791,7 +8791,9 @@ impl RuntimeManager {
             RuntimeMaterializationAdmission::PrivateDirectProject {
                 recovery_policy, ..
             } => recovery_policy.permits(&conv.state),
-            _ => true,
+            RuntimeMaterializationAdmission::Ordinary => true,
+            #[cfg(test)]
+            RuntimeMaterializationAdmission::PublishedProjectQualification { .. } => true,
         };
         #[cfg(not(unix))]
         let private_state_permitted = true;
