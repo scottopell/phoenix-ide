@@ -214,9 +214,7 @@ async fn durable_admission_survives_turn_cancellation_and_attempt_reclaim() {
 #[tokio::test]
 async fn lost_write_acknowledgements_are_unclassified_and_do_not_enable_replay() {
     use crate::workflow::LocalAuthorityResult::{DurableFactEstablished, DurableFactUnclassified};
-    let pool = fixture().await;
-    let repo = WorkflowRepository::new(pool);
-    let authority = authority();
+    let (repo, _pool, authority) = fixture().await;
     let first = admission(&authority);
     assert!(repo.admit_managed_file_effect(&first).await.unwrap());
     assert_eq!(
