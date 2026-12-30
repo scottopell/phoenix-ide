@@ -332,13 +332,6 @@
 .new-conv-textarea[hidden],
 .new-conv-textarea-mobile[hidden] { display: none; }
 
-@media (width <= 768px) {
-  .input-textarea-wrap:has(.dictation-launch) #message-input {
-    padding-right: calc(var(--composer-controls-width) + 56px);
-  }
-
-}
-
 .dictation-bar.is-choose .dictation-head { align-items: center; }
 
 .dictation-bar .dictation-saved-title {
