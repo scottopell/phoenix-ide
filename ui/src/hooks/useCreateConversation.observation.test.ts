@@ -745,13 +745,13 @@ describe('exact-request creation observation', () => {
       hook.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' });
     });
     apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
-    const originalSetItem = Storage.prototype.setItem;
-    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
-      if (key === 'phoenix-managed-recovery-draft') throw new Error('storage unavailable');
-      originalSetItem.call(this, key, value);
+    const storage = vi.spyOn(recoveryDraft, 'writeRecoveryDraft').mockImplementation(() => {
+      throw new Error('storage unavailable');
     });
     try {
       await act(async () => { await hook.result.current.handleSend(); });
+      expect(apiMock.createProductConversation).toHaveBeenCalledOnce();
+      expect(storage).toHaveBeenCalledOnce();
       expect(storedCreation()).toMatchObject({
         kind: 'uncertain', managedProjectId: 'selected-project',
         request: { request_id: 'request-2', objective: 'Edited recovery objective' },

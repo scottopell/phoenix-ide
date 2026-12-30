@@ -11089,20 +11089,22 @@ async fn managed_opening_recovers_across_process_restart() {
         })
         .await
         .expect("opening cancellation settled");
-        let outcome =
-            crate::send_chat_service::SendChatService::new(db.clone(), state.runtime.clone())
-                .send(crate::send_chat_service::SendChatRequest {
-                    conversation_id: id.clone(),
-                    origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
-                    text: "Follow-up after stopping opening".into(),
-                    message_id: "managed-stop-followup".into(),
-                    images: vec![],
-                    files: vec![],
-                    user_agent: None,
-                    expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
-                })
-                .await
-                .unwrap();
+        let outcome = crate::send_chat_service::SendChatApplicationService::new(
+            db.clone(),
+            state.runtime.clone(),
+        )
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "Follow-up after stopping opening".into(),
+            message_id: "managed-stop-followup".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+        })
+        .await
+        .unwrap();
         assert!(matches!(
             outcome,
             crate::send_chat_service::SendChatOutcome::Delivered
