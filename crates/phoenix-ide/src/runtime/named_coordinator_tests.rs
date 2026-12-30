@@ -17,6 +17,7 @@ impl RuntimeManager {
             product,
             transcript.into(),
             name.into(),
+            None,
         )
     }
 }
@@ -103,6 +104,7 @@ async fn named_prompt_and_tool_dispatch_follow_the_exact_head_without_a_work_sco
         helper.clone(),
         predecessor.clone(),
         "helper".into(),
+        None,
     );
     executor.require_current_named_coordinator().await.unwrap();
     assert!(executor.definitions().await.is_empty());

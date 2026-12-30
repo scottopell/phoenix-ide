@@ -181,6 +181,10 @@ impl ExtensionRuntime {
         self.named.model_pin(name)
     }
 
+    pub(crate) fn follows_user_mcp_catalog(&self, name: &str) -> bool {
+        self.named.follows_user_mcp_catalog(name)
+    }
+
     #[must_use]
     pub fn new(snapshot: ExtensionSnapshot) -> Arc<Self> {
         Arc::new(Self::from_snapshot(
@@ -277,6 +281,18 @@ impl ExtensionRuntime {
             })
     }
 
+    pub(crate) fn bind_named(
+        &self,
+        identity: &ProductConversationId,
+        name: &str,
+    ) -> Option<CoordinatorExtensions> {
+        let mut extensions = self.bind(identity)?;
+        if self.follows_user_mcp_catalog(name) {
+            extensions.native = None;
+        }
+        Some(extensions)
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> &ExtensionSnapshot {
         &self.snapshot
@@ -329,6 +345,12 @@ impl CoordinatorExtensions {
     #[must_use]
     pub fn policy(&self) -> &EffectiveExtensionPolicy {
         &self.policy
+    }
+
+    pub(crate) fn owns_extension_tool(&self, name: &str) -> bool {
+        name.split_once("__").is_some_and(|(server, tool)| {
+            valid_tool_name(tool) && self.policy.admits_mcp(server, tool)
+        })
     }
 
     /// True when `name` is a tool this policy admits, so a live call to it may
@@ -554,4 +576,48 @@ fn sanitize_error(raw: &str) -> String {
 #[cfg(test)]
 pub(super) fn sanitize_error_for_test(raw: &str) -> String {
     sanitize_error(raw)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::coordinator_extensions::{ExtensionRoots, PathTrust};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[tokio::test]
+    async fn offline_extension_reserves_only_its_allowlisted_full_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = root.join(super::super::config::POLICY_FILE_NAME);
+        std::fs::write(
+            &file,
+            r#"
+version = 1
+[mcp_servers.same-server]
+command = "unused-test-command"
+[extensions.named-product]
+mcp_servers = ["same-server"]
+mcp_tools = { same-server = ["owned"] }
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let trust = PathTrust::anchored(&root, vec![root.metadata().unwrap().uid()]);
+        let snapshot = ExtensionSnapshot::load(
+            &ExtensionRoots {
+                system: Some(root),
+                user: None,
+            },
+            &trust,
+        );
+        let runtime = ExtensionRuntime::new(snapshot);
+        let extensions = runtime
+            .bind(&ProductConversationId::parse("named-product").unwrap())
+            .unwrap();
+        assert!(extensions.definitions(&HashSet::new()).await.is_empty());
+        assert!(extensions.owns_extension_tool("same-server__owned"));
+        assert!(!extensions.owns_extension_tool("same-server__other"));
+        assert!(!extensions.owns_extension_tool("other-server__owned"));
+    }
 }

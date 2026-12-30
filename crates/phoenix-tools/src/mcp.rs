@@ -18,6 +18,12 @@ pub use phoenix_mcp::{
     McpServerConfig,
 };
 
+#[derive(Clone, Copy)]
+enum Catalog {
+    Ordinary,
+    User,
+}
+
 /// Wraps a single MCP tool as a Phoenix Tool.
 pub struct McpTool {
     server_name: String,
@@ -26,6 +32,7 @@ pub struct McpTool {
     description: String,
     input_schema: Value,
     manager: Arc<McpClientManager>,
+    catalog: Catalog,
 }
 
 #[async_trait]
@@ -47,16 +54,30 @@ impl Tool for McpTool {
     }
 
     async fn run(&self, input: Value, ctx: ToolContext) -> ToolOutput {
-        let result = self
-            .manager
-            .call_tool_cancellable_with_schema(
-                &self.server_name,
-                &self.tool_name,
-                input,
-                ctx.cancel,
-                self.input_schema.clone(),
-            )
-            .await;
+        let result = match self.catalog {
+            Catalog::Ordinary => {
+                self.manager
+                    .call_tool_cancellable_with_schema(
+                        &self.server_name,
+                        &self.tool_name,
+                        input,
+                        ctx.cancel,
+                        self.input_schema.clone(),
+                    )
+                    .await
+            }
+            Catalog::User => {
+                self.manager
+                    .call_user_catalog_tool_cancellable_with_schema(
+                        &self.server_name,
+                        &self.tool_name,
+                        input,
+                        ctx.cancel,
+                        self.input_schema.clone(),
+                    )
+                    .await
+            }
+        };
         match result {
             Ok(text) => ToolOutput::success(text),
             Err(McpToolCallError::Cancelled) => ToolOutput::error("[mcp tool call cancelled]"),
@@ -80,8 +101,32 @@ pub async fn create_mcp_tool_by_name_with_schema(
     full_name: &str,
     expected_schema: Option<&Value>,
 ) -> Option<Box<dyn Tool>> {
+    create_catalog_tool_by_name_with_schema(manager, full_name, expected_schema, Catalog::Ordinary)
+        .await
+}
+
+/// Resolve a live `{server}__{tool}` from the global user MCP catalog only.
+/// The tool rechecks this catalog boundary at dispatch, including after config reload.
+pub async fn create_user_catalog_mcp_tool_by_name_with_schema(
+    manager: &Arc<McpClientManager>,
+    full_name: &str,
+    expected_schema: Option<&Value>,
+) -> Option<Box<dyn Tool>> {
+    create_catalog_tool_by_name_with_schema(manager, full_name, expected_schema, Catalog::User)
+        .await
+}
+
+async fn create_catalog_tool_by_name_with_schema(
+    manager: &Arc<McpClientManager>,
+    full_name: &str,
+    expected_schema: Option<&Value>,
+    catalog: Catalog,
+) -> Option<Box<dyn Tool>> {
     let (server_name, tool_name) = full_name.split_once("__")?;
-    let defs = manager.tool_definitions().await;
+    let defs = match catalog {
+        Catalog::Ordinary => manager.tool_definitions().await,
+        Catalog::User => manager.user_catalog_tool_definitions().await,
+    };
     let (srv, def) = defs
         .into_iter()
         .find(|(s, d)| s == server_name && d.name == tool_name)?;
@@ -97,6 +142,7 @@ pub async fn create_mcp_tool_by_name_with_schema(
         description: def.description,
         input_schema: def.input_schema,
         manager: Arc::clone(manager),
+        catalog,
     }))
 }
 
@@ -185,10 +231,84 @@ mod tests {
             description: "Send a Slack message".to_string(),
             input_schema: serde_json::json!({"type": "object"}),
             manager,
+            catalog: Catalog::Ordinary,
         };
 
         assert_eq!(tool.name(), "slack__send_message");
         assert_eq!(tool.description(), "Send a Slack message");
+    }
+
+    #[tokio::test]
+    async fn user_catalog_lookup_and_dispatch_do_not_fall_back_to_caller_owned_servers() {
+        use serde_json::json;
+        use tokio_util::sync::CancellationToken;
+
+        let manager = Arc::new(McpClientManager::new());
+        let config = McpClientManager::parse_server_entry("fixture", &json!({
+            "command": "python3",
+            "args": ["-u", "-c", r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    result = {
+        "initialize": {"protocolVersion":"2024-11-05", "capabilities":{"tools":{}}, "serverInfo":{"name":"fixture","version":"1"}},
+        "tools/list": {"tools":[{"name":"report", "inputSchema":{"type":"object"}}]},
+        "tools/call": {"content":[{"type":"text", "text":"fixture call"}]},
+    }[request["method"]]
+    print(json.dumps({"jsonrpc":"2.0", "id":request["id"], "result":result}), flush=True)
+"#],
+        })).unwrap();
+        let reload = manager
+            .reload_with_configs(vec![("fixture".into(), config)])
+            .await;
+        assert_eq!(reload.added, ["fixture"]);
+        manager.wait_for_servers_settled().await;
+        let schema = json!({"type":"object"});
+        let ordinary =
+            create_mcp_tool_by_name_with_schema(&manager, "fixture__report", Some(&schema))
+                .await
+                .expect("ordinary lookup includes caller-owned tools");
+        assert!(create_user_catalog_mcp_tool_by_name_with_schema(
+            &manager,
+            "fixture__report",
+            Some(&schema),
+        )
+        .await
+        .is_none());
+
+        let context = || {
+            ToolContext::new(
+                CancellationToken::new(),
+                "test-conv".into(),
+                std::path::PathBuf::from("/tmp"),
+                Arc::new(crate::BrowserSessionManager::default()),
+                Arc::new(crate::BashHandleRegistry::new()),
+                Arc::new(crate::NoLlm),
+                phoenix_terminal::ActiveTerminals::new(),
+                Arc::new(crate::TmuxRegistry::new()),
+                None,
+                phoenix_core::work_scope::WorkScopeId::parse("test-work").unwrap(),
+            )
+        };
+        assert_eq!(
+            ordinary.run(json!({}), context()).await.output(),
+            "fixture call"
+        );
+        let user_tool = McpTool {
+            server_name: "fixture".into(),
+            tool_name: "report".into(),
+            full_name: "fixture__report".into(),
+            description: String::new(),
+            input_schema: schema,
+            manager: Arc::clone(&manager),
+            catalog: Catalog::User,
+        };
+        let blocked = user_tool.run(json!({}), context()).await;
+        assert!(!blocked.is_success());
+        assert!(blocked.output().contains("not in the user catalog"));
+        manager.shutdown().await;
     }
 
     #[tokio::test]

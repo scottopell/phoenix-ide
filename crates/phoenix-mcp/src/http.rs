@@ -7084,7 +7084,11 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             manager
-                .wait_for_ready(&handle, &tokio_util::sync::CancellationToken::new())
+                .wait_for_ready(
+                    &handle,
+                    &tokio_util::sync::CancellationToken::new(),
+                    crate::McpCatalog::Ordinary,
+                )
                 .await
                 .unwrap();
             assert!(pending_auth_url(&manager).await.is_none());

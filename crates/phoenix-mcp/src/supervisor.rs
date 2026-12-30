@@ -1,6 +1,7 @@
 use crate::{
-    CallContext, McpOneShotError, McpRequestError, McpServer, McpServerConfig, McpToolDef,
-    NativeDispatchGuard, OAuthBearer, OAuthRecoveryKind, ToolResultMode, TransportError,
+    CallContext, McpCatalog, McpConfigSource, McpOneShotError, McpRequestError, McpServer,
+    McpServerConfig, McpToolDef, NativeDispatchGuard, OAuthBearer, OAuthRecoveryKind,
+    ToolResultMode, TransportError, USER_CATALOG_UNAVAILABLE,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -38,7 +39,7 @@ pub(crate) struct Snapshot {
     pub(crate) recovery_target: RecoveryTarget,
     pub(crate) epoch: u64,
     pub(crate) owner_reauthorization_epoch: Option<u64>,
-    pub(crate) native_user_source: bool,
+    pub(crate) source: McpConfigSource,
     pub(crate) state: SupervisorState,
     pub(crate) config: McpServerConfig,
     pub(crate) last_error: Option<String>,
@@ -105,11 +106,23 @@ pub(crate) struct SupervisorHandle {
     pub(crate) incarnation: uuid::Uuid,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum DispatchEpoch {
     #[cfg(test)]
     Any,
     Exact(u64),
-    OwnerGrant(Option<u64>),
+    OwnerGrant(McpCatalog, Option<u64>),
+}
+
+impl DispatchEpoch {
+    pub(crate) fn catalog(self) -> McpCatalog {
+        match self {
+            Self::OwnerGrant(catalog, _) => catalog,
+            Self::Exact(_) => McpCatalog::Ordinary,
+            #[cfg(test)]
+            Self::Any => McpCatalog::Ordinary,
+        }
+    }
 }
 
 pub(crate) enum ReadyCutover {
@@ -147,7 +160,11 @@ impl SupervisorHandle {
     }
 
     pub(crate) fn connecting(config: McpServerConfig) -> Self {
-        Self::spawn(config, SupervisorState::Connecting, false)
+        Self::connecting_from_source(config, McpConfigSource::Other)
+    }
+
+    pub(crate) fn connecting_from_source(config: McpServerConfig, source: McpConfigSource) -> Self {
+        Self::spawn(config, SupervisorState::Connecting, source)
     }
 
     #[cfg(test)]
@@ -161,16 +178,20 @@ impl SupervisorHandle {
         Self::spawn(
             config,
             SupervisorState::Ready(Arc::new(server)),
-            native_user_source,
+            if native_user_source {
+                McpConfigSource::TrustedNativeUser
+            } else {
+                McpConfigSource::User
+            },
         )
     }
 
-    fn spawn(config: McpServerConfig, state: SupervisorState, native_user_source: bool) -> Self {
+    fn spawn(config: McpServerConfig, state: SupervisorState, source: McpConfigSource) -> Self {
         let initial = Snapshot {
             recovery_target: RecoveryTarget::Configured,
             epoch: 0,
             owner_reauthorization_epoch: None,
-            native_user_source,
+            source,
             state: state.clone(),
             config,
             last_error: None,
@@ -281,7 +302,7 @@ impl SupervisorHandle {
     pub(crate) async fn reconfigure_from_source(
         &self,
         config: McpServerConfig,
-        source: Option<bool>,
+        source: Option<McpConfigSource>,
     ) -> Result<u64, String> {
         let (reply, receive) = oneshot::channel();
         self.mailbox
@@ -293,6 +314,15 @@ impl SupervisorHandle {
             .await
             .map_err(|_| stopped())?;
         receive.await.map_err(|_| stopped())?
+    }
+
+    pub(crate) async fn set_source(&self, source: McpConfigSource) -> Result<(), String> {
+        let (reply, receive) = oneshot::channel();
+        self.mailbox
+            .send(Command::SetSource { source, reply })
+            .await
+            .map_err(|_| stopped())?;
+        receive.await.map_err(|_| stopped())
     }
 
     #[cfg(test)]
@@ -404,29 +434,64 @@ impl SupervisorHandle {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn inspect(&self) -> Result<DefinitionsOutcome, String> {
-        self.inspect_guarded(None).await
+        self.inspect_in_catalog(McpCatalog::Ordinary).await
+    }
+
+    pub(crate) async fn inspect_in_catalog(
+        &self,
+        catalog: McpCatalog,
+    ) -> Result<DefinitionsOutcome, String> {
+        self.inspect_with(Inspection::Catalog(catalog)).await
     }
 
     pub(crate) async fn inspect_guarded(
         &self,
-        binding: Option<(u64, NativeDispatchGuard)>,
+        epoch: u64,
+        guard: NativeDispatchGuard,
     ) -> Result<DefinitionsOutcome, String> {
+        self.inspect_with(Inspection::Native { epoch, guard }).await
+    }
+
+    async fn inspect_with(&self, inspection: Inspection) -> Result<DefinitionsOutcome, String> {
         let (reply, receive) = oneshot::channel();
         self.mailbox
-            .send(Command::Inspect { binding, reply })
+            .send(Command::Inspect { inspection, reply })
             .await
             .map_err(|_| stopped())?;
         receive.await.unwrap_or_else(|_| Err(stopped()))
     }
 
     /// Attempt to claim recovery leadership for `observed_epoch`.
+    #[cfg(test)]
     pub(crate) async fn claim_recovery(&self, observed_epoch: u64) -> RecoveryClaim {
-        self.claim(observed_epoch, RecoveryKind::Transport).await
+        self.claim_recovery_in_catalog(observed_epoch, McpCatalog::Ordinary)
+            .await
     }
 
+    pub(crate) async fn claim_recovery_in_catalog(
+        &self,
+        observed_epoch: u64,
+        catalog: McpCatalog,
+    ) -> RecoveryClaim {
+        self.claim(observed_epoch, RecoveryKind::Transport(catalog))
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn claim_oauth_recovery(&self, observed_epoch: u64) -> RecoveryClaim {
-        self.claim(observed_epoch, RecoveryKind::OAuth).await
+        self.claim_oauth_recovery_in_catalog(observed_epoch, McpCatalog::Ordinary)
+            .await
+    }
+
+    pub(crate) async fn claim_oauth_recovery_in_catalog(
+        &self,
+        observed_epoch: u64,
+        catalog: McpCatalog,
+    ) -> RecoveryClaim {
+        self.claim(observed_epoch, RecoveryKind::OAuth(catalog))
+            .await
     }
 
     pub(crate) async fn claim_pinned_recovery(&self, observed_epoch: u64) -> RecoveryClaim {
@@ -656,6 +721,17 @@ impl SupervisorHandle {
         config: &McpServerConfig,
         plan: OAuthRetryPlan,
     ) -> bool {
+        self.retain_oauth_plan_in_catalog(epoch, config, plan, McpCatalog::Ordinary)
+            .await
+    }
+
+    pub(crate) async fn retain_oauth_plan_in_catalog(
+        &self,
+        epoch: u64,
+        config: &McpServerConfig,
+        plan: OAuthRetryPlan,
+        catalog: McpCatalog,
+    ) -> bool {
         let (reply, receive) = oneshot::channel();
         if self
             .mailbox
@@ -663,6 +739,7 @@ impl SupervisorHandle {
                 epoch,
                 config: config.clone(),
                 plan,
+                catalog,
                 reply,
             })
             .await
@@ -819,12 +896,21 @@ enum OAuthRecoveryNext {
 
 #[derive(Clone, Copy)]
 enum RecoveryKind {
-    Transport,
-    OAuth,
+    Transport(McpCatalog),
+    OAuth(McpCatalog),
     Pinned,
 }
 
+enum Inspection {
+    Catalog(McpCatalog),
+    Native {
+        epoch: u64,
+        guard: NativeDispatchGuard,
+    },
+}
+
 struct QueuedCall {
+    catalog: McpCatalog,
     expected_schema: Option<Value>,
     result_mode: ToolResultMode,
     epoch: u64,
@@ -859,6 +945,7 @@ enum Command {
         epoch: u64,
         config: McpServerConfig,
         plan: OAuthRetryPlan,
+        catalog: McpCatalog,
         reply: oneshot::Sender<bool>,
     },
     RetainOAuthHandshakeFailure {
@@ -893,8 +980,12 @@ enum Command {
     },
     Reconfigure {
         config: McpServerConfig,
-        source: Option<bool>,
+        source: Option<McpConfigSource>,
         reply: oneshot::Sender<Result<u64, String>>,
+    },
+    SetSource {
+        source: McpConfigSource,
+        reply: oneshot::Sender<()>,
     },
     Call {
         config: McpServerConfig,
@@ -918,7 +1009,7 @@ enum Command {
         call_id: u64,
     },
     Inspect {
-        binding: Option<(u64, NativeDispatchGuard)>,
+        inspection: Inspection,
         reply: oneshot::Sender<Result<DefinitionsOutcome, String>>,
     },
     InspectCompleted {
@@ -1142,9 +1233,11 @@ impl Actor {
                 epoch,
                 config,
                 plan,
+                catalog,
                 reply,
             } => {
-                let retained = epoch == self.epoch
+                let retained = catalog.includes(&self.snapshot)
+                    && epoch == self.epoch
                     && config == self.snapshot.config
                     && matches!(self.state, SupervisorState::Recovering);
                 if retained {
@@ -1201,7 +1294,7 @@ impl Actor {
                     if old.matches_replacement_predecessor(predecessor));
                 if !ready
                     || epoch != self.epoch
-                    || !self.snapshot.native_user_source
+                    || !self.snapshot.source.trusted_native()
                     || self.snapshot.config != server.config
                     || !self.teardown_retry.is_empty()
                     || !matches!(self.snapshot.recovery_target, RecoveryTarget::Configured)
@@ -1306,8 +1399,8 @@ impl Actor {
                 match teardown {
                     Ok(()) => {
                         self.snapshot.config = config;
-                        if let Some(native) = source {
-                            self.snapshot.native_user_source = native;
+                        if let Some(source) = source {
+                            self.snapshot.source = source;
                         }
                         self.state = SupervisorState::Connecting;
                         self.publish_snapshot(None, None);
@@ -1318,6 +1411,11 @@ impl Actor {
                         let _ = reply.send(Err(error));
                     }
                 }
+            }
+            Command::SetSource { source, reply } => {
+                self.snapshot.source = source;
+                self.snapshots.send_replace(self.snapshot.clone());
+                let _ = reply.send(());
             }
             Command::Call {
                 config,
@@ -1330,6 +1428,13 @@ impl Actor {
                 cancel,
                 reply,
             } => {
+                let catalog = expected_epoch.catalog();
+                if !catalog.includes(&self.snapshot) {
+                    let _ = reply.send(Err(McpOneShotError::NotDispatched(
+                        USER_CATALOG_UNAVAILABLE.into(),
+                    )));
+                    return;
+                }
                 if self.snapshot.config != config {
                     let _ = reply.send(Err(McpOneShotError::NotDispatched(
                         "MCP tool invocation was superseded by a configuration change".to_owned(),
@@ -1340,7 +1445,7 @@ impl Actor {
                     #[cfg(test)]
                     DispatchEpoch::Any => false,
                     DispatchEpoch::Exact(epoch) => epoch != self.epoch,
-                    DispatchEpoch::OwnerGrant(epoch) => {
+                    DispatchEpoch::OwnerGrant(_, epoch) => {
                         epoch != self.snapshot.owner_reauthorization_epoch
                     }
                 } {
@@ -1436,6 +1541,7 @@ impl Actor {
                         let _ = mailbox.send(Command::CancelQueued { call_id }).await;
                     });
                     self.stdio_queue.push_back(QueuedCall {
+                        catalog,
                         expected_schema,
                         result_mode,
                         epoch,
@@ -1491,7 +1597,15 @@ impl Actor {
                     }));
                 }
             }
-            Command::Inspect { binding, reply } => {
+            Command::Inspect { inspection, reply } => {
+                let binding = match inspection {
+                    Inspection::Catalog(catalog) if !catalog.includes(&self.snapshot) => {
+                        let _ = reply.send(Err(USER_CATALOG_UNAVAILABLE.into()));
+                        return;
+                    }
+                    Inspection::Catalog(_) => None,
+                    Inspection::Native { epoch, guard } => Some((epoch, guard)),
+                };
                 let SupervisorState::Ready(server) = &self.state else {
                     let _ = reply.send(Err(self.not_ready_message()));
                     return;
@@ -1590,6 +1704,11 @@ impl Actor {
                 kind,
                 reply,
             } => {
+                if matches!(kind, RecoveryKind::Transport(catalog) | RecoveryKind::OAuth(catalog) if !catalog.includes(&self.snapshot))
+                {
+                    let _ = reply.send(RecoveryClaim::Unavailable(USER_CATALOG_UNAVAILABLE.into()));
+                    return;
+                }
                 if self
                     .broker_reconciled_epoch
                     .is_some_and(|fence| observed_epoch < fence)
@@ -1599,7 +1718,7 @@ impl Actor {
                     ));
                     return;
                 }
-                if matches!(kind, RecoveryKind::OAuth)
+                if matches!(kind, RecoveryKind::OAuth(_))
                     && matches!(self.state, SupervisorState::Failed)
                     && self.recovery_from == Some(observed_epoch)
                     && self
@@ -1647,7 +1766,7 @@ impl Actor {
                     self.recovery_from = Some(observed_epoch);
                     self.epoch = self.epoch.wrapping_add(1);
                     let teardown = match kind {
-                        RecoveryKind::Transport | RecoveryKind::Pinned => {
+                        RecoveryKind::Transport(_) | RecoveryKind::Pinned => {
                             if let SupervisorState::Ready(server) =
                                 std::mem::replace(&mut self.state, SupervisorState::Recovering)
                             {
@@ -1661,7 +1780,7 @@ impl Actor {
                             self.publish_snapshot(None, None);
                             self.stop_server().await
                         }
-                        RecoveryKind::OAuth => {
+                        RecoveryKind::OAuth(_) => {
                             for cancellation in self.active_calls.values() {
                                 cancellation.cancel();
                             }
@@ -1693,7 +1812,7 @@ impl Actor {
                         }
                         Err(error) => {
                             self.state = SupervisorState::Failed;
-                            if matches!(kind, RecoveryKind::OAuth) {
+                            if matches!(kind, RecoveryKind::OAuth(_)) {
                                 self.recovery_from = None;
                             }
                             self.publish_snapshot(Some(error.clone()), None);
@@ -1919,6 +2038,14 @@ impl Actor {
             return;
         }
         while let Some(call) = self.stdio_queue.pop_front() {
+            if !call.catalog.includes(&self.snapshot) {
+                call.cancellation_watch.abort();
+                self.active_calls.remove(&call.call_id);
+                let _ = call.reply.send(Err(McpOneShotError::NotDispatched(
+                    USER_CATALOG_UNAVAILABLE.into(),
+                )));
+                continue;
+            }
             if call.cancel.is_cancelled() {
                 self.active_calls.remove(&call.call_id);
                 let _ = call.reply.send(Ok(CallOutcome {
@@ -2502,6 +2629,80 @@ mod epoch_tests {
     }
 
     #[tokio::test]
+    async fn queued_user_catalog_call_cannot_dispatch_after_its_source_changes() {
+        let (server, mut started, releases) = server(stdio_config());
+        let handle = SupervisorHandle::connected(server);
+        let running = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .call("active".into(), Value::Null, CancellationToken::new())
+                    .await
+            }
+        });
+        phoenix_time::timer::timeout(Duration::from_secs(5), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (reply, receive) = oneshot::channel();
+        handle
+            .mailbox
+            .send(Command::Call {
+                config: handle.snapshot().config,
+                expected_epoch: DispatchEpoch::OwnerGrant(McpCatalog::User, None),
+                expected_schema: None,
+                tool: "queued".into(),
+                arguments: Value::Null,
+                dispatch_guard: None,
+                result_mode: ToolResultMode::ProjectedText,
+                cancel: CancellationToken::new(),
+                reply,
+            })
+            .await
+            .map_err(|_| "actor mailbox closed")
+            .unwrap();
+        handle.set_source(McpConfigSource::Other).await.unwrap();
+        assert!(handle.inspect_in_catalog(McpCatalog::User).await.is_err());
+        releases.add_permits(2);
+        running.await.unwrap().unwrap();
+        let result = phoenix_time::timer::timeout(Duration::from_secs(5), receive)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result, Err(McpOneShotError::NotDispatched(message)) if message == USER_CATALOG_UNAVAILABLE)
+        );
+        assert!(started.try_recv().is_err());
+        handle.remove().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_claims_recheck_catalog_without_restricting_ordinary_calls() {
+        let (server, _, _) = server(http_config());
+        let handle = SupervisorHandle::connected(server);
+        let epoch = handle.snapshot().epoch;
+        handle.set_source(McpConfigSource::Other).await.unwrap();
+        for claim in [
+            handle
+                .claim_recovery_in_catalog(epoch, McpCatalog::User)
+                .await,
+            handle
+                .claim_oauth_recovery_in_catalog(epoch, McpCatalog::User)
+                .await,
+        ] {
+            assert!(
+                matches!(claim, RecoveryClaim::Unavailable(message) if message == USER_CATALOG_UNAVAILABLE)
+            );
+        }
+        assert_eq!(handle.snapshot().epoch, epoch);
+        assert!(matches!(
+            handle.claim_oauth_recovery(epoch).await,
+            RecoveryClaim::Leader(_)
+        ));
+        handle.remove().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn http_calls_run_concurrently_but_stdio_calls_queue() {
         let (http, mut http_started, http_releases) = server(http_config());
         let http = SupervisorHandle::connected(http);
@@ -2845,7 +3046,7 @@ mod epoch_tests {
         let config = old.config.clone();
         let actor = SupervisorHandle::connecting(config.clone());
         let epoch = actor
-            .reconfigure_from_source(config.clone(), Some(true))
+            .reconfigure_from_source(config.clone(), Some(McpConfigSource::TrustedNativeUser))
             .await
             .unwrap();
         assert!(actor.publish(epoch, old).await);
@@ -2913,7 +3114,7 @@ mod epoch_tests {
             actor
                 .call_bound(
                     config.clone(),
-                    DispatchEpoch::OwnerGrant(None),
+                    DispatchEpoch::OwnerGrant(McpCatalog::Ordinary, None),
                     "old call".into(),
                     serde_json::json!({}),
                     CancellationToken::new(),
@@ -2929,7 +3130,7 @@ mod epoch_tests {
                 actor
                     .call_bound(
                         config,
-                        DispatchEpoch::OwnerGrant(Some(next_epoch)),
+                        DispatchEpoch::OwnerGrant(McpCatalog::Ordinary, Some(next_epoch)),
                         "new call".into(),
                         serde_json::json!({}),
                         CancellationToken::new(),
@@ -2968,7 +3169,7 @@ mod epoch_tests {
         });
         let actor = SupervisorHandle::connecting(config.clone());
         let epoch = actor
-            .reconfigure_from_source(config.clone(), Some(true))
+            .reconfigure_from_source(config.clone(), Some(McpConfigSource::TrustedNativeUser))
             .await
             .unwrap();
         assert!(actor.publish(epoch, old).await);

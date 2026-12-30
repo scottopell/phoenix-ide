@@ -939,6 +939,10 @@ pub trait ToolExecutor: Send + Sync {
         None
     }
 
+    fn follows_user_mcp_catalog(&self) -> bool {
+        false
+    }
+
     /// Check the named prompt still belongs to the current transcript.
     async fn require_current_named_coordinator(&self) -> Result<(), String> {
         Err("Named Coordinator requires a named tool executor".into())
@@ -1939,6 +1943,10 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
         (**self).coordinator_user_skills_home()
     }
 
+    fn follows_user_mcp_catalog(&self) -> bool {
+        (**self).follows_user_mcp_catalog()
+    }
+
     async fn require_current_named_coordinator(&self) -> Result<(), String> {
         (**self).require_current_named_coordinator().await
     }
@@ -1953,7 +1961,8 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
 // ============================================================================
 
 use crate::db::Database;
-use crate::tools::{ToolRegistry, WritingConversationTools};
+use crate::tools::{Tool as _, ToolRegistry, WritingConversationTools};
+use phoenix_core::domain::tool_discovery::{tool_search_definition, TOOL_SEARCH_NAME};
 use phoenix_llm::ModelRegistry;
 use std::sync::Arc;
 
@@ -4434,13 +4443,25 @@ struct NamedCoordinatorToolExecutor {
     product_id: phoenix_core::domain::product_conversation::ProductConversationId,
     transcript_id: String,
     name: String,
+    user_mcp_catalog: Option<Arc<crate::tools::mcp::McpClientManager>>,
     extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
 }
 
 impl NamedCoordinatorToolExecutor {
+    fn owns_extension_tool(&self, name: &str) -> bool {
+        self.extensions
+            .as_ref()
+            .is_some_and(|extensions| extensions.owns_extension_tool(name))
+    }
+
     async fn require_current(&self) -> Result<(), String> {
         if self.activation.named_instructions(&self.name).is_none() {
             return Err("Named Coordinator is disabled or not configured".into());
+        }
+        if self.activation.follows_user_mcp_catalog(&self.name) != self.user_mcp_catalog.is_some() {
+            return Err(
+                "Named Coordinator MCP catalog mode does not match startup configuration".into(),
+            );
         }
         if !self
             .db
@@ -4466,7 +4487,7 @@ impl NamedCoordinatorToolExecutor {
             Vec::new()
         };
         for definition in &mut definitions {
-            definition.defer_loading = false;
+            definition.defer_loading = self.user_mcp_catalog.is_some();
         }
         if self
             .activation
@@ -4475,6 +4496,14 @@ impl NamedCoordinatorToolExecutor {
         {
             use named_observations::MemoryTool;
             definitions.extend(MemoryTool::ALL.map(MemoryTool::definition));
+        }
+        if let Some(manager) = &self.user_mcp_catalog {
+            definitions.push(tool_search_definition());
+            append_live_mcp_definitions(
+                &mut definitions,
+                manager.user_catalog_tool_definitions().await,
+                |name| self.owns_extension_tool(name),
+            );
         }
         if definitions.is_empty() {
             return definitions;
@@ -4494,13 +4523,18 @@ impl NamedCoordinatorToolExecutor {
                 "EUNAVAIL: tool is unavailable under the current Named Coordinator policy",
             ))
         };
-        if ctx.conversation_id != self.transcript_id {
+        if ctx.conversation_id != self.transcript_id || self.require_current().await.is_err() {
             return unavailable();
         }
-        if let Some(tool) = named_observations::MemoryTool::for_name(&name) {
-            if self.require_current().await.is_err() {
+        if name == TOOL_SEARCH_NAME {
+            if self.user_mcp_catalog.is_none()
+                || expected_schema.as_ref() != Some(&tool_search_definition().input_schema)
+            {
                 return unavailable();
             }
+            return Some(crate::tools::ToolSearch.run(input, ctx).await);
+        }
+        if let Some(tool) = named_observations::MemoryTool::for_name(&name) {
             return Some(
                 tool.execute(
                     self,
@@ -4512,13 +4546,24 @@ impl NamedCoordinatorToolExecutor {
                 .await,
             );
         }
-        let Some(extensions) = &self.extensions else {
+        let Some(expected_schema) = expected_schema.as_ref() else {
             return unavailable();
         };
-        if self.require_current().await.is_err() {
-            return unavailable();
-        }
-        let Some(tool) = extensions.resolve(&name, expected_schema.as_ref()).await else {
+        let resolved = match &self.user_mcp_catalog {
+            Some(manager) if !self.owns_extension_tool(&name) => {
+                crate::tools::mcp::create_user_catalog_mcp_tool_by_name_with_schema(
+                    manager,
+                    &name,
+                    Some(expected_schema),
+                )
+                .await
+            }
+            _ => match &self.extensions {
+                Some(extensions) => extensions.resolve(&name, Some(expected_schema)).await,
+                None => None,
+            },
+        };
+        let Some(tool) = resolved else {
             return unavailable();
         };
         // Live discovery can wait on MCP state; recheck the head at dispatch.
@@ -4650,8 +4695,9 @@ impl ToolRegistryExecutor {
         product_id: phoenix_core::domain::product_conversation::ProductConversationId,
         transcript_id: String,
         name: String,
+        user_mcp_catalog: Option<Arc<crate::tools::mcp::McpClientManager>>,
     ) -> Self {
-        let extensions = activation.bind(&product_id);
+        let extensions = activation.bind_named(&product_id, &name);
         Self {
             policy: ToolExecutionPolicy::Named(Box::new(NamedCoordinatorToolExecutor {
                 db,
@@ -4659,6 +4705,7 @@ impl ToolRegistryExecutor {
                 product_id,
                 transcript_id,
                 name,
+                user_mcp_catalog,
                 extensions,
             })),
         }
@@ -4879,6 +4926,15 @@ impl ToolExecutor for ToolRegistryExecutor {
             #[cfg(unix)]
             ToolExecutionPolicy::ManagedProject(_) => None,
             ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => None,
+        }
+    }
+
+    fn follows_user_mcp_catalog(&self) -> bool {
+        match &self.policy {
+            ToolExecutionPolicy::Named(executor) => {
+                executor.activation.follows_user_mcp_catalog(&executor.name)
+            }
+            _ => false,
         }
     }
 
@@ -5142,26 +5198,7 @@ impl ToolExecutor for RegistryToolExecutor {
         // Built-in names are checked to prevent shadowing; MCP full names
         // are also tracked to detect cross-server collisions.
         if let Some(ref manager) = self.mcp_manager {
-            let mut seen_names: std::collections::HashSet<String> =
-                defs.iter().map(|d| d.name.clone()).collect();
-
-            for (server_name, tool_def) in manager.tool_definitions().await {
-                let full_name = format!("{server_name}__{}", tool_def.name);
-                if seen_names.contains(&full_name) {
-                    tracing::debug!(
-                        tool = %full_name,
-                        "MCP tool name conflicts with existing tool, skipping"
-                    );
-                    continue;
-                }
-                seen_names.insert(full_name.clone());
-                defs.push(phoenix_llm::ToolDefinition {
-                    name: full_name,
-                    description: tool_def.description,
-                    input_schema: tool_def.input_schema,
-                    defer_loading: true,
-                });
-            }
+            append_live_mcp_definitions(&mut defs, manager.tool_definitions().await, |_| false);
         }
 
         if let Some(ref extensions) = self.coordinator_extensions {
@@ -5203,12 +5240,98 @@ impl ToolExecutor for RegistryToolExecutor {
     }
 }
 
+fn append_live_mcp_definitions(
+    definitions: &mut Vec<phoenix_llm::ToolDefinition>,
+    catalog: Vec<(String, phoenix_mcp::McpToolDef)>,
+    is_reserved: impl Fn(&str) -> bool,
+) {
+    let mut seen: std::collections::HashSet<String> = definitions
+        .iter()
+        .map(|definition| definition.name.clone())
+        .collect();
+    for (server, tool) in catalog {
+        let name = format!("{server}__{}", tool.name);
+        if is_reserved(&name) || !seen.insert(name.clone()) {
+            tracing::debug!(tool = %name, "MCP tool name conflicts with existing tool, skipping");
+            continue;
+        }
+        definitions.push(phoenix_llm::ToolDefinition {
+            name,
+            description: tool.description,
+            input_schema: tool.input_schema,
+            defer_loading: true,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tool_registry_executor_tests {
     use super::*;
     use crate::tools::{Tool, ToolContext, ToolOutput};
     use async_trait::async_trait;
     use serde_json::{json, Value};
+
+    #[test]
+    fn live_catalog_preserves_reserved_names_and_keeps_other_tools_deferred() {
+        let definition = |tool: &str, source: &str| {
+            (
+                "same-server".to_owned(),
+                phoenix_mcp::McpToolDef {
+                    name: tool.to_owned(),
+                    description: source.to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                },
+            )
+        };
+        let mut definitions = vec![tool_search_definition()];
+        append_live_mcp_definitions(
+            &mut definitions,
+            vec![
+                definition("offline_extension", "must not replace the extension"),
+                definition("ordinary", "first ordinary tool"),
+                definition("ordinary", "duplicate ordinary tool"),
+            ],
+            |name| name == "same-server__offline_extension",
+        );
+        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions[0].name, TOOL_SEARCH_NAME);
+        assert_eq!(definitions[1].name, "same-server__ordinary");
+        assert_eq!(definitions[1].description, "first ordinary tool");
+        assert!(definitions[1].defer_loading);
+    }
+
+    #[tokio::test]
+    async fn named_executor_rejects_a_catalog_manager_without_startup_opt_in() {
+        let named = crate::named_coordinators::NamedCoordinators::parse(
+            r#"
+version = 1
+[coordinators.helper]
+enabled = true
+instructions = "Use only approved extension tools."
+"#,
+        )
+        .unwrap();
+        let executor = Arc::new(ToolRegistryExecutor::named_coordinator(
+            Database::open_in_memory().await.unwrap(),
+            crate::coordinator_extensions::ExtensionRuntime::with_named_instructions_for_test(
+                named,
+            ),
+            phoenix_core::domain::product_conversation::ProductConversationId::parse(
+                "named-product",
+            )
+            .unwrap(),
+            "transcript".into(),
+            "helper".into(),
+            Some(Arc::new(crate::tools::mcp::McpClientManager::new())),
+        ));
+        assert!(!executor.follows_user_mcp_catalog());
+        assert!(executor
+            .require_current_named_coordinator()
+            .await
+            .unwrap_err()
+            .contains("catalog mode"));
+        assert!(executor.definitions().await.is_empty());
+    }
 
     struct NamedMarker(&'static str);
 

@@ -8668,12 +8668,17 @@ impl RuntimeManager {
                 ToolRegistryExecutor::no_tools()
             }
         } else if let Some(named) = named {
+            let user_catalog = self
+                .coordinator_extensions
+                .follows_user_mcp_catalog(&named.name)
+                .then(|| Arc::clone(&self.mcp_manager));
             ToolRegistryExecutor::named_coordinator(
                 self.db.clone(),
                 Arc::clone(&self.coordinator_extensions),
                 conv.product_conversation_id.clone(),
                 conv.id.clone(),
                 named.name,
+                user_catalog,
             )
         } else if is_sub_agent {
             if is_coordinator_research {

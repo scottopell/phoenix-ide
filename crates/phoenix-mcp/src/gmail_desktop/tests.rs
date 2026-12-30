@@ -302,10 +302,14 @@ async fn native_loader_admits_the_binding_but_actor_reload_cannot() {
     }));
     let native = manager.read_trusted_native_config().unwrap();
     let mut native_slots = native.keys().cloned().collect();
-    let merged: std::collections::HashMap<_, _> =
-        McpClientManager::merge_config_sources(native, &[import], &mut native_slots)
-            .into_iter()
-            .collect();
+    let merged: std::collections::HashMap<_, _> = McpClientManager::merge_config_sources(
+        native,
+        &[(import, crate::McpConfigSource::User)],
+        &mut native_slots,
+    )
+    .into_iter()
+    .map(|(name, config, _)| (name, config))
+    .collect();
     assert!(matches!(
         gmail_desktop_mode(&merged["gmail"]),
         GmailDesktopMode::Bound(_)

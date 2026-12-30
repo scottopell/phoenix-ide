@@ -6868,6 +6868,38 @@ mod tests {
     }
 
     #[test]
+    fn local_catalog_selection_uses_ordinary_function_schemas() {
+        use phoenix_core::domain::{
+            tool_availability::ToolAvailability,
+            tool_discovery::{tool_search_definition, ToolDiscoveryMode},
+        };
+        let mut request = restricted_request(&["bash"]);
+        request.tool_availability = ToolAvailability::all(vec![
+            tool_search_definition(),
+            phoenix_core::domain::llm_types::ToolDefinition {
+                name: "fixture__found".into(),
+                description: "Synthetic result".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+                defer_loading: false,
+            },
+        ])
+        .with_discovery(ToolDiscoveryMode::Local, vec![])
+        .unwrap();
+        let wire = serde_json::to_value(translate_to_responses_request(
+            "gpt-6", &request, true, true,
+        ))
+        .unwrap();
+        assert_eq!(wire["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(wire["tools"][0]["name"], "tool_search");
+        assert_eq!(wire["tools"][0]["type"], "function");
+        assert_eq!(wire["tools"][1]["name"], "fixture__found");
+        assert!(wire["tools"][1].get("defer_loading").is_none());
+        let chat = serde_json::to_value(translate_to_chat_request("gpt-6", &request)).unwrap();
+        assert_eq!(chat["tools"][0]["function"]["name"], "tool_search");
+        assert_eq!(chat["tools"][1]["function"]["name"], "fixture__found");
+    }
+
+    #[test]
     fn current_eager_policy_omits_revoked_tools_from_openai_requests() {
         let mut request = restricted_request(&["bash"]);
         request.tool_availability =

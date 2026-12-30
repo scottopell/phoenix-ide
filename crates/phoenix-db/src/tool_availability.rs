@@ -47,12 +47,11 @@ struct NativePolicyState {
     pending: Vec<ToolChange>,
 }
 
-async fn retain_policy(
+async fn store_live_definitions(
     tx: &mut PolicyTransaction<'_>,
     conversation_id: &str,
     live_definitions: &[ToolDefinition],
-    callable_names: &BTreeSet<String>,
-) -> DbResult<ToolAvailability> {
+) -> DbResult<()> {
     let mut live_names = BTreeSet::new();
     for tool in live_definitions {
         if !live_names.insert(&tool.name) {
@@ -65,11 +64,14 @@ async fn retain_policy(
                 .bind(serde_json::to_string(&tool.input_schema).map_err(|e| DbError::Serialization(e.to_string()))?)
                 .bind(tool.defer_loading).execute(&mut **tx).await?;
     }
-    let retained = sqlx::query("SELECT name,description,input_schema,defer_loading FROM conversation_tool_definitions WHERE conversation_id=?1 ORDER BY name")
-            .bind(conversation_id).fetch_all(&mut **tx).await?
-            .iter().map(definition).collect::<DbResult<Vec<_>>>()?;
-    let policy =
-        ToolAvailability::new(retained, callable_names.clone()).map_err(DbError::Serialization)?;
+    Ok(())
+}
+
+async fn store_callable_names(
+    tx: &mut PolicyTransaction<'_>,
+    conversation_id: &str,
+    callable_names: &BTreeSet<String>,
+) -> DbResult<()> {
     sqlx::query("DELETE FROM conversation_callable_tools WHERE conversation_id=?1")
         .bind(conversation_id)
         .execute(&mut **tx)
@@ -83,7 +85,20 @@ async fn retain_policy(
         .execute(&mut **tx)
         .await?;
     }
-    Ok(policy)
+    Ok(())
+}
+
+async fn retained_definitions(
+    tx: &mut PolicyTransaction<'_>,
+    conversation_id: &str,
+) -> DbResult<Vec<ToolDefinition>> {
+    sqlx::query("SELECT name,description,input_schema,defer_loading FROM conversation_tool_definitions WHERE conversation_id=?1 ORDER BY name")
+        .bind(conversation_id)
+        .fetch_all(&mut **tx)
+        .await?
+        .iter()
+        .map(definition)
+        .collect()
 }
 
 async fn restored_reference_requires_prefix(
@@ -315,13 +330,7 @@ impl Database {
         conversation_id: &str,
     ) -> DbResult<ToolAvailability> {
         let mut tx = self.pool().begin().await?;
-        let declarations = sqlx::query("SELECT name,description,input_schema,defer_loading FROM conversation_tool_definitions WHERE conversation_id=?1 ORDER BY name")
-            .bind(conversation_id)
-            .fetch_all(&mut *tx)
-            .await?
-            .iter()
-            .map(definition)
-            .collect::<DbResult<Vec<_>>>()?;
+        let declarations = retained_definitions(&mut tx, conversation_id).await?;
         let callable_names = sqlx::query_scalar(
             "SELECT c.name FROM conversation_callable_tools c JOIN conversation_advertised_tools a USING(conversation_id,name) WHERE c.conversation_id=?1 ORDER BY c.name",
         )
@@ -359,28 +368,23 @@ impl Database {
         if crate::named_coordinators::fence_named_coordinator_admission_tx(&mut tx, conversation_id)
             .await?
         {
-            let live = ToolAvailability::live_eager(live_definitions.to_vec(), callable_names)
-                .map_err(DbError::Serialization)?;
-            retain_policy(
+            let current = prepare_named_tools(
                 &mut tx,
                 conversation_id,
-                live.declarations(),
-                live.callable_names(),
-            )
-            .await?;
-            let current = crate::tool_discovery::project_tx(
-                &mut tx,
-                conversation_id,
-                ToolDiscoveryMode::Eager,
-                live,
-                &[],
+                live_definitions,
+                callable_names,
+                visible_messages,
+                discovery_mode,
             )
             .await?;
             tx.commit().await?;
             return Ok(current);
         }
-        let policy =
-            retain_policy(&mut tx, conversation_id, live_definitions, &callable_names).await?;
+        store_live_definitions(&mut tx, conversation_id, live_definitions).await?;
+        let retained = retained_definitions(&mut tx, conversation_id).await?;
+        let policy = ToolAvailability::new(retained, callable_names.clone())
+            .map_err(DbError::Serialization)?;
+        store_callable_names(&mut tx, conversation_id, &callable_names).await?;
         establish_context(
             &mut tx,
             conversation_id,
@@ -436,6 +440,39 @@ impl Database {
         .await?;
         tx.commit().await?;
         Ok(snapshot)
+    }
+}
+
+async fn prepare_named_tools(
+    tx: &mut PolicyTransaction<'_>,
+    conversation_id: &str,
+    live_definitions: &[ToolDefinition],
+    callable_names: BTreeSet<String>,
+    visible_messages: &[ToolPolicyMessage],
+    discovery_mode: ToolDiscoveryMode,
+) -> DbResult<ToolAvailability> {
+    let use_local_search = discovery_mode == ToolDiscoveryMode::Local;
+    let live = if use_local_search {
+        ToolAvailability::new(
+            live_definitions
+                .iter()
+                .filter(|tool| callable_names.contains(&tool.name))
+                .cloned()
+                .collect(),
+            callable_names,
+        )
+    } else {
+        ToolAvailability::live_eager(live_definitions.to_vec(), callable_names)
+    }
+    .map_err(DbError::Serialization)?;
+    store_live_definitions(tx, conversation_id, live.declarations()).await?;
+    store_callable_names(tx, conversation_id, live.callable_names()).await?;
+    if use_local_search {
+        crate::tool_discovery::project_named_local_tx(tx, conversation_id, &live, visible_messages)
+            .await
+    } else {
+        crate::tool_discovery::project_tx(tx, conversation_id, ToolDiscoveryMode::Eager, live, &[])
+            .await
     }
 }
 
@@ -496,6 +533,247 @@ mod tests {
             );
             definitions.truncate(1);
         }
+    }
+
+    struct NamedDiscovery {
+        db: Database,
+        transcript: String,
+        visible: Vec<ToolPolicyMessage>,
+    }
+
+    impl NamedDiscovery {
+        async fn new() -> Self {
+            let db = Database::open_in_memory().await.unwrap();
+            let product = db
+                .provision_named_coordinator(
+                    "helper",
+                    "mock",
+                    phoenix_core::llm_language::LlmLanguage::default(),
+                    "mock",
+                )
+                .await
+                .unwrap();
+            let transcript = db
+                .read_coordinator_product_snapshot_by_id(&product, None, 0)
+                .await
+                .unwrap()
+                .aggregate
+                .latest_transcript_row_id;
+            let mut fixture = Self {
+                db,
+                transcript,
+                visible: Vec::new(),
+            };
+            fixture.user_turn(1).await;
+            fixture
+        }
+
+        async fn user_turn(&mut self, sequence: i64) {
+            let id = format!("user-{sequence}");
+            self.db
+                .add_message_with_seq(
+                    &id,
+                    &self.transcript,
+                    sequence,
+                    &MessageContent::user("Continue"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            self.visible.push(ToolPolicyMessage {
+                source_message_id: Some(id),
+                role: phoenix_core::domain::llm_types::MessageRole::User,
+            });
+        }
+
+        async fn prepare(&self, definitions: &[ToolDefinition]) -> ToolAvailability {
+            let callable = definitions.iter().map(|tool| tool.name.clone()).collect();
+            self.db
+                .prepare_tool_availability(
+                    &self.transcript,
+                    "route",
+                    None,
+                    definitions,
+                    &callable,
+                    &self.visible,
+                    &[],
+                    ToolDiscoveryMode::Local,
+                )
+                .await
+                .unwrap()
+        }
+
+        async fn search(
+            &mut self,
+            sequence: i64,
+            query: &str,
+            limit: usize,
+        ) -> Vec<ToolDefinition> {
+            use phoenix_core::domain::{
+                db_schema::{FinalizedToolResult, InputOrigin, Message, MessageType, ToolResult},
+                llm_types::{ContentBlock, MessageRole},
+                tool_discovery::{search_tools, tool_search_result_text, ToolSearchQuery},
+            };
+            let input = serde_json::json!({"query": query, "limit": limit});
+            let selected = search_tools(
+                &self
+                    .db
+                    .load_tool_search_catalog(&self.transcript)
+                    .await
+                    .unwrap(),
+                &ToolSearchQuery::parse_input(&input).unwrap(),
+            );
+            let call = format!("call-{sequence}");
+            let assistant = Message {
+                message_id: format!("owner-{sequence}"),
+                conversation_id: self.transcript.clone(),
+                sequence_id: sequence,
+                message_type: MessageType::Agent,
+                content: MessageContent::Agent(vec![ContentBlock::ToolUse {
+                    id: call.clone(),
+                    name: TOOL_SEARCH_NAME.into(),
+                    input,
+                }]),
+                display_data: None,
+                usage_data: None,
+                origin: InputOrigin::SystemGenerated,
+                created_at: phoenix_time::utc_now(),
+            };
+            let result = FinalizedToolResult::new(
+                &assistant.message_id,
+                &self.transcript,
+                sequence + 1,
+                assistant.created_at,
+                &ToolResult::success(call, tool_search_result_text(&selected)),
+            );
+            self.db
+                .persist_tool_round(&self.transcript, &assistant, std::slice::from_ref(&result))
+                .await
+                .unwrap();
+            self.visible.extend([
+                ToolPolicyMessage {
+                    source_message_id: Some(assistant.message_id),
+                    role: MessageRole::Assistant,
+                },
+                ToolPolicyMessage {
+                    source_message_id: Some(result.row().message_id.clone()),
+                    role: MessageRole::User,
+                },
+            ]);
+            selected
+        }
+    }
+
+    fn named_discovery_catalog() -> Vec<ToolDefinition> {
+        let mut definitions = vec![
+            tool("mock__extension", 1),
+            phoenix_core::domain::tool_discovery::tool_search_definition(),
+        ];
+        definitions.extend((0..160).map(|index| {
+            let mut tool = tool(&format!("mock__bucket{}__lookup{index:03}", index / 20), 1);
+            tool.defer_loading = true;
+            tool
+        }));
+        definitions
+    }
+
+    #[tokio::test]
+    async fn named_local_search_reaches_the_full_catalog_without_admitting_a_stale_schema() {
+        let mut fixture = NamedDiscovery::new().await;
+        let mut definitions = named_discovery_catalog();
+        let target = definitions.last().unwrap().clone();
+        let fresh = fixture.prepare(&definitions).await;
+        assert_eq!(fresh.discovery_mode(), ToolDiscoveryMode::Local);
+        assert_eq!(fresh.declarations(), &definitions[..2]);
+        assert!(!fresh.is_callable(&target.name));
+        let catalog = fixture
+            .db
+            .load_tool_search_catalog(&fixture.transcript)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.iter().filter(|tool| tool.defer_loading).count(),
+            160
+        );
+        assert_eq!(
+            fixture.search(2, &target.name, 1).await,
+            std::slice::from_ref(&target)
+        );
+        let discovered = fixture.prepare(&definitions).await;
+        assert_eq!(discovered.declarations().len(), 3);
+        assert_eq!(
+            discovered.declarations()[2].input_schema,
+            target.input_schema
+        );
+        assert!(!discovered.declarations()[2].defer_loading);
+        assert!(discovered.is_callable(&target.name));
+
+        let updated_schema = tool(&target.name, 2).input_schema;
+        definitions.last_mut().unwrap().input_schema = updated_schema.clone();
+        let revised = fixture.prepare(&definitions).await;
+        assert_eq!(revised.declarations(), &definitions[..2]);
+        assert!(!fixture
+            .db
+            .load_tool_admission_policy(&fixture.transcript)
+            .await
+            .unwrap()
+            .is_callable(&target.name));
+        assert_eq!(
+            fixture.search(4, &target.name, 1).await[0].input_schema,
+            updated_schema
+        );
+        assert!(fixture
+            .prepare(&definitions)
+            .await
+            .is_callable(&target.name));
+
+        definitions.pop();
+        let revoked = fixture.prepare(&definitions).await;
+        assert_eq!(revoked.declarations(), &definitions[..2]);
+        assert!(!fixture
+            .db
+            .load_tool_search_catalog(&fixture.transcript)
+            .await
+            .unwrap()
+            .iter()
+            .any(|definition| definition.name == target.name));
+        assert!(!fixture
+            .db
+            .load_tool_admission_policy(&fixture.transcript)
+            .await
+            .unwrap()
+            .is_callable(&target.name));
+    }
+
+    #[tokio::test]
+    async fn named_local_search_keeps_recent_selections_and_resets_at_the_next_user_turn() {
+        let mut fixture = NamedDiscovery::new().await;
+        let definitions = named_discovery_catalog();
+        fixture.prepare(&definitions).await;
+        for bucket in 0..8 {
+            assert_eq!(
+                fixture
+                    .search(2 + 2 * bucket, &format!("bucket{bucket}"), 20)
+                    .await
+                    .len(),
+                20
+            );
+        }
+        let request = fixture.prepare(&definitions).await;
+        assert_eq!(request.declarations().len(), 22);
+        assert!(!request.is_callable("mock__bucket0__lookup000"));
+        assert!(request.is_callable("mock__bucket7__lookup159"));
+
+        fixture.user_turn(18).await;
+        let next = fixture.prepare(&definitions).await;
+        assert_eq!(next.declarations(), &definitions[..2]);
+        let new_target = "mock__bucket0__lookup000";
+        assert_eq!(fixture.search(19, new_target, 1).await[0].name, new_target);
+        let after_search = fixture.prepare(&definitions).await;
+        assert_eq!(after_search.declarations().len(), 3);
+        assert!(after_search.is_callable(new_target));
+        assert!(!after_search.is_callable("mock__bucket7__lookup159"));
     }
 
     fn visible() -> Vec<ToolPolicyMessage> {

@@ -2745,6 +2745,33 @@ mod tests {
     }
 
     #[test]
+    fn local_catalog_selection_uses_ordinary_function_schemas() {
+        use phoenix_core::domain::{
+            tool_availability::ToolAvailability,
+            tool_discovery::{tool_search_definition, ToolDiscoveryMode},
+        };
+        let mut request = test_request_with_tools();
+        request.tool_availability = ToolAvailability::all(vec![
+            tool_search_definition(),
+            phoenix_core::domain::llm_types::ToolDefinition {
+                name: "fixture__found".into(),
+                description: "Synthetic result".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+                defer_loading: false,
+            },
+        ])
+        .with_discovery(ToolDiscoveryMode::Local, vec![])
+        .unwrap();
+        let request = translate_request(&test_spec(true), &request, true, true).unwrap();
+        let wire = serde_json::to_value(request).unwrap();
+        assert_eq!(wire["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(wire["tools"][0]["name"], "tool_search");
+        assert!(wire["tools"][0].get("type").is_none());
+        assert_eq!(wire["tools"][1]["name"], "fixture__found");
+        assert!(wire["tools"][1].get("defer_loading").is_none());
+    }
+
+    #[test]
     fn current_eager_policy_does_not_advertise_deferred_search_or_revoked_tools() {
         let mut request = test_request_with_tools();
         request.tool_availability = ToolAvailability::live_eager(

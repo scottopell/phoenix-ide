@@ -301,8 +301,9 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         let surface = self.preparation_surface(&selection);
         if selection.context.is_named_coordinator() {
             let origin = Arc::clone(&selection);
+            let follows_user_mcp_catalog = executor.follows_user_mcp_catalog();
             return ToolPreparation::reading(selection, failure_boundary, async move {
-                prepare_ordinary_selected_tool(storage, origin, surface)
+                prepare_ordinary_selected_tool(storage, origin, surface, follows_user_mcp_catalog)
                     .await
                     .map(Into::into)
             });
@@ -336,6 +337,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
             self.storage.clone(),
             Arc::clone(&selection),
             self.preparation_surface(&selection),
+            self.tool_executor.follows_user_mcp_catalog(),
         );
         ToolPreparation::reading(selection, failure_boundary, read)
     }
@@ -499,7 +501,7 @@ async fn prepare_selected_tool<S: Storage, T: ToolExecutor>(
     (catalog, builtin_model): (super::super::agent_execution::SpawnCatalog, bool),
     self_goal: impl Future<Output = Result<Option<Event>, String>> + Send,
 ) -> Result<PreparedTool, String> {
-    let schema = match prepare_selected_policy(&storage, &origin, surface).await? {
+    let schema = match prepare_selected_policy(&storage, &origin, surface, false).await? {
         SelectedToolPolicy::Result(result) => {
             return Ok(PreparedOrdinaryTool::Result(result).into());
         }
@@ -566,15 +568,11 @@ async fn prepare_selected_policy<S: Storage>(
     storage: &S,
     origin: &DispatchSelection,
     surface: LlmToolSurface,
+    follows_user_mcp_catalog: bool,
 ) -> Result<SelectedToolPolicy, String> {
     let tool = &origin.tool;
-    let is_trial_memory = crate::runtime::traits::is_experimental_memory_tool(tool.name());
     if origin.context.is_named_coordinator()
-        && !is_trial_memory
-        && !tool
-            .name()
-            .split_once("__")
-            .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+        && !named_tool_is_eligible(tool.name(), follows_user_mcp_catalog)
     {
         return Ok(SelectedToolPolicy::Result(unavailable(
             tool,
@@ -607,12 +605,21 @@ async fn prepare_selected_policy<S: Storage>(
     Ok(SelectedToolPolicy::Allowed(definition.input_schema.clone()))
 }
 
+fn named_tool_is_eligible(name: &str, follows_user_mcp_catalog: bool) -> bool {
+    (follows_user_mcp_catalog && name == phoenix_core::domain::tool_discovery::TOOL_SEARCH_NAME)
+        || crate::runtime::traits::is_experimental_memory_tool(name)
+        || name
+            .split_once("__")
+            .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+}
+
 async fn prepare_ordinary_selected_tool<S: Storage>(
     storage: S,
     origin: Arc<DispatchSelection>,
     surface: LlmToolSurface,
+    follows_user_mcp_catalog: bool,
 ) -> Result<PreparedOrdinaryTool, String> {
-    match prepare_selected_policy(&storage, &origin, surface).await? {
+    match prepare_selected_policy(&storage, &origin, surface, follows_user_mcp_catalog).await? {
         SelectedToolPolicy::Result(result) => Ok(PreparedOrdinaryTool::Result(result)),
         SelectedToolPolicy::Allowed(schema) => {
             prepare_ordinary_call(storage, origin, surface, schema).await
@@ -667,6 +674,22 @@ fn prepared_result(event: Event) -> PreparedTool {
 
 fn unavailable(tool: &ToolCall, message: &str) -> ToolResult {
     ToolResult::error(tool.id.clone(), format!("EUNAVAIL: {message}"))
+}
+
+#[test]
+fn named_catalog_opt_in_only_adds_the_exact_search_name() {
+    let search = phoenix_core::domain::tool_discovery::TOOL_SEARCH_NAME;
+    assert!(named_tool_is_eligible(search, true));
+    assert!(!named_tool_is_eligible(search, false));
+    for name in [
+        "tool_search_tool_regex",
+        "bash",
+        "read_file",
+        "tool_search__",
+    ] {
+        assert!(!named_tool_is_eligible(name, true), "{name}");
+    }
+    assert!(named_tool_is_eligible("server__lookup", false));
 }
 
 #[cfg(test)]
