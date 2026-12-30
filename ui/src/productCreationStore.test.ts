@@ -142,6 +142,14 @@ describe('product creation recovery records', () => {
     expect(parsed?.kind === 'uncertain' ? parsed.request.workspace ?? 'managed_worktree' : null).toBe(expected);
   });
 
+  it('preserves the managed Project route across uncertain submission recovery', async () => {
+    const request = { request_id: 'managed-request', cwd: '/repo', objective: 'x', model: 'm' };
+    const stored = { version: 3 as const, kind: 'uncertain' as const, request, managedProjectId: 'project-1' };
+    await storeProductCreationRequest(stored);
+    expect(await readProductCreationRequest(request.request_id)).toEqual(stored);
+    expect(parsePendingCreationRequest({ ...stored, managedProjectId: '' })).toBeNull();
+  });
+
   it('does not clear a newer request pointer when an older request completes', () => {
     sessionStorage.setItem(activeRequestKey, 'request-2');
 

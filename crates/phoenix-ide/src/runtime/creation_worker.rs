@@ -189,23 +189,56 @@ async fn checkpoint_product_creation_stage(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectJobKind {
+    Standalone,
+    Unbound,
+    Managed,
+}
+
+async fn project_job_kind(
+    manager: &RuntimeManager,
+    request_id: &str,
+) -> Result<ProjectJobKind, String> {
+    let classified = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM managed_project_members m WHERE m.request_id = p.request_id) FROM product_creation_projects p WHERE p.request_id = ?1")
+        .bind(request_id)
+        .fetch_optional(manager.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(match classified {
+        None => ProjectJobKind::Standalone,
+        Some(false) => ProjectJobKind::Unbound,
+        Some(true) => ProjectJobKind::Managed,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 async fn process_claimed_product_creation(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
     use crate::db::ProductCreationProvisioningStage as Stage;
+    let project_kind = project_job_kind(manager, &claimed.job.request_id).await?;
+    if project_kind == ProjectJobKind::Unbound
+        && !manager
+            .db()
+            .is_private_worker_project(&claimed.job.request_id)
+    {
+        return Err("unbound Project creation requires private admission".into());
+    }
     #[cfg(not(unix))]
-    if manager
-        .db()
-        .is_private_worker_project(&claimed.job.request_id)
+    if project_kind == ProjectJobKind::Managed
+        || manager
+            .db()
+            .is_private_worker_project(&claimed.job.request_id)
     {
         return Err("private Project staging is unsupported on this platform".into());
     }
     #[cfg(unix)]
-    if manager
-        .db()
-        .is_private_worker_project(&claimed.job.request_id)
+    if project_kind == ProjectJobKind::Managed
+        || manager
+            .db()
+            .is_private_worker_project(&claimed.job.request_id)
     {
         let hooks = project_stage_hooks(&claimed.job.request_id);
         let result = Box::pin(stage_parent_first_project(manager, claimed, hooks)).await;
@@ -869,6 +902,8 @@ async fn persist_retryable_delivery_failure(
         )
         .await
         .map_err(|db_error| {
+            #[cfg(all(test, unix))]
+            observe_contention_persistence_error(claimed, &db_error);
             format!("{delivery_error}; delivery retry persistence failed: {db_error}")
         })?;
     if !scheduled {
@@ -1079,7 +1114,9 @@ pub(crate) async fn create_direct_project_member(
                     .map_err(|e| e.to_string())?
                     .ok_or("Project delivery is not claimable")?;
                 run_product_creation_until_closed(manager, &claimed, async {
-                    if let Err(error) = deliver_direct_project_objective(manager, &claimed).await {
+                    if let Err(error) =
+                        deliver_direct_project_objective(manager, &claimed, false).await
+                    {
                         return Err(
                             persist_retryable_delivery_failure(manager, &claimed, &error).await?,
                         );
@@ -1093,25 +1130,126 @@ pub(crate) async fn create_direct_project_member(
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) static MANAGED_RETRY_PROBE: std::sync::Mutex<Option<(String, i64)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, unix))]
+pub(crate) static MANAGED_EXHAUSTION_PROBE: std::sync::Mutex<Option<(String, Vec<i64>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, unix))]
+pub(crate) struct ManagedContentionProbe {
+    pub request_id: String,
+    pub ready: tokio::sync::mpsc::UnboundedSender<i64>,
+    pub proceed: tokio::sync::Semaphore,
+    pub finished: tokio::sync::mpsc::UnboundedSender<(i64, bool)>,
+    pub persistence_errors: tokio::sync::mpsc::UnboundedSender<(i64, Option<String>)>,
+}
+
+#[cfg(all(test, unix))]
+pub(crate) static MANAGED_CONTENTION_PROBE: std::sync::Mutex<
+    Option<std::sync::Arc<ManagedContentionProbe>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(all(test, unix))]
+fn observe_contention_persistence_error(
+    claimed: &crate::db::ClaimedProductCreationJob,
+    error: &crate::db::DbError,
+) {
+    let code = match error {
+        crate::db::DbError::Sqlx(sqlx::Error::Database(error)) => {
+            error.code().map(std::borrow::Cow::into_owned)
+        }
+        _ => None,
+    };
+    if let Some(probe) = MANAGED_CONTENTION_PROBE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|probe| probe.request_id == claimed.job.request_id)
+    {
+        let _ = probe
+            .persistence_errors
+            .send((claimed.claim.generation, code));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn control_contention_heartbeats(
+    manager: &RuntimeManager,
+) -> tokio::sync::mpsc::UnboundedSender<()> {
+    let (heartbeats, ticks) = tokio::sync::mpsc::unbounded_channel();
+    let (renewed, _renewals) = tokio::sync::mpsc::unbounded_channel();
+    *manager.product_creation_claim_guard_policy.lock().unwrap() = Some(ClaimGuardPolicy {
+        heartbeats: Arc::new(tokio::sync::Mutex::new(ticks)),
+        renewed,
+    });
+    heartbeats
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+enum DirectDeliveryOutcome {
+    Delivered,
+    RetryScheduled,
+}
+
+#[cfg(unix)]
+async fn settle_exhausted_managed_delivery(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+) -> Result<DirectDeliveryOutcome, String> {
+    match manager
+        .db()
+        .settle_exhausted_managed_delivery(claimed)
+        .await
+        .map_err(|error| {
+            #[cfg(test)]
+            observe_contention_persistence_error(claimed, &error);
+            error.to_string()
+        })? {
+        crate::db::ManagedDeliverySettlement::Published => Ok(DirectDeliveryOutcome::Delivered),
+        crate::db::ManagedDeliverySettlement::Exhausted
+        | crate::db::ManagedDeliverySettlement::Ambiguous => {
+            Ok(DirectDeliveryOutcome::RetryScheduled)
+        }
+        crate::db::ManagedDeliverySettlement::ClaimLost => {
+            Err("managed delivery exhaustion lost its claim".into())
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 #[cfg(unix)]
 async fn deliver_direct_project_objective(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
-) -> Result<(), String> {
+    retry_busy: bool,
+) -> Result<DirectDeliveryOutcome, String> {
     let job = &claimed.job;
     let conversation_id = job
         .published_conversation_id
         .as_deref()
         .ok_or("missing staged conversation")?;
+    let reconciliation_only = retry_busy
+        && manager
+            .db()
+            .managed_delivery_reconciliation_only(claimed)
+            .await
+            .map_err(|error| error.to_string())?;
+    if reconciliation_only {
+        return settle_exhausted_managed_delivery(manager, claimed).await;
+    }
     manager
         .db()
         .verify_project_workspace_for_delivery(&job.request_id, &claimed.claim)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.to_string())?;
     if complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
         .await?
     {
-        return Ok(());
+        return Ok(DirectDeliveryOutcome::Delivered);
     }
     let intent = job.intent.live_intent().map_err(str::to_string)?;
     let expanded = expand_product_creation_objective(
@@ -1143,21 +1281,97 @@ async fn deliver_direct_project_objective(
         .verify_project_workspace_for_delivery(&job.request_id, &claimed.claim)
         .await
         .map_err(|e| e.to_string())?;
-    manager
-        .db()
-        .append_product_creation_steering_entry(
-            claimed,
-            &entry,
-            &format!("product-create:{}", job.request_id),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    let injected_exhaustion = retry_busy && {
+        let mut probe = MANAGED_EXHAUSTION_PROBE.lock().unwrap();
+        if let Some((request, generations)) = probe.as_mut() {
+            if request == &job.request_id {
+                generations.push(claimed.claim.generation);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    #[cfg(test)]
+    let injected_busy = injected_exhaustion
+        || (retry_busy
+            && intent.objective == "Analyze the managed Project journey."
+            && std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_some()
+            && {
+                let mut probe = MANAGED_RETRY_PROBE.lock().unwrap();
+                if probe.is_none() {
+                    *probe = Some((job.request_id.clone(), claimed.claim.generation));
+                    true
+                } else {
+                    false
+                }
+            });
+    #[cfg(not(test))]
+    let injected_busy = false;
+    #[cfg(test)]
+    let contention_probe = MANAGED_CONTENTION_PROBE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|probe| probe.request_id == job.request_id)
+        .cloned();
+    #[cfg(test)]
+    if let Some(probe) = &contention_probe {
+        let _ = probe.ready.send(claimed.claim.generation);
+        probe
+            .proceed
+            .acquire()
+            .await
+            .map_err(|error| error.to_string())?
+            .forget();
+    }
+    let append_result = if injected_busy {
+        Err(crate::db::DbError::ProductCreationDeliveryBeginBusy)
+    } else {
+        manager
+            .db()
+            .append_product_creation_steering_entry(
+                claimed,
+                &entry,
+                &format!("product-create:{}", job.request_id),
+            )
+            .await
+    };
+    match append_result {
+        Ok(_) => {}
+        Err(crate::db::DbError::ProductCreationDeliveryBeginBusy) if retry_busy => {
+            let result = if job.delivery_attempt_count
+                >= crate::db::PRODUCT_CREATION_MAX_DELIVERY_ATTEMPTS
+            {
+                settle_exhausted_managed_delivery(manager, claimed).await
+            } else {
+                persist_retryable_delivery_failure(
+                    manager,
+                    claimed,
+                    "database busy before objective acceptance",
+                )
+                .await
+                .map(|_| DirectDeliveryOutcome::RetryScheduled)
+            };
+            #[cfg(test)]
+            if let Some(probe) = &contention_probe {
+                let _ = probe
+                    .finished
+                    .send((claimed.claim.generation, result.is_err()));
+            }
+            return result;
+        }
+        Err(error) => return Err(error.to_string()),
+    }
     if !complete_already_accepted_product_creation_delivery(manager, claimed, conversation_id)
         .await?
     {
         return Err("durable objective acceptance not found".into());
     }
-    Ok(())
+    Ok(DirectDeliveryOutcome::Delivered)
 }
 
 #[cfg(all(test, unix))]
@@ -1265,10 +1479,55 @@ pub(crate) async fn stage_project_qualification_objective(
     })
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn publish_managed_without_wake_for_test(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+) -> Result<(), String> {
+    if deliver_direct_project_objective(manager, claimed, false).await?
+        != DirectDeliveryOutcome::Delivered
+    {
+        return Err("managed objective not delivered".into());
+    }
+    Ok(())
+}
+
 async fn deliver_product_creation_objective(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
+    let project_kind = project_job_kind(manager, &claimed.job.request_id).await?;
+    if project_kind == ProjectJobKind::Unbound
+        && !manager
+            .db()
+            .is_private_worker_project(&claimed.job.request_id)
+    {
+        return Err("unbound Project delivery requires private admission".into());
+    }
+    #[cfg(unix)]
+    if project_kind == ProjectJobKind::Managed {
+        return run_product_creation_until_closed(manager, claimed, async {
+            if deliver_direct_project_objective(manager, claimed, true).await?
+                == DirectDeliveryOutcome::RetryScheduled
+            {
+                return Ok(());
+            }
+            let id = claimed
+                .job
+                .published_conversation_id
+                .as_deref()
+                .ok_or("missing staged conversation")?;
+            manager
+                .wake_managed_project(id, &claimed.job.request_id)
+                .await?;
+            Ok(())
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    if project_kind == ProjectJobKind::Managed {
+        return Err("managed Project delivery is unsupported on this platform".into());
+    }
     #[cfg(not(all(test, unix)))]
     if manager
         .db()
@@ -1283,7 +1542,7 @@ async fn deliver_product_creation_objective(
     {
         return run_product_creation_until_closed(manager, claimed, async {
             let result = async {
-                deliver_direct_project_objective(manager, claimed).await?;
+                deliver_direct_project_objective(manager, claimed, false).await?;
                 let id = claimed
                     .job
                     .published_conversation_id
@@ -3317,11 +3576,12 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
     };
     while let Some(delivery) = manager
         .db()
-        .claim_next_product_creation_delivery(
+        .claim_next_product_creation_delivery_with_managed(
             &worker_id.0,
             &uuid::Uuid::new_v4().to_string(),
             phoenix_time::utc_now(),
             chrono::Duration::seconds(30),
+            super::managed_projects_enabled(),
         )
         .await
         .map_err(|error| error.to_string())?
@@ -3336,11 +3596,12 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
     loop {
         let Some(claimed) = manager
             .db()
-            .claim_next_product_creation(
+            .claim_next_product_creation_with_managed(
                 &worker_id.0,
                 &uuid::Uuid::new_v4().to_string(),
                 phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
+                super::managed_projects_enabled(),
             )
             .await
             .map_err(|error| error.to_string())?
@@ -6686,6 +6947,8 @@ mod product_creation_delivery_replay_tests {
                 .unwrap()
                 .unwrap(),
         };
+        sqlx::query("CREATE TABLE managed_project_members (request_id TEXT PRIMARY KEY, delivery_claim_state TEXT NOT NULL)")
+            .execute(db.pool()).await.unwrap();
         let fingerprint = "product-create:legacy-published-worker".to_string();
         db.append_product_creation_steering_entry(
             &delivery,
@@ -6716,6 +6979,10 @@ mod product_creation_delivery_replay_tests {
             .resolve_ordinary_product_conversation(delivery.job.product_conversation_id.as_str())
             .await
             .is_ok());
+        sqlx::query("DROP TABLE managed_project_members")
+            .execute(db.pool())
+            .await
+            .unwrap();
         assert!(db
             .remove_steering_entry("legacy-published-conversation", "legacy-published-worker")
             .await
@@ -7791,6 +8058,128 @@ mod product_creation_delivery_replay_tests {
         .await;
         stop_test_creation_worker(manager).await;
         outcome.expect("deferred publication must wake and finish after serving unrelated work");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn disabled_worker_leaves_managed_jobs_untouched_and_runs_ordinary() {
+        if std::env::var_os("PHOENIX_MANAGED_DISABLED_WORKER_CHILD").is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let marker = temp.path().join("completed");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::creation_worker::product_creation_delivery_replay_tests::disabled_worker_leaves_managed_jobs_untouched_and_runs_ordinary",
+                    "--nocapture",
+                ])
+                .env("PHOENIX_MANAGED_DISABLED_WORKER_CHILD", &marker)
+                .env_remove("PHOENIX_MANAGED_PROJECTS")
+                .spawn()
+                .unwrap();
+            let deadline = phoenix_time::Instant::now() + Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if phoenix_time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("disabled worker subprocess timed out");
+                }
+                // test-timing-allow: polling observes subprocess exit under a deadline.
+                phoenix_time::timer::sleep(Duration::from_millis(50)).await;
+            };
+            assert!(status.success());
+            assert!(marker.is_file(), "disabled worker test did not complete");
+            return;
+        }
+        assert!(!super::super::managed_projects_enabled());
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let unusable = home.path().join("not-a-directory");
+        std::fs::write(&unusable, "occupied").unwrap();
+        let intent = ProductCreationIntent {
+            access_plan: None,
+            origin: phoenix_db::ProductCreationOrigin::UserApi,
+            cwd: unusable.to_string_lossy().into_owned(),
+            objective: "inspect".to_string(),
+            model: None,
+            effort: None,
+            llm_language: LlmLanguage::Caveman,
+            images: Vec::new(),
+            workspace: crate::db::ProductCreationWorkspace::default(),
+        };
+        db.accept_product_creation("managed-accepted", &intent)
+            .await
+            .unwrap();
+        seed_retry_identity_delivery(
+            &db,
+            &intent.cwd,
+            "managed-delivery",
+            "managed-conv",
+            "inspect",
+        )
+        .await;
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('disabled-project', 'Disabled', 0)")
+            .execute(db.pool()).await.unwrap();
+        for request in ["managed-accepted", "managed-delivery"] {
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, 'disabled-project', 'managed')")
+                .bind(request).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO managed_project_members (request_id) VALUES (?1)")
+                .bind(request)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE product_creation_jobs SET claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL WHERE request_id = 'managed-delivery'")
+            .execute(db.pool()).await.unwrap();
+        let accepted_before = db
+            .get_product_creation_job("managed-accepted")
+            .await
+            .unwrap()
+            .unwrap();
+        let delivery_before = db
+            .get_product_creation_job("managed-delivery")
+            .await
+            .unwrap()
+            .unwrap();
+        db.accept_product_creation("ordinary-control", &intent)
+            .await
+            .unwrap();
+        drain_pending_jobs(&manager).await.unwrap();
+        assert_eq!(
+            db.get_product_creation_job("managed-accepted")
+                .await
+                .unwrap()
+                .unwrap(),
+            accepted_before
+        );
+        assert_eq!(
+            db.get_product_creation_job("managed-delivery")
+                .await
+                .unwrap()
+                .unwrap(),
+            delivery_before
+        );
+        let ordinary = db
+            .get_product_creation_job("ordinary-control")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ordinary.claim_generation > 0);
+        assert!(ordinary.status == "retry_scheduled" || ordinary.status == "failed");
+        assert!(ordinary.published_conversation_id.is_none());
+        assert_eq!(
+            ordinary.provisioning_stage,
+            phoenix_db::ProductCreationProvisioningStage::ValidateIntent
+        );
+        std::fs::write(
+            std::env::var_os("PHOENIX_MANAGED_DISABLED_WORKER_CHILD").unwrap(),
+            "completed",
+        )
+        .unwrap();
     }
 
     #[tokio::test]

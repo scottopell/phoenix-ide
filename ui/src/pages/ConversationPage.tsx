@@ -3,7 +3,7 @@ import { resolveFilePathAgainstRoot } from '../utils/filePathTarget';
 import { defaultAccessPlan, hasPlanChoice, resolvePlanRoute } from '../accessPlans';
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useReducer } from 'react';
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom';
-import { api, canChangeModelInState, isTerminalConversationState, ExpansionError, type Conversation, type ConversationRouteResponse, type ContinueHandoffSource, type FileAttachment, type ImageData } from '../api';
+import { api, canChangeModelInState, isTerminalConversationState, ExpansionError, ChatInputAdmissionError, type Conversation, type ConversationRouteResponse, type ContinueHandoffSource, type FileAttachment, type ImageData } from '../api';
 import { refreshModels } from '../modelsPoller';
 import {
   canCancelConversationState,
@@ -341,6 +341,9 @@ function ConversationPageContent({
   // Derived from atom
   const conversationId = atom.conversationId ?? undefined;
   const authoritativeConversation = atom.conversation;
+  const currentChatInputMode = authoritativeConversation && authoritativeConversation.id === conversationId
+    ? authoritativeConversation.chat_input_mode
+    : undefined;
   const [retainedPresentation, setRetainedPresentation] = useState<{
     scopeKey: string;
     conversation: Conversation;
@@ -1340,7 +1343,8 @@ function ConversationPageContent({
       localId: string,
       text: string,
       imgs: { data: string; media_type: string }[] = [],
-      files: FileAttachment[] = []
+      files: FileAttachment[] = [],
+      expansionPolicy?: import('../api').ChatExpansionPolicy,
     ) => {
       if (!conversationId) return;
       if (isArchived) return;
@@ -1381,7 +1385,7 @@ function ConversationPageContent({
               expectedConversationId: conversationId,
             });
           }
-          const result = await api.sendMessage(conversationId, text, imgs, files, localId);
+          const result = await api.sendMessage(conversationId, text, imgs, files, localId, expansionPolicy);
           // Don't touch the queue here. The entry stays `pending` until
           // `atom.messages` contains a row with `message_id == localId`
           // (SSE echo), at which point `pendingMessages` filters it out
@@ -1407,7 +1411,7 @@ function ConversationPageContent({
           await queueOperation({
             type: 'send_message',
             conversationId,
-            payload: { text, images: imgs, files, localId },
+            payload: { text, images: imgs, files, localId, ...(expansionPolicy === undefined ? {} : { expansionPolicy }) },
             createdAt: new Date(),
             retryCount: 0,
             status: 'pending',
@@ -1467,7 +1471,7 @@ function ConversationPageContent({
     for (const msg of localPendingMessages) {
       if (msg.status === 'accepted' || msg.status === 'steering_queued') continue;
       if (sendingMessagesRef.current.has(msg.localId)) continue;
-      sendMessageRef.current(msg.localId, msg.text, msg.images, msg.files ?? []);
+      sendMessageRef.current(msg.localId, msg.text, msg.images, msg.files ?? [], msg.expansionPolicy);
     }
   }, [isConnected, conversationId, isArchived, localPendingMessages]);
 
@@ -1475,13 +1479,20 @@ function ConversationPageContent({
     if (readOnly || !conversationId || isArchived) throw new Error('This conversation cannot receive a message.');
     userActionSeqRef.current += 1;
 
-    const msg = enqueue(text, attachedImages, attachedFiles);
+    if (!currentChatInputMode || currentChatInputMode === 'unavailable') {
+      throw new ChatInputAdmissionError('Chat input is unavailable until this conversation is verified.');
+    }
+    if (currentChatInputMode === 'managed_literal_text' && (attachedImages.length || attachedFiles.length)) {
+      throw new ChatInputAdmissionError('Managed Project messages support text only; remove attachments to send.');
+    }
+    const policy = currentChatInputMode === 'managed_literal_text' ? 'literal_text' : undefined;
+    const msg = enqueue(text, attachedImages, attachedFiles, policy);
 
     if (isConnected) {
       // Await so expansion errors propagate back to InputArea (REQ-IR-007)
-      await sendMessage(msg.localId, text, attachedImages, attachedFiles);
+      await sendMessage(msg.localId, text, attachedImages, attachedFiles, msg.expansionPolicy);
     }
-  }, [conversationId, isArchived, readOnly, enqueue, isConnected, sendMessage]);
+  }, [conversationId, isArchived, readOnly, enqueue, isConnected, sendMessage, currentChatInputMode]);
 
   const handleRetry = useCallback((localId: string) => {
     const msg = queuedMessages.find((m) => m.localId === localId);
@@ -2505,6 +2516,7 @@ function ConversationPageContent({
           isOffline={isOffline}
           failedMessages={failedMessages}
           convModeLabel={conversation.conv_mode_label}
+          literalText={currentChatInputMode === 'managed_literal_text'}
           focusRequest={deliverableFocusRequest}
           quickAction={composerQuickAction}
           onSend={handleSend}
@@ -2593,6 +2605,7 @@ function ConversationPageContent({
             isOffline={isOffline}
             failedMessages={failedMessages}
             convModeLabel={conversation.conv_mode_label}
+            literalText={currentChatInputMode === 'managed_literal_text'}
             focusRequest={deliverableFocusRequest}
             quickAction={composerQuickAction}
             onSend={handleSend}
@@ -2651,6 +2664,7 @@ function ConversationPageContent({
           isOffline={isOffline}
           failedMessages={failedMessages}
           convModeLabel={conversation.conv_mode_label}
+          literalText={currentChatInputMode === 'managed_literal_text'}
           focusRequest={deliverableFocusRequest}
           quickAction={composerQuickAction}
           onSend={handleSend}

@@ -4,6 +4,7 @@
 //! REQ-API-001 through REQ-API-010
 
 mod exact_reads;
+mod managed_projects;
 mod recorded_router;
 pub(crate) use recorded_router::RecordedRouter;
 
@@ -164,6 +165,7 @@ pub(crate) fn create_router_with_inventory(
         .merge(super::goal_commands::routes())
         .merge(super::ember_recap::routes())
         .merge(exact_reads::routes())
+        .merge(managed_projects::routes())
         .route("/assets/{*path}", get(serve_static))
         // Preview: serves files from absolute paths so relative references work
         .route("/preview/{*filepath}", get(serve_preview_file))
@@ -246,6 +248,10 @@ pub(crate) fn create_router_with_inventory(
             post(create_product_conversation).layer(DefaultBodyLimit::max(
                 MAX_MULTIPART_BODY_BYTES + 8 * 1024 * 1024,
             )),
+        )
+        .route(
+            "/api/product-conversations/creation/{request_id}/managed-association",
+            get(get_creation_managed_association),
         )
         .route(
             "/api/product-conversations/creation/{request_id}/cancel",
@@ -1078,6 +1084,7 @@ fn enrich_conversation<C: Clone>(
     conv: &crate::db::Conversation<C>,
 ) -> crate::runtime::EnrichedConversation<C> {
     crate::runtime::EnrichedConversation {
+        chat_input_mode: None,
         conv_mode_label: conv.conv_mode.label().to_string(),
         branch_name: conv.conv_mode.branch_name().map(String::from),
         worktree_path: conv
@@ -1137,12 +1144,57 @@ fn enrich_conversation<C: Clone>(
 /// parent's slug is set so the UI can render a clickable breadcrumb. If the
 /// parent has been deleted the slug stays `None` and the UI renders unlinked
 /// text per REQ-SEED-003.
+async fn chat_input_mode(
+    state: &AppState,
+    conversation_id: &str,
+    mapped: bool,
+) -> crate::runtime::ChatInputMode {
+    if mapped {
+        #[cfg(unix)]
+        {
+            match state.runtime.managed_member_request(conversation_id).await {
+                Ok(Some(_)) => crate::runtime::ChatInputMode::ManagedLiteralText,
+                Ok(None) => crate::runtime::ChatInputMode::Unavailable,
+                Err(error) => {
+                    tracing::warn!(conversation_id = %conversation_id, %error, "managed chat input classification failed");
+                    crate::runtime::ChatInputMode::Unavailable
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            crate::runtime::ChatInputMode::Unavailable
+        }
+    } else {
+        crate::runtime::ChatInputMode::Standard
+    }
+}
+
+async fn classify_chat_input(
+    state: &AppState,
+    conversation_id: &str,
+) -> crate::runtime::ChatInputMode {
+    match state
+        .db
+        .conversation_has_project_mapping(conversation_id)
+        .await
+    {
+        Ok(mapped) => chat_input_mode(state, conversation_id, mapped).await,
+        Err(error) => {
+            tracing::warn!(%conversation_id, %error, "chat input classification failed");
+            crate::runtime::ChatInputMode::Unavailable
+        }
+    }
+}
+
 async fn enrich_conversation_with_seed(
     state: &AppState,
     conv: &crate::db::Conversation,
     include_cached_pr: bool,
 ) -> Result<crate::runtime::EnrichedConversation, AppError> {
     let mut enriched = enrich_conversation_with_runtime(state, conv);
+    let mapped = state.db.conversation_has_project_mapping(&conv.id).await?;
+    enriched.chat_input_mode = Some(chat_input_mode(state, &conv.id, mapped).await);
     let named = named_coordinator_name(state, conv).await?.is_some();
     if named {
         enriched.work_scope_key =
@@ -1173,6 +1225,9 @@ async fn enrich_conversation_with_seed(
         if let Ok(parent) = state.runtime.db().get_conversation(parent_id).await {
             enriched.parent_conversation_slug = parent.slug;
         }
+    }
+    if mapped {
+        return Ok(enriched);
     }
     // Reflect current `BrowserSessionManager` state at hydration. The single
     // source of truth is the manager's `HashMap`; the SSE
@@ -1397,11 +1452,12 @@ async fn ensure_coordinator(
     }))
 }
 
-fn listed_conversation_to_json(
+async fn listed_conversation_to_json(
     state: &AppState,
     conv: &phoenix_db::ListedConversation,
     access_plan: Option<String>,
     cached_pr: Option<&crate::runtime::CachedPrSummary>,
+    mapped: Option<bool>,
 ) -> Value {
     let (presentation_mode, requires_action) = match &conv.state {
         phoenix_db::ListedConvState::ContinuedContextExhausted => ("done", false),
@@ -1414,6 +1470,10 @@ fn listed_conversation_to_json(
         }
     };
     let mut enriched = enrich_conversation_with_runtime(state, conv);
+    enriched.chat_input_mode = Some(match mapped {
+        Some(mapped) => chat_input_mode(state, &conv.id, mapped).await,
+        None => crate::runtime::ChatInputMode::Unavailable,
+    });
     enriched.access_plan = access_plan;
     enriched_conversation_json(enriched, presentation_mode, requires_action, cached_pr)
 }
@@ -1431,6 +1491,7 @@ async fn conversation_to_json(
     cached_pr: Option<&crate::runtime::CachedPrSummary>,
 ) -> Value {
     let mut enriched = enrich_conversation_with_runtime(state, conv);
+    enriched.chat_input_mode = Some(classify_chat_input(state, &conv.id).await);
     enriched.access_plan = match state
         .runtime
         .db()
@@ -1623,6 +1684,27 @@ async fn serve_spa() -> impl IntoResponse {
 // Conversation Listing (REQ-API-001)
 // ============================================================
 
+async fn listed_project_mappings(
+    state: &AppState,
+    ids: &[&str],
+) -> Option<std::collections::HashSet<String>> {
+    let ids = serde_json::to_string(ids).ok()?;
+    let result = sqlx::query_scalar::<_, String>(
+        "SELECT c.id FROM conversations c JOIN work_scopes s ON s.id = c.work_scope_id \
+         WHERE s.project_mapping_request_id IS NOT NULL AND c.id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(ids)
+    .fetch_all(state.db.pool())
+    .await;
+    match result {
+        Ok(ids) => Some(ids.into_iter().collect()),
+        Err(error) => {
+            tracing::warn!(%error, "listed chat input classification failed");
+            None
+        }
+    }
+}
+
 async fn list_conversations(
     State(state): State<AppState>,
 ) -> Result<Json<ConversationListResponse>, AppError> {
@@ -1631,18 +1713,21 @@ async fn list_conversations(
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let ids: Vec<&str> = conversations.iter().map(|row| row.id.as_str()).collect();
     let access_plans = state.runtime.db().pinned_access_plans(&ids).await?;
-    let json_convs: Vec<Value> = conversations
-        .iter()
-        .map(|row| {
-            let scope_key = conversation_resource_scope(row).stable_key();
+    let mappings = listed_project_mappings(&state, &ids).await;
+    let mut json_convs = Vec::with_capacity(conversations.len());
+    for row in &conversations {
+        let scope_key = conversation_resource_scope(row).stable_key();
+        json_convs.push(
             listed_conversation_to_json(
                 &state,
                 row,
                 access_plans.get(&row.id).cloned(),
                 cached_prs.get(&scope_key),
+                mappings.as_ref().map(|mapped| mapped.contains(&row.id)),
             )
-        })
-        .collect();
+            .await,
+        );
+    }
 
     Ok(Json(ConversationListResponse {
         conversations: json_convs,
@@ -1657,18 +1742,21 @@ async fn list_archived_conversations(
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let ids: Vec<&str> = conversations.iter().map(|row| row.id.as_str()).collect();
     let access_plans = state.runtime.db().pinned_access_plans(&ids).await?;
-    let json_convs: Vec<Value> = conversations
-        .iter()
-        .map(|row| {
-            let scope_key = conversation_resource_scope(row).stable_key();
+    let mappings = listed_project_mappings(&state, &ids).await;
+    let mut json_convs = Vec::with_capacity(conversations.len());
+    for row in &conversations {
+        let scope_key = conversation_resource_scope(row).stable_key();
+        json_convs.push(
             listed_conversation_to_json(
                 &state,
                 row,
                 access_plans.get(&row.id).cloned(),
                 cached_prs.get(&scope_key),
+                mappings.as_ref().map(|mapped| mapped.contains(&row.id)),
             )
-        })
-        .collect();
+            .await,
+        );
+    }
 
     Ok(Json(ConversationListResponse {
         conversations: json_convs,
@@ -2526,7 +2614,10 @@ async fn retry_product_conversation_delivery(
         .map_err(|()| AppError::Internal("local authority is closed".to_string()))?;
     let retried = state
         .db
-        .retry_failed_product_creation_delivery(&request_id)
+        .retry_failed_product_creation_delivery_with_managed(
+            &request_id,
+            crate::runtime::managed_projects_enabled(),
+        )
         .await
         .map_err(|error| AppError::Internal(error.to_string()))?;
     if !retried {
@@ -2537,6 +2628,28 @@ async fn retry_product_conversation_delivery(
     }
     state.runtime.kick_creation_worker();
     Ok(Json(serde_json::json!({ "accepted": true })))
+}
+
+async fn get_creation_managed_association(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let policy = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT p.git_policy FROM product_creation_jobs j \
+         LEFT JOIN product_creation_projects p ON p.request_id = j.request_id \
+         WHERE j.request_id = ?1",
+    )
+    .bind(&request_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))?
+    .ok_or_else(|| AppError::NotFound("product creation request not found".to_string()))?;
+    let destination = match policy.as_deref() {
+        None => "ordinary",
+        Some("managed") if crate::runtime::managed_projects_enabled() => "managed",
+        Some(_) => "unsupported_project",
+    };
+    Ok(Json(serde_json::json!({ "destination": destination })))
 }
 
 async fn get_product_conversation_creation(
@@ -2570,7 +2683,10 @@ async fn get_product_conversation_creation(
     let delivery_retryable = if job.status == "delivery_failed" {
         state
             .db
-            .product_creation_delivery_retryable(&request_id)
+            .product_creation_delivery_retryable_with_managed(
+                &request_id,
+                crate::runtime::managed_projects_enabled(),
+            )
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?
     } else {
@@ -7642,9 +7758,26 @@ async fn cancel_conversation_inner(
             return Err(AppError::NotFound(id));
         }
     }
-    require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
     if expected.is_some() && ingress.is_none() {
         return Err(AppError::Forbidden("Owner Stop required".into()));
+    }
+    #[cfg(unix)]
+    let managed_request = if matches!(
+        &expected,
+        Some(StopOccurrence::Direct(_) | StopOccurrence::Resident(_))
+    ) {
+        state
+            .runtime
+            .managed_stop_member_request(&id)
+            .await
+            .map_err(AppError::Internal)?
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let managed_request: Option<String> = None;
+    if managed_request.is_none() {
+        require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
     }
     if let Some(StopOccurrence::Direct(expected)) = expected {
         let matched = load_active_direct_turn_authority(&state, &id)
@@ -7652,7 +7785,31 @@ async fn cancel_conversation_inner(
             .as_ref()
             == Some(&expected);
         let applied = if matched {
-            state
+            #[cfg(unix)]
+            let applied = if let Some(request_id) = managed_request.as_deref() {
+                state
+                    .runtime
+                    .stop_observed_managed_runtime(
+                        &id,
+                        request_id,
+                        crate::runtime::traits::RuntimeStopOccurrence::Direct(expected),
+                        matches!(ingress, Some(OwnerIngress::CredentialVerified)),
+                    )
+                    .await
+                    .map_err(AppError::Internal)?
+            } else {
+                state
+                    .runtime
+                    .stop_observed_direct_turn(
+                        &id,
+                        expected,
+                        matches!(ingress, Some(OwnerIngress::CredentialVerified)),
+                    )
+                    .await
+                    .map_err(AppError::Internal)?
+            };
+            #[cfg(not(unix))]
+            let applied = state
                 .runtime
                 .stop_observed_direct_turn(
                     &id,
@@ -7660,7 +7817,8 @@ async fn cancel_conversation_inner(
                     matches!(ingress, Some(OwnerIngress::CredentialVerified)),
                 )
                 .await
-                .map_err(AppError::Internal)?
+                .map_err(AppError::Internal)?;
+            applied
         } else {
             false
         };
@@ -7680,6 +7838,26 @@ async fn cancel_conversation_inner(
         }));
     }
     if let Some(StopOccurrence::Resident(occurrence)) = expected {
+        #[cfg(unix)]
+        let applied = if let Some(request_id) = managed_request.as_deref() {
+            state
+                .runtime
+                .stop_observed_managed_runtime(
+                    &id,
+                    request_id,
+                    crate::runtime::traits::RuntimeStopOccurrence::Resident(occurrence),
+                    matches!(ingress, Some(OwnerIngress::CredentialVerified)),
+                )
+                .await
+                .map_err(AppError::Internal)?
+        } else {
+            state
+                .runtime
+                .stop_observed_runtime(&id, CancelCause::OwnerRuntimeStop { occurrence })
+                .await
+                .map_err(AppError::Internal)?
+        };
+        #[cfg(not(unix))]
         let applied = state
             .runtime
             .stop_observed_runtime(&id, CancelCause::OwnerRuntimeStop { occurrence })
@@ -19889,10 +20067,15 @@ default = ["down", "up", "plain"]
         let conv = state.db.get_conversation("plan-json").await.unwrap();
         let single = conversation_to_json(&state, &conv, None).await;
         assert_eq!(single["access_plan"], "beta");
+        assert_eq!(single["chat_input_mode"], "standard");
         let enriched = enrich_conversation_with_seed(&state, &conv, false)
             .await
             .unwrap();
         assert_eq!(enriched.access_plan.as_deref(), Some("beta"));
+        assert!(matches!(
+            enriched.chat_input_mode,
+            Some(crate::runtime::ChatInputMode::Standard)
+        ));
 
         let Json(list) = list_conversations(State(state.clone())).await.unwrap();
         let by_id = |id: &str| {
@@ -19903,6 +20086,7 @@ default = ["down", "up", "plain"]
                 .unwrap_or_else(|| panic!("{id} listed"))
         };
         assert_eq!(by_id("plan-json")["access_plan"], "beta");
+        assert_eq!(by_id("plan-json")["chat_input_mode"], "standard");
         let unpinned = by_id("plan-json-unpinned");
         assert!(unpinned
             .as_object()

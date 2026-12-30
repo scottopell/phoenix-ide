@@ -1345,6 +1345,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "subagent_direct_writer_continuation",
         sql: include_str!("migrations/subagent_direct_writer_continuation.sql"),
     },
+    Migration {
+        version: 240,
+        name: "managed_project_members",
+        sql: include_str!("migrations/managed_project_members.sql"),
+    },
+    Migration {
+        version: 241,
+        name: "managed_delivery_claims",
+        sql: include_str!("migrations/managed_delivery_claims.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17934,6 +17944,8 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (241, "managed_delivery_claims"),
+        (240, "managed_project_members"),
         (239, "subagent_direct_writer_continuation"),
         (238, "gmail_desktop_shared_management"),
         (237, "mcp_oauth_consent_evidence_v1"),
@@ -24121,6 +24133,117 @@ pub(crate) mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn managed_migrations_upgrade_main_238_without_reclassifying_projects() {
+        managed_migrations_upgrade_without_reclassifying_projects(238).await;
+    }
+
+    #[tokio::test]
+    async fn managed_migrations_upgrade_main_239_without_reclassifying_projects() {
+        managed_migrations_upgrade_without_reclassifying_projects(239).await;
+    }
+
+    async fn managed_migrations_upgrade_without_reclassifying_projects(prefix: u32) {
+        let db = crate::Database::open_in_memory_prefix_for_test(prefix)
+            .await
+            .unwrap();
+        let pool = db.pool();
+        let ledger: (i64, String) =
+            sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            ledger,
+            if prefix == 238 {
+                (238, "gmail_desktop_shared_management".into())
+            } else {
+                (239, "subagent_direct_writer_continuation".into())
+            }
+        );
+        let continuation_view: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'sub_agent_continuation_parents'")
+            .fetch_one(pool).await.unwrap();
+        let grant_id = crate::McpOAuthGrantId::generate();
+        sqlx::query("INSERT INTO mcp_oauth_tokens (server_name, resource_uri, scopes, access_token, expires_at, grant_id, refresh_issuer, refresh_endpoint, refresh_client_id, gmail_desktop_binding, gmail_desktop_management, consent_scope_mode_v1, consent_scope_text_v1, consent_source_v1, issued_scope_evidence_v1) VALUES ('gmail', 'https://gmail.example/mcp', 'synthetic-read', 'synthetic-access', 100, ?1, 'https://google.example', 'https://google.example/token', 'desktop-client', zeroblob(32), 1, 2, 'synthetic-read', ?2, 1)")
+            .bind(grant_id.as_bytes().as_slice())
+            .bind(phoenix_core::domain::mcp_consent::ConsentSource::DesktopConfiguration.as_v1())
+            .execute(pool).await.unwrap();
+        sqlx::raw_sql(r"
+            INSERT INTO named_projects (id, name, created_at_us) VALUES ('project', 'Project', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros)
+                VALUES ('request', 'product', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0);
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('request', 'project', 'managed');
+        ").execute(pool).await.unwrap();
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), 241 - prefix);
+        let ledger: (i64, String) =
+            sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(ledger, (241, "managed_delivery_claims".into()));
+        let tail: Vec<(i64, String)> = sqlx::query_as("SELECT version, name FROM _migrations WHERE version BETWEEN 239 AND 241 ORDER BY version")
+            .fetch_all(pool).await.unwrap();
+        assert_eq!(
+            tail,
+            vec![
+                (239, "subagent_direct_writer_continuation".into()),
+                (240, "managed_project_members".into()),
+                (241, "managed_delivery_claims".into()),
+            ]
+        );
+        if prefix == 239 {
+            let after: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'sub_agent_continuation_parents'")
+                .fetch_one(pool).await.unwrap();
+            assert_eq!(after, continuation_view);
+        }
+        let gmail: (i64, Vec<u8>, i64, String, i64) = sqlx::query_as("SELECT gmail_desktop_management, gmail_desktop_binding, consent_scope_mode_v1, consent_scope_text_v1, issued_scope_evidence_v1 FROM mcp_oauth_tokens WHERE server_name='gmail'")
+            .fetch_one(pool).await.unwrap();
+        assert_eq!(gmail, (1, vec![0; 32], 2, "synthetic-read".into(), 1));
+        assert_eq!(
+            db.get_mcp_oauth_token("gmail")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            grant_id
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_project_members")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        let project: String = sqlx::query_scalar(
+            "SELECT project_id FROM product_creation_projects WHERE request_id='request'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(project, "project");
+        assert!(
+            sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('missing')")
+                .execute(pool)
+                .await
+                .is_err()
+        );
+        sqlx::query("INSERT INTO managed_project_members (request_id) VALUES ('request')")
+            .execute(pool)
+            .await
+            .unwrap();
+        let delivery_state: String = sqlx::query_scalar(
+            "SELECT delivery_claim_state FROM managed_project_members WHERE request_id = 'request'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(delivery_state, "unstarted");
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), 0);
+        assert!(sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

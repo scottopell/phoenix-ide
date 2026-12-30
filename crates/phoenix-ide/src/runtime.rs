@@ -646,24 +646,26 @@ impl PrivateProjectFixtureAuthority {
 #[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct PrivateFollowupAdmission {
+    recovery_policy: ProjectRecoveryPolicy,
     request_id: String,
     message_id: String,
     handle: ConversationHandle,
     pub(crate) binding: phoenix_db::workflow::PrivateProjectFollowup,
     #[cfg(test)]
-    fixture_authority: PrivateProjectFixtureAuthority,
+    fixture_authority: Option<PrivateProjectFixtureAuthority>,
 }
 
 #[cfg(unix)]
 #[derive(Clone)]
 struct PrivateFollowupDispatch {
+    recovery_policy: ProjectRecoveryPolicy,
     request_id: String,
     message_id: String,
     identity: Arc<()>,
     turn_id: u64,
     dispatched_authority: Option<phoenix_db::LocalAttemptAuthority>,
     #[cfg(test)]
-    fixture_authority: PrivateProjectFixtureAuthority,
+    fixture_authority: Option<PrivateProjectFixtureAuthority>,
 }
 
 #[cfg(unix)]
@@ -944,11 +946,40 @@ enum SteeringAppendAuthority<'a> {
     ProductCreation(&'a crate::db::ClaimedProductCreationJob),
 }
 
+#[derive(Clone, Copy)]
+enum ProjectRecoveryPolicy {
+    IdleOnly,
+    FreshManagedMessage,
+}
+
+impl ProjectRecoveryPolicy {
+    fn permits(self, state: &ConvState) -> bool {
+        matches!(state, ConvState::Idle)
+            || matches!((self, state), (Self::FreshManagedMessage, ConvState::Error { error_kind, .. }) if error_kind.is_user_resumable())
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn fresh_managed_recovery_policy_only_admits_user_resumable_errors() {
+    use phoenix_core::domain::db_schema::ErrorKind;
+    let error = |error_kind| ConvState::Error {
+        message: "test".into(),
+        error_kind,
+        resets_at: None,
+    };
+    assert!(ProjectRecoveryPolicy::FreshManagedMessage.permits(&error(ErrorKind::Network)));
+    assert!(!ProjectRecoveryPolicy::IdleOnly.permits(&error(ErrorKind::Network)));
+    assert!(!ProjectRecoveryPolicy::FreshManagedMessage.permits(&error(ErrorKind::ContentFilter)));
+    assert!(ProjectRecoveryPolicy::FreshManagedMessage.permits(&ConvState::Idle));
+}
+
 enum RuntimeMaterializationAdmission {
     Ordinary,
     #[cfg(unix)]
     PrivateDirectProject {
         request_id: String,
+        recovery_policy: ProjectRecoveryPolicy,
     },
     #[cfg(all(test, unix))]
     PublishedProjectQualification {
@@ -1141,6 +1172,10 @@ pub struct RuntimeManager {
     work_scope_browser_rx: RwLock<Option<mpsc::UnboundedReceiver<ResourceScopeKey>>>,
     creation_kick_tx: tokio::sync::watch::Sender<u64>,
     creation_kick_rx: RwLock<Option<tokio::sync::watch::Receiver<u64>>>,
+    #[cfg(unix)]
+    managed_startup_settled: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    managed_dispatch_enabled: std::sync::atomic::AtomicBool,
     direct_turn_kick_tx: tokio::sync::watch::Sender<u64>,
     direct_turn_kick_rx: RwLock<Option<tokio::sync::watch::Receiver<u64>>>,
     coordinator_scanner: crate::coordinator_scanner::ScannerWake,
@@ -2479,6 +2514,8 @@ impl<C: PublicState> serde::Serialize for PresentationConversation<C> {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(bound = "C: PublicState")]
 pub struct EnrichedConversation<C = ConvState> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_input_mode: Option<ChatInputMode>,
     #[serde(flatten)]
     pub inner: PresentationConversation<C>,
     pub conv_mode_label: String,
@@ -2539,6 +2576,14 @@ pub struct EnrichedConversation<C = ConvState> {
     pub cached_pr: Option<CachedPrSummary>,
     /// Access plan the conversation is pinned to; `None` until first pinned.
     pub access_plan: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatInputMode {
+    Standard,
+    ManagedLiteralText,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
@@ -3409,6 +3454,10 @@ impl RuntimeManager {
             work_scope_browser_rx: RwLock::new(Some(work_scope_browser_rx)),
             creation_kick_tx,
             creation_kick_rx: RwLock::new(Some(creation_kick_rx)),
+            #[cfg(unix)]
+            managed_startup_settled: std::sync::atomic::AtomicBool::new(true),
+            #[cfg(unix)]
+            managed_dispatch_enabled: std::sync::atomic::AtomicBool::new(managed_projects_enabled()),
             direct_turn_kick_tx,
             direct_turn_kick_rx: RwLock::new(Some(direct_turn_kick_rx)),
             coordinator_scanner: crate::coordinator_scanner::ScannerWake::default(),
@@ -4442,6 +4491,7 @@ impl RuntimeManager {
         self.start_creation_worker_with_startup_hook(|| {}).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn start_creation_worker_with_startup_hook<F>(
         self: &Arc<Self>,
         startup_hook: F,
@@ -4458,8 +4508,22 @@ impl RuntimeManager {
         let manager = Arc::clone(self);
         let mut fatal_local_authority_rx = self.fatal_local_authority_receiver();
         tokio::spawn(async move {
+            #[cfg(unix)]
+            let mut managed_after = String::new();
+            #[cfg(unix)]
+            let managed_active = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+            #[cfg(unix)]
+            let managed_slots = Arc::new(tokio::sync::Semaphore::new(8));
             let _ = ready_tx.send(());
             loop {
+                #[cfg(unix)]
+                let managed_backlog = manager
+                    .scan_managed_openings_if_settled(
+                        &mut managed_after,
+                        &managed_active,
+                        &managed_slots,
+                    )
+                    .await;
                 if let Err(error) = Box::pin(crate::runtime::creation_worker::drain_pending_jobs(
                     &manager,
                 ))
@@ -4472,7 +4536,10 @@ impl RuntimeManager {
                 }
                 let next_deadline = match (
                     manager.db().next_conversation_creation_deadline().await,
-                    manager.db().next_product_creation_deadline().await,
+                    manager
+                        .db()
+                        .next_product_creation_deadline_with_managed(managed_projects_enabled())
+                        .await,
                 ) {
                     (Ok(legacy), Ok(product)) => match (legacy, product) {
                         (Some(left), Some(right)) => Some(left.min(right)),
@@ -4492,6 +4559,12 @@ impl RuntimeManager {
                         .unwrap_or(std::time::Duration::ZERO)
                         .min(CREATION_RECONCILE_INTERVAL)
                 });
+                #[cfg(unix)]
+                let delay = if managed_backlog {
+                    delay.min(std::time::Duration::from_secs(1))
+                } else {
+                    delay
+                };
                 let reconcile_sleep = phoenix_time::timer::sleep(delay);
                 #[cfg(test)]
                 let reconcile_sleep = async {
@@ -4528,6 +4601,31 @@ impl RuntimeManager {
         self.require_startup_local_authority()?;
         self.kick_creation_worker();
         Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn scan_managed_openings_if_settled(
+        self: &Arc<Self>,
+        after: &mut String,
+        active: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        slots: &Arc<tokio::sync::Semaphore>,
+    ) -> bool {
+        if !self
+            .managed_startup_settled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        match self
+            .reconcile_managed_opening_wakes(after, active, slots)
+            .await
+        {
+            Ok(backlog) => backlog,
+            Err(error) => {
+                tracing::warn!(%error, "managed opening wake scan failed");
+                false
+            }
+        }
     }
 
     pub fn kick_creation_worker(&self) {
@@ -4664,10 +4762,83 @@ impl RuntimeManager {
         )
     }
 
+    #[cfg(unix)]
+    pub(crate) fn begin_managed_startup_settlement(&self) {
+        self.managed_startup_settled
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(unix)]
+    async fn defer_managed_startup_dispatch(&self, conversation_id: &str) -> Result<bool, String> {
+        if self
+            .managed_dispatch_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .managed_startup_settled
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        let Some(request_id) = self.project_mapping_request(conversation_id).await? else {
+            return Ok(false);
+        };
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+        )
+        .bind(request_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(|error| error.to_string())
+    }
+
     #[allow(clippy::too_many_lines)]
     pub async fn settle_persisted_llm_requests(self: &Arc<Self>) -> Result<(), String> {
         let conversation_ids = self.startup_llm_recovery_conversation_ids().await?;
         for conversation_id in conversation_ids {
+            #[cfg(unix)]
+            let managed =
+                if let Some(request_id) = self.project_mapping_request(&conversation_id).await? {
+                    sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+                )
+                .bind(request_id)
+                .fetch_one(self.db().pool())
+                .await
+                .map_err(|error| error.to_string())?
+                } else {
+                    false
+                };
+            #[cfg(unix)]
+            let _managed_guard = if managed {
+                Some(self.lock_message_acceptance(&conversation_id).await)
+            } else {
+                None
+            };
+            #[cfg(unix)]
+            if managed && self.runtimes.read().await.contains_key(&conversation_id) {
+                continue;
+            }
+            #[cfg(unix)]
+            if managed {
+                let _owner = self.acquire_local_authority_pass().map_err(|()| {
+                    "local authority closed before managed terminal settlement".to_string()
+                })?;
+                let terminal = match self
+                    .settle_database_terminal_obligation(&conversation_id)
+                    .await
+                {
+                    Ok(terminal) => terminal,
+                    Err(DatabaseTerminalRecoveryError::Unclassifiable(error)) => {
+                        self.signal_fatal_local_authority("managed_startup_terminal_recovery");
+                        return Err(format!(
+                            "fatal local terminal authority is unclassifiable: {error}"
+                        ));
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
+                self.complete_database_terminal_recovery(&conversation_id, terminal)
+                    .await;
+            }
             let conversation = self
                 .db
                 .get_conversation(&conversation_id)
@@ -4695,8 +4866,46 @@ impl RuntimeManager {
                 Some(CoordinatorIdentity::Ember) | None => None,
             };
             let baton_recovery = self.owned_baton_recovery(&conversation_id).await?;
-            let has_queued_steering = self.has_queued_steering(&conversation_id).await?;
             let occurrence_recovery = self.execution_occurrence_recovery(&conversation_id).await?;
+            #[cfg(unix)]
+            if managed && baton_recovery.is_none() {
+                let storage = DatabaseStorage::new(self.db.clone());
+                if let Some(active) = storage.load_active_direct_turn(&conversation_id).await? {
+                    let _owner = self.acquire_local_authority_pass().map_err(|()| {
+                        "local authority closed before managed interrupted-turn settlement"
+                            .to_string()
+                    })?;
+                    let message =
+                        "managed Project interrupted execution cannot be resumed automatically"
+                            .to_string();
+                    let settlement = ActiveDirectTurnSettlement {
+                        conversation_id: conversation_id.clone(),
+                        turn: active.into_active(),
+                        terminal: ActiveDirectTurnTerminal::Failed {
+                            reason: message.clone(),
+                        },
+                        state: ConvState::Error {
+                            message,
+                            error_kind: crate::db::ErrorKind::InvalidRequest,
+                            resets_at: None,
+                        },
+                        state_updated_at: phoenix_time::utc_now(),
+                        execution_occurrence_message_id: occurrence_recovery
+                            .as_ref()
+                            .map(|occurrence| occurrence.source_message_id.clone()),
+                    };
+                    if !storage
+                        .settle_active_direct_turn_if_occurrence_unchanged(&settlement)
+                        .await?
+                    {
+                        return Err(format!(
+                            "managed interrupted-turn authority changed during settlement: {conversation_id}"
+                        ));
+                    }
+                    continue;
+                }
+            }
+            let has_queued_steering = self.has_queued_steering(&conversation_id).await?;
             let has_resumable_occurrence = occurrence_recovery
                 .as_ref()
                 .is_some_and(ExecutionOccurrenceRecovery::needs_resume);
@@ -4721,6 +4930,26 @@ impl RuntimeManager {
                     has_resumable_occurrence,
                 )
                 .await?;
+            #[cfg(unix)]
+            if managed {
+                if baton_recovery.is_some()
+                    || occurrence_recovery.is_some()
+                    || conversation.state != ConvState::Idle
+                {
+                    let _owner = self.acquire_local_authority_pass().map_err(|()| {
+                        "local authority closed before managed startup settlement".to_string()
+                    })?;
+                    self.persist_startup_llm_initialization_failure(
+                        &conversation_id,
+                        "managed Project interrupted execution cannot be resumed automatically",
+                        resumable_owner,
+                        baton_recovery.as_ref(),
+                        occurrence_recovery.as_ref(),
+                    )
+                    .await?;
+                }
+                continue;
+            }
             let exact_named_route = match named_name.as_deref() {
                 Some(name) if !self.named_coordinator_enabled(name) => {
                     Err("Named Coordinator is disabled or not configured".to_owned())
@@ -4835,6 +5064,13 @@ impl RuntimeManager {
                 )
                 .await?;
             }
+        }
+        #[cfg(unix)]
+        {
+            self.managed_startup_settled
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.kick_creation_worker();
+            self.kick_direct_turn_worker();
         }
         Ok(())
     }
@@ -6707,8 +6943,6 @@ impl RuntimeManager {
         message_id: &str,
         fixture_authority: &PrivateProjectFixtureAuthority,
     ) -> Result<PrivateFollowupAdmission, String> {
-        self.require_no_private_project_recovery(conversation_id)
-            .await?;
         let verified_workspace = self
             .db
             .verify_published_managed_project_workspace(request_id)
@@ -6716,6 +6950,98 @@ impl RuntimeManager {
             .map_err(|error| error.to_string())?;
         fixture_authority
             .resolve(&self.db, request_id, &verified_workspace)
+            .await?;
+        self.prepare_project_followup(
+            conversation_id,
+            request_id,
+            message_id,
+            ProjectRecoveryPolicy::IdleOnly,
+            Some(fixture_authority.clone()),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn managed_stop_member_request(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(request_id) = self.project_mapping_request(conversation_id).await? else {
+            return Ok(None);
+        };
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM managed_project_members m JOIN product_creation_jobs j ON j.request_id = m.request_id WHERE m.request_id = ?1 AND j.status = 'published' AND j.published_conversation_id = ?2)",
+        )
+        .bind(&request_id)
+        .bind(conversation_id)
+        .fetch_one(self.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(admitted.then_some(request_id))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn managed_member_request(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>, String> {
+        if std::env::var_os("PHOENIX_MANAGED_PROJECTS").is_none_or(|value| value != "1") {
+            return Ok(None);
+        }
+        let Some(request_id) = self.project_mapping_request(conversation_id).await? else {
+            return Ok(None);
+        };
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+        )
+        .bind(&request_id)
+        .fetch_one(self.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if !admitted {
+            return Ok(None);
+        }
+        self.verify_private_project(conversation_id, &request_id)
+            .await?;
+        Ok(Some(request_id))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn prepare_managed_followup(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+    ) -> Result<PrivateFollowupAdmission, String> {
+        if self
+            .managed_member_request(conversation_id)
+            .await?
+            .as_deref()
+            != Some(request_id)
+        {
+            return Err("managed Project admission missing".into());
+        }
+        self.prepare_project_followup(
+            conversation_id,
+            request_id,
+            message_id,
+            ProjectRecoveryPolicy::FreshManagedMessage,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn prepare_project_followup(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+        recovery_policy: ProjectRecoveryPolicy,
+        #[cfg(test)] fixture_authority: Option<PrivateProjectFixtureAuthority>,
+    ) -> Result<PrivateFollowupAdmission, String> {
+        self.require_private_project_recovery(conversation_id, recovery_policy)
             .await?;
         if self
             .db
@@ -6752,22 +7078,24 @@ impl RuntimeManager {
                 false,
                 Some(request_id.to_owned()),
                 Some(cancellation),
+                recovery_policy,
             )
             .await?;
         let mut handoff = PrivateProjectHandoff(handle.private_project_gate.clone());
         self.verify_private_project(conversation_id, request_id)
             .await?;
-        self.require_private_followup_handle(conversation_id, request_id, &handle)
+        self.require_private_followup_handle(conversation_id, request_id, &handle, recovery_policy)
             .await?;
         cancellation_guard.disarm();
         handoff.release()?;
         Ok(PrivateFollowupAdmission {
+            recovery_policy,
             request_id: request_id.to_owned(),
             message_id: message_id.to_owned(),
             handle,
             binding,
             #[cfg(test)]
-            fixture_authority: fixture_authority.clone(),
+            fixture_authority,
         })
     }
 
@@ -6777,6 +7105,7 @@ impl RuntimeManager {
         conversation_id: &str,
         request_id: &str,
         handle: &ConversationHandle,
+        recovery_policy: ProjectRecoveryPolicy,
     ) -> Result<(), String> {
         let runtimes = self.runtimes.read().await;
         let current = runtimes
@@ -6785,7 +7114,7 @@ impl RuntimeManager {
         if !Arc::ptr_eq(&current.identity, &handle.identity)
             || current.private_project_request.as_deref() != Some(request_id)
             || current.private_project_gate.is_none()
-            || current.state_rx.borrow().phase != ConvState::Idle
+            || !recovery_policy.permits(&current.state_rx.borrow().phase)
             || current.event_tx.is_closed()
         {
             return Err("private Project runtime is not the verified idle runtime".into());
@@ -6882,6 +7211,7 @@ impl RuntimeManager {
             conversation_id,
             &admission.request_id,
             &admission.handle,
+            admission.recovery_policy,
         )
         .await?;
         self.require_private_followup_turn(conversation_id, turn_id, &admission.message_id)
@@ -6904,6 +7234,7 @@ impl RuntimeManager {
         registrations.insert(
             conversation_id.to_owned(),
             PrivateFollowupDispatch {
+                recovery_policy: admission.recovery_policy,
                 request_id: admission.request_id.clone(),
                 message_id: admission.message_id.clone(),
                 identity: admission.handle.identity.clone(),
@@ -7008,10 +7339,11 @@ impl RuntimeManager {
                     .verify_published_managed_project_workspace(&registration.request_id)
                     .await
                     .map_err(|error| error.to_string())?;
-                registration
-                    .fixture_authority
-                    .resolve(&self.db, &registration.request_id, &verified_workspace)
-                    .await?;
+                if let Some(fixture_authority) = &registration.fixture_authority {
+                    fixture_authority
+                        .resolve(&self.db, &registration.request_id, &verified_workspace)
+                        .await?;
+                }
             }
             self.require_private_followup_turn(
                 conversation_id,
@@ -7027,7 +7359,9 @@ impl RuntimeManager {
                 || handle.private_project_request.as_deref()
                     != Some(registration.request_id.as_str())
                 || handle.private_project_gate.is_none()
-                || handle.state_rx.borrow().phase != ConvState::Idle
+                || !registration
+                    .recovery_policy
+                    .permits(&handle.state_rx.borrow().phase)
                 || handle.event_tx.is_closed()
             {
                 return Err("private Project runtime changed before dispatch".into());
@@ -7064,6 +7398,43 @@ impl RuntimeManager {
         &self,
         conversation_id: &str,
     ) -> Result<(), String> {
+        self.require_private_project_recovery(conversation_id, ProjectRecoveryPolicy::IdleOnly)
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn private_project_committed_needs_recovery(
+        &self,
+        conversation_id: &str,
+        recovery_policy: ProjectRecoveryPolicy,
+    ) -> Result<bool, String> {
+        if !self
+            .db
+            .has_committed_steering_turn(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        if matches!(recovery_policy, ProjectRecoveryPolicy::IdleOnly) {
+            return Ok(true);
+        }
+        let Some(request_id) = self.managed_member_request(conversation_id).await? else {
+            return Ok(true);
+        };
+        self.db
+            .is_settled_product_creation_opening_tail(conversation_id, &request_id)
+            .await
+            .map(|settled| !settled)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(unix)]
+    async fn require_private_project_recovery(
+        &self,
+        conversation_id: &str,
+        recovery_policy: ProjectRecoveryPolicy,
+    ) -> Result<(), String> {
         let conversation = self
             .db()
             .get_conversation(conversation_id)
@@ -7078,12 +7449,10 @@ impl RuntimeManager {
             .await
             .map_err(|e| e.to_string())?;
         let committed = self
-            .db()
-            .has_committed_steering_turn(conversation_id)
-            .await
-            .map_err(|e| e.to_string())?;
+            .private_project_committed_needs_recovery(conversation_id, recovery_policy)
+            .await?;
         let occurrence = self.execution_occurrence_recovery(conversation_id).await?;
-        if conversation.state != ConvState::Idle
+        if !recovery_policy.permits(&conversation.state)
             || terminal.is_some()
             || committed
             || occurrence
@@ -7130,8 +7499,14 @@ impl RuntimeManager {
                 .map_err(|error| error.to_string())?;
             Box::pin(self.get_or_create(&parent_id)).await?;
         }
-        self.get_or_create_inner(conversation_id, false, None, None)
-            .await
+        self.get_or_create_inner(
+            conversation_id,
+            false,
+            None,
+            None,
+            ProjectRecoveryPolicy::IdleOnly,
+        )
+        .await
     }
 
     async fn get_or_create_continuation_maintenance(
@@ -7152,8 +7527,14 @@ impl RuntimeManager {
             self.evict_runtime(conversation_id, EvictionReason::RecoveryReconciliation)
                 .await;
         }
-        self.get_or_create_inner(conversation_id, true, None, None)
-            .await
+        self.get_or_create_inner(
+            conversation_id,
+            true,
+            None,
+            None,
+            ProjectRecoveryPolicy::IdleOnly,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -7163,6 +7544,7 @@ impl RuntimeManager {
         exhausted_maintenance: bool,
         project_request: Option<String>,
         private_cancellation: Option<tokio_util::sync::CancellationToken>,
+        recovery_policy: ProjectRecoveryPolicy,
     ) -> Result<ConversationHandle, String> {
         match project_request.as_deref() {
             #[cfg(unix)]
@@ -7224,7 +7606,10 @@ impl RuntimeManager {
                         match project_request {
                             #[cfg(unix)]
                             Some(request_id) => {
-                                RuntimeMaterializationAdmission::PrivateDirectProject { request_id }
+                                RuntimeMaterializationAdmission::PrivateDirectProject {
+                                    request_id,
+                                    recovery_policy,
+                                }
                             }
                             #[cfg(not(unix))]
                             Some(_) => {
@@ -7799,7 +8184,7 @@ impl RuntimeManager {
     ) -> Result<ConversationHandle, String> {
         #[cfg(unix)]
         let private_project_request = match &admission {
-            RuntimeMaterializationAdmission::PrivateDirectProject { request_id } => {
+            RuntimeMaterializationAdmission::PrivateDirectProject { request_id, .. } => {
                 self.verify_private_project(conversation_id, request_id)
                     .await?;
                 Some(request_id.clone())
@@ -7929,8 +8314,11 @@ impl RuntimeManager {
             None => (false, None),
         };
         #[cfg(unix)]
-        if private_project_request.is_some() {
-            self.require_no_private_project_recovery(conversation_id)
+        if let RuntimeMaterializationAdmission::PrivateDirectProject {
+            recovery_policy, ..
+        } = &admission
+        {
+            self.require_private_project_recovery(conversation_id, *recovery_policy)
                 .await?;
         }
         let terminal_recovery = if private_project_request.is_some() {
@@ -8117,7 +8505,7 @@ impl RuntimeManager {
                     context.work_scope_worktree = authority.worktree_path().map(PathBuf::from);
                 }
                 #[cfg(unix)]
-                RuntimeMaterializationAdmission::PrivateDirectProject { request_id } => {
+                RuntimeMaterializationAdmission::PrivateDirectProject { request_id, .. } => {
                     self.verify_private_project(conversation_id, request_id)
                         .await?;
                     context.resource_authority = crate::work_scope::ResourceAuthority::Restricted;
@@ -8233,14 +8621,49 @@ impl RuntimeManager {
         let tool_executor = if private_project_request.is_some() {
             #[cfg(all(test, unix))]
             {
-                ToolRegistryExecutor::private_project(
-                    self,
-                    conversation_id.to_owned(),
-                    identity.clone(),
-                    agent_catalog.clone(),
+                let managed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
                 )
+                .bind(private_project_request.as_deref())
+                .fetch_one(self.db().pool())
+                .await
+                .map_err(|error| error.to_string())?;
+                if managed {
+                    ToolRegistryExecutor::managed_project(
+                        self,
+                        conversation_id.to_owned(),
+                        identity.clone(),
+                        agent_catalog.clone(),
+                    )
+                } else {
+                    ToolRegistryExecutor::private_project(
+                        self,
+                        conversation_id.to_owned(),
+                        identity.clone(),
+                        agent_catalog.clone(),
+                    )
+                }
             }
-            #[cfg(any(not(test), not(unix)))]
+            #[cfg(all(not(test), unix))]
+            {
+                let managed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+                )
+                .bind(private_project_request.as_deref())
+                .fetch_one(self.db().pool())
+                .await
+                .map_err(|error| error.to_string())?;
+                if managed {
+                    ToolRegistryExecutor::managed_project(
+                        self,
+                        conversation_id.to_owned(),
+                        identity.clone(),
+                    )
+                } else {
+                    ToolRegistryExecutor::no_tools()
+                }
+            }
+            #[cfg(not(unix))]
             {
                 ToolRegistryExecutor::no_tools()
             }
@@ -8388,8 +8811,19 @@ impl RuntimeManager {
         // REQ-BED-007 says resume from idle, but we need to handle interrupted turns
         let (startup_llm_recovery_ack_tx, startup_llm_recovery_ack_rx) = oneshot::channel();
         let startup_llm_recovery_ack = Arc::new(AsyncMutex::new(Some(startup_llm_recovery_ack_rx)));
+        #[cfg(unix)]
+        let private_state_permitted = match &admission {
+            RuntimeMaterializationAdmission::PrivateDirectProject {
+                recovery_policy, ..
+            } => recovery_policy.permits(&conv.state),
+            RuntimeMaterializationAdmission::Ordinary => true,
+            #[cfg(test)]
+            RuntimeMaterializationAdmission::PublishedProjectQualification { .. } => true,
+        };
+        #[cfg(not(unix))]
+        let private_state_permitted = true;
         if private_project_request.is_some()
-            && (conv.state != ConvState::Idle
+            && (!private_state_permitted
                 || active_direct_turn.is_some()
                 || has_resumable_occurrence
                 || recovered_terminal_obligation.is_some())
@@ -8490,6 +8924,32 @@ impl RuntimeManager {
             } else {
                 None
             };
+        #[cfg(unix)]
+        let committed_steering_needs_recovery = match &admission {
+            RuntimeMaterializationAdmission::PrivateDirectProject {
+                recovery_policy, ..
+            } => {
+                self.private_project_committed_needs_recovery(conversation_id, *recovery_policy)
+                    .await?
+            }
+            RuntimeMaterializationAdmission::Ordinary => self
+                .db
+                .has_committed_steering_turn(conversation_id)
+                .await
+                .map_err(|e| e.to_string())?,
+            #[cfg(test)]
+            RuntimeMaterializationAdmission::PublishedProjectQualification { .. } => self
+                .db
+                .has_committed_steering_turn(conversation_id)
+                .await
+                .map_err(|e| e.to_string())?,
+        };
+        #[cfg(not(unix))]
+        let committed_steering_needs_recovery = self
+            .db
+            .has_committed_steering_turn(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?;
         let resumable_owner = startup_creation_completion.is_some()
             || matches!(initial_state, ConvState::SeededLlmRequesting { .. })
             || needs_auto_continue
@@ -8499,11 +8959,7 @@ impl RuntimeManager {
                 .has_pending_approval_request(conversation_id)
                 .await
                 .map_err(|error| error.to_string())?
-            || self
-                .db
-                .has_committed_steering_turn(conversation_id)
-                .await
-                .map_err(|error| error.to_string())?;
+            || committed_steering_needs_recovery;
         let clean_idle_queue_wake = needs_auto_continue
             && matches!(initial_state, ConvState::Idle)
             && active_direct_turn.is_none()
@@ -8513,7 +8969,7 @@ impl RuntimeManager {
                 .has_persisted_llm_request_owner(conversation_id)
                 .await?;
         if private_project_request.is_some()
-            && (!matches!(initial_state, ConvState::Idle)
+            && (!private_state_permitted
                 || active_direct_turn.is_some()
                 || has_resumable_occurrence
                 || resumable_owner)
@@ -9273,6 +9729,56 @@ impl RuntimeManager {
         Ok(outcome == AcknowledgedEventOutcome::Settled)
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn stop_observed_managed_runtime(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        expected: self::traits::RuntimeStopOccurrence,
+        authenticated: bool,
+    ) -> Result<bool, String> {
+        if self
+            .managed_stop_member_request(conversation_id)
+            .await?
+            .as_deref()
+            != Some(request_id)
+        {
+            return Err("managed Project admission missing".into());
+        }
+        let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() else {
+            return Ok(false);
+        };
+        if handle.private_project_request.as_deref() != Some(request_id) {
+            return Err("managed Project runtime binding changed".into());
+        }
+        if !handle.state_rx.borrow().phase.allows_user_cancel() {
+            return Ok(false);
+        }
+        let cause = match expected {
+            self::traits::RuntimeStopOccurrence::Direct(turn) => {
+                crate::state_machine::event::CancelCause::OwnerStop {
+                    turn_id: turn.turn_id.0,
+                    generation: turn.generation,
+                    authenticated,
+                }
+            }
+            self::traits::RuntimeStopOccurrence::Resident(occurrence) => {
+                crate::state_machine::event::CancelCause::OwnerRuntimeStop { occurrence }
+            }
+        };
+        let outcome = self
+            .deliver_acknowledged_event(
+                conversation_id,
+                &handle,
+                Event::UserCancel {
+                    reason: None,
+                    cause,
+                },
+            )
+            .await?;
+        Ok(outcome == AcknowledgedEventOutcome::Settled)
+    }
+
     /// Internal command only; no tool registration or HTTP route is installed.
     #[allow(dead_code)]
     async fn send_acknowledged_event(
@@ -9451,6 +9957,214 @@ impl RuntimeManager {
             .await
     }
 
+    #[cfg(unix)]
+    async fn wake_managed_project(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<SteeringWakeOutcome, String> {
+        if !managed_projects_enabled() {
+            return Ok(SteeringWakeOutcome::Conflict);
+        }
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
+        )
+        .bind(request_id)
+        .fetch_one(self.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if !admitted {
+            return Err("managed Project admission missing".into());
+        }
+        let _acceptance_guard = self.lock_message_acceptance(conversation_id).await;
+        if !self
+            .managed_startup_settled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(SteeringWakeOutcome::Conflict);
+        }
+        self.wake_private_project_locked(conversation_id, request_id)
+            .await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn reconcile_managed_opening_wakes(
+        self: &Arc<Self>,
+        after: &mut String,
+        active: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        slots: &Arc<tokio::sync::Semaphore>,
+    ) -> Result<bool, String> {
+        struct ActiveWake {
+            id: String,
+            active: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        }
+        impl Drop for ActiveWake {
+            fn drop(&mut self) {
+                if let Ok(mut active) = self.active.lock() {
+                    active.remove(&self.id);
+                }
+            }
+        }
+        if std::env::var_os("PHOENIX_MANAGED_PROJECTS").is_none_or(|value| value != "1") {
+            return Ok(false);
+        }
+        let candidates: Vec<(String, String)> = sqlx::query_as(
+            "SELECT j.request_id, j.published_conversation_id
+             FROM product_creation_jobs j
+             JOIN managed_project_members m ON m.request_id = j.request_id
+             JOIN steering_messages q ON q.conversation_id = j.published_conversation_id AND q.message_id = j.request_id
+             WHERE j.status = 'published' AND j.request_id > ?1
+             ORDER BY j.request_id LIMIT 64",
+        )
+        .bind(&*after)
+        .fetch_all(self.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if candidates.is_empty() {
+            after.clear();
+            return Ok(false);
+        }
+        let mut backlog = candidates.len() == 64;
+        for (request_id, conversation_id) in candidates {
+            let Some(acceptance_guard) = self.try_lock_message_acceptance(&conversation_id).await
+            else {
+                after.clone_from(&request_id);
+                continue;
+            };
+            let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+                tracing::debug!("managed opening wake reconciliation saturated");
+                backlog = true;
+                break;
+            };
+            after.clone_from(&request_id);
+            let mut set = active.lock().map_err(|error| error.to_string())?;
+            if !set.insert(request_id.clone()) {
+                continue;
+            }
+            drop(set);
+            let tracked = ActiveWake {
+                id: request_id.clone(),
+                active: Arc::clone(active),
+            };
+            let manager = Arc::clone(self);
+            let mut fatal_rx = self.fatal_local_authority_receiver();
+            tokio::spawn(async move {
+                let _slot = slot;
+                let _tracked = tracked;
+                let _acceptance_guard = acceptance_guard;
+                let Ok(_authority) = manager.acquire_local_authority_pass() else {
+                    return;
+                };
+                tokio::select! {
+                    biased;
+                    _ = crate::tls::wait_for_fatal_local_authority(&mut fatal_rx) => {}
+                    result = manager.reconcile_managed_opening_wake_locked(&conversation_id, &request_id) => {
+                        if let Err(error) = result {
+                            tracing::warn!(%request_id, %conversation_id, %error, "managed opening wake reconciliation failed");
+                        }
+                    }
+                }
+            });
+        }
+        Ok(backlog)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn reconcile_managed_opening_wake(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<(), String> {
+        let Some(_acceptance_guard) = self.try_lock_message_acceptance(conversation_id).await
+        else {
+            return Ok(());
+        };
+        self.reconcile_managed_opening_wake_locked(conversation_id, request_id)
+            .await
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn reconcile_managed_opening_wake_under_test_lock(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+        _acceptance_guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), String> {
+        self.reconcile_managed_opening_wake_locked(conversation_id, request_id)
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn reconcile_managed_opening_wake_locked(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> Result<(), String> {
+        if !self
+            .managed_startup_settled
+            .load(std::sync::atomic::Ordering::Acquire)
+            || std::env::var_os("PHOENIX_MANAGED_PROJECTS").is_none_or(|value| value != "1")
+        {
+            return Ok(());
+        }
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM product_creation_jobs j
+                JOIN managed_project_members m ON m.request_id = j.request_id
+                JOIN conversations c ON c.id = j.published_conversation_id AND c.archived = 0
+                JOIN work_scopes s ON s.id = c.work_scope_id AND s.project_mapping_request_id = j.request_id
+                JOIN steering_messages q ON q.conversation_id = c.id AND q.message_id = j.request_id
+                JOIN steering_acceptance_receipts r ON r.conversation_id = c.id AND r.message_id = j.request_id
+                    AND r.request_fingerprint = 'product-create:' || j.request_id
+                WHERE j.request_id = ?1 AND c.id = ?2 AND j.status = 'published'
+                  AND NOT EXISTS (SELECT 1 FROM durable_turns WHERE conversation_id = c.id)
+                  AND NOT EXISTS (SELECT 1 FROM direct_turn_retirements WHERE conversation_id = c.id)
+                  AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id = c.id OR message_id = j.request_id)
+                  AND NOT EXISTS (SELECT 1 FROM steering_messages WHERE conversation_id = c.id AND message_id <> j.request_id)
+                  AND NOT EXISTS (SELECT 1 FROM steering_messages WHERE message_id = j.request_id AND conversation_id <> c.id)
+                  AND NOT EXISTS (SELECT 1 FROM steering_acceptance_receipts WHERE message_id = j.request_id AND conversation_id <> c.id)
+            )",
+        )
+        .bind(request_id)
+        .bind(conversation_id)
+        .fetch_one(self.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if !eligible {
+            return Ok(());
+        }
+        self.require_no_private_project_recovery(conversation_id)
+            .await?;
+        if DatabaseStorage::new(self.db.clone())
+            .load_active_direct_turn(conversation_id)
+            .await?
+            .is_some()
+            || self
+                .db
+                .workflow_repository()
+                .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+                    conversation_id.to_owned(),
+                ))
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some()
+            || self
+                .db
+                .has_pending_approval_request(conversation_id)
+                .await
+                .map_err(|error| error.to_string())?
+        {
+            return Err("managed opening has active execution authority".into());
+        }
+        match self
+            .wake_private_project_locked(conversation_id, request_id)
+            .await?
+        {
+            SteeringWakeOutcome::Applied | SteeringWakeOutcome::NothingToDrain => Ok(()),
+            outcome => Err(format!("managed opening wake: {outcome:?}")),
+        }
+    }
+
     #[cfg(all(test, unix))]
     async fn wake_private_worker_project(
         self: &Arc<Self>,
@@ -9498,6 +10212,7 @@ impl RuntimeManager {
                 false,
                 Some(request_id.to_owned()),
                 Some(cancellation),
+                ProjectRecoveryPolicy::IdleOnly,
             )
             .await?;
         let mut handoff = PrivateProjectHandoff(handle.private_project_gate.clone());
@@ -22298,4 +23013,8 @@ mod scope_liveness_tests {
              idle reaper preserves on Err, the cascade fails on Err"
         );
     }
+}
+
+pub(crate) fn managed_projects_enabled() -> bool {
+    std::env::var_os("PHOENIX_MANAGED_PROJECTS").is_some_and(|value| value == "1")
 }

@@ -3500,6 +3500,32 @@ async fn unowned_project_member_publishes_exchange_and_reopens() {
         .unwrap();
     let runtime_id = job.published_conversation_id.as_deref().unwrap();
     let messages = reopened.get_messages(runtime_id).await.unwrap();
+    assert!(reopened
+        .get_conversation_work_scope_context(runtime_id)
+        .await
+        .is_err());
+    let read_state =
+        super::hard_delete_cascade_tests::make_federated_test_state_with_db(reopened.clone());
+    let stream = super::stream_conversation(
+        axum::extract::State(read_state),
+        Path(runtime_id.to_string()),
+        axum::extract::Query(super::StreamConversationQuery::default()),
+    )
+    .await
+    .expect("mapped Project stream")
+    .into_response();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let frames = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(30),
+        super::conversation_cwd_validation_tests::sse_frames(stream, 1),
+    )
+    .await
+    .expect("mapped Project init timed out");
+    assert_eq!(frames[0].0, "init");
+    assert_eq!(frames[0].1["conversation"]["id"], runtime_id);
+    assert_eq!(frames[0].1["conversation"]["browser_session_active"], false);
+    assert_eq!(frames[0].1["messages"].as_array().unwrap().len(), 2);
+
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].message_id, request);
     assert!(
@@ -6733,6 +6759,26 @@ async fn project_blueprint_real_browser() {
         .unwrap();
     let reopened_state =
         super::hard_delete_cascade_tests::make_federated_test_state_with_db(verified.clone());
+    for id in [member_id.as_str(), "ordinary-read-control"] {
+        let response = super::stream_conversation(
+            axum::extract::State(reopened_state.clone()),
+            Path(id.to_string()),
+            axum::extract::Query(super::StreamConversationQuery::default()),
+        )
+        .await
+        .expect("conversation stream")
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let frames = phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(30),
+            super::conversation_cwd_validation_tests::sse_frames(response, 1),
+        )
+        .await
+        .expect("conversation init timed out");
+        assert_eq!(frames[0].0, "init");
+        assert_eq!(frames[0].1["conversation"]["id"], id);
+        assert_eq!(frames[0].1["conversation"]["browser_session_active"], false);
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let terminal_addr = listener.local_addr().unwrap();
     let terminal_server = tokio::spawn(async move {
@@ -7224,6 +7270,38 @@ async fn existing_worker_qualification_shared_process() {
         Box::pin(run_existing_worker_managed_shared(false)),
         Box::pin(run_existing_worker_managed_shared(true)),
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn report_unbound_recovery_timeout(db: &phoenix_db::Database, turn_id: i64) {
+    type Turn = (i64, Option<String>, i64, i64);
+    type Effect = (i64, String, String, i64, String, String, Option<i64>, i64);
+    type Attempt = (i64, i64, i64, i64, i64, String, i64, Option<i64>);
+    eprintln!("recovery diagnostic: independently queried observations, not an atomic snapshot");
+    let report = async {
+        let turn: Result<Option<Turn>, _> = sqlx::query_as(
+            "SELECT workflow_id, terminal_kind, generation, owns_conversation FROM durable_turns WHERE turn_id=?1",
+        ).bind(turn_id).fetch_optional(db.pool()).await;
+        eprintln!("recovery diagnostic turn (workflow_id, terminal_kind, generation, owns_conversation): {:?}", turn.map_err(|_| "query or decoding failed"));
+        let effects: Result<Vec<Effect>, _> = sqlx::query_as(
+            "SELECT e.effect_id, e.family, e.kind, e.generation, e.status, e.capability_kind, e.next_eligible_at, e.pending_reconciliation FROM workflow_effects e JOIN durable_turns t ON t.workflow_id=e.workflow_id WHERE t.turn_id=?1 ORDER BY e.effect_id DESC LIMIT 20",
+        ).bind(turn_id).fetch_all(db.pool()).await;
+        eprintln!("recovery diagnostic effects, newest 20 (id, family, kind, generation, status, capability, next_eligible_at, pending_reconciliation): {:?}", effects.map_err(|_| "query or decoding failed"));
+        let attempts: Result<Vec<Attempt>, _> = sqlx::query_as(
+            "SELECT a.effect_id, a.attempt_id, a.ordinal, a.generation, a.process_incarnation, a.status, a.created_at, l.lease_until FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id LEFT JOIN workflow_reclaimable_leases l ON l.workflow_id=a.workflow_id AND l.attempt_id=a.attempt_id WHERE t.turn_id=?1 ORDER BY a.attempt_id DESC LIMIT 20",
+        ).bind(turn_id).fetch_all(db.pool()).await;
+        eprintln!("recovery diagnostic attempts, newest 20 (effect_id, attempt_id, ordinal, generation, process_incarnation, status, created_at, lease_until): {:?}", attempts.map_err(|_| "query or decoding failed"));
+        let transitions: Result<Vec<(i64, i64, i64, i64)>, _> = sqlx::query_as(
+            "SELECT x.transition_id, x.to_version, x.generation, x.committed_at FROM workflow_transitions x JOIN durable_turns t ON t.workflow_id=x.workflow_id WHERE t.turn_id=?1 ORDER BY x.transition_id DESC LIMIT 20",
+        ).bind(turn_id).fetch_all(db.pool()).await;
+        eprintln!("recovery diagnostic transitions, newest 20 (id, version, generation, committed_at): {:?}", transitions.map_err(|_| "query or decoding failed"));
+    };
+    if phoenix_time::timer::timeout(std::time::Duration::from_secs(2), report)
+        .await
+        .is_err()
+    {
+        eprintln!("recovery diagnostic query timed out");
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -8667,7 +8745,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         reopened_db.clone(),
         followup_state.runtime.clone(),
     );
-    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+    if phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let settled: Option<(Option<String>, i64)> = sqlx::query_as(
                 "SELECT terminal_kind, generation FROM durable_turns WHERE turn_id=?1",
@@ -8683,7 +8761,12 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         }
     })
     .await
-    .expect("unbound private turn was not cancelled by recovery");
+    .is_err()
+    {
+        eprintln!("recovery diagnostic: turn_id={}, pre_shutdown=(terminal_kind={:?}, generation={}, owns_conversation={}), prior_runtime_gone={}, now_unix_seconds={}", still_active.0, still_active.1, still_active.2, still_active.3, prior_runtime.upgrade().is_none(), phoenix_time::utc_now().timestamp());
+        report_unbound_recovery_timeout(&reopened_db, still_active.0).await;
+        panic!("unbound private turn was not cancelled by recovery");
+    }
     let failed: (i64, String, i64, i64, Option<String>) = sqlx::query_as(
         "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
     ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
@@ -9543,4 +9626,1771 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     drop(cold);
     temp.safe_to_remove
         .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+struct ManagedJourneyLlm {
+    calls: std::sync::atomic::AtomicUsize,
+    expected_read: &'static str,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Default for ManagedJourneyLlm {
+    fn default() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            expected_read: "original content",
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[async_trait::async_trait]
+#[allow(clippy::too_many_lines)]
+impl phoenix_llm::LlmService for ManagedJourneyLlm {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage};
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let start = request
+            .messages
+            .iter()
+            .rposition(|message| {
+                message.role == MessageRole::User
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Text { .. }))
+            })
+            .expect("user turn");
+        let turn = &request.messages[start..];
+        let followup = turn[0].content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Read and create in checkout two."));
+        if !followup {
+            assert!(request.tool_availability.declarations().is_empty());
+            return phoenix_llm::LlmService::complete(
+                &ProjectQualificationLlm {
+                    allow_any_objective: true,
+                    gate: None,
+                },
+                request,
+            )
+            .await;
+        }
+        let names = request.tool_availability.callable_names();
+        assert_eq!(
+            names.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["managed_create", "managed_read"]
+        );
+        let results: Vec<_> = turn
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| {
+                if let ContentBlock::ToolResult {
+                    tool_use_id,
+                    is_error,
+                    content,
+                    ..
+                } = block
+                {
+                    Some((tool_use_id, *is_error, content))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let (name, id, input) = match results.len() {
+            0 => (
+                "managed_read",
+                "managed-read",
+                serde_json::json!({"name":"original"}),
+            ),
+            1 => {
+                assert_eq!(results[0].0, "managed-read");
+                assert!(!results[0].1);
+                assert_eq!(results[0].2, self.expected_read);
+                (
+                    "managed_create",
+                    "managed-create",
+                    serde_json::json!({"name":"created", "content":"new managed content"}),
+                )
+            }
+            2 => {
+                assert_eq!(results[1].0, "managed-create");
+                assert!(results[1].1);
+                assert!(results[1].2.contains("creation refused"));
+                (
+                    "managed_create",
+                    "managed-no-clobber",
+                    serde_json::json!({"name":"original", "content":"overwrite"}),
+                )
+            }
+            3 => {
+                assert_eq!(results[2].0, "managed-no-clobber");
+                assert!(results[2].1);
+                (
+                    "managed_read",
+                    "managed-traversal",
+                    serde_json::json!({"name":"../original"}),
+                )
+            }
+            4 => {
+                assert_eq!(results[3].0, "managed-traversal");
+                assert!(results[3].1);
+                return Ok(phoenix_llm::LlmResponse::non_streaming(
+                    vec![ContentBlock::Text {
+                        text: "Managed follow-up complete; unsafe operations refused.".into(),
+                    }],
+                    true,
+                    Usage::default(),
+                ));
+            }
+            _ => panic!("unexpected managed tool results"),
+        };
+        Ok(phoenix_llm::LlmResponse::non_streaming(
+            vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+            }],
+            false,
+            Usage::default(),
+        ))
+    }
+    fn model_id(&self) -> &'static str {
+        "claude-sonnet-5-5"
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
+    use sqlx::Connection as _;
+    use std::os::unix::fs::DirBuilderExt;
+    struct ProbeGuard(std::sync::Arc<crate::runtime::creation_worker::ManagedContentionProbe>);
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            self.0.proceed.close();
+            let mut slot = crate::runtime::creation_worker::MANAGED_CONTENTION_PROBE
+                .lock()
+                .unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|probe| std::sync::Arc::ptr_eq(probe, &self.0))
+            {
+                *slot = None;
+            }
+        }
+    }
+    if std::env::var_os("PHOENIX_MANAGED_BUSY_CHILD").is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("completed");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "api::handlers::project_blueprint_browser_fixture::managed_delivery_busy_exhausts_through_worker_without_acceptance",
+                "--nocapture",
+            ])
+            .env("PHOENIX_MANAGED_BUSY_CHILD", &marker)
+            .env("PHOENIX_MANAGED_PROJECTS", "1")
+            .spawn()
+            .unwrap();
+        let deadline = phoenix_time::Instant::now() + std::time::Duration::from_secs(600);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if phoenix_time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("managed contention subprocess timed out");
+            }
+            // test-timing-allow: polling observes subprocess exit under a deadline.
+            phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(
+            status.success(),
+            "managed contention subprocess failed: {status}"
+        );
+        assert!(
+            marker.is_file(),
+            "managed contention subprocess did not complete the test"
+        );
+        return;
+    }
+    assert_eq!(
+        std::env::var("PHOENIX_MANAGED_PROJECTS").as_deref(),
+        Ok("1")
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("compositions");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    let shared = temp.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let mut roots = Vec::new();
+    for name in ["first", "second"] {
+        let root = temp.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q", "-b", "main"])
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(root.join("original"), "original content").unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["add", "original"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(phoenix_core::git::test_command(&[])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "initial"
+            ])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        roots.push(ProjectBlueprintRoot {
+            kind: ProjectRootKind::GitCheckout,
+            location: root.to_str().unwrap().into(),
+        });
+    }
+    roots.push(ProjectBlueprintRoot {
+        kind: ProjectRootKind::Directory,
+        location: shared.to_str().unwrap().into(),
+    });
+    let db = phoenix_db::Database::open_migrated_for_test(
+        temp.path().join("worker.db").to_str().unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_qualification_composition_parent(&parent)
+    .unwrap();
+    let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
+    let state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    let project = uuid::Uuid::new_v4().to_string();
+    let request = uuid::Uuid::new_v4().to_string();
+    db.insert_project_blueprint(&project, "managed retry", &roots)
+        .await
+        .unwrap();
+    let blueprint = db.get_project_blueprint(&project).await.unwrap().unwrap();
+    let capture = crate::project_root_observation::validate_project_capture(&blueprint).unwrap();
+    let input = crate::api::types::CreateProductConversationRequest {
+        request_id: request.clone(),
+        cwd: project.clone(),
+        model: None,
+        effort: None,
+        objective: "Inspect managed retry".into(),
+        llm_language: None,
+        images: Vec::new(),
+        access_plan: None,
+        workspace:
+            phoenix_core::domain::product_creation::ProductCreationWorkspace::ManagedWorktree,
+    };
+    crate::conversation_actions::accept_managed_project_member(
+        &state.runtime,
+        &project,
+        &input,
+        Some(&capture),
+    )
+    .await
+    .unwrap();
+    let member: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM managed_project_members WHERE request_id=?1")
+            .bind(&request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(member, 1);
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(90),
+        crate::runtime::creation_worker::drain_pending_jobs(&state.runtime),
+    )
+    .await
+    .expect("managed worker did not stage the Project")
+    .unwrap();
+    let staged = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(staged.status, "delivery_pending");
+    assert!(staged.claim_token.is_none());
+    let due = phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = NULL WHERE request_id = ?1 AND status = 'delivery_pending'")
+        .bind(&request).execute(db.pool()).await.unwrap();
+    assert_eq!(due.rows_affected(), 1);
+    let mut blocker = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(temp.path().join("worker.db")),
+    )
+    .await
+    .unwrap();
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (errors_tx, mut errors_rx) = tokio::sync::mpsc::unbounded_channel();
+    let probe = std::sync::Arc::new(crate::runtime::creation_worker::ManagedContentionProbe {
+        request_id: request.clone(),
+        ready: ready_tx,
+        proceed: tokio::sync::Semaphore::new(0),
+        finished: finished_tx,
+        persistence_errors: errors_tx,
+    });
+    let _guard = ProbeGuard(probe.clone());
+    {
+        let mut slot = crate::runtime::creation_worker::MANAGED_CONTENTION_PROBE
+            .lock()
+            .unwrap();
+        assert!(slot.is_none());
+        *slot = Some(probe.clone());
+    }
+    let _heartbeats =
+        crate::runtime::creation_worker::control_contention_heartbeats(&state.runtime);
+    for expected in 1..=4 {
+        let runtime = state.runtime.clone();
+        let drain = tokio::spawn(async move {
+            crate::runtime::creation_worker::drain_pending_jobs(&runtime).await
+        });
+        let generation =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(90), ready_rx.recv())
+                .await
+                .expect("managed worker did not enter delivery")
+                .unwrap();
+        let extended = phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = ?1 WHERE request_id = ?2 AND claim_generation = ?3 AND status = 'delivery_pending'")
+            .bind((phoenix_time::utc_now() + chrono::Duration::minutes(10)).timestamp_micros())
+            .bind(&request)
+            .bind(generation)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(extended.rows_affected(), 1);
+        let transaction = blocker.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        probe.proceed.add_permits(1);
+        let finished =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(90), finished_rx.recv())
+                .await
+                .expect("managed worker did not complete locked retry")
+                .unwrap();
+        assert_eq!(finished, (generation, true));
+        let (error_generation, code) = errors_rx.try_recv().expect("missing persistence error");
+        assert_eq!(error_generation, generation);
+        assert_eq!(
+            code.as_deref()
+                .and_then(|code| code.parse::<i32>().ok())
+                .map(|code| code & 0xff),
+            Some(5)
+        );
+        transaction.rollback().await.unwrap();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(90), drain)
+            .await
+            .expect("managed worker did not unwind")
+            .unwrap()
+            .unwrap();
+        let job = db
+            .get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.claim_generation, generation);
+        assert!(job.claim_token.is_some());
+        assert!(job.claim_lease_until.is_some());
+        assert!(job.delivery_retry_at.is_none());
+        assert_eq!(job.delivery_attempt_count, expected);
+        let claim_state: String = sqlx::query_scalar(
+            "SELECT delivery_claim_state FROM managed_project_members WHERE request_id=?1",
+        )
+        .bind(&request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(claim_state, "delivery");
+        let conversation = job
+            .published_conversation_id
+            .as_ref()
+            .expect("staged conversation");
+        assert!(db
+            .get_steering_acceptance_fingerprint(conversation, &request)
+            .await
+            .unwrap()
+            .is_none());
+        let artifacts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM steering_messages WHERE conversation_id=?1 AND message_id=?2), (SELECT count(*) FROM messages WHERE conversation_id=?1 AND message_id=?2)")
+            .bind(conversation).bind(&request).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(artifacts, (0, 0));
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(job.status, "delivery_pending");
+        let expired = phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND status='delivery_pending' AND claim_generation=?2 AND claim_token=?3")
+            .bind(&request).bind(generation).bind(job.claim_token.as_deref().unwrap()).execute(db.pool()).await.unwrap();
+        assert_eq!(expired.rows_affected(), 1);
+    }
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(90),
+        crate::runtime::creation_worker::drain_pending_jobs(&state.runtime),
+    )
+    .await
+    .expect("managed reconciliation did not settle")
+    .unwrap();
+    let job = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.status, "delivery_failed");
+    assert_eq!(job.delivery_attempt_count, 4);
+    eprintln!("managed delivery exhausted after four fenced busy attempts with no acceptance or provider call");
+    state
+        .runtime
+        .signal_fatal_local_authority("managed exhaustion test shutdown");
+    let weak = std::sync::Arc::downgrade(&state.runtime);
+    drop(state);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+        while weak.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(db
+        .product_creation_delivery_retryable(&request)
+        .await
+        .unwrap());
+    assert!(db
+        .retry_failed_product_creation_delivery(&request)
+        .await
+        .unwrap());
+    phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_attempt_count=4, delivery_retry_at_unix_micros=0 WHERE request_id=?1")
+        .bind(&request).execute(db.pool()).await.unwrap();
+    let now = phoenix_time::utc_now();
+    let claimed = db
+        .claim_next_product_creation_delivery(
+            "final-control",
+            "final-control-token",
+            now,
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.job.request_id, request);
+    let mut obsolete_claim = claimed.clone();
+    obsolete_claim.claim.token = "stale-token".into();
+    assert_eq!(
+        db.settle_exhausted_managed_delivery(&obsolete_claim)
+            .await
+            .unwrap(),
+        phoenix_db::ManagedDeliverySettlement::ClaimLost
+    );
+    let conversation = claimed.job.published_conversation_id.as_deref().unwrap();
+    sqlx::query("INSERT INTO steering_acceptance_receipts(conversation_id,message_id,request_fingerprint) VALUES (?1,?2,NULL)")
+        .bind(conversation).bind(&request)
+        .execute(db.pool()).await.unwrap();
+    assert_eq!(
+        db.settle_exhausted_managed_delivery(&claimed)
+            .await
+            .unwrap(),
+        phoenix_db::ManagedDeliverySettlement::Ambiguous
+    );
+    assert!(!db
+        .product_creation_delivery_retryable(&request)
+        .await
+        .unwrap());
+    assert!(!db
+        .retry_failed_product_creation_delivery(&request)
+        .await
+        .unwrap());
+
+    sqlx::query(
+        "DELETE FROM steering_acceptance_receipts WHERE conversation_id=?1 AND message_id=?2",
+    )
+    .bind(conversation)
+    .bind(&request)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    phoenix_db::list_write::query("UPDATE product_creation_jobs SET status='delivery_pending', delivery_attempt_count=1, delivery_retry_at_unix_micros=0 WHERE request_id=?1")
+        .bind(&request).execute(db.pool()).await.unwrap();
+    sqlx::query(
+        "UPDATE managed_project_members SET delivery_claim_state='unstarted' WHERE request_id=?1",
+    )
+    .bind(&request)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    for expected in 1..4 {
+        let prior = db
+            .claim_next_product_creation_delivery(
+                "exact-prior",
+                "exact-prior-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prior.job.delivery_attempt_count, expected);
+        phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND claim_generation=?2")
+            .bind(&request).bind(prior.claim.generation).execute(db.pool()).await.unwrap();
+    }
+    let claimed = db
+        .claim_next_product_creation_delivery(
+            "exact-control",
+            "exact-control-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = crate::state_machine::event::SteerEntry {
+        origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+        text: "Inspect managed retry".into(),
+        llm_text: None,
+        images: Vec::new(),
+        files: Vec::new(),
+        message_id: request.clone(),
+        user_agent: None,
+        skill_invocation: None,
+    };
+    assert_eq!(claimed.job.delivery_attempt_count, 4);
+    db.append_product_creation_steering_entry(
+        &claimed,
+        &entry,
+        &format!("product-create:{request}"),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM steering_messages WHERE conversation_id=?1 AND message_id=?2")
+        .bind(claimed.job.published_conversation_id.as_deref().unwrap())
+        .bind(&request)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    phoenix_db::list_write::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros=0 WHERE request_id=?1 AND claim_generation=?2")
+        .bind(&request).bind(claimed.claim.generation).execute(db.pool()).await.unwrap();
+    let reconciliation = db
+        .claim_next_product_creation_delivery(
+            "exact-reconcile",
+            "exact-reconcile-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db
+        .managed_delivery_reconciliation_only(&reconciliation)
+        .await
+        .unwrap());
+    assert_eq!(
+        db.settle_exhausted_managed_delivery(&reconciliation)
+            .await
+            .unwrap(),
+        phoenix_db::ManagedDeliverySettlement::Published
+    );
+    assert_eq!(
+        db.get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "published"
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM steering_messages WHERE message_id=?1")
+            .bind(&request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    std::fs::write(
+        std::env::var_os("PHOENIX_MANAGED_BUSY_CHILD").unwrap(),
+        "completed",
+    )
+    .unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn managed_project_real_browser_first_response() {
+    use std::os::unix::fs::DirBuilderExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    if std::env::var_os("PHOENIX_MANAGED_PROJECT_BROWSER_QUALIFY").is_none() {
+        return;
+    }
+    assert_eq!(
+        std::env::var("PHOENIX_MANAGED_PROJECTS").as_deref(),
+        Ok("1")
+    );
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    eprintln!("managed journey: initialize repositories");
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    let shared = root.join("shared");
+    #[cfg(target_os = "linux")]
+    let parent = root.join("compositions");
+    #[cfg(target_os = "macos")]
+    let parent = root.join("Developer/Phoenix");
+    #[cfg(target_os = "linux")]
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("Developer"))
+        .unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    for (root, sentinel) in [(&first, "first sentinel"), (&second, "second sentinel")] {
+        std::fs::create_dir(root).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q", "-b", "main"])
+            .arg(root)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(root.join("original"), sentinel).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["add", "original"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(phoenix_core::git::test_command(&[])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "initial"
+            ])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+    eprintln!("managed journey: open database");
+    let db =
+        phoenix_db::Database::open_migrated_for_test(root.join("journey.db").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db.with_qualification_composition_parent(&parent).unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    let provider = std::sync::Arc::new(ManagedJourneyLlm {
+        expected_read: "second sentinel",
+        ..Default::default()
+    });
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    eprintln!("managed journey: start creation worker");
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        state.runtime.start_creation_worker(),
+    )
+    .await
+    .expect("creation worker startup timed out")
+    .unwrap();
+    eprintln!("managed journey: start direct-turn worker");
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(60),
+        state.runtime.start_direct_turn_worker(),
+    )
+    .await
+    .expect("direct-turn worker startup timed out")
+    .unwrap();
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    eprintln!("managed journey: launch browser");
+    let mut child = tokio::process::Command::new("node")
+        .arg(workspace.join("ui/scripts/managed-project-journey.mjs"))
+        .current_dir(workspace.join("ui"))
+        .env("PHOENIX_PROJECT_BASE_URL", format!("http://{address}"))
+        .env(
+            "PHOENIX_PROJECT_PASSWORD",
+            crate::api::federation::gate::TEST_OWNER_PASSWORD,
+        )
+        .env("PHOENIX_PROJECT_GIT_ROOT", &first)
+        .env("PHOENIX_PROJECT_GIT_ROOT_TWO", &second)
+        .env("PHOENIX_PROJECT_SHARED_ROOT", &shared)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        stdout.read_line(&mut line),
+    )
+    .await
+    .expect("first response timed out")
+    .unwrap();
+    eprintln!("managed journey: first response received");
+    let marker: serde_json::Value = serde_json::from_str(&line).expect("first response marker");
+    assert_eq!(marker["phase"], "managed-first-response");
+    let request_id = marker["requestId"].as_str().unwrap();
+    let job = db
+        .get_product_creation_job(request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime_id = job.published_conversation_id.as_deref().unwrap();
+    let injected = crate::runtime::creation_worker::MANAGED_RETRY_PROBE
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("managed delivery transient fault must run");
+    assert_eq!(injected.0, request_id);
+    assert!(
+        job.claim_generation > injected.1,
+        "retry must adopt a new claim generation"
+    );
+    assert_eq!(job.delivery_attempt_count, 2);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let managed_root = db
+        .verify_published_managed_project_workspace(request_id)
+        .await
+        .unwrap();
+    let plan = db.managed_project_plan(request_id).await.unwrap();
+    let second_exposure = plan
+        .roots()
+        .iter()
+        .find(|root| {
+            matches!(
+                root,
+                phoenix_db::ManagedProjectRoot::Checkout { ordinal: 1, .. }
+            )
+        })
+        .unwrap()
+        .exposure()
+        .clone();
+    eprintln!("managed journey: await settled first turn");
+    let handle = state
+        .runtime
+        .private_project_test_handle(runtime_id)
+        .await
+        .unwrap();
+    let mut phases = handle.state_rx.clone();
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if phases.borrow_and_update().phase == crate::state_machine::ConvState::Idle {
+                break;
+            }
+            phases
+                .changed()
+                .await
+                .expect("first runtime ended before settling");
+        }
+    })
+    .await
+    .expect("first turn did not settle before cold reopen");
+    let Json(listed) = super::list_conversations(State(state.clone()))
+        .await
+        .unwrap();
+    let listed_member = listed
+        .conversations
+        .iter()
+        .find(|row| row["id"] == runtime_id)
+        .expect("managed Project member in conversation list");
+    assert_eq!(listed_member["chat_input_mode"], "managed_literal_text");
+    let Json(association) =
+        super::get_creation_managed_association(State(state.clone()), Path(request_id.to_owned()))
+            .await
+            .unwrap();
+    assert_eq!(association["destination"], "managed");
+    assert!(
+        db.workflow_repository()
+            .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+                runtime_id.to_owned()
+            ),)
+            .await
+            .unwrap()
+            .is_none(),
+        "idle runtime retained an active durable turn"
+    );
+    let fingerprint = db
+        .get_steering_acceptance_fingerprint(runtime_id, request_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        fingerprint,
+        Some(crate::db::SteeringAcceptanceFingerprint::Exact(format!(
+            "product-create:{request_id}"
+        )))
+    );
+    let persisted = serde_json::to_string(&db.get_messages(runtime_id).await.unwrap()).unwrap();
+    assert_eq!(
+        persisted
+            .matches("Analyze the managed Project journey.")
+            .count(),
+        1
+    );
+    assert_eq!(
+        persisted
+            .matches("I've analyzed the situation and here's what I found.")
+            .count(),
+        1
+    );
+    eprintln!("managed journey: evict and restart runtime");
+    state
+        .runtime
+        .evict_runtime(
+            runtime_id,
+            crate::runtime::EvictionReason::SteeringReconciliation,
+        )
+        .await;
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), handle.event_tx.closed())
+        .await
+        .expect("runtime did not stop");
+    drop(handle);
+    state.runtime.external_effect_shutdown().cancel();
+    state
+        .runtime
+        .signal_fatal_local_authority("managed_journey_cold_reopen");
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), db.pool().close())
+        .await
+        .expect("old database did not close");
+    drop(db);
+    let db =
+        phoenix_db::Database::open_migrated_for_test(root.join("journey.db").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db.with_qualification_composition_parent(&parent).unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
+    assert_eq!(
+        db.verify_published_managed_project_workspace(request_id)
+            .await
+            .unwrap(),
+        managed_root
+    );
+    let reopened_provider = std::sync::Arc::new(ManagedJourneyLlm {
+        expected_read: "second sentinel",
+        ..Default::default()
+    });
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        reopened_provider.clone(),
+    );
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent);
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    eprintln!("managed journey: resume browser after cold restart");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"ready\n")
+        .await
+        .unwrap();
+    let mut remaining = String::new();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        stdout.read_to_string(&mut remaining),
+    )
+    .await
+    .expect("follow-up timed out")
+    .unwrap();
+    let status = child.wait().await.unwrap();
+    if !status.success() {
+        eprintln!(
+            "managed journey reopened provider calls: {}",
+            reopened_provider
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        let observations = async {
+            type Turn = (i64, i64, Option<String>, i64);
+            let turns: Result<Vec<Turn>, _> = sqlx::query_as(
+                "SELECT turn_id, workflow_id, terminal_kind, generation FROM durable_turns WHERE conversation_id=?1 ORDER BY turn_id DESC LIMIT 10",
+            ).bind(runtime_id).fetch_all(db.pool()).await;
+            eprintln!(
+                "managed journey turns (id, workflow, terminal, generation): {:?}",
+                turns.map_err(|_| "query or decoding failed")
+            );
+            let effects: Result<Vec<(i64, i64, String, String)>, _> = sqlx::query_as(
+                "SELECT e.workflow_id, e.effect_id, e.kind, e.status FROM workflow_effects e JOIN durable_turns t ON t.workflow_id=e.workflow_id WHERE t.conversation_id=?1 ORDER BY t.turn_id DESC, e.effect_id DESC LIMIT 20",
+            ).bind(runtime_id).fetch_all(db.pool()).await;
+            eprintln!(
+                "managed journey effects (workflow, id, kind, status): {:?}",
+                effects.map_err(|_| "query or decoding failed")
+            );
+        };
+        if phoenix_time::timer::timeout(std::time::Duration::from_secs(2), observations)
+            .await
+            .is_err()
+        {
+            eprintln!("managed journey diagnostic timed out");
+        }
+    }
+    assert!(status.success(), "browser failed: {status}; {remaining}");
+    assert!(remaining.contains("managed-cold-followup"));
+    assert!(
+        reopened_provider
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 5
+    );
+    assert!(!std::path::Path::new(&managed_root)
+        .join(&second_exposure)
+        .join("created")
+        .exists());
+    assert_eq!(
+        std::fs::read_to_string(first.join("original")).unwrap(),
+        "first sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(second.join("original")).unwrap(),
+        "second sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            std::path::Path::new(&managed_root)
+                .join(&second_exposure)
+                .join("original")
+        )
+        .unwrap(),
+        "second sentinel"
+    );
+    assert!(!first.join("created").exists());
+    assert!(!second.join("created").exists());
+    assert!(!shared.join("created").exists());
+    eprintln!("managed journey: verified, stopping servers");
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn managed_opening_recovers_across_process_restart() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::Ordering;
+    let mode = std::env::var("PHOENIX_MANAGED_RESTART_TEST").ok();
+    if mode.is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        for (scenario, modes) in [
+            ("locks", &["locks"][..]),
+            ("opening", &["stage", "recover"][..]),
+            ("owner-stop", &["stage", "stop"][..]),
+            (
+                "interrupted",
+                &["stage", "interrupt", "recover-interrupted"][..],
+            ),
+        ] {
+            let scenario_root = temp.path().join(scenario);
+            std::fs::create_dir(&scenario_root).unwrap();
+            for child_mode in modes {
+                let log_path = scenario_root.join(format!("{child_mode}.log"));
+                let log = std::fs::File::create(&log_path).unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "api::handlers::project_blueprint_browser_fixture::managed_opening_recovers_across_process_restart", "--nocapture"])
+                    .env("PHOENIX_MANAGED_RESTART_TEST", child_mode)
+                    .env("PHOENIX_MANAGED_RESTART_ROOT", &scenario_root)
+                    .env("PHOENIX_MANAGED_PROJECTS", "1")
+                    .stdout(log.try_clone().unwrap())
+                    .stderr(log)
+                    .spawn().unwrap();
+                let deadline = phoenix_time::Instant::now()
+                    + std::time::Duration::from_secs(if *child_mode == "locks" {
+                        600
+                    } else {
+                        300
+                    });
+                let status = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if phoenix_time::Instant::now() >= deadline {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!(
+                            "{scenario}/{child_mode} timed out: {}",
+                            std::fs::read_to_string(&log_path).unwrap()
+                        );
+                    }
+                    // test-timing-allow: try_wait observes child exit; the interval backs off subprocess polling under a deadline.
+                    phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
+                };
+                assert!(
+                    status.success(),
+                    "{scenario}/{child_mode}: {}",
+                    std::fs::read_to_string(&log_path).unwrap()
+                );
+            }
+            assert!(
+                scenario_root.join("request").exists(),
+                "stage child did not execute"
+            );
+            assert!(
+                scenario_root.join("recovered").exists(),
+                "recovery child did not execute"
+            );
+        }
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("PHOENIX_MANAGED_RESTART_ROOT").unwrap());
+    let parent = root.join("compositions");
+    if matches!(mode.as_deref(), Some("stage" | "locks")) {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let mut roots = Vec::new();
+        for name in ["first", "second"] {
+            let checkout = root.join(name);
+            std::fs::create_dir(&checkout).unwrap();
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["init", "-q", "-b", "main"])
+                .arg(&checkout)
+                .status()
+                .unwrap()
+                .success());
+            std::fs::write(checkout.join("original"), "original content").unwrap();
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["add", "original"])
+                .current_dir(&checkout)
+                .status()
+                .unwrap()
+                .success());
+            assert!(phoenix_core::git::test_command(&[])
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "initial"
+                ])
+                .current_dir(&checkout)
+                .status()
+                .unwrap()
+                .success());
+            roots.push(ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: checkout.to_str().unwrap().into(),
+            });
+        }
+        let shared = root.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        roots.push(ProjectBlueprintRoot {
+            kind: ProjectRootKind::Directory,
+            location: shared.to_str().unwrap().into(),
+        });
+        let db =
+            phoenix_db::Database::open_migrated_for_test(root.join("restart.db").to_str().unwrap())
+                .await
+                .unwrap()
+                .with_qualification_composition_parent(&parent)
+                .unwrap();
+        let lock_gate = std::sync::Arc::new(QualificationGate::default());
+        let provider = std::sync::Arc::new(ProjectQualificationLlm {
+            allow_any_objective: true,
+            gate: (mode.as_deref() == Some("locks")).then(|| lock_gate.clone()),
+        });
+        let state =
+            super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
+        let project = uuid::Uuid::new_v4().to_string();
+        let request = uuid::Uuid::new_v4().to_string();
+        db.insert_project_blueprint(&project, "restart", &roots)
+            .await
+            .unwrap();
+        let blueprint = db.get_project_blueprint(&project).await.unwrap().unwrap();
+        let capture =
+            crate::project_root_observation::validate_project_capture(&blueprint).unwrap();
+        if mode.as_deref() == Some("locks") {
+            let mut requests: Vec<String> =
+                (0..10).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+            requests.sort();
+            let mut published = Vec::new();
+            for request in &requests {
+                let input = crate::api::types::CreateProductConversationRequest {
+                    request_id: request.clone(), cwd: project.clone(), model: None, effort: None,
+                    objective: "Inspect the restart Project member".into(), llm_language: None,
+                    images: Vec::new(), access_plan: None,
+                    workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::ManagedWorktree,
+                };
+                crate::conversation_actions::accept_managed_project_member(
+                    &state.runtime,
+                    &project,
+                    &input,
+                    Some(&capture),
+                )
+                .await
+                .unwrap();
+                crate::runtime::creation_worker::drain_pending_jobs(&state.runtime)
+                    .await
+                    .unwrap();
+                phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = NULL WHERE request_id = ?1 AND status = 'delivery_pending'")
+                    .bind(request).execute(db.pool()).await.unwrap();
+                let claim = db
+                    .claim_next_product_creation_delivery(
+                        "lock-stage",
+                        "lock-token",
+                        phoenix_time::utc_now(),
+                        chrono::Duration::minutes(10),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(claim.job.request_id, *request);
+                crate::runtime::creation_worker::publish_managed_without_wake_for_test(
+                    &state.runtime,
+                    &claim,
+                )
+                .await
+                .unwrap();
+                let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+                assert_eq!(job.status, "published");
+                published.push(job.published_conversation_id.unwrap());
+            }
+            let mut guards = Vec::new();
+            for id in &published[..9] {
+                guards.push(state.runtime.lock_message_acceptance(id).await);
+            }
+            let active =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+            let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+            let mut cursor = String::new();
+            state
+                .runtime
+                .reconcile_managed_opening_wakes(&mut cursor, &active, &slots)
+                .await
+                .unwrap();
+            assert_eq!(cursor, requests[9]);
+            phoenix_time::timer::timeout(
+                std::time::Duration::from_secs(120),
+                lock_gate.entered.notified(),
+            )
+            .await
+            .expect("later opening did not dispatch");
+            assert_eq!(lock_gate.calls.load(Ordering::SeqCst), 1);
+            for (request, id) in requests[..9].iter().zip(&published[..9]) {
+                let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM steering_messages WHERE conversation_id=?1 AND message_id=?2), (SELECT count(*) FROM messages WHERE conversation_id=?1 AND message_id=?2)")
+                    .bind(id).bind(request).fetch_one(db.pool()).await.unwrap();
+                assert_eq!(counts, (1, 0));
+            }
+            lock_gate.release.add_permits(1);
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+                loop {
+                    let messages = db.get_messages(&published[9]).await.unwrap();
+                    if messages.iter().any(|m| {
+                        m.message_type == phoenix_core::domain::db_schema::MessageType::Agent
+                    }) {
+                        break;
+                    }
+                    // test-timing-allow: poll asynchronously persisted messages under a liveness bound.
+                    phoenix_time::timer::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("later opening did not complete");
+            state
+                .runtime
+                .reconcile_managed_opening_wakes(&mut cursor, &active, &slots)
+                .await
+                .unwrap();
+            assert!(cursor.is_empty());
+            drop(guards);
+            lock_gate.release.add_permits(9);
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+                loop {
+                    state
+                        .runtime
+                        .reconcile_managed_opening_wakes(&mut cursor, &active, &slots)
+                        .await
+                        .unwrap();
+                    let mut completed = 0;
+                    for id in &published[..9] {
+                        let messages = db.get_messages(id).await.unwrap();
+                        if messages.iter().any(|m| {
+                            m.message_type == phoenix_core::domain::db_schema::MessageType::Agent
+                        }) {
+                            completed += 1;
+                        }
+                    }
+                    if completed == 9 {
+                        break;
+                    }
+                    // test-timing-allow: poll asynchronously persisted messages under a liveness bound.
+                    phoenix_time::timer::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("locked openings were not revisited");
+            assert_eq!(lock_gate.calls.load(Ordering::SeqCst), 10);
+            std::fs::write(root.join("request"), "locks").unwrap();
+            std::fs::write(root.join("recovered"), "locks").unwrap();
+            state
+                .runtime
+                .signal_fatal_local_authority("lock starvation test complete");
+            return;
+        }
+        let input = crate::api::types::CreateProductConversationRequest {
+            request_id: request.clone(),
+            cwd: project.clone(),
+            model: None,
+            effort: None,
+            objective: "Inspect the restart Project member".into(),
+            llm_language: None,
+            images: Vec::new(),
+            access_plan: None,
+            workspace:
+                phoenix_core::domain::product_creation::ProductCreationWorkspace::ManagedWorktree,
+        };
+        crate::conversation_actions::accept_managed_project_member(
+            &state.runtime,
+            &project,
+            &input,
+            Some(&capture),
+        )
+        .await
+        .unwrap();
+        crate::runtime::creation_worker::drain_pending_jobs(&state.runtime)
+            .await
+            .unwrap();
+        phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = NULL WHERE request_id = ?1 AND status = 'delivery_pending'")
+            .bind(&request).execute(db.pool()).await.unwrap();
+        let claim = db
+            .claim_next_product_creation_delivery(
+                "restart-stage",
+                "restart-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        crate::runtime::creation_worker::publish_managed_without_wake_for_test(
+            &state.runtime,
+            &claim,
+        )
+        .await
+        .unwrap();
+        let job = db
+            .get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "published");
+        let id = job.published_conversation_id.unwrap();
+        let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM steering_messages WHERE conversation_id=?1 AND message_id=?2), (SELECT count(*) FROM messages WHERE conversation_id=?1 AND message_id=?2)").bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(counts, (1, 0));
+        let guard = state.runtime.lock_message_acceptance(&id).await;
+        let active = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        for _ in 0..9 {
+            let mut cursor = String::new();
+            state
+                .runtime
+                .reconcile_managed_opening_wakes(&mut cursor, &active, &slots)
+                .await
+                .unwrap();
+            assert_eq!(cursor, request);
+            assert_eq!(slots.available_permits(), 8);
+            assert!(active.lock().unwrap().is_empty());
+        }
+        drop(guard);
+        std::fs::write(root.join("request"), &request).unwrap();
+        std::process::exit(0);
+    }
+    let request = std::fs::read_to_string(root.join("request")).unwrap();
+    let db =
+        phoenix_db::Database::open_migrated_for_test(root.join("restart.db").to_str().unwrap())
+            .await
+            .unwrap()
+            .with_qualification_composition_parent(&parent)
+            .unwrap();
+    let mut startup = phoenix_core::startup_phases::StartupTimeline::begin("managed_restart_test");
+    db.reset_all_to_idle_observed(&startup.observer())
+        .await
+        .unwrap();
+    let gate = std::sync::Arc::new(QualificationGate::default());
+    let provider = std::sync::Arc::new(ProjectQualificationLlm {
+        allow_any_objective: true,
+        gate: Some(gate.clone()),
+    });
+    let state = crate::api::AppState::new(
+        db.clone(),
+        std::sync::Arc::new(phoenix_llm::ModelRegistry::for_test_with_sonnet(provider)),
+        crate::platform::PlatformCapability::None {
+            details: "test".into(),
+        },
+        std::sync::Arc::new(phoenix_mcp::McpClientManager::new()),
+        None,
+        None,
+        std::sync::Arc::new(crate::api::deployment::DeploymentConfig::for_tests()),
+        std::sync::Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(&root)),
+        phoenix_core::domain::instance_identity::PeerTlsTrust::PlatformRoots,
+        crate::coordinator_extensions::ExtensionRuntime::new(
+            crate::coordinator_extensions::ExtensionSnapshot::empty(),
+        ),
+        &mut startup,
+    )
+    .await
+    .unwrap();
+    if mode.as_deref() == Some("recover-interrupted") {
+        let job = db
+            .get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap();
+        let id = job.published_conversation_id.unwrap();
+        let execution = db
+            .product_creation_initial_execution(&request)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                execution,
+                phoenix_db::ProductCreationInitialExecution::Failed { .. }
+            ),
+            "{execution:?}"
+        );
+        assert!(state
+            .runtime
+            .private_project_test_handle(&id)
+            .await
+            .is_none());
+        state
+            .runtime
+            .reconcile_managed_opening_wake(&id, &request)
+            .await
+            .unwrap();
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
+        let blocked_state = phoenix_core::domain::db_schema::ConvState::Error {
+            message: "nonresumable test error".into(),
+            error_kind: phoenix_core::domain::db_schema::ErrorKind::ContentFilter,
+            resets_at: None,
+        };
+        db.update_conversation_state(&id, &blocked_state)
+            .await
+            .unwrap();
+        let blocked = crate::send_chat_service::SendChatApplicationService::new(
+            db.clone(),
+            state.runtime.clone(),
+        )
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "Blocked nonresumable message".into(),
+            message_id: "managed-nonresumable".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+        })
+        .await;
+        assert!(
+            matches!(
+                blocked,
+                Err(crate::send_chat_service::SendChatServiceError::Internal(ref message))
+                    if message == "private Project runtime requires unsupported startup recovery"
+            ),
+            "unexpected nonresumable result: {blocked:?}"
+        );
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
+        assert!(!db
+            .get_messages(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message.message_id == "managed-nonresumable"));
+        let accepted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM durable_turns WHERE conversation_id = ?1 AND client_turn_key = ?2")
+            .bind(&id).bind("managed-nonresumable").fetch_one(db.pool()).await.unwrap();
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM steering_messages WHERE conversation_id = ?1 AND message_id = ?2",
+        )
+        .bind(&id)
+        .bind("managed-nonresumable")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!((accepted, queued), (0, 0));
+        let resumable_state = phoenix_core::domain::db_schema::ConvState::Error {
+            message: "settled resumable test error".into(),
+            error_kind: phoenix_core::domain::db_schema::ErrorKind::Network,
+            resets_at: None,
+        };
+        db.update_conversation_state(&id, &resumable_state)
+            .await
+            .unwrap();
+        let outcome = crate::send_chat_service::SendChatApplicationService::new(
+            db.clone(),
+            state.runtime.clone(),
+        )
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "Fresh message after interruption".into(),
+            message_id: "managed-after-interruption".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::send_chat_service::SendChatOutcome::Delivered
+        ));
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
+            .await
+            .expect("fresh managed follow-up entered provider");
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+        std::fs::write(
+            root.join("recovered"),
+            "interrupted settled and fresh follow-up delivered",
+        )
+        .unwrap();
+        state
+            .runtime
+            .signal_fatal_local_authority("restart interruption test complete");
+        return;
+    }
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
+        .await
+        .expect("restart did not dispatch opening");
+    if mode.as_deref() == Some("interrupt") {
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+        let id = db
+            .get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap()
+            .published_conversation_id
+            .unwrap();
+        let outcome = crate::send_chat_service::SendChatApplicationService::new(
+            db.clone(),
+            state.runtime.clone(),
+        )
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "Fresh message while the opening obligation is outstanding".into(),
+            message_id: "managed-during-opening".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+        })
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(_) | Ok(crate::send_chat_service::SendChatOutcome::Rejected { .. })
+        ));
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+        assert!(!db
+            .get_messages(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message.message_id == "managed-during-opening"));
+        let accepted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM durable_turns WHERE conversation_id = ?1 AND client_turn_key = ?2")
+            .bind(&id).bind("managed-during-opening").fetch_one(db.pool()).await.unwrap();
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM steering_messages WHERE conversation_id = ?1 AND message_id = ?2",
+        )
+        .bind(&id)
+        .bind("managed-during-opening")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!((accepted, queued), (0, 0));
+        std::process::exit(0);
+    }
+    let job = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = job.published_conversation_id.unwrap();
+    if mode.as_deref() == Some("stop") {
+        let occurrence = |value: &str| {
+            super::parse_stop_occurrence(
+                serde_json::json!({"expected_occurrence": value})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        let observed = state
+            .runtime
+            .live_conversation_state(&id)
+            .await
+            .unwrap()
+            .stop
+            .unwrap()
+            .wire_value();
+        assert!(matches!(
+            super::cancel_conversation_inner(
+                state.clone(),
+                id.clone(),
+                None,
+                Some(occurrence(&observed)),
+            )
+            .await,
+            Err(super::AppError::Forbidden(_))
+        ));
+        let shared = root.join("shared");
+        let displaced_shared = root.join("shared-displaced");
+        assert!(!db
+            .is_settled_product_creation_opening_tail(&id, &request)
+            .await
+            .unwrap());
+        std::fs::rename(&shared, &displaced_shared).unwrap();
+        let stopped = super::cancel_conversation_inner(
+            state.clone(),
+            id.clone(),
+            Some(crate::api::auth::OwnerIngress::CredentialVerified),
+            Some(occurrence(&observed)),
+        )
+        .await
+        .unwrap();
+        assert!(!stopped.0.no_op);
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(120),
+            gate.provider_dropped.notified(),
+        )
+        .await
+        .expect("opening provider cancelled");
+        std::fs::rename(&displaced_shared, &shared).unwrap();
+        let handle = state
+            .runtime
+            .private_project_test_handle(&id)
+            .await
+            .unwrap();
+        let mut phases = handle.state_rx.clone();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+            while phases.borrow().phase != crate::state_machine::ConvState::Idle {
+                phases.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("opening cancellation settled");
+        assert!(db.has_committed_steering_turn(&id).await.unwrap());
+        assert!(db
+            .is_settled_product_creation_opening_tail(&id, &request)
+            .await
+            .unwrap());
+        assert!(!db
+            .is_settled_product_creation_opening_tail(&id, "different-request")
+            .await
+            .unwrap());
+        let outcome = crate::send_chat_service::SendChatApplicationService::new(
+            db.clone(),
+            state.runtime.clone(),
+        )
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "Follow-up after stopping opening".into(),
+            message_id: "managed-stop-followup".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::send_chat_service::SendChatOutcome::Delivered
+        ));
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
+            .await
+            .expect("follow-up provider entered");
+        assert!(!db
+            .is_settled_product_creation_opening_tail(&id, &request)
+            .await
+            .unwrap());
+        let successor = state
+            .runtime
+            .live_conversation_state(&id)
+            .await
+            .unwrap()
+            .stop
+            .unwrap()
+            .wire_value();
+        assert_ne!(observed, successor);
+        let outdated_cancel = super::cancel_conversation_inner(
+            state.clone(),
+            id.clone(),
+            Some(crate::api::auth::OwnerIngress::CredentialVerified),
+            Some(occurrence(&observed)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            outdated_cancel.0.no_op,
+            "stale Stop must not cancel the successor"
+        );
+        assert!(
+            phoenix_time::timer::timeout(
+                std::time::Duration::ZERO,
+                gate.provider_dropped.notified(),
+            )
+            .await
+            .is_err(),
+            "stale Stop dropped the successor provider"
+        );
+        let stopped = super::cancel_conversation_inner(
+            state.clone(),
+            id.clone(),
+            Some(crate::api::auth::OwnerIngress::CredentialVerified),
+            Some(occurrence(&successor)),
+        )
+        .await
+        .unwrap();
+        assert!(!stopped.0.no_op);
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(120),
+            gate.provider_dropped.notified(),
+        )
+        .await
+        .expect("follow-up provider cancelled");
+        std::fs::write(root.join("recovered"), "owner stop verified").unwrap();
+        state
+            .runtime
+            .signal_fatal_local_authority("owner stop test complete");
+        return;
+    }
+    let handle = state
+        .runtime
+        .private_project_test_handle(&id)
+        .await
+        .expect("managed runtime");
+    let mut phases = handle.state_rx.clone();
+    let (first, second) = tokio::join!(
+        state.runtime.reconcile_managed_opening_wake(&id, &request),
+        state.runtime.reconcile_managed_opening_wake(&id, &request),
+    );
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    gate.release.add_permits(1);
+    let messages = phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let phase = phases.borrow_and_update().phase.clone();
+            let messages = db.get_messages(&id).await.unwrap();
+            if phase == crate::state_machine::ConvState::Idle
+                && messages
+                    .iter()
+                    .any(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent)
+            {
+                break messages;
+            }
+            phases.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.message_id == request
+                && m.message_type == phoenix_core::domain::db_schema::MessageType::User)
+            .count(),
+        1
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent)
+            .count(),
+        1
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert!(serde_json::to_string(&messages)
+        .unwrap()
+        .contains("I've analyzed the situation and here's what I found."));
+    let acceptance_guard = state.runtime.lock_message_acceptance(&id).await;
+    let counts_before: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM messages WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM steering_messages WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM steering_acceptance_receipts WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM durable_turns WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id WHERE t.conversation_id=?1),
+                (SELECT delivery_attempt_count FROM product_creation_jobs WHERE request_id=?2)",
+    ).bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
+    state
+        .runtime
+        .reconcile_managed_opening_wake_under_test_lock(&id, &request, &acceptance_guard)
+        .await
+        .unwrap();
+    let counts_after: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM messages WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM steering_messages WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM steering_acceptance_receipts WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM durable_turns WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id WHERE t.conversation_id=?1),
+                (SELECT delivery_attempt_count FROM product_creation_jobs WHERE request_id=?2)",
+    ).bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        counts_before, counts_after,
+        "redundant wake changed persisted counts"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    std::fs::write(root.join("recovered"), "ok").unwrap();
+    state
+        .runtime
+        .signal_fatal_local_authority("restart test complete");
 }

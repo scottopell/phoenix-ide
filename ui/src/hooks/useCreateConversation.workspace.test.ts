@@ -7,6 +7,7 @@ import { useCreateConversation } from './useCreateConversation';
 const { apiMock, modelsData } = vi.hoisted(() => ({
   apiMock: {
     getEnv: vi.fn().mockResolvedValue({ home_dir: '/home/user' }),
+    creationRecoveryDestination: vi.fn().mockResolvedValue('ordinary'),
     listRecentManagementRootSuggestions: vi.fn().mockResolvedValue({ suggestions: [] }),
     createProductConversation: vi.fn<(request: CreateProductConversationRequest) => Promise<CreateProductConversationResponse>>(),
     getProductConversationCreation: vi.fn(() => new Promise(() => {})),
@@ -57,6 +58,7 @@ async function prepare() {
 describe('useCreateConversation workspace choice', () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
     localStorage.setItem('phoenix-last-cwd', '/repo');
     apiMock.createProductConversation.mockReset().mockResolvedValue({ request_id: 'r', product_conversation_id: 'p' } as CreateProductConversationResponse);
   });

@@ -224,6 +224,8 @@ impl AppState {
         runtime
             .set_startup_obligated_conversations(db.terminal_obligated_conversation_ids().await?)
             .await;
+        #[cfg(unix)]
+        runtime.begin_managed_startup_settlement();
         startup.enter("start_direct_turn_worker");
         runtime.start_direct_turn_worker().await?;
         runtime.require_startup_local_authority()?;

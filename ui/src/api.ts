@@ -172,7 +172,13 @@ export type EffortCapabilities =
     native_default?: NativeDefaultCapability;
   };
 
+export class ChatInputAdmissionError extends Error {}
+
+export type ChatExpansionPolicy = 'expand_references' | 'literal_text';
+export type ChatInputMode = 'standard' | 'managed_literal_text' | 'unavailable';
+
 export interface Conversation {
+  chat_input_mode?: ChatInputMode;
   id: string;
   slug: string;
   title?: string | null;
@@ -1863,8 +1869,12 @@ export const api = {
 
   async createProductConversation(
     request: CreateProductConversationRequest,
+    managedProjectId?: string,
   ): Promise<CreateProductConversationResponse> {
-    const resp = await fetch('/api/product-conversations/new', {
+    const endpoint = managedProjectId
+      ? `/api/managed-projects/${encodeURIComponent(managedProjectId)}/members`
+      : '/api/product-conversations/new';
+    const resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
@@ -2045,6 +2055,17 @@ export const api = {
       throw new ApiResponseError(err.error || 'Failed to fetch product conversation creation', resp.status);
     }
     return resp.json();
+  },
+
+  async creationRecoveryDestination(requestId: string): Promise<'ordinary' | 'managed' | 'unsupported_project'> {
+    const resp = await fetch(`/api/product-conversations/creation/${encodeURIComponent(requestId)}/managed-association`, { cache: 'no-store' });
+    if (!resp.ok) throw new Error('Unable to verify the original Project association');
+    const result: unknown = await resp.json();
+    if (!result || typeof result !== 'object' || !('destination' in result)
+      || (result.destination !== 'ordinary' && result.destination !== 'managed' && result.destination !== 'unsupported_project')) {
+      throw new Error('Invalid Project association response');
+    }
+    return result.destination;
   },
 
   async listProductConversationCreations(cursor?: string | null): Promise<ProductConversationCreationRecoveryResponseType> {
@@ -2362,6 +2383,7 @@ export const api = {
     images: ImageData[] = [],
     files: FileAttachment[] = [],
     localId: string,
+    expansionPolicy?: ChatExpansionPolicy,
   ): Promise<{ queued: boolean; steering?: boolean; already_persisted?: boolean }> {
     const resp = await fetch(`/api/conversations/${convId}/chat`, {
       method: 'POST',
@@ -2372,6 +2394,7 @@ export const api = {
         files,
         message_id: localId,
         user_agent: navigator.userAgent,
+        ...(expansionPolicy === undefined ? {} : { expansion_policy: expansionPolicy }),
       }),
     });
     if (resp.status === 422) {

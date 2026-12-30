@@ -939,6 +939,7 @@ fn sqlx_from_db_error(error: crate::DbError) -> sqlx::Error {
         | crate::DbError::FederationSteeringDuplicate
         | crate::DbError::SteeringQueueFull
         | crate::DbError::ProductCreationClaimLost
+        | crate::DbError::ProductCreationDeliveryBeginBusy
         | crate::DbError::CloseFoundationPrecondition(_)
         | crate::DbError::CloseFoundationStaleLatest { .. }
         | crate::DbError::CloseFoundationRepairRequired(_)

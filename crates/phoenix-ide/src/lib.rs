@@ -704,6 +704,14 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(path = %db_path, "Opening database");
     let db = open_database_with_migrations(&runtime_env, &mut startup).await?;
+    #[cfg(target_os = "macos")]
+    let db = match db.clone().with_mac_managed_project_home(runtime_env.home()) {
+        Ok(db) => db,
+        Err(error) => {
+            tracing::warn!(%error, "managed Project home unavailable");
+            db
+        }
+    };
     pool_flight_record::start(&db, runtime_env.data_dir());
     startup.enter("coordinator_home");
     coordinator_home::initialize(&db, &runtime_env)

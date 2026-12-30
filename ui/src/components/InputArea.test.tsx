@@ -10,7 +10,7 @@ import { api } from '../api';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
-import { ExpansionError } from '../api';
+import { ChatInputAdmissionError, ExpansionError } from '../api';
 import { setTestViewportWidth } from '../testFixtures/viewport';
 import type { FileAttachment, ImageData } from '../api';
 function deferredSend() {
@@ -23,16 +23,17 @@ const rejectedFile: FileAttachment = {
   original_name: 'notes.txt', stored_path: '/uploads/a/notes.txt', media_type: 'text/plain', size_bytes: 42,
 };
 
-function RecoveryHarness({ send, scope = 'a', initialDraft = '  /broken-skill\n', initialImages = [] }: {
+function RecoveryHarness({ send, scope = 'a', initialDraft = '  /broken-skill\n', initialImages = [], literalText = false }: {
   send: (text: string, images: ImageData[], files: FileAttachment[]) => Promise<void>;
   scope?: string;
   initialDraft?: string;
   initialImages?: ImageData[];
+  literalText?: boolean;
 }) {
   const [draft, setDraft] = useState(initialDraft);
   const [images, setImages] = useState<ImageData[]>(initialImages);
   const [files, setFiles] = useState<FileAttachment[]>([rejectedFile]);
-  return <InputArea cwd={undefined} scopeKey={scope} uploadConversationId={scope} convState={idleState}
+  return <InputArea literalText={literalText} cwd={undefined} scopeKey={scope} uploadConversationId={scope} convState={idleState}
     draft={draft} onDraftChange={setDraft} images={images} setImages={setImages}
     files={files} setFiles={setFiles} isOffline={false} failedMessages={[]}
     onSend={send} onCancel={() => {}} onRetry={() => {}} />;
@@ -152,6 +153,26 @@ describe('editable annotation cards', () => {
 });
 
 describe('InputArea rejected submission ownership', () => {
+  it('restores text and attachments on a local admission error', async () => {
+    const pending = deferredSend();
+    render(<RecoveryHarness send={pending.send} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    await act(async () => pending.reject(new ChatInputAdmissionError('Chat input is unavailable')));
+    expect(screen.getByRole('textbox')).toHaveValue('  /broken-skill\n');
+    expect(screen.getByText('notes.txt')).toBeInTheDocument();
+  });
+
+  it('clears a literal-mode admission error when the draft changes', async () => {
+    const pending = deferredSend();
+    render(<RecoveryHarness send={pending.send} literalText />);
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    await act(async () => pending.reject(new ChatInputAdmissionError('Text only')));
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'corrected' } });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled();
+  });
+
   it('restores raw text and attachments to an untouched cleared composer', async () => {
     const pending = deferredSend();
     render(<RecoveryHarness send={pending.send} />);

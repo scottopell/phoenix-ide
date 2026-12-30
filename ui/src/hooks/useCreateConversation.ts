@@ -17,7 +17,7 @@ import { SUPPORTED_IMAGE_TYPES, processImageFiles } from '../utils/images';
 
 import { generateUUID } from '../utils/uuid';
 import { createAccessPlanOverride, findModel, resolvePlanRoute } from '../accessPlans';
-import { LAST_CWD_KEY, clearNewConversationDraft, readNewConversationDraft, writeNewConversationDraft } from '../newConversationDraft';
+import { LAST_CWD_KEY, clearNewConversationDraft, clearManagedRecoveryDraft, readManagedRecoveryDraft, readNewConversationDraft, writeNewConversationDraft, writeRecoveryDraft } from '../newConversationDraft';
 
 const LAST_MODEL_KEY = 'phoenix-last-model';
 const DRAFT_LLM_LANGUAGE_KEY = 'phoenix-create-llm-language';
@@ -89,6 +89,31 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const replayIntentRef = useRef<string | null>(null);
   const [homeDir, setHomeDir] = useState<string>('');
   const [cwd, setCwd] = useState(() => localStorage.getItem(LAST_CWD_KEY) || '');
+  const [managedProject, setManagedProject] = useState<{ id: string; checkoutOne: string } | null>(null);
+  const [recoverySelectionRequired, setRecoverySelectionRequired] = useState(() => readManagedRecoveryDraft() !== null);
+  const [recoverySelectionVersion, setRecoverySelectionVersion] = useState(0);
+  const selectedRecoveryId = useRef<string | null>(null);
+  useEffect(() => {
+    const onStorage = () => {
+      const marker = readManagedRecoveryDraft();
+      if (marker && marker.requestId !== selectedRecoveryId.current) {
+        setRecoverySelectionRequired(true);
+        setManagedProject(null);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+  const selectManagedProject = (project: { id: string; checkoutOne: string } | null) => {
+    const marker = readManagedRecoveryDraft();
+    selectedRecoveryId.current = project && marker?.requestId ? marker.requestId : null;
+    setManagedProject(project);
+    setRecoverySelectionRequired(marker !== null && (!project || !marker.requestId));
+    if (project) {
+      setCwd(project.checkoutOne);
+      setSelectedWorkspace('managed_worktree');
+    }
+  };
   const [dirStatus, setDirStatus] = useState<DirStatus>(() =>
     localStorage.getItem(LAST_CWD_KEY) ? 'exists' : 'checking'
   );
@@ -106,6 +131,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [showAllModels, setShowAllModels] = useState(false);
   const [draft, writeDraft] = useState(readNewConversationDraft);
   const draftRevision = useRef(0);
+  const suppressEmptyDraftWrite = useRef(false);
   const setDraft = useCallback((next: string) => {
     draftRevision.current += 1;
     writeDraft(next);
@@ -210,7 +236,14 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const model = findModel(models, selectedModel);
     if (!model?.access_plans?.some((route) => route.plan === selectedAccessPlan)) setSelectedAccessPlan(null);
   }, [models, selectedModel, selectedAccessPlan]);
-  useEffect(() => { writeNewConversationDraft(draft); }, [draft]);
+  useEffect(() => {
+    if (suppressEmptyDraftWrite.current && draft === '') {
+      suppressEmptyDraftWrite.current = false;
+      return;
+    }
+    suppressEmptyDraftWrite.current = false;
+    writeNewConversationDraft(draft);
+  }, [draft]);
 
   const releaseCreation = useCallback(async (message: string | null, rotate = true): Promise<boolean> => {
     const active = activeRequestRef.current;
@@ -241,7 +274,9 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const submitCreationRequest = useCallback(async (uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }>, surfaceExpansionError = false) => {
     const isCurrent = () => mountedRef.current && activeRequestRef.current === uncertain;
     try {
-      const response = await api.createProductConversation(uncertain.request);
+      const response = uncertain.managedProjectId
+        ? await api.createProductConversation(uncertain.request, uncertain.managedProjectId)
+        : await api.createProductConversation(uncertain.request);
       if (!isCurrent()) return;
       if (response.request_id !== uncertain.request.request_id) throw new Error('Creation acceptance did not match the submitted request.');
       const accepted: PendingCreationRequest = {
@@ -254,6 +289,21 @@ export function useCreateConversation(navigate: (path: string) => void) {
     } catch (err) {
       if (!isCurrent()) return;
       if (isDefiniteCreationRejection(err)) {
+        if (uncertain.managedProjectId) {
+          try {
+            writeRecoveryDraft(uncertain.request.objective, uncertain.request.request_id);
+          } catch (storageError) {
+            setObservedRequest(uncertain);
+            setCreating(true);
+            setError(`Unable to restore the Project recovery draft; this exact request remains active. ${storageError instanceof Error ? storageError.message : ''}`);
+            return;
+          }
+          selectedRecoveryId.current = null;
+          setManagedProject(null);
+          setRecoverySelectionRequired(true);
+          setRecoverySelectionVersion((version) => version + 1);
+          setDraft(uncertain.request.objective);
+        }
         const conflict = err instanceof ApiResponseError && err.status === 409;
         const released = await releaseCreation(conflict
           ? 'This request ID conflicts with an existing creation. Submit again to use a new request ID.'
@@ -264,7 +314,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setObservedRequest(uncertain);
       }
     }
-  }, [releaseCreation]);
+  }, [releaseCreation, setDraft]);
 
   useEffect(() => {
     if (!observedRequest) return;
@@ -299,7 +349,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
           activeRequestRef.current = null;
           setObservedRequest(null);
           setCreating(false);
-          setDraft('');
+          if (!readManagedRecoveryDraft()) setDraft('');
           setImages([]);
           setFiles([]);
           setSelectedLlmLanguage('phoenix-native');
@@ -363,6 +413,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const genericFilesEnabled = false;
   const hasMessageContent = draft.trim().length > 0 || images.length > 0 || files.length > 0;
   const canSend = hasMessageContent
+    && !recoverySelectionRequired
     && observedRequest === null
     && !creating
     && dirStatus !== 'invalid'
@@ -404,7 +455,9 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const handleSend = async () => {
     const trimmed = draft.trim();
     if (!trimmed && images.length === 0 && files.length === 0) return;
+    const recovery = readManagedRecoveryDraft();
     if (activeRequestRef.current || submissionInFlightRef.current || creating
+      || recoverySelectionRequired || (recovery !== null && (!managedProject || !recovery.requestId || recovery.requestId !== selectedRecoveryId.current))
       || dirStatus === 'invalid' || dirStatus === 'checking') return;
 
     submissionInFlightRef.current = true;
@@ -423,7 +476,13 @@ export function useCreateConversation(navigate: (path: string) => void) {
         return;
       }
       const accessPlanOverride = createAccessPlanOverride(findModel(models, selectedModel), selectedAccessPlan);
-      const immutableIntent = immutableCreationIntent({
+      if (managedProject && (managedProject.checkoutOne !== cwd || workspace !== 'managed_worktree')) {
+        setError('Reselect the Project to restore its checkout and managed workspace, or deselect it.');
+        setCreating(false);
+        return;
+      }
+      const managedProjectId = managedProject?.id;
+      const immutableIntent = JSON.stringify([managedProjectId, immutableCreationIntent({
         cwd,
         objective: trimmed,
         model: selectedModel,
@@ -432,7 +491,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         workspace,
         llm_language: selectedLlmLanguage,
         images,
-      });
+      })]);
       let activeRequestId = requestId;
       if (replayIntentRef.current !== null && replayIntentRef.current !== immutableIntent) {
         activeRequestId = generateUUID();
@@ -450,7 +509,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         llm_language: selectedLlmLanguage,
         ...(images.length > 0 ? { images: images.map((image) => ({ ...image })) } : {}),
       };
-      const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest };
+      const uncertain: Extract<PendingCreationRequest, { kind: 'uncertain' }> = { version: 3, kind: 'uncertain', request: createRequest, ...(managedProjectId ? { managedProjectId } : {}) };
       await storeProductCreationRequest(uncertain);
       if (!mountedRef.current) {
         try { await clearProductCreationRequest(activeRequestId); } catch { /* no request was submitted */ }
@@ -458,6 +517,14 @@ export function useCreateConversation(navigate: (path: string) => void) {
       }
       activateProductCreationRequest(activeRequestId);
       activeRequestRef.current = uncertain;
+      if (recovery) {
+        // The exact managed request is now durable; its objective must not become a standalone draft.
+        suppressEmptyDraftWrite.current = true;
+        setDraft('');
+        clearManagedRecoveryDraft(recovery.requestId, recovery.text);
+        selectedRecoveryId.current = null;
+        setRecoverySelectionRequired(false);
+      }
       await submitCreationRequest(uncertain, true);
     } catch (err) {
       if (!mountedRef.current) return;
@@ -481,15 +548,28 @@ export function useCreateConversation(navigate: (path: string) => void) {
   }) => {
     const active = activeRequestRef.current;
     if (active && creationRequestId(active) !== rowRequestId) return;
-    void clearProductCreationRequest(rowRequestId)
-      .then(() => {
+    if (submissionInFlightRef.current || creating) return;
+    submissionInFlightRef.current = true;
+    setCreating(true);
+    void api.creationRecoveryDestination(rowRequestId)
+      .then(async (destination) => {
         if (!mountedRef.current || activeRequestRef.current !== active) return;
+        if (destination === 'unsupported_project') throw new Error('This Project recovery cannot be started over here. The original recovery remains available; retry or manage it from the recovery list.');
+        const existing = readManagedRecoveryDraft();
+        if (existing && existing.requestId !== rowRequestId) throw new Error('Another Project recovery draft is present. Resolve it before starting over.');
+        writeRecoveryDraft(creation.objective, destination === 'managed' ? rowRequestId : null);
+        await clearProductCreationRequest(rowRequestId);
+        if (!mountedRef.current || activeRequestRef.current !== active) return;
+        selectedRecoveryId.current = null;
         activeRequestRef.current = null;
         setObservedRequest(null);
         setCreationObservation(null);
         setCreating(false);
         setRequestId(generateUUID());
         replayIntentRef.current = null;
+        setManagedProject(null);
+        setRecoverySelectionRequired(destination === 'managed');
+        setRecoverySelectionVersion((version) => version + 1);
         setCwd(creation.cwd);
         setSelectedWorkspace(creation.workspace ?? 'managed_worktree');
         setDraft(creation.objective);
@@ -510,15 +590,19 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setError(null);
       })
       .catch((storageError: unknown) => {
-        if (mountedRef.current) setError(`Unable to clear creation recovery state. ${storageError instanceof Error ? storageError.message : ''}`);
-      });
-  }, [selectEffort, selectModel, setDraft]);
+        if (mountedRef.current) { setCreating(false); setError(`Start over was not applied. ${storageError instanceof Error ? storageError.message : ''}`); }
+      })
+      .finally(() => { submissionInFlightRef.current = false; });
+  }, [creating, selectEffort, selectModel, setDraft]);
 
   return {
     homeDir,
     cwd,
     setCwd,
     selectedLlmLanguage,
+    selectManagedProject,
+    recoverySelectionRequired,
+    recoverySelectionVersion,
     setSelectedLlmLanguage: (language: string) => {
       setSelectedLlmLanguage(language);
       try { localStorage.setItem(DRAFT_LLM_LANGUAGE_KEY, language); } catch { /* selection remains in memory */ }

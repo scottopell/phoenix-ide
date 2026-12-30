@@ -684,7 +684,26 @@ impl SendChatApplicationService {
             .get_conversation(&req.conversation_id)
             .await
             .map_err(map_conversation_load_error)?;
+        #[cfg(unix)]
+        let managed_request = if !is_private
+            && req.origin == InputOrigin::UserApi
+            && req.expansion_policy == MessageExpansionPolicy::LiteralText
+            && req.images.is_empty()
+            && req.files.is_empty()
+        {
+            self.runtime
+                .managed_member_request(&conversation.id)
+                .await
+                .map_err(SendChatServiceError::Internal)?
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let managed_candidate = managed_request.is_some();
+        #[cfg(not(unix))]
+        let managed_candidate = false;
         if !is_private
+            && !managed_candidate
             && self
                 .db
                 .conversation_has_project_mapping(&conversation.id)
@@ -821,6 +840,19 @@ impl SendChatApplicationService {
             return Ok(outcome);
         }
 
+        #[cfg(unix)]
+        let private = if let Some(request_id) = managed_request {
+            Some(
+                self.runtime
+                    .prepare_managed_followup(&conversation.id, &request_id, &req.message_id)
+                    .await
+                    .map_err(SendChatServiceError::Internal)?,
+            )
+        } else {
+            private
+        };
+        #[cfg(unix)]
+        let is_private = private.is_some();
         if !is_private
             && self
                 .db
@@ -1827,6 +1859,7 @@ fn map_conversation_load_error(error: crate::db::DbError) -> SendChatServiceErro
         | crate::db::DbError::DormantGitRepositoryReadinessReceiptTargetMismatch
         | crate::db::DbError::DormantGitRepositoryReadinessReceiptOperationMismatch
         | crate::db::DbError::ProductCreationClaimLost
+        | crate::db::DbError::ProductCreationDeliveryBeginBusy
         | crate::db::DbError::ProductCreationRequestConflict
         | crate::db::DbError::McpManagementGrantProtected
         | crate::db::DbError::CreationCustodyContended) => map_db_internal_error(&other),
@@ -1898,6 +1931,7 @@ fn map_direct_turn_accept_error(error: crate::db::DbError) -> SendChatServiceErr
         | crate::db::DbError::DormantGitRepositoryReadinessReceiptTargetMismatch
         | crate::db::DbError::DormantGitRepositoryReadinessReceiptOperationMismatch
         | crate::db::DbError::ProductCreationClaimLost
+        | crate::db::DbError::ProductCreationDeliveryBeginBusy
         | crate::db::DbError::ProductCreationRequestConflict
         | crate::db::DbError::McpManagementGrantProtected
         | crate::db::DbError::CreationCustodyContended) => map_db_internal_error(&other),

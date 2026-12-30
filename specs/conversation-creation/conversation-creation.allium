@@ -425,6 +425,13 @@ rule EligibleDeliveryClaimed {
     ensures: job.claim_token = token
     ensures: job.lease_until = lease_until
     ensures: job.generation = job.generation + 1
+
+    @guidance
+        -- For a managed Project member, acquiring each new delivery attempt
+        -- durably reserves its budget with the claim. After the last reserved
+        -- claim expires, the next claim is reconciliation-only: exact durable
+        -- acceptance completes delivery; proved absence fails delivery; ambiguous
+        -- evidence and a lost claim cannot authorize another append.
 }
 
 rule LiveClaimHeartbeatRenewsLease {
@@ -525,8 +532,23 @@ rule DeliveryFailureSchedulesRetry {
     requires: job.status = delivery_pending
     requires: current_claim_matches(job, worker, token, generation)
     requires: job.delivery_attempt < config.max_attempts
+    requires: not managed_project_member(job)
 
     ensures: job.delivery_attempt = job.delivery_attempt + 1
+    ensures: job.delivery_retry_at = retry_deadline(job.delivery_attempt + 1)
+    ensures: job.claim_owner = null
+    ensures: job.claim_token = null
+    ensures: job.lease_until = null
+    ensures: DeliveryErrorPreserved(job.request_id, error_message)
+    ensures: CreationSchedulerWakeRequested(job.delivery_retry_at)
+}
+
+rule ManagedDeliveryFailureSchedulesRetry {
+    when: ObjectiveDeliveryFailed(job, worker, token, generation, error_message)
+    requires: job.status = delivery_pending
+    requires: managed_project_member(job)
+    requires: current_claim_matches(job, worker, token, generation)
+    requires: job.delivery_attempt < config.max_attempts
     ensures: job.delivery_retry_at = retry_deadline(job.delivery_attempt + 1)
     ensures: job.claim_owner = null
     ensures: job.claim_token = null
@@ -541,6 +563,7 @@ rule DeliveryRetryBudgetExhausted {
     requires: job.status = delivery_pending
     requires: current_claim_matches(job, worker, token, generation)
     requires: job.delivery_attempt >= config.max_attempts
+    requires: not managed_project_member(job) or delivery_absence_proved(job)
 
     ensures: job.status = delivery_failed
     ensures: job.error_message = error_message
@@ -548,6 +571,20 @@ rule DeliveryRetryBudgetExhausted {
     ensures: job.claim_token = null
     ensures: job.lease_until = null
     ensures: StagedAggregateRetainedForDeliveryRetry(job.conversation_id)
+}
+
+rule ManagedDeliveryAmbiguityStopsRetry {
+    when: ObjectiveDeliveryFailed(job, worker, token, generation, error_message)
+    requires: job.status = delivery_pending
+    requires: managed_project_member(job)
+    requires: current_claim_matches(job, worker, token, generation)
+    requires: job.delivery_attempt >= config.max_attempts
+    requires: not delivery_absence_proved(job) and not exact_accepted_delivery(job)
+    ensures: job.status = delivery_failed
+    ensures: job.claim_owner = null
+    ensures: job.claim_token = null
+    ensures: job.lease_until = null
+    ensures: DeliveryRetryDisabledForAmbiguousEvidence(job.request_id)
 }
 
 rule UserRetriesFailedDelivery {
@@ -910,8 +947,15 @@ surface ReadyConversationNavigation {
 -- attachment, no other owners/transcripts/children sharing the scope, and no
 -- other scope attachments. Cleanup rechecks this under write authority after
 -- all owned resource reservations are released; mismatch is non-destructive.
+-- managed_project_member(job) holds when the accepted request has a durable
+-- managed Project member binding. delivery_absence_proved(job) requires valid
+-- delivery authority and no request receipt, steering entry, or message.
+-- exact_accepted_delivery(job) requires the matching exact durable receipt and
+-- the accepted objective identity under valid delivery authority. Any other
+-- evidence or invalid authority is ambiguous, never proof of absence.
+-- Ambiguous exhausted managed delivery is not retryable by the user.
 -- delivery_target_open_and_admissible(job) requires the existing ordinary Open
--- product, original_publication_live(job), and no unfinished or close-incomplete
+-- product, original_publication_live(job), no ambiguous managed delivery, and no unfinished or close-incomplete
 -- Close obligation. A failed
 -- delivery exposes only retry_delivery when this holds, otherwise no action;
 -- it never exposes creation Delete or Start over. Pending delivery exposes

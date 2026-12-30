@@ -467,6 +467,7 @@ async fn continue_with_operation(
             | DbError::EmberLivenessStale
             | DbError::NamedCoordinatorInputRejected
             | DbError::ProductCreationClaimLost
+            | DbError::ProductCreationDeliveryBeginBusy
             | DbError::ProductCreationRequestConflict
             | DbError::McpManagementGrantProtected
             | DbError::CreationCustodyContended

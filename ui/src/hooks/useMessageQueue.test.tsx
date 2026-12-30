@@ -464,6 +464,15 @@ describe('useMessageQueue', () => {
     expect(aStored.map((q) => q.text)).toEqual(['late A message']);
   });
 
+  it('persists the exact expansion policy with the queued message', () => {
+    const { result, unmount } = renderHook(() => useMessageQueue('conv-policy'));
+    act(() => { result.current.enqueue('/skill @file', [], [], 'literal_text'); });
+    const id = result.current.queuedMessages[0]!.localId;
+    unmount();
+    const reopened = renderHook(() => useMessageQueue('conv-policy'));
+    expect(reopened.result.current.queuedMessages[0]).toMatchObject({ localId: id, expansionPolicy: 'literal_text' });
+  });
+
   it('stamps newly enqueued messages with the active conversationId', () => {
     const { result } = renderHook(() => useMessageQueue('conv-active'));
     let msg: QueuedMessage | undefined;

@@ -3,6 +3,7 @@ import type { PendingOperation } from './cache';
 
 const { apiMock, cacheMock } = vi.hoisted(() => ({
   apiMock: {
+    sendMessage: vi.fn(),
     archiveConversation: vi.fn(),
     renameProductConversation: vi.fn(),
     archiveChain: vi.fn(),
@@ -67,6 +68,13 @@ describe('SyncQueue legacy op draining', () => {
     (op as unknown as { payload: { name: string } }).payload = { name: 'Renamed title' };
     await syncQueue.processOperation(op);
     expect(apiMock.renameProductConversation).toHaveBeenCalledWith('conv-1', 'Renamed title');
+  });
+
+  it.each([undefined, 'literal_text'] as const)('retains send policy %s during offline replay', async (policy) => {
+    const op = makeOp('send_message');
+    op.payload = { text: '/skill @file', images: [], files: [], localId: 'msg-1', ...(policy === undefined ? {} : { expansionPolicy: policy }) };
+    await syncQueue.processOperation(op);
+    expect(apiMock.sendMessage).toHaveBeenCalledWith('conv-1', '/skill @file', [], [], 'msg-1', policy);
   });
 
   it('processes a current archive op through the api', async () => {

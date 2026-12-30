@@ -518,6 +518,56 @@ pub(crate) async fn accept_private_direct_project(
     )
 }
 
+#[cfg(unix)]
+pub(crate) async fn accept_managed_project_member(
+    runtime: &RuntimeManager,
+    project_id: &str,
+    req: &CreateProductConversationRequest,
+    capture: Option<&phoenix_db::project_root_observation::ValidatedProjectCapture>,
+) -> Result<CreateAccepted, AppError> {
+    uuid::Uuid::parse_str(&req.request_id)
+        .map_err(|_| AppError::BadRequest("request_id must be a UUID".into()))?;
+    if req.objective.trim().is_empty() || req.workspace != ProductCreationWorkspace::ManagedWorktree
+    {
+        return Err(AppError::BadRequest(
+            "managed Project requires an objective".into(),
+        ));
+    }
+    let owner = runtime.acquire_local_authority_pass().map_err(|()| {
+        AppError::Internal("runtime admission closed after fatal local authority loss".into())
+    })?;
+    let instance_id = runtime.db().instance_id().await.map_err(db_to_app)?;
+    let preparation = CreationCwdPreparation {
+        new: Ok(req.cwd.clone()),
+        replay: Ok(req.cwd.clone()),
+    };
+    let authority = LocalAuthorityPass::new(owner);
+    let result = runtime
+        .db()
+        .accept_managed_project_member_classified(
+            &req.request_id,
+            project_id,
+            capture,
+            |resolution| {
+                resolve_intent(
+                    runtime,
+                    req,
+                    &CreateSource::UserApi,
+                    instance_id,
+                    resolution,
+                    &preparation,
+                )
+            },
+        )
+        .await;
+    let outcome = authority.complete(
+        result,
+        product_creation_db_to_app,
+        local_authority_unclassified,
+    )?;
+    finish_create_acceptance(runtime, outcome)
+}
+
 struct CreationCwdPreparation {
     new: Result<String, String>,
     replay: Result<String, String>,

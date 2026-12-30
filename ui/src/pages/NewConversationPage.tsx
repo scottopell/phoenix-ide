@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, KeyboardEvent, ClipboardEvent, ChangeEvent, DragEvent } from 'react';
+import { ManagedProjects } from '../components/Projects/ManagedProjects';
 import { useNavigate } from 'react-router-dom';
 import { ImageAttachments } from '../components/ImageAttachments';
 import { ConversationSettings } from '../components/ConversationSettings';
@@ -533,6 +534,12 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
 
       <main className="new-conv-main" data-app-scroll-owner>
         <ProjectBlueprintQualification />
+        <ManagedProjects key={conv.recoverySelectionVersion} onSelect={conv.selectManagedProject} />
+        {conv.recoverySelectionRequired && (
+          <div role="alert">
+            The original Project selection is not restored. Select a Project above before sending.
+          </div>
+        )}
         {/* Desktop: workbench card */}
         <div className="new-conv-card desktop-only">
           {exactRecovery}
