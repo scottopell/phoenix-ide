@@ -11,6 +11,21 @@ struct DictationField: UIViewRepresentable {
 
     final class Field: UITextView {
         private(set) var wantsFocus = false
+        weak var voice: ComposerDictation?
+
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }), let voice, voice.active {
+                voice.escape()
+                return
+            }
+            super.pressesBegan(presses, with: event)
+        }
+
+        override func accessibilityPerformEscape() -> Bool {
+            guard let voice, voice.active else { return super.accessibilityPerformEscape() }
+            voice.escape()
+            return true
+        }
 
         func setFocus(_ requested: Bool) {
             wantsFocus = requested
@@ -60,6 +75,7 @@ struct DictationField: UIViewRepresentable {
 
     static func dismantleUIView(_ view: Field, coordinator: Coordinator) {
         view.delegate = nil
+        view.voice = nil
         view.setFocus(false)
         let voice = coordinator.owner.voice
         if voice.editingView === view {
@@ -95,6 +111,7 @@ struct DictationField: UIViewRepresentable {
     func updateUIView(_ view: Field, context: Context) {
         let coordinator = context.coordinator
         coordinator.owner = self
+        view.voice = voice
         view.delegate = nil
         defer {
             view.delegate = coordinator

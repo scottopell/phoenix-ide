@@ -24,7 +24,22 @@ enum DictationModel: String, CaseIterable, Sendable, Codable {
 struct DictationPCM {
     static let limit = 60 * 16000 * 2
     private(set) var bytes = Data()
-    private(set) var peak: Float = 0
+    private var energy: Float = 0
+    private var meteredSamples = 0
+    private var totalSamples = 0
+
+    struct Reading {
+        let bytes: Int
+        let level: Float
+    }
+
+    mutating func readMeter() -> Reading {
+        defer { energy = 0; meteredSamples = 0 }
+        // Map -55…-9 dBFS to the visible range. No new samples is silence too.
+        let power = energy / Float(max(1, meteredSamples))
+        let level = power > 0 ? min(1, max(0, (10 * log10(power) + 55) / 46)) : 0
+        return Reading(bytes: totalSamples * 2, level: level)
+    }
     private var phase: Double = 0
     private var sum: Float = 0
     private var count: Float = 0
@@ -36,7 +51,6 @@ struct DictationPCM {
 
     mutating func append(_ samples: UnsafeBufferPointer<Float>, rate: Double, emit: ((Data) -> Void)? = nil) {
         guard rate >= 16000 else { return }
-        peak = 0
         for value in samples {
             if emit == nil && bytes.count >= Self.limit { break }
             sum += value
@@ -45,7 +59,9 @@ struct DictationPCM {
             guard phase >= rate else { continue }
             phase -= rate
             let average = min(1, max(-1, sum / count))
-            peak = max(peak, abs(average))
+            energy += average * average
+            meteredSamples += 1
+            totalSamples += 1
             var sample = Int16((average * 32767).rounded()).littleEndian
             withUnsafeBytes(of: &sample) { bytes.append(contentsOf: $0) }
             if let emit, bytes.count >= 32000 { emit(drain()) }

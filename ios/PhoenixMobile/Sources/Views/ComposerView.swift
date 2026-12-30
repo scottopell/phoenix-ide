@@ -47,8 +47,9 @@ struct ComposerInputRow: View {
     }
 
     var body: some View {
+        let replaced = dictation?.replacesEditor == true
         HStack(alignment: .bottom, spacing: 8) {
-            attachmentControl
+            if !replaced { attachmentControl }
             Group {
                 if let dictation, let ownerDraft {
                     DictationField(text: $draft, voice: dictation, draft: ownerDraft, maxLines: maxLines, focused: keyboardFocus)
@@ -64,30 +65,66 @@ struct ComposerInputRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .accessibilityIdentifier("conversation.composer")
                 .modifier(SpokenFocus(binding: spoken))
+                // Keep the same UITextView and first responder while the recorder covers a blank draft.
+                .frame(height: replaced ? 0 : nil)
+                .opacity(replaced ? 0 : 1)
+                .accessibilityHidden(replaced)
+                .allowsHitTesting(!replaced)
             if let dictation, dictation.ready, !dictation.active {
-                Button(action: dictation.choose) { Image(systemName: "mic").frame(width: 44, height: 44) }
-                    .disabled(dictation.hasMarkedText)
-                    .accessibilityLabel("Dictate message").accessibilityIdentifier("conversation.dictate")
+                HStack(spacing: 0) {
+                    if dictation.valid && !dictation.choices.isEmpty {
+                        Button(action: dictation.record) {
+                            Image(systemName: "mic.fill").frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Dictate message")
+                        .accessibilityHint(dictation.selected.map { "Records with \($0.name) on \(dictation.destination)" }
+                            ?? "Choose a speech model first")
+                        .accessibilityIdentifier("conversation.dictate")
+                    }
+                    Button(action: dictation.choose) {
+                        Image(systemName: "slider.horizontal.3")
+                            .foregroundStyle(.secondary)
+                            .overlay(alignment: .topTrailing) {
+                                if !dictation.saved.isEmpty {
+                                    Circle().fill(.tint).frame(width: 6, height: 6).offset(x: 5, y: -3)
+                                }
+                            }
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .help("Dictation model, location and saved recordings")
+                    .accessibilityLabel("Dictation model, location and saved recordings")
+                    .accessibilityValue("\(dictation.destination), \(dictation.saved.count) saved")
+                    .accessibilityIdentifier("conversation.dictationOptions")
+                }
+                .disabled(dictation.hasMarkedText)
             }
             if showsCancel {
                 Button(action: onCancel) {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.red)
+                    if dictation?.active == true {
+                        Text("Stop agent").font(.footnote).foregroundStyle(.red)
+                            .frame(minWidth: 44, minHeight: 44)
+                    } else {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.red)
+                    }
                 }
                 .disabled(!isOnline)
+                .accessibilityLabel("Stop agent")
                 .accessibilityIdentifier("conversation.cancel")
             }
-            Button(action: onSend) {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(Self.sendTint(canSend: canSend, isOnline: isOnline))
+            if !replaced {
+                Button(action: onSend) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(Self.sendTint(canSend: canSend, isOnline: isOnline))
+                }
+                .disabled(!canSend)
+                .accessibilityIdentifier("conversation.send")
             }
-            .disabled(!canSend)
-            .accessibilityIdentifier("conversation.send")
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, replaced ? 0 : 8)
     }
 }
 
@@ -194,7 +231,7 @@ struct ComposerView: View {
                 .accessibilityIdentifier("conversation.composerClosed")
             }
 
-            DictationControls(voice: voice, draft: draft)
+            DictationControls(voice: voice, draft: draft, availableHeight: availableHeight ?? .infinity)
             ComposerInputRow(
                 draft: $draft.text,
                 isOnline: model.connectivity.isOnline,
@@ -213,7 +250,7 @@ struct ComposerView: View {
                     }
                     .disabled(draft.images.count >= Self.maxAttachments || isLoadingAttachments)),
                 spoken: $spoken,
-                maxLines: maxLines,
+                maxLines: voice.active ? min(2, maxLines) : maxLines,
                 fieldGeneration: fieldGeneration, dictation: voice, ownerDraft: draft, keyboardFocus: textViewFocus)
             .onChange(of: focusRequest.wrappedValue) { _, requested in
                 guard requested else { return }
@@ -233,7 +270,8 @@ struct ComposerView: View {
             }
         }
         .task(id: host) { [host] in
-            await voice.connect(host, model: model, session: session, draft: draft)
+            await voice.connect(host, api: model.api, currentGeneration: { [weak model] in model?.apiGeneration },
+                                session: session, draft: draft)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { voice.interrupt() }
