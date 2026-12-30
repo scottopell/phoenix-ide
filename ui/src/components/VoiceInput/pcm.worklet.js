@@ -6,7 +6,16 @@ class DictationPCM extends AudioWorkletProcessor {
   count = 0;
   bytes = new DataView(new ArrayBuffer(640));
   offset = 0;
+  constructor() {
+    super();
+    this.port.onmessage = () => {
+      this.finished = true;
+      if (this.offset) this.port.postMessage(this.bytes.buffer.slice(0, this.offset));
+      this.port.postMessage(null);
+    };
+  }
   process(inputs) {
+    if (this.finished) return false;
     const samples = inputs[0]?.[0];
     if (!samples) return true;
     for (const sample of samples) {

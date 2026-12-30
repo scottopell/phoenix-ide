@@ -208,6 +208,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
   const voice = useDictation({
     enabled: llmReady && !conv.creating,
     scope: JSON.stringify([conv.requestId, conv.cwd]),
+    recoveryScope: `new:${conv.cwd}`,
     revision: conv.readDraftRevision,
     field: () => mobileComposer ? mobileRef.current : textareaRef.current,
     value: conv.draft,

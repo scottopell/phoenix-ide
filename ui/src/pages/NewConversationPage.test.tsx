@@ -686,7 +686,7 @@ describe('NewConversationPage', () => {
       const field = composer.getByPlaceholderText('What would you like to work on?') as HTMLTextAreaElement;
       fireEvent.change(field, { target: { value: 'red pencils' } });
       field.setSelectionRange(0, 3);
-      for (const name of ['Dictate message', 'Browser speech (legacy)…', 'Start browser speech', 'Stop browser speech']) {
+      for (const name of ['Dictate message', 'Browser service · Live', 'Stop browser speech']) {
         fireEvent.click(composer.getByRole('button', { name }));
       }
       expect(field).toHaveValue('blue pencils');
@@ -719,8 +719,7 @@ describe('NewConversationPage', () => {
       const field = screen.getAllByPlaceholderText('What would you like to work on?')[0]!;
       fireEvent.change(field, { target: { value: 'same' } });
       fireEvent.click(screen.getAllByRole('button', { name: 'Dictate message' })[0]!);
-      fireEvent.click(screen.getByRole('button', { name: 'Browser speech (legacy)…' }));
-      fireEvent.click(screen.getByRole('button', { name: 'Start browser speech' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Browser service · Live' }));
       fireEvent.click(screen.getByRole('button', { name: 'Stop browser speech' }));
       const speech = instances[0]!;
       const late = speech.onend!;

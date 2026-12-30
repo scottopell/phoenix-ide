@@ -2,7 +2,7 @@
 
 Web, iPhone and iPad can dictate on a connected Apple Silicon Mac. The macOS app can also use its own processor when attached to a remote workspace. Choose a model and a location together. The last Phoenix choice is remembered for that server. If it disappears, choose again; neither a chat plan, Codex, a cloud service nor another peer substitutes for it. Keyboard entry remains available.
 
-**Browser speech (legacy)** is separate. Each use requires confirmation that the browser may transmit audio as soon as it starts. It cannot use or retry a buffered recording. The legacy `design.md` is not the current interaction contract; see ADR-408.
+**Browser speech (legacy)** is separate. The user starts **Browser service · Live** explicitly. The browser may transmit audio immediately. There is no additional confirmation. It cannot use or retry a buffered recording. The legacy `design.md` is not the current interaction contract; see ADR-408 and ADR-409.
 
 ## Host setup
 
@@ -15,7 +15,7 @@ Set `PHOENIX_DICTATION_MLX_PYTHON` to an absolute path to an installed, trusted 
 
 Each snapshot must contain `config.json` and the matching weights. Use a fixed revision directory, not a mutable alias. Neither the app nor server installs, downloads or manages weights. Handy's selected Cohere GGUF is not an MLX Whisper snapshot. Configuration paths never come from the client. A passwordless or unconfigured server offers no models.
 
-`GET /api/dictation` probes loads with offline MLX and returns only model IDs. The client sends `POST /api/dictation?model=<id>` only after Stop or explicit transcription of an interrupted clip. Successful loads are cached per runtime, with file checks on each request. A fresh subprocess handles one clip at a time with a 45-second timeout. Retry stays on the selected model and destination. Failed or interrupted clips expire in two minutes. Cancel retires any pending result but cannot retract transmitted bytes.
+`GET /api/dictation` probes loads with offline MLX and returns only model IDs. The client sends `POST /api/dictation?model=<id>` only after Stop or explicit transcription of an interrupted clip. Successful loads are cached per runtime, with file checks on each request. A fresh subprocess handles one clip at a time with a 45-second timeout. Retry stays on the selected model and destination. The web composer keeps unfinished audio locally until insertion or discard, subject to browser storage limits. Cancel retires any pending result but cannot retract transmitted bytes.
 
 ## Evidence and limits
 
@@ -32,3 +32,11 @@ Only the authenticated primary document of the active remote connection gets the
 `MacDictationTests` exercises model discovery, saved preferences, disabling environment-seeded settings (REQ-VOICE-012), real offline inference with fixtures and input limits. `InputArea.voice-ownership.test.tsx` exercises the JS side of the bridge with a simulated native handler, including explicit retry without server fallback. Native iOS 17+ uses the connected host only (REQ-IOS-032).
 
 Saving new paths cancels existing This Mac attempts. Update the serving web app for immediate catalog refresh and cancellation of local capture; older pickers require a fresh connection (reopen the app) after a settings change. Old clips cannot run against the replacement interpreter.
+
+## Long web recordings (REQ-VOICE-013)
+
+Desktop, mobile web and the web composer in Phoenix.app use an origin-scoped IndexedDB journal and one Web Lock per take. Select a model in the microphone menu. Stop uploads connected-host audio serially in chunks of at most 25 seconds. This Mac can also show provisional text during capture, normally after six seconds. The app must be able to reach the authenticated local bridge. This is batch inference, not token streaming. Model requests retain their individual bounds.
+
+The journal commits about one second at a time and bounds pending writes. Uncommitted audio can be lost on a crash. Pause or interruption stops the mic; Resume continues the take. Keep releases the composer. Reopen the mic menu in the same conversation or new-draft directory to transcribe, save local WAV parts or discard. The recovery action explicitly selects the same named model and location using current settings. Only completed ranges are reused. A forced cut without a pause requires review. The no-speech escape hatch marks the range in the draft instead of silently dropping words. Browser storage is not a backup; no recovery across devices, cleared site data or different origins. Native iOS capture is separate and still limited to a single short clip.
+
+Coverage: `VoiceRecorder.test.tsx` checks packet drain, cut behavior and WAV encoding. `InputArea.voice-ownership.test.tsx` covers stop, local preview, interruptions, retry without prefix duplication, scope changes, explicit gap review and draft ownership. Browser storage and long synthetic sessions need separate qualification beyond mocked media tests.

@@ -649,3 +649,5 @@ An iOS note's passage may run from one text block of an agent message to another
 Ordinary Explore and Work sub-agents discover their own cwd's conversation skills without gaining extra authority: [404](404_ordinary-subagents-discover-their-own-skills.md), extending ADR-142 and affecting REQ-SK-007/009 and REQ-SA-002/010.
 
 Connected-host dictation and explicit audio release: [408](408_connected-host-dictation.md), affecting REQ-VOICE-001–011.
+
+[409](409_recoverable-segmented-dictation.md) — recoverable foreground recording, bounded local previews and explicit upload.

@@ -9,7 +9,7 @@ export type Destination = { location: 'host'; model: Model } | { location: 'mac'
 export const preference = 'phoenix:dictation:route:v1';
 export function routeKey(route: Destination) { return `${route.location}:${route.model}`; }
 export function routeLabel(route: Destination) {
-  return `${models[route.model]} · ${route.location === 'mac' ? 'This Mac' : window.location.host}`;
+  return `${route.location === 'mac' ? 'This Mac' : `Connected host (${window.location.host})`} · ${models[route.model]}`;
 }
 export function previousRoute(): Destination | undefined {
   try {
