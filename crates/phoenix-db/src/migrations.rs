@@ -14269,7 +14269,7 @@ pub(crate) mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
-    fn registered_after(prefix: u32) -> u32 {
+    pub(crate) fn registered_after(prefix: u32) -> u32 {
         u32::try_from(
             super::MIGRATIONS
                 .iter()
@@ -24241,13 +24241,17 @@ pub(crate) mod tests {
                 VALUES ('request', 'product', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0);
             INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('request', 'project', 'managed');
         ").execute(pool).await.unwrap();
-        assert_eq!(run_pending_migrations(pool).await.unwrap(), 244 - prefix);
+        assert_eq!(
+            run_pending_migrations(pool).await.unwrap(),
+            registered_after(prefix)
+        );
         let ledger: (i64, String) =
             sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
                 .fetch_one(pool)
                 .await
                 .unwrap();
-        assert_eq!(ledger, (244, "managed_single_checkout".into()));
+        let latest = MIGRATIONS.last().expect("registered migrations");
+        assert_eq!(ledger, (i64::from(latest.version), latest.name.into()));
         let tail: Vec<(i64, String)> = sqlx::query_as("SELECT version, name FROM _migrations WHERE version BETWEEN 239 AND 241 ORDER BY version")
             .fetch_all(pool).await.unwrap();
         assert_eq!(
