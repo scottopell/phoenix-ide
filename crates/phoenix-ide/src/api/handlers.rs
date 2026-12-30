@@ -250,6 +250,10 @@ pub(crate) fn create_router_with_inventory(
             )),
         )
         .route(
+            "/api/product-conversations/creation/{request_id}/managed-association",
+            get(get_creation_managed_association),
+        )
+        .route(
             "/api/product-conversations/creation/{request_id}/cancel",
             post(cancel_product_conversation_creation),
         )
@@ -2624,6 +2628,28 @@ async fn retry_product_conversation_delivery(
     }
     state.runtime.kick_creation_worker();
     Ok(Json(serde_json::json!({ "accepted": true })))
+}
+
+async fn get_creation_managed_association(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let policy = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT p.git_policy FROM product_creation_jobs j \
+         LEFT JOIN product_creation_projects p ON p.request_id = j.request_id \
+         WHERE j.request_id = ?1",
+    )
+    .bind(&request_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))?
+    .ok_or_else(|| AppError::NotFound("product creation request not found".to_string()))?;
+    let destination = match policy.as_deref() {
+        None => "ordinary",
+        Some("managed") if crate::runtime::managed_projects_enabled() => "managed",
+        Some(_) => "unsupported_project",
+    };
+    Ok(Json(serde_json::json!({ "destination": destination })))
 }
 
 async fn get_product_conversation_creation(

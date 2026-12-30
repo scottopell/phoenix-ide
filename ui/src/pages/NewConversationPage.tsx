@@ -537,8 +537,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         <ManagedProjects key={conv.recoverySelectionVersion} onSelect={conv.selectManagedProject} />
         {conv.recoverySelectionRequired && (
           <div role="alert">
-            The original Project selection is not restored. Select a Project above, or explicitly continue as an ordinary conversation.
-            <button type="button" onClick={conv.chooseOrdinaryAfterRecovery}>Continue as ordinary conversation</button>
+            The original Project selection is not restored. Select a Project above before sending.
           </div>
         )}
         {/* Desktop: workbench card */}

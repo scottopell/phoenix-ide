@@ -2057,6 +2057,17 @@ export const api = {
     return resp.json();
   },
 
+  async creationRecoveryDestination(requestId: string): Promise<'ordinary' | 'managed' | 'unsupported_project'> {
+    const resp = await fetch(`/api/product-conversations/creation/${encodeURIComponent(requestId)}/managed-association`, { cache: 'no-store' });
+    if (!resp.ok) throw new Error('Unable to verify the original Project association');
+    const result: unknown = await resp.json();
+    if (!result || typeof result !== 'object' || !('destination' in result)
+      || (result.destination !== 'ordinary' && result.destination !== 'managed' && result.destination !== 'unsupported_project')) {
+      throw new Error('Invalid Project association response');
+    }
+    return result.destination;
+  },
+
   async listProductConversationCreations(cursor?: string | null): Promise<ProductConversationCreationRecoveryResponseType> {
     const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
     const resp = await fetch(`/api/product-conversations/creation${query}`);

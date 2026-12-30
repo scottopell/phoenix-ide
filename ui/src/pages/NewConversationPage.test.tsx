@@ -21,6 +21,7 @@ const { apiMock, creationStoreMock, creationStoreState } = vi.hoisted(() => ({
       ],
     }),
     getEnv: vi.fn().mockResolvedValue({ home_dir: '/home/user' }),
+    creationRecoveryDestination: vi.fn().mockResolvedValue('ordinary'),
     listRecentManagementRootSuggestions: vi.fn().mockResolvedValue({ suggestions: [] }),
     getProjects: vi.fn().mockResolvedValue([]),
     validateCwd: vi.fn().mockResolvedValue({ valid: true }),
@@ -102,6 +103,7 @@ describe('NewConversationPage', () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 404 }));
     vi.spyOn(console, 'error');
     localStorage.clear();
+    sessionStorage.clear();
     localStorage.setItem('phoenix-last-cwd', '/home/user/projects');
     localStorage.setItem('phoenix-last-model', 'claude-3-5-sonnet');
     Object.values(apiMock).forEach((fn) => {
@@ -747,9 +749,7 @@ describe('NewConversationPage', () => {
     renderPage();
     fireEvent.click((await screen.findAllByRole('button', { name: 'Start over' })).at(0)!);
     await waitFor(() => expect(screen.getAllByDisplayValue('redo this').length).toBeGreaterThan(0));
-    expect(screen.getByRole('alert')).toHaveTextContent('original Project selection is not restored');
-    expect(screen.getAllByRole('button', { name: 'Send' }).every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: 'Continue as ordinary conversation' }));
     expect(screen.queryByText(/original Project selection is not restored/)).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Send' }).some((button) => !(button as HTMLButtonElement).disabled)).toBe(true));
   });
 });

@@ -10427,6 +10427,20 @@ async fn managed_project_real_browser_first_response() {
     })
     .await
     .expect("first turn did not settle before cold reopen");
+    let Json(listed) = super::list_conversations(State(state.clone()))
+        .await
+        .unwrap();
+    let listed_member = listed
+        .conversations
+        .iter()
+        .find(|row| row["id"] == runtime_id)
+        .expect("managed Project member in conversation list");
+    assert_eq!(listed_member["chat_input_mode"], "managed_literal_text");
+    let Json(association) =
+        super::get_creation_managed_association(State(state.clone()), Path(request_id.to_owned()))
+            .await
+            .unwrap();
+    assert_eq!(association["destination"], "managed");
     assert!(
         db.workflow_repository()
             .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
