@@ -3976,7 +3976,7 @@ impl PrivateProjectToolExecutor {
 fn managed_definitions() -> Vec<phoenix_llm::ToolDefinition> {
     [
         ("managed_read", "Read a UTF-8 root-level file from managed checkout two.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false})),
-        ("managed_create", "Creation is unavailable: requests are refused without modifying files.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string"}},"required":["name","content"],"additionalProperties":false})),
+        ("managed_create", "Create a new UTF-8 root-level file in managed checkout two; existing paths are never overwritten.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string"}},"required":["name","content"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| phoenix_llm::ToolDefinition { name: name.into(), description: description.into(), input_schema, defer_loading: false }).collect()
 }
 
@@ -3985,6 +3985,14 @@ fn managed_definitions() -> Vec<phoenix_llm::ToolDefinition> {
 #[serde(deny_unknown_fields)]
 struct ManagedReadInput {
     name: String,
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedCreateInput {
+    name: String,
+    content: String,
 }
 
 #[cfg(unix)]
@@ -4016,6 +4024,57 @@ fn managed_read_discards_stale_or_reclaimed_attempt() {
 }
 
 #[cfg(unix)]
+fn managed_create_under_guard<T>(
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    cancel: &tokio_util::sync::CancellationToken,
+    create: impl FnOnce() -> T,
+) -> Option<T> {
+    let _guard = guard;
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some(create())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_create_cancellation_before_dispatch_skips_effect() {
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = lock.lock_owned().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let outcome: Option<()> =
+        managed_create_under_guard(guard, &cancel, || panic!("cancelled effect ran"));
+    assert!(outcome.is_none());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_create_retains_guard_when_waiter_is_dropped() {
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = Arc::clone(&lock).lock_owned().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stop = cancel.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        managed_create_under_guard(guard, &cancel, || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        done_tx.send(()).unwrap();
+    });
+    started_rx.await.unwrap();
+    stop.cancel();
+    drop(worker);
+    assert!(lock.try_lock().is_err());
+    release_tx.send(()).unwrap();
+    done_rx.await.unwrap();
+    assert!(lock.try_lock().is_ok());
+}
+
+#[cfg(unix)]
 impl PrivateProjectToolExecutor {
     async fn execute_managed(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
         let (name, input, schema) = call.into_bound_parts();
@@ -4035,9 +4094,6 @@ impl PrivateProjectToolExecutor {
         let manager = self.manager.upgrade()?;
         let _guard = manager.lock_message_acceptance(&self.conversation_id).await;
         let result: Result<ToolOutput, String> = async {
-            if name == "managed_create" {
-                return Err("creation refused: safe authorization across reclaim is unavailable; no file was created".into());
-            }
             let authority = manager.private_followup_dispatch.lock().await
                 .get(&self.conversation_id)
                 .and_then(|registration| registration.dispatched_authority.clone())
@@ -4054,6 +4110,62 @@ impl PrivateProjectToolExecutor {
                 .bind(&request).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
             if std::path::Path::new(&path) != expected { return Err("managed checkout mapping changed".into()); }
             match name.as_str() {
+                "managed_create" => {
+                    use sha2::{Digest, Sha256};
+                    let args: ManagedCreateInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+                    let tool_use_id = ctx.tool_use_id().ok_or("managed create requires a tool-use identity")?.to_owned();
+                    let cancel = ctx.cancel.clone();
+                    let conversation_id = self.conversation_id.clone();
+                    let repository = manager.db().workflow_repository();
+                    let token = uuid::Uuid::new_v4().to_string();
+                    let content_sha256 = format!("{:x}", Sha256::digest(args.content.as_bytes()));
+                    let worker = tokio::spawn(async move {
+                        if cancel.is_cancelled() {
+                            return Err("creation cancelled before admission; no file was created".to_owned());
+                        }
+                        let admitted = repository.admit_managed_file_effect(&phoenix_db::workflow::ManagedFileEffectAdmission {
+                            token: &token, request_id: &request, conversation_id: &conversation_id,
+                            turn_id: phoenix_workflow::TurnAuthorityId(turn.0), authority: &authority,
+                            tool_use_id: &tool_use_id, checkout_path: &path, checkout_identity: &identity,
+                            leaf_name: &args.name, content_sha256: &content_sha256,
+                            content_length: args.content.len() as u64,
+                        }).await.map_err(|error| format!("creation admission failed; inspect checkout {path} and file {} before retrying: {error}", args.name))?;
+                        if !admitted {
+                            let blocker = repository.managed_file_effect_blocker(
+                                &identity, &conversation_id, phoenix_workflow::TurnAuthorityId(turn.0), &tool_use_id, &args.name,
+                            ).await.map_err(|error| format!("creation not admitted; unable to inspect prior effect: {error}"))?;
+                            return Err(match blocker {
+                                Some((prior_token, prior_path, prior_name, prior_outcome)) => format!("creation not admitted: prior effect {prior_token} is {prior_outcome}; inspect checkout {prior_path} and file {prior_name} before retrying"),
+                                None => "creation not admitted: authority changed or a competing effect settled; retry only with a fresh request".into(),
+                            });
+                        }
+                        let inspect = format!("inspect checkout {path} and file {} before retrying (effect {token})", args.name);
+                        if cancel.is_cancelled() {
+                            if !repository.settle_managed_file_effect(&token, phoenix_db::workflow::ManagedFileEffectOutcome::Refused("cancelled before file dispatch")).await.map_err(|error| format!("creation settlement uncertain: {error}; {inspect}"))? {
+                                return Err(format!("creation settlement uncertain; {inspect}"));
+                            }
+                            return Err("creation cancelled before file dispatch; no file was created".into());
+                        }
+                        let write = tokio::task::spawn_blocking(move || {
+                            managed_create_under_guard(_guard, &cancel, || {
+                                crate::tools::managed_project_files::create(&expected, &identity, &args.name, args.content.as_bytes())
+                            })
+                        }).await;
+                        let (outcome, message) = match &write {
+                            Ok(Some(Ok(()))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Created, None),
+                            Ok(None) => (phoenix_db::workflow::ManagedFileEffectOutcome::Refused("cancelled before file dispatch"), Some("creation cancelled before file dispatch; no file was created".into())),
+                            Ok(Some(Err(crate::tools::managed_project_files::CreateError::Refused(error)))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Refused("filesystem refused creation"), Some(format!("creation refused: {error}; {inspect}"))),
+                            Ok(Some(Err(crate::tools::managed_project_files::CreateError::Partial(error)))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Uncertain("filesystem write or synchronization failed"), Some(format!("creation outcome uncertain: {error}; {inspect}"))),
+                            Err(error) => (phoenix_db::workflow::ManagedFileEffectOutcome::Uncertain("creation worker failed"), Some(format!("creation outcome uncertain: {error}; {inspect}"))),
+                        };
+                        if !repository.settle_managed_file_effect(&token, outcome).await.map_err(|error| format!("creation settlement uncertain: {error}; {inspect}"))? {
+                            return Err(format!("creation settlement uncertain; {inspect}"));
+                        }
+                        if let Some(message) = message { return Err(message); }
+                        Ok(ToolOutput::success("Created the new file in checkout two."))
+                    });
+                    worker.await.map_err(|error| format!("creation worker outcome uncertain; inspect the requested checkout and file before retrying: {error}"))?
+                }
                 "managed_read" => {
                     let args: ManagedReadInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
                     let bytes = crate::tools::managed_project_files::read(&expected, &identity, &args.name).map_err(|error| format!("read refused: {error}"))?;

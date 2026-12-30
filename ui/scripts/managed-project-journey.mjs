@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 
 const { PHOENIX_PROJECT_BASE_URL: baseURL, PHOENIX_PROJECT_PASSWORD: password,
@@ -90,7 +93,12 @@ try {
   await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).waitFor({ timeout: 120000 });
   assert.equal(await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).count(), 1);
   console.log(JSON.stringify({ phase: 'managed-first-response', requestId: body.request_id, productId: body.product_conversation_id }));
-  await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
+  const handoff = await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
+  const { managedFirst, managedSecond } = JSON.parse(handoff.toString());
+  const status = cwd => execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd, encoding: 'utf8' });
+  for (const root of [first, second, managedFirst, managedSecond]) assert.equal(status(root), '');
+  assert.equal(readFileSync(join(shared, 'sentinel'), 'utf8'), 'shared sentinel');
+  assert.deepEqual(readdirSync(shared), ['sentinel']);
   await page.reload();
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor({ timeout: 120000 });
   await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).waitFor({ timeout: 120000 });
@@ -107,6 +115,14 @@ try {
     }));
     throw error;
   }
+  assert.equal(readFileSync(join(managedSecond, 'created'), 'utf8'), 'new managed content');
+  for (const [root, original] of [[first, 'first sentinel'], [second, 'second sentinel'], [managedFirst, 'first sentinel'], [managedSecond, 'second sentinel']]) {
+    assert.equal(readFileSync(join(root, 'original'), 'utf8'), original);
+    assert.equal(status(root), root === managedSecond ? '?? created\n' : '');
+    if (root !== managedSecond) assert.equal(existsSync(join(root, 'created')), false);
+  }
+  assert.equal(readFileSync(join(shared, 'sentinel'), 'utf8'), 'shared sentinel');
+  assert.deepEqual(readdirSync(shared), ['sentinel']);
   console.log(JSON.stringify({ phase: 'managed-cold-followup', requestId: body.request_id }));
   await context.close();
 } finally {

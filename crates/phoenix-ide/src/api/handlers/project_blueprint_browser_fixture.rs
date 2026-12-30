@@ -9719,8 +9719,8 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             }
             2 => {
                 assert_eq!(results[1].0, "managed-create");
-                assert!(results[1].1);
-                assert!(results[1].2.contains("creation refused"));
+                assert!(!results[1].1, "{}", results[1].2);
+                assert!(results[1].2.contains("Created the new file"));
                 (
                     "managed_create",
                     "managed-no-clobber",
@@ -10265,6 +10265,7 @@ async fn managed_project_real_browser_first_response() {
         .create(root.join("Developer"))
         .unwrap();
     std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("sentinel"), "shared sentinel").unwrap();
     for (root, sentinel) in [(&first, "first sentinel"), (&second, "second sentinel")] {
         std::fs::create_dir(root).unwrap();
         assert!(phoenix_core::git::test_command(&[])
@@ -10395,6 +10396,18 @@ async fn managed_project_real_browser_first_response() {
         .await
         .unwrap();
     let plan = db.managed_project_plan(request_id).await.unwrap();
+    let first_exposure = plan
+        .roots()
+        .iter()
+        .find(|root| {
+            matches!(
+                root,
+                phoenix_db::ManagedProjectRoot::Checkout { ordinal: 0, .. }
+            )
+        })
+        .unwrap()
+        .exposure()
+        .clone();
     let second_exposure = plan
         .roots()
         .iter()
@@ -10532,11 +10545,15 @@ async fn managed_project_real_browser_first_response() {
         .unwrap();
     });
     eprintln!("managed journey: resume browser after cold restart");
+    let handoff = serde_json::json!({
+        "managedFirst": std::path::Path::new(&managed_root).join(&first_exposure),
+        "managedSecond": std::path::Path::new(&managed_root).join(&second_exposure),
+    });
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(b"ready\n")
+        .write_all(format!("{handoff}\n").as_bytes())
         .await
         .unwrap();
     let mut remaining = String::new();
@@ -10587,10 +10604,24 @@ async fn managed_project_real_browser_first_response() {
             .load(std::sync::atomic::Ordering::SeqCst)
             >= 5
     );
-    assert!(!std::path::Path::new(&managed_root)
-        .join(&second_exposure)
-        .join("created")
-        .exists());
+    assert_eq!(
+        std::fs::read_to_string(
+            std::path::Path::new(&managed_root)
+                .join(&second_exposure)
+                .join("created")
+        )
+        .unwrap(),
+        "new managed content"
+    );
+    let outcomes: Vec<(String, String)> = sqlx::query_as("SELECT leaf_name, outcome FROM managed_direct_turn_file_effects WHERE conversation_id=?1 ORDER BY rowid")
+        .bind(runtime_id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(
+        outcomes,
+        vec![
+            ("created".into(), "created".into()),
+            ("original".into(), "refused".into())
+        ]
+    );
     assert_eq!(
         std::fs::read_to_string(first.join("original")).unwrap(),
         "first sentinel"
@@ -10611,6 +10642,22 @@ async fn managed_project_real_browser_first_response() {
     assert!(!first.join("created").exists());
     assert!(!second.join("created").exists());
     assert!(!shared.join("created").exists());
+    for (checkout, expected) in [
+        (first.clone(), ""),
+        (second.clone(), ""),
+        (
+            std::path::Path::new(&managed_root).join(&second_exposure),
+            "?? created\n",
+        ),
+    ] {
+        let status = phoenix_core::git::test_command(&[])
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .current_dir(checkout)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert_eq!(String::from_utf8(status.stdout).unwrap(), expected);
+    }
     eprintln!("managed journey: verified, stopping servers");
     server.abort();
 }
