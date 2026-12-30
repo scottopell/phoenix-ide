@@ -4,6 +4,7 @@ import type { CreateProductConversationRequest, CreateProductConversationRespons
 import { ApiResponseError } from '../api';
 import { useCreateConversation } from './useCreateConversation';
 import { clearNewConversationDraft, readManagedRecoveryDraft } from '../newConversationDraft';
+import { generateUUID } from '../utils/uuid';
 
 const { apiMock, generateUUIDMock, creationStoreMock, creationStoreState } = vi.hoisted(() => ({
   apiMock: {
@@ -107,6 +108,7 @@ describe('exact-request creation observation', () => {
     localStorage.setItem('phoenix-last-cwd', '/repo');
     localStorage.setItem('phoenix-last-model', 'model-1');
     apiMock.createProductConversation.mockReset().mockResolvedValue({ request_id: 'request-1', product_conversation_id: 'product-1' });
+    vi.mocked(generateUUID).mockReset().mockReturnValue('request-1');
     apiMock.getProductConversationCreation.mockReset();
     apiMock.creationRecoveryDestination.mockReset().mockResolvedValue('ordinary');
     generateUUIDMock.mockReset().mockReturnValue('request-1');
@@ -460,8 +462,7 @@ describe('exact-request creation observation', () => {
       cwd: '/repo', objective: 'Create with image', model: 'model-1', effort: null,
       images: [image], llm_language: null,
     }));
-    await act(async () => {});
-    act(() => hook.result.current.chooseOrdinaryAfterRecovery());
+    await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
     await act(async () => { await hook.result.current.handleSend(); });
     expect(creationStoreMock.storeProductCreationRequest).toHaveBeenCalledWith(expect.objectContaining({
       kind: 'uncertain', request: expect.objectContaining({ images: [image] }),
@@ -695,6 +696,37 @@ describe('exact-request creation observation', () => {
     act(() => reloaded.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' }));
     await act(async () => { await reloaded.result.current.handleSend(); });
     expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout' }), 'selected-project');
+  });
+
+  it.each(['failed', 'cancelled'] as const)('permits another managed Start over after retry %s and reload', async (kind) => {
+    vi.mocked(generateUUID).mockReturnValue('request-2');
+    seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    apiMock.creationRecoveryDestination.mockResolvedValue('managed');
+    apiMock.getProductConversationCreation.mockResolvedValue(failed);
+    apiMock.createProductConversation.mockResolvedValue({ ...accepted, request_id: 'request-2' });
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => hook.result.current.startOverFromCreation('request-1', {
+      cwd: '/original-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
+    }));
+    await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    act(() => hook.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' }));
+    apiMock.getProductConversationCreation.mockResolvedValue({ ...(kind === 'failed' ? failed : cancelled), request_id: 'request-2' });
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(readManagedRecoveryDraft()).toBeNull();
+    expect(storedCreation()).toEqual(expect.objectContaining({ requestId: 'request-2' }));
+    hook.unmount();
+    const reloaded = mountCreation();
+    await prepareCreation(reloaded);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => reloaded.result.current.startOverFromCreation('request-2', {
+      cwd: '/selected-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
+    }));
+    await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    expect(readManagedRecoveryDraft()?.requestId).toBe('request-2');
+    expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
+    expect(reloaded.result.current.error ?? '').not.toContain('Another Project recovery draft');
   });
 
   it.each(['unsupported_project', 'error'] as const)('retains original recovery when destination is %s', async (destination) => {

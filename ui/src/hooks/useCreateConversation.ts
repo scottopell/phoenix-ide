@@ -93,7 +93,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [recoverySelectionRequired, setRecoverySelectionRequired] = useState(() => readManagedRecoveryDraft() !== null);
   const [recoverySelectionVersion, setRecoverySelectionVersion] = useState(0);
   const selectedRecoveryId = useRef<string | null>(null);
-  const submittedRecovery = useRef<{ requestId: string; text: string } | null>(null);
   useEffect(() => {
     const onStorage = () => {
       const marker = readManagedRecoveryDraft();
@@ -132,6 +131,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [showAllModels, setShowAllModels] = useState(false);
   const [draft, writeDraft] = useState(readNewConversationDraft);
   const draftRevision = useRef(0);
+  const suppressEmptyDraftWrite = useRef(false);
   const setDraft = useCallback((next: string) => {
     draftRevision.current += 1;
     writeDraft(next);
@@ -236,7 +236,14 @@ export function useCreateConversation(navigate: (path: string) => void) {
     const model = findModel(models, selectedModel);
     if (!model?.access_plans?.some((route) => route.plan === selectedAccessPlan)) setSelectedAccessPlan(null);
   }, [models, selectedModel, selectedAccessPlan]);
-  useEffect(() => { writeNewConversationDraft(draft); }, [draft]);
+  useEffect(() => {
+    if (suppressEmptyDraftWrite.current && draft === '') {
+      suppressEmptyDraftWrite.current = false;
+      return;
+    }
+    suppressEmptyDraftWrite.current = false;
+    writeNewConversationDraft(draft);
+  }, [draft]);
 
   const releaseCreation = useCallback(async (message: string | null, rotate = true): Promise<boolean> => {
     const active = activeRequestRef.current;
@@ -327,9 +334,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
           activeRequestRef.current = null;
           setObservedRequest(null);
           setCreating(false);
-          const recovery = submittedRecovery.current;
-          if (recovery) clearManagedRecoveryDraft(recovery.requestId, recovery.text);
-          submittedRecovery.current = null;
           if (!readManagedRecoveryDraft()) setDraft('');
           setImages([]);
           setFiles([]);
@@ -463,7 +467,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
         return;
       }
       const managedProjectId = managedProject?.id;
-      submittedRecovery.current = recovery ? { requestId: recovery.requestId, text: recovery.text } : null;
       const immutableIntent = JSON.stringify([managedProjectId, immutableCreationIntent({
         cwd,
         objective: trimmed,
@@ -499,6 +502,14 @@ export function useCreateConversation(navigate: (path: string) => void) {
       }
       activateProductCreationRequest(activeRequestId);
       activeRequestRef.current = uncertain;
+      if (recovery) {
+        // The exact managed request is now durable; its objective must not become a standalone draft.
+        suppressEmptyDraftWrite.current = true;
+        setDraft('');
+        clearManagedRecoveryDraft(recovery.requestId, recovery.text);
+        selectedRecoveryId.current = null;
+        setRecoverySelectionRequired(false);
+      }
       await submitCreationRequest(uncertain, true);
     } catch (err) {
       if (!mountedRef.current) return;
