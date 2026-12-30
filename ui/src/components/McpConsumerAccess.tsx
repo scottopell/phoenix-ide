@@ -23,7 +23,7 @@ export function McpConsumerAccess() {
   return (
     <details>
       <summary>Check local tool access</summary>
-      <p>This checks one ordinary or named Coordinator tool without contacting its provider.</p>
+      <p id="mcp-local-tool-access">This checks one ordinary or named Coordinator tool without contacting its provider.</p>
       <p><strong>Broker clients:</strong> use the client’s local check for its exact source and tool. A pass verifies local approval for that source, not provider access. An expired or refused result means the client must withhold cached data, even if the connection says Connected.</p>
       <form onSubmit={inspect} onChange={() => setCheck({ kind: 'idle' })}>
         <fieldset disabled={check.kind === 'checking'}>

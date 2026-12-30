@@ -11,6 +11,17 @@ const slot = { name: 'Demo reports', transport: 'http', auth: 'oauth', enabled: 
 const oauth = (redirectUri) => ({ ...slot, state: 'unauthorized', pending_oauth_url: `${provider}/authorize?${new URLSearchParams({ redirect_uri: redirectUri })}` });
 const external = oauth('https://phoenix.example.invalid/api/mcp/oauth/callback');
 const loopback = oauth('http://localhost:9876/callback');
+const replacementPath = `/api/mcp/servers/${encodeURIComponent(slot.name)}/reauthorize`;
+const attemptId = '00000000-0000-4000-8000-000000000001';
+const otherAttemptId = '00000000-0000-4000-8000-000000000002';
+const predecessor = '00000000-0000-4000-8000-000000000003';
+const replaceable = {
+  ...slot, enabled: true, state: 'ready', tool_count: 1, tools: ['report'],
+  can_reauthorize: true, replacement_predecessor: predecessor, ready_reauthorization_status: 'no_pending_attempt',
+};
+const pendingReplacement = id => ({
+  ...replaceable, can_reauthorize: false, ready_reauthorization_status: 'pending', ready_reauthorization_attempt_id: id,
+});
 const checks = [];
 await mkdir(out, { recursive: true });
 await writeFile(`${out}/source.txt`, execFileSync('git', ['rev-parse', 'HEAD']));
@@ -44,6 +55,7 @@ try {
         let statusReads = 0;
         let reloads = 0;
         let denied = true;
+        let replacementOutcome = null;
         const unexpectedApiMutations = [];
         await context.route('**/*', async route => {
           const url = new URL(route.request().url());
@@ -63,6 +75,15 @@ try {
           if (pathname === '/api/mcp/status' && method === 'GET') {
             statusReads++;
             return status === null ? route.fulfill({ status: 503 }) : route.fulfill({ json: status });
+          }
+          if (pathname === replacementPath && method === 'POST' && replacementOutcome !== null) {
+            assert.deepEqual(route.request().postDataJSON(), { replace_predecessor: predecessor });
+            status = [pendingReplacement(attemptId)];
+            return route.fulfill({ json: { authorization_url: external.pending_oauth_url, attempt_id: attemptId } });
+          }
+          if (pathname === `${replacementPath}/result` && method === 'GET' && replacementOutcome !== null) {
+            const result = url.searchParams.get('attempt_id') === attemptId ? replacementOutcome : 'unverified';
+            return route.fulfill({ headers: { 'cache-control': 'no-store' }, json: { status: result } });
           }
           if (pathname === '/api/mcp/reload' && method === 'POST') {
             reloads++;
@@ -149,6 +170,74 @@ try {
           await page.getByText('Server disabled').waitFor();
           await page.screenshot({ path: `${out}/desktop-connected.png` });
 
+          const replacementRow = page.locator('.mcp-server-item').filter({
+            has: page.getByRole('button', { name: /Demo reports.*Server enabled/ }),
+          });
+          const saved = replacementRow.getByText(/Sign-in complete\. Phoenix saved the new login\./);
+          const review = replacementRow.getByText(/Review any separate tool approvals/);
+          const captureReplacement = async name => {
+            assert.doesNotMatch(await replacementRow.innerText(), /00000000-0000-4000-8000-|synthetic-provider-secret/);
+            await replacementRow.screenshot({ path: `${out}/desktop-replacement-${name}.png` });
+          };
+          for (const [name, outcome, next] of [
+            ['saved', 'saved', replaceable],
+            ['mismatched', 'saved', pendingReplacement(otherAttemptId)],
+            ['unverified', 'unverified', replaceable],
+          ]) {
+            replacementOutcome = 'unverified';
+            status = [replaceable];
+            await page.reload();
+            await replacementRow.getByRole('button', { name: 'Sign in again to Demo reports' }).click();
+            await replacementRow.getByRole('button', { name: 'Prepare replacement link' }).click();
+            const continueLink = replacementRow.getByRole('link', { name: /^Continue to .* for Demo reports/ });
+            const [providerTab] = await Promise.all([context.waitForEvent('page'), continueLink.click()]);
+            try {
+              await providerTab.getByRole('heading', { name: 'Synthetic provider' }).waitFor();
+              const reopen = replacementRow.getByRole('link', { name: /^Reopen .* for Demo reports/ });
+              await reopen.waitFor();
+              assert.equal(await saved.count(), 0);
+              assert.equal(await review.count(), 0);
+              if (name === 'saved') await captureReplacement('pending');
+
+              status = [next];
+              replacementOutcome = outcome;
+              const [result] = await Promise.all([
+                page.waitForResponse(response => {
+                  const url = new URL(response.url());
+                  return url.origin === base && url.pathname === `${replacementPath}/result`
+                    && response.request().method() === 'GET' && url.searchParams.get('attempt_id') === attemptId;
+                }),
+                (async () => {
+                  // Chromium headless may treat both tabs as focused.
+                  await page.evaluate(() => window.addEventListener('focus', () => { window.__mcpFixtureReturned = true; }, { once: true }));
+                  await page.bringToFront();
+                  await page.evaluate(() => {
+                    if (!window.__mcpFixtureReturned) window.dispatchEvent(new Event('focus'));
+                  });
+                })(),
+              ]);
+              assert.deepEqual(await result.json(), { status: outcome });
+              await reopen.waitFor({ state: 'hidden' });
+              if (name === 'saved') {
+                await saved.waitFor();
+                await review.waitFor();
+              } else {
+                await replacementRow.getByRole('status').filter({ hasText: /sign.in/i }).waitFor();
+                assert.equal(await saved.count(), 0);
+                assert.equal(await review.count(), 0);
+              }
+              assert.equal(await continueLink.count(), 0);
+              await captureReplacement(name);
+              if (name === 'saved') {
+                await replacementRow.getByRole('link', { name: 'Check local tool access' }).click();
+                await page.getByLabel('Tool name').waitFor();
+              }
+            } finally {
+              await providerTab.close();
+            }
+          }
+          replacementOutcome = null;
+
           status = null;
           await refreshStatus();
           await page.getByText(/Could not refresh MCP status/).waitFor();
@@ -161,7 +250,7 @@ try {
         assert.equal(reloads, label === 'desktop' ? 1 : 0);
         assert.deepEqual(unexpectedApiMutations, []);
         checks.push(label === 'desktop'
-          ? 'desktop: owner login gate, Settings navigation, direct reload, isolated synthetic provider, denial without echoed secret, reload/retry, accepted callback, manual refresh to connecting, poll to ready, stale and empty status, exit'
+          ? 'desktop: owner login gate, Settings navigation, direct reload, isolated synthetic provider, denial without echoed secret, reload/retry, accepted callback, manual refresh to connecting, poll to ready, pending/exact saved/mismatched/unverified replacement on return, stale and empty status, exit'
           : 'mobile: owner login gate, Settings navigation, direct reload, loopback host guidance, no horizontal overflow, exit');
       } finally {
         await context.close();

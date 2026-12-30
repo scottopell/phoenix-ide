@@ -4,6 +4,8 @@
 // lineage behavior plus a separate Gmail Desktop replacement against loopback.
 import assert from 'node:assert/strict';
 import { readFileSync, readlinkSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { chromium } from 'playwright';
 
 const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
@@ -346,6 +348,7 @@ async function qualifyPublicClient(browser, baseURL, password) {
   const page = await context.newPage();
   page.setDefaultTimeout(10000);
   phase = 'MCP connections';
+  await page.clock.install();
   await page.goto('/settings/mcp');
   await page.getByRole('heading', { name: 'MCP connections' }).waitFor();
   await page.getByText(/browser on the computer running Phoenix/).waitFor();
@@ -453,7 +456,7 @@ async function qualifyPublicClient(browser, baseURL, password) {
     }
   }
 
-  async function callback(title, diagnostic, link = signIn, reSignIn = false) {
+  async function callback(title, diagnostic, link = signIn, reSignIn = false, { keepOpen = false } = {}) {
     const hops = [];
     const onResponse = response => {
       const url = new URL(response.url());
@@ -563,8 +566,8 @@ async function qualifyPublicClient(browser, baseURL, password) {
       assert.equal(await receiptLink.count(), 0);
       assert.ok(!(await tab.locator('body').innerText()).includes('Saved OAuth grant ID'));
     }
-    await tab.close();
-    return { selector, receiptPath, grantId };
+    if (!keepOpen) await tab.close();
+    return { selector, receiptPath, grantId, ...(keepOpen ? { tab } : {}) };
   }
 
   phase = 'wrong state';
@@ -689,6 +692,25 @@ async function qualifyPublicClient(browser, baseURL, password) {
 
   phase = 'ready replacement requires the exact predecessor';
   const startPath = '/api/mcp/servers/public-catalog/reauthorize';
+  const resultPath = `${startPath}/result`;
+  const replacementRow = page.locator('.mcp-server-item').filter({
+    has: page.getByRole('button', { name: /public-catalog.*Server enabled/ }),
+  });
+  const savedCopy = /Sign-in complete\. Phoenix saved the new login\./;
+  const savedNotice = replacementRow.getByText(savedCopy);
+  const approvalsCopy = /Review any separate tool approvals/;
+  const approvalsNotice = replacementRow.getByText(approvalsCopy);
+  const captureReplacementRow = async filename => {
+    const text = await replacementRow.innerText();
+    assertNoPrivateText(text);
+    assert.doesNotMatch(text, new RegExp(UUID_PATTERN, 'i'));
+    assert.doesNotMatch(text, /(?:[?&](?:access_token|code|state)=|\/api\/mcp\/oauth\/receipt\/)/);
+    const output = process.env.PHOENIX_MCP_FIXTURE_ARTIFACT_DIR;
+    if (output) {
+      await mkdir(output, { recursive: true });
+      await replacementRow.screenshot({ path: join(output, filename), animations: 'disabled' });
+    }
+  };
   assert.equal((await context.request.post(startPath, { headers })).status(), 409);
   assert.equal((await context.request.post(startPath, {
     headers, data: { replace_predecessor: firstReceipt.grantId },
@@ -739,6 +761,8 @@ async function qualifyPublicClient(browser, baseURL, password) {
   const replacementLink = page.getByRole('link', { name: /^Continue to .* for public-catalog/ });
   await replacementLink.waitFor();
   assert.equal(await replacementLink.getAttribute('href'), prepared.authorization_url);
+  assert.equal(await savedNotice.count(), 0);
+  assert.equal(await approvalsNotice.count(), 0);
 
   phase = 'store outage hides the ready replacement link in the original tab';
   const setTokenReadUnavailable = async unavailable => {
@@ -765,6 +789,9 @@ async function qualifyPublicClient(browser, baseURL, password) {
   assert.equal(await page.locator('a[href*="/authorize?"]').count(), 0);
   assert.equal(await replacementLink.count(), 0);
   assert.equal(await openConfirmation.count(), 0);
+  assert.equal(await savedNotice.count(), 0);
+  assert.equal(await approvalsNotice.count(), 0);
+  await captureReplacementRow('rust-replacement-stale.png');
   const refused = await context.request.post(startPath, { headers, data: confirmationBody });
   assert.equal(refused.status(), 409);
   assert.ok(!(await refused.text()).includes(prepared.authorization_url));
@@ -779,17 +806,62 @@ async function qualifyPublicClient(browser, baseURL, password) {
   assert.equal(recovered.ready_reauthorization_attempt_id, prepared.attempt_id);
 
   phase = 'explicit ready replacement yields a new exact receipt, not approval';
-  const replacement = await callback('Authorization complete', undefined, replacementLink, true);
+  // Pause periodic polling so it cannot stand in for the return-to-tab event.
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 500));
+  const replacement = await callback('Authorization complete', undefined, replacementLink, true, { keepOpen: true });
   assert.ok(replacement);
   assert.notEqual(replacement.grantId, secondReceipt.grantId);
   assert.deepEqual(await inspectGrant(), { status: 'review_required', grant_id: replacement.grantId });
   assert.equal(await invoke(), 200);
-  await refreshReplacementStatus.click();
-  await page.getByText('Sign-in is no longer pending. Check the provider tab for the result.').waitFor();
+
+  phase = 'return to the original tab checks the exact replacement without Refresh';
+  assert.equal(await savedNotice.count(), 0);
+  assert.equal(await approvalsNotice.count(), 0);
+  await page.evaluate(() => {
+    window.addEventListener('focus', () => { window.__mcpFixtureReturned = true; }, { once: true });
+  });
+  const [result] = await Promise.all([
+    page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return fixturePath(url, resultPath) && response.request().method() === 'GET'
+        && url.searchParams.get('attempt_id') === prepared.attempt_id;
+    }),
+    (async () => {
+      await page.bringToFront();
+      // Headless Chromium may consider both tabs focused. Exercise the same event path if needed.
+      await page.evaluate(() => {
+        if (!window.__mcpFixtureReturned) window.dispatchEvent(new Event('focus'));
+      });
+    })(),
+  ]);
+  assert.deepEqual([...new URL(result.url()).searchParams.keys()], ['attempt_id']);
+  assert.equal(result.status(), 200);
+  assert.equal(result.headers()['cache-control'], 'no-store');
+  assert.deepEqual(await result.json(), { status: 'saved' });
+  await savedNotice.waitFor();
+  await approvalsNotice.waitFor();
+  await captureReplacementRow('rust-replacement-saved.png');
+  await replacement.tab.close();
   const ended = await loadStatus();
   assert.equal(ended.ready_reauthorization_status, 'no_pending_attempt');
   assert.equal(ended.ready_reauthorization_attempt_id, undefined);
-  assert.equal(await page.locator('a[href*="/authorize?"]').count(), 0);
+  assert.equal(await replacementRow.locator('a[href*="/authorize?"]').count(), 0);
+
+  phase = 'a different attempt and a fresh tab cannot claim that this login was saved';
+  const otherResult = await context.request.get(resultPath, {
+    headers, params: { attempt_id: '00000000-0000-4000-8000-000000000000' },
+  });
+  assert.equal(otherResult.status(), 200);
+  assert.deepEqual(await otherResult.json(), { status: 'unverified' });
+  const otherTab = await context.newPage();
+  try {
+    await otherTab.goto('/settings/mcp');
+    await otherTab.getByRole('button', { name: 'Sign in again to public-catalog' }).waitFor();
+    assert.equal(await otherTab.getByText(savedCopy).count(), 0);
+    assert.equal(await otherTab.getByText(approvalsCopy).count(), 0);
+  } finally {
+    await otherTab.close();
+  }
 }
 
 let browser;

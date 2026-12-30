@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useId } from 'react';
 import { api } from '../api';
-import type { McpServerStatus, RemovableGmailDesktopGrant } from '../api';
+import type { McpReauthorizationResult, McpServerStatus, RemovableGmailDesktopGrant } from '../api';
 import { GroundingSection, GroundingState } from './GroundingPanel';
 import { summarizeMcpStatus } from './groundingSummaries';
 import './McpStatusPanel.css';
@@ -76,13 +76,15 @@ interface McpStatusPanelProps {
 const REAUTHORIZATION_WINDOW_MS = 25 * 60 * 1000;
 
 type Reauthorization =
-  | { kind: 'idle' | 'starting' | 'ended' }
+  | { kind: 'idle' | 'ended' }
+  | { kind: 'starting' }
   | { kind: 'confirming'; predecessor: string | undefined; addsGmailPermissions: boolean }
   | { kind: 'failed'; message: string }
+  | { kind: 'result'; attemptId: string; receivedAt: number; result: McpReauthorizationResult | undefined }
   | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number; opened: boolean };
 
 type SignInStatus =
-  | { kind: 'current'; canStart: boolean; loginExpired: boolean; predecessor: string | undefined; addsGmailPermissions: boolean; attemptId: string | undefined; requestedAt: number }
+  | { kind: 'current'; serving: boolean; canStart: boolean; loginExpired: boolean; predecessor: string | undefined; addsGmailPermissions: boolean; attemptId: string | undefined; requestedAt: number }
   | { kind: 'checking' | 'stale'; needsCheck: boolean };
 
 function McpReauthorization({ name, status, refreshStatus, showError }: {
@@ -121,13 +123,53 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     if (active === document.body || active === next?.parentElement) next?.focus();
   });
 
-  const receipt = state.kind === 'link' ? state.attemptId : undefined;
+  const linkAttempt = state.kind === 'link' ? state.attemptId : undefined;
+  const tracking = state.kind === 'link' || state.kind === 'result';
+  const resultAttempt = state.kind === 'result' ? state.attemptId : undefined;
+  const resultLookupAt = state.kind === 'result' && current && current.requestedAt >= state.receivedAt
+    && current.attemptId !== state.attemptId && (state.result === undefined || state.result === 'unverified')
+    ? current.requestedAt : undefined;
+  const differentAttempt = state.kind === 'result' && current?.attemptId !== undefined
+    && current.requestedAt >= state.receivedAt && current.attemptId !== state.attemptId;
 
   useEffect(() => {
-    if (receipt === undefined) return;
-    const timer = setTimeout(() => setState({ kind: 'ended' }), REAUTHORIZATION_WINDOW_MS);
+    if (linkAttempt === undefined) return;
+    const timer = setTimeout(() => {
+      setState(previous => previous.kind === 'link' && previous.attemptId === linkAttempt
+        ? { kind: 'result', attemptId: linkAttempt, receivedAt: previous.receivedAt, result: undefined }
+        : previous);
+      refreshStatus();
+    }, REAUTHORIZATION_WINDOW_MS);
     return () => clearTimeout(timer);
-  }, [receipt]);
+  }, [linkAttempt, refreshStatus]);
+
+  useEffect(() => {
+    if (!tracking) return;
+    const returned = () => {
+      // Refresh only this page's attempt. A new tab has neither the link nor its selector.
+      setState(previous => previous.kind === 'result' ? { ...previous, result: undefined } : previous);
+      refreshStatus();
+    };
+    const visible = () => { if (!document.hidden) returned(); };
+    window.addEventListener('focus', returned);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      window.removeEventListener('focus', returned);
+      document.removeEventListener('visibilitychange', visible);
+    };
+  }, [refreshStatus, tracking]);
+
+  useEffect(() => {
+    if (resultAttempt === undefined || resultLookupAt === undefined) return;
+    let superseded = false;
+    const record = (result: McpReauthorizationResult) => {
+      if (superseded) return;
+      setState(previous => previous.kind === 'result' && previous.attemptId === resultAttempt
+        ? { ...previous, result: differentAttempt ? 'superseded' : result } : previous);
+    };
+    void api.getMcpReauthorizationResult(name, resultAttempt).then(record, () => record('unverified'));
+    return () => { superseded = true; };
+  }, [differentAttempt, name, resultAttempt, resultLookupAt]);
 
   if (current) {
     const pending = current.attemptId !== undefined;
@@ -136,14 +178,14 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       if (!pending && (state.kind === 'idle' || state.kind === 'failed')) setState({ kind: 'ended' });
     }
   }
-  if (asking && current && !confirmationMatches) {
+  if ((asking && current && !confirmationMatches) || (state.kind === 'starting' && current && !current.serving)) {
     setState({ kind: 'idle' });
   }
 
   // Only reads started after the POST response can confirm or rule out its attempt.
   if (state.kind === 'link' && status.kind === 'current' && status.attemptId !== state.attemptId
       && status.requestedAt >= state.receivedAt) {
-    setState({ kind: 'ended' });
+    setState({ kind: 'result', attemptId: state.attemptId, receivedAt: state.receivedAt, result: undefined });
   }
 
   async function start(event: React.MouseEvent<HTMLButtonElement>) {
@@ -151,7 +193,9 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     const predecessor = state.predecessor;
 
     focusStep.current = document.activeElement === event.currentTarget;
-    setState({ kind: 'starting' });
+    const starting = { kind: 'starting' } as const;
+    setState(starting);
+    const finish = (outcome: Reauthorization) => setState(previous => previous === starting ? outcome : previous);
     try {
       const result = predecessor === undefined
         ? await api.reauthorizeMcpServer(name)
@@ -159,20 +203,20 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       if ('error' in result) {
         if (result.error === 'no_supported_legacy_request') {
           const message = 'This connector did not provide a supported sign-in request within your saved permissions. No new login was saved. Ask the connector administrator to confirm which permissions this connection can request.';
-          setState({ kind: 'failed', message });
+          finish({ kind: 'failed', message });
           showError(`Couldn’t prepare sign-in for ${name}: no supported permissions request.`, 8000);
           return;
         }
-        setState({ kind: 'failed', message: 'The provider’s sign-in link already specifies access scopes. Phoenix didn’t replace your login.' });
+        finish({ kind: 'failed', message: 'The provider’s sign-in link already specifies access scopes. Phoenix didn’t replace your login.' });
         showError(`Couldn’t start sign-in for ${name}: the provider’s link already specifies access scopes.`, 8000);
         return;
       }
       const link = oauthLink(result.authorization_url);
       if (!link || typeof result.attempt_id !== 'string' || !result.attempt_id) throw new Error('Invalid MCP sign-in link');
-      setState({ kind: 'link', link, attemptId: result.attempt_id, receivedAt: performance.now(), opened: false });
+      finish({ kind: 'link', link, attemptId: result.attempt_id, receivedAt: performance.now(), opened: false });
       refreshStatus();
     } catch {
-      setState({ kind: 'failed', message: 'Check whether a sign-in is already pending.' });
+      finish({ kind: 'failed', message: 'Check whether a sign-in is already pending.' });
       showError(`Couldn’t get a sign-in link for ${name}.`, 5000);
       refreshStatus();
     }
@@ -229,6 +273,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   const confirmed = state.kind === 'link' && current !== undefined && !confirming && current.attemptId === state.attemptId;
   let message: string | undefined;
   let action: 'start' | 'check' | 'continue' | undefined;
+  let approvals: 'separate' | 'management' | undefined;
   if (state.kind === 'starting') {
     message = 'Preparing the sign-in link…';
   } else if (confirmed) {
@@ -241,6 +286,42 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     } else {
       message = 'Checking the sign-in link…';
     }
+  } else if (state.kind === 'result') {
+    if (differentAttempt || state.result === 'superseded') {
+      message = 'This sign-in was superseded. If a newer sign-in is pending, finish it in its original tab.';
+    } else if (status.kind !== 'current') {
+      message = status.kind === 'checking' ? 'Checking the sign-in result…' : 'Couldn’t verify this sign-in. Check status again.';
+    } else if (current?.attemptId === state.attemptId) {
+      message = 'Sign-in is still pending, but this tab no longer has a usable link.';
+    } else {
+      switch (state.result) {
+        case 'saved':
+          message = 'Sign-in complete. Phoenix saved the new login.';
+          approvals = 'separate';
+          break;
+        case 'saved_reconnecting':
+          message = 'Sign-in complete. Phoenix saved the new login, but the connection is not ready yet.';
+          approvals = 'separate';
+          break;
+        case 'saved_management':
+          message = 'Gmail sign-in complete. Phoenix saved the new login, but it has not enabled its tools.';
+          approvals = 'management';
+          break;
+        case 'failed':
+          message = 'Sign-in failed. Phoenix did not save a new login.';
+          break;
+        case 'canceled':
+          message = 'Sign-in was canceled or expired. Phoenix did not save a new login.';
+          break;
+        case 'unverified':
+          message = 'Phoenix couldn’t verify this sign-in result. Check the provider tab for details.';
+          break;
+        default:
+          message = 'Checking the sign-in result…';
+      }
+    }
+    if (canStart && state.result !== undefined && (!approvals || current?.loginExpired)) action = 'start';
+    else if (!approvals && (status.kind === 'stale' || current?.attemptId !== undefined || state.result === 'unverified')) action = 'check';
   } else if (current?.attemptId !== undefined) {
     message = 'Sign-in is pending. This tab doesn’t have the sign-in link. Finish in the original tab, or wait for this request to expire (about 25 minutes).';
     action = 'check';
@@ -255,7 +336,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       message = status.kind === 'checking' ? 'Checking sign-in status…' : 'Couldn’t check this sign-in. Check status again.';
       action = status.kind === 'stale' ? 'check' : undefined;
     } else {
-      message = canStart && current.predecessor === undefined ? 'Sign-in ended without replacing the current login.' : 'Sign-in is no longer pending. Check the provider tab for the result.';
+      message = 'Phoenix couldn’t verify that sign-in in this tab. Check the provider tab for details.';
       action = canStart ? 'start' : undefined;
     }
   } else if (canStart) {
@@ -266,7 +347,14 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   if (!message && !action) return null;
   return (
     <div className={`mcp-reauthorize${message ? ' mcp-reauthorize-notice' : ''}`}>
-      {message && <div role="status" className="mcp-reauthorize-message" ref={stepMessage} tabIndex={-1}>{message}</div>}
+      {message && <div role="status" className="mcp-reauthorize-message" ref={stepMessage} tabIndex={-1}>
+        {approvals && <span className="mcp-reauthorize-saved" aria-hidden="true">✓ </span>}{message}
+      </div>}
+      {approvals && <p className="mcp-reauthorize-details">
+        {approvals === 'management' ? 'Review and update the trusted Gmail tool selection before using these tools. '
+          : 'Review any separate tool approvals you still need; approvals for the old login do not transfer. '}
+        <a href="#mcp-local-tool-access">Check local tool access</a>
+      </p>}
       {action === 'continue' && state.kind === 'link' && (
         <>
           <a href={state.link.href} target="_blank" rel="noopener noreferrer" className={state.opened ? 'btn-secondary' : 'btn-primary'}
@@ -277,9 +365,10 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
           {state.link.loopback && <OAuthLoopbackWarning />}
         </>
       )}
-      {(action === 'check' || (confirmed && state.opened)) && <button type="button" className="btn-secondary" onClick={event => {
+      {(action === 'check' || (confirmed && state.opened) || (action === 'start' && state.kind === 'result' && state.result === 'unverified')) && <button type="button" className="btn-secondary" onClick={event => {
         if (document.activeElement === event.currentTarget) stepMessage.current?.focus();
         if (state.kind === 'failed' && canStart) setState({ kind: 'ended' });
+        if (state.kind === 'result') setState({ ...state, result: undefined });
         refreshStatus();
       }}>Check sign-in status</button>}
       {action === 'start' && current && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => { setState({
@@ -542,14 +631,15 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                   </span>
                 </span>
               </button>
-              {management && !readOnly && server.enabled && server.state === 'ready' && (
+              {management && !readOnly && (
                 <McpReauthorization name={server.name} refreshStatus={checkReauthorization} showError={showError}
                   status={!reloading && status.kind === 'current'
                     ? server.ready_reauthorization_status === 'unavailable'
                       ? { kind: 'stale', needsCheck: true }
                       : {
                         kind: 'current',
-                        canStart: server.can_reauthorize === true,
+                        serving: server.enabled && server.state === 'ready',
+                        canStart: server.enabled && server.state === 'ready' && server.can_reauthorize === true,
                         loginExpired: server.reauthorization_login_expired === true,
                         predecessor: server.replacement_predecessor,
                         addsGmailPermissions: server.reauthorization_adds_gmail_permissions === true,

@@ -12,12 +12,14 @@ vi.mock('../api', async (importOriginal) => {
     api: {
       ...actual.api,
       getMcpStatus: vi.fn(),
+      getMcpReauthorizationResult: vi.fn(),
       reloadMcp: vi.fn(),
     },
   };
 });
 
 const getMcpStatus = vi.mocked(api.getMcpStatus);
+const getResult = vi.mocked(api.getMcpReauthorizationResult);
 const reloadMcp = vi.mocked(api.reloadMcp);
 const emptyReload: McpReloadResult = {
   added: [],
@@ -29,6 +31,7 @@ const emptyReload: McpReloadResult = {
 
 beforeEach(() => {
   getMcpStatus.mockReset().mockResolvedValue([]);
+  getResult.mockReset().mockResolvedValue('unverified');
   reloadMcp.mockReset().mockResolvedValue(emptyReload);
 });
 
@@ -378,7 +381,7 @@ describe('ready MCP reauthorization', () => {
     check.focus();
     getMcpStatus.mockResolvedValue([{ ...healthy, auth: 'oauth' }]);
     fireEvent.click(check);
-    const result = await screen.findByText('Sign-in is no longer pending. Check the provider tab for the result.');
+    const result = await screen.findByText('Phoenix couldn’t verify that sign-in in this tab. Check the provider tab for details.');
     expect(result).toHaveFocus();
     expect(screen.getByText('Connected · 1 tool')).toBeVisible();
     expect(fetchStub).not.toHaveBeenCalled();
@@ -394,7 +397,7 @@ describe('ready MCP reauthorization', () => {
     await screen.findByText(/This tab doesn’t have the sign-in link/);
     getMcpStatus.mockResolvedValue([eligible]);
     fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
-    expect(await screen.findByText('Sign-in ended without replacing the current login.')).toBeVisible();
+    expect(await screen.findByText('Phoenix couldn’t verify that sign-in in this tab. Check the provider tab for details.')).toBeVisible();
     expect(screen.getByRole('button', start)).toBeEnabled();
     expect(fetchStub).toHaveBeenCalledTimes(1);
   });
@@ -478,13 +481,13 @@ describe('ready MCP reauthorization', () => {
     if (outcome === 'matches') {
       expect(await screen.findByRole('link', continueToProvider)).toHaveAttribute('href', url);
     } else {
-      await screen.findByText(outcome === 'ended' ? /Sign-in ended/ : /This tab doesn’t have the sign-in link/);
+      await screen.findByText(outcome === 'ended' ? /couldn’t verify this sign-in result/ : /This sign-in was superseded/);
       expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
     }
     expect(fetchStub).toHaveBeenCalledOnce();
   });
 
-  it.each([['success', { ...healthy, auth: 'oauth' as const }], ['another tab starts', { ...pending, ready_reauthorization_attempt_id: 'another-attempt' }]])('retires its consent link when %s even if the row stays ready', async (_case, latest) => {
+  it.each([['no result proves a save', { ...healthy, auth: 'oauth' as const }], ['another tab starts', { ...pending, ready_reauthorization_attempt_id: 'another-attempt' }]])('retires its consent link when %s even if the row stays ready', async (_case, latest) => {
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
     await startSignIn();
     await screen.findByRole('link', continueToProvider);
@@ -497,7 +500,8 @@ describe('ready MCP reauthorization', () => {
     await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(4));
     expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
-    expect(screen.getByText('ready_reauthorization_attempt_id' in latest ? /This tab doesn’t have/ : /Check the provider tab for the result/)).toBeVisible();
+    expect(await screen.findByText('ready_reauthorization_attempt_id' in latest ? /This sign-in was superseded/ : /couldn’t verify this sign-in result/)).toBeVisible();
+    expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
     expect(screen.getByText('Connected · 1 tool')).toBeVisible();
   });
 
@@ -517,10 +521,55 @@ describe('ready MCP reauthorization', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
     expect(await screen.findByRole('link', reopen)).toHaveAttribute('href', url);
     getMcpStatus.mockResolvedValue([eligible]);
+    getResult.mockResolvedValue('canceled');
     fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
-    expect(await screen.findByText('Sign-in ended without replacing the current login.')).toBeVisible();
+    expect(await screen.findByText('Sign-in was canceled or expired. Phoenix did not save a new login.')).toBeVisible();
     expect(screen.getByRole('button', start)).toBeEnabled();
     expect(fetchStub).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['saved', 'ready', 'Sign-in complete. Phoenix saved the new login.'],
+    ['saved_reconnecting', 'recovering', 'Sign-in complete. Phoenix saved the new login, but the connection is not ready yet.'],
+    ['saved_management', 'dormant', 'Gmail sign-in complete. Phoenix saved the new login, but it has not enabled its tools.'],
+    ['failed', 'ready', 'Sign-in failed. Phoenix did not save a new login.'],
+    ['superseded', 'ready', 'This sign-in was superseded. If a newer sign-in is pending, finish it in its original tab.'],
+  ] as const)('checks the exact %s result on returning, independent of the connection state', async (result, connection, message) => {
+    render(<MemoryRouter><McpConnectionsPage /></MemoryRouter>);
+    await startSignIn();
+    expect(await screen.findByRole('link', continueToProvider)).toBeVisible();
+    expect(getResult).not.toHaveBeenCalled();
+    getMcpStatus.mockResolvedValue([{ ...eligible, state: connection }]);
+    getResult.mockResolvedValue(result);
+    fireEvent(window, new Event('focus'));
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
+    expect(screen.queryByText(attemptId)).not.toBeInTheDocument();
+    const approval = screen.queryByRole('link', { name: 'Check local tool access' });
+    if (result.startsWith('saved')) {
+      expect(approval).toHaveAttribute('href', '#mcp-local-tool-access');
+      expect(screen.queryByRole('button', start)).not.toBeInTheDocument();
+    } else {
+      expect(approval).not.toBeInTheDocument();
+    }
+  });
+
+  it('does not display a stale successful reply after a newer attempt appears', async () => {
+    let completeResult!: (result: 'saved') => void;
+    getResult.mockReturnValueOnce(new Promise(resolve => { completeResult = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await startSignIn();
+    await screen.findByRole('link', continueToProvider);
+    getMcpStatus.mockResolvedValue([eligible]);
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId));
+    getMcpStatus.mockResolvedValue([{ ...pending, ready_reauthorization_attempt_id: 'newer-attempt' }]);
+    fireEvent(document, new Event('visibilitychange'));
+    await screen.findByText(/This sign-in was superseded/);
+    await act(async () => completeResult('saved'));
+    expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', continueToProvider)).not.toBeInTheDocument();
   });
 
   it('does not offer consent until a status request after the POST confirms its receipt', async () => {
@@ -594,7 +643,7 @@ describe('ready MCP reauthorization', () => {
     const check = screen.getByRole('button', { name: 'Check sign-in status' });
     check.focus();
     fireEvent.click(check);
-    expect(await screen.findByText('Sign-in ended without replacing the current login.')).toHaveFocus();
+    expect(await screen.findByText('Phoenix couldn’t verify that sign-in in this tab. Check the provider tab for details.')).toHaveFocus();
     expect(screen.getByRole('button', start)).toBeEnabled();
     expect(fetchStub).toHaveBeenCalledTimes(1);
   });

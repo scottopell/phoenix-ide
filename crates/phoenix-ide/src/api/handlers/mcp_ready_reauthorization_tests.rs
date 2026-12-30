@@ -620,6 +620,67 @@ async fn ordinary_call(
     calls[before].1.clone()
 }
 
+fn ready_return_path(slot: &str, attempt: &str) -> String {
+    format!("/api/mcp/servers/{slot}/reauthorize/result?attempt_id={attempt}")
+}
+
+async fn expect_ready_return(app: &Router, cookie: &str, slot: &str, attempt: &str, status: &str) {
+    let path = ready_return_path(slot, attempt);
+    let response = send(
+        app,
+        Request::get(path)
+            .header(header::COOKIE, cookie)
+            .header("sec-fetch-site", "same-origin")
+            .extension(ConnectInfo(
+                "192.0.2.23:32001".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(&body[..], format!(r#"{{"status":"{status}"}}"#).as_bytes());
+}
+
+async fn check_ready_return_ingress(app: &Router, cookie: &str, passwordless: &Router) {
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = ready_return_path(SLOT, &id);
+    for (router, proof, site, expected) in [
+        (app, "", "same-origin", StatusCode::UNAUTHORIZED),
+        (app, cookie, "cross-site", StatusCode::FORBIDDEN),
+        (passwordless, "", "cross-site", StatusCode::FORBIDDEN),
+    ] {
+        let response = send(
+            router,
+            Request::get(&path)
+                .header(header::COOKIE, proof)
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let response = settings(
+        app,
+        cookie,
+        "GET",
+        &ready_return_path(SLOT, "not-an-attempt"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap()
+        .is_empty());
+    expect_ready_return(passwordless, "", SLOT, &id, "unverified").await;
+}
+
 async fn run_callback(app: &Router, path: &str) -> Response {
     send(
         app,
@@ -751,9 +812,8 @@ async fn journey(home: &Path, interrupt: bool) {
     let manager = state.mcp_manager.clone();
     let db = state.db.clone();
     configure_trusted_slot(home, &manager, &provider.endpoint);
-    manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
-        db.clone(),
-    )));
+    let store = Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(db.clone()));
+    manager.set_oauth_store(store.clone());
     manager.set_oauth_redirect_base(base.clone());
     db.upsert_mcp_oauth_registration(&phoenix_db::McpOAuthRegistrationRow {
         auth_server: provider.issuer.clone(),
@@ -790,8 +850,11 @@ async fn journey(home: &Path, interrupt: bool) {
         })
         .await
         .unwrap();
-    let app = create_router(state);
+    let app = create_router(state.clone());
     let cookie = owner_session(&app).await;
+    state.password = None;
+    let passwordless = create_router(state);
+    check_ready_return_ingress(&app, &cookie, &passwordless).await;
     if interrupt {
         json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
         manager.wait_for_servers_settled().await;
@@ -875,15 +938,18 @@ async fn journey(home: &Path, interrupt: bool) {
                 reqwest::Url::parse(retry["authorization_url"].as_str().unwrap()).unwrap();
             url.query_pairs_mut().append_pair("decision", decision);
             let response = browser.get(url).send().await.unwrap();
-            response.headers()[header::LOCATION]
+            let callback = response.headers()[header::LOCATION]
                 .to_str()
                 .unwrap()
                 .strip_prefix(base)
                 .unwrap()
-                .to_string()
+                .to_string();
+            (callback, retry["attempt_id"].as_str().unwrap().to_owned())
         }
     };
     if !interrupt {
+        let (superseded, prior_id) = callback_for("replace").await;
+        expect_ready_return(&app, &cookie, SLOT, &prior_id, "unverified").await;
         for (error, expected_message) in [
             ("access_denied", "Check that you used the intended account"),
             (
@@ -902,7 +968,15 @@ async fn journey(home: &Path, interrupt: bool) {
                 "The authorization server denied sign-in or reported an error",
             ),
         ] {
-            let callback = callback_for("deny").await;
+            let (callback, attempt) = callback_for("deny").await;
+            if error == "access_denied" {
+                assert_eq!(
+                    run_callback(&app, &superseded).await.status(),
+                    StatusCode::BAD_REQUEST
+                );
+                expect_ready_return(&app, &cookie, SLOT, &prior_id, "superseded").await;
+                expect_ready_return(&app, &cookie, SLOT, &attempt, "unverified").await;
+            }
             let mut url = reqwest::Url::parse(&format!("{base}{callback}")).unwrap();
             let nonce = url
                 .query_pairs()
@@ -945,6 +1019,7 @@ async fn journey(home: &Path, interrupt: bool) {
             assert!(!body.contains("private-diagnostic"));
             assert!(!body.contains("synthetic-private-error"));
             assert!(!body.contains(&nonce));
+            expect_ready_return(&app, &cookie, SLOT, &attempt, "failed").await;
             assert_eq!(provider.exchanges.load(Ordering::Relaxed), 0);
             assert!(saved_grant(&db).await == old_row);
             expect_ready(&app, &cookie, ReadyState::Eligible).await;
@@ -957,12 +1032,13 @@ async fn journey(home: &Path, interrupt: bool) {
         let _inflight =
             tokio::spawn(async move { caller.call_tool(SLOT, "example_read", json!({})).await });
         provider.old_call_arrived.notified().await;
-        let callback = callback_for("replace").await;
-        let app = app.clone();
-        let _owner = tokio::spawn(async move { run_callback(&app, &callback).await });
+        let (callback, attempt) = callback_for("replace").await;
+        let callback_app = app.clone();
+        let _owner = tokio::spawn(async move { run_callback(&callback_app, &callback).await });
         provider.retirement_arrived.notified().await;
         let saved = saved_grant(&db).await;
         assert_ne!(saved.grant_id, legacy);
+        expect_ready_return(&app, &cookie, SLOT, &attempt, "unverified").await;
         assert!(saved.token.refresh_target.is_some());
         assert_eq!(
             provider.calls.lock().unwrap().len(),
@@ -1006,7 +1082,7 @@ async fn journey(home: &Path, interrupt: bool) {
     *provider.advertised_scopes.lock().unwrap() = vec![BROADER_SCOPE.to_owned()];
     provider.challenge_only.store(true, Ordering::SeqCst);
     let probes = provider.unauthenticated_probes.load(Ordering::Relaxed);
-    let callback = callback_for("replace").await;
+    let (callback, canceled_id) = callback_for("replace").await;
     assert_eq!(
         provider.unauthenticated_probes.load(Ordering::Relaxed),
         probes + 1
@@ -1042,6 +1118,7 @@ async fn journey(home: &Path, interrupt: bool) {
     provider.release_candidate.notify_one();
     let rejected_callback = inflight.await.unwrap();
     assert_eq!(rejected_callback.status(), StatusCode::BAD_REQUEST);
+    expect_ready_return(&app, &cookie, SLOT, &canceled_id, "canceled").await;
     assert_eq!(
         rejected_callback.headers()[header::CACHE_CONTROL],
         "no-store"
@@ -1058,6 +1135,7 @@ async fn journey(home: &Path, interrupt: bool) {
         old_session
     );
 
+    let mut saved_attempt = None;
     for (decision, exchanges, status) in [
         ("deny", 1, StatusCode::BAD_REQUEST),
         ("token_rejected", 2, StatusCode::BAD_REQUEST),
@@ -1140,6 +1218,7 @@ async fn journey(home: &Path, interrupt: bool) {
                 .unwrap()
                 .contains("does not match the authorization server"));
             expect_ready(&app, &cookie, ReadyState::ConsentPending(attempt_id)).await;
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "unverified").await;
             assert_eq!(
                 provider.exchanges.load(Ordering::Relaxed),
                 exchanges - usize::from(decision != "deny")
@@ -1184,7 +1263,24 @@ async fn journey(home: &Path, interrupt: bool) {
                 StatusCode::BAD_REQUEST
             );
             assert_eq!(provider.exchanges.load(Ordering::Relaxed), exchanges);
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "saved").await;
+            expect_ready_return(&passwordless, "", SLOT, attempt_id, "saved").await;
+            expect_ready_return(&app, &cookie, "another-slot", attempt_id, "unverified").await;
+            expect_ready_return(
+                &app,
+                &cookie,
+                SLOT,
+                &uuid::Uuid::new_v4().to_string(),
+                "unverified",
+            )
+            .await;
+            store.set_unavailable_token_read_slot(Some(SLOT));
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "unverified").await;
+            store.set_unavailable_token_read_slot(None);
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "saved").await;
+            saved_attempt = Some(attempt_id.to_owned());
         } else {
+            expect_ready_return(&app, &cookie, SLOT, attempt_id, "failed").await;
             if decision == "deny" {
                 assert!(manager
                     .call_tool(SLOT, "example_read", json!({}))
@@ -1239,6 +1335,12 @@ async fn journey(home: &Path, interrupt: bool) {
         settings(&app, &cookie, "POST", START).await.status(),
         StatusCode::CONFLICT
     );
+    let later = db
+        .replace_mcp_oauth_token(&replacement.token)
+        .await
+        .unwrap();
+    assert_ne!(later, replacement.grant_id);
+    expect_ready_return(&app, &cookie, SLOT, &saved_attempt.unwrap(), "superseded").await;
     server.abort();
 }
 

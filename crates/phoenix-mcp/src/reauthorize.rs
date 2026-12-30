@@ -13,7 +13,9 @@ use phoenix_core::mcp_oauth_grant::{
     exact_gmail_desktop_scopes, GmailDesktopManagementUpgrade, ReadyReplacementScopeCeiling,
     GMAIL_DESKTOP_MANAGEMENT_SCOPES, GMAIL_DESKTOP_READ_SCOPES,
 };
-use std::{sync::Arc, time::Duration};
+use phoenix_time::timer::Instant;
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+use uuid::Uuid;
 
 const CONSENT_WINDOW: Duration = Duration::from_mins(25);
 /// A consent link and a non-secret receipt for matching the owner's status row.
@@ -32,6 +34,133 @@ pub enum ReadyReauthorizationStartError {
     NoSupportedLegacyRequest,
     FreshRequestNotWithinSavedCeiling,
     StartFailed,
+}
+
+/// Owner-facing evidence about a single ready sign-in, not its slot's current health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadyReauthorizationResult {
+    Saved,
+    SavedReconnecting,
+    SavedManagement,
+    Failed,
+    Canceled,
+    Superseded,
+    Unverified,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReadyReturnOutcome {
+    Saved(McpOAuthGrantId, super::OAuthCompletionConnection),
+    Failed,
+    Canceled,
+    Superseded,
+    Unverified,
+}
+
+const READY_RETURN_CAPACITY: usize = 128;
+const READY_RETURN_RETENTION: Duration = Duration::from_mins(10);
+
+#[derive(Default)]
+pub(super) struct ReadyReturns(VecDeque<ReadyReturn>);
+
+struct ReadyReturn {
+    slot: String,
+    id: Uuid,
+    outcome: Option<(ReadyReturnOutcome, Instant)>,
+}
+
+impl ReadyReturns {
+    pub(super) fn publish(&mut self, slot: &str, id: Uuid) {
+        let now = Instant::now();
+        self.0
+            .retain(|entry| entry.outcome.is_none_or(|(_, expires)| expires > now));
+        for earlier in self.0.iter_mut().filter(|earlier| earlier.slot == slot) {
+            if earlier
+                .outcome
+                .is_none_or(|(outcome, _)| matches!(outcome, ReadyReturnOutcome::Saved(..)))
+            {
+                earlier.outcome =
+                    Some((ReadyReturnOutcome::Superseded, now + READY_RETURN_RETENTION));
+            }
+        }
+        if self.0.len() == READY_RETURN_CAPACITY {
+            self.0.pop_front();
+        }
+        self.0.push_back(ReadyReturn {
+            slot: slot.to_owned(),
+            id,
+            outcome: None,
+        });
+    }
+
+    pub(super) fn finish(&mut self, slot: &str, id: Uuid, outcome: ReadyReturnOutcome) {
+        if let Some(entry) = self
+            .0
+            .iter_mut()
+            .find(|entry| entry.slot == slot && entry.id == id)
+        {
+            // A cancellation, superseding start, or earlier completion already ended this attempt.
+            if entry.outcome.is_none() {
+                entry.outcome = Some((outcome, Instant::now() + READY_RETURN_RETENTION));
+            }
+        }
+    }
+
+    fn get(&self, slot: &str, id: Uuid) -> Option<ReadyReturnOutcome> {
+        let entry = self
+            .0
+            .iter()
+            .find(|entry| entry.slot == slot && entry.id == id)?;
+        let (outcome, deadline) = entry.outcome?;
+        (deadline > Instant::now()).then_some(outcome)
+    }
+}
+
+impl McpClientManager {
+    /// Read the result for exactly this slot and attempt. This does not admit
+    /// tools or expose the saved grant's identity.
+    ///
+    /// # Panics
+    /// Panics if the in-memory result lock is poisoned.
+    pub async fn ready_reauthorization_result(
+        &self,
+        slot: &str,
+        id: Uuid,
+    ) -> ReadyReauthorizationResult {
+        use ReadyReauthorizationResult as Result;
+        let outcome = self.oauth.ready_returns.lock().unwrap().get(slot, id);
+        match outcome {
+            Some(ReadyReturnOutcome::Saved(expected, connection)) => {
+                let current = self.oauth.store().token(slot).await;
+                let latest = self.oauth.ready_returns.lock().unwrap().get(slot, id);
+                if !matches!(latest, Some(ReadyReturnOutcome::Saved(..))) {
+                    return if matches!(latest, Some(ReadyReturnOutcome::Superseded)) {
+                        Result::Superseded
+                    } else {
+                        Result::Unverified
+                    };
+                }
+                match current {
+                    Ok(Some(current)) if current.grant_id == expected => match connection {
+                        super::OAuthCompletionConnection::Normal => Result::Saved,
+                        super::OAuthCompletionConnection::ReadyReconnect => {
+                            Result::SavedReconnecting
+                        }
+                        super::OAuthCompletionConnection::SavedManagement => {
+                            Result::SavedManagement
+                        }
+                    },
+                    Ok(Some(_)) => Result::Superseded,
+                    Ok(None) | Err(_) => Result::Unverified,
+                }
+            }
+            Some(ReadyReturnOutcome::Failed) => Result::Failed,
+            Some(ReadyReturnOutcome::Canceled) => Result::Canceled,
+            Some(ReadyReturnOutcome::Superseded) => Result::Superseded,
+            None | Some(ReadyReturnOutcome::Unverified) => Result::Unverified,
+        }
+    }
 }
 
 fn check_consent_scope(
@@ -587,9 +716,37 @@ impl McpClientManager {
         let nonce = nonce.to_string();
         let code = code.to_string();
         let result = spawn_owned_attempt(async move {
+            let id = target.attempt_id;
             let result = manager
                 .finish_ready_reauthorization(&name, &nonce, &code, flow, target)
                 .await;
+            let outcome = match result {
+                Ok((grant, connection)) => ReadyReturnOutcome::Saved(grant, connection),
+                Err(OAuthCallbackError::ReadyOutcomeUnknown | OAuthCallbackError::Persistence) => {
+                    ReadyReturnOutcome::Unverified
+                }
+                Err(OAuthCallbackError::Superseded) => ReadyReturnOutcome::Superseded,
+                Err(
+                    OAuthCallbackError::Transport
+                    | OAuthCallbackError::TokenEndpoint(..)
+                    | OAuthCallbackError::InvalidTokenResponse
+                    | OAuthCallbackError::GrantValidation
+                    | OAuthCallbackError::ReadyHandshake,
+                ) => ReadyReturnOutcome::Failed,
+                Err(
+                    OAuthCallbackError::StateMismatch
+                    | OAuthCallbackError::MissingIssuer
+                    | OAuthCallbackError::IssuerMismatch
+                    | OAuthCallbackError::Reconnect
+                    | OAuthCallbackError::ReadyReconnect,
+                ) => ReadyReturnOutcome::Unverified,
+            };
+            manager
+                .oauth
+                .ready_returns
+                .lock()
+                .unwrap()
+                .finish(&name, id, outcome);
             if result.is_err() {
                 let _ = manager
                     .cancel_oauth_authorization(&nonce, super::OAuthCancellation::ReadyAttemptEnded)
@@ -621,7 +778,7 @@ impl McpClientManager {
         if !self
             .ready_attempt_current(name, nonce, &target)
             .await
-            .unwrap_or(false)
+            .map_err(|_| OAuthCallbackError::ReadyOutcomeUnknown)?
         {
             return Err(OAuthCallbackError::Superseded);
         }
@@ -924,7 +1081,9 @@ impl McpClientManager {
                     )
                     .await?;
                 if saved.is_some() {
-                    manager.cancel_pending_oauth_flow(&name).await;
+                    manager
+                        .clear_pending_oauth_flow(&name, super::PendingOAuthEnd::Committed)
+                        .await;
                     manager
                         .oauth
                         .unpersisted_refresh_tokens
@@ -1162,6 +1321,10 @@ impl ReadyReauthorization {
         .then_some(self.attempt_id)
     }
 
+    pub(super) fn return_id(&self) -> Uuid {
+        self.attempt_id
+    }
+
     pub(super) fn is_claimed(&self) -> bool {
         self.claimed
     }
@@ -1332,6 +1495,78 @@ fn usable_replacement_bearer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_return_evidence_is_exact_terminal_and_bounded() {
+        use super::super::OAuthCompletionConnection;
+        use ReadyReauthorizationResult as Result;
+
+        let manager = McpClientManager::new();
+        let slot = "ready-slot";
+        let attempt = Uuid::new_v4();
+        let token = OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: ScopeObservation::Unproven,
+            server_name: slot.to_owned(),
+            refresh_target: None,
+            resource: "https://fixture.invalid/mcp".to_owned(),
+            loopback_registration_id: None,
+            gmail_desktop_binding: None,
+            scopes: vec!["fixture.read".to_owned()],
+            access_token: "fixture".to_owned(),
+            refresh_token: None,
+            expires_at: i64::MAX,
+        };
+        let store = manager.oauth.store();
+        let grant = store.replace_token(&token).await.unwrap();
+        let read = |id| manager.ready_reauthorization_result(slot, id);
+        assert_eq!(read(attempt).await, Result::Unverified);
+        {
+            let mut returns = manager.oauth.ready_returns.lock().unwrap();
+            returns.publish(slot, attempt);
+            returns.finish(slot, attempt, ReadyReturnOutcome::Superseded);
+            returns.finish(
+                slot,
+                attempt,
+                ReadyReturnOutcome::Saved(grant, OAuthCompletionConnection::Normal),
+            );
+        }
+        assert_eq!(read(attempt).await, Result::Superseded);
+
+        for (connection, expected) in [
+            (
+                OAuthCompletionConnection::ReadyReconnect,
+                Result::SavedReconnecting,
+            ),
+            (
+                OAuthCompletionConnection::SavedManagement,
+                Result::SavedManagement,
+            ),
+        ] {
+            let id = Uuid::new_v4();
+            {
+                let mut returns = manager.oauth.ready_returns.lock().unwrap();
+                returns.publish(slot, id);
+                returns.finish(slot, id, ReadyReturnOutcome::Saved(grant, connection));
+            }
+            assert_eq!(read(id).await, expected);
+            assert_eq!(
+                manager.ready_reauthorization_result("other-slot", id).await,
+                Result::Unverified
+            );
+        }
+        tokio::time::advance(READY_RETURN_RETENTION).await;
+        assert_eq!(read(attempt).await, Result::Unverified);
+
+        let mut returns = manager.oauth.ready_returns.lock().unwrap();
+        returns.publish(slot, attempt);
+        for _ in 0..READY_RETURN_CAPACITY {
+            returns.publish(slot, Uuid::new_v4());
+        }
+        returns.finish(slot, attempt, ReadyReturnOutcome::Failed);
+        assert_eq!(returns.0.len(), READY_RETURN_CAPACITY);
+        assert!(returns.get(slot, attempt).is_none());
+    }
 
     const LEGACY_LITERAL_SCOPES: [&str; 5] = [
         "fixture.one",

@@ -48,6 +48,7 @@ enum OAuthPhase { discovering | registering | awaiting_user | authorized | refre
 enum HttpRecoveryState { active | waiting | completed | blocked | superseded }
 enum HttpRecoveryPhase { credentials | credential_persistence | handshake }
 enum HttpFailureKind { temporary | authentication | scope | permanent | quiescence }
+enum ReadyReturnStatus { saved | saved_reconnecting | saved_management | failed | canceled | superseded | unverified }
 
 ------------------------------------------------------------
 -- Entities
@@ -942,8 +943,10 @@ rule StartReadyReauthorization {
         -- for replacement only, not authority to dispatch. Rejected,
         -- removed, absent or mismatched predecessors do not qualify.
         -- Reuse native consent, PKCE, nonce, issuer and loopback handling.
-        -- Return the URL in the
-        -- requesting owner's no-store response. Status never shows the link.
+        -- Return the URL and attempt ID in the requesting owner's no-store
+        -- response. Status never shows the link. Register bounded process-local
+        -- return evidence for the exact slot and attempt at publication. Mark a
+        -- displaced pending attempt superseded without changing its successor.
         -- Only a credential-verified direct local owner sees the bound or
         -- separately reviewed legacy grant selector in no-store status. Before sending it back for that exact
         -- slot, Settings warns about replacing the ordinary login, unverified
@@ -1007,6 +1010,10 @@ rule DiscardReadyReauthorization {
         -- Abandoned consent expires; do not delete the saved grant, fail the
         -- serving connection, or retire it just because this intent ends.
         -- An independent provider rejection still follows ordinary recovery.
+        -- Record exact pre-commit callback failure or issuer-validated denial
+        -- as failed, known cancellation as canceled, and a displaced attempt
+        -- as superseded. An invalid issuer, replay, or stale completion has
+        -- no authority to modify settled evidence.
 }
 
 rule CommitReadyReplacement {
@@ -1061,6 +1068,26 @@ rule CommitReadyReplacement {
         -- with the saved replacement, not the old
         -- grant. This rule summarizes one operation, not an atomic transaction
         -- spanning SQLite and transport retirement. Do not replay old calls.
+        -- The owned callback records the exact saved grant and whether it
+        -- published the connection, needs reconnect, or saved management only.
+        -- An uncertain post-commit outcome is unverified, not a failed save.
+}
+
+rule ReadReadyReauthorizationResult {
+    when: OwnerChecksReadyReauthorizationResult(slot, attempt_id)
+
+    requires: owner_ready_return_ingress_allowed()
+
+    ensures: ReturnReadyReauthorizationStatus(ready_return_status(slot, attempt_id))
+
+    @guidance
+        -- Apply ordinary owner auth and browser-origin checks. Return only the
+        -- status, with no-store even on errors. Do not contact the provider or
+        -- change grant review, receipt, or dispatch authority.
+        -- The initiating Settings page refreshes when focused or visible again.
+        -- It reads by the exact attempt when fresh status no longer confirms
+        -- it, never treats slot health as evidence of a save, and distinguishes
+        -- verified save, connection readiness, and separate tool approvals.
 }
 
 ------------------------------------------------------------
@@ -1447,6 +1474,16 @@ invariant OneReadyReauthorizationPerSlot {
 --   source and attempt and candidate expiry; roll back on failure. File state
 --   and database commit are not atomic with each other. A Desktop bearer
 --   remains guarded at publication and dispatch.
+-- owner_ready_return_ingress_allowed(): Bool
+--   An ordinary owner-channel request that passes browser-origin checks, not
+--   a direct-local grant review or dispatch authorization.
+-- ready_return_status(slot, attempt_id): ReadyReturnStatus
+--   Read exact bounded process-local evidence. Return a recorded failure,
+--   cancellation or supersession as-is. Return a recorded saved status only
+--   while that exact grant is still saved; a different current grant proves
+--   supersession. A missing or unavailable grant or missing, expired, evicted,
+--   pending or indeterminate evidence yields unverified. A current grant by
+--   itself does not establish which attempt saved it.
 -- ready_callback_valid(attempt, code): Bool
 --   The existing callback protections accept this intent's nonce and issuer.
 -- ready_replacement_prepared(attempt, code): Bool
