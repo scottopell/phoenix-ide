@@ -7768,7 +7768,7 @@ async fn cancel_conversation_inner(
     ) {
         state
             .runtime
-            .managed_member_request(&id)
+            .managed_stop_member_request(&id)
             .await
             .map_err(AppError::Internal)?
     } else {

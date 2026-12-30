@@ -4,6 +4,7 @@ import type { CreateProductConversationRequest, CreateProductConversationRespons
 import { ApiResponseError } from '../api';
 import { useCreateConversation } from './useCreateConversation';
 import { clearNewConversationDraft, readManagedRecoveryDraft } from '../newConversationDraft';
+import * as recoveryDraft from '../newConversationDraft';
 import { generateUUID } from '../utils/uuid';
 
 const { apiMock, generateUUIDMock, creationStoreMock, creationStoreState } = vi.hoisted(() => ({

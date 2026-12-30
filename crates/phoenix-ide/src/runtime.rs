@@ -6930,6 +6930,25 @@ impl RuntimeManager {
     }
 
     #[cfg(unix)]
+    pub(crate) async fn managed_stop_member_request(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(request_id) = self.project_mapping_request(conversation_id).await? else {
+            return Ok(None);
+        };
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM managed_project_members m JOIN product_creation_jobs j ON j.request_id = m.request_id WHERE m.request_id = ?1 AND j.status = 'published' AND j.published_conversation_id = ?2)",
+        )
+        .bind(&request_id)
+        .bind(conversation_id)
+        .fetch_one(self.db().pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(admitted.then_some(request_id))
+    }
+
+    #[cfg(unix)]
     pub(crate) async fn managed_member_request(
         &self,
         conversation_id: &str,
@@ -9591,7 +9610,7 @@ impl RuntimeManager {
         authenticated: bool,
     ) -> Result<bool, String> {
         if self
-            .managed_member_request(conversation_id)
+            .managed_stop_member_request(conversation_id)
             .await?
             .as_deref()
             != Some(request_id)

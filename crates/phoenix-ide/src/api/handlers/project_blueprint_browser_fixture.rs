@@ -11061,6 +11061,9 @@ async fn managed_opening_recovers_across_process_restart() {
             .await,
             Err(super::AppError::Forbidden(_))
         ));
+        let shared = root.join("shared");
+        let displaced_shared = root.join("shared-displaced");
+        std::fs::rename(&shared, &displaced_shared).unwrap();
         let stopped = super::cancel_conversation_inner(
             state.clone(),
             id.clone(),
@@ -11076,6 +11079,7 @@ async fn managed_opening_recovers_across_process_restart() {
         )
         .await
         .expect("opening provider cancelled");
+        std::fs::rename(&displaced_shared, &shared).unwrap();
         let handle = state
             .runtime
             .private_project_test_handle(&id)
@@ -11121,7 +11125,7 @@ async fn managed_opening_recovers_across_process_restart() {
             .unwrap()
             .wire_value();
         assert_ne!(observed, successor);
-        let stale = super::cancel_conversation_inner(
+        let outdated_cancel = super::cancel_conversation_inner(
             state.clone(),
             id.clone(),
             Some(crate::api::auth::OwnerIngress::CredentialVerified),
@@ -11129,7 +11133,10 @@ async fn managed_opening_recovers_across_process_restart() {
         )
         .await
         .unwrap();
-        assert!(stale.0.no_op, "stale Stop must not cancel the successor");
+        assert!(
+            outdated_cancel.0.no_op,
+            "stale Stop must not cancel the successor"
+        );
         assert!(
             phoenix_time::timer::timeout(
                 std::time::Duration::ZERO,
