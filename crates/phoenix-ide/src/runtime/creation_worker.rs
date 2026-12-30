@@ -8060,6 +8060,128 @@ mod product_creation_delivery_replay_tests {
         outcome.expect("deferred publication must wake and finish after serving unrelated work");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn disabled_worker_leaves_managed_jobs_untouched_and_runs_ordinary() {
+        if std::env::var_os("PHOENIX_MANAGED_DISABLED_WORKER_CHILD").is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let marker = temp.path().join("completed");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::creation_worker::product_creation_delivery_replay_tests::disabled_worker_leaves_managed_jobs_untouched_and_runs_ordinary",
+                    "--nocapture",
+                ])
+                .env("PHOENIX_MANAGED_DISABLED_WORKER_CHILD", &marker)
+                .env_remove("PHOENIX_MANAGED_PROJECTS")
+                .spawn()
+                .unwrap();
+            let deadline = phoenix_time::Instant::now() + Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if phoenix_time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("disabled worker subprocess timed out");
+                }
+                // test-timing-allow: polling observes subprocess exit under a deadline.
+                phoenix_time::timer::sleep(Duration::from_millis(50)).await;
+            };
+            assert!(status.success());
+            assert!(marker.is_file(), "disabled worker test did not complete");
+            return;
+        }
+        assert!(!super::super::managed_projects_enabled());
+        let db = Database::open_in_memory().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let manager = test_runtime_manager(db.clone(), home.path());
+        let unusable = home.path().join("not-a-directory");
+        std::fs::write(&unusable, "occupied").unwrap();
+        let intent = ProductCreationIntent {
+            access_plan: None,
+            origin: phoenix_db::ProductCreationOrigin::UserApi,
+            cwd: unusable.to_string_lossy().into_owned(),
+            objective: "inspect".to_string(),
+            model: None,
+            effort: None,
+            llm_language: LlmLanguage::Caveman,
+            images: Vec::new(),
+            workspace: crate::db::ProductCreationWorkspace::default(),
+        };
+        db.accept_product_creation("managed-accepted", &intent)
+            .await
+            .unwrap();
+        seed_retry_identity_delivery(
+            &db,
+            &intent.cwd,
+            "managed-delivery",
+            "managed-conv",
+            "inspect",
+        )
+        .await;
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('disabled-project', 'Disabled', 0)")
+            .execute(db.pool()).await.unwrap();
+        for request in ["managed-accepted", "managed-delivery"] {
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, 'disabled-project', 'managed')")
+                .bind(request).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO managed_project_members (request_id) VALUES (?1)")
+                .bind(request)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE product_creation_jobs SET claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL WHERE request_id = 'managed-delivery'")
+            .execute(db.pool()).await.unwrap();
+        let accepted_before = db
+            .get_product_creation_job("managed-accepted")
+            .await
+            .unwrap()
+            .unwrap();
+        let delivery_before = db
+            .get_product_creation_job("managed-delivery")
+            .await
+            .unwrap()
+            .unwrap();
+        db.accept_product_creation("ordinary-control", &intent)
+            .await
+            .unwrap();
+        drain_pending_jobs(&manager).await.unwrap();
+        assert_eq!(
+            db.get_product_creation_job("managed-accepted")
+                .await
+                .unwrap()
+                .unwrap(),
+            accepted_before
+        );
+        assert_eq!(
+            db.get_product_creation_job("managed-delivery")
+                .await
+                .unwrap()
+                .unwrap(),
+            delivery_before
+        );
+        let ordinary = db
+            .get_product_creation_job("ordinary-control")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ordinary.claim_generation > 0);
+        assert!(ordinary.status == "retry_scheduled" || ordinary.status == "failed");
+        assert!(ordinary.published_conversation_id.is_none());
+        assert_eq!(
+            ordinary.provisioning_stage,
+            phoenix_db::ProductCreationProvisioningStage::ValidateIntent
+        );
+        std::fs::write(
+            std::env::var_os("PHOENIX_MANAGED_DISABLED_WORKER_CHILD").unwrap(),
+            "completed",
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn scheduler_discovers_accepted_job_without_request_wake() {
         let db = Database::open_in_memory().await.unwrap();

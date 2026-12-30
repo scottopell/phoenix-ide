@@ -4460,6 +4460,7 @@ impl RuntimeManager {
         self.start_creation_worker_with_startup_hook(|| {}).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn start_creation_worker_with_startup_hook<F>(
         self: &Arc<Self>,
         startup_hook: F,

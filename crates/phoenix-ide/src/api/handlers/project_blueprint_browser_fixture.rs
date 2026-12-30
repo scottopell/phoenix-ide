@@ -9757,6 +9757,23 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
+    use sqlx::Connection as _;
+    use std::os::unix::fs::DirBuilderExt;
+    struct ProbeGuard(std::sync::Arc<crate::runtime::creation_worker::ManagedContentionProbe>);
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            self.0.proceed.close();
+            let mut slot = crate::runtime::creation_worker::MANAGED_CONTENTION_PROBE
+                .lock()
+                .unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|probe| std::sync::Arc::ptr_eq(probe, &self.0))
+            {
+                *slot = None;
+            }
+        }
+    }
     if std::env::var_os("PHOENIX_MANAGED_BUSY_CHILD").is_none() {
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join("completed");
@@ -9797,23 +9814,6 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
         std::env::var("PHOENIX_MANAGED_PROJECTS").as_deref(),
         Ok("1")
     );
-    use sqlx::Connection as _;
-    use std::os::unix::fs::DirBuilderExt;
-    struct ProbeGuard(std::sync::Arc<crate::runtime::creation_worker::ManagedContentionProbe>);
-    impl Drop for ProbeGuard {
-        fn drop(&mut self) {
-            self.0.proceed.close();
-            let mut slot = crate::runtime::creation_worker::MANAGED_CONTENTION_PROBE
-                .lock()
-                .unwrap();
-            if slot
-                .as_ref()
-                .is_some_and(|probe| std::sync::Arc::ptr_eq(probe, &self.0))
-            {
-                *slot = None;
-            }
-        }
-    }
     let temp = tempfile::tempdir().unwrap();
     let parent = temp.path().join("compositions");
     std::fs::DirBuilder::new()
