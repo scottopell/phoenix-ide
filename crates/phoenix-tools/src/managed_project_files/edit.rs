@@ -96,7 +96,8 @@ fn exchange(
     target_name: &CString,
 ) -> io::Result<()> {
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             source.as_raw_fd(),
             source_name.as_ptr(),
             target.as_raw_fd(),
@@ -182,6 +183,8 @@ fn observe(_dir: &File, _name: &CString) -> io::Result<(std::fs::Metadata, Vec<u
 }
 
 /// Exchanges a staged edit while retaining the displaced entry in the identity-pinned workspace.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn exchange_retaining_displaced(
     workspace: &Path,
     root: &Path,
@@ -481,12 +484,12 @@ mod tests {
 
     #[test]
     fn substituted_workspace_before_or_after_exchange_never_advertises_replacement() {
+        use std::os::unix::fs::PermissionsExt;
         for after_exchange in [false, true] {
             let parent = tempfile::tempdir().unwrap();
             let workspace = parent.path().join("workspace");
             let moved = parent.path().join("moved");
             std::fs::create_dir(&workspace).unwrap();
-            use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
             let root = workspace.join("checkout");
             std::fs::create_dir(&root).unwrap();
@@ -539,7 +542,6 @@ mod tests {
     fn retained_inode_accepts_late_writes_through_original_descriptor() {
         let (workspace, root, identity) = fixture();
         let mut writer = std::fs::OpenOptions::new()
-            .write(true)
             .append(true)
             .open(root.join("target"))
             .unwrap();
