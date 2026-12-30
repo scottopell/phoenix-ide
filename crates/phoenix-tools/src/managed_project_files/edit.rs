@@ -1,7 +1,9 @@
 use super::{leaf, open_at, pinned_root, MAX_FILE_BYTES};
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
+use std::io::Read;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -140,11 +142,27 @@ fn exchange(_: &File, _: &CString, _: &File, _: &CString) -> io::Result<()> {
     ))
 }
 
+#[cfg(target_os = "linux")]
 fn observe(dir: &File, name: &CString) -> io::Result<(std::fs::Metadata, Vec<u8>)> {
-    let file = open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
-    let metadata = file.metadata()?;
+    observe_with_hook(dir, name, || {})
+}
+
+#[cfg(target_os = "linux")]
+fn observe_with_hook(
+    dir: &File,
+    name: &CString,
+    after_pin: impl FnOnce(),
+) -> io::Result<(std::fs::Metadata, Vec<u8>)> {
+    let pinned = open_at(dir, name, libc::O_PATH, 0)?;
+    let metadata = pinned.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_FILE_BYTES as u64 {
         return Err(io::Error::other("unsupported managed file"));
+    }
+    after_pin();
+    let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+    let opened = file.metadata()?;
+    if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() || !opened.is_file() {
+        return Err(io::Error::other("pinned managed file changed"));
     }
     let mut bytes = Vec::new();
     file.take((MAX_FILE_BYTES + 1) as u64)
@@ -153,6 +171,14 @@ fn observe(dir: &File, name: &CString) -> io::Result<(std::fs::Metadata, Vec<u8>
         return Err(io::Error::other("managed file too large"));
     }
     Ok((metadata, bytes))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn observe(_dir: &File, _name: &CString) -> io::Result<(std::fs::Metadata, Vec<u8>)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "safe managed edit inspection is unavailable on this platform",
+    ))
 }
 
 /// Exchanges a staged edit while retaining the displaced entry in the identity-pinned workspace.
@@ -272,7 +298,7 @@ fn exchange_retaining_displaced_with_hook(
     EditOutcome::Exchanged { conflict }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
@@ -285,6 +311,57 @@ mod tests {
         let metadata = root.metadata().unwrap();
         let identity = format!("{}:{}", metadata.dev(), metadata.ino());
         (workspace, root, identity)
+    }
+
+    #[test]
+    fn observation_pins_regular_file_before_path_substitution() {
+        let (workspace, root, identity) = fixture();
+        let dir = pinned_root(&root, &identity).unwrap();
+        let name = leaf("target").unwrap();
+        let fifo = CString::new(root.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (_, bytes) = observe_with_hook(&dir, &name, || {
+            std::fs::rename(root.join("target"), workspace.path().join("old")).unwrap();
+            std::fs::rename(root.join("fifo"), root.join("target")).unwrap();
+        })
+        .unwrap();
+        assert_eq!(bytes, b"old");
+        assert!(observe(&dir, &name).is_err());
+    }
+
+    #[test]
+    fn crossing_fifo_is_retained_as_conflict() {
+        use std::os::unix::fs::FileTypeExt;
+        let (workspace, root, identity) = fixture();
+        let metadata = workspace.path().metadata().unwrap();
+        let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let fifo = CString::new(root.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let outcome = exchange_retaining_displaced_with_hook(
+            workspace.path(),
+            &root,
+            &identity,
+            &workspace_identity,
+            "11111111111111111111111111111111",
+            "target",
+            b"old",
+            b"new",
+            |after| {
+                if !after {
+                    std::fs::rename(root.join("fifo"), root.join("target")).unwrap();
+                }
+            },
+        );
+        assert!(matches!(outcome, EditOutcome::Exchanged { conflict: true }));
+        assert!(std::fs::symlink_metadata(
+            workspace
+                .path()
+                .join(".phoenix-edit-11111111111111111111111111111111")
+        )
+        .unwrap()
+        .file_type()
+        .is_fifo());
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
     }
 
     #[test]
