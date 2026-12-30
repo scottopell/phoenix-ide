@@ -77,6 +77,10 @@ function immutableCreationIntent(request: Omit<CreateProductConversationRequest,
 
 const RECOVERY_DESTINATION_KEY = 'phoenix-recovery-destination-required';
 
+function clearRecoveryDestinationGuard() {
+  try { localStorage.removeItem(RECOVERY_DESTINATION_KEY); } catch { /* retaining the guard is safe */ }
+}
+
 export function useCreateConversation(navigate: (path: string) => void) {
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -271,6 +275,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       await storeProductCreationRequest(accepted);
       if (!isCurrent()) return;
       activeRequestRef.current = accepted;
+      clearRecoveryDestinationGuard();
       setObservedRequest(accepted);
     } catch (err) {
       if (!isCurrent()) return;
@@ -311,6 +316,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
           await storeProductCreationRequest(acceptedRequest);
           if (!isCurrent()) return;
           activeRequestRef.current = acceptedRequest;
+          clearRecoveryDestinationGuard();
         }
         setCreationObservation(result);
         setError(null);
@@ -487,9 +493,6 @@ export function useCreateConversation(navigate: (path: string) => void) {
       activateProductCreationRequest(activeRequestId);
       activeRequestRef.current = uncertain;
       await submitCreationRequest(uncertain, true);
-      if (activeRequestRef.current?.kind === 'accepted') {
-        try { localStorage.removeItem(RECOVERY_DESTINATION_KEY); } catch { /* retaining the guard is safe */ }
-      }
     } catch (err) {
       if (!mountedRef.current) return;
       if (err instanceof ExpansionError) throw err;
