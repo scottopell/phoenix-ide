@@ -70,12 +70,19 @@ const OLD_ACCESS: &str = "synthetic-legacy-bearer";
 const RENEWED_ACCESS: &str = "synthetic-renewed-legacy-bearer";
 const NEW_ACCESS: &str = "synthetic-replacement-bearer";
 const REJECTED_ACCESS: &str = "synthetic-failed-handshake-bearer";
-const DEFAULT_SCOPE: &str = "provider.default";
 const BROADER_SCOPE: &str = "provider.extra";
 const PRIVATE_TOKEN_ERROR: &str = "synthetic provider private error description";
 const PROVIDER_QUERY: &str = "tenant=a%2Bb&hint=scope%3Dread&tag=one&tag=two";
 
 type Params = HashMap<String, String>;
+
+#[derive(Clone, Copy)]
+enum ChallengeFixture {
+    Normal,
+    InvalidWhitespace,
+    DuplicateScope,
+    RepeatedHeader,
+}
 
 struct Provider {
     issuer: String,
@@ -89,7 +96,11 @@ struct Provider {
     incompatible_issuer_reads: AtomicUsize,
     authorization_metadata_reads: AtomicUsize,
     resource_metadata_reads: AtomicUsize,
+    advertised_scopes: Mutex<Vec<String>>,
+    advertised_resource: Mutex<Option<String>>,
+    replacement_scope: Mutex<Option<Value>>,
     challenge_only: AtomicBool,
+    challenge_fixture: Mutex<ChallengeFixture>,
     unauthenticated_probes: AtomicUsize,
     exchanges: AtomicUsize,
     refreshes: AtomicUsize,
@@ -113,6 +124,19 @@ async fn synthetic_provider(
     port: u16,
     hold_retirement: bool,
 ) -> (Arc<Provider>, String, tokio::task::JoinHandle<()>) {
+    synthetic_provider_with_scope(
+        port,
+        hold_retirement,
+        format!("fixture.scope,{},read", "x".repeat(128)),
+    )
+    .await
+}
+
+async fn synthetic_provider_with_scope(
+    port: u16,
+    hold_retirement: bool,
+    scope: String,
+) -> (Arc<Provider>, String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .unwrap();
@@ -120,13 +144,17 @@ async fn synthetic_provider(
     let provider = Arc::new(Provider {
         issuer: format!("{base}/issuer"),
         endpoint: format!("{base}/mcp"),
-        scope: format!("fixture.scope,{},read", "x".repeat(128)),
+        scope,
         authorization_query: Mutex::new(PROVIDER_QUERY.into()),
         consents: AtomicUsize::new(0),
         incompatible_issuer_reads: AtomicUsize::new(0),
         authorization_metadata_reads: AtomicUsize::new(0),
         resource_metadata_reads: AtomicUsize::new(0),
+        advertised_scopes: Mutex::new(Vec::new()),
+        advertised_resource: Mutex::new(None),
+        replacement_scope: Mutex::new(None),
         challenge_only: AtomicBool::new(false),
+        challenge_fixture: Mutex::new(ChallengeFixture::Normal),
         unauthenticated_probes: AtomicUsize::new(0),
         sessions: Mutex::default(),
         deletions: AtomicUsize::new(0),
@@ -148,11 +176,7 @@ async fn synthetic_provider(
         anonymous_tool_challenges: AtomicUsize::new(0),
         old_call_arrived: tokio::sync::Notify::new(),
     });
-    let resource_metadata = json!({
-        "resource": provider.endpoint,
-        "authorization_servers": [format!("{base}/incompatible-issuer"), provider.issuer],
-        "scopes_supported": [DEFAULT_SCOPE],
-    });
+    *provider.advertised_scopes.lock().unwrap() = vec![provider.scope.clone()];
     let app = Router::new()
         .route(
             "/.well-known/oauth-authorization-server/issuer",
@@ -160,16 +184,12 @@ async fn synthetic_provider(
         )
         .route(
             "/.well-known/oauth-protected-resource/mcp",
-            get({
-                let resource_metadata = resource_metadata.clone();
-                move |State(provider): State<Arc<Provider>>| {
+            get(|State(provider): State<Arc<Provider>>| async move {
+                if provider.challenge_only.load(Ordering::SeqCst) {
                     provider.resource_metadata_reads.fetch_add(1, Ordering::Relaxed);
-                    let response = if provider.challenge_only.load(Ordering::SeqCst) {
-                        StatusCode::NOT_FOUND.into_response()
-                    } else {
-                        Json(resource_metadata.clone()).into_response()
-                    };
-                    std::future::ready(response)
+                    StatusCode::NOT_FOUND.into_response()
+                } else {
+                    Json(resource_metadata(&provider)).into_response()
                 }
             }),
         )
@@ -180,13 +200,7 @@ async fn synthetic_provider(
                 std::future::ready(Json(metadata.clone()))
             }
         }))
-        .route(
-            "/challenge-resource",
-            get(move |State(provider): State<Arc<Provider>>| {
-                provider.resource_metadata_reads.fetch_add(1, Ordering::Relaxed);
-                std::future::ready(Json(resource_metadata.clone()))
-            }),
-        )
+        .route("/challenge-resource", get(|State(provider): State<Arc<Provider>>| std::future::ready(Json(resource_metadata(&provider)))))
         .route(
             "/.well-known/oauth-authorization-server/incompatible-issuer",
             get(|state| std::future::ready(incompatible_authorization_metadata(state))),
@@ -197,6 +211,18 @@ async fn synthetic_provider(
         .with_state(Arc::clone(&provider));
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (provider, base, task)
+}
+
+fn resource_metadata(provider: &Provider) -> Value {
+    provider
+        .resource_metadata_reads
+        .fetch_add(1, Ordering::Relaxed);
+    let base = provider.issuer.strip_suffix("/issuer").unwrap();
+    json!({
+        "resource": provider.advertised_resource.lock().unwrap().as_deref().unwrap_or(&provider.endpoint),
+        "authorization_servers": [format!("{base}/incompatible-issuer"), provider.issuer],
+        "scopes_supported": *provider.advertised_scopes.lock().unwrap(),
+    })
 }
 
 async fn authorization_metadata(State(provider): State<Arc<Provider>>) -> Json<Value> {
@@ -233,7 +259,6 @@ async fn authorize(
 ) -> Redirect {
     assert_eq!(params["client_id"], CLIENT);
     provider.consents.fetch_add(1, Ordering::Relaxed);
-    assert_eq!(params["scope"], provider.scope);
     assert_eq!(params["resource"], provider.endpoint);
     assert_eq!(params["code_challenge_method"], "S256");
     assert!(!params["code_challenge"].is_empty());
@@ -242,6 +267,13 @@ async fn authorize(
         .query_pairs_mut()
         .append_pair("state", &params["state"])
         .append_pair("iss", &provider.issuer);
+    if params["scope"] != provider.scope {
+        callback
+            .query_pairs_mut()
+            .append_pair("error", "invalid_scope")
+            .append_pair("error_description", PRIVATE_TOKEN_ERROR);
+        return Redirect::to(callback.as_str());
+    }
     match params["decision"].as_str() {
         "deny" => {
             callback
@@ -298,7 +330,15 @@ async fn token(State(provider): State<Arc<Provider>>, Form(form): Form<Params>) 
     if form["code"] == "fresh_broaden" {
         reply["scope"] = json!(format!("{} fixture.unused", provider.scope));
     }
-    // The successful exchange omits scope: it grants precisely the explicit request.
+    if let Some(scope) = provider
+        .replacement_scope
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|_| form["code"] == "replace")
+    {
+        reply["scope"] = scope.clone();
+    }
     Json(reply).into_response()
 }
 
@@ -314,6 +354,32 @@ fn resource_challenge(provider: &Provider, metadata_path: &str, scope: Option<&s
         [(header::WWW_AUTHENTICATE, challenge)],
     )
         .into_response()
+}
+
+fn initialize_resource_challenge(provider: &Provider) -> Response {
+    let fixture = *provider.challenge_fixture.lock().unwrap();
+    let scope = match fixture {
+        ChallengeFixture::InvalidWhitespace => format!("{}\tfixture.unused", provider.scope),
+        ChallengeFixture::Normal
+        | ChallengeFixture::DuplicateScope
+        | ChallengeFixture::RepeatedHeader => provider.scope.clone(),
+    };
+    let mut response = resource_challenge(provider, "/challenge-resource", Some(&scope));
+    if matches!(fixture, ChallengeFixture::DuplicateScope) {
+        let first = response.headers()[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap();
+        let repeated = format!("{first}, Scope=\"{scope}\"");
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, repeated.parse().unwrap());
+    } else if matches!(fixture, ChallengeFixture::RepeatedHeader) {
+        let second = format!("Bearer scope=\"{scope}\"");
+        response
+            .headers_mut()
+            .append(header::WWW_AUTHENTICATE, second.parse().unwrap());
+    }
+    response
 }
 
 async fn mcp(
@@ -341,7 +407,7 @@ async fn mcp(
             assert!(headers.get(header::AUTHORIZATION).is_none());
             assert!(headers.get("mcp-session-id").is_none());
             assert_eq!(message["method"], "initialize");
-            return resource_challenge(&provider, "/challenge-resource", Some(BROADER_SCOPE));
+            return initialize_resource_challenge(&provider);
         }
     };
     if bearer != "anonymous" {
@@ -936,6 +1002,8 @@ async fn journey(home: &Path, interrupt: bool) {
     }
     *provider.authorization_query.lock().unwrap() = PROVIDER_QUERY.into();
 
+    // Challenge permissions outrank metadata during first-login selection.
+    *provider.advertised_scopes.lock().unwrap() = vec![BROADER_SCOPE.to_owned()];
     provider.challenge_only.store(true, Ordering::SeqCst);
     let probes = provider.unauthenticated_probes.load(Ordering::Relaxed);
     let callback = callback_for("replace").await;
@@ -1292,6 +1360,87 @@ async fn assert_fresh_scope_visibility(
     assert_eq!(mixed.status(), StatusCode::BAD_REQUEST);
 }
 
+async fn assert_discovered_scope_preflight(
+    app: &Router,
+    cookie: &str,
+    db: &Database,
+    provider: &Provider,
+    prior: &McpOAuthTokenRow,
+) {
+    for scopes in [vec![], vec![BROADER_SCOPE.to_owned()]] {
+        *provider.advertised_scopes.lock().unwrap() = scopes;
+        let response = settings(app, cookie, "POST", START).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({"error":"no_supported_legacy_request"}));
+        expect_ready(app, cookie, ReadyState::Eligible).await;
+        assert!(saved_grant(db).await == *prior);
+    }
+    provider.allow_anonymous.store(false, Ordering::SeqCst);
+    provider.challenge_only.store(true, Ordering::SeqCst);
+    for fixture in [
+        ChallengeFixture::InvalidWhitespace,
+        ChallengeFixture::DuplicateScope,
+        ChallengeFixture::RepeatedHeader,
+    ] {
+        *provider.challenge_fixture.lock().unwrap() = fixture;
+        let response = settings(app, cookie, "POST", START).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"no_supported_legacy_request"})
+        );
+        expect_ready(app, cookie, ReadyState::Eligible).await;
+        assert!(saved_grant(db).await == *prior);
+    }
+    *provider.challenge_fixture.lock().unwrap() = ChallengeFixture::Normal;
+    provider.challenge_only.store(false, Ordering::SeqCst);
+    provider.allow_anonymous.store(true, Ordering::SeqCst);
+    assert_eq!(provider.consents.load(Ordering::Relaxed), 0);
+    assert_eq!(provider.exchanges.load(Ordering::Relaxed), 0);
+    *provider.advertised_scopes.lock().unwrap() = vec![provider.scope.clone()];
+}
+
+async fn assert_old_granted_request_is_rejected(
+    app: &Router,
+    cookie: &str,
+    db: &Database,
+    grant: McpOAuthGrantId,
+    prior: &McpOAuthTokenWrite,
+    browser: &reqwest::Client,
+    base: &str,
+) {
+    // The explicit compatibility API can reproduce the old granted-set request.
+    let link = json_body(start_fresh(app, cookie, grant, &prior.scopes).await).await;
+    let mut url = reqwest::Url::parse(link["authorization_url"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        url.query_pairs().find(|(key, _)| key == "scope").unwrap().1,
+        prior.scopes
+    );
+    url.query_pairs_mut().append_pair("decision", "replace");
+    let redirect = browser.get(url).send().await.unwrap();
+    let callback = redirect.headers()[header::LOCATION].to_str().unwrap();
+    let url = reqwest::Url::parse(callback).unwrap();
+    assert!(url
+        .query_pairs()
+        .any(|(key, value)| key == "error" && value == "invalid_scope"));
+    let response = run_callback(app, callback.strip_prefix(base).unwrap()).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let message = String::from_utf8_lossy(&bytes);
+    assert!(message.contains("No new login was saved"));
+    assert!(message.contains("Ask the connector administrator"));
+    assert!(!message.contains(PRIVATE_TOKEN_ERROR));
+    assert!(!message.contains("/api/mcp/oauth/receipt/"));
+    let saved = saved_grant(db).await;
+    let mut expected = prior.clone();
+    expected.scope_observation = phoenix_core::domain::mcp_consent::ScopeObservation::Unproven;
+    assert!(saved.token == expected);
+    assert_eq!(saved.grant_id, grant);
+}
+
 #[allow(clippy::too_many_lines)]
 async fn expired_legacy_journey(home: &Path) {
     let (provider, base, server) = synthetic_provider(0, false).await;
@@ -1320,7 +1469,7 @@ async fn expired_legacy_journey(home: &Path) {
     .unwrap();
     let mut legacy = McpOAuthTokenWrite {
         consent_request: None,
-        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Unproven,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Reported,
         server_name: SLOT.into(),
         resource_uri: provider.endpoint.clone(),
         scopes: format!("{} fixture.unused", provider.scope),
@@ -1358,7 +1507,16 @@ async fn expired_legacy_journey(home: &Path) {
     assert_expired_replacement_only(&app, &cookie, &db, &manager, &provider, grant).await;
     let expired = saved_grant(&db).await;
     assert_eq!(expired.grant_id, grant);
-    assert!(expired.token == legacy);
+    let mut expected = legacy.clone();
+    expected.scope_observation = phoenix_core::domain::mcp_consent::ScopeObservation::Unproven;
+    assert!(expired.token == expected);
+    let evidence = db
+        .mcp_oauth_consent_evidence(SLOT, grant)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(evidence.request.is_none());
+    assert_eq!(evidence.issued, IssuedScopeEvidence::Reported);
 
     let browser = reqwest::Client::builder()
         .no_proxy()
@@ -1425,6 +1583,17 @@ async fn expired_legacy_journey(home: &Path) {
     assert_eq!(discovery_counts(), before);
     assert_eq!(provider.consents.load(Ordering::Relaxed), 0);
     assert!(saved_grant(&db).await == expired);
+    assert!(db
+        .mcp_oauth_consent_evidence(SLOT, grant)
+        .await
+        .unwrap()
+        .unwrap()
+        .request
+        .is_none());
+    assert_discovered_scope_preflight(&app, &cookie, &db, &provider, &expired).await;
+    assert_old_granted_request_is_rejected(&app, &cookie, &db, grant, &legacy, &browser, &base)
+        .await;
+    assert_eq!(provider.exchanges.load(Ordering::Relaxed), 0);
     assert_changed_ceiling_hides_pending_fresh_link(
         &app,
         &cookie,
@@ -1435,7 +1604,7 @@ async fn expired_legacy_journey(home: &Path) {
     )
     .await;
     for decision in ["stale", "deny", "fresh_broaden", "replace"] {
-        let response = start_fresh(&app, &cookie, grant, &provider.scope).await;
+        let response = settings(&app, &cookie, "POST", START).await;
         assert_eq!(response.status(), StatusCode::OK);
         let link = json_body(response).await;
         expect_ready(
@@ -1521,7 +1690,15 @@ async fn expired_legacy_journey(home: &Path) {
         .unwrap()
         .unwrap();
     let request = evidence.request.unwrap();
-    assert_eq!(request.source, ConsentSource::OwnerReviewedFreshRequest);
+    assert_eq!(
+        request.source,
+        ConsentSource::Ordinary {
+            configured: false,
+            challenge: false,
+            metadata: true,
+            prior: false
+        }
+    );
     assert_eq!(
         request.scope,
         EffectiveScopeV1::Explicit(provider.scope.clone())
@@ -1547,9 +1724,9 @@ async fn expired_legacy_journey(home: &Path) {
     assert_eq!(row["state"], "unauthorized");
     assert!(row["can_reauthorize"].is_null());
     let url = reqwest::Url::parse(row["pending_oauth_url"].as_str().unwrap()).unwrap();
-    assert!(!url
-        .query_pairs()
-        .any(|(key, value)| key == "scope" && value.contains(&provider.scope)));
+    let request = url.query_pairs().find(|(key, _)| key == "scope").unwrap().1;
+    assert_eq!(request, provider.scope);
+    assert!(!request.contains("fixture.unused"));
     assert_eq!(saved_grant(&db).await.grant_id, challenged);
     assert_eq!(provider.exchanges.load(Ordering::Relaxed), exchanges);
     manager.shutdown().await;
@@ -1609,6 +1786,209 @@ async fn assert_expired_replacement_only(
     assert!(metadata.expires_at <= phoenix_time::utc_now().timestamp());
 }
 
+#[allow(clippy::too_many_lines)]
+async fn bound_identity_scope_journey(home: &Path) {
+    const FIVE: &str = "fixture.one fixture.two fixture.three fixture.four fixture.five";
+    const EMAIL: &str = "https://www.googleapis.com/auth/userinfo.email";
+    const PROFILE: &str = "https://www.googleapis.com/auth/userinfo.profile";
+    let requested = format!("{FIVE} email profile");
+    let issued = format!("{FIVE} {EMAIL} email profile");
+    let (provider, base, server) = synthetic_provider_with_scope(0, false, requested.clone()).await;
+    provider.allow_anonymous.store(true, Ordering::SeqCst);
+    *provider.advertised_scopes.lock().unwrap() = requested.split(' ').map(String::from).collect();
+    let db = Database::open_migrated_for_test(home.join("fixture.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let mut state =
+        crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db(db.clone());
+    state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
+    let manager = Arc::clone(&state.mcp_manager);
+    configure_trusted_slot(home, &manager, &provider.endpoint);
+    manager.set_oauth_store(Arc::new(crate::mcp_oauth_store::DbOAuthStore::new(
+        db.clone(),
+    )));
+    manager.set_oauth_redirect_base(base.clone());
+    let registration = phoenix_db::McpOAuthRegistrationRow {
+        auth_server: provider.issuer.clone(),
+        client_id: CLIENT.into(),
+        client_secret: None,
+        token_endpoint_auth_method: "none".into(),
+        redirect_uri: Some(format!("{base}/api/mcp/oauth/callback")),
+    };
+    db.upsert_mcp_oauth_registration(&registration)
+        .await
+        .unwrap();
+    let legacy = McpOAuthTokenWrite {
+        consent_request: None,
+        scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Reported,
+        server_name: SLOT.into(),
+        resource_uri: provider.endpoint.clone(),
+        scopes: format!("{FIVE} {EMAIL} {PROFILE}"),
+        access_token: OLD_ACCESS.into(),
+        refresh_token: None,
+        expires_at: 1,
+        refresh_target: None,
+        loopback_registration_id: None,
+        gmail_desktop_binding: None,
+    };
+    let grant = db.replace_mcp_oauth_token(&legacy).await.unwrap();
+    let before = saved_grant(&db).await;
+    let app = create_router(state);
+    let cookie = owner_session(&app).await;
+    let reload = async || {
+        manager.reload().await.unwrap();
+        manager.wait_for_servers_settled().await;
+    };
+    let refused = async || {
+        let response = settings(&app, &cookie, "POST", START).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"no_supported_legacy_request"})
+        );
+        assert!(saved_grant(&db).await == before);
+    };
+    reload().await;
+    refused().await;
+    let auth_endpoint = format!("{base}/authorize?{PROVIDER_QUERY}");
+    let token_endpoint = format!("{base}/token");
+    let file = home.join("phoenix-ide/config.toml");
+    let configure = |issuer: &str, client: &str, auth: &str, token: &str| {
+        std::fs::write(&file, format!("version = 1\n[mcp_servers.{SLOT}]\ntype = 'http'\nurl = '{}'\n\n[mcp_servers.{SLOT}.oauth.legacyGoogleIdentityScopes]\nissuer = '{issuer}'\nclientId = '{client}'\nauthorizationEndpoint = '{auth}'\ntokenEndpoint = '{token}'\n", provider.endpoint)).unwrap();
+    };
+    for (issuer, client, auth, token) in [
+        (
+            format!("{}/", provider.issuer),
+            CLIENT,
+            auth_endpoint.clone(),
+            token_endpoint.clone(),
+        ),
+        (
+            provider.issuer.clone(),
+            "unbound-client",
+            auth_endpoint.clone(),
+            token_endpoint.clone(),
+        ),
+        (
+            provider.issuer.clone(),
+            CLIENT,
+            format!("{base}/other-authorize"),
+            token_endpoint.clone(),
+        ),
+        (
+            provider.issuer.clone(),
+            CLIENT,
+            auth_endpoint.clone(),
+            format!("{base}/other-token"),
+        ),
+    ] {
+        configure(&issuer, client, &auth, &token);
+        reload().await;
+        refused().await;
+    }
+    configure(&provider.issuer, CLIENT, &auth_endpoint, &token_endpoint);
+    reload().await;
+    *provider.advertised_resource.lock().unwrap() = Some(format!("{base}/other-resource"));
+    refused().await;
+    *provider.advertised_resource.lock().unwrap() = None;
+    db.upsert_mcp_oauth_registration(&phoenix_db::McpOAuthRegistrationRow {
+        redirect_uri: Some(format!("{base}/different-callback")),
+        ..registration.clone()
+    })
+    .await
+    .unwrap();
+    refused().await;
+    db.upsert_mcp_oauth_registration(&registration)
+        .await
+        .unwrap();
+    assert_eq!(provider.exchanges.load(Ordering::Relaxed), 0);
+
+    let browser = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for (scope, stale, expected) in [
+        (
+            Some(json!(format!("{issued} {BROADER_SCOPE}"))),
+            false,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(json!(format!("{issued} email"))),
+            false,
+            StatusCode::BAD_REQUEST,
+        ),
+        (Some(Value::Null), false, StatusCode::BAD_REQUEST),
+        (None, false, StatusCode::BAD_REQUEST),
+        (Some(json!(issued)), true, StatusCode::BAD_REQUEST),
+        (Some(json!(issued)), false, StatusCode::OK),
+    ] {
+        *provider.replacement_scope.lock().unwrap() = scope;
+        let prepared = settings(&app, &cookie, "POST", START).await;
+        assert_eq!(prepared.status(), StatusCode::OK);
+        let link = json_body(prepared).await;
+        let mut url = reqwest::Url::parse(link["authorization_url"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            url.query_pairs().find(|(key, _)| key == "scope").unwrap().1,
+            requested
+        );
+        url.query_pairs_mut().append_pair("decision", "replace");
+        let redirect = browser.get(url).send().await.unwrap();
+        let callback = redirect.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .strip_prefix(&base)
+            .unwrap();
+        if stale {
+            // A scope spelling can be equivalent for comparison without being the same predecessor row.
+            let mut changed = legacy.clone();
+            changed.scopes = requested.clone();
+            assert!(db.refresh_mcp_oauth_token(grant, &changed).await.unwrap());
+        }
+        let response = run_callback(&app, callback).await;
+        assert_eq!(response.status(), expected);
+        if stale {
+            assert_eq!(saved_grant(&db).await.token.scopes, requested);
+            assert!(db.refresh_mcp_oauth_token(grant, &legacy).await.unwrap());
+        }
+        if expected != StatusCode::OK {
+            assert!(saved_grant(&db).await == before);
+        }
+    }
+    let replacement = saved_grant(&db).await;
+    assert_ne!(replacement.grant_id, grant);
+    assert_eq!(replacement.token.scopes, issued);
+    let retained = db
+        .get_mcp_oauth_registration(&provider.issuer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.client_id, registration.client_id);
+    assert_eq!(retained.redirect_uri, registration.redirect_uri);
+    let replacement_target = replacement.token.refresh_target.unwrap();
+    assert_eq!(replacement_target.client_id, registration.client_id);
+    assert_eq!(provider.exchanges.load(Ordering::Relaxed), 5);
+    assert!(manager
+        .bind_native_oauth(SLOT, &provider.endpoint, grant)
+        .await
+        .is_none());
+    let evidence = db
+        .mcp_oauth_consent_evidence(SLOT, replacement.grant_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.issued, IssuedScopeEvidence::Reported);
+    assert_eq!(
+        evidence.request.unwrap().scope,
+        EffectiveScopeV1::Explicit(requested)
+    );
+    ordinary_call(&provider, &manager, NEW_ACCESS).await;
+    manager.shutdown().await;
+    server.abort();
+}
+
 async fn verify_restart(home: &Path) {
     let port = std::fs::read_to_string(home.join("port"))
         .unwrap()
@@ -1626,7 +2006,12 @@ async fn verify_restart(home: &Path) {
     assert_eq!(
         evidence.request,
         Some(ConsentRequestV1 {
-            source: ConsentSource::SavedGrant,
+            source: ConsentSource::Ordinary {
+                configured: false,
+                challenge: false,
+                metadata: true,
+                prior: false
+            },
             scope: EffectiveScopeV1::Explicit(provider.scope.clone()),
         })
     );
@@ -1669,9 +2054,12 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
         let restart_home = interrupted.path().canonicalize().unwrap();
         let expired = tempfile::tempdir().unwrap();
         let expired_home = expired.path().canonicalize().unwrap();
+        let bound = tempfile::tempdir().unwrap();
+        let bound_home = bound.path().canonicalize().unwrap();
         for (home, phase, marker) in [
             (&home, "normal", COMPLETE),
             (&expired_home, "expired", COMPLETE),
+            (&bound_home, "identity", COMPLETE),
             (&restart_home, "interrupt", CUTOVER_INTERRUPTED),
             (&restart_home, "restart", COMPLETE),
         ] {
@@ -1713,6 +2101,7 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
                     match std::env::var("PHOENIX_TEST_REAUTH_PHASE").unwrap().as_str() {
                         "normal" => journey(Path::new(&home), false).await,
                         "expired" => expired_legacy_journey(Path::new(&home)).await,
+                        "identity" => bound_identity_scope_journey(Path::new(&home)).await,
                         "interrupt" => journey(Path::new(&home), true).await,
                         "restart" => verify_restart(Path::new(&home)).await,
                         _ => panic!("unknown fixture phase"),

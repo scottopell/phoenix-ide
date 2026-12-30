@@ -2958,30 +2958,10 @@ export const api = {
     return resp.json();
   },
 
-  async getMcpFreshScopeCeiling(slot: string, predecessor: string): Promise<string[]> {
-    const query = new URLSearchParams({ fresh_scope_slot: slot, fresh_scope_predecessor: predecessor });
-    const response = await fetch(`/api/mcp/status?${query}`, { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) throw new Error('Saved permissions are no longer available for this review. Check sign-in status before trying again.');
-    const result: unknown = await response.json();
-    if (typeof result !== 'object' || result === null || !('predecessor' in result) || result.predecessor !== predecessor
-      || !('saved_scope_ceiling' in result) || !Array.isArray(result.saved_scope_ceiling)) {
-      throw new Error('Saved permissions did not match this review.');
-    }
-    const ceiling: unknown[] = result.saved_scope_ceiling;
-    if (ceiling.length === 0 || ceiling.length > 8192
-        || !ceiling.every((token): token is string => typeof token === 'string' && token.length > 0 && !/[^\x21\x23-\x5b\x5d-\x7e]/.test(token))
-        || new Set(ceiling).size !== ceiling.length || ceiling.join(' ').length > 16384) {
-      throw new Error('Saved permissions could not be verified for this review.');
-    }
-    return ceiling;
-  },
-
-  async reauthorizeMcpServer(name: string, replacePredecessor?: string, selection?: true | { predecessor: string; permissions: string }): Promise<{ authorization_url: string; attempt_id: string } | { error: 'provider_scope_conflict' | 'fresh_request_not_within_saved_ceiling' }> {
-    const fresh = selection === true ? undefined : selection;
-    if ((replacePredecessor !== undefined && fresh !== undefined) || (replacePredecessor === undefined && selection === true)) throw new Error('Choose one sign-in request');
-    const review = fresh === undefined
-      ? (replacePredecessor === undefined ? undefined : { replace_predecessor: replacePredecessor, ...(selection === true && { gmail_management: true }) })
-      : { fresh_permissions: fresh.permissions, fresh_predecessor: fresh.predecessor };
+  async reauthorizeMcpServer(name: string, replacePredecessor?: string, selection?: true): Promise<{ authorization_url: string; attempt_id: string } | { error: 'provider_scope_conflict' | 'no_supported_legacy_request' }> {
+    const review = replacePredecessor === undefined ? undefined : {
+      replace_predecessor: replacePredecessor, ...(selection === true && { gmail_management: true }),
+    };
     const resp = await fetch(`/api/mcp/servers/${encodeURIComponent(name)}/reauthorize`, {
       method: 'POST', cache: 'no-store',
       ...(review === undefined ? {} : {
@@ -2990,7 +2970,7 @@ export const api = {
     });
     if (resp.status === 409) {
       const body: unknown = await resp.json().catch(() => null);
-      if (body && typeof body === 'object' && 'error' in body && (body.error === 'provider_scope_conflict' || body.error === 'fresh_request_not_within_saved_ceiling')) {
+      if (body && typeof body === 'object' && 'error' in body && (body.error === 'provider_scope_conflict' || body.error === 'no_supported_legacy_request')) {
         return { error: body.error };
       }
     }

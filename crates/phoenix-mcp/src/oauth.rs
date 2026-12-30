@@ -17,7 +17,9 @@ use phoenix_core::domain::mcp_consent::{
 use phoenix_core::mcp_oauth_grant::{
     exact_gmail_desktop_scopes, GMAIL_DESKTOP_MANAGEMENT_SCOPES, GMAIL_DESKTOP_READ_SCOPES,
 };
-use phoenix_core::mcp_oauth_grant::{RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind};
+use phoenix_core::mcp_oauth_grant::{
+    ReadyReplacementScopeCeiling, RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -175,7 +177,7 @@ pub trait OAuthStore: Send + Sync {
     async fn replace_ready_token(
         &self,
         _predecessor: McpOAuthGrantId,
-        _expected_scopes: &[String],
+        _ceiling: ReadyReplacementScopeCeiling<'_>,
         _expected_target: Option<&McpOAuthRefreshTarget>,
         _registration: &OAuthRegistrationRecord,
         _replacement: McpOAuthGrantId,
@@ -506,7 +508,7 @@ impl OAuthStore for MemoryOAuthStore {
     async fn replace_ready_token(
         &self,
         predecessor: McpOAuthGrantId,
-        expected_scopes: &[String],
+        ceiling: ReadyReplacementScopeCeiling<'_>,
         expected_target: Option<&McpOAuthRefreshTarget>,
         registration: &OAuthRegistrationRecord,
         replacement: McpOAuthGrantId,
@@ -540,10 +542,17 @@ impl OAuthStore for MemoryOAuthStore {
             || old.token.loopback_registration_id != token.loopback_registration_id
             || token.expires_at <= now_unix()
             || token.scopes.is_empty()
-            || !token
-                .scopes
-                .iter()
-                .all(|scope| expected_scopes.contains(scope))
+            || !match ceiling {
+                ReadyReplacementScopeCeiling::Literal(expected) => {
+                    token.scopes.iter().all(|scope| expected.contains(scope))
+                }
+                ReadyReplacementScopeCeiling::LegacyGoogleIdentity(_) => {
+                    expected_target.is_none()
+                        && token.scope_observation == ScopeObservation::Reported
+                        && !token.scopes.iter().any(|scope| scope.contains(' '))
+                        && ceiling.covers(&token.scopes.join(" "))
+                }
+            }
             || old.token.refresh_target.as_ref() != expected_target
             || expected_target.is_some_and(|expected| {
                 token.refresh_target.as_ref() != Some(expected)
@@ -558,8 +567,8 @@ impl OAuthStore for MemoryOAuthStore {
                     || expected_target.is_none()
                     || token.loopback_registration_id.is_some()
             })
-            || old.token.scopes != expected_scopes
-            || expected_scopes.is_empty()
+            || old.token.scopes != ceiling.raw()
+            || ceiling.raw().is_empty()
         {
             return Ok(false);
         }
@@ -829,6 +838,62 @@ pub fn parse_bearer_challenge(header: &str) -> HashMap<String, String> {
     params
 }
 
+/// Accept only one unambiguous Bearer challenge for legacy replacement.
+/// The ordinary compatibility parser deliberately accepts more inputs.
+pub(super) fn exact_legacy_bearer_challenge(header: &str) -> Option<HashMap<String, String>> {
+    if !starts_with_bearer(header.trim_start()) {
+        return None;
+    }
+    let rest = header.trim_start().get(6..)?.trim();
+    let mut result = HashMap::new();
+    if rest.is_empty() {
+        return Some(result);
+    }
+    let mut quoted = false;
+    let params = rest.split(|ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        ch == ',' && !quoted
+    });
+    for param in params {
+        let (key, value) = param.split_once('=')?;
+        let key = key.trim();
+        let value = value.trim();
+        if !http_token(key) {
+            return None;
+        }
+        let value = if let Some(value) = value.strip_prefix('"') {
+            let value = value.strip_suffix('"')?;
+            if value
+                .bytes()
+                .any(|b| b == b'"' || b == b'\\' || b.is_ascii_control())
+            {
+                return None;
+            }
+            value
+        } else if http_token(value) {
+            value
+        } else {
+            return None;
+        };
+        if result
+            .insert(key.to_ascii_lowercase(), value.to_owned())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+fn http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 /// Whether a 403 challenge is an `insufficient_scope` step-up request
 /// (REQ-MCP-012) rather than a plain authorization denial.
 #[must_use]
@@ -932,6 +997,8 @@ pub enum IssuerTrust {
     /// MUST equal it. This is the RFC 8414 §3.3 / RFC 9207 mix-up defense for
     /// an issuer named directly (an operator-pinned authorization server).
     Strict,
+    /// Compare the advertised identifier byte for byte before key normalization.
+    Exact,
     /// The fetch URL came from the resource's own Protected Resource Metadata
     /// `authorization_servers` list — a hop already trusted by virtue of the
     /// resource being configured. Accept the metadata's self-declared `issuer`
@@ -994,7 +1061,10 @@ pub(crate) fn broker_oauth_http_client() -> Result<reqwest::Client, String> {
         .map_err(|_| "failed to build broker OAuth HTTP client".into())
 }
 
-async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, OAuthRequestError> {
+async fn fetch_json<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<T, OAuthRequestError> {
     let response = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -1092,6 +1162,7 @@ fn auth_server_issuer_from_metadata(doc: &Value) -> Option<&str> {
 pub(super) enum ResourceMetadataDiscovery {
     AllowOriginFallback,
     AdvertisedOnly,
+    BoundLegacyProxy,
 }
 
 /// Locate the Protected Resource Metadata for an MCP endpoint (REQ-MCP-009):
@@ -1132,21 +1203,23 @@ pub(super) async fn discover_protected_resource_metadata(
 
     let mut errors = Vec::new();
     for candidate in &candidates {
-        match fetch_json(client, candidate).await {
-            Ok(doc) => {
-                let authorization_servers = string_list(doc.get("authorization_servers"));
-                if authorization_servers.is_empty() {
-                    errors.push(OAuthRequestError::Permanent(
-                        "protected resource metadata: no authorization_servers".to_string(),
-                    ));
-                    continue;
-                }
-                return Ok(ProtectedResourceMetadata {
-                    authorization_servers,
+        let result = if matches!(discovery, ResourceMetadataDiscovery::BoundLegacyProxy) {
+            fetch_bound_legacy_resource_metadata(client, candidate, mcp_url).await
+        } else {
+            fetch_json::<Value>(client, candidate)
+                .await
+                .map(|doc| ProtectedResourceMetadata {
+                    authorization_servers: string_list(doc.get("authorization_servers")),
                     scopes_supported: string_list(doc.get("scopes_supported")),
-                });
-            }
-            Err(e) => errors.push(e),
+                })
+        };
+        match result {
+            Ok(metadata) if !metadata.authorization_servers.is_empty() => return Ok(metadata),
+            Ok(_) => errors.push(OAuthRequestError::Permanent(
+                "protected resource metadata: no authorization_servers".to_owned(),
+            )),
+            Err(error @ OAuthRequestError::Rejected(_)) => return Err(error),
+            Err(error) => errors.push(error),
         }
     }
     // Compatibility fallback for providers that protect an MCP resource with
@@ -1159,7 +1232,9 @@ pub(super) async fn discover_protected_resource_metadata(
     // MCP endpoint.
     let fallback_origin = match discovery {
         ResourceMetadataDiscovery::AllowOriginFallback => origin_from_url(mcp_url),
-        ResourceMetadataDiscovery::AdvertisedOnly => None,
+        ResourceMetadataDiscovery::AdvertisedOnly | ResourceMetadataDiscovery::BoundLegacyProxy => {
+            None
+        }
     };
     if let Some(origin) = fallback_origin {
         for candidate in as_metadata_candidates(&origin) {
@@ -1188,6 +1263,30 @@ pub(super) async fn discover_protected_resource_metadata(
         "protected resource metadata not found (RFC 9728)",
         &errors,
     ))
+}
+
+async fn fetch_bound_legacy_resource_metadata(
+    client: &reqwest::Client,
+    candidate: &str,
+    mcp_url: &str,
+) -> Result<ProtectedResourceMetadata, OAuthRequestError> {
+    #[derive(serde::Deserialize)]
+    struct BoundMetadata {
+        resource: String,
+        authorization_servers: Vec<String>,
+        #[serde(default)]
+        scopes_supported: Vec<String>,
+    }
+    let metadata = fetch_json::<BoundMetadata>(client, candidate).await?;
+    if metadata.resource != canonical_resource(mcp_url) {
+        return Err(OAuthRequestError::Rejected(
+            "The configured legacy OAuth proxy's resource metadata does not match".into(),
+        ));
+    }
+    Ok(ProtectedResourceMetadata {
+        authorization_servers: metadata.authorization_servers,
+        scopes_supported: metadata.scopes_supported,
+    })
 }
 
 /// The identity of an authorization server as a registration key: trailing
@@ -1250,11 +1349,14 @@ fn check_advertised_issuer(advertised: &str, fetch_url: &str, trust: IssuerTrust
     if advertised.is_empty() {
         return IssuerCheck::Rejected("metadata declares no issuer".to_string());
     }
-    if advertised.trim_end_matches('/') == fetch_url.trim_end_matches('/') {
+    if advertised == fetch_url
+        || (!matches!(trust, IssuerTrust::Exact)
+            && advertised.trim_end_matches('/') == fetch_url.trim_end_matches('/'))
+    {
         return IssuerCheck::Ok;
     }
     match trust {
-        IssuerTrust::Strict => IssuerCheck::Rejected(
+        IssuerTrust::Strict | IssuerTrust::Exact => IssuerCheck::Rejected(
             "advertised issuer does not match the expected authorization server".to_string(),
         ),
         IssuerTrust::ResourceAdvertised => IssuerCheck::Accepted,
@@ -1285,7 +1387,7 @@ pub async fn fetch_auth_server_metadata(
 
     let mut errors = Vec::new();
     for candidate in &candidates {
-        let doc = match fetch_json(client, candidate).await {
+        let doc = match fetch_json::<Value>(client, candidate).await {
             Ok(doc) => doc,
             Err(e) => {
                 errors.push(e);
@@ -1538,6 +1640,8 @@ pub enum OAuthRequestError {
     Transport(String),
     /// Invalid configuration/protocol/TLS or explicit client/callback setup boundary.
     Permanent(String),
+    /// The retained legacy path could not prove one challenge's parameters.
+    AmbiguousLegacyChallenge,
     /// Temporary HTTP failure; preserve the server-directed delay.
     Retryable {
         detail: String,
@@ -1548,6 +1652,9 @@ pub enum OAuthRequestError {
 impl std::fmt::Display for OAuthRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::AmbiguousLegacyChallenge => {
+                f.write_str("The legacy sign-in challenge is ambiguous")
+            }
             Self::Rejected(detail)
             | Self::Transport(detail)
             | Self::Permanent(detail)
@@ -1588,7 +1695,7 @@ impl OAuthRequestError {
             .filter_map(|error| match error {
                 Self::Retryable { minimum, .. } => Some(*minimum),
                 Self::Transport(_) => Some(std::time::Duration::ZERO),
-                Self::Rejected(_) | Self::Permanent(_) => None,
+                Self::Rejected(_) | Self::Permanent(_) | Self::AmbiguousLegacyChallenge => None,
             })
             .max();
         let detail = format!(
@@ -2742,6 +2849,25 @@ mod tests {
             assert!(!failure.to_string().contains(marker));
             assert!(!refresh.to_string().contains(marker));
         }
+    }
+
+    #[test]
+    fn bounded_legacy_challenge_rejects_ambiguous_parameters() {
+        let challenge = r#"Bearer resource_metadata="https://fixture.invalid/meta?hint=a,b", scope="read,events""#;
+        assert_eq!(
+            exact_legacy_bearer_challenge(challenge).unwrap()["scope"],
+            "read,events"
+        );
+        for suffix in [
+            r#", scope="read""#,
+            r#", Scope="read""#,
+            r#", Bearer scope="read""#,
+            ", scope=\"unclosed",
+        ] {
+            assert!(exact_legacy_bearer_challenge(&format!("{challenge}{suffix}")).is_none());
+        }
+        let repeated = format!(r#"{challenge}, scope="read""#);
+        assert_eq!(parse_bearer_challenge(&repeated)["scope"], "read");
     }
 
     #[test]

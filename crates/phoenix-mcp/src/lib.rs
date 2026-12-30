@@ -1993,9 +1993,13 @@ impl FlowSnapshot {
         oauth: &OAuthRuntime,
         name: &str,
         code: &str,
+        pin_token_endpoint: bool,
     ) -> Result<(oauth::TokenResponse, Option<Arc<GmailDesktopDispatch>>), OAuthCallbackError> {
         if !self.registration.is_gmail_desktop() {
-            return Ok((self.exchange_ordinary(code).await?, None));
+            return Ok((
+                self.exchange_ordinary(code, pin_token_endpoint).await?,
+                None,
+            ));
         }
         let desktop = oauth
             .gmail_desktop_dispatch(name, &self.config)
@@ -2015,13 +2019,19 @@ impl FlowSnapshot {
     async fn exchange_ordinary(
         &self,
         code: &str,
+        pin_token_endpoint: bool,
     ) -> Result<oauth::TokenResponse, OAuthCallbackError> {
         let registration = match &self.registration {
             Registration::Shared(registration) => registration,
             Registration::Loopback(registration) => &registration.credentials,
             Registration::GmailDesktop(_) => return Err(OAuthCallbackError::GrantValidation),
         };
-        let client = oauth::oauth_http_client().map_err(|_| OAuthCallbackError::Transport)?;
+        let client = if pin_token_endpoint {
+            oauth::pinned_oauth_http_client()
+        } else {
+            oauth::oauth_http_client()
+        }
+        .map_err(|_| OAuthCallbackError::Transport)?;
         oauth::exchange_code(
             &client,
             &self.token_endpoint,
@@ -2298,6 +2308,9 @@ impl RefreshFailure {
             }
             oauth::OAuthRequestError::Rejected(detail)
             | oauth::OAuthRequestError::Permanent(detail) => Self::Permanent(detail),
+            oauth::OAuthRequestError::AmbiguousLegacyChallenge => {
+                Self::Permanent(error.to_string())
+            }
         }
     }
 }
@@ -2361,22 +2374,18 @@ async fn resolve_authorization_server(
     client: &reqwest::Client,
     prm: &oauth::ProtectedResourceMetadata,
     lookup: RegistrationLookup<'_>,
-    retained_issuer: Option<&str>,
+    retained_issuer: Option<(&str, oauth::IssuerTrust)>,
     accept_registration: impl Fn(&Registration) -> bool,
 ) -> Result<(oauth::AuthServerMetadata, Option<Registration>), oauth::OAuthRequestError> {
     let store = oauth_rt.store();
-    let issuers = authorization_servers_for_lookup(prm, retained_issuer)?;
+    let issuers = authorization_servers_for_lookup(prm, retained_issuer.map(|(issuer, _)| issuer))?;
     let mut fallback: Option<oauth::AuthServerMetadata> = None;
     let mut errors = Vec::new();
     for issuer in issuers {
         let metadata = match oauth::fetch_auth_server_metadata(
             client,
             &issuer,
-            if retained_issuer.is_some() {
-                oauth::IssuerTrust::Strict
-            } else {
-                oauth::IssuerTrust::ResourceAdvertised
-            },
+            retained_issuer.map_or(oauth::IssuerTrust::ResourceAdvertised, |(_, trust)| trust),
         )
         .await
         {
@@ -2561,6 +2570,9 @@ fn token_refresh_failure(error: oauth::OAuthRequestError) -> RefreshFailure {
     match error {
         oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
         oauth::OAuthRequestError::Permanent(detail) => RefreshFailure::Permanent(detail),
+        oauth::OAuthRequestError::AmbiguousLegacyChallenge => {
+            RefreshFailure::Permanent(error.to_string())
+        }
         oauth::OAuthRequestError::Transport(detail) => {
             RefreshFailure::Transient(detail, Duration::ZERO)
         }
@@ -2604,6 +2616,7 @@ async fn discover_refresh_target(
                 oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
                 error @ (oauth::OAuthRequestError::Transport(_)
                 | oauth::OAuthRequestError::Permanent(_)
+                | oauth::OAuthRequestError::AmbiguousLegacyChallenge
                 | oauth::OAuthRequestError::Retryable { .. }) => RefreshFailure::metadata(error),
             })?;
     let registration = registration.ok_or_else(|| {
@@ -3075,9 +3088,16 @@ async fn begin_oauth_flow(
 
 struct RetainedOAuthRequest {
     issuer: Option<String>,
-    consent_source: ConsentSource,
-    scopes: Vec<String>,
+    scope_request: RetainedScopeRequest,
     loopback_registration_id: Option<i64>,
+}
+
+enum RetainedScopeRequest {
+    Explicit {
+        scopes: Vec<String>,
+        source: ConsentSource,
+    },
+    Discover,
 }
 
 fn matches_retained_oauth_registration(
@@ -3099,10 +3119,6 @@ fn matches_retained_oauth_registration(
                 .is_none_or(|id| id == &credentials.client_id)
                 && (!config.require_sign_in || public_client(credentials))
         })
-}
-
-fn retained_consent_source(request: &RetainedOAuthRequest) -> ConsentSource {
-    request.consent_source
 }
 
 fn ordinary_oauth_scopes(
@@ -3140,42 +3156,98 @@ fn ordinary_oauth_scopes(
     )
 }
 
-async fn ready_resource_metadata_challenge(url: &str) -> Option<HashMap<String, String>> {
-    let response = oauth::pinned_oauth_http_client().ok()?.post(url)
+async fn ready_resource_metadata_challenge(
+    url: &str,
+    strict: bool,
+) -> Result<Option<HashMap<String, String>>, oauth::OAuthRequestError> {
+    let client = oauth::pinned_oauth_http_client().map_err(oauth::OAuthRequestError::Permanent)?;
+    let response = client.post(url)
         .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
         .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params(http::STREAMABLE_HTTP_VERSION, serde_json::json!({}))}))
-        .send().await.ok()?;
-    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
-        return None;
-    }
-    let challenge = response
+        .send().await.ok();
+    let Some(response) =
+        response.filter(|response| response.status() == reqwest::StatusCode::UNAUTHORIZED)
+    else {
+        return Ok(None);
+    };
+    let mut values = response
         .headers()
-        .get(reqwest::header::WWW_AUTHENTICATE)?
-        .to_str()
-        .ok()?;
-    // Only use the metadata link, never challenge scopes or a bearer.
-    let metadata = oauth::parse_bearer_challenge(challenge).remove("resource_metadata")?;
-    Some(HashMap::from([("resource_metadata".into(), metadata)]))
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let challenge = if strict {
+        let ambiguous = oauth::OAuthRequestError::AmbiguousLegacyChallenge;
+        if values.next().is_some() {
+            return Err(ambiguous);
+        }
+        oauth::exact_legacy_bearer_challenge(
+            value
+                .to_str()
+                .map_err(|_| oauth::OAuthRequestError::AmbiguousLegacyChallenge)?,
+        )
+        .ok_or(ambiguous)?
+    } else {
+        let Ok(value) = value.to_str() else {
+            return Ok(None);
+        };
+        oauth::parse_bearer_challenge(value)
+    };
+    Ok((strict || challenge.contains_key("resource_metadata")).then_some(challenge))
 }
 
 async fn discover_oauth_resource_metadata(
     client: &reqwest::Client,
     url: &str,
-    challenge: &HashMap<String, String>,
+    challenge: &mut HashMap<String, String>,
     retained: Option<&RetainedOAuthRequest>,
+    bound_legacy_proxy: bool,
 ) -> Result<oauth::ProtectedResourceMetadata, oauth::OAuthRequestError> {
-    use oauth::ResourceMetadataDiscovery::{AdvertisedOnly, AllowOriginFallback};
-    let discovery = if retained.is_some_and(|request| request.issuer.is_some()) {
+    use oauth::ResourceMetadataDiscovery::{AdvertisedOnly, AllowOriginFallback, BoundLegacyProxy};
+    let strict = retained
+        .is_some_and(|request| matches!(request.scope_request, RetainedScopeRequest::Discover));
+    let issuer_retained = retained.is_some_and(|request| request.issuer.is_some());
+    let discovery = if bound_legacy_proxy {
+        BoundLegacyProxy
+    } else if issuer_retained || strict {
         AdvertisedOnly
     } else {
         AllowOriginFallback
     };
     match oauth::discover_protected_resource_metadata(client, url, challenge, discovery).await {
         Err(error) if retained.is_some() => {
-            let Some(discovered) = ready_resource_metadata_challenge(url).await else {
+            if bound_legacy_proxy && matches!(error, oauth::OAuthRequestError::Rejected(_)) {
                 return Err(error);
-            };
-            oauth::discover_protected_resource_metadata(client, url, &discovered, discovery).await
+            }
+            match ready_resource_metadata_challenge(url, strict).await? {
+                Some(discovered) if discovered.contains_key("resource_metadata") => {
+                    let prm = oauth::discover_protected_resource_metadata(
+                        client,
+                        url,
+                        &discovered,
+                        discovery,
+                    )
+                    .await?;
+                    if strict {
+                        *challenge = discovered;
+                    }
+                    Ok(prm)
+                }
+                discovered if strict && !bound_legacy_proxy && !issuer_retained => {
+                    if let Some(discovered) = discovered {
+                        *challenge = discovered;
+                    }
+                    oauth::discover_protected_resource_metadata(
+                        client,
+                        url,
+                        challenge,
+                        AllowOriginFallback,
+                    )
+                    .await
+                }
+                Some(_) | None => Err(error),
+            }
         }
         result => result,
     }
@@ -3227,12 +3299,19 @@ async fn prepare_oauth_flow(
         })?,
     };
     let desktop = gmail_desktop_mode(entry) != GmailDesktopMode::Off;
+    let legacy_proxy = retained
+        .as_ref()
+        .filter(|request| matches!(request.scope_request, RetainedScopeRequest::Discover))
+        .and(configured_oauth)
+        .and_then(|config| config.legacy_google_identity_proxy.as_deref());
     let client = if desktop {
         oauth::gmail_desktop_token_client()?
+    } else if legacy_proxy.is_some() {
+        oauth::pinned_oauth_http_client().map_err(oauth::OAuthRequestError::Permanent)?
     } else {
         oauth::oauth_http_client().map_err(oauth::OAuthRequestError::Permanent)?
     };
-    let challenge = www_authenticate
+    let mut challenge = www_authenticate
         .map(oauth::parse_bearer_challenge)
         .unwrap_or_default();
     let (metadata, registration, scopes, consent_source) = if desktop {
@@ -3258,16 +3337,29 @@ async fn prepare_oauth_flow(
         (
             metadata,
             registration,
-            retained
-                .as_ref()
-                .map_or_else(|| scopes.to_vec(), |request| request.scopes.clone()),
-            retained
-                .as_ref()
-                .map_or(ConsentSource::DesktopConfiguration, retained_consent_source),
+            match retained.as_ref().map(|request| &request.scope_request) {
+                Some(RetainedScopeRequest::Explicit { scopes, .. }) => scopes.clone(),
+                Some(RetainedScopeRequest::Discover) | None => scopes.to_vec(),
+            },
+            match retained.as_ref().map(|request| &request.scope_request) {
+                Some(RetainedScopeRequest::Explicit { source, .. }) => *source,
+                Some(RetainedScopeRequest::Discover) | None => ConsentSource::DesktopConfiguration,
+            },
         )
     } else {
-        let prm =
-            discover_oauth_resource_metadata(&client, url, &challenge, retained.as_ref()).await?;
+        let prm = discover_oauth_resource_metadata(
+            &client,
+            url,
+            &mut challenge,
+            retained.as_ref(),
+            legacy_proxy.is_some(),
+        )
+        .await?;
+        if legacy_proxy.is_some_and(|proxy| !prm.authorization_servers.contains(&proxy.issuer)) {
+            return Err(oauth::OAuthRequestError::Rejected(
+                "The configured legacy OAuth proxy is not advertised for the resource".into(),
+            ));
+        }
         let bound = if let Some(id) = retained
             .as_ref()
             .and_then(|request| request.loopback_registration_id)
@@ -3299,7 +3391,11 @@ async fn prepare_oauth_flow(
             lookup,
             retained
                 .as_ref()
-                .and_then(|request| request.issuer.as_deref()),
+                .and_then(|request| request.issuer.as_deref())
+                .map(|issuer| (issuer, oauth::IssuerTrust::Strict))
+                .or_else(|| {
+                    legacy_proxy.map(|proxy| (proxy.issuer.as_str(), oauth::IssuerTrust::Exact))
+                }),
             |cached| {
                 retained.as_ref().is_none_or(|retained| {
                     matches_retained_oauth_registration(
@@ -3332,17 +3428,22 @@ async fn prepare_oauth_flow(
             .await
             .map_err(oauth::OAuthRequestError::Permanent)?
         };
-        let (scopes, consent_source) = retained.as_ref().map_or_else(
-            || {
-                ordinary_oauth_scopes(
-                    configured_oauth,
-                    &challenge,
-                    prm.scopes_supported,
-                    &extra_scopes,
-                )
-            },
-            |request| (request.scopes.clone(), retained_consent_source(request)),
-        );
+        if legacy_proxy.is_some_and(|proxy| !proxy.matches(&metadata, registration.credentials())) {
+            return Err(oauth::OAuthRequestError::Rejected(
+                "The configured legacy OAuth proxy does not match discovery and registration"
+                    .into(),
+            ));
+        }
+        let (scopes, consent_source) = match retained.as_ref().map(|request| &request.scope_request)
+        {
+            Some(RetainedScopeRequest::Explicit { scopes, source }) => (scopes.clone(), *source),
+            Some(RetainedScopeRequest::Discover) | None => ordinary_oauth_scopes(
+                configured_oauth,
+                &challenge,
+                prm.scopes_supported,
+                &extra_scopes,
+            ),
+        };
         (metadata, registration, scopes, consent_source)
     };
 
@@ -3369,10 +3470,21 @@ async fn prepare_oauth_flow(
             .append_pair("prompt", "consent select_account");
         auth_url = url.to_string();
     }
+    let scope = if retained
+        .as_ref()
+        .is_some_and(|request| matches!(request.scope_request, RetainedScopeRequest::Discover))
+        && challenge
+            .get("scope")
+            .is_some_and(|raw| !oauth::exact_scope_evidence(raw))
+    {
+        EffectiveScopeV1::Unproven
+    } else {
+        observe_effective_consent_scope(&auth_url, &scopes)
+    };
     let flow = PendingAuthFlow {
         consent_request: Some(ConsentRequestV1 {
             source: consent_source,
-            scope: observe_effective_consent_scope(&auth_url, &scopes),
+            scope,
         }),
         www_authenticate: www_authenticate.map(str::to_owned),
         owner: None,
@@ -4222,7 +4334,9 @@ impl McpClientManager {
             (name.clone(), flow.snapshot())
         };
 
-        let (response, desktop) = flow.exchange_for_slot(&self.oauth, &name, code).await?;
+        let (response, desktop) = flow
+            .exchange_for_slot(&self.oauth, &name, code, false)
+            .await?;
 
         // Resolve the flow BEFORE persisting -- and only if it is still the
         // one this callback authorized. A reload may have cancelled/replaced
@@ -8559,7 +8673,8 @@ impl McpClientManager {
                     oauth::OAuthRequestError::Transport(_) => Some(Duration::ZERO),
                     oauth::OAuthRequestError::Retryable { minimum, .. } => Some(*minimum),
                     oauth::OAuthRequestError::Permanent(_)
-                    | oauth::OAuthRequestError::Rejected(_) => None,
+                    | oauth::OAuthRequestError::Rejected(_)
+                    | oauth::OAuthRequestError::AmbiguousLegacyChallenge => None,
                 };
                 ConnectFailure {
                     message: format!("MCP server '{name}': OAuth authorization failed: {error}"),
@@ -8860,6 +8975,45 @@ impl McpClientManager {
         Some(())
     }
 
+    fn apply_native_legacy_google_identity_proxy(
+        entry: &Value,
+        config: &mut McpServerConfig,
+    ) -> Option<()> {
+        if let Some(value) = entry
+            .get("oauth")
+            .and_then(|oauth| oauth.get("legacyGoogleIdentityScopes"))
+        {
+            let McpServerConfig::Http {
+                auth: HttpAuth::OAuth(oauth),
+                url,
+                ..
+            } = config
+            else {
+                return None;
+            };
+            let proxy: LegacyGoogleIdentityProxy = serde_json::from_value(value.clone()).ok()?;
+            if oauth.gmail_desktop != GmailDesktopMode::Off
+                || proxy.client_id.trim().is_empty()
+                || oauth
+                    .client_id
+                    .as_ref()
+                    .is_some_and(|id| id != &proxy.client_id)
+                || ![
+                    url.as_str(),
+                    &proxy.issuer,
+                    &proxy.authorization_endpoint,
+                    &proxy.token_endpoint,
+                ]
+                .into_iter()
+                .all(valid_legacy_proxy_url)
+            {
+                return None;
+            }
+            oauth.legacy_google_identity_proxy = Some(Box::new(proxy));
+        }
+        Some(())
+    }
+
     fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
         let mut config = Self::classify_config_entry_inner(name, entry, true)?;
         Self::apply_native_ember_sharing(entry, &mut config)?;
@@ -8924,6 +9078,7 @@ impl McpClientManager {
             }
             oauth.gmail_desktop_management = value.as_bool()?;
         }
+        Self::apply_native_legacy_google_identity_proxy(entry, &mut config)?;
         let valid_string_map = |key| {
             entry.get(key).is_none_or(|raw| {
                 raw.as_object()
@@ -9348,10 +9503,64 @@ pub struct OAuthConfig {
     pub client_id: Option<String>,
     pub callback: Option<LoopbackCallback>,
     pub scopes: Vec<String>,
+    legacy_google_identity_proxy: Option<Box<LegacyGoogleIdentityProxy>>,
     require_sign_in: bool,
     gmail_desktop: GmailDesktopMode,
     gmail_desktop_management: bool,
     share_ember_tools: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyGoogleIdentityProxy {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    client_id: String,
+}
+
+impl LegacyGoogleIdentityProxy {
+    fn matches(
+        &self,
+        metadata: &oauth::AuthServerMetadata,
+        registration: &OAuthRegistrationRecord,
+    ) -> bool {
+        metadata.issuer == registration.auth_server
+            && self.client_id == registration.client_id
+            && self.authorization_endpoint == metadata.authorization_endpoint
+            && self.token_endpoint == metadata.token_endpoint
+            && [&self.authorization_endpoint, &self.token_endpoint]
+                .into_iter()
+                .all(|endpoint| {
+                    reqwest::Url::parse(endpoint).is_ok_and(|url| {
+                        !url.query_pairs().any(|(key, _)| {
+                            [
+                                "client_id",
+                                "resource",
+                                "redirect_uri",
+                                "state",
+                                "response_type",
+                                "code_challenge",
+                                "code_challenge_method",
+                            ]
+                            .iter()
+                            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+                        })
+                    })
+                })
+    }
+}
+
+fn valid_legacy_proxy_url(text: &str) -> bool {
+    reqwest::Url::parse(text).is_ok_and(|url| {
+        url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && (url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -9802,6 +10011,7 @@ mod tests {
             share_ember_tools: false,
             scopes: vec!["fixture.read".into(), "fixture.write".into()],
             callback: None,
+            legacy_google_identity_proxy: None,
         };
         let token = OAuthTokenWrite {
             consent_request: None,

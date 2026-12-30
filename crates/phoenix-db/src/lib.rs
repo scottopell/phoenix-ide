@@ -1052,7 +1052,9 @@ use phoenix_core::mcp_oauth_grant::{
 pub use phoenix_core::mcp_oauth_grant::{
     GmailDesktopBinding, McpOAuthGrantId, McpOAuthRefreshTarget, NativeOAuthGrantCandidate,
 };
-use phoenix_core::mcp_oauth_grant::{RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind};
+use phoenix_core::mcp_oauth_grant::{
+    ReadyReplacementScopeCeiling, RemovableGmailDesktopGrant, RemovableGmailDesktopGrantKind,
+};
 
 /// OAuth credentials for one MCP server, audience-bound to `resource_uri`.
 /// `scopes` is space-separated; `expires_at` is Unix seconds.
@@ -4796,7 +4798,7 @@ impl Database {
     pub async fn replace_ready_mcp_oauth_token(
         &self,
         predecessor: McpOAuthGrantId,
-        expected_scopes: &[String],
+        ceiling: ReadyReplacementScopeCeiling<'_>,
         expected_target: Option<&McpOAuthRefreshTarget>,
         registration: &McpOAuthRegistrationRow,
         replacement: McpOAuthGrantId,
@@ -4821,11 +4823,14 @@ impl Database {
                     || token.loopback_registration_id.is_some()
             })
             || predecessor == replacement
-            || expected_scopes.is_empty()
+            || ceiling.raw().is_empty()
+            || (matches!(
+                ceiling,
+                ReadyReplacementScopeCeiling::LegacyGoogleIdentity(_)
+            ) && (expected_target.is_some()
+                || token.scope_observation != ScopeObservation::Reported))
             || token.expires_at <= now
-            || token.scopes.split(' ').any(|scope| {
-                scope.is_empty() || !expected_scopes.iter().any(|allowed| allowed == scope)
-            })
+            || !ceiling.covers(&token.scopes)
         {
             return Ok(false);
         }
@@ -4866,7 +4871,7 @@ impl Database {
         .bind(&target.token_endpoint)
         .bind(&target.client_id)
         .bind(predecessor.as_bytes().as_slice())
-        .bind(expected_scopes.join(" "))
+        .bind(ceiling.raw().join(" "))
         .bind(&registration.redirect_uri)
         .bind(&registration.client_secret)
         .bind(&registration.token_endpoint_auth_method)
@@ -21327,7 +21332,7 @@ mod tests {
         assert!(!db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                &ceiling,
+                ReadyReplacementScopeCeiling::Literal(&ceiling),
                 None,
                 &registration,
                 next,
@@ -21353,7 +21358,7 @@ mod tests {
         assert!(!db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                &ceiling,
+                ReadyReplacementScopeCeiling::Literal(&ceiling),
                 None,
                 &registration,
                 next,
@@ -21368,7 +21373,7 @@ mod tests {
         assert!(!db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                &ceiling,
+                ReadyReplacementScopeCeiling::Literal(&ceiling),
                 None,
                 &registration,
                 next,
@@ -21382,7 +21387,7 @@ mod tests {
         assert!(!db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                &["read".into()],
+                ReadyReplacementScopeCeiling::Literal(&["read".into()]),
                 None,
                 &registration,
                 next,
@@ -21395,7 +21400,7 @@ mod tests {
         assert!(db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                &ceiling,
+                ReadyReplacementScopeCeiling::Literal(&ceiling),
                 None,
                 &registration,
                 next,
@@ -21409,7 +21414,7 @@ mod tests {
         assert!(!db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                &ceiling,
+                ReadyReplacementScopeCeiling::Literal(&ceiling),
                 None,
                 &registration,
                 McpOAuthGrantId::generate(),
@@ -21432,12 +21437,29 @@ mod tests {
         next: McpOAuthGrantId,
         new: &McpOAuthTokenWrite,
     ) {
+        let omitted = McpOAuthTokenWrite {
+            scope_observation: ScopeObservation::Omitted,
+            ..new.clone()
+        };
+        assert!(!db
+            .replace_ready_mcp_oauth_token(
+                predecessor,
+                ReadyReplacementScopeCeiling::LegacyGoogleIdentity(ceiling),
+                None,
+                registration,
+                next,
+                &omitted,
+                1,
+                &|| true,
+            )
+            .await
+            .unwrap());
         let mut enlarged = new.clone();
         enlarged.scopes.push_str(" another");
         assert!(!db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                ceiling,
+                ReadyReplacementScopeCeiling::Literal(ceiling),
                 None,
                 registration,
                 next,
@@ -21456,7 +21478,7 @@ mod tests {
         assert!(!db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                ceiling,
+                ReadyReplacementScopeCeiling::Literal(ceiling),
                 None,
                 registration,
                 next,
@@ -21551,7 +21573,7 @@ mod tests {
             assert!(!db
                 .replace_ready_mcp_oauth_token(
                     predecessor,
-                    &scope,
+                    ReadyReplacementScopeCeiling::Literal(&scope),
                     expected,
                     &registration,
                     replacement,
@@ -21569,7 +21591,7 @@ mod tests {
         assert!(!db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                &scope,
+                ReadyReplacementScopeCeiling::Literal(&scope),
                 Some(&target),
                 &registration,
                 replacement,
@@ -21589,7 +21611,7 @@ mod tests {
         assert!(db
             .replace_ready_mcp_oauth_token(
                 predecessor,
-                &scope,
+                ReadyReplacementScopeCeiling::Literal(&scope),
                 Some(&target),
                 &registration,
                 replacement,
@@ -22393,7 +22415,7 @@ mod tests {
         assert!(!db
             .replace_ready_mcp_oauth_token(
                 current_id,
-                &management_scopes,
+                ReadyReplacementScopeCeiling::Literal(&management_scopes),
                 Some(target),
                 &registration,
                 McpOAuthGrantId::generate(),

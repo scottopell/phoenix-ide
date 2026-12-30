@@ -11189,7 +11189,7 @@ fn mcp_oauth_callback_page_with_receipt(
 fn mcp_oauth_authorization_error(code: &str) -> &'static str {
     match code {
         "access_denied" => "The provider denied sign-in. Check that you used the intended account and that your organization allows this app.",
-        "invalid_scope" => "The provider rejected the requested permissions. Ask your administrator or the provider to check which permissions this connection can request.",
+        "invalid_scope" => "The provider rejected the requested permissions before issuing an authorization code. No new login was saved. Ask the connector administrator or provider to confirm the supported sign-in request before trying again.",
         "invalid_client" | "unauthorized_client" => "The provider did not accept this app for sign-in. Ask your administrator or the provider to check its OAuth client registration.",
         "invalid_request" | "unsupported_response_type" => "The provider rejected the sign-in request. Ask your administrator or the provider to check the app’s sign-in settings.",
         "login_required" | "interaction_required" | "consent_required" => "The provider requires sign-in or consent in its browser tab. Use the intended account and follow the provider’s instructions.",

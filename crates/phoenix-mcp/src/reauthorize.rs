@@ -5,12 +5,13 @@ use super::{
     FlowSnapshot, HttpRouting, McpClientManager, McpConnectionBinding, McpOAuthGrantId,
     McpOAuthRefreshTarget, McpServer, NativeDispatchGuard, NativeEligibilityStoreUnavailable,
     NativeGrantAudience, NativeOAuthGrantCandidate, NativeSlotPurpose, OAuthBearer,
-    OAuthTokenWrite, RetainedOAuthRequest, SupervisorState,
+    OAuthTokenWrite, RetainedOAuthRequest, RetainedScopeRequest, SupervisorState,
 };
 use crate::oauth::OAuthCallbackError;
+use phoenix_core::domain::mcp_consent::ScopeObservation;
 use phoenix_core::mcp_oauth_grant::{
-    exact_gmail_desktop_scopes, GmailDesktopManagementUpgrade, GMAIL_DESKTOP_MANAGEMENT_SCOPES,
-    GMAIL_DESKTOP_READ_SCOPES,
+    exact_gmail_desktop_scopes, GmailDesktopManagementUpgrade, ReadyReplacementScopeCeiling,
+    GMAIL_DESKTOP_MANAGEMENT_SCOPES, GMAIL_DESKTOP_READ_SCOPES,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -28,6 +29,7 @@ pub struct ReadyReauthorizationStart {
 pub enum ReadyReauthorizationStartError {
     ConnectionUnavailable,
     ProviderScopeConflict,
+    NoSupportedLegacyRequest,
     FreshRequestNotWithinSavedCeiling,
     StartFailed,
 }
@@ -40,14 +42,14 @@ fn check_consent_scope(
     let mut scopes = url
         .query_pairs()
         .filter(|(key, _)| key.eq_ignore_ascii_case("scope"));
-    if scopes
-        .next()
-        .is_some_and(|(key, value)| key == "scope" && value == expected.join(" "))
-        && scopes.next().is_none()
-    {
-        Ok(())
-    } else {
-        Err(ReadyReauthorizationStartError::ProviderScopeConflict)
+    match (scopes.next(), scopes.next()) {
+        (None, None) if expected.is_empty() => Ok(()),
+        (Some((key, value)), None)
+            if !expected.is_empty() && key == "scope" && value == expected.join(" ") =>
+        {
+            Ok(())
+        }
+        _ => Err(ReadyReauthorizationStartError::ProviderScopeConflict),
     }
 }
 
@@ -68,6 +70,7 @@ pub(super) struct ReadyReauthorization {
 #[derive(Clone, PartialEq, Eq)]
 enum ReadyReauthorizationMode {
     Legacy,
+    DiscoveredLegacy(Vec<String>),
     FreshLegacy(Vec<String>),
     RefreshBound(McpOAuthRefreshTarget),
     GmailDesktopManagement {
@@ -371,50 +374,18 @@ impl McpClientManager {
         request: ReadyReauthorizationRequest<'_>,
     ) -> Result<ReadyReauthorizationStart, ReadyReauthorizationStartError> {
         use ReadyReauthorizationStartError::{ConnectionUnavailable, StartFailed};
-        let lookup = || async {
-            let target = match request {
-                ReadyReauthorizationRequest::Retained(predecessor) => self
-                    .ready_reauthorization_target(name, predecessor.is_some())
-                    .await
-                    .filter(|target| {
-                        target.replacement_predecessor() == predecessor
-                            && target.management_upgrade().is_none()
-                    }),
-                ReadyReauthorizationRequest::GmailManagement(predecessor) => self
-                    .ready_reauthorization_target(name, true)
-                    .await
-                    .filter(|target| {
-                        target.replacement_predecessor() == Some(predecessor)
-                            && target.management_upgrade().is_some()
-                    }),
-                ReadyReauthorizationRequest::FreshLegacy {
-                    predecessor,
-                    permissions,
-                } => {
-                    let mut target = self
-                        .fresh_legacy_target(name, predecessor)
-                        .await
-                        .ok_or(ConnectionUnavailable)?;
-                    let scopes = reviewed_legacy_request(
-                        permissions,
-                        &target.predecessor_scopes,
-                        configured_oauth_scopes(&target.binding.config),
-                    )?;
-                    target.mode = ReadyReauthorizationMode::FreshLegacy(scopes);
-                    Some(target)
-                }
-            };
-            target.ok_or(ConnectionUnavailable)
-        };
-        let target = lookup().await?;
+        let target = self.reviewed_ready_target(name, request).await?;
         let (mut flow, url) = self.prepare_reviewed_consent(name, &target).await?;
         let gate = self.oauth.mutation_gate(name);
         let _serial = gate.lock().await;
         let availability = self.oauth.ready_availability_gate(name);
         let _availability = availability.lock().await;
-        let current = lookup().await?;
+        let mut current = self.reviewed_ready_target(name, request).await?;
         if !target.same_target(&current) {
             return Err(ConnectionUnavailable);
+        }
+        if matches!(current.mode, ReadyReauthorizationMode::Legacy) {
+            current.mode = ReadyReauthorizationMode::DiscoveredLegacy(flow.scopes.clone());
         }
         let nonce = flow.state_nonce.clone();
         let mut snapshots = current.binding.handle.subscribe();
@@ -463,13 +434,75 @@ impl McpClientManager {
         })
     }
 
+    async fn reviewed_ready_target(
+        &self,
+        name: &str,
+        request: ReadyReauthorizationRequest<'_>,
+    ) -> Result<ReadyReauthorization, ReadyReauthorizationStartError> {
+        use ReadyReauthorizationStartError::ConnectionUnavailable;
+        let target = match request {
+            ReadyReauthorizationRequest::Retained(predecessor) => {
+                let target = self
+                    .ready_reauthorization_target(name, predecessor.is_some())
+                    .await
+                    .filter(|target| {
+                        target.replacement_predecessor() == predecessor
+                            && target.management_upgrade().is_none()
+                    });
+                match target {
+                    Some(target) if matches!(target.mode, ReadyReauthorizationMode::Legacy) => {
+                        Some(
+                            self.fresh_legacy_target(name, target.predecessor)
+                                .await
+                                .ok_or(ReadyReauthorizationStartError::NoSupportedLegacyRequest)?,
+                        )
+                    }
+                    target => target,
+                }
+            }
+            ReadyReauthorizationRequest::GmailManagement(predecessor) => self
+                .ready_reauthorization_target(name, true)
+                .await
+                .filter(|target| {
+                    target.replacement_predecessor() == Some(predecessor)
+                        && target.management_upgrade().is_some()
+                }),
+            ReadyReauthorizationRequest::FreshLegacy {
+                predecessor,
+                permissions,
+            } => {
+                let mut target = self
+                    .fresh_legacy_target(name, predecessor)
+                    .await
+                    .ok_or(ConnectionUnavailable)?;
+                let scopes = reviewed_legacy_request(
+                    permissions,
+                    &target.predecessor_scopes,
+                    configured_oauth_scopes(&target.binding.config),
+                )?;
+                target.mode = ReadyReauthorizationMode::FreshLegacy(scopes);
+                Some(target)
+            }
+        };
+        target.ok_or(ConnectionUnavailable)
+    }
+
     async fn prepare_reviewed_consent(
         &self,
         name: &str,
         target: &ReadyReauthorization,
     ) -> Result<(super::PendingAuthFlow, String), ReadyReauthorizationStartError> {
         use ReadyReauthorizationStartError::{ConnectionUnavailable, StartFailed};
-        let scopes = target.requested_scopes();
+        let discovering = matches!(target.mode, ReadyReauthorizationMode::Legacy);
+        let use_bound_proxy = discovering && target.has_legacy_google_identity_proxy();
+        let scope_request = if discovering {
+            RetainedScopeRequest::Discover
+        } else {
+            RetainedScopeRequest::Explicit {
+                scopes: target.requested_scopes(),
+                source: target.consent_source(),
+            }
+        };
         let (flow, url) = phoenix_time::timer::timeout(
             super::CONNECT_TIMEOUT,
             prepare_oauth_flow(
@@ -480,16 +513,42 @@ impl McpClientManager {
                 Vec::new(),
                 Some(RetainedOAuthRequest {
                     issuer: target.refresh_target().map(|target| target.issuer.clone()),
-                    scopes: scopes.clone(),
-                    consent_source: target.consent_source(),
+                    scope_request,
                     loopback_registration_id: target.loopback_registration_id,
                 }),
             ),
         )
         .await
         .map_err(|_| StartFailed)?
-        .map_err(|_| StartFailed)?;
-        check_consent_scope(&url, &scopes)?;
+        .map_err(|error| {
+            if matches!(error, oauth::OAuthRequestError::AmbiguousLegacyChallenge)
+                || (use_bound_proxy
+                    && matches!(
+                        error,
+                        oauth::OAuthRequestError::Rejected(_)
+                            | oauth::OAuthRequestError::Permanent(_)
+                    ))
+            {
+                ReadyReauthorizationStartError::NoSupportedLegacyRequest
+            } else {
+                StartFailed
+            }
+        })?;
+        check_consent_scope(&url, &flow.scopes)?;
+        if discovering
+            && (!flow.consent_request.as_ref().is_some_and(|request| {
+                matches!(
+                    request.scope,
+                    phoenix_core::domain::mcp_consent::EffectiveScopeV1::Explicit(_)
+                )
+            }) || !supported_discovered_request(
+                &flow.scopes,
+                scope_ceiling(&target.predecessor_scopes, use_bound_proxy),
+                configured_oauth_scopes(&target.binding.config),
+            ))
+        {
+            return Err(ReadyReauthorizationStartError::NoSupportedLegacyRequest);
+        }
         if target
             .refresh_target()
             .is_some_and(|expected| *expected != flow.snapshot().refresh_target())
@@ -566,12 +625,20 @@ impl McpClientManager {
         {
             return Err(OAuthCallbackError::Superseded);
         }
-        let (response, desktop) = flow.exchange_for_slot(&self.oauth, name, code).await?;
+        let (response, desktop) = flow
+            .exchange_for_slot(
+                &self.oauth,
+                name,
+                code,
+                target.uses_legacy_google_identity_proxy(),
+            )
+            .await?;
         let refresh_target = flow.refresh_target();
         if !response.exact_scope_encoding
             || (target.is_fresh_legacy()
-                && response.scope_observation
-                    == phoenix_core::domain::mcp_consent::ScopeObservation::Unproven)
+                && response.scope_observation == ScopeObservation::Unproven)
+            || (target.uses_legacy_google_identity_proxy()
+                && response.scope_observation != ScopeObservation::Reported)
         {
             return Err(OAuthCallbackError::GrantValidation);
         }
@@ -964,6 +1031,31 @@ impl McpClientManager {
     }
 }
 
+fn scope_ceiling(
+    scopes: &[String],
+    bound_google_identity_proxy: bool,
+) -> ReadyReplacementScopeCeiling<'_> {
+    if bound_google_identity_proxy {
+        ReadyReplacementScopeCeiling::LegacyGoogleIdentity(scopes)
+    } else {
+        ReadyReplacementScopeCeiling::Literal(scopes)
+    }
+}
+
+fn supported_discovered_request(
+    scopes: &[String],
+    ceiling: ReadyReplacementScopeCeiling<'_>,
+    configured: &[String],
+) -> bool {
+    let text = scopes.join(" ");
+    oauth::exact_scope_evidence(&text)
+        && scopes
+            .iter()
+            .all(|scope| oauth::is_exact_scope_token(scope))
+        && ceiling.covers(&text)
+        && configured.iter().all(|scope| scopes.contains(scope))
+}
+
 fn reviewed_legacy_request(
     text: &str,
     saved: &[String],
@@ -991,7 +1083,9 @@ impl ReadyReauthorization {
 
     fn refresh_target(&self) -> Option<&McpOAuthRefreshTarget> {
         match &self.mode {
-            ReadyReauthorizationMode::Legacy | ReadyReauthorizationMode::FreshLegacy(_) => None,
+            ReadyReauthorizationMode::Legacy
+            | ReadyReauthorizationMode::DiscoveredLegacy(_)
+            | ReadyReauthorizationMode::FreshLegacy(_) => None,
             ReadyReauthorizationMode::RefreshBound(target)
             | ReadyReauthorizationMode::GmailDesktopManagement {
                 refresh_target: target,
@@ -1004,13 +1098,28 @@ impl ReadyReauthorization {
         match &self.mode {
             ReadyReauthorizationMode::GmailDesktopManagement { upgrade, .. } => Some(*upgrade),
             ReadyReauthorizationMode::Legacy
+            | ReadyReauthorizationMode::DiscoveredLegacy(_)
             | ReadyReauthorizationMode::FreshLegacy(_)
             | ReadyReauthorizationMode::RefreshBound(_) => None,
         }
     }
 
     fn is_fresh_legacy(&self) -> bool {
-        matches!(self.mode, ReadyReauthorizationMode::FreshLegacy(_))
+        matches!(
+            self.mode,
+            ReadyReauthorizationMode::FreshLegacy(_)
+                | ReadyReauthorizationMode::DiscoveredLegacy(_)
+        )
+    }
+
+    fn has_legacy_google_identity_proxy(&self) -> bool {
+        super::oauth_config(&self.binding.config)
+            .is_some_and(|oauth| oauth.legacy_google_identity_proxy.is_some())
+    }
+
+    fn uses_legacy_google_identity_proxy(&self) -> bool {
+        matches!(self.mode, ReadyReauthorizationMode::DiscoveredLegacy(_))
+            && self.has_legacy_google_identity_proxy()
     }
 
     fn consent_source(&self) -> phoenix_core::domain::mcp_consent::ConsentSource {
@@ -1020,9 +1129,9 @@ impl ReadyReauthorization {
             ReadyReauthorizationMode::GmailDesktopManagement { .. } => {
                 ConsentSource::DesktopConfiguration
             }
-            ReadyReauthorizationMode::Legacy | ReadyReauthorizationMode::RefreshBound(_) => {
-                ConsentSource::SavedGrant
-            }
+            ReadyReauthorizationMode::Legacy
+            | ReadyReauthorizationMode::DiscoveredLegacy(_)
+            | ReadyReauthorizationMode::RefreshBound(_) => ConsentSource::SavedGrant,
         }
     }
 
@@ -1031,7 +1140,8 @@ impl ReadyReauthorization {
             ReadyReauthorizationMode::GmailDesktopManagement { .. } => {
                 GMAIL_DESKTOP_MANAGEMENT_SCOPES.map(str::to_owned).into()
             }
-            ReadyReauthorizationMode::FreshLegacy(scopes) => scopes.clone(),
+            ReadyReauthorizationMode::DiscoveredLegacy(scopes)
+            | ReadyReauthorizationMode::FreshLegacy(scopes) => scopes.clone(),
             ReadyReauthorizationMode::Legacy | ReadyReauthorizationMode::RefreshBound(_) => {
                 self.predecessor_scopes.clone()
             }
@@ -1085,11 +1195,15 @@ impl ReadyReauthorization {
                 .await?
                 .then_some(ReadyCutover::SaveManagement)),
             ReadyReauthorizationMode::Legacy
+            | ReadyReauthorizationMode::DiscoveredLegacy(_)
             | ReadyReauthorizationMode::FreshLegacy(_)
             | ReadyReauthorizationMode::RefreshBound(_) => Ok(store
                 .replace_ready_token(
                     self.predecessor,
-                    &self.predecessor_scopes,
+                    scope_ceiling(
+                        &self.predecessor_scopes,
+                        self.uses_legacy_google_identity_proxy(),
+                    ),
                     self.refresh_target(),
                     registration,
                     replacement,
@@ -1106,33 +1220,40 @@ impl ReadyReauthorization {
         record: &OAuthTokenWrite,
     ) -> Result<(), OAuthCallbackError> {
         let config = &self.binding.config;
-        let matches_grant = match self.management_upgrade() {
-            Some(upgrade) => {
-                record.gmail_desktop_binding == Some(upgrade.target())
-                    && record.resource == super::gmail_desktop::RESOURCE
-                    && record.loopback_registration_id.is_none()
-                    && exact_gmail_desktop_scopes(
-                        record.scopes.iter().map(String::as_str),
-                        &GMAIL_DESKTOP_MANAGEMENT_SCOPES,
-                    )
-            }
-            None => {
-                allowed_scopes(
-                    &record.scopes,
-                    match &self.mode {
-                        ReadyReauthorizationMode::FreshLegacy(scopes) => scopes,
-                        ReadyReauthorizationMode::Legacy
-                        | ReadyReauthorizationMode::RefreshBound(_)
-                        | ReadyReauthorizationMode::GmailDesktopManagement { .. } => {
-                            &self.predecessor_scopes
-                        }
-                    },
-                    configured_oauth_scopes(config),
-                ) && required_sign_in(config).is_none_or(|required| {
+        let matches_grant = if let Some(upgrade) = self.management_upgrade() {
+            record.gmail_desktop_binding == Some(upgrade.target())
+                && record.resource == super::gmail_desktop::RESOURCE
+                && record.loopback_registration_id.is_none()
+                && exact_gmail_desktop_scopes(
+                    record.scopes.iter().map(String::as_str),
+                    &GMAIL_DESKTOP_MANAGEMENT_SCOPES,
+                )
+        } else {
+            let configured = configured_oauth_scopes(config);
+            let scope_match = match &self.mode {
+                ReadyReauthorizationMode::DiscoveredLegacy(requested) => {
+                    let bound = self.uses_legacy_google_identity_proxy();
+                    supported_discovered_request(
+                        &record.scopes,
+                        scope_ceiling(requested, bound),
+                        configured,
+                    ) && scope_ceiling(&self.predecessor_scopes, bound)
+                        .covers(&record.scopes.join(" "))
+                }
+                ReadyReauthorizationMode::FreshLegacy(scopes) => {
+                    allowed_scopes(&record.scopes, scopes, configured)
+                }
+                ReadyReauthorizationMode::Legacy
+                | ReadyReauthorizationMode::RefreshBound(_)
+                | ReadyReauthorizationMode::GmailDesktopManagement { .. } => {
+                    allowed_scopes(&record.scopes, &self.predecessor_scopes, configured)
+                }
+            };
+            scope_match
+                && required_sign_in(config).is_none_or(|required| {
                     super::oauth_resource_url(config)
                         .is_some_and(|url| matches_required_grant(required, url, record))
                 })
-            }
         };
         if !super::http::valid_access_token(&record.access_token)
             || !matches_grant
@@ -1211,6 +1332,210 @@ fn usable_replacement_bearer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LEGACY_LITERAL_SCOPES: [&str; 5] = [
+        "fixture.one",
+        "fixture.two",
+        "fixture.three",
+        "fixture.four",
+        "fixture.five",
+    ];
+    const GOOGLE_EMAIL: &str = "https://www.googleapis.com/auth/userinfo.email";
+    const GOOGLE_PROFILE: &str = "https://www.googleapis.com/auth/userinfo.profile";
+
+    fn legacy_scopes(email: &str, profile: &str) -> Vec<String> {
+        LEGACY_LITERAL_SCOPES
+            .into_iter()
+            .chain([email, profile])
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn legacy_discovery_does_not_guess_identity_scope_aliases() {
+        let requested = legacy_scopes("email", "profile");
+        let saved = legacy_scopes(GOOGLE_EMAIL, GOOGLE_PROFILE);
+        assert_eq!(
+            requested
+                .iter()
+                .filter(|scope| saved.contains(scope))
+                .count(),
+            5
+        );
+        assert!(!supported_discovered_request(
+            &requested,
+            ReadyReplacementScopeCeiling::Literal(&saved),
+            &[]
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn opted_in_legacy_replacement_aliases_google_identity_only_in_ceilings() {
+        let url = "https://fixture.invalid/mcp";
+        let issuer = "https://fixture.invalid";
+        let token_endpoint = "https://fixture.invalid/token";
+        let client_id = "public-fixture";
+        let entry = serde_json::json!({
+            "type": "http",
+            "url": url,
+            "oauth": {
+                "clientId": client_id,
+                "scopes": LEGACY_LITERAL_SCOPES[0],
+                "legacyGoogleIdentityScopes": {
+                    "issuer": issuer,
+                    "authorizationEndpoint": "https://fixture.invalid/authorize",
+                    "tokenEndpoint": token_endpoint,
+                    "clientId": client_id,
+                },
+            },
+        });
+        let imported = McpClientManager::classify_config_entry("fixture", &entry).unwrap();
+        assert!(super::super::oauth_config(&imported)
+            .unwrap()
+            .legacy_google_identity_proxy
+            .is_none());
+        let config = McpClientManager::classify_native_config_entry("fixture", &entry).unwrap();
+        assert!(required_sign_in(&config).is_none());
+        let mut required = super::super::oauth_config(&config).unwrap().clone();
+        let requested = legacy_scopes("email", "profile");
+        let mut target = ReadyReauthorization {
+            login_expired: false,
+            binding: McpConnectionBinding {
+                server_name: "fixture".into(),
+                handle: super::super::SupervisorHandle::connecting(config.clone()),
+                epoch: 0,
+                config,
+                native_grant: None,
+            },
+            attempt_id: uuid::Uuid::new_v4(),
+            predecessor: McpOAuthGrantId::generate(),
+            mode: ReadyReauthorizationMode::DiscoveredLegacy(requested.clone()),
+            predecessor_scopes: legacy_scopes(GOOGLE_EMAIL, GOOGLE_PROFILE),
+            loopback_registration_id: None,
+            claimed: false,
+            invalidated: tokio_util::sync::CancellationToken::new(),
+            expires_at: None,
+        };
+        assert!(supported_discovered_request(
+            &requested,
+            scope_ceiling(
+                &target.predecessor_scopes,
+                target.uses_legacy_google_identity_proxy(),
+            ),
+            &required.scopes,
+        ));
+
+        let record = OAuthTokenWrite {
+            consent_request: None,
+            scope_observation: phoenix_core::domain::mcp_consent::ScopeObservation::Reported,
+            gmail_desktop_binding: None,
+            server_name: "fixture".into(),
+            resource: url.into(),
+            // Email differs from the request; profile differs from the saved grant.
+            scopes: legacy_scopes(GOOGLE_EMAIL, "profile"),
+            access_token: "fixture-access".into(),
+            refresh_token: None,
+            expires_at: i64::MAX,
+            loopback_registration_id: None,
+            refresh_target: Some(McpOAuthRefreshTarget {
+                issuer: issuer.into(),
+                token_endpoint: token_endpoint.into(),
+                client_id: client_id.into(),
+            }),
+        };
+        assert_eq!(target.validate_replacement_record(&record), Ok(()));
+        let mut below_floor = record.clone();
+        below_floor.scopes.remove(0);
+        assert_eq!(
+            target.validate_replacement_record(&below_floor),
+            Err(OAuthCallbackError::GrantValidation),
+            "the response must retain the configured scope",
+        );
+
+        let mut narrower = requested.clone();
+        narrower.remove(4);
+        target.mode = ReadyReauthorizationMode::DiscoveredLegacy(narrower);
+        assert_eq!(
+            target.validate_replacement_record(&record),
+            Err(OAuthCallbackError::GrantValidation),
+            "being inside the saved ceiling does not allow exceeding the request",
+        );
+        target.mode = ReadyReauthorizationMode::DiscoveredLegacy(requested.clone());
+        target.predecessor_scopes.remove(4);
+        assert_eq!(
+            target.validate_replacement_record(&record),
+            Err(OAuthCallbackError::GrantValidation),
+            "being inside the request does not allow exceeding the saved ceiling",
+        );
+
+        required.require_sign_in = true;
+        required
+            .scopes
+            .extend(["email", "profile"].map(str::to_owned));
+        let literal = OAuthTokenWrite {
+            scopes: requested,
+            ..record
+        };
+        assert!(matches_required_grant(&required, url, &literal));
+        for (index, alias) in [(5, GOOGLE_EMAIL), (6, GOOGLE_PROFILE)] {
+            let mut aliased = literal.clone();
+            aliased.scopes[index] = alias.into();
+            assert!(
+                !matches_required_grant(&required, url, &aliased),
+                "required sign-in must compare {alias} literally even with the legacy opt-in",
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_missing_advertisement_can_omit_scope_but_legacy_replacement_cannot() {
+        let empty = std::collections::HashMap::new();
+        let advertised = vec!["read,events".to_owned()];
+        let ceiling = vec!["read,events".to_owned(), "historical.extra".to_owned()];
+        let (scopes, _) = super::super::ordinary_oauth_scopes(None, &empty, advertised, &[]);
+        assert_eq!(scopes, ["read,events"]);
+        assert!(supported_discovered_request(
+            &scopes,
+            ReadyReplacementScopeCeiling::Literal(&ceiling),
+            &[]
+        ));
+        let (scopes, _) = super::super::ordinary_oauth_scopes(None, &empty, vec![], &[]);
+        assert!(scopes.is_empty());
+        let metadata = oauth::AuthServerMetadata {
+            issuer: "https://fixture.invalid".into(),
+            authorization_endpoint: "https://fixture.invalid/authorize".into(),
+            token_endpoint: "https://fixture.invalid/token".into(),
+            registration_endpoint: None,
+            iss_parameter_supported: false,
+        };
+        let client = oauth::OAuthRegistrationRecord {
+            auth_server: metadata.issuer.clone(),
+            client_id: "fixture".into(),
+            client_secret: None,
+            token_endpoint_auth_method: "none".into(),
+            redirect_uri: None,
+        };
+        let url = oauth::build_authorization_url(
+            &metadata,
+            &client,
+            "https://localhost/callback",
+            "state",
+            "pkce",
+            "https://fixture.invalid/mcp",
+            &scopes,
+        )
+        .unwrap();
+        assert!(reqwest::Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .all(|(key, _)| key != "scope"));
+        assert!(!supported_discovered_request(
+            &scopes,
+            ReadyReplacementScopeCeiling::Literal(&ceiling),
+            &[]
+        ));
+    }
 
     #[test]
     fn fresh_legacy_request_is_explicit_literal_and_bounded() {

@@ -356,13 +356,3 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-
-.mcp-saved-permissions ul {
-  max-block-size: 10rem;
-  overflow: auto;
-  overflow-wrap: anywhere;
-}
-
-.mcp-saved-permissions code {
-  white-space: normal;
-}
