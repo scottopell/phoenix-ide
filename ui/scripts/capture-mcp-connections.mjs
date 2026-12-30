@@ -53,6 +53,8 @@ try {
         let authenticated = false;
         let status = [label === 'mobile' ? loopback : external];
         let statusReads = 0;
+        let resultReads = 0;
+        let holdResult;
         let reloads = 0;
         let denied = true;
         let replacementOutcome = null;
@@ -82,7 +84,9 @@ try {
             return route.fulfill({ json: { authorization_url: external.pending_oauth_url, attempt_id: attemptId } });
           }
           if (pathname === `${replacementPath}/result` && method === 'GET' && replacementOutcome !== null) {
+            resultReads++;
             const result = url.searchParams.get('attempt_id') === attemptId ? replacementOutcome : 'unverified';
+            if (holdResult) await holdResult;
             return route.fulfill({ headers: { 'cache-control': 'no-store' }, json: { status: result } });
           }
           if (pathname === '/api/mcp/reload' && method === 'POST') {
@@ -217,15 +221,33 @@ try {
                 await returnToPhoenix();
                 await superseded.waitFor();
               } else {
-                const [result] = await Promise.all([
-                  page.waitForResponse(response => {
-                    const url = new URL(response.url());
-                    return url.origin === base && url.pathname === `${replacementPath}/result`
-                      && response.request().method() === 'GET' && url.searchParams.get('attempt_id') === attemptId;
-                  }),
-                  returnToPhoenix(),
-                ]);
-                assert.deepEqual(await result.json(), { status: outcome });
+                const isExactResult = request => {
+                  const url = new URL(request.url());
+                  return url.origin === base && url.pathname === `${replacementPath}/result`
+                    && request.method() === 'GET' && url.searchParams.get('attempt_id') === attemptId;
+                };
+                const response = page.waitForResponse(response => isExactResult(response.request()));
+                if (name === 'saved') {
+                  const before = resultReads;
+                  const { promise, resolve } = Promise.withResolvers();
+                  holdResult = promise;
+                  try {
+                    await Promise.all([page.waitForRequest(isExactResult), returnToPhoenix()]);
+                    for (let tick = 0; tick < 2; tick++) {
+                      const polled = page.waitForResponse(response => response.url() === `${base}/api/mcp/status`);
+                      await page.clock.fastForward(3000);
+                      await (await polled).finished();
+                    }
+                    assert.equal(resultReads, before + 1, 'polls did not restart the in-flight result lookup');
+                    assert.equal(await saved.count(), 0);
+                  } finally {
+                    resolve();
+                    holdResult = undefined;
+                  }
+                } else {
+                  await returnToPhoenix();
+                }
+                assert.deepEqual(await (await response).json(), { status: outcome });
               }
               await reopen.waitFor({ state: 'hidden' });
               if (name === 'saved') {

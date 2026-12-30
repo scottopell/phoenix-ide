@@ -1032,7 +1032,9 @@ direct the owner to finish in the original tab or wait for expiry and recheck.
 A status check SHALL NOT retrieve a link or start another attempt. When fresh
 status confirms this page's attempt ended or changed, Settings SHALL check that
 exact attempt's result rather than infer success from the connection state or
-the absence of a pending attempt. The initiating page SHALL refresh on return
+the absence of a pending attempt. Repeated status polls SHALL NOT replace an
+in-flight result lookup for the same attempt. A different pending attempt SHALL
+still invalidate the earlier result. The initiating page SHALL refresh on return
 (focus or becoming visible), without another click. It SHALL present the exact
 saved, failed, canceled, superseded, or unverified result on the connection row
 without displaying raw IDs. Once a refresh shows a different pending attempt,

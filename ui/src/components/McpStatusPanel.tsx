@@ -75,12 +75,24 @@ interface McpStatusPanelProps {
 
 const REAUTHORIZATION_WINDOW_MS = 25 * 60 * 1000;
 
+type ResultCheck =
+  | { kind: 'waiting'; since: number; retrying?: true }
+  | { kind: 'checking'; retrying?: true }
+  | { kind: 'settled'; result: Exclude<McpReauthorizationResult, 'unverified'> };
+
+function recheckResult(previous: Reauthorization, since: number): Reauthorization {
+  return previous.kind === 'result' && previous.check.kind !== 'checking'
+    && !(previous.check.kind === 'settled' && previous.check.result === 'superseded')
+    ? { ...previous, check: { kind: 'waiting', since } }
+    : previous;
+}
+
 type Reauthorization =
   | { kind: 'idle' | 'ended' }
   | { kind: 'starting' }
   | { kind: 'confirming'; predecessor: string | undefined; addsGmailPermissions: boolean }
   | { kind: 'failed'; message: string }
-  | { kind: 'result'; attemptId: string; receivedAt: number; result: McpReauthorizationResult | undefined }
+  | { kind: 'result'; attemptId: string; receivedAt: number; check: ResultCheck }
   | { kind: 'link'; link: NonNullable<ReturnType<typeof oauthLink>>; attemptId: string; receivedAt: number; opened: boolean };
 
 type SignInStatus =
@@ -125,18 +137,18 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
 
   const linkAttempt = state.kind === 'link' ? state.attemptId : undefined;
   const tracking = state.kind === 'link' || state.kind === 'result';
-  const resultAttempt = state.kind === 'result' ? state.attemptId : undefined;
-  const resultLookupAt = state.kind === 'result' && current && current.requestedAt >= state.receivedAt
-    && current.attemptId !== state.attemptId && (state.result === undefined || state.result === 'unverified')
-    ? current.requestedAt : undefined;
+  const checkingAttempt = state.kind === 'result' && state.check.kind === 'checking' ? state.attemptId : undefined;
+  const result = state.kind !== 'result' ? undefined : state.check.kind === 'settled' ? state.check.result
+    : state.check.retrying ? 'unverified' : undefined;
   const differentAttempt = state.kind === 'result' && current?.attemptId !== undefined
     && current.requestedAt >= state.receivedAt && current.attemptId !== state.attemptId;
 
   useEffect(() => {
     if (linkAttempt === undefined) return;
     const timer = setTimeout(() => {
+      const since = performance.now();
       setState(previous => previous.kind === 'link' && previous.attemptId === linkAttempt
-        ? { kind: 'result', attemptId: linkAttempt, receivedAt: previous.receivedAt, result: undefined }
+        ? { kind: 'result', attemptId: linkAttempt, receivedAt: previous.receivedAt, check: { kind: 'waiting', since } }
         : previous);
       refreshStatus();
     }, REAUTHORIZATION_WINDOW_MS);
@@ -147,8 +159,8 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     if (!tracking) return;
     const returned = () => {
       // Refresh only this page's attempt. A new tab has neither the link nor its selector.
-      setState(previous => previous.kind === 'result' && previous.result !== 'superseded'
-        ? { ...previous, result: undefined } : previous);
+      const since = performance.now();
+      setState(previous => recheckResult(previous, since));
       refreshStatus();
     };
     const visible = () => { if (!document.hidden) returned(); };
@@ -161,16 +173,19 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   }, [refreshStatus, tracking]);
 
   useEffect(() => {
-    if (resultAttempt === undefined || resultLookupAt === undefined) return;
-    let superseded = false;
+    if (checkingAttempt === undefined) return;
+    let active = true;
     const record = (result: McpReauthorizationResult) => {
-      if (superseded) return;
-      setState(previous => previous.kind === 'result' && previous.attemptId === resultAttempt
-        && previous.result !== 'superseded' ? { ...previous, result } : previous);
+      if (!active) return;
+      const check: ResultCheck = result === 'unverified'
+        ? { kind: 'waiting', since: performance.now(), retrying: true }
+        : { kind: 'settled', result };
+      setState(previous => previous.kind === 'result' && previous.attemptId === checkingAttempt
+        && previous.check.kind === 'checking' ? { ...previous, check } : previous);
     };
-    void api.getMcpReauthorizationResult(name, resultAttempt).then(record, () => record('unverified'));
-    return () => { superseded = true; };
-  }, [name, resultAttempt, resultLookupAt]);
+    void api.getMcpReauthorizationResult(name, checkingAttempt).then(record, () => record('unverified'));
+    return () => { active = false; };
+  }, [checkingAttempt, name]);
 
   if (current) {
     const pending = current.attemptId !== undefined;
@@ -187,10 +202,15 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   if (state.kind === 'link' && status.kind === 'current' && status.attemptId !== state.attemptId
       && status.requestedAt >= state.receivedAt) {
     setState({ kind: 'result', attemptId: state.attemptId, receivedAt: state.receivedAt,
-      result: status.attemptId === undefined ? undefined : 'superseded' });
+      check: status.attemptId === undefined ? { kind: 'checking' } : { kind: 'settled', result: 'superseded' } });
   }
-  if (differentAttempt && state.kind === 'result' && state.result !== 'superseded') {
-    setState({ ...state, result: 'superseded' });
+  if (state.kind === 'result') {
+    if (differentAttempt && result !== 'superseded') {
+      setState({ ...state, check: { kind: 'settled', result: 'superseded' } });
+    } else if (state.check.kind === 'waiting' && current && current.attemptId === undefined
+        && current.requestedAt > state.check.since) {
+      setState({ ...state, check: { kind: 'checking', ...(state.check.retrying && { retrying: true }) } });
+    }
   }
 
   async function start(event: React.MouseEvent<HTMLButtonElement>) {
@@ -292,14 +312,14 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       message = 'Checking the sign-in link…';
     }
   } else if (state.kind === 'result') {
-    if (differentAttempt || state.result === 'superseded') {
+    if (differentAttempt || result === 'superseded') {
       message = 'This sign-in was superseded. If a newer sign-in is pending, finish it in its original tab.';
     } else if (status.kind !== 'current') {
       message = status.kind === 'checking' ? 'Checking the sign-in result…' : 'Couldn’t verify this sign-in. Check status again.';
     } else if (current?.attemptId === state.attemptId) {
       message = 'Sign-in is still pending, but this tab no longer has a usable link.';
     } else {
-      switch (state.result) {
+      switch (result) {
         case 'saved':
           message = 'Sign-in complete. Phoenix saved the new login.';
           approvals = 'separate';
@@ -326,8 +346,8 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
           message = 'Checking the sign-in result…';
       }
     }
-    if (canStart && state.result !== undefined && (!approvals || current?.loginExpired)) action = 'start';
-    else if (!approvals && (status.kind === 'stale' || current?.attemptId !== undefined || state.result === 'unverified')) action = 'check';
+    if (canStart && result !== undefined && (!approvals || current?.loginExpired)) action = 'start';
+    else if (!approvals && (status.kind === 'stale' || current?.attemptId !== undefined || result === 'unverified')) action = 'check';
   } else if (current?.attemptId !== undefined) {
     message = 'Sign-in is pending. This tab doesn’t have the sign-in link. Finish in the original tab, or wait for this request to expire (about 25 minutes).';
     action = 'check';
@@ -371,10 +391,11 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
           {state.link.loopback && <OAuthLoopbackWarning />}
         </>
       )}
-      {(action === 'check' || (confirmed && state.opened) || (action === 'start' && state.kind === 'result' && state.result === 'unverified')) && <button type="button" className="btn-secondary" onClick={event => {
+      {(action === 'check' || (confirmed && state.opened) || (action === 'start' && state.kind === 'result' && result === 'unverified')) && <button type="button" className="btn-secondary" onClick={event => {
         if (document.activeElement === event.currentTarget) stepMessage.current?.focus();
         if (state.kind === 'failed' && canStart) setState({ kind: 'ended' });
-        if (state.kind === 'result' && state.result !== 'superseded') setState({ ...state, result: undefined });
+        const since = performance.now();
+        if (state.kind === 'result') setState(previous => recheckResult(previous, since));
         refreshStatus();
       }}>Check sign-in status</button>}
       {action === 'start' && current && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => { setState({

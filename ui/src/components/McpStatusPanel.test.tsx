@@ -555,6 +555,57 @@ describe('ready MCP reauthorization', () => {
     }
   });
 
+  it('keeps a delayed result lookup across multiple status polls', async () => {
+    vi.useFakeTimers();
+    let resolveResult!: (result: 'saved') => void;
+    const delayed = new Promise<'saved'>(resolve => { resolveResult = resolve; });
+    getResult.mockReturnValue(delayed);
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole('button', start));
+    fireEvent.click(screen.getByRole('button', prepare));
+    await act(async () => {});
+    expect(screen.getByRole('link', continueToProvider)).toBeVisible();
+
+    getMcpStatus.mockResolvedValue([eligible]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+    getMcpStatus.mockClear();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(getMcpStatus).toHaveBeenCalledTimes(2);
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+    expect(screen.getByText('Checking the sign-in result…')).toBeVisible();
+
+    await act(async () => resolveResult('saved'));
+    expect(screen.getByText('Sign-in complete. Phoenix saved the new login.')).toBeVisible();
+  });
+
+  it('preserves the lookup through an unavailable status poll and retries after an unverified result', async () => {
+    vi.useFakeTimers();
+    let failLookup!: (reason: Error) => void;
+    getResult.mockReturnValueOnce(new Promise((_resolve, reject) => { failLookup = reject; }));
+    getResult.mockResolvedValueOnce('saved');
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole('button', start));
+    fireEvent.click(screen.getByRole('button', prepare));
+    await act(async () => {});
+    getMcpStatus.mockResolvedValue([eligible]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    getMcpStatus.mockRejectedValueOnce(new Error('status unavailable'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(screen.getByText('Couldn’t verify this sign-in. Check status again.')).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+    await act(async () => failLookup(new Error('lookup unavailable')));
+    expect(screen.getByText(/Phoenix couldn’t verify this sign-in result/)).toBeVisible();
+    expect(getResult).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(getResult).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('Sign-in complete. Phoenix saved the new login.')).toBeVisible();
+  });
+
   it('does not restore a displayed success after a different attempt starts and ends', async () => {
     render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
     await startSignIn();

@@ -1087,7 +1087,8 @@ rule ReadReadyReauthorizationResult {
         -- change grant review, receipt, or dispatch authority.
         -- The initiating Settings page refreshes when focused or visible again.
         -- It reads by the exact attempt when fresh status no longer confirms
-        -- it, never treats slot health as evidence of a save, and distinguishes
+        -- it. Ordinary polling does not replace a lookup already in flight.
+        -- Settings never treats slot health as evidence of a save and distinguishes
         -- verified save, connection readiness, and separate tool approvals.
         -- Seeing a newer pending attempt retires the earlier result in this
         -- tab even after the newer attempt is no longer pending.
