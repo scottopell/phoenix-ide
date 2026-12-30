@@ -14279,9 +14279,16 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn latest_registered() -> (i64, String) {
+    async fn assert_upgraded_to_latest(pool: &SqlitePool, prefix: u32) {
+        let expected = registered_after(prefix);
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), expected);
+        let ledger: (i64, String) =
+            sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
         let latest = super::MIGRATIONS.last().expect("registered migrations");
-        (i64::from(latest.version), latest.name.into())
+        assert_eq!(ledger, (i64::from(latest.version), latest.name.into()));
     }
 
     #[tokio::test]
@@ -24246,14 +24253,7 @@ pub(crate) mod tests {
                 VALUES ('request', 'product', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0);
             INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('request', 'project', 'managed');
         ").execute(pool).await.unwrap();
-        let expected = registered_after(prefix);
-        assert_eq!(run_pending_migrations(pool).await.unwrap(), expected);
-        let ledger: (i64, String) =
-            sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
-                .fetch_one(pool)
-                .await
-                .unwrap();
-        assert_eq!(ledger, latest_registered());
+        assert_upgraded_to_latest(pool, prefix).await;
         let tail: Vec<(i64, String)> = sqlx::query_as("SELECT version, name FROM _migrations WHERE version BETWEEN 239 AND 241 ORDER BY version")
             .fetch_all(pool).await.unwrap();
         assert_eq!(
