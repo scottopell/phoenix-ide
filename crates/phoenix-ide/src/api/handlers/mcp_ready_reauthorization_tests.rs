@@ -863,10 +863,7 @@ async fn journey(home: &Path, mode: ReadyJourney) {
     state.password = None;
     let passwordless = create_router(state);
     check_ready_return_ingress(&app, &cookie, &passwordless).await;
-    if !normal {
-        json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
-        manager.wait_for_servers_settled().await;
-    } else {
+    if normal {
         // A historical row has no exchange provenance; a new ordinary callback would populate it.
         write_slot(home, &provider.endpoint, false);
         json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
@@ -893,8 +890,11 @@ async fn journey(home: &Path, mode: ReadyJourney) {
         manager.wait_for_servers_settled().await;
         assert_eq!(provider.refreshes.load(Ordering::Relaxed), 1);
         assert_eq!(provider.consents.load(Ordering::Relaxed), 0);
+    } else {
+        json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
+        manager.wait_for_servers_settled().await;
     }
-    let predecessor_bearer = if !normal { OLD_ACCESS } else { RENEWED_ACCESS };
+    let predecessor_bearer = if normal { RENEWED_ACCESS } else { OLD_ACCESS };
     let old_row = saved_grant(&db).await;
     assert!(old_row.token.access_token == predecessor_bearer);
     assert_eq!(old_row.grant_id, legacy);
@@ -2306,7 +2306,7 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
                     match std::env::var("PHOENIX_TEST_REAUTH_PHASE").unwrap().as_str() {
                         "normal" => journey(Path::new(&home), ReadyJourney::Normal).await,
                         "uncertain-save" => {
-                            journey(Path::new(&home), ReadyJourney::UncertainSave).await
+                            journey(Path::new(&home), ReadyJourney::UncertainSave).await;
                         }
                         "expired" => expired_legacy_journey(Path::new(&home)).await,
                         "identity" => bound_identity_scope_journey(Path::new(&home)).await,
