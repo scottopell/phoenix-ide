@@ -4601,6 +4601,9 @@ impl McpClientManager {
             let reason = match cancellation {
                 OAuthCancellation::ProviderDenied { issuer } => {
                     flow.validate_callback_issuer(issuer)?;
+                    if flow.ready_reauthorization.as_ref().is_some_and(reauthorize::ReadyReauthorization::is_claimed) {
+                        return Err(OAuthCallbackError::Superseded);
+                    }
                     "The authorization server denied sign-in. Reload MCP to try again."
                 }
                 OAuthCancellation::ReadyAttemptEnded if flow.ready_reauthorization.is_some() => {

@@ -1555,7 +1555,7 @@ mod tests {
                 Result::Unverified
             );
         }
-        tokio::time::advance(READY_RETURN_RETENTION).await;
+        phoenix_time::timer::advance(READY_RETURN_RETENTION).await;
         assert_eq!(read(attempt).await, Result::Unverified);
 
         let mut returns = manager.oauth.ready_returns.lock().unwrap();

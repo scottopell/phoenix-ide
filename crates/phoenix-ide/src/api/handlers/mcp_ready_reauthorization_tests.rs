@@ -948,8 +948,13 @@ async fn journey(home: &Path, interrupt: bool) {
         }
     };
     if !interrupt {
-        let (superseded, prior_id) = callback_for("replace").await;
+        let (earlier_denial, prior_id) = callback_for("deny").await;
         expect_ready_return(&app, &cookie, SLOT, &prior_id, "unverified").await;
+        assert_eq!(
+            run_callback(&app, &earlier_denial).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        expect_ready_return(&app, &cookie, SLOT, &prior_id, "failed").await;
         for (error, expected_message) in [
             ("access_denied", "Check that you used the intended account"),
             (
@@ -971,10 +976,10 @@ async fn journey(home: &Path, interrupt: bool) {
             let (callback, attempt) = callback_for("deny").await;
             if error == "access_denied" {
                 assert_eq!(
-                    run_callback(&app, &superseded).await.status(),
+                    run_callback(&app, &earlier_denial).await.status(),
                     StatusCode::BAD_REQUEST
                 );
-                expect_ready_return(&app, &cookie, SLOT, &prior_id, "superseded").await;
+                expect_ready_return(&app, &cookie, SLOT, &prior_id, "failed").await;
                 expect_ready_return(&app, &cookie, SLOT, &attempt, "unverified").await;
             }
             let mut url = reqwest::Url::parse(&format!("{base}{callback}")).unwrap();
@@ -1228,7 +1233,12 @@ async fn journey(home: &Path, interrupt: bool) {
         if decision == "shared_session" {
             provider.reuse_old_session.store(true, Ordering::SeqCst);
         }
-        let response = run_callback(&app, callback).await;
+        let response = if decision == "replace" {
+            complete_despite_duplicate_denial(&app, &cookie, &provider, &base, callback, attempt_id)
+                .await
+        } else {
+            run_callback(&app, callback).await
+        };
         assert_eq!(response.status(), status);
         if decision == "shared_session" {
             assert_eq!(provider.deletions.load(Ordering::Relaxed), deletions);
@@ -1342,6 +1352,42 @@ async fn journey(home: &Path, interrupt: bool) {
     assert_ne!(later, replacement.grant_id);
     expect_ready_return(&app, &cookie, SLOT, &saved_attempt.unwrap(), "superseded").await;
     server.abort();
+}
+
+async fn complete_despite_duplicate_denial(
+    app: &Router,
+    cookie: &str,
+    provider: &Provider,
+    base: &str,
+    callback: &str,
+    attempt: &str,
+) -> Response {
+    provider.hold_initialize.store(true, Ordering::SeqCst);
+    let completing = {
+        let app = app.clone();
+        let callback = callback.to_owned();
+        tokio::spawn(async move { run_callback(&app, &callback).await })
+    };
+    provider.candidate_arrived.notified().await;
+    let mut duplicate = reqwest::Url::parse(&format!("{base}{callback}")).unwrap();
+    let fields: Vec<_> = duplicate
+        .query_pairs()
+        .filter(|(key, _)| key != "code")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    duplicate
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(fields)
+        .append_pair("error", "access_denied");
+    let response = run_callback(app, duplicate.as_str().strip_prefix(base).unwrap()).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("superseded"));
+    expect_ready(app, cookie, ReadyState::ConsentPending(attempt)).await;
+    expect_ready_return(app, cookie, SLOT, attempt, "unverified").await;
+    provider.release_candidate.notify_one();
+    completing.await.unwrap()
 }
 
 fn fresh_scope_path(grant: McpOAuthGrantId) -> String {
