@@ -1368,7 +1368,12 @@ async fn complete_despite_duplicate_denial(
         let callback = callback.to_owned();
         tokio::spawn(async move { run_callback(&app, &callback).await })
     };
-    provider.candidate_arrived.notified().await;
+    phoenix_time::timer::timeout(
+        Duration::from_secs(10),
+        provider.candidate_arrived.notified(),
+    )
+    .await
+    .expect("the claimed callback reached its private initialize");
     let mut duplicate = reqwest::Url::parse(&format!("{base}{callback}")).unwrap();
     let fields: Vec<_> = duplicate
         .query_pairs()
