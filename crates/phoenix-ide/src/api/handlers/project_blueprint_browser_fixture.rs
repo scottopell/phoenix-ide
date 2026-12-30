@@ -9629,9 +9629,20 @@ async fn run_existing_worker_managed_shared(multi: bool) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ManagedJourneyLlm {
     calls: std::sync::atomic::AtomicUsize,
+    expected_read: &'static str,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Default for ManagedJourneyLlm {
+    fn default() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            expected_read: "original content",
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -9699,7 +9710,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             1 => {
                 assert_eq!(results[0].0, "managed-read");
                 assert!(!results[0].1);
-                assert_eq!(results[0].2, "original content");
+                assert_eq!(results[0].2, self.expected_read);
                 (
                     "managed_create",
                     "managed-create",
@@ -10294,7 +10305,10 @@ async fn managed_project_real_browser_first_response() {
     let db = db.with_qualification_composition_parent(&parent).unwrap();
     #[cfg(target_os = "macos")]
     let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
-    let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
+    let provider = std::sync::Arc::new(ManagedJourneyLlm {
+        expected_read: "second sentinel",
+        ..Default::default()
+    });
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
         provider.clone(),
@@ -10483,7 +10497,10 @@ async fn managed_project_real_browser_first_response() {
             .unwrap(),
         managed_root
     );
-    let reopened_provider = std::sync::Arc::new(ManagedJourneyLlm::default());
+    let reopened_provider = std::sync::Arc::new(ManagedJourneyLlm {
+        expected_read: "second sentinel",
+        ..Default::default()
+    });
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
         reopened_provider.clone(),
