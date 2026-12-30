@@ -88,4 +88,6 @@ The project intentionally retains macOS 15.0 as its deployment target until ever
 
 ### Optional offline dictation
 
-When attached to a remote Phoenix host, the app can run MLX Whisper large-v3 or Turbo **on this Mac**. This is off by default. The app must have `PHOENIX_MAC_DICTATION_MLX_PYTHON` (absolute path to a trusted, installed Python environment's interpreter) and one or both of `PHOENIX_MAC_DICTATION_MLX_TURBO_DIR` and `PHOENIX_MAC_DICTATION_MLX_LARGE_V3_DIR` (absolute paths to the corresponding local MLX snapshots) in its launch environment. The app never installs or fetches either. Choose **This Mac** before recording. The connected host is a separate, independently enabled option. See [model and runtime requirements](../../specs/voice-input/executive.md).
+Open **Settings → Dictation**, choose a trusted Python interpreter with `mlx-whisper` and the corresponding local snapshots, select the models and click **Check and save**. The check loads the weights offline. It never records audio, installs software or changes your server. Saved settings apply across remote connections. Deselect the models and click **Turn off** to disable them.
+
+In the authenticated remote composer, choose **This Mac** to keep audio on the Mac. A connected host is a separate, independently enabled option. The remote web app must support the dictation picker. See [model and runtime requirements](../../specs/voice-input/executive.md).

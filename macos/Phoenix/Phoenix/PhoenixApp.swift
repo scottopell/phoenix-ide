@@ -6,10 +6,15 @@ struct PhoenixApp: App {
 
     var body: some Scene {
         Settings {
-            SettingsView(
-                serverManager: appDelegate.serverManager,
-                onApplied: { appDelegate.settingsDidApply() }
-            )
+            TabView {
+                SettingsView(
+                    serverManager: appDelegate.serverManager,
+                    onApplied: { appDelegate.settingsDidApply() }
+                ).tabItem { Label("Server", systemImage: "server.rack") }
+                DictationPreferencesView(onApplied: appDelegate.dictationDidApply)
+                    .tabItem { Label("Dictation", systemImage: "waveform") }
+            }
+            .frame(width: 600, height: 540)
         }
         .commands {
             CommandGroup(replacing: .newItem) { }

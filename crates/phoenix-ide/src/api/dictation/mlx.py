@@ -28,6 +28,7 @@ if any((model / f).exists() for f in ('model.safetensors', 'weights.safetensors'
 pcm = sys.stdin.buffer.read()
 if not pcm:
     load_model(str(model), dtype=mx.float16)
+    print("loaded:" + sys.argv[2])
 else:
     samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768
     if np.any(np.abs(samples) > 0.001):

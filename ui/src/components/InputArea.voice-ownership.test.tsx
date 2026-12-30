@@ -263,7 +263,7 @@ describe('connected host dictation in the real composer', () => {
 
   it('uses the selected Mac on a CPU workspace and never sends a clip to that workspace', async () => {
     hostModels = [];
-    const bridge = vi.fn(async (msg: { kind: string }) => msg.kind === 'available' ? { models: [turbo] } : 'seven blue pencils');
+    const bridge = vi.fn(async (msg: { kind: string }) => msg.kind === 'available' ? { models: [turbo], configurationID: 'selected' } : 'seven blue pencils');
     vi.stubGlobal('__phoenixMacDeploymentGeneration', 'test-document');
     vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
     render(<Harness/>);
@@ -272,9 +272,37 @@ describe('connected host dictation in the real composer', () => {
     expect(bridge).toHaveBeenCalledTimes(1);
     click('Stop recording');
     await screen.findByText('Undo dictation');
-    expect(bridge).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'transcribe', generation: 'test-document', model: turbo, pcm: expect.any(String) }));
+    expect(bridge).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'transcribe', generation: 'test-document', model: turbo, configurationID: 'selected', pcm: expect.any(String) }));
     expect(post).not.toHaveBeenCalled();
     expect(box()).toHaveValue('seven blue pencils');
+  });
+
+  it.each(['requesting', 'recording', 'retained'])('retires %s Mac clips on native replacement without sending', async state => {
+    hostModels = [];
+    const permission = deferred<typeof stream>();
+    if (state === 'requesting') mic.mockReturnValueOnce(permission.promise);
+    const bridge = vi.fn(async () => ({ models: [turbo], configurationID: 'initial' }));
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'test-document');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>);
+    if (state === 'requesting') await choose(); else await record();
+    if (state === 'retained') fireEvent(window, new Event('pagehide'));
+    fireEvent(window, new Event('phoenix:mac-dictation-reset'));
+    if (state === 'requesting') await act(async () => permission.resolve(stream));
+    expect(stop).toHaveBeenCalledOnce();
+    expect(screen.queryByText('Transcribe')).toBeNull();
+    expect(screen.queryByRole('timer')).toBeNull();
+    expect(bridge).toHaveBeenCalledOnce();
+    expect(post).not.toHaveBeenCalled();
+    expect(box()).toHaveValue('seven red pens');
+  });
+
+  it('keeps the connected-host recorder alive across Mac settings changes', async () => {
+    render(<Harness/>); await record();
+    fireEvent(window, new Event('phoenix:mac-dictation-reset'));
+    expect(stop).not.toHaveBeenCalled();
+    expect(screen.getByRole('timer')).toBeVisible();
+    click('Cancel');
   });
 
   it('does not switch a failed Mac attempt to an available server on retry', async () => {

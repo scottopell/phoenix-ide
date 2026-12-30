@@ -123,6 +123,83 @@ final class MacDictationTests: XCTestCase {
         XCTAssertNil(page.grant)
     }
 
+    func testNativeSettingsDiscoverLocationsWithoutExecutingOrEnablingThem() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let home = URL(fileURLWithPath: "/synthetic")
+        var settings = MacDictation.Preferences.read(defaults: defaults, home: home, environment: [:])
+        let worker = home.appendingPathComponent("mlx.py")
+        XCTAssertNil(settings.runtime(script: worker))
+        XCTAssertTrue(settings.interpreter.path.hasSuffix("/runtime/bin/python3.13"))
+        XCTAssertTrue(settings.folders[.turbo]?.path.hasSuffix("/turbo") == true)
+        XCTAssertTrue(settings.folders[.large]?.path.hasSuffix("/large-v3") == true)
+        settings.enabled = [.large]
+        settings.folders[.large] = home.appendingPathComponent("custom snapshot")
+        try settings.save(defaults: defaults)
+        let restored = MacDictation.Preferences.read(defaults: defaults, home: home, environment: [:])
+        XCTAssertEqual(restored, settings)
+        XCTAssertNil(restored.runtime(script: nil))
+        #if arch(arm64)
+        let runtime = try XCTUnwrap(restored.runtime(script: worker))
+        XCTAssertNil(runtime.models[.turbo])
+        XCTAssertEqual(runtime.models[.large], settings.folders[.large])
+        XCTAssertFalse(runtime.present(.large))
+        #endif
+    }
+
+    func testTurnOffPersistsOverLaunchEnvironmentAndDoesNotChangeHost() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("station.invalid", forKey: PreferenceKey.attachedOrigin)
+        let environment = ["PHOENIX_MAC_DICTATION_MLX_PYTHON": "/fixture/python",
+                           "PHOENIX_MAC_DICTATION_MLX_TURBO_DIR": "/fixture/snapshot",
+                           "PHOENIX_MAC_DICTATION_MLX_LARGE_V3_DIR": "relative",
+                           "PHOENIX_DICTATION_MLX_LARGE_V3_DIR": "/host/ignored"]
+        var loaded = MacDictation.Preferences.read(defaults: defaults, environment: environment)
+        XCTAssertEqual(loaded.enabled, [.turbo])
+        loaded.enabled = []
+        try loaded.save(defaults: defaults)
+        let saved = MacDictation.Preferences.read(defaults: defaults, environment: environment)
+        XCTAssertTrue(saved.enabled.isEmpty)
+        XCTAssertNil(saved.runtime(script: URL(fileURLWithPath: "/fixture/mlx.py")))
+        XCTAssertEqual(defaults.string(forKey: PreferenceKey.attachedOrigin), "station.invalid")
+    }
+
+    func testSaveWhileDocumentLoadsRevokesOldAndUnpinnedAttempts() async {
+        let state = PrimaryNavigation()
+        XCTAssertTrue(state.permits(nil, current: "first"))
+        state.configurationChanged()
+        state.commit(NSObject())
+        guard let page = state.document else { return XCTFail("no document") }
+        XCTAssertTrue(page.identify("doc", current: page))
+        XCTAssertTrue(page.acceptReport("doc", sequence: 1))
+        page.authorizeSpeech(sequence: 1, ownerVerified: true)
+        XCTAssertFalse(state.permits("first", current: "second"))
+        XCTAssertFalse(state.permits(nil, current: "second"))
+        XCTAssertTrue(state.permits("second", current: "second"))
+        state.configurationChanged()
+        XCTAssertNil(page.grant)
+        state.retire()
+        state.commit(NSObject())
+        XCTAssertFalse(state.permits(nil, current: "third"))
+        XCTAssertFalse(state.permits("second", current: "third"))
+        XCTAssertTrue(state.permits("third", current: "third"))
+    }
+
+    func testZeroExitWithoutWorkerAcknowledgmentDoesNotPassProbe() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for file in ["weights.npz", "config.json", "mlx.py"] { try Data().write(to: root.appendingPathComponent(file)) }
+        let runtime = MacDictation.Runtime(python: URL(fileURLWithPath: "/usr/bin/true"),
+            models: [.large: root], script: root.appendingPathComponent("mlx.py"))
+        XCTAssertTrue(runtime.present(.large))
+        let result = await MacDictation(runtime: runtime).available()
+        XCTAssertTrue(result.isEmpty)
+    }
+
     func testAbsentRuntimeDoesNotAuthorizeAudio() async {
         let absent = URL(fileURLWithPath: "/missing/phoenix-dictation-test")
         let engine = MacDictation(runtime: .init(python: absent, models: [.turbo: absent], script: absent))
@@ -142,7 +219,9 @@ final class MacDictationTests: XCTestCase {
         }
         var models: [MacDictation.Model: URL] = [.turbo: URL(fileURLWithPath: model)]
         if let large = env["PHOENIX_TEST_MLX_LARGE_V3_DIR"] { models[.large] = URL(fileURLWithPath: large) }
-        let runtime = MacDictation.Runtime(python: URL(fileURLWithPath: python), models: models, script: URL(fileURLWithPath: worker))
+        let settings = MacDictation.Preferences(interpreter: URL(fileURLWithPath: python),
+                                                folders: models, enabled: Set(models.keys))
+        let runtime = try XCTUnwrap(settings.runtime(script: URL(fileURLWithPath: worker)))
         let engine = MacDictation(runtime: runtime)
         async let first = engine.available()
         async let second = engine.available()

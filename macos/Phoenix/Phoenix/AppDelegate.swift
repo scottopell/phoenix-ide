@@ -50,6 +50,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showWindow()
     }
 
+    func dictationDidApply(_ engine: MacDictation?) {
+        browserEnvironment.primaryCoordinator?.updateLocalDictation(engine)
+    }
+
     func settingsDidApply() {
         if needsOnboarding {
             needsOnboarding = false
