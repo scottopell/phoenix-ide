@@ -3784,9 +3784,10 @@ pub(crate) mod tests {
         }
     }
 
-    async fn prepare_scope_only_legacy_challenge(
+    async fn prepare_legacy_origin_fallback(
         headers: &[(&str, &str)],
         bound_proxy: bool,
+        configured_scope: Option<&str>,
     ) -> Result<crate::PendingAuthFlow, crate::oauth::OAuthRequestError> {
         let server = TestServer::start(vec![]).await;
         let origin = server.base();
@@ -3821,7 +3822,13 @@ pub(crate) mod tests {
             )
             .unwrap()
         } else {
-            http_config(&server.url, HttpAuth::None)
+            let auth = configured_scope.map_or(HttpAuth::None, |scope| {
+                HttpAuth::OAuth(crate::OAuthConfig {
+                    scopes: vec![scope.into()],
+                    ..crate::OAuthConfig::default()
+                })
+            });
+            http_config(&server.url, auth)
         };
         let result = crate::prepare_oauth_flow(
             &manager.oauth,
@@ -3843,9 +3850,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn legacy_origin_fallback_preserves_scope_only_bearer_challenge() {
         use phoenix_core::domain::mcp_consent::EffectiveScopeV1;
-        let flow = prepare_scope_only_legacy_challenge(
+        let flow = prepare_legacy_origin_fallback(
             &[("www-authenticate", r#"Bearer scope="mcp.read mcp.list""#)],
             false,
+            None,
         )
         .await
         .unwrap();
@@ -3871,17 +3879,15 @@ pub(crate) mod tests {
         use crate::oauth::OAuthRequestError;
         use phoenix_core::domain::mcp_consent::EffectiveScopeV1;
 
-        let flow = prepare_scope_only_legacy_challenge(
-            &[("www-authenticate", r#"Bearer scope="mcp.read  mcp.list""#)],
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            flow.consent_request.unwrap().scope,
-            EffectiveScopeV1::Unproven
-        );
+        for challenge in [r#"Bearer scope="mcp.read  mcp.list""#, r#"Bearer scope="""#] {
+            let flow = prepare_legacy_origin_fallback(
+                &[("www-authenticate", challenge)], false, Some("mcp.read"),
+            ).await.unwrap();
+            assert_eq!(flow.consent_request.unwrap().scope, EffectiveScopeV1::Unproven);
+        }
         for headers in [
+            &[("www-authenticate", "Bearer,")][..],
+            &[("www-authenticate", "Bearer"), ("www-authenticate", "Bearer")][..],
             &[(
                 "www-authenticate",
                 r#"Bearer scope="mcp.read", Scope="mcp.list""#,
@@ -3896,7 +3902,7 @@ pub(crate) mod tests {
             ][..],
         ] {
             assert!(matches!(
-                prepare_scope_only_legacy_challenge(headers, false).await,
+                prepare_legacy_origin_fallback(headers, false, None).await,
                 Err(OAuthRequestError::AmbiguousLegacyChallenge)
             ));
         }
@@ -3904,12 +3910,62 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn legacy_origin_fallback_does_not_replace_bound_proxy_metadata() {
-        let result = prepare_scope_only_legacy_challenge(
-            &[("www-authenticate", r#"Bearer scope="mcp.read""#)],
-            true,
-        )
-        .await;
-        assert!(result.is_err());
+        for challenge in ["Bearer", "Bearer scope=mcp.read"] {
+            let result = prepare_legacy_origin_fallback(
+                &[("www-authenticate", challenge)], true, None,
+            ).await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_origin_fallback_keeps_configured_scope_without_challenge_scope() {
+        use phoenix_core::domain::mcp_consent::EffectiveScopeV1;
+
+        for challenge in [
+            "Bearer",
+            "bEaReR ",
+            r#"Bearer realm="fixture realm, west""#,
+            r#"Bearer error=invalid_token, realm="fixture""#,
+        ] {
+            let flow = prepare_legacy_origin_fallback(
+                &[("www-authenticate", challenge)],
+                false,
+                Some("mcp.read"),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("valid challenge refused: {challenge:?}"));
+            assert_eq!(flow.scopes, ["mcp.read"]);
+            let request = flow.consent_request.unwrap();
+            assert_eq!(request.scope, EffectiveScopeV1::Explicit("mcp.read".into()));
+            assert_eq!(
+                request.source,
+                crate::ConsentSource::Ordinary {
+                    configured: true,
+                    challenge: false,
+                    metadata: false,
+                    prior: false,
+                }
+            );
+        }
+        let token_scope = prepare_legacy_origin_fallback(
+            &[("www-authenticate", "BeArEr realm=fixture, scope = mcp.list")],
+            false,
+            Some("mcp.read"),
+        ).await.unwrap();
+        assert_eq!(token_scope.scopes, ["mcp.read", "mcp.list"]);
+        assert_eq!(token_scope.consent_request.unwrap().scope,
+            EffectiveScopeV1::Explicit("mcp.read mcp.list".into()));
+
+        let unconfigured =
+            prepare_legacy_origin_fallback(&[("www-authenticate", "Bearer")], false, None)
+                .await
+                .unwrap();
+        assert!(unconfigured.scopes.is_empty());
+        assert_eq!(
+            unconfigured.consent_request.unwrap().scope,
+            EffectiveScopeV1::Omitted
+        );
     }
 
     #[tokio::test]

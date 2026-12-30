@@ -1039,9 +1039,11 @@ without credentials, session ID, redirects, or follow-up MCP operations. The
 challenge may contribute scope only to normal legacy first-login discovery,
 under the same saved ceiling check. When same-origin authorization-server
 fallback is permitted, that path SHALL preserve valid scope evidence even if
-the challenge has no `resource_metadata` link. That path SHALL refuse ambiguous challenges,
-including repeated header values or repeated parameter names, before publishing
-a link. Other ready paths use the challenge only for metadata.
+the challenge has no `resource_metadata` link. A lone parameterless Bearer
+challenge supplies no scope evidence and does not block otherwise valid
+configured scopes. That path SHALL refuse ambiguous challenges, including
+repeated header values or repeated parameter names, before publishing a link.
+Other ready paths use the challenge only for metadata.
 
 THE SYSTEM SHALL bind the temporary attempt to the exact trusted source and
 configuration, predecessor grant and serving supervisor incarnation and epoch.

@@ -845,6 +845,10 @@ pub(super) fn exact_legacy_bearer_challenge(header: &str) -> Option<HashMap<Stri
         return None;
     }
     let rest = header.trim_start().get(6..)?.trim();
+    let mut result = HashMap::new();
+    if rest.is_empty() {
+        return Some(result);
+    }
     let mut quoted = false;
     let params = rest.split(|ch| {
         if ch == '"' {
@@ -852,7 +856,6 @@ pub(super) fn exact_legacy_bearer_challenge(header: &str) -> Option<HashMap<Stri
         }
         ch == ',' && !quoted
     });
-    let mut result = HashMap::new();
     for param in params {
         let (key, value) = param.split_once('=')?;
         let key = key.trim();
