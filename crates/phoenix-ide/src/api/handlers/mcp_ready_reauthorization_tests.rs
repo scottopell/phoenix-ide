@@ -1374,11 +1374,14 @@ async fn check_uncertain_save(
     callback: &str,
     attempt: &str,
 ) {
-    store.lose_next_ready_save_ack();
-    let response = run_callback(app, callback).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = to_bytes(response.into_body(), 4096).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("could not confirm the outcome"));
+    let (held, resume) = store.hold_lost_ready_save_ack();
+    let callback = callback.to_owned();
+    let app_for_callback = app.clone();
+    let completing = tokio::spawn(async move { run_callback(&app_for_callback, &callback).await });
+    phoenix_time::timer::timeout(Duration::from_secs(10), held)
+        .await
+        .unwrap()
+        .unwrap();
     assert_ne!(saved_grant(db).await.grant_id, old);
     assert_eq!(
         settings(
@@ -1391,6 +1394,12 @@ async fn check_uncertain_save(
         .status(),
         StatusCode::OK
     );
+    expect_ready_return(app, cookie, SLOT, attempt, "unverified").await;
+    resume.send(()).unwrap();
+    let response = completing.await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("could not confirm the outcome"));
     expect_ready_return(app, cookie, SLOT, attempt, "unverified").await;
 }
 

@@ -1107,6 +1107,18 @@ impl McpClientManager {
         }
         drop(enabled);
         drop(serial);
+        self.finish_ready_cutover(name, handle, reset, replacement, outcome)
+            .await
+    }
+
+    async fn finish_ready_cutover(
+        self: &Arc<Self>,
+        name: &str,
+        handle: super::SupervisorHandle,
+        reset: Arc<super::SessionReset>,
+        replacement: McpOAuthGrantId,
+        outcome: Result<ReadyReplacement, String>,
+    ) -> Result<super::OAuthCompletionConnection, OAuthCallbackError> {
         match outcome {
             Ok(ReadyReplacement::Published(_epoch)) => {
                 self.observe_session_reset(name.to_owned(), &handle, reset, None);
@@ -1121,6 +1133,8 @@ impl McpClientManager {
                 Err(OAuthCallbackError::ReadyHandshake)
             }
             Ok(ReadyReplacement::SaveFailed(candidate)) => {
+                #[cfg(feature = "ready-return-test-support")]
+                self.oauth.store().after_ready_save_failed_for_test().await;
                 Self::discard_ready_candidate(candidate).await;
                 Err(OAuthCallbackError::ReadyOutcomeUnknown)
             }
