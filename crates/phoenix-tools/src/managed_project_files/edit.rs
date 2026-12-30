@@ -372,7 +372,12 @@ fn exchange_retaining_displaced_with_hook(
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
         )?;
-        if unsafe { libc::fchmod(staged.as_raw_fd(), metadata.mode() & 0o700) } != 0 {
+        #[cfg(target_os = "macos")]
+        let mode = libc::mode_t::try_from(metadata.mode() & 0o700)
+            .map_err(|_| io::Error::other("invalid staged file mode"))?;
+        #[cfg(not(target_os = "macos"))]
+        let mode = metadata.mode() & 0o700;
+        if unsafe { libc::fchmod(staged.as_raw_fd(), mode) } != 0 {
             return Err(io::Error::last_os_error());
         }
         reject_extended_acl(&staged)?;
