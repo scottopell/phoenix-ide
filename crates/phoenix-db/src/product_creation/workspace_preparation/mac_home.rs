@@ -92,6 +92,11 @@ fn narrow_ancestor_acl(fd: &OwnedFd) -> DbResult<()> {
     verify_ancestor_acl(&original, 128)
 }
 
+fn allowed_ancestor_entry(tag: i32, mask: u64) -> bool {
+    const SEARCH_AND_METADATA: u64 = (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11);
+    (tag == 2 && mask == 16) || (tag == 1 && (mask == 8 || mask == SEARCH_AND_METADATA))
+}
+
 fn verify_ancestor_acl(original: &Acl, max_entries: usize) -> DbResult<()> {
     let expected = export_acl(original)?;
     let mut reconstructed = Acl(unsafe { acl_init(128) });
@@ -125,7 +130,7 @@ fn verify_ancestor_acl(original: &Acl, max_entries: usize) -> DbResult<()> {
         let mut mask = 0u64;
         if unsafe { acl_get_tag_type(entry, &mut tag) } != 0
             || unsafe { acl_get_permset_mask_np(entry, &mut mask) } != 0
-            || !matches!((tag, mask), (2, 16) | (1, 8))
+            || !allowed_ancestor_entry(tag, mask)
         {
             return Err(error("unsupported ancestor ACL grant or denial"));
         }
@@ -534,6 +539,12 @@ mod tests {
     fn ancestor_acl_reconstruction_refuses_extra_permissions_flags_and_omissions() {
         let allowed = test_acl(&[(2, 16, false), (1, 8, false)]);
         verify_ancestor_acl(&allowed, 128).unwrap();
+        let metadata = 8 | (1 << 7) | (1 << 9) | (1 << 11);
+        verify_ancestor_acl(&test_acl(&[(1, metadata, false)]), 128).unwrap();
+        assert!(verify_ancestor_acl(&test_acl(&[(1, metadata | (1 << 8), false)]), 128).is_err());
+        assert!(verify_ancestor_acl(&test_acl(&[(1, metadata | (1 << 4), false)]), 128).is_err());
+        assert!(!allowed_ancestor_entry(1, metadata | (1 << 40)));
+        assert!(verify_ancestor_acl(&test_acl(&[(1, metadata, true)]), 128).is_err());
         assert!(verify_ancestor_acl(&allowed, 1).is_err());
         assert!(verify_ancestor_acl(&test_acl(&[(1, 12, false)]), 128).is_err());
         assert!(verify_ancestor_acl(&test_acl(&[(2, 16, true)]), 128).is_err());
