@@ -7368,6 +7368,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     use std::os::unix::fs::DirBuilderExt;
 
     type OrphanClaim = (i64, i64, i64, i64, i64, i64, String, String, String, i64);
+    type PositiveTurn = (i64, Option<String>, i64, Option<String>, i64);
 
     let _qualification_guard = PRIVATE_WORKER_QUALIFICATION_LOCK.lock().await;
     let mut temp = QualificationTemp {
@@ -8982,10 +8983,10 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .unwrap(),
         crate::send_chat_service::SendChatOutcome::Delivered
     ));
-    let positive_turn: (i64, Option<String>, i64, Option<String>, i64) =
+    let positive_turn: PositiveTurn =
         phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
             loop {
-                let turn: Option<(i64, Option<String>, i64, Option<String>, i64)> = sqlx::query_as(
+                let turn: Option<PositiveTurn> = sqlx::query_as(
                     "SELECT t.turn_id, t.terminal_kind, t.owns_conversation, t.canonical_message_id, t.materialized FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
                 ).bind(&id).bind(&positive.message_id).fetch_optional(reopened_db.pool()).await.unwrap();
                 if let Some(turn) = turn {
