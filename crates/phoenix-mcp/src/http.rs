@@ -3881,13 +3881,23 @@ pub(crate) mod tests {
 
         for challenge in [r#"Bearer scope="mcp.read  mcp.list""#, r#"Bearer scope="""#] {
             let flow = prepare_legacy_origin_fallback(
-                &[("www-authenticate", challenge)], false, Some("mcp.read"),
-            ).await.unwrap();
-            assert_eq!(flow.consent_request.unwrap().scope, EffectiveScopeV1::Unproven);
+                &[("www-authenticate", challenge)],
+                false,
+                Some("mcp.read"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                flow.consent_request.unwrap().scope,
+                EffectiveScopeV1::Unproven
+            );
         }
         for headers in [
             &[("www-authenticate", "Bearer,")][..],
-            &[("www-authenticate", "Bearer"), ("www-authenticate", "Bearer")][..],
+            &[
+                ("www-authenticate", "Bearer"),
+                ("www-authenticate", "Bearer"),
+            ][..],
             &[(
                 "www-authenticate",
                 r#"Bearer scope="mcp.read", Scope="mcp.list""#,
@@ -3911,9 +3921,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn legacy_origin_fallback_does_not_replace_bound_proxy_metadata() {
         for challenge in ["Bearer", "Bearer scope=mcp.read"] {
-            let result = prepare_legacy_origin_fallback(
-                &[("www-authenticate", challenge)], true, None,
-            ).await;
+            let result =
+                prepare_legacy_origin_fallback(&[("www-authenticate", challenge)], true, None)
+                    .await;
             assert!(result.is_err());
         }
     }
@@ -3952,10 +3962,14 @@ pub(crate) mod tests {
             &[("www-authenticate", "BeArEr realm=fixture, scope = mcp.list")],
             false,
             Some("mcp.read"),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(token_scope.scopes, ["mcp.read", "mcp.list"]);
-        assert_eq!(token_scope.consent_request.unwrap().scope,
-            EffectiveScopeV1::Explicit("mcp.read mcp.list".into()));
+        assert_eq!(
+            token_scope.consent_request.unwrap().scope,
+            EffectiveScopeV1::Explicit("mcp.read mcp.list".into())
+        );
 
         let unconfigured =
             prepare_legacy_origin_fallback(&[("www-authenticate", "Bearer")], false, None)
