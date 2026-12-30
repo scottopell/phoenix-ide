@@ -705,7 +705,8 @@ async function qualifyPublicClient(browser, baseURL, password) {
     assertNoPrivateText(text);
     assert.doesNotMatch(text, new RegExp(UUID_PATTERN, 'i'));
     assert.doesNotMatch(text, /(?:[?&](?:access_token|code|state)=|\/api\/mcp\/oauth\/receipt\/)/);
-    const output = process.env.PHOENIX_MCP_FIXTURE_ARTIFACT_DIR;
+    const evidence = process.env.RUST_EVIDENCE_DIR;
+    const output = process.env.PHOENIX_MCP_FIXTURE_ARTIFACT_DIR ?? (evidence && join(evidence, 'mcp-return'));
     if (output) {
       await mkdir(output, { recursive: true });
       await replacementRow.screenshot({ path: join(output, filename), animations: 'disabled' });
