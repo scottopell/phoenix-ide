@@ -31,6 +31,8 @@ let package = Package(
                 "UserConfigToml.swift",
                 "WebViewWrapper.swift",
                 "MacDictation.swift",
+                "DictationWorker.swift",
+                "SpeechCatalog.swift",
             ]
         ),
         .testTarget(

@@ -1,5 +1,5 @@
 import { openJournal, type Journal, type Take } from './journal';
-import { submit } from './destination';
+import { control, submit } from './destination';
 
 const second = 16_000;
 const windowSize = 25 * second;
@@ -28,6 +28,36 @@ export function cut(samples: Int16Array): { count: number; uncertain: boolean } 
 }
 
 export class Recording {
+  private warming?: Promise<void>;
+  private session: string | undefined;
+  private sessionID() {
+    return this.session ??= crypto.randomUUID();
+  }
+  private lifecycle: AbortController | undefined;
+
+  prepare() {
+    if (this.closed || this.sealed || !this.take.destination.reusable || this.lifecycle) return;
+    this.lifecycle = new AbortController();
+    const controller = this.lifecycle;
+    const timeout = window.setTimeout(() => {
+      if (this.lifecycle === controller) this.retire();
+    }, 10_000);
+    // Preparing is optional; a failed prewarm never disables capture or starts an upload.
+    this.warming = control(this.take.destination, this.sessionID(), 'prepare', controller.signal)
+      .catch(() => {}).finally(() => clearTimeout(timeout));
+  }
+
+  private retire() {
+    const id = this.session;
+    this.session = undefined;
+    if (!this.take.destination.reusable || !id) return;
+    this.lifecycle?.abort();
+    this.lifecycle = undefined;
+    const end = new AbortController();
+    const timeout = window.setTimeout(() => end.abort(), 5000);
+    void control(this.take.destination, id, 'end', end.signal).catch(() => {}).finally(() => clearTimeout(timeout));
+  }
+
   private readonly store: Promise<Journal>;
   private writer: Promise<void>;
   private decoding: Promise<void> | undefined;
@@ -134,6 +164,7 @@ export class Recording {
   private async previewTail(db: Journal, epoch: number) {
     const destination = this.take.destination;
     if (destination.location !== 'mac') return;
+    await this.warming;
     const samples = await db.read(this.cursor, this.saved);
     this.assertLive(epoch);
     if (this.sealed || !samples.some(v => Math.abs(v) > 100)) return;
@@ -141,7 +172,7 @@ export class Recording {
     this.request = controller;
     const timer = window.setTimeout(() => controller.abort(), 10_000);
     try {
-      const result = await submit(destination, new Blob([samples.slice().buffer]), controller.signal);
+      const result = await submit(destination, new Blob([samples.slice().buffer]), controller.signal, this.sessionID());
       if (!this.sealed && epoch === this.workerEpoch && !this.closed && !controller.signal.aborted) {
         this.partial = result.text?.slice(-160) ?? '';
       }
@@ -159,21 +190,26 @@ export class Recording {
     this.seal();
     this.workerEpoch++;
     this.request?.abort();
+    this.retire();
   }
 
   async finish(markGap = false) {
     this.seal();
     const epoch = this.workerEpoch;
-    await this.writer;
-    await this.decoding?.catch(() => {});
-    this.assertLive(epoch);
-    if (this.failedOpen || !this.saved) throw new Error('No saved audio');
-    const store = await this.store;
-    this.assertLive(epoch);
-    this.decoding = this.decode(store, true, epoch, markGap);
-    try { await this.decoding; } finally { this.decoding = undefined; }
-    this.assertLive(epoch);
-    return this.text;
+    try {
+      await this.writer;
+      await this.decoding?.catch(() => {});
+      this.assertLive(epoch);
+      if (this.failedOpen || !this.saved) throw new Error('No saved audio');
+      const store = await this.store;
+      this.assertLive(epoch);
+      this.decoding = this.decode(store, true, epoch, markGap);
+      try { await this.decoding; } finally { this.decoding = undefined; }
+      this.assertLive(epoch);
+      return this.text;
+    } finally {
+      if (epoch === this.workerEpoch) this.retire();
+    }
   }
 
   private assertLive(epoch: number) {
@@ -181,6 +217,7 @@ export class Recording {
   }
 
   private async decode(db: Journal, final: boolean, epoch: number, markGap = false) {
+    await this.warming;
     while (this.saved > this.cursor) {
       this.assertLive(epoch);
       if (!final && (this.sealed || this.saved - this.cursor < windowSize)) return;
@@ -204,7 +241,7 @@ export class Recording {
         this.request = controller;
         const timer = window.setTimeout(() => controller.abort(), 60_000);
         try {
-          const result = await submit(this.take.destination, blob, controller.signal);
+          const result = await submit(this.take.destination, blob, controller.signal, this.sessionID());
           this.assertLive(epoch);
           controller.signal.throwIfAborted();
           if (!result.text) {
@@ -235,6 +272,7 @@ export class Recording {
     this.closed = true;
     this.workerEpoch++;
     this.request?.abort();
+    this.retire();
     this.closing = (async () => {
       await this.writer;
       await this.decoding?.catch(() => {});

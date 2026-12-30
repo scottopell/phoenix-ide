@@ -211,6 +211,97 @@ final class MacDictationTests: XCTestCase {
         } catch MacDictation.Failure.unavailable {} catch { XCTFail("Wrong error") }
     }
 
+    func testCohereUsesBundledWorkerWithoutMLX() async throws {
+        let root = URL(fileURLWithPath: "/fixture")
+        var settings = MacDictation.Preferences.layout(at: root)
+        settings.enabled = [.cohere]
+        let script = root.appendingPathComponent("mlx.py")
+        XCTAssertNil(settings.runtime(script: script))
+        settings.folders[.cohere] = root.appendingPathComponent("model.gguf")
+        #if arch(arm64)
+        let runtime = try XCTUnwrap(settings.runtime(script: nil))
+        XCTAssertTrue(runtime.bundled(.cohere))
+        XCTAssertTrue(runtime.bundled(.ggufTurbo))
+        XCTAssertNil(runtime.command(for: .cohere))
+        XCTAssertTrue(runtime.binary.path.hasSuffix("/Contents/Helpers/phoenix_ide"))
+        XCTAssertNil(runtime.command(for: .turbo))
+        XCTAssertFalse(runtime.present(.cohere))
+        #endif
+    }
+
+    func testCatalogReusesPinnedHuggingFaceBlobAndOnlyInstallsValidUserDownload() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hub = root.appendingPathComponent("cache")
+        let catalog = SpeechCatalog(home: root, environment: ["HF_HUB_CACHE": hub.path])
+        let entry = SpeechCatalog.Entry(id: .cohere, repo: "demo", revision: String(repeating: "a", count: 40),
+            file: "weights.gguf", bytes: 3, digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let folder = hub.appendingPathComponent("models--handy-computer--demo/snapshots/" + entry.revision)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let link = folder.appendingPathComponent(entry.file)
+        let blob = hub.appendingPathComponent("blob")
+        try Data("abc".utf8).write(to: blob)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: blob)
+        XCTAssertEqual(catalog.find(entry), link)
+        try FileManager.default.createDirectory(at: catalog.directory, withIntermediateDirectories: true)
+        let stale = catalog.directory.appendingPathComponent(entry.file)
+        try Data("bad".utf8).write(to: stale)
+        XCTAssertEqual(try catalog.verified(entry, preferred: stale), link)
+        try Data("x".utf8).write(to: stale)
+        XCTAssertEqual(catalog.find(entry), link)
+        let temporary = root.appendingPathComponent("download")
+        try Data("xyz".utf8).write(to: temporary)
+        XCTAssertThrowsError(try catalog.install(entry, from: temporary))
+        XCTAssertEqual(catalog.find(entry), link)
+        try Data("abc".utf8).write(to: temporary)
+        let local = try catalog.install(entry, from: temporary)
+        XCTAssertEqual(catalog.find(entry), local)
+        XCTAssertEqual(try Data(contentsOf: local), Data("abc".utf8))
+        XCTAssertEqual(try Data(contentsOf: blob), Data("abc".utf8))
+    }
+
+    func testBundledWorkerReusesModelForOnlyOneTake() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let helper = env["PHOENIX_TEST_DICTATION_BINARY"],
+              let gguf = env["PHOENIX_TEST_COHERE_GGUF"], let clip = env["PHOENIX_TEST_SYNTHETIC_PCM"] else {
+            throw XCTSkip("Needs an Apple Silicon server build, local GGUF and synthetic phrase")
+        }
+        let path = URL(fileURLWithPath: gguf)
+        let entry = try XCTUnwrap(SpeechCatalog.entries.first { $0.id == .cohere })
+        try entry.verify(path)
+        let folder = URL(fileURLWithPath: "/missing")
+        var settings = MacDictation.Preferences.layout(at: folder)
+        settings.enabled = [.cohere]
+        settings.folders[.cohere] = path
+        var runtime = try XCTUnwrap(settings.runtime(script: nil))
+        runtime.binary = URL(fileURLWithPath: helper)
+        let engine = MacDictation(runtime: runtime)
+        let ready = await engine.available()
+        XCTAssertEqual(ready, [entry.id.rawValue])
+        let take = UUID()
+        try await engine.prepare(id: UUID(), take: take, model: .cohere)
+        let pid = try XCTUnwrap(engine.loadedProcess)
+        do {
+            _ = try await engine.transcribe(id: UUID(), model: .cohere,
+                payload: Data(count: 800002).base64EncodedString(), take: take)
+            XCTFail("Oversized speech must not reach the worker")
+        } catch MacDictation.Failure.invalid {}
+        let payload = try Data(contentsOf: URL(fileURLWithPath: clip)).base64EncodedString()
+        for _ in 0..<3 {
+            let text = try await engine.transcribe(id: UUID(), model: .cohere, payload: payload, take: take)
+            XCTAssertTrue(text.lowercased().contains("blue pencils"))
+            XCTAssertEqual(engine.loadedProcess, pid)
+        }
+        engine.end(take: UUID())
+        XCTAssertEqual(engine.loadedProcess, pid)
+        engine.end(take: take)
+        XCTAssertNil(engine.loadedProcess)
+        try await engine.prepare(id: UUID(), take: UUID(), model: .cohere)
+        XCTAssertNotEqual(engine.loadedProcess, pid)
+        engine.cancel()
+        XCTAssertNil(engine.loadedProcess)
+    }
+
     func testSyntheticLocalTranscription() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let python = env["PHOENIX_TEST_MLX_PYTHON"], let model = env["PHOENIX_TEST_MLX_TURBO_DIR"],

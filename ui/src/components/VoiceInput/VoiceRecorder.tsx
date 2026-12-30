@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Mic, Square, Undo2 } from 'lucide-react';
 import { claimTopmostEscape } from '../../hooks/topmostEscape';
 import { Capture, supported } from './capture';
-import { type Destination, type Model, available, previousRoute, preference, routeKey, routeLabel, macAvailable } from './destination';
+import { type Destination, available, previousRoute, preference, routeKey, routeLabel, macAvailable } from './destination';
 import { browserRecognizer, LegacySpeech } from './legacy';
 import { Meter, Progress } from './Meter';
 import { Recording } from './recording';
@@ -60,7 +60,7 @@ export function useDictation(editor: Editor) {
   const latest = useRef(editor);
   const current = useRef<Phase | null>(null);
   const [phase, render] = useState<Phase | null>(null);
-  const [hostModels, setHostModels] = useState<Model[]>([]);
+  const [hostModels, setHostModels] = useState<Destination[]>([]);
   const [macRoutes, setMacRoutes] = useState<Destination[]>([]);
   const [previous, setPrevious] = useState(previousRoute);
   const [undo, setUndo] = useState<{ original: Selection; after: string; revision: unknown } | null>(null);
@@ -301,7 +301,10 @@ export function useDictation(editor: Editor) {
         if (current.current && 'capture' in current.current && current.current.capture === capture) stop(true);
       });
       if (current.current === pending && document.hidden) stop(true);
-      else if (current.current === pending) show({ kind: 'listening', capture, target });
+      else if (current.current === pending) {
+        recording.prepare();
+        show({ kind: 'listening', capture, target });
+      }
     } catch (error) {
       if (capture && (current.current?.kind !== 'requesting' || current.current.capture !== capture)) return;
       void capture?.release();
@@ -376,7 +379,7 @@ export function useDictation(editor: Editor) {
 
   const choices: Destination[] = [
     ...macRoutes,
-    ...hostModels.map(model => ({ location: 'host' as const, model })),
+    ...hostModels,
   ];
   const recoveries = saved.filter(take => take.scope === recoveryScope);
   const failures = failedRemovals.filter(take => take.scope === recoveryScope);

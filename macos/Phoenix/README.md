@@ -88,6 +88,6 @@ The project intentionally retains macOS 15.0 as its deployment target until ever
 
 ### Optional offline dictation
 
-Open **Settings → Dictation**, choose a trusted Python interpreter with `mlx-whisper` and the corresponding local snapshots, select the models and click **Check and save**. The check loads the weights offline. It never records audio, installs software or changes your server. Saved settings apply across remote connections. Deselect the models and click **Turn off** to disable them.
+Open **Settings → Dictation**, select a local model and click **Check and save**. Phoenix looks for existing Cohere and Whisper Turbo GGUF files and offers an explicit **Download** if missing. No separate runtime, account or Handy installation is needed. Existing MLX snapshots are under advanced settings. Checking never records audio or changes your server. Deselect the models and click **Turn off** to disable them.
 
 In the authenticated remote composer, choose **This Mac** to keep audio on the Mac. A connected host is a separate, independently enabled option. The remote web app must support the dictation picker. See [model and runtime requirements](../../specs/voice-input/executive.md).
