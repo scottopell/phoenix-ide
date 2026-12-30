@@ -68,7 +68,7 @@ try {
   const body = await accepted.json();
   assert.ok(body.request_id && body.product_conversation_id);
   try {
-    await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).first().waitFor({ timeout: 120000 });
+    await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor({ timeout: 120000 });
   } catch (error) {
     console.error('managed journey first response diagnostics:', JSON.stringify({
       requestId: body.request_id, url: page.url(),
@@ -87,10 +87,14 @@ try {
     }));
     throw error;
   }
+  await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).waitFor({ timeout: 120000 });
+  assert.equal(await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).count(), 1);
   console.log(JSON.stringify({ phase: 'managed-first-response', requestId: body.request_id, productId: body.product_conversation_id }));
   await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
   await page.reload();
-  await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).first().waitFor({ timeout: 120000 });
+  await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor({ timeout: 120000 });
+  await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).waitFor({ timeout: 120000 });
+  assert.equal(await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).count(), 1);
   await page.locator('#message-input').fill('Read and create in checkout two.');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   try {

@@ -48,10 +48,44 @@ jobs:
       suite: ${{ inputs.suite }}
       source: ${{ needs.source.outputs.sha }}
 
+  private-route:
+    name: Check private Bash launch evidence at ${{ needs.source.outputs.sha }}
+    needs: source
+    if: >-
+      github.event_name == 'push' && github.run_attempt == 1 && github.repository == 'scottopell/phoenix-ide' &&
+      github.repository_id == '1152151096' && inputs.suite == 'bash-launch' &&
+      needs.source.outputs.sha == github.sha &&
+      needs.source.result == 'success' && needs.source.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      statuses: read
+    outputs:
+      route: ${{ steps.route.outputs.route }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Wait for exact private success and current merge activity
+        id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUITE: ${{ inputs.suite }}
+          SOURCE: ${{ needs.source.outputs.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 scripts/apple_ci_main.py route-private "$SUITE" "$SOURCE" "$BEFORE" >> "$GITHUB_OUTPUT"
+
   bash-launch:
     name: Validate ${{ inputs.suite }} at ${{ needs.source.outputs.sha }}
-    needs: source
-    if: needs.source.outputs.sha != '' && inputs.suite == 'bash-launch'
+    needs: [source, private-route]
+    if: >-
+      !cancelled() && needs.source.result == 'success' && needs.source.outputs.sha != '' &&
+      inputs.suite == 'bash-launch' &&
+      !(github.event_name == 'push' && github.run_attempt == 1 &&
+        needs.private-route.result == 'success' &&
+        needs.private-route.outputs.route == 'private')
     permissions:
       contents: read
     uses: ./.github/workflows/bash-launch.yml
@@ -81,7 +115,7 @@ jobs:
 
   report:
     name: Report ${{ inputs.suite }}
-    needs: [source, macos, bash-launch, helper, ios]
+    needs: [source, private-route, macos, bash-launch, helper, ios]
     if: always() && needs.source.outputs.handed_off != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -101,5 +135,11 @@ jobs:
           SUITE: ${{ inputs.suite }}
           SOURCE: ${{ needs.source.outputs.sha }}
           SOURCE_ATTEMPT: ${{ needs.source.outputs.attempt }}
-          RESULT: ${{ needs.macos.result == 'success' && 'success' || needs.bash-launch.result == 'success' && 'success' || needs.helper.result == 'success' && 'success' || needs.ios.result == 'success' && 'success' || 'incomplete' }}
+          RESULT: >-
+            ${{ github.event_name == 'push' && github.run_attempt == 1 && inputs.suite == 'bash-launch' &&
+                needs.source.result == 'success' && needs.source.outputs.sha != '' &&
+                needs.private-route.result == 'success' && needs.private-route.outputs.route == 'private' &&
+                needs.bash-launch.result == 'skipped' && 'private' ||
+                needs.macos.result == 'success' && 'success' || needs.bash-launch.result == 'success' && 'success' ||
+                needs.helper.result == 'success' && 'success' || needs.ios.result == 'success' && 'success' || 'incomplete' }}
         run: python3 scripts/apple_ci_main.py report "$SUITE" "$SOURCE" "$SOURCE_ATTEMPT" "$RESULT"

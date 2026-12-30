@@ -4481,24 +4481,13 @@ impl RuntimeManager {
             let _ = ready_tx.send(());
             loop {
                 #[cfg(unix)]
-                let mut managed_backlog = false;
-                #[cfg(unix)]
-                if manager
-                    .managed_startup_settled
-                    .load(std::sync::atomic::Ordering::Acquire)
-                {
-                    match manager
-                        .reconcile_managed_opening_wakes(
-                            &mut managed_after,
-                            &managed_active,
-                            &managed_slots,
-                        )
-                        .await
-                    {
-                        Ok(backlog) => managed_backlog = backlog,
-                        Err(error) => tracing::warn!(%error, "managed opening wake scan failed"),
-                    }
-                }
+                let managed_backlog = manager
+                    .scan_managed_openings_if_settled(
+                        &mut managed_after,
+                        &managed_active,
+                        &managed_slots,
+                    )
+                    .await;
                 if let Err(error) = Box::pin(crate::runtime::creation_worker::drain_pending_jobs(
                     &manager,
                 ))
@@ -4573,6 +4562,31 @@ impl RuntimeManager {
         self.require_startup_local_authority()?;
         self.kick_creation_worker();
         Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn scan_managed_openings_if_settled(
+        self: &Arc<Self>,
+        after: &mut String,
+        active: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        slots: &Arc<tokio::sync::Semaphore>,
+    ) -> bool {
+        if !self
+            .managed_startup_settled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        match self
+            .reconcile_managed_opening_wakes(after, active, slots)
+            .await
+        {
+            Ok(backlog) => backlog,
+            Err(error) => {
+                tracing::warn!(%error, "managed opening wake scan failed");
+                false
+            }
+        }
     }
 
     pub fn kick_creation_worker(&self) {
@@ -9769,6 +9783,17 @@ impl RuntimeManager {
         active: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
         slots: &Arc<tokio::sync::Semaphore>,
     ) -> Result<bool, String> {
+        struct ActiveWake {
+            id: String,
+            active: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        }
+        impl Drop for ActiveWake {
+            fn drop(&mut self) {
+                if let Ok(mut active) = self.active.lock() {
+                    active.remove(&self.id);
+                }
+            }
+        }
         if std::env::var_os("PHOENIX_MANAGED_PROJECTS").is_none_or(|value| value != "1") {
             return Ok(false);
         }
@@ -9789,17 +9814,6 @@ impl RuntimeManager {
             return Ok(false);
         }
         let mut backlog = candidates.len() == 64;
-        struct ActiveWake {
-            id: String,
-            active: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-        }
-        impl Drop for ActiveWake {
-            fn drop(&mut self) {
-                if let Ok(mut active) = self.active.lock() {
-                    active.remove(&self.id);
-                }
-            }
-        }
         for (request_id, conversation_id) in candidates {
             let Some(acceptance_guard) = self.try_lock_message_acceptance(&conversation_id).await
             else {
@@ -9844,7 +9858,7 @@ impl RuntimeManager {
         Ok(backlog)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) async fn reconcile_managed_opening_wake(
         self: &Arc<Self>,
         conversation_id: &str,
@@ -9854,6 +9868,17 @@ impl RuntimeManager {
         else {
             return Ok(());
         };
+        self.reconcile_managed_opening_wake_locked(conversation_id, request_id)
+            .await
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn reconcile_managed_opening_wake_under_test_lock(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        request_id: &str,
+        _acceptance_guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), String> {
         self.reconcile_managed_opening_wake_locked(conversation_id, request_id)
             .await
     }

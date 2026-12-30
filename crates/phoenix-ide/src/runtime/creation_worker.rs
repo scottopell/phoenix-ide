@@ -1479,7 +1479,7 @@ pub(crate) async fn stage_project_qualification_objective(
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) async fn publish_managed_without_wake_for_test(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,

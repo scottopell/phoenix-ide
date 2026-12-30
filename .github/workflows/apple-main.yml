@@ -55,6 +55,7 @@ jobs:
       actions: write
       contents: read
       issues: write
+      statuses: read
     uses: ./.github/workflows/apple-main-suite.yml
     with:
       suite: ${{ matrix.suite }}

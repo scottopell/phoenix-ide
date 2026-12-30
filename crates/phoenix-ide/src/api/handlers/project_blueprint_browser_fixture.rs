@@ -10564,7 +10564,7 @@ async fn managed_opening_recovers_across_process_restart() {
                     .stdout(log.try_clone().unwrap())
                     .stderr(log)
                     .spawn().unwrap();
-                let deadline = std::time::Instant::now()
+                let deadline = phoenix_time::Instant::now()
                     + std::time::Duration::from_secs(if *child_mode == "locks" {
                         600
                     } else {
@@ -10574,7 +10574,7 @@ async fn managed_opening_recovers_across_process_restart() {
                     if let Some(status) = child.try_wait().unwrap() {
                         break status;
                     }
-                    if std::time::Instant::now() >= deadline {
+                    if phoenix_time::Instant::now() >= deadline {
                         child.kill().unwrap();
                         child.wait().unwrap();
                         panic!(
@@ -10582,7 +10582,8 @@ async fn managed_opening_recovers_across_process_restart() {
                             std::fs::read_to_string(&log_path).unwrap()
                         );
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    // test-timing-allow: try_wait observes child exit; the interval backs off subprocess polling under a deadline.
+                    phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
                 };
                 assert!(
                     status.success(),
@@ -10753,7 +10754,8 @@ async fn managed_opening_recovers_across_process_restart() {
                     }) {
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    // test-timing-allow: poll asynchronously persisted messages under a liveness bound.
+                    phoenix_time::timer::sleep(std::time::Duration::from_millis(25)).await;
                 }
             })
             .await
@@ -10785,7 +10787,8 @@ async fn managed_opening_recovers_across_process_restart() {
                     if completed == 9 {
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    // test-timing-allow: poll asynchronously persisted messages under a liveness bound.
+                    phoenix_time::timer::sleep(std::time::Duration::from_millis(25)).await;
                 }
             })
             .await
@@ -10998,11 +11001,32 @@ async fn managed_opening_recovers_across_process_restart() {
     assert!(serde_json::to_string(&messages)
         .unwrap()
         .contains("I've analyzed the situation and here's what I found."));
+    let acceptance_guard = state.runtime.lock_message_acceptance(&id).await;
+    let counts_before: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM messages WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM steering_messages WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM steering_acceptance_receipts WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM durable_turns WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id WHERE t.conversation_id=?1),
+                (SELECT delivery_attempt_count FROM product_creation_jobs WHERE request_id=?2)",
+    ).bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
     state
         .runtime
-        .reconcile_managed_opening_wake(&id, &request)
+        .reconcile_managed_opening_wake_under_test_lock(&id, &request, &acceptance_guard)
         .await
         .unwrap();
+    let counts_after: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM messages WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM steering_messages WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM steering_acceptance_receipts WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM durable_turns WHERE conversation_id=?1),
+                (SELECT COUNT(*) FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id WHERE t.conversation_id=?1),
+                (SELECT delivery_attempt_count FROM product_creation_jobs WHERE request_id=?2)",
+    ).bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        counts_before, counts_after,
+        "redundant wake changed persisted counts"
+    );
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     std::fs::write(root.join("recovered"), "ok").unwrap();
     state
