@@ -4443,6 +4443,9 @@ impl PrivateProjectToolExecutor {
                     }
                 }
                 "managed_edit" => {
+                    use sha2::{Digest, Sha256};
+                    use std::fmt::Write as _;
+                    use crate::tools::managed_project_files::edit::EditOutcome;
                     let args: ManagedEditInput = serde_json::from_value(input).map_err(|error| format!("invalid managed edit arguments: {error}"))?;
                     crate::tools::managed_project_files::validate_leaf(&args.name).map_err(|error| format!("edit refused: {error}"))?;
                     if args.expected.len() > crate::tools::managed_project_files::MAX_FILE_BYTES || args.content.len() > crate::tools::managed_project_files::MAX_FILE_BYTES {
@@ -4451,16 +4454,19 @@ impl PrivateProjectToolExecutor {
                     let repository = manager.db().workflow_repository();
                     let (workspace, workspace_identity) = repository.managed_edit_workspace(&request).await
                         .map_err(|error| format!("edit refused: workspace unavailable: {error}"))?.ok_or("edit refused: workspace custody unavailable")?;
-                    use sha2::{Digest, Sha256};
-                    let digest = |bytes: &[u8]| -> String { Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect() };
+                    let digest = |bytes: &[u8]| -> String {
+                        let mut output = String::with_capacity(64);
+                        for byte in Sha256::digest(bytes) { write!(output, "{byte:02x}").expect("writing to a string cannot fail"); }
+                        output
+                    };
                     let expected_digest = digest(args.expected.as_bytes());
                     let content_digest = digest(args.content.as_bytes());
                     let token = uuid::Uuid::new_v4().simple().to_string();
                     let owner = Arc::new(manager.acquire_local_authority_pass().map_err(|()| "edit refused: local authority is shutting down")?);
                     let request_id = request;
                     let conversation_id = self.conversation_id.clone();
-                    let path = path.to_owned();
-                    let identity = identity.to_owned();
+                    let path = path.clone();
+                    let identity = identity.clone();
                     let tool_use_id = ctx.tool_use_id().ok_or("managed edit requires a tool-use identity")?.to_owned();
                     let cancel = ctx.cancel.clone();
                     let custody = ManagedEffectAuthority { fence: Arc::clone(&manager.fatal_local_authority_fence), owner, resolved: false };
@@ -4501,7 +4507,6 @@ impl PrivateProjectToolExecutor {
                                 std::path::Path::new(&work_workspace), std::path::Path::new(&work_path), &identity,
                                 &workspace_identity, &work_token, &args.name, args.expected.as_bytes(), args.content.as_bytes())
                         }).await;
-                        use crate::tools::managed_project_files::edit::EditOutcome;
                         let (outcome, message) = match write {
                             Ok(None) => (phoenix_db::workflow::ManagedEditOutcome::Refused("cancelled before filesystem dispatch"), Some("edit cancelled before dispatch; no edit occurred".to_owned())),
                             Ok(Some(EditOutcome::Refused(error))) => (phoenix_db::workflow::ManagedEditOutcome::Refused("filesystem refused before exchange"), Some(format!("edit refused before exchange: {error}"))),

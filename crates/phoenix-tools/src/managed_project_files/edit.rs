@@ -41,9 +41,8 @@ fn reject_extended_acl(file: &File) -> io::Result<()> {
         acl_free(acl);
     }
     match result {
-        0 => Ok(()),
-        -1 => Err(error),
-        _ => Err(io::Error::other("extended ACL prevents private custody")),
+        0 => Err(io::Error::other("extended ACL prevents private custody")),
+        _ => Err(error),
     }
 }
 
@@ -281,14 +280,26 @@ fn exchange_retaining_displaced_with_hook(
     {
         return EditOutcome::Uncertain(error);
     }
-    let conflict = match observe(&custody, &staged_name) {
-        Ok((actual, bytes)) => {
-            actual.dev() != expected_identity.dev()
-                || actual.ino() != expected_identity.ino()
-                || bytes != expected
-        }
-        Err(_) => true,
+    let (actual, bytes) = match observe(&custody, &staged_name) {
+        Ok(observation) => observation,
+        Err(error) => return EditOutcome::Uncertain(error),
     };
+    if actual.dev() != expected_identity.dev() || actual.ino() != expected_identity.ino() {
+        return EditOutcome::Uncertain(io::Error::other("displaced entry identity is unverified"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let current = match open_at(&custody, &staged_name, libc::O_PATH, 0)
+            .and_then(|file| file.metadata())
+        {
+            Ok(metadata) => metadata,
+            Err(error) => return EditOutcome::Uncertain(error),
+        };
+        if current.dev() != actual.dev() || current.ino() != actual.ino() {
+            return EditOutcome::Uncertain(io::Error::other("recovery entry binding changed"));
+        }
+    }
+    let conflict = bytes != expected;
     if let Err(error) = private_directory(
         workspace,
         workspace_identity,
@@ -333,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn crossing_fifo_is_retained_as_conflict() {
+    fn crossing_fifo_is_retained_with_uncertain_identity() {
         use std::os::unix::fs::FileTypeExt;
         let (workspace, root, identity) = fixture();
         let metadata = workspace.path().metadata().unwrap();
@@ -355,7 +366,7 @@ mod tests {
                 }
             },
         );
-        assert!(matches!(outcome, EditOutcome::Exchanged { conflict: true }));
+        assert!(matches!(outcome, EditOutcome::Uncertain(_)));
         assert!(std::fs::symlink_metadata(
             workspace
                 .path()
@@ -365,6 +376,43 @@ mod tests {
         .file_type()
         .is_fifo());
         assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn missing_or_replaced_retained_leaf_is_uncertain() {
+        for replace in [false, true] {
+            let (workspace, root, identity) = fixture();
+            let metadata = workspace.path().metadata().unwrap();
+            let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+            let retained = workspace
+                .path()
+                .join(".phoenix-edit-22222222222222222222222222222222");
+            let saved = workspace.path().join("displaced-saved");
+            let outcome = exchange_retaining_displaced_with_hook(
+                workspace.path(),
+                &root,
+                &identity,
+                &workspace_identity,
+                "22222222222222222222222222222222",
+                "target",
+                b"old",
+                b"new",
+                |after| {
+                    if after {
+                        std::fs::rename(&retained, &saved).unwrap();
+                        if replace {
+                            std::fs::write(&retained, b"replacement").unwrap();
+                        }
+                    }
+                },
+            );
+            assert!(matches!(outcome, EditOutcome::Uncertain(_)));
+            assert_eq!(std::fs::read(&saved).unwrap(), b"old");
+            assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
+            if replace {
+                assert_eq!(std::fs::read(&retained).unwrap(), b"replacement");
+            }
+        }
     }
 
     #[test]
@@ -432,7 +480,7 @@ mod tests {
                 }
             },
         );
-        assert!(matches!(outcome, EditOutcome::Exchanged { conflict: true }));
+        assert!(matches!(outcome, EditOutcome::Uncertain(_)));
         assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
         assert_eq!(
             std::fs::read(
@@ -469,7 +517,7 @@ mod tests {
                 }
             },
         );
-        assert!(matches!(outcome, EditOutcome::Exchanged { conflict: true }));
+        assert!(matches!(outcome, EditOutcome::Uncertain(_)));
         let retained = workspace
             .path()
             .join(".phoenix-edit-ffffffffffffffffffffffffffffffff");

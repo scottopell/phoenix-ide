@@ -123,8 +123,9 @@ try {
   }
   assert.equal(readFileSync(join(shared, 'sentinel'), 'utf8'), 'shared sentinel');
   assert.deepEqual(readdirSync(shared), ['sentinel']);
-  await page.reload();
   const recovery = page.getByRole('link', { name: 'Managed edit recovery records and guidance' });
+  await recovery.waitFor({ timeout: 120000 });
+  await page.reload();
   await recovery.waitFor({ timeout: 120000 });
   const recoveryUrl = await recovery.getAttribute('href');
   assert.ok(recoveryUrl);

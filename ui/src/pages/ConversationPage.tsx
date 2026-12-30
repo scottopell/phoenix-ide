@@ -2478,7 +2478,7 @@ function ConversationPageContent({
         </div>
       )}
       {(currentChatInputMode === 'managed_literal_text' || currentChatInputMode === 'unavailable') && (
-        <ManagedEditRecoveryLink conversationId={conversation.id} />
+        <ManagedEditRecoveryLink conversationId={conversation.id} activity={convStateForChildren.type} />
       )}
       {!isArchived && !isCoordinatorHome && <WorkControlBar
         mutationEnabled={canMutateCurrentConversation}

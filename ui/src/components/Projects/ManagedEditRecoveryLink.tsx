@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-export function ManagedEditRecoveryLink({ conversationId }: { conversationId: string }) {
+export function ManagedEditRecoveryLink({ conversationId, activity }: { conversationId: string; activity: string }) {
   const [status, setStatus] = useState<'loading' | 'none' | 'available' | 'error'>('loading');
   const url = `/api/managed-projects/conversations/${encodeURIComponent(conversationId)}/edit-recovery`;
 
@@ -16,7 +16,7 @@ export function ManagedEditRecoveryLink({ conversationId }: { conversationId: st
       })
       .catch(() => { if (!controller.signal.aborted) setStatus('error'); });
     return () => controller.abort();
-  }, [url]);
+  }, [url, activity]);
 
   if (status === 'error') return <p role="status">Managed edit recovery could not be checked.</p>;
   if (status !== 'available') return null;
