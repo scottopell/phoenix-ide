@@ -1453,6 +1453,7 @@ async fn listed_conversation_to_json(
     conv: &phoenix_db::ListedConversation,
     access_plan: Option<String>,
     cached_pr: Option<&crate::runtime::CachedPrSummary>,
+    mapped: Option<bool>,
 ) -> Value {
     let (presentation_mode, requires_action) = match &conv.state {
         phoenix_db::ListedConvState::ContinuedContextExhausted => ("done", false),
