@@ -7786,7 +7786,7 @@ async fn cancel_conversation_inner(
             == Some(&expected);
         let applied = if matched {
             #[cfg(unix)]
-            if let Some(request_id) = managed_request.as_deref() {
+            let applied = if let Some(request_id) = managed_request.as_deref() {
                 state
                     .runtime
                     .stop_observed_managed_runtime(
@@ -7807,9 +7807,9 @@ async fn cancel_conversation_inner(
                     )
                     .await
                     .map_err(AppError::Internal)?
-            }
+            };
             #[cfg(not(unix))]
-            state
+            let applied = state
                 .runtime
                 .stop_observed_direct_turn(
                     &id,
@@ -7817,7 +7817,8 @@ async fn cancel_conversation_inner(
                     matches!(ingress, Some(OwnerIngress::CredentialVerified)),
                 )
                 .await
-                .map_err(AppError::Internal)?
+                .map_err(AppError::Internal)?;
+            applied
         } else {
             false
         };
