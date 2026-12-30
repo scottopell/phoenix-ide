@@ -11447,12 +11447,17 @@ where
         );
         let provider_replay = self.storage.load_provider_replay_state(&conv_id).await?;
         let responses_replay = self.storage.load_output_replay_state(&conv_id).await?;
-        let fixed_tokens = estimate_fixed_request_tokens(&system_prompt, &tool_availability)
-            .saturating_add(estimate_private_replay_overhead(
-                &frozen_messages,
-                provider_replay.as_ref(),
-                &responses_replay,
-            ));
+        let fixed_tokens = estimate_fixed_request_tokens_with_replay(
+            &system_prompt,
+            &tool_availability,
+            &frozen_messages,
+            &responses_replay,
+        )
+        .saturating_add(estimate_private_replay_overhead(
+            &frozen_messages,
+            provider_replay.as_ref(),
+            &responses_replay,
+        ));
         let mut counting = CountingBudget::new();
         let clearing_room = input_limit.saturating_sub(trusted_token_reserve);
         // A configured continuation limit must not preempt clearing (REQ-STR-001).
@@ -15112,8 +15117,36 @@ fn estimate_fixed_request_tokens(
     system_prompt: &str,
     availability: &phoenix_core::domain::tool_availability::ToolAvailability,
 ) -> usize {
+    estimate_fixed_request_tokens_with_replay(system_prompt, availability, &[], &[])
+}
+
+fn estimate_fixed_request_tokens_with_replay(
+    system_prompt: &str,
+    availability: &phoenix_core::domain::tool_availability::ToolAvailability,
+    messages: &[LlmMessage],
+    responses_replay: &[phoenix_core::domain::responses_replay::ProviderResponseSet],
+) -> usize {
     use phoenix_core::domain::tool_discovery::ToolDiscoveryMode;
     let mode = availability.discovery_mode();
+    let active_responses_owners: std::collections::HashSet<&str> = if mode
+        == ToolDiscoveryMode::OpenAiHosted
+    {
+        messages
+            .iter()
+            .filter_map(|message| {
+                responses_replay
+                    .iter()
+                    .filter_map(|set| set.as_responses())
+                    .find(|set| {
+                        message.source_message_id.as_deref() == Some(set.owner_message_id.as_str())
+                            && message.content == set.public_content
+                    })
+                    .map(|set| set.owner_message_id.as_str())
+            })
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let schema_tokens = availability.declarations().iter().filter_map(|tool| {
         if (mode == ToolDiscoveryMode::OpenAiHosted && (!availability.is_callable(&tool.name) || tool.name == phoenix_core::domain::tool_discovery::TOOL_SEARCH_NAME)) || (mode == ToolDiscoveryMode::OpenAiClient && tool.defer_loading) {
             None
@@ -15135,7 +15168,10 @@ fn estimate_fixed_request_tokens(
         availability
             .discovery_results()
             .iter()
-            .filter(|result| result.protocol == expected_protocol)
+            .filter(|result| {
+                result.protocol == expected_protocol
+                    && !active_responses_owners.contains(result.owner_message_id.as_str())
+            })
             .flat_map(|result| &result.tools)
             .map(|tool| {
                 estimate_text_tokens(&serde_json::to_string(tool).expect("tool schema serializes"))

@@ -247,6 +247,67 @@ fn discovery_schema_accounting_tracks_wire_placement_and_hidden_catalog_savings(
     assert!(estimate_fixed_request_tokens("system", &client) > baseline / 2);
 }
 
+#[test]
+fn hosted_discovery_token_estimate_does_not_double_count_active_replay() {
+    use phoenix_core::domain::responses_replay::{ProviderResponseSet, ResponsesResponseSet};
+    use phoenix_core::domain::tool_discovery::hosted_search_call_id;
+
+    let mut deferred = tool_search_definition();
+    deferred.name = "mcp__large__read".into();
+    deferred.defer_loading = true;
+    deferred.input_schema = serde_json::json!({"description":"long schema ".repeat(5000)});
+
+    let record = phoenix_core::domain::tool_discovery::ToolDiscoveryResult {
+        owner_message_id: "hosted-owner".into(),
+        tool_call_id: hosted_search_call_id("hosted-owner"),
+        result_message_id: "hosted-owner".into(),
+        protocol: ToolDiscoveryProtocol::OpenAiHosted,
+        tools: vec![deferred.clone()],
+    };
+    let availability =
+        phoenix_core::domain::tool_availability::ToolAvailability::all(vec![deferred.clone()])
+            .with_discovery(ToolDiscoveryMode::OpenAiHosted, vec![record])
+            .unwrap();
+    let public = vec![ContentBlock::tool_use(
+        "call-1",
+        "mcp__large__read",
+        serde_json::json!({}),
+    )];
+    let messages = vec![phoenix_core::domain::llm_types::LlmMessage {
+        source_message_id: Some("hosted-owner".into()),
+        role: phoenix_core::domain::llm_types::MessageRole::Assistant,
+        content: public.clone(),
+    }];
+    let active_replay = vec![ProviderResponseSet::Responses(ResponsesResponseSet {
+        response_id: "resp-1".into(),
+        model: "gpt-6.2-sol".into(),
+        owner_message_id: "hosted-owner".into(),
+        public_content: public,
+        output_items: vec![serde_json::json!({
+            "type": "tool_search_output",
+            "execution": "server",
+            "call_id": null,
+            "status": "completed",
+            "tools": [{"type": "function", "name": deferred.name, "parameters": deferred.input_schema}]
+        })],
+    })];
+
+    let settled_tokens =
+        estimate_fixed_request_tokens_with_replay("system", &availability, &messages, &[]);
+    let active_fixed = estimate_fixed_request_tokens_with_replay(
+        "system",
+        &availability,
+        &messages,
+        &active_replay,
+    );
+    let schema_tokens =
+        estimate_text_tokens(&serde_json::to_string(&deferred).expect("schema serializes"));
+    assert!(
+        settled_tokens >= active_fixed + schema_tokens,
+        "active replay owner must be excluded from fixed hosted discovery estimate"
+    );
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn hosted_discovery_survives_idle_clear_and_reopen() {
