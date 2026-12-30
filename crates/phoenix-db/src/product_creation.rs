@@ -11110,8 +11110,10 @@ mod product_creation_tests {
         assert_eq!(
             crate::migrations::run_pending_migrations(db.pool())
                 .await
-                .unwrap(),
-            1
+                .unwrap() as usize,
+            crate::migrations::migration_identities()
+                .filter(|(version, _)| *version > 240)
+                .count()
         );
         let rows: Vec<(String, String, i64)> = sqlx::query_as("SELECT m.request_id, m.delivery_claim_state, j.delivery_attempt_count FROM managed_project_members m JOIN product_creation_jobs j ON j.request_id=m.request_id ORDER BY m.request_id")
             .fetch_all(db.pool()).await.unwrap();
