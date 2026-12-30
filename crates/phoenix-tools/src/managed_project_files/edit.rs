@@ -1,0 +1,499 @@
+use super::{leaf, open_at, pinned_root, MAX_FILE_BYTES};
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+#[derive(Debug)]
+pub enum EditOutcome {
+    Refused(io::Error),
+    Exchanged { conflict: bool },
+    Uncertain(io::Error),
+}
+
+#[cfg(target_os = "macos")]
+fn reject_extended_acl(file: &File) -> io::Result<()> {
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_entry(
+            acl: *mut libc::c_void,
+            entry_id: libc::c_int,
+            entry: *mut *mut libc::c_void,
+        ) -> libc::c_int;
+        fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+    }
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), 0x100) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    let mut entry = std::ptr::null_mut();
+    let result = unsafe { acl_get_entry(acl, 0, &mut entry) };
+    let error = io::Error::last_os_error();
+    unsafe {
+        acl_free(acl);
+    }
+    match result {
+        0 => Ok(()),
+        -1 => Err(error),
+        _ => Err(io::Error::other("extended ACL prevents private custody")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reject_extended_acl(file: &File) -> io::Result<()> {
+    let length = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
+    if length < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length != 0 {
+        return Err(io::Error::other(
+            "extended attributes are unsupported for private custody",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn reject_extended_acl(_file: &File) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "private custody is unavailable",
+    ))
+}
+
+fn private_directory(
+    workspace: &Path,
+    workspace_identity: &str,
+    expected_device: u64,
+) -> io::Result<File> {
+    let directory = pinned_root(workspace, workspace_identity)?;
+    let metadata = directory.metadata()?;
+    if metadata.dev() != expected_device
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o7777 != 0o700
+    {
+        return Err(io::Error::other(
+            "custody directory is not private and owned",
+        ));
+    }
+    reject_extended_acl(&directory)?;
+    Ok(directory)
+}
+
+#[cfg(target_os = "linux")]
+fn exchange(
+    source: &File,
+    source_name: &CString,
+    target: &File,
+    target_name: &CString,
+) -> io::Result<()> {
+    let result = unsafe {
+        libc::renameat2(
+            source.as_raw_fd(),
+            source_name.as_ptr(),
+            target.as_raw_fd(),
+            target_name.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn exchange(
+    source: &File,
+    source_name: &CString,
+    target: &File,
+    target_name: &CString,
+) -> io::Result<()> {
+    let result = unsafe {
+        libc::renameatx_np(
+            source.as_raw_fd(),
+            source_name.as_ptr(),
+            target.as_raw_fd(),
+            target_name.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn exchange(_: &File, _: &CString, _: &File, _: &CString) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic exchange is unavailable",
+    ))
+}
+
+fn observe(dir: &File, name: &CString) -> io::Result<(std::fs::Metadata, Vec<u8>)> {
+    let file = open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_FILE_BYTES as u64 {
+        return Err(io::Error::other("unsupported managed file"));
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(io::Error::other("managed file too large"));
+    }
+    Ok((metadata, bytes))
+}
+
+/// Exchanges a staged edit while retaining the displaced entry in the identity-pinned workspace.
+pub fn exchange_retaining_displaced(
+    workspace: &Path,
+    root: &Path,
+    identity: &str,
+    workspace_identity: &str,
+    token: &str,
+    name: &str,
+    expected: &[u8],
+    replacement: &[u8],
+) -> EditOutcome {
+    exchange_retaining_displaced_with_hook(
+        workspace,
+        root,
+        identity,
+        workspace_identity,
+        token,
+        name,
+        expected,
+        replacement,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_retaining_displaced_with_hook(
+    workspace: &Path,
+    root: &Path,
+    identity: &str,
+    workspace_identity: &str,
+    token: &str,
+    name: &str,
+    expected: &[u8],
+    replacement: &[u8],
+    mut exchange_hook: impl FnMut(bool),
+) -> EditOutcome {
+    let prepare = || -> io::Result<(File, File, CString, CString, std::fs::Metadata)> {
+        if expected.len() > MAX_FILE_BYTES
+            || replacement.len() > MAX_FILE_BYTES
+            || token.len() != 32
+            || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(io::Error::other("invalid edit input"));
+        }
+        let target_name = leaf(name)?;
+        let root_dir = pinned_root(root, identity)?;
+        let custody = private_directory(workspace, workspace_identity, root_dir.metadata()?.dev())?;
+        let (metadata, before) = observe(&root_dir, &target_name)?;
+        if before != expected {
+            return Err(io::Error::other("stale managed edit"));
+        }
+        let staged_name = CString::new(format!(".phoenix-edit-{token}")).unwrap();
+        let mut staged = open_at(
+            &custody,
+            &staged_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )?;
+        if unsafe { libc::fchmod(staged.as_raw_fd(), metadata.mode() & 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        reject_extended_acl(&staged)?;
+        staged.write_all(replacement)?;
+        staged.sync_all()?;
+        custody.sync_all()?;
+        Ok((root_dir, custody, target_name, staged_name, metadata))
+    };
+    let (root_dir, custody, target_name, staged_name, expected_identity) = match prepare() {
+        Ok(value) => value,
+        Err(error) => return EditOutcome::Refused(error),
+    };
+    exchange_hook(false);
+    if let Err(error) = private_directory(
+        workspace,
+        workspace_identity,
+        root_dir.metadata().map(|m| m.dev()).unwrap_or(0),
+    )
+    .and_then(|_| pinned_root(root, identity).map(|_| ()))
+    {
+        return EditOutcome::Refused(error);
+    }
+    if let Err(error) = exchange(&custody, &staged_name, &root_dir, &target_name) {
+        return EditOutcome::Uncertain(error);
+    }
+    exchange_hook(true);
+    if let Err(error) = custody.sync_all().and_then(|()| root_dir.sync_all()) {
+        return EditOutcome::Uncertain(error);
+    }
+    if let Err(error) = private_directory(
+        workspace,
+        workspace_identity,
+        root_dir.metadata().map(|m| m.dev()).unwrap_or(0),
+    )
+    .and_then(|_| pinned_root(root, identity).map(|_| ()))
+    {
+        return EditOutcome::Uncertain(error);
+    }
+    let conflict = match observe(&custody, &staged_name) {
+        Ok((actual, bytes)) => {
+            actual.dev() != expected_identity.dev()
+                || actual.ino() != expected_identity.ino()
+                || bytes != expected
+        }
+        Err(_) => true,
+    };
+    if let Err(error) = private_directory(
+        workspace,
+        workspace_identity,
+        root_dir.metadata().map(|m| m.dev()).unwrap_or(0),
+    )
+    .and_then(|_| pinned_root(root, identity).map(|_| ()))
+    {
+        return EditOutcome::Uncertain(error);
+    }
+    EditOutcome::Exchanged { conflict }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn fixture() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().join("checkout");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("target"), b"old").unwrap();
+        let metadata = root.metadata().unwrap();
+        let identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        (workspace, root, identity)
+    }
+
+    #[test]
+    fn stale_before_exchange_refuses_without_touching_target() {
+        let (workspace, root, identity) = fixture();
+        let outcome = exchange_retaining_displaced(
+            workspace.path(),
+            &root,
+            &identity,
+            &format!(
+                "{}:{}",
+                workspace.path().metadata().unwrap().dev(),
+                workspace.path().metadata().unwrap().ino()
+            ),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "target",
+            b"stale",
+            b"new",
+        );
+        assert!(matches!(outcome, EditOutcome::Refused(_)));
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn custody_directory_with_group_access_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (workspace, root, identity) = fixture();
+        std::fs::set_permissions(workspace.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let metadata = workspace.path().metadata().unwrap();
+        let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let outcome = exchange_retaining_displaced(
+            workspace.path(),
+            &root,
+            &identity,
+            &workspace_identity,
+            "dddddddddddddddddddddddddddddddd",
+            "target",
+            b"old",
+            b"new",
+        );
+        assert!(matches!(outcome, EditOutcome::Refused(_)));
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn crossing_replacement_preserves_displaced_and_proposal() {
+        let (workspace, root, identity) = fixture();
+        let outcome = exchange_retaining_displaced_with_hook(
+            workspace.path(),
+            &root,
+            &identity,
+            &format!(
+                "{}:{}",
+                workspace.path().metadata().unwrap().dev(),
+                workspace.path().metadata().unwrap().ino()
+            ),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "target",
+            b"old",
+            b"new",
+            |after| {
+                if !after {
+                    std::fs::write(root.join("external"), b"external").unwrap();
+                    std::fs::rename(root.join("external"), root.join("target")).unwrap();
+                }
+            },
+        );
+        assert!(matches!(outcome, EditOutcome::Exchanged { conflict: true }));
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(
+                workspace
+                    .path()
+                    .join(".phoenix-edit-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            )
+            .unwrap(),
+            b"external"
+        );
+    }
+
+    #[test]
+    fn crossing_symlink_is_retained_without_following_it() {
+        use std::os::unix::fs::symlink;
+        let (workspace, root, identity) = fixture();
+        let metadata = workspace.path().metadata().unwrap();
+        let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let sentinel = workspace.path().join("sentinel");
+        std::fs::write(&sentinel, b"outside").unwrap();
+        let outcome = exchange_retaining_displaced_with_hook(
+            workspace.path(),
+            &root,
+            &identity,
+            &workspace_identity,
+            "ffffffffffffffffffffffffffffffff",
+            "target",
+            b"old",
+            b"new",
+            |after| {
+                if !after {
+                    symlink(&sentinel, root.join("replacement-link")).unwrap();
+                    std::fs::rename(root.join("replacement-link"), root.join("target")).unwrap();
+                }
+            },
+        );
+        assert!(matches!(outcome, EditOutcome::Exchanged { conflict: true }));
+        let retained = workspace
+            .path()
+            .join(".phoenix-edit-ffffffffffffffffffffffffffffffff");
+        assert!(std::fs::symlink_metadata(&retained)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_link(retained).unwrap(), sentinel);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside");
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn substituted_workspace_before_or_after_exchange_never_advertises_replacement() {
+        for after_exchange in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let workspace = parent.path().join("workspace");
+            let moved = parent.path().join("moved");
+            std::fs::create_dir(&workspace).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let root = workspace.join("checkout");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("target"), b"old").unwrap();
+            let root_meta = root.metadata().unwrap();
+            let root_identity = format!("{}:{}", root_meta.dev(), root_meta.ino());
+            let workspace_meta = workspace.metadata().unwrap();
+            let workspace_identity = format!("{}:{}", workspace_meta.dev(), workspace_meta.ino());
+            let outcome = exchange_retaining_displaced_with_hook(
+                &workspace,
+                &root,
+                &root_identity,
+                &workspace_identity,
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "target",
+                b"old",
+                b"new",
+                |after| {
+                    if after == after_exchange {
+                        std::fs::rename(&workspace, &moved).unwrap();
+                        std::fs::create_dir(&workspace).unwrap();
+                    }
+                },
+            );
+            if after_exchange {
+                assert!(matches!(outcome, EditOutcome::Uncertain(_)));
+                assert_eq!(
+                    std::fs::read(moved.join("checkout/target")).unwrap(),
+                    b"new"
+                );
+                assert_eq!(
+                    std::fs::read(moved.join(".phoenix-edit-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"))
+                        .unwrap(),
+                    b"old"
+                );
+            } else {
+                assert!(matches!(outcome, EditOutcome::Refused(_)));
+                assert_eq!(
+                    std::fs::read(moved.join("checkout/target")).unwrap(),
+                    b"old"
+                );
+            }
+            assert!(!workspace
+                .join(".phoenix-edit-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+                .exists());
+        }
+    }
+
+    #[test]
+    fn retained_inode_accepts_late_writes_through_original_descriptor() {
+        let (workspace, root, identity) = fixture();
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .append(true)
+            .open(root.join("target"))
+            .unwrap();
+        let outcome = exchange_retaining_displaced(
+            workspace.path(),
+            &root,
+            &identity,
+            &format!(
+                "{}:{}",
+                workspace.path().metadata().unwrap().dev(),
+                workspace.path().metadata().unwrap().ino()
+            ),
+            "cccccccccccccccccccccccccccccccc",
+            "target",
+            b"old",
+            b"new",
+        );
+        assert!(matches!(
+            outcome,
+            EditOutcome::Exchanged { conflict: false }
+        ));
+        writer.write_all(b" late").unwrap();
+        assert_eq!(
+            std::fs::read(
+                workspace
+                    .path()
+                    .join(".phoenix-edit-cccccccccccccccccccccccccccccccc")
+            )
+            .unwrap(),
+            b"old late"
+        );
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
+    }
+}

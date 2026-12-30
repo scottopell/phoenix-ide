@@ -9682,7 +9682,12 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
         let names = request.tool_availability.callable_names();
         assert_eq!(
             names.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["managed_create", "managed_read"]
+            vec![
+                "managed_create",
+                "managed_edit",
+                "managed_read",
+                "managed_recovery"
+            ]
         );
         let results: Vec<_> = turn
             .iter()
@@ -9744,6 +9749,38 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             4 => {
                 assert_eq!(results[3].0, "managed-traversal");
                 assert!(results[3].1);
+                (
+                    "managed_edit",
+                    "managed-stale-edit",
+                    serde_json::json!({"name":"original", "expected":"stale", "content":"wrong"}),
+                )
+            }
+            5 => {
+                assert_eq!(results[4].0, "managed-stale-edit");
+                assert!(results[4].1);
+                assert!(results[4].2.contains("stale managed edit"));
+                (
+                    "managed_edit",
+                    "managed-edit-original",
+                    serde_json::json!({"name":"original", "expected":self.expected_read, "content":"edited managed content"}),
+                )
+            }
+            6 => {
+                assert_eq!(results[5].0, "managed-edit-original");
+                assert!(!results[5].1, "{}", results[5].2);
+                assert!(results[5].2.contains("Prior object retained"));
+                (
+                    "managed_recovery",
+                    "managed-recovery",
+                    serde_json::json!({}),
+                )
+            }
+            7 => {
+                assert_eq!(results[6].0, "managed-recovery");
+                assert!(!results[6].1, "{}", results[6].2);
+                assert!(results[6].2.contains("workspace identity"));
+                assert!(results[6].2.contains("exchanged"));
+                assert!(results[6].2.contains("do not replay or roll back"));
                 return Ok(phoenix_llm::LlmResponse::non_streaming(
                     vec![ContentBlock::Text {
                         text: "Managed follow-up complete; unsafe operations refused.".into(),
@@ -10607,7 +10644,7 @@ async fn managed_project_real_browser_first_response() {
         reopened_provider
             .calls
             .load(std::sync::atomic::Ordering::SeqCst)
-            >= 5
+            >= 8
     );
     assert_eq!(
         std::fs::read_to_string(
@@ -10642,6 +10679,19 @@ async fn managed_project_real_browser_first_response() {
                 .join("original")
         )
         .unwrap(),
+        "edited managed content"
+    );
+    let edit_outcomes: Vec<(String, String, String)> = sqlx::query_as("SELECT outcome, effect_token, custody_workspace FROM managed_direct_turn_edits WHERE conversation_id=?1 ORDER BY rowid")
+        .bind(runtime_id).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(edit_outcomes.len(), 2);
+    assert_eq!(edit_outcomes[0].0, "refused");
+    assert_eq!(edit_outcomes[1].0, "exchanged");
+    assert_eq!(
+        std::fs::read_to_string(
+            std::path::Path::new(&edit_outcomes[1].2)
+                .join(format!(".phoenix-edit-{}", edit_outcomes[1].1))
+        )
+        .unwrap(),
         "second sentinel"
     );
     assert!(!first.join("created").exists());
@@ -10652,7 +10702,7 @@ async fn managed_project_real_browser_first_response() {
         (second.clone(), ""),
         (
             std::path::Path::new(&managed_root).join(&second_exposure),
-            "?? created\n",
+            " M original\n?? created\n",
         ),
     ] {
         let status = phoenix_core::git::test_command(&[])

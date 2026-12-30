@@ -55,6 +55,72 @@ pub(super) fn routes() -> RecordedRouter<AppState> {
             "/api/managed-projects/{project_id}/members",
             super::post(create_member),
         )
+        .route(
+            "/api/managed-projects/conversations/{conversation_id}/edit-recovery",
+            get(edit_recovery),
+        )
+}
+
+#[derive(Deserialize)]
+struct RecoveryPage {
+    after: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct EditRecoveryRecord {
+    sequence: i64,
+    outcome: String,
+    checkout_leaf: String,
+    workspace_device_inode: String,
+    candidate_path_on_server: String,
+}
+
+#[derive(Serialize)]
+struct EditRecoveryPage {
+    guidance: &'static str,
+    records: Vec<EditRecoveryRecord>,
+    next_after: Option<i64>,
+}
+
+async fn edit_recovery(
+    _owner: OwnerAuthenticated,
+    State(state): State<AppState>,
+    axum::extract::Path(conversation_id): axum::extract::Path<String>,
+    axum::extract::Query(page): axum::extract::Query<RecoveryPage>,
+) -> Result<Json<EditRecoveryPage>, StatusCode> {
+    enabled()?;
+    let after = page.after.unwrap_or(0);
+    if after < 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let request_id: Option<String> = sqlx::query_scalar("SELECT member.request_id FROM conversations conversation JOIN work_scopes scope ON scope.id=conversation.work_scope_id JOIN managed_project_members member ON member.request_id=scope.project_mapping_request_id JOIN product_creation_jobs job ON job.request_id=member.request_id WHERE conversation.id=?1 AND job.status='published'")
+        .bind(&conversation_id).fetch_optional(state.db.pool()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let request_id = request_id.ok_or(StatusCode::NOT_FOUND)?;
+    let rows: Vec<(i64, String, String, String, String, String)> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome FROM managed_direct_turn_edits WHERE request_id=?1 AND rowid>?2 AND outcome != 'refused' ORDER BY rowid LIMIT 100")
+        .bind(&request_id).bind(after).fetch_all(state.db.pool()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let next_after = if rows.len() == 100 {
+        rows.last().map(|row| row.0)
+    } else {
+        None
+    };
+    let records = rows
+        .into_iter()
+        .map(
+            |(sequence, token, workspace, workspace_device_inode, checkout_leaf, outcome)| {
+                EditRecoveryRecord {
+                    sequence,
+                    outcome,
+                    checkout_leaf,
+                    workspace_device_inode,
+                    candidate_path_on_server: format!("{workspace}/.phoenix-edit-{token}"),
+                }
+            },
+        )
+        .collect();
+    Ok(Json(EditRecoveryPage {
+        guidance: "These are unverified server-side candidates. Verify the workspace device:inode without following links before inspecting. If moved or mismatched, preserve both objects and locate the recorded identity. Never replay or roll back blindly. Admitted or uncertain effects fence the checkout.",
+        records, next_after,
+    }))
 }
 
 async fn list(
