@@ -328,7 +328,7 @@ pub fn exchange_retaining_displaced(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn exchange_retaining_displaced_with_hook(
     workspace: &Path,
     root: &Path,
