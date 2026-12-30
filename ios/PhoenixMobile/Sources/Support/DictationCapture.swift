@@ -4,28 +4,41 @@ import Foundation
 private final class CaptureBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var pcm = DictationPCM()
+    private var closed = false
+    let journal: DictationJournal
+    init(journal: DictationJournal) { self.journal = journal }
 
     func consume(_ audio: AVAudioPCMBuffer, at rate: Double) {
         guard let input = audio.floatChannelData?[0] else { return }
         lock.withLock {
-            pcm.append(UnsafeBufferPointer(start: input, count: Int(audio.frameLength)), rate: rate)
+            guard !closed else { return }
+            pcm.append(UnsafeBufferPointer(start: input, count: Int(audio.frameLength)), rate: rate, emit: journal.enqueue)
         }
     }
 
     var level: Float { lock.withLock { pcm.peak } }
-    var data: Data { lock.withLock { pcm.bytes } }
+    func finish() {
+        lock.withLock {
+            guard !closed else { return }
+            closed = true
+            journal.enqueue(pcm.drain())
+            journal.endSpan()
+        }
+    }
 }
 
 @MainActor
 final class DictationCapture {
     private let audio = AVAudioSession.sharedInstance()
     private let engine = AVAudioEngine()
-    private let buffer = CaptureBuffer()
+    private let buffer: CaptureBuffer
+    init(journal: DictationJournal) { buffer = CaptureBuffer(journal: journal) }
     private var tapped = false
     var level: Float { buffer.level }
     var running: Bool { engine.isRunning }
 
     func start() throws {
+        try buffer.journal.beginSpan()
         try audio.setCategory(.record, mode: .measurement)
         try audio.setActive(true)
         let input = engine.inputNode
@@ -42,10 +55,10 @@ final class DictationCapture {
         try engine.start()
     }
 
-    @discardableResult func stop() -> Data {
+    func stop() {
         engine.stop()
         if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
         try? audio.setActive(false, options: .notifyOthersOnDeactivation)
-        return buffer.data
+        buffer.finish()
     }
 }

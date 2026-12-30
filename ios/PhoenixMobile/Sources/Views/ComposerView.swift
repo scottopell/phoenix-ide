@@ -237,7 +237,10 @@ struct ComposerView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { voice.interrupt() }
-            else if phase == .inactive { voice.stop(interrupted: true) }
+            else if phase == .inactive {
+                if case .requesting = voice.phase { return }
+                voice.interrupt()
+            }
         }
         .onDisappear {
             voice.disconnect()

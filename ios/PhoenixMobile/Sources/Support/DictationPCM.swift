@@ -1,6 +1,6 @@
 import Foundation
 
-enum DictationModel: String, CaseIterable, Sendable {
+enum DictationModel: String, CaseIterable, Sendable, Codable {
     case turbo = "whisper-large-v3-turbo"
     case large = "whisper-large-v3"
 
@@ -8,6 +8,11 @@ enum DictationModel: String, CaseIterable, Sendable {
 
     static func offered(_ ids: [String]) -> [Self] {
         allCases.filter { ids.contains($0.rawValue) }
+    }
+
+    static func remaining(_ offered: [Self], rejected: Self, status: Int) -> [Self] {
+        if status == 401 || status == 403 { return [] }
+        return offered.filter { $0 != rejected }
     }
 
     static func initial(_ models: [Self], previous: Self?) -> Self? {
@@ -24,11 +29,16 @@ struct DictationPCM {
     private var sum: Float = 0
     private var count: Float = 0
 
-    mutating func append(_ samples: UnsafeBufferPointer<Float>, rate: Double) {
+    mutating func drain() -> Data {
+        defer { bytes = Data() }
+        return bytes
+    }
+
+    mutating func append(_ samples: UnsafeBufferPointer<Float>, rate: Double, emit: ((Data) -> Void)? = nil) {
         guard rate >= 16000 else { return }
         peak = 0
         for value in samples {
-            guard bytes.count < Self.limit else { break }
+            if emit == nil && bytes.count >= Self.limit { break }
             sum += value
             count += 1
             phase += 16000
@@ -38,6 +48,7 @@ struct DictationPCM {
             peak = max(peak, abs(average))
             var sample = Int16((average * 32767).rounded()).littleEndian
             withUnsafeBytes(of: &sample) { bytes.append(contentsOf: $0) }
+            if let emit, bytes.count >= 32000 { emit(drain()) }
             sum = 0
             count = 0
         }
