@@ -4076,6 +4076,7 @@ async fn managed_create_retains_guard_when_waiter_is_dropped() {
 
 #[cfg(unix)]
 impl PrivateProjectToolExecutor {
+    #[allow(clippy::too_many_lines)]
     async fn execute_managed(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
         let (name, input, schema) = call.into_bound_parts();
         let definition = managed_definitions()
@@ -4092,7 +4093,7 @@ impl PrivateProjectToolExecutor {
             return None;
         }
         let manager = self.manager.upgrade()?;
-        let _guard = manager.lock_message_acceptance(&self.conversation_id).await;
+        let guard = manager.lock_message_acceptance(&self.conversation_id).await;
         let result: Result<ToolOutput, String> = async {
             let authority = manager.private_followup_dispatch.lock().await
                 .get(&self.conversation_id)
@@ -4118,10 +4119,11 @@ impl PrivateProjectToolExecutor {
                     let conversation_id = self.conversation_id.clone();
                     let repository = manager.db().workflow_repository();
                     let token = uuid::Uuid::new_v4().to_string();
-                    let content_sha256: String = Sha256::digest(args.content.as_bytes())
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect();
+                    let mut content_sha256 = String::with_capacity(64);
+                    use std::fmt::Write as _;
+                    for byte in Sha256::digest(args.content.as_bytes()) {
+                        write!(content_sha256, "{byte:02x}").expect("writing to a string cannot fail");
+                    }
                     let worker = tokio::spawn(async move {
                         if cancel.is_cancelled() {
                             return Err("creation cancelled before admission; no file was created".to_owned());
@@ -4150,7 +4152,7 @@ impl PrivateProjectToolExecutor {
                             return Err("creation cancelled before file dispatch; no file was created".into());
                         }
                         let write = tokio::task::spawn_blocking(move || {
-                            managed_create_under_guard(_guard, &cancel, || {
+                            managed_create_under_guard(guard, &cancel, || {
                                 crate::tools::managed_project_files::create(&expected, &identity, &args.name, args.content.as_bytes())
                             })
                         }).await;

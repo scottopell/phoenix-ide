@@ -4,7 +4,7 @@ use sqlx::SqlitePool;
 
 async fn fixture() -> (WorkflowRepository, SqlitePool, LocalAttemptAuthority) {
     let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    sqlx::raw_sql(r#"
+    sqlx::raw_sql(r"
         CREATE TABLE durable_turns (turn_id INTEGER, workflow_id INTEGER, conversation_id TEXT, generation INTEGER, owns_conversation INTEGER, terminal_kind TEXT, canonical_message_id TEXT);
         CREATE TABLE conversations (id TEXT, product_conversation_id TEXT);
         CREATE TABLE product_conversations (id TEXT, kind TEXT, ordinary_lifecycle TEXT);
@@ -32,7 +32,7 @@ async fn fixture() -> (WorkflowRepository, SqlitePool, LocalAttemptAuthority) {
         INSERT INTO workflow_deliveries VALUES (2, 4, 2, 'Accepted', 'Accepted');
         INSERT INTO workflow_transitions VALUES (2, 2);
         INSERT INTO messages VALUES ('conv', 'msg', 'user', 1);
-    "#).execute(&pool).await.unwrap();
+    ").execute(&pool).await.unwrap();
     sqlx::raw_sql(include_str!(
         "../../migrations/managed_direct_turn_file_effects.sql"
     ))
@@ -50,7 +50,7 @@ async fn fixture() -> (WorkflowRepository, SqlitePool, LocalAttemptAuthority) {
     (WorkflowRepository::new(pool.clone()), pool, authority)
 }
 
-fn admission<'a>(authority: &'a LocalAttemptAuthority) -> ManagedFileEffectAdmission<'a> {
+fn admission(authority: &LocalAttemptAuthority) -> ManagedFileEffectAdmission<'_> {
     ManagedFileEffectAdmission {
         token: "effect",
         request_id: "request",
