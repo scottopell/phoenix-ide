@@ -16,11 +16,102 @@ final class DictationTests: XCTestCase {
         }
     }
 
-    func testClipLimit() {
+    func testSingleRequestLimit() {
         var pcm = DictationPCM()
         let block = Array(repeating: Float(-1), count: 16_000)
         for _ in 0...60 { block.withUnsafeBufferPointer { pcm.append($0, rate: 16_000) } }
         XCTAssertEqual(pcm.bytes.count, 1_920_000)
+    }
+
+    func testLongCaptureAndRecoveryPastRequestLimit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = DictationJournal.Owner(server: URL(string: "https://synthetic.invalid")!, row: "first")
+        var take: DictationJournal? = try DictationJournal(createAt: root, owner: owner, model: .turbo)
+        let info = try XCTUnwrap(take?.info)
+        try take?.beginSpan()
+        XCTAssertThrowsError(try DictationJournal(recover: info, at: root))
+        let other = DictationJournal.Owner(server: owner.server, row: "second")
+        XCTAssertEqual(DictationJournal.discover(at: root, owner: other), [])
+        let sample = Array(repeating: Float(0.5), count: 16000)
+        var converter = DictationPCM()
+        for i in 0..<65 {
+            let journal = try XCTUnwrap(take)
+            sample.withUnsafeBufferPointer { converter.append($0, rate: 16000, emit: journal.enqueue) }
+            if i % 3 == 2 { await journal.drained() }
+        }
+        take?.endSpan()
+        await take?.drained()
+        XCTAssertEqual(take?.bytes, 65 * 32000)
+        XCTAssertTrue(converter.bytes.isEmpty)
+        let first = try await XCTUnwrap(take).part(at: 0)
+        XCTAssertTrue(first.forced)
+        let result = DictationJournal.Result(start: 0, end: first.end, text: "first", review: true)
+        try take?.save(result)
+        XCTAssertThrowsError(try take?.save(result))
+        take = nil
+        let recovered = try DictationJournal(recover: info, at: root)
+        XCTAssertFalse(recovered.failed)
+        XCTAssertEqual(try recovered.result(at: 0), result)
+        var offset = first.end
+        while offset < recovered.bytes {
+            let next = try await recovered.part(at: offset)
+            XCTAssertLessThanOrEqual(next.pcm.count, 25 * 32000)
+            let retry = try await recovered.part(at: offset)
+            XCTAssertEqual(retry.pcm, next.pcm)
+            offset = next.end
+        }
+        XCTAssertEqual(offset, 65 * 32000)
+        let wave = try await recovered.wave(part: 0)
+        XCTAssertEqual(wave.prefix(4), Data("RIFF".utf8))
+        XCTAssertEqual(wave.count, 44 + 65 * 32000)
+        XCTAssertEqual(wave[44], 0)
+        XCTAssertEqual(wave[45], 64)
+        try recovered.discard()
+        XCTAssertEqual(DictationJournal.discover(at: root, owner: owner), [])
+    }
+
+    func testJournalChoosesAPauseNotTheNominalBoundary() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = DictationJournal.Owner(server: URL(string: "https://synthetic.invalid")!, row: "thread")
+        let take = try DictationJournal(createAt: root, owner: owner, model: .large)
+        for n in 0..<25 {
+            take.enqueue(Data(repeating: n == 21 ? 0 : 30, count: 32000))
+            if n % 3 == 2 { await take.drained() }
+        }
+        await take.drained()
+        let cut = try await take.part(at: 0)
+        XCTAssertFalse(cut.forced)
+        XCTAssertTrue((21 * 32000..<22 * 32000).contains(cut.end))
+        take.enqueue(Data(count: 32002))
+        XCTAssertTrue(take.failed)
+        XCTAssertEqual(take.bytes, 25 * 32000)
+    }
+
+    func testCrashAndIncompleteWritesRecoverOnlyCommittedPrefix() async throws {
+        for length in [0, 1, 10] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let owner = DictationJournal.Owner(server: URL(string: "https://fixture.invalid")!, row: "draft")
+            var take: DictationJournal? = try DictationJournal(createAt: root, owner: owner, model: .turbo)
+            let info = try XCTUnwrap(take?.info)
+            try take?.beginSpan()
+            take?.enqueue(Data(repeating: 42, count: 32000))
+            await take?.drained()
+            take = nil
+            let file = try FileHandle(forWritingTo: root.appendingPathComponent(info.id.uuidString + "/audio"))
+            try file.seekToEnd()
+            try file.write(contentsOf: Data(repeating: 98, count: length))
+            try file.close()
+            let recovered = try DictationJournal(recover: info, at: root)
+            XCTAssertTrue(recovered.failed)
+            XCTAssertEqual(recovered.bytes, 32000)
+            let part = try await recovered.part(at: 0)
+            XCTAssertEqual(part.pcm, Data(repeating: 42, count: 32000))
+            XCTAssertThrowsError(try recovered.beginSpan())
+            try recovered.discard()
+        }
     }
 
     func testSelectionRespectsUnicodeAndRevision() throws {
@@ -34,6 +125,13 @@ final class DictationTests: XCTestCase {
         XCTAssertEqual(edit.text, "📝 seven blue pencils.")
         XCTAssertEqual(edit.caret.location, "📝 seven blue pencils".utf16.count)
         XCTAssertEqual(target.text, before)
+    }
+
+    func testOwnerDenialInvalidatesAllModelsBeforeRetry() {
+        for status in [401, 403] {
+            XCTAssertTrue(DictationModel.remaining([.turbo, .large], rejected: .turbo, status: status).isEmpty)
+        }
+        XCTAssertEqual(DictationModel.remaining([.turbo, .large], rejected: .turbo, status: 503), [.large])
     }
 
     func testPreviouslySelectedUnavailableModelDoesNotFallBack() {
