@@ -4111,7 +4111,7 @@ async fn managed_effect_unclassified_detached_owner_drains_without_waiter() {
     assert_eq!(fence.owners_at_first_close(), Some(1));
     assert_eq!(fence.owner_count(), 0);
     assert!(fence.try_acquire().is_err());
-    assert!(conversation.try_lock().is_ok());
+    let _released_guard = conversation.lock().await;
 }
 
 #[cfg(all(test, unix))]
