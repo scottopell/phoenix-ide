@@ -4065,18 +4065,19 @@ async fn managed_effect_unclassified_closes_fence_before_owner_releases() {
         fence: Arc::clone(&fence),
         resolved: false,
     };
-    let task = tokio::spawn(async move {
-        custody
-            .established::<()>(phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified)
-            .await;
-        panic!("unclassified authority published an ordinary result");
-    });
-    tokio::task::yield_now().await;
-    assert!(fence.is_closed());
-    assert_eq!(fence.owner_count(), 1);
-    assert!(fence.try_acquire().is_err());
-    task.abort();
-    let _ = task.await;
+    {
+        let disposition = custody
+            .established::<()>(phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified);
+        tokio::pin!(disposition);
+        assert!(matches!(
+            futures::poll!(disposition.as_mut()),
+            std::task::Poll::Pending
+        ));
+        assert!(fence.is_closed());
+        assert_eq!(fence.owner_count(), 1);
+        assert!(fence.try_acquire().is_err());
+    }
+    drop(custody);
     assert_eq!(fence.owner_count(), 0);
 }
 
