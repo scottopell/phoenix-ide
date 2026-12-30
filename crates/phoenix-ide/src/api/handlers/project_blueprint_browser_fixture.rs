@@ -9757,6 +9757,46 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
+    if std::env::var_os("PHOENIX_MANAGED_BUSY_CHILD").is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("completed");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "api::handlers::project_blueprint_browser_fixture::managed_delivery_busy_exhausts_through_worker_without_acceptance",
+                "--nocapture",
+            ])
+            .env("PHOENIX_MANAGED_BUSY_CHILD", &marker)
+            .env("PHOENIX_MANAGED_PROJECTS", "1")
+            .spawn()
+            .unwrap();
+        let deadline = phoenix_time::Instant::now() + std::time::Duration::from_secs(600);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if phoenix_time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("managed contention subprocess timed out");
+            }
+            // test-timing-allow: polling observes subprocess exit under a deadline.
+            phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(
+            status.success(),
+            "managed contention subprocess failed: {status}"
+        );
+        assert!(
+            marker.is_file(),
+            "managed contention subprocess did not complete the test"
+        );
+        return;
+    }
+    assert_eq!(
+        std::env::var("PHOENIX_MANAGED_PROJECTS").as_deref(),
+        Ok("1")
+    );
     use sqlx::Connection as _;
     use std::os::unix::fs::DirBuilderExt;
     struct ProbeGuard(std::sync::Arc<crate::runtime::creation_worker::ManagedContentionProbe>);
@@ -10168,6 +10208,11 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
             .unwrap();
     assert_eq!(count, 0);
     assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    std::fs::write(
+        std::env::var_os("PHOENIX_MANAGED_BUSY_CHILD").unwrap(),
+        "completed",
+    )
+    .unwrap();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

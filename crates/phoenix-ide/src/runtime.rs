@@ -1143,6 +1143,8 @@ pub struct RuntimeManager {
     creation_kick_rx: RwLock<Option<tokio::sync::watch::Receiver<u64>>>,
     #[cfg(unix)]
     managed_startup_settled: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    managed_dispatch_enabled: std::sync::atomic::AtomicBool,
     direct_turn_kick_tx: tokio::sync::watch::Sender<u64>,
     direct_turn_kick_rx: RwLock<Option<tokio::sync::watch::Receiver<u64>>>,
     coordinator_scanner: crate::coordinator_scanner::ScannerWake,
@@ -3423,6 +3425,8 @@ impl RuntimeManager {
             creation_kick_rx: RwLock::new(Some(creation_kick_rx)),
             #[cfg(unix)]
             managed_startup_settled: std::sync::atomic::AtomicBool::new(true),
+            #[cfg(unix)]
+            managed_dispatch_enabled: std::sync::atomic::AtomicBool::new(managed_projects_enabled()),
             direct_turn_kick_tx,
             direct_turn_kick_rx: RwLock::new(Some(direct_turn_kick_rx)),
             coordinator_scanner: crate::coordinator_scanner::ScannerWake::default(),
@@ -4735,8 +4739,11 @@ impl RuntimeManager {
     #[cfg(unix)]
     async fn defer_managed_startup_dispatch(&self, conversation_id: &str) -> Result<bool, String> {
         if self
-            .managed_startup_settled
+            .managed_dispatch_enabled
             .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .managed_startup_settled
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             return Ok(false);
         }

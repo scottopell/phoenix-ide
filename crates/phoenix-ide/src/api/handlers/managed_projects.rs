@@ -188,3 +188,93 @@ async fn create_member(
 async fn create_member() -> StatusCode {
     StatusCode::NOT_FOUND
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unavailable_placement_rejects_before_acceptance() {
+        if std::env::var_os("PHOENIX_MANAGED_UNAVAILABLE_CHILD").is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let marker = temp.path().join("completed");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::handlers::managed_projects::tests::unavailable_placement_rejects_before_acceptance",
+                    "--nocapture",
+                ])
+                .env("PHOENIX_MANAGED_UNAVAILABLE_CHILD", &marker)
+                .env("PHOENIX_MANAGED_PROJECTS", "1")
+                .spawn()
+                .unwrap();
+            let deadline = phoenix_time::Instant::now() + std::time::Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if phoenix_time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("unavailable placement subprocess timed out");
+                }
+                // test-timing-allow: polling observes subprocess exit under a deadline.
+                phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            assert!(status.success());
+            assert!(
+                marker.is_file(),
+                "unavailable placement test did not complete"
+            );
+            return;
+        }
+        assert_eq!(
+            std::env::var("PHOENIX_MANAGED_PROJECTS").as_deref(),
+            Ok("1")
+        );
+        let db = phoenix_db::Database::open_in_memory().await.unwrap();
+        let state = super::super::hard_delete_cascade_tests::make_test_state_with_db(db.clone());
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let request = crate::api::types::CreateProductConversationRequest {
+            request_id: request_id.clone(),
+            cwd: "/unused".into(),
+            model: None,
+            effort: None,
+            objective: "inspect".into(),
+            llm_language: None,
+            images: Vec::new(),
+            access_plan: None,
+            workspace:
+                phoenix_core::domain::product_creation::ProductCreationWorkspace::ManagedWorktree,
+        };
+        let result = create_member(
+            OwnerAuthenticated,
+            State(state),
+            axum::extract::Path("unused-project".into()),
+            Json(request),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(super::super::AppError::Unavailable(_))
+        ));
+        assert!(db
+            .get_product_creation_job(&request_id)
+            .await
+            .unwrap()
+            .is_none());
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM managed_project_members WHERE request_id = ?1",
+        )
+        .bind(&request_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        std::fs::write(
+            std::env::var_os("PHOENIX_MANAGED_UNAVAILABLE_CHILD").unwrap(),
+            "completed",
+        )
+        .unwrap();
+    }
+}

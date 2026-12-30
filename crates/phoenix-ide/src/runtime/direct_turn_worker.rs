@@ -1217,6 +1217,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn managed_startup_barrier_defers_claim_but_not_ordinary_dispatch() {
         use crate::platform::PlatformCapability;
         use phoenix_llm::ModelRegistry;
@@ -1271,6 +1272,9 @@ mod tests {
             Arc::new(crate::tools::mcp::McpClientManager::new()),
             None,
         ));
+        manager
+            .managed_dispatch_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
         manager.begin_managed_startup_settlement();
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let worker =
@@ -1292,7 +1296,20 @@ mod tests {
             .unwrap()
             .is_empty());
         manager
+            .managed_dispatch_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
+        manager
             .managed_startup_settled
+            .store(true, std::sync::atomic::Ordering::Release);
+        worker.run_once().await.unwrap();
+        assert_eq!(dispatcher.events.lock().unwrap().len(), 1);
+        assert!(repo
+            .list_attempts(managed_workflow, EffectId(1))
+            .await
+            .unwrap()
+            .is_empty());
+        manager
+            .managed_dispatch_enabled
             .store(true, std::sync::atomic::Ordering::Release);
         worker.run_once().await.unwrap();
         assert_eq!(

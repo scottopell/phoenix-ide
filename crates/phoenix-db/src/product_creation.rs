@@ -11351,6 +11351,118 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    async fn disabled_managed_delivery_still_claims_exhausted_reconciliation() {
+        let db = Database::open_in_memory().await.unwrap();
+        let staged = staged_delivery(&db, "disabled-reconcile").await;
+        sqlx::query("INSERT INTO named_projects (id, name, created_at_us) VALUES ('disabled-reconcile-project', 'Disabled', 0)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('disabled-reconcile', 'disabled-reconcile-project', 'managed')")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO managed_project_members (request_id, delivery_claim_state) VALUES ('disabled-reconcile', 'delivery')")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE product_creation_jobs SET delivery_attempt_count = 4 WHERE request_id = 'disabled-reconcile'")
+            .execute(db.pool()).await.unwrap();
+        let after = staged.claim.lease_until + chrono::Duration::seconds(1);
+        db.test_set_product_creation_now(after);
+        assert!(db
+            .next_product_creation_deadline_with_managed(false)
+            .await
+            .unwrap()
+            .is_some());
+        let claimed = db
+            .claim_next_product_creation_delivery_with_managed(
+                "worker",
+                "reconcile",
+                after,
+                chrono::Duration::minutes(1),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.job.request_id, "disabled-reconcile");
+        assert_eq!(claimed.job.delivery_attempt_count, 4);
+        let state: String = sqlx::query_scalar("SELECT delivery_claim_state FROM managed_project_members WHERE request_id = 'disabled-reconcile'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(state, "reconcile");
+    }
+
+    async fn assert_disabled_managed_delivery(db: &Database, after: DateTime<Utc>) {
+        assert!(db
+            .next_product_creation_deadline_with_managed(false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .claim_next_product_creation_delivery_with_managed(
+                "worker",
+                "disabled",
+                after,
+                chrono::Duration::minutes(1),
+                false
+            )
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    async fn assert_disabled_managed_retry(db: &Database) {
+        assert!(!db
+            .product_creation_delivery_retryable_with_managed("inert-project", false)
+            .await
+            .unwrap());
+        assert!(!db
+            .retry_failed_product_creation_delivery_with_managed("inert-project", false)
+            .await
+            .unwrap());
+        let disabled = db
+            .list_product_creation_recovery_jobs_with_managed(None, false)
+            .await
+            .unwrap();
+        assert!(
+            !disabled
+                .iter()
+                .find(|row| row.request_id == "inert-project")
+                .unwrap()
+                .delivery_retryable
+        );
+    }
+
+    async fn assert_disabled_managed_provisioning(db: &Database, now: DateTime<Utc>) {
+        assert!(db
+            .next_product_creation_deadline_with_managed(false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .claim_next_product_creation_with_managed(
+                "worker",
+                "disabled",
+                now,
+                chrono::Duration::seconds(30),
+                false
+            )
+            .await
+            .unwrap()
+            .is_none());
+        db.accept_product_creation("ordinary-before-managed", &intent("/ordinary", "inspect"))
+            .await
+            .unwrap();
+        let ordinary = db
+            .claim_next_product_creation_with_managed(
+                "worker",
+                "ordinary",
+                now,
+                chrono::Duration::seconds(30),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.job.request_id, "ordinary-before-managed");
+    }
+
+    #[tokio::test]
     async fn managed_project_delivery_progresses_but_unbound_project_delivery_is_inert() {
         let db = Database::open_in_memory().await.unwrap();
         let project = staged_delivery(&db, "inert-project").await;
@@ -11388,23 +11500,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(db.next_product_creation_deadline().await.unwrap().is_some());
-        assert!(db
-            .next_product_creation_deadline_with_managed(false)
-            .await
-            .unwrap()
-            .is_none());
-        db.test_set_product_creation_now(after);
-        assert!(db
-            .claim_next_product_creation_delivery_with_managed(
-                "worker",
-                "disabled",
-                after,
-                chrono::Duration::minutes(1),
-                false
-            )
-            .await
-            .unwrap()
-            .is_none());
+        assert_disabled_managed_delivery(&db, after).await;
         let ordinary = staged_delivery(&db, "ordinary-control").await;
         let ordinary_after = ordinary.claim.lease_until + chrono::Duration::seconds(1);
         db.test_set_product_creation_now(after);
@@ -11433,25 +11529,7 @@ mod product_creation_tests {
         assert_eq!(claim.job.request_id, "ordinary-control");
         sqlx::query("UPDATE product_creation_jobs SET status = 'delivery_failed', delivery_retry_at_unix_micros = NULL, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL WHERE request_id IN ('inert-project', 'unbound-project')")
             .execute(db.pool()).await.unwrap();
-        assert!(!db
-            .product_creation_delivery_retryable_with_managed("inert-project", false)
-            .await
-            .unwrap());
-        assert!(!db
-            .retry_failed_product_creation_delivery_with_managed("inert-project", false)
-            .await
-            .unwrap());
-        let disabled = db
-            .list_product_creation_recovery_jobs_with_managed(None, false)
-            .await
-            .unwrap();
-        assert!(
-            !disabled
-                .iter()
-                .find(|row| row.request_id == "inert-project")
-                .unwrap()
-                .delivery_retryable
-        );
+        assert_disabled_managed_retry(&db).await;
         let recovery = db.list_product_creation_recovery_jobs(None).await.unwrap();
         assert!(
             recovery
@@ -11529,37 +11607,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(db.next_product_creation_deadline().await.unwrap().is_some());
-        assert!(db
-            .next_product_creation_deadline_with_managed(false)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(db
-            .claim_next_product_creation_with_managed(
-                "worker",
-                "disabled",
-                now,
-                chrono::Duration::seconds(30),
-                false
-            )
-            .await
-            .unwrap()
-            .is_none());
-        db.accept_product_creation("ordinary-before-managed", &intent("/ordinary", "inspect"))
-            .await
-            .unwrap();
-        let ordinary = db
-            .claim_next_product_creation_with_managed(
-                "worker",
-                "ordinary",
-                now,
-                chrono::Duration::seconds(30),
-                false,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(ordinary.job.request_id, "ordinary-before-managed");
+        assert_disabled_managed_provisioning(&db, now).await;
         let managed = db
             .claim_next_product_creation("worker", "token", now, chrono::Duration::seconds(30))
             .await

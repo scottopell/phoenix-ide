@@ -821,6 +821,7 @@ fn compose_workspace(
 }
 
 impl Database {
+    #[must_use]
     pub fn managed_project_parent_available(&self) -> bool {
         self.external_composition_parent
             .as_ref()
