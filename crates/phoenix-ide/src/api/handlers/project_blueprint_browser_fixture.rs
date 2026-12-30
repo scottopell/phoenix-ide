@@ -199,6 +199,47 @@ impl FixtureEdit {
 }
 
 #[cfg(unix)]
+const RECOVERY_POSITIVE_REPLY: &str = "The recovering manager completed the new follow-up.";
+
+#[cfg(unix)]
+#[derive(Default)]
+struct RecoveryPositiveLlm {
+    calls: std::sync::atomic::AtomicUsize,
+    requests: std::sync::Mutex<Vec<phoenix_llm::LlmRequest>>,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl phoenix_llm::LlmService for RecoveryPositiveLlm {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        use phoenix_core::domain::llm_types::{ContentBlock, Usage};
+
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(phoenix_llm::LlmResponse::non_streaming(
+            vec![ContentBlock::Text {
+                text: RECOVERY_POSITIVE_REPLY.into(),
+            }],
+            true,
+            Usage {
+                input_tokens: 150,
+                output_tokens: 80,
+                reasoning_tokens: None,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+            },
+        ))
+    }
+
+    fn model_id(&self) -> &'static str {
+        "claude-sonnet-5-5"
+    }
+}
+
+#[cfg(unix)]
 struct ProjectEditLlm(
     std::sync::atomic::AtomicUsize,
     FixtureEdit,
@@ -8667,6 +8708,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     );
     let mut failed_followup = followup.clone();
     failed_followup.message_id = uuid::Uuid::new_v4().to_string();
+    failed_followup.text = format!("Recovery canceled follow-up {}", failed_followup.message_id);
     let provider_calls_before_failure = edit_provider.0.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(provider_calls_before_failure, 0);
     let old_edit_provider = edit_provider.clone();
@@ -8856,24 +8898,12 @@ async fn run_existing_worker_managed_shared(multi: bool) {
             .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
             .unwrap();
     }
-    edit_provider = std::sync::Arc::new(ProjectEditLlm(
-        std::sync::atomic::AtomicUsize::new(0),
-        FixtureEdit::Managed,
-        std::sync::OnceLock::new(),
-        Some(target_path.clone()),
-    ));
+    let recovery_provider = std::sync::Arc::new(RecoveryPositiveLlm::default());
     followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         reopened_db.clone(),
-        edit_provider.clone(),
+        recovery_provider.clone(),
     );
     assert!(prior_runtime.upgrade().is_none());
-    assert!(edit_provider
-        .2
-        .set((
-            std::sync::Arc::downgrade(&followup_state.runtime),
-            id.clone(),
-        ))
-        .is_ok());
     let (replacement_probe, mut replacement_events) =
         crate::runtime::direct_turn_worker::RecoveryProbe::new(id.clone(), None);
     *followup_state
@@ -8899,7 +8929,125 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         turn_id: observed, result: Ok(())
     })) if observed == turn_id)
     );
-    let replacement_edit_provider = edit_provider.clone();
+    let failed: (i64, String, i64, i64, Option<String>, i64) = sqlx::query_as(
+        "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id, t.materialized FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
+    ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
+    assert_eq!(failed.0, still_active.0);
+    assert_eq!(
+        (&failed.1, failed.2, failed.3, &failed.4, failed.5),
+        (&"Cancelled".to_string(), 1, 0, &None, 0)
+    );
+    let recovery_service = crate::send_chat_service::SendChatApplicationService::new(
+        reopened_db.clone(),
+        followup_state.runtime.clone(),
+    );
+    assert!(matches!(
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(60),
+            recovery_service.send_private_project_followup(
+                failed_followup.clone(),
+                &request,
+                &fixture_authority,
+            ),
+        )
+        .await
+        .expect("recovering manager canceled follow-up replay timed out")
+        .unwrap(),
+        crate::send_chat_service::SendChatOutcome::Rejected {
+            code: "turn_terminal",
+            ..
+        }
+    ));
+    assert!(followup_state
+        .runtime
+        .fatal_local_authority_receiver()
+        .borrow()
+        .is_none());
+
+    let mut positive = followup.clone();
+    positive.message_id = uuid::Uuid::new_v4().to_string();
+    positive.text = format!("Recovery positive follow-up {}", positive.message_id);
+    let positive_canonical_id = format!("{}:{}", id, positive.message_id);
+    assert!(matches!(
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(60),
+            recovery_service.send_private_project_followup(
+                positive.clone(),
+                &request,
+                &fixture_authority,
+            ),
+        )
+        .await
+        .expect("recovering manager positive follow-up delivery timed out")
+        .unwrap(),
+        crate::send_chat_service::SendChatOutcome::Delivered
+    ));
+    let positive_turn: (i64, Option<String>, i64, Option<String>, i64) =
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let turn: Option<(i64, Option<String>, i64, Option<String>, i64)> = sqlx::query_as(
+                    "SELECT t.turn_id, t.terminal_kind, t.owns_conversation, t.canonical_message_id, t.materialized FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
+                ).bind(&id).bind(&positive.message_id).fetch_optional(reopened_db.pool()).await.unwrap();
+                if let Some(turn) = turn {
+                    if turn.1.is_some() && turn.2 == 0 {
+                        break turn;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("new follow-up on recovering manager did not terminate");
+    assert!(matches!(
+        next_recovery_event(&mut replacement_events).await,
+        RecoveryProbeEvent::DispatchFinished { turn_id: observed, result: Ok(()) }
+            if observed == u64::try_from(positive_turn.0).unwrap()
+    ));
+    assert_ne!(positive_turn.0, failed.0);
+    assert_eq!(
+        (
+            positive_turn.1.as_deref(),
+            positive_turn.2,
+            positive_turn.3.as_deref(),
+            positive_turn.4
+        ),
+        (
+            Some("Completed"),
+            0,
+            Some(positive_canonical_id.as_str()),
+            1
+        )
+    );
+    let completed_messages = reopened_db.get_messages(&id).await.unwrap();
+    assert!(completed_messages.iter().any(|message| matches!(&message.content,
+        phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+            if matches!(blocks.as_slice(), [phoenix_core::domain::llm_types::ContentBlock::Text { text }] if text == RECOVERY_POSITIVE_REPLY))));
+    let handle = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(30),
+        followup_state.runtime.private_project_test_handle(&id),
+    )
+    .await
+    .expect("recovering manager runtime lookup timed out")
+    .expect("recovering manager did not retain the positive follow-up runtime");
+    let mut phases = handle.state_rx.clone();
+    drop(handle);
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if phases.borrow_and_update().phase == crate::state_machine::ConvState::Idle {
+                break;
+            }
+            phases
+                .changed()
+                .await
+                .expect("positive follow-up runtime ended before becoming idle");
+        }
+    })
+    .await
+    .expect("positive follow-up runtime did not publish idle");
+    drop(phases);
+    assert!(followup_state
+        .runtime
+        .fatal_local_authority_receiver()
+        .borrow()
+        .is_none());
     followup_state
         .runtime
         .signal_fatal_local_authority("follow-up recovery observation complete");
@@ -8910,6 +9058,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     .await
     .expect("replacement manager drain timed out");
     let replacement_runtime = std::sync::Arc::downgrade(&followup_state.runtime);
+    drop(recovery_service);
     drop(followup_state);
     assert!(matches!(
         next_recovery_event(&mut replacement_events).await,
@@ -8920,13 +9069,14 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         RecoveryProbeEvent::ManagerDropped
     ));
     assert!(replacement_runtime.upgrade().is_none());
-    let failed: (i64, String, i64, i64, Option<String>) = sqlx::query_as(
-        "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
-    ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
-    assert_eq!(
-        (&failed.1, failed.2, failed.3, &failed.4),
-        (&"Cancelled".to_string(), 1, 0, &None)
-    );
+    let failed_after: (String, i64, i64, Option<String>, i64) = sqlx::query_as(
+        "SELECT terminal_kind, generation, owns_conversation, canonical_message_id, materialized FROM durable_turns WHERE turn_id=?1",
+    )
+    .bind(failed.0)
+    .fetch_one(reopened_db.pool())
+    .await
+    .unwrap();
+    assert_eq!(failed_after, ("Cancelled".into(), 1, 0, None, 0));
     let attempts: Vec<(i64, i64, i64, String)> = sqlx::query_as(
         "SELECT a.attempt_id, a.ordinal, a.process_incarnation, a.status FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id WHERE t.turn_id=?1 ORDER BY a.ordinal",
     )
@@ -8954,15 +9104,59 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         provider_calls_before_failure
     );
     assert_eq!(
-        replacement_edit_provider
-            .0
+        recovery_provider
+            .calls
             .load(std::sync::atomic::Ordering::SeqCst),
-        0
+        1
     );
-    assert_eq!(
-        serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
-        history_before_failure
-    );
+    {
+        use phoenix_core::domain::llm_types::{ContentBlock, MessageRole};
+
+        let requests = recovery_provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let provider_request = &requests[0];
+        let user = provider_request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == MessageRole::User)
+            .expect("positive request must contain a user message");
+        assert_eq!(
+            user.source_message_id.as_deref(),
+            Some(positive_canonical_id.as_str())
+        );
+        assert_eq!(
+            user.content,
+            vec![ContentBlock::Text {
+                text: positive.text.clone()
+            }]
+        );
+        let entire_request = format!("{provider_request:?}");
+        assert!(
+            !entire_request.contains(&failed_followup.message_id),
+            "canceled message ID appeared in provider request"
+        );
+        assert!(
+            !entire_request.contains(&failed_followup.text),
+            "canceled message text appeared in provider request"
+        );
+    }
+    let history_after_recovery = reopened_db.get_messages(&id).await.unwrap();
+    let history_after_recovery_json = serde_json::to_value(&history_after_recovery).unwrap();
+    let history_rows = history_after_recovery_json.as_array().unwrap();
+    let prefix = history_before_failure.as_array().unwrap();
+    assert_eq!(history_rows.len(), prefix.len() + 2);
+    assert_eq!(&history_rows[..prefix.len()], prefix.as_slice());
+    let new_messages = &history_after_recovery[prefix.len()..];
+    assert_eq!(new_messages[0].message_id, positive_canonical_id);
+    assert!(matches!(&new_messages[0].content,
+        phoenix_core::domain::db_schema::MessageContent::User(user) if user.text == positive.text));
+    assert!(matches!(&new_messages[1].content,
+        phoenix_core::domain::db_schema::MessageContent::Agent(blocks)
+            if matches!(blocks.as_slice(), [phoenix_core::domain::llm_types::ContentBlock::Text { text }] if text == RECOVERY_POSITIVE_REPLY)));
+    assert!(!history_after_recovery
+        .iter()
+        .any(|message| message.message_id == format!("{}:{}", id, failed_followup.message_id)));
     assert_eq!(
         std::fs::read_to_string(checkout.join("keep")).unwrap(),
         "git-content"
@@ -9031,10 +9225,17 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         followup_state.runtime.clone(),
     );
     assert!(matches!(
-        followup_service
-            .send_private_project_followup(failed_followup.clone(), &request, &fixture_authority)
-            .await
-            .unwrap(),
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(60),
+            followup_service.send_private_project_followup(
+                failed_followup.clone(),
+                &request,
+                &fixture_authority,
+            ),
+        )
+        .await
+        .expect("fresh manager canceled follow-up replay timed out")
+        .unwrap(),
         crate::send_chat_service::SendChatOutcome::Rejected {
             code: "turn_terminal",
             ..
