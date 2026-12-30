@@ -142,6 +142,15 @@ fn exchange(_: &File, _: &CString, _: &File, _: &CString) -> io::Result<()> {
     ))
 }
 
+fn validate_edit_permissions(uid: u32, mode: u32, owner: u32) -> io::Result<()> {
+    if uid != owner || mode & 0o200 == 0 || mode & 0o7000 != 0 {
+        return Err(io::Error::other(
+            "managed file ownership or mode is unsupported",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn observe(dir: &File, name: &CString) -> io::Result<(std::fs::Metadata, Vec<u8>)> {
     observe_with_hook(dir, name, || {})
@@ -158,12 +167,15 @@ fn observe_with_hook(
     if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_FILE_BYTES as u64 {
         return Err(io::Error::other("unsupported managed file"));
     }
+    validate_edit_permissions(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })?;
     after_pin();
     let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
     let opened = file.metadata()?;
     if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() || !opened.is_file() {
         return Err(io::Error::other("pinned managed file changed"));
     }
+    validate_edit_permissions(opened.uid(), opened.mode(), unsafe { libc::geteuid() })?;
+    reject_extended_acl(&file)?;
     let mut bytes = Vec::new();
     file.take((MAX_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -240,6 +252,9 @@ fn observe_with_pin(
     {
         return Err(io::Error::other("unsupported managed file"));
     }
+    validate_edit_permissions(before.st_uid, u32::from(before.st_mode), unsafe {
+        libc::geteuid()
+    })?;
     before_pin();
     if unsafe {
         libc::linkat(
@@ -280,6 +295,8 @@ fn observe_with_pin(
     {
         return Err(io::Error::other("pinned managed file changed"));
     }
+    validate_edit_permissions(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })?;
+    reject_extended_acl(&file)?;
     let mut bytes = Vec::new();
     file.take((MAX_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -667,6 +684,105 @@ mod tests {
             matches!(outcome, EditOutcome::Refused(error) if error.to_string() == "stale managed edit")
         );
         assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn read_only_target_is_refused_without_staging() {
+        let (workspace, root, identity) = fixture();
+        let target = root.join("target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let metadata = workspace.path().metadata().unwrap();
+        let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let outcome = exchange_retaining_displaced(
+            workspace.path(),
+            &root,
+            &identity,
+            &workspace_identity,
+            "33333333333333333333333333333333",
+            "target",
+            b"old",
+            b"new",
+        );
+        assert!(
+            matches!(outcome, EditOutcome::Refused(error) if error.to_string() == "managed file ownership or mode is unsupported")
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(target.metadata().unwrap().mode() & 0o7777, 0o444);
+        assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extended_attributes_are_refused_without_staging() {
+        let (workspace, root, identity) = fixture();
+        let target = root.join("target");
+        let file = File::open(&target).unwrap();
+        let original_mode = file.metadata().unwrap().mode() & 0o7777;
+        let name = CString::new("user.phoenix-test").unwrap();
+        let value = b"metadata";
+        assert_eq!(
+            unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            },
+            0
+        );
+        let metadata = workspace.path().metadata().unwrap();
+        let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let outcome = exchange_retaining_displaced(
+            workspace.path(),
+            &root,
+            &identity,
+            &workspace_identity,
+            "55555555555555555555555555555555",
+            "target",
+            b"old",
+            b"new",
+        );
+        assert!(matches!(outcome, EditOutcome::Refused(error)
+            if error.to_string() == "extended attributes are unsupported for private custody"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(target.metadata().unwrap().mode() & 0o7777, original_mode);
+        assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn foreign_owner_and_special_modes_are_unsupported() {
+        assert!(validate_edit_permissions(42, 0o644, 43).is_err());
+        assert!(validate_edit_permissions(42, 0o4644, 42).is_err());
+        assert!(validate_edit_permissions(42, 0o644, 42).is_ok());
+    }
+
+    #[test]
+    fn tightens_normal_git_file_modes_to_owner_only() {
+        for mode in [0o644, 0o755] {
+            let (workspace, root, identity) = fixture();
+            let target = root.join("target");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            let metadata = workspace.path().metadata().unwrap();
+            let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+            let outcome = exchange_retaining_displaced(
+                workspace.path(),
+                &root,
+                &identity,
+                &workspace_identity,
+                "44444444444444444444444444444444",
+                "target",
+                b"old",
+                b"new",
+            );
+            assert!(matches!(
+                outcome,
+                EditOutcome::Exchanged { conflict: false }
+            ));
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            assert_eq!(target.metadata().unwrap().mode() & 0o7777, mode & 0o700);
+        }
     }
 
     #[test]
