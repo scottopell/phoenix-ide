@@ -661,8 +661,39 @@ describe('exact-request creation observation', () => {
     expect(storedCreation()).toBeNull();
     expect(hook.result.current.creationObservation).toBeNull();
     expect(hook.result.current.draft).toBe('New objective');
+    expect(hook.result.current.canSend).toBe(false);
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).toHaveBeenCalledTimes(1);
+    act(() => hook.result.current.selectManagedProject({ id: 'original-project', checkoutOne: '/other' }));
     expect(hook.result.current.canSend).toBe(true);
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: '/other' }), 'original-project');
     expect(generateUUIDMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([failed, cancelled])('requires an explicit destination after reloading a $kind creation', async (terminal) => {
+    seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    apiMock.getProductConversationCreation.mockResolvedValue(terminal);
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => hook.result.current.startOverFromCreation('request-1', {
+      cwd: '/original-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
+    }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+    expect(hook.result.current.canSend).toBe(false);
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).not.toHaveBeenCalled();
+    hook.unmount();
+    const reloaded = mountCreation();
+    await prepareCreation(reloaded);
+    expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
+    expect(reloaded.result.current.canSend).toBe(false);
+    act(() => reloaded.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' }));
+    await act(async () => { await reloaded.result.current.handleSend(); });
+    expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout' }), 'selected-project');
   });
 
   it.each(['failed', 'cancelled'] as const)('allows explicitly forgetting an actionless %s terminal result and starting anew', async (kind) => {

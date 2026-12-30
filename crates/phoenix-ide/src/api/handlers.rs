@@ -1166,6 +1166,23 @@ async fn chat_input_mode(
     }
 }
 
+async fn classify_chat_input(
+    state: &AppState,
+    conversation_id: &str,
+) -> crate::runtime::ChatInputMode {
+    match state
+        .db
+        .conversation_has_project_mapping(conversation_id)
+        .await
+    {
+        Ok(mapped) => chat_input_mode(state, conversation_id, mapped).await,
+        Err(error) => {
+            tracing::warn!(%conversation_id, %error, "chat input classification failed");
+            crate::runtime::ChatInputMode::Unavailable
+        }
+    }
+}
+
 async fn enrich_conversation_with_seed(
     state: &AppState,
     conv: &crate::db::Conversation,
@@ -1431,7 +1448,7 @@ async fn ensure_coordinator(
     }))
 }
 
-fn listed_conversation_to_json(
+async fn listed_conversation_to_json(
     state: &AppState,
     conv: &phoenix_db::ListedConversation,
     access_plan: Option<String>,
@@ -1448,6 +1465,10 @@ fn listed_conversation_to_json(
         }
     };
     let mut enriched = enrich_conversation_with_runtime(state, conv);
+    enriched.chat_input_mode = Some(match mapped {
+        Some(mapped) => chat_input_mode(state, &conv.id, mapped).await,
+        None => crate::runtime::ChatInputMode::Unavailable,
+    });
     enriched.access_plan = access_plan;
     enriched_conversation_json(enriched, presentation_mode, requires_action, cached_pr)
 }
@@ -1465,15 +1486,7 @@ async fn conversation_to_json(
     cached_pr: Option<&crate::runtime::CachedPrSummary>,
 ) -> Value {
     let mut enriched = enrich_conversation_with_runtime(state, conv);
-    enriched.chat_input_mode = Some(
-        match state.db.conversation_has_project_mapping(&conv.id).await {
-            Ok(mapped) => chat_input_mode(state, &conv.id, mapped).await,
-            Err(error) => {
-                tracing::warn!(conversation_id = %conv.id, %error, "chat input classification failed");
-                crate::runtime::ChatInputMode::Unavailable
-            }
-        },
-    );
+    enriched.chat_input_mode = Some(classify_chat_input(state, &conv.id).await);
     enriched.access_plan = match state
         .runtime
         .db()
@@ -1666,6 +1679,27 @@ async fn serve_spa() -> impl IntoResponse {
 // Conversation Listing (REQ-API-001)
 // ============================================================
 
+async fn listed_project_mappings(
+    state: &AppState,
+    ids: &[&str],
+) -> Option<std::collections::HashSet<String>> {
+    let ids = serde_json::to_string(ids).ok()?;
+    let result = sqlx::query_scalar::<_, String>(
+        "SELECT c.id FROM conversations c JOIN work_scopes s ON s.id = c.work_scope_id \
+         WHERE s.project_mapping_request_id IS NOT NULL AND c.id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(ids)
+    .fetch_all(state.db.pool())
+    .await;
+    match result {
+        Ok(ids) => Some(ids.into_iter().collect()),
+        Err(error) => {
+            tracing::warn!(%error, "listed chat input classification failed");
+            None
+        }
+    }
+}
+
 async fn list_conversations(
     State(state): State<AppState>,
 ) -> Result<Json<ConversationListResponse>, AppError> {
@@ -1674,18 +1708,21 @@ async fn list_conversations(
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let ids: Vec<&str> = conversations.iter().map(|row| row.id.as_str()).collect();
     let access_plans = state.runtime.db().pinned_access_plans(&ids).await?;
-    let json_convs: Vec<Value> = conversations
-        .iter()
-        .map(|row| {
-            let scope_key = conversation_resource_scope(row).stable_key();
+    let mappings = listed_project_mappings(&state, &ids).await;
+    let mut json_convs = Vec::with_capacity(conversations.len());
+    for row in &conversations {
+        let scope_key = conversation_resource_scope(row).stable_key();
+        json_convs.push(
             listed_conversation_to_json(
                 &state,
                 row,
                 access_plans.get(&row.id).cloned(),
                 cached_prs.get(&scope_key),
+                mappings.as_ref().map(|mapped| mapped.contains(&row.id)),
             )
-        })
-        .collect();
+            .await,
+        );
+    }
 
     Ok(Json(ConversationListResponse {
         conversations: json_convs,
@@ -1700,18 +1737,21 @@ async fn list_archived_conversations(
     let cached_prs = cached_pr_summaries_for_conversations(&state, &conversations).await?;
     let ids: Vec<&str> = conversations.iter().map(|row| row.id.as_str()).collect();
     let access_plans = state.runtime.db().pinned_access_plans(&ids).await?;
-    let json_convs: Vec<Value> = conversations
-        .iter()
-        .map(|row| {
-            let scope_key = conversation_resource_scope(row).stable_key();
+    let mappings = listed_project_mappings(&state, &ids).await;
+    let mut json_convs = Vec::with_capacity(conversations.len());
+    for row in &conversations {
+        let scope_key = conversation_resource_scope(row).stable_key();
+        json_convs.push(
             listed_conversation_to_json(
                 &state,
                 row,
                 access_plans.get(&row.id).cloned(),
                 cached_prs.get(&scope_key),
+                mappings.as_ref().map(|mapped| mapped.contains(&row.id)),
             )
-        })
-        .collect();
+            .await,
+        );
+    }
 
     Ok(Json(ConversationListResponse {
         conversations: json_convs,
@@ -19957,6 +19997,7 @@ default = ["down", "up", "plain"]
                 .unwrap_or_else(|| panic!("{id} listed"))
         };
         assert_eq!(by_id("plan-json")["access_plan"], "beta");
+        assert_eq!(by_id("plan-json")["chat_input_mode"], "standard");
         let unpinned = by_id("plan-json-unpinned");
         assert!(unpinned
             .as_object()
