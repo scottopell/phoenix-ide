@@ -4113,6 +4113,7 @@ impl PrivateProjectToolExecutor {
             match name.as_str() {
                 "managed_create" => {
                     use sha2::{Digest, Sha256};
+                    use std::fmt::Write as _;
                     let args: ManagedCreateInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
                     let tool_use_id = ctx.tool_use_id().ok_or("managed create requires a tool-use identity")?.to_owned();
                     let cancel = ctx.cancel.clone();
@@ -4120,7 +4121,6 @@ impl PrivateProjectToolExecutor {
                     let repository = manager.db().workflow_repository();
                     let token = uuid::Uuid::new_v4().to_string();
                     let mut content_sha256 = String::with_capacity(64);
-                    use std::fmt::Write as _;
                     for byte in Sha256::digest(args.content.as_bytes()) {
                         write!(content_sha256, "{byte:02x}").expect("writing to a string cannot fail");
                     }
