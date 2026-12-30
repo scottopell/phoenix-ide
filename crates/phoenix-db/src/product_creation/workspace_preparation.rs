@@ -1,6 +1,9 @@
 #[cfg(unix)]
 mod parent_first;
 
+#[cfg(target_os = "macos")]
+mod mac_home;
+
 use super::*;
 
 struct VerifiedWorkspace {
@@ -65,7 +68,7 @@ fn open_directory_nofollow(path: &std::path::Path) -> DbResult<std::os::fd::Owne
 }
 
 #[cfg(target_os = "macos")]
-fn reject_extended_acl(fd: &std::os::fd::OwnedFd) -> DbResult<()> {
+fn has_extended_acl(fd: &std::os::fd::OwnedFd) -> DbResult<bool> {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn filesec_init() -> *mut libc::c_void;
@@ -103,7 +106,12 @@ fn reject_extended_acl(fd: &std::os::fd::OwnedFd) -> DbResult<()> {
         filesec_free(fsec);
     }
     result.map_err(|e| DbError::Serialization(e.to_string()))?;
-    if valid != 0 {
+    Ok(valid != 0)
+}
+
+#[cfg(target_os = "macos")]
+fn reject_extended_acl(fd: &std::os::fd::OwnedFd) -> DbResult<()> {
+    if has_extended_acl(fd)? {
         return Err(DbError::Serialization(
             "workspace parent has an extended ACL".into(),
         ));
@@ -164,6 +172,8 @@ impl ParentKind {
 pub(crate) struct ExternalCompositionParent {
     path: std::path::PathBuf,
     identity: String,
+    #[cfg(target_os = "macos")]
+    home: Option<std::sync::Arc<mac_home::Home>>,
     #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
     fixture: Option<std::sync::Arc<mac_fixture_authority::Custody>>,
     #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
@@ -185,6 +195,8 @@ impl ExternalCompositionParent {
         Ok(Self {
             path: path.to_owned(),
             identity,
+            #[cfg(target_os = "macos")]
+            home: None,
             #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
             fixture: None,
             #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
@@ -317,6 +329,10 @@ impl ExternalCompositionParent {
             &std::path::Path,
         ) -> Result<Option<&'static str>, String>,
     ) -> DbResult<std::os::fd::OwnedFd> {
+        #[cfg(target_os = "macos")]
+        if let Some(home) = &self.home {
+            return home.open(targets);
+        }
         #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
         if let Some((anchor, identity)) = &self.qualification_anchor {
             if self.fixture.is_some() {
@@ -821,11 +837,58 @@ fn compose_workspace(
 }
 
 impl Database {
+    #[cfg(target_os = "macos")]
+    pub(super) fn prepare_mac_managed_project_parent(
+        &self,
+        capture: &crate::project_root_observation::ValidatedProjectCapture,
+    ) -> DbResult<()> {
+        let authority = self
+            .external_composition_parent
+            .as_ref()
+            .ok_or_else(|| DbError::Serialization("managed Project parent unavailable".into()))?;
+        let Some(home) = &authority.home else {
+            return Ok(());
+        };
+        capture.verify_current().map_err(DbError::Serialization)?;
+        let mut paths = Vec::new();
+        for (kind, configured, resolved, checkout, directory) in capture.roots() {
+            let configured = std::path::PathBuf::from(configured);
+            if crate::project_root_observation::directory_identity(&configured)
+                .map_err(DbError::Serialization)?
+                != crate::project_root_observation::directory_identity(std::path::Path::new(
+                    resolved,
+                ))
+                .map_err(DbError::Serialization)?
+            {
+                return Err(DbError::Serialization(
+                    "managed Project root changed".into(),
+                ));
+            }
+            let expected = match (kind.as_str(), checkout, directory) {
+                ("git_checkout", Some(checkout), None) => &checkout.checkout,
+                ("directory", None, Some(directory)) => directory,
+                _ => {
+                    return Err(DbError::Serialization(
+                        "invalid captured Project root".into(),
+                    ))
+                }
+            };
+            paths.push((configured, expected.clone()));
+        }
+        home.prepare(&paths)?;
+        capture.verify_current().map_err(DbError::Serialization)?;
+        Ok(())
+    }
+
     #[must_use]
     pub fn managed_project_parent_available(&self) -> bool {
         self.external_composition_parent
             .as_ref()
             .is_some_and(|authority| {
+                #[cfg(target_os = "macos")]
+                if let Some(home) = &authority.home {
+                    return home.available();
+                }
                 open_directory_nofollow(&authority.path)
                     .and_then(|fd| {
                         require_private_fd(&fd)?;
@@ -836,6 +899,44 @@ impl Database {
                     })
                     .is_ok()
             })
+    }
+
+    /// Bind the managed Project layout to an explicitly pinned local APFS home.
+    ///
+    /// # Errors
+    /// Returns an error if the home cannot be pinned on local APFS.
+    #[cfg(target_os = "macos")]
+    pub fn with_mac_managed_project_home(self, home: &std::path::Path) -> DbResult<Self> {
+        let pinned = mac_home::Home::pin(home)?;
+        pinned.require_account_home()?;
+        self.bind_mac_managed_project_home(home, pinned)
+    }
+
+    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    pub fn with_disposable_mac_managed_project_home(
+        self,
+        home: &std::path::Path,
+    ) -> DbResult<Self> {
+        let pinned = mac_home::Home::pin(home)?;
+        self.bind_mac_managed_project_home(home, pinned)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bind_mac_managed_project_home(
+        mut self,
+        home: &std::path::Path,
+        pinned: std::sync::Arc<mac_home::Home>,
+    ) -> DbResult<Self> {
+        self.external_composition_parent = Some(ExternalCompositionParent {
+            path: home.join("Developer/Phoenix"),
+            identity: String::new(),
+            home: Some(pinned),
+            #[cfg(any(test, feature = "test-support"))]
+            fixture: None,
+            #[cfg(any(test, feature = "test-support"))]
+            qualification_anchor: None,
+        });
+        Ok(self)
     }
 
     #[cfg(feature = "test-support")]

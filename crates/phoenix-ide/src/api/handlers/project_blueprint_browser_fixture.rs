@@ -10239,13 +10239,22 @@ async fn managed_project_real_browser_first_response() {
     let first = root.join("first");
     let second = root.join("second");
     let shared = root.join("shared");
+    #[cfg(target_os = "linux")]
     let parent = root.join("compositions");
+    #[cfg(target_os = "macos")]
+    let parent = root.join("Developer/Phoenix");
+    #[cfg(target_os = "linux")]
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&parent)
         .unwrap();
+    #[cfg(target_os = "macos")]
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("Developer"))
+        .unwrap();
     std::fs::create_dir(&shared).unwrap();
-    for root in [&first, &second] {
+    for (root, sentinel) in [(&first, "first sentinel"), (&second, "second sentinel")] {
         std::fs::create_dir(root).unwrap();
         assert!(phoenix_core::git::test_command(&[])
             .args(["init", "-q", "-b", "main"])
@@ -10253,7 +10262,7 @@ async fn managed_project_real_browser_first_response() {
             .status()
             .unwrap()
             .success());
-        std::fs::write(root.join("original"), "original content").unwrap();
+        std::fs::write(root.join("original"), sentinel).unwrap();
         assert!(phoenix_core::git::test_command(&[])
             .args(["add", "original"])
             .current_dir(root)
@@ -10284,9 +10293,7 @@ async fn managed_project_real_browser_first_response() {
     #[cfg(target_os = "linux")]
     let db = db.with_qualification_composition_parent(&parent).unwrap();
     #[cfg(target_os = "macos")]
-    let db = db
-        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
-        .unwrap();
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
     let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
@@ -10469,9 +10476,7 @@ async fn managed_project_real_browser_first_response() {
     #[cfg(target_os = "linux")]
     let db = db.with_qualification_composition_parent(&parent).unwrap();
     #[cfg(target_os = "macos")]
-    let db = db
-        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
-        .unwrap();
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
     assert_eq!(
         db.verify_published_managed_project_workspace(request_id)
             .await
@@ -10557,11 +10562,11 @@ async fn managed_project_real_browser_first_response() {
         .exists());
     assert_eq!(
         std::fs::read_to_string(first.join("original")).unwrap(),
-        "original content"
+        "first sentinel"
     );
     assert_eq!(
         std::fs::read_to_string(second.join("original")).unwrap(),
-        "original content"
+        "second sentinel"
     );
     assert_eq!(
         std::fs::read_to_string(
@@ -10570,7 +10575,7 @@ async fn managed_project_real_browser_first_response() {
                 .join("original")
         )
         .unwrap(),
-        "original content"
+        "second sentinel"
     );
     assert!(!first.join("created").exists());
     assert!(!second.join("created").exists());

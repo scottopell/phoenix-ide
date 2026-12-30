@@ -167,6 +167,7 @@ impl Custody {
         ExternalCompositionParent {
             path: self.paths[2].clone(),
             identity: self.identities[3].clone(),
+            home: None,
             fixture: Some(Arc::clone(self)),
             qualification_anchor: None,
         }

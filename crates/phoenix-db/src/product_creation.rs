@@ -1992,6 +1992,8 @@ impl Database {
             if !active || saved.len() != roots.len() || !saved.iter().zip(roots).all(|((kind, location), (observed, path, resolved, _, _))| kind == observed && location == path && !resolved.is_empty()) {
                 return Err(DbError::Serialization("Project missing, archived, or changed during validation".into()));
             }
+            #[cfg(target_os = "macos")]
+            self.prepare_mac_managed_project_parent(capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?)?;
             let product_id = ProductConversationId::new();
             if Self::insert_product_creation_job_on(&mut tx, request_id, &product_id, &intent, unix_micros_now()).await? != 1 {
                 return Err(DbError::Serialization("Project request identity conflict".into()));
