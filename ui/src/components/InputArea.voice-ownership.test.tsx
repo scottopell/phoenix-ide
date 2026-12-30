@@ -436,6 +436,27 @@ describe('connected host dictation in the real composer', () => {
     expect(box()).toHaveValue('seven red pens');
   });
 
+  it.each(['Cancel', 'Escape'])('clears only the recovered take after a second delete via %s', async action => {
+    render(<Harness/>); await record();
+    await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
+    failNextRemoval(); click('Cancel');
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be deleted');
+    // Cancelling a different recording must not acknowledge the earlier failure.
+    click('Dictate message'); click('Record'); await screen.findByRole('timer');
+    await act(async () => click('Cancel'));
+    expect(screen.getByRole('alert')).toHaveTextContent('could not be deleted');
+    click('Dictate message'); click('Transcribe saved audio');
+    await screen.findByText('Insert here');
+    if (action === 'Escape') fireEvent.keyDown(box(), { key: 'Escape' });
+    else click('Cancel');
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(box()).toHaveValue('seven red pens');
+    click('Dictate message'); await act(async () => {});
+    expect(screen.queryByText('Discard saved audio')).toBeNull();
+    expect(screen.queryByText('Transcribe saved audio')).toBeNull();
+    expect(post).toHaveBeenCalledOnce(); expect(send).not.toHaveBeenCalled();
+  });
+
   it('clears the failed delete warning after inserting the recovered recording', async () => {
     render(<Harness/>); await record();
     await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));

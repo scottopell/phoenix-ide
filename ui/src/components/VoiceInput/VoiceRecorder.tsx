@@ -40,7 +40,7 @@ function snapshot(editor: Editor): Selection {
   return { before, start: field?.selectionStart ?? before.length, end: field?.selectionEnd ?? before.length, revision: editor.revision?.() };
 }
 
-function release(phase: Phase | null, discard: boolean, failed: () => void) {
+function release(phase: Phase | null, discard?: (recording: Recording) => void) {
   if (phase?.kind === 'legacy') phase.session.cancel();
   if (phase && 'target' in phase && phase.target) {
     const { recording } = phase.target;
@@ -51,7 +51,8 @@ function release(phase: Phase | null, discard: boolean, failed: () => void) {
         return;
       }
     }
-    void recording.close(discard).catch(failed);
+    if (discard) discard(recording);
+    else void recording.close(false).catch(() => {});
   }
 }
 
@@ -68,10 +69,20 @@ export function useDictation(editor: Editor) {
   const recoveryScope = editor.recoveryScope ?? `thread:${scope ?? ''}`;
   const [saved, setSaved] = useState<Take[]>([]);
   const [refresh, setRefresh] = useState(0);
-  const [failedRemoval, setFailedRemoval] = useState<Take | null>(null);
-  function removalFailed(take: Take) {
-    setFailedRemoval(take);
-    setRefresh(n => n + 1);
+  const [failedRemovals, setFailedRemovals] = useState<Take[]>([]);
+  async function discardRecording(recording: Recording) {
+    const { take } = recording;
+    try {
+      await recording.close(true);
+      setFailedRemovals(old => old.filter(item => item.id !== take.id));
+      setSaved(old => old.filter(item => item.id !== take.id));
+      return true;
+    } catch {
+      setFailedRemovals(old => old.some(item => item.id === take.id) ? old : [...old, take]);
+      return false;
+    } finally {
+      setRefresh(n => n + 1);
+    }
   }
   useEffect(() => {
     if (!enabled) return;
@@ -112,12 +123,7 @@ export function useDictation(editor: Editor) {
   function cancel() {
     const previous = current.current;
     show(null);
-    release(previous, true, () => {
-      if (previous && 'target' in previous && previous.target) removalFailed(previous.target.recording.take);
-    });
-    if (previous && 'target' in previous && previous.target) {
-      setSaved(records => records.filter(item => item.id !== previous.target?.recording.take.id));
-    }
+    release(previous, recording => { void discardRecording(recording); });
   }
 
   useLayoutEffect(() => {
@@ -128,7 +134,7 @@ export function useDictation(editor: Editor) {
       const old = current.current;
       current.current = null;
       if (old) latest.current.ownership?.(false);
-      release(old, false, () => {});
+      release(old);
     };
   }, [scope, enabled]);
 
@@ -198,12 +204,7 @@ export function useDictation(editor: Editor) {
 
   function accept(text: string, target: Target, selection: Selection) {
     insert(selection, text);
-    setSaved(records => records.filter(item => item.id !== target.recording.take.id));
-    const take = target.recording.take;
-    void target.recording.close(true).then(() => {
-      setFailedRemoval(old => old?.id === take.id ? null : old);
-      setRefresh(n => n + 1);
-    }).catch(() => removalFailed(take));
+    void discardRecording(target.recording);
   }
 
   async function transcribe(target: Target, markGap = false) {
@@ -323,14 +324,8 @@ export function useDictation(editor: Editor) {
       const discarding: Phase = { kind: 'discarding' };
       show(discarding);
       const recording = new Recording(take, () => {}, true);
-      void recording.close(true).then(() => {
-        setFailedRemoval(old => old?.id === take.id ? null : old);
-        if (current.current !== discarding) return;
-        setRefresh(n => n + 1);
-        show(null);
-      }).catch(() => {
-        removalFailed(take);
-        if (current.current === discarding) show({ kind: 'error', message: 'Recording is open elsewhere or unavailable.' });
+      void discardRecording(recording).then(removed => {
+        if (current.current === discarding) show(removed ? null : { kind: 'error', message: 'Recording is open elsewhere or unavailable.' });
       });
       return;
     }
@@ -384,8 +379,10 @@ export function useDictation(editor: Editor) {
     ...hostModels.map(model => ({ location: 'host' as const, model })),
   ];
   const recoveries = saved.filter(take => take.scope === recoveryScope);
-  const removal = failedRemoval?.scope === recoveryScope ? failedRemoval : null;
-  if (removal && !recoveries.some(take => take.id === removal.id)) recoveries.push(removal);
+  const failures = failedRemovals.filter(take => take.scope === recoveryScope);
+  for (const failure of failures) {
+    if (!recoveries.some(take => take.id === failure.id)) recoveries.push(failure);
+  }
   const legacy = !!browserRecognizer();
   const label = 'Dictation';
   const selected = phase?.kind === 'choose' ? phase.selected : undefined;
@@ -452,7 +449,7 @@ export function useDictation(editor: Editor) {
     editor.change(before);
     setUndo(null);
   }}><Undo2 size={16}/> Undo dictation</button></div>;
-  const notice = removal && <div className="dictation-bar" role="alert">
+  const notice = failures.length > 0 && <div className="dictation-bar" role="alert">
     Local audio could not be deleted. Open dictation and retry Discard saved audio.
   </div>;
   return { button, bar: notice ? <>{notice}{bar}</> : bar, active: phase !== null };
