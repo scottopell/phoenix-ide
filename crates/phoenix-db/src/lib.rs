@@ -9675,6 +9675,41 @@ impl Database {
         .map_err(Into::into)
     }
 
+    /// Report whether the latest transcript message is this creation's settled opening.
+    ///
+    /// # Errors
+    /// Returns a database error if the lookup fails.
+    pub async fn is_settled_product_creation_opening_tail(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+    ) -> DbResult<bool> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                 SELECT 1 FROM product_creation_jobs job
+                 JOIN product_creation_initial_execution_receipts receipt
+                   ON receipt.request_id = job.request_id
+                 JOIN messages m ON m.conversation_id = job.published_conversation_id
+                   AND m.message_id = job.request_id
+                 JOIN steering_acceptance_receipts accepted
+                   ON accepted.conversation_id = m.conversation_id
+                   AND accepted.message_id = m.message_id
+                 WHERE job.request_id = ?1 AND job.published_conversation_id = ?2
+                   AND m.message_type IN ('user', 'skill')
+                   AND m.sequence_id = (SELECT MAX(latest.sequence_id) FROM messages latest
+                                        WHERE latest.conversation_id = m.conversation_id)
+                   AND NOT EXISTS (SELECT 1 FROM steering_messages queued
+                                   WHERE queued.conversation_id = m.conversation_id
+                                     AND queued.message_id = m.message_id)
+             )",
+        )
+        .bind(request_id)
+        .bind(conversation_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Report whether a seeded fork or accepted interaction
     /// response still owns the conversation's first model response.
     ///

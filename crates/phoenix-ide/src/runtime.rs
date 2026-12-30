@@ -7403,6 +7403,33 @@ impl RuntimeManager {
     }
 
     #[cfg(unix)]
+    async fn private_project_committed_needs_recovery(
+        &self,
+        conversation_id: &str,
+        recovery_policy: ProjectRecoveryPolicy,
+    ) -> Result<bool, String> {
+        if !self
+            .db
+            .has_committed_steering_turn(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        if matches!(recovery_policy, ProjectRecoveryPolicy::IdleOnly) {
+            return Ok(true);
+        }
+        let Some(request_id) = self.managed_member_request(conversation_id).await? else {
+            return Ok(true);
+        };
+        self.db
+            .is_settled_product_creation_opening_tail(conversation_id, &request_id)
+            .await
+            .map(|settled| !settled)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(unix)]
     async fn require_private_project_recovery(
         &self,
         conversation_id: &str,
@@ -7422,10 +7449,8 @@ impl RuntimeManager {
             .await
             .map_err(|e| e.to_string())?;
         let committed = self
-            .db()
-            .has_committed_steering_turn(conversation_id)
-            .await
-            .map_err(|e| e.to_string())?;
+            .private_project_committed_needs_recovery(conversation_id, recovery_policy)
+            .await?;
         let occurrence = self.execution_occurrence_recovery(conversation_id).await?;
         if !recovery_policy.permits(&conversation.state)
             || terminal.is_some()
@@ -7434,15 +7459,6 @@ impl RuntimeManager {
                 .as_ref()
                 .is_some_and(ExecutionOccurrenceRecovery::needs_resume)
         {
-            #[cfg(test)]
-            eprintln!(
-                "private Project recovery refusal: state={:?} state_permitted={} terminal={} committed={} occurrence_needs_resume={}",
-                conversation.state,
-                recovery_policy.permits(&conversation.state),
-                terminal.is_some(),
-                committed,
-                occurrence.as_ref().is_some_and(ExecutionOccurrenceRecovery::needs_resume),
-            );
             return Err("private Project runtime requires unsupported startup recovery".into());
         }
         Ok(())
@@ -8908,6 +8924,32 @@ impl RuntimeManager {
             } else {
                 None
             };
+        #[cfg(unix)]
+        let committed_steering_needs_recovery = match &admission {
+            RuntimeMaterializationAdmission::PrivateDirectProject {
+                recovery_policy, ..
+            } => {
+                self.private_project_committed_needs_recovery(conversation_id, *recovery_policy)
+                    .await?
+            }
+            RuntimeMaterializationAdmission::Ordinary => self
+                .db
+                .has_committed_steering_turn(conversation_id)
+                .await
+                .map_err(|e| e.to_string())?,
+            #[cfg(test)]
+            RuntimeMaterializationAdmission::PublishedProjectQualification { .. } => self
+                .db
+                .has_committed_steering_turn(conversation_id)
+                .await
+                .map_err(|e| e.to_string())?,
+        };
+        #[cfg(not(unix))]
+        let committed_steering_needs_recovery = self
+            .db
+            .has_committed_steering_turn(conversation_id)
+            .await
+            .map_err(|e| e.to_string())?;
         let resumable_owner = startup_creation_completion.is_some()
             || matches!(initial_state, ConvState::SeededLlmRequesting { .. })
             || needs_auto_continue
@@ -8917,11 +8959,7 @@ impl RuntimeManager {
                 .has_pending_approval_request(conversation_id)
                 .await
                 .map_err(|error| error.to_string())?
-            || self
-                .db
-                .has_committed_steering_turn(conversation_id)
-                .await
-                .map_err(|error| error.to_string())?;
+            || committed_steering_needs_recovery;
         let clean_idle_queue_wake = needs_auto_continue
             && matches!(initial_state, ConvState::Idle)
             && active_direct_turn.is_none()
@@ -8931,7 +8969,7 @@ impl RuntimeManager {
                 .has_persisted_llm_request_owner(conversation_id)
                 .await?;
         if private_project_request.is_some()
-            && (!matches!(initial_state, ConvState::Idle)
+            && (!private_state_permitted
                 || active_direct_turn.is_some()
                 || has_resumable_occurrence
                 || resumable_owner)

@@ -11192,6 +11192,10 @@ async fn managed_opening_recovers_across_process_restart() {
         ));
         let shared = root.join("shared");
         let displaced_shared = root.join("shared-displaced");
+        assert!(!db
+            .is_settled_product_creation_opening_tail(&id, &request)
+            .await
+            .unwrap());
         std::fs::rename(&shared, &displaced_shared).unwrap();
         let stopped = super::cancel_conversation_inner(
             state.clone(),
@@ -11222,6 +11226,15 @@ async fn managed_opening_recovers_across_process_restart() {
         })
         .await
         .expect("opening cancellation settled");
+        assert!(db.has_committed_steering_turn(&id).await.unwrap());
+        assert!(db
+            .is_settled_product_creation_opening_tail(&id, &request)
+            .await
+            .unwrap());
+        assert!(!db
+            .is_settled_product_creation_opening_tail(&id, "different-request")
+            .await
+            .unwrap());
         let outcome = crate::send_chat_service::SendChatApplicationService::new(
             db.clone(),
             state.runtime.clone(),
@@ -11245,6 +11258,10 @@ async fn managed_opening_recovers_across_process_restart() {
         phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
             .await
             .expect("follow-up provider entered");
+        assert!(!db
+            .is_settled_product_creation_opening_tail(&id, &request)
+            .await
+            .unwrap());
         let successor = state
             .runtime
             .live_conversation_state(&id)
