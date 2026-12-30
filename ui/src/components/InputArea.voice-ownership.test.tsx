@@ -1,3 +1,4 @@
+import { failNextRemoval, resetJournals } from './VoiceInput/testJournal';
 import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +10,8 @@ import { setTestViewportWidth } from '../testFixtures/viewport';
 import { preference } from './VoiceInput/destination';
 import { endpoint } from './VoiceInput/capture';
 
+vi.mock('./VoiceInput/journal', async () => import('./VoiceInput/testJournal'));
+
 const file: FileAttachment = { original_name: 'notes.txt', stored_path: '/uploads/a/notes.txt', media_type: 'text/plain', size_bytes: 42 };
 const send = vi.fn<() => Promise<void>>();
 const cancelAgent = vi.fn();
@@ -18,7 +21,10 @@ const close = vi.fn(async () => {});
 const post = vi.fn<(options: RequestInit) => Promise<Response>>();
 const track = { stop, onmute: null as (() => void) | null };
 const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
-const port = { onmessage: null as ((event: { data: ArrayBuffer }) => void) | null, close: vi.fn() };
+const port = {
+  onmessage: null as ((event: { data: ArrayBuffer | null }) => void) | null,
+  close: vi.fn(), postMessage: vi.fn(() => port.onmessage?.({ data: null })),
+};
 let store: DraftStore;
 const turbo = 'whisper-large-v3-turbo';
 const large = 'whisper-large-v3';
@@ -59,6 +65,7 @@ const rejection = () => new ExpansionError({ error: 'Skill failed', error_type: 
 describe('connected host dictation in the real composer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetJournals();
     store = new DraftStore();
     store.dispatch('a', { type: 'set_draft', text: 'seven red pens' });
     hostModels = [turbo];
@@ -101,6 +108,7 @@ describe('connected host dictation in the real composer', () => {
     click('Stop recording');
     expect(stop).toHaveBeenCalledTimes(1);
     expect(close).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
     expect(post).toHaveBeenCalledWith(expect.objectContaining({ body: expect.objectContaining({ size: 640 }), redirect: 'error', mode: 'same-origin' }));
     await screen.findByRole('button', { name: 'Undo dictation' });
     expect(box()).toHaveValue('seven blue pencils');
@@ -147,7 +155,7 @@ describe('connected host dictation in the real composer', () => {
     if (event === 'mute') act(() => track.onmute!());
     else fireEvent(window, new Event('pagehide'));
     expect(stop).toHaveBeenCalledOnce(); expect(post).not.toHaveBeenCalled();
-    click('Transcribe'); await screen.findByText('Retry'); expect(post).toHaveBeenCalledOnce();
+    await screen.findByText('Transcribe'); click('Transcribe'); await screen.findByText('Retry'); expect(post).toHaveBeenCalledOnce();
     click('Retry'); await screen.findByText('Undo dictation');
     expect(post.mock.calls[1]![0].body).toBe(post.mock.calls[0]![0].body);
   });
@@ -155,6 +163,7 @@ describe('connected host dictation in the real composer', () => {
   it('rejects even a late successful response on another thread', async () => {
     const delayed = deferred<Response>(); post.mockReturnValueOnce(delayed.promise);
     const view = render(<Harness/>); await record(); click('Stop recording');
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
     view.rerender(<Harness scope="b"/>);
     expect(post.mock.calls[0]![0].signal?.aborted).toBe(true);
     await act(async () => delayed.resolve(reply()));
@@ -209,7 +218,7 @@ describe('connected host dictation in the real composer', () => {
     mounted.unmount(); hostModels = [turbo];
     render(<Harness/>);
     fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
-    await screen.findByText(/Unavailable: Whisper large-v3/);
+    await screen.findByText(/Unavailable: .*Whisper large-v3/);
     expect(screen.getByRole('button', { name: 'Record' })).toBeDisabled();
     expect(mic).toHaveBeenCalledTimes(1);
     expect(picker()).toHaveValue('');
@@ -224,7 +233,7 @@ describe('connected host dictation in the real composer', () => {
     expect(mic).not.toHaveBeenCalled();
   });
 
-  it('requires separate live-service consent even without Web Audio and never forwards a Phoenix clip', async () => {
+  it('starts browser recognition only on explicit live-service selection and never forwards a Phoenix clip', async () => {
     hostModels = [];
     const start = vi.fn(); const abort = vi.fn();
     class Stub {
@@ -240,10 +249,9 @@ describe('connected host dictation in the real composer', () => {
     vi.stubGlobal('SpeechRecognition', Stub);
     render(<Harness/>); box().setSelectionRange(0, 14);
     for (let i = 0; i < 2; i++) {
-      click('Dictate message'); click('Browser speech (legacy)…');
-      expect(screen.getByText(/immediately, before Stop/)).toBeVisible();
+      click('Dictate message');
       expect(start).toHaveBeenCalledTimes(i);
-      click('Start browser speech');
+      click('Browser service · Live');
       expect(box()).toHaveValue('seven red pens');
       if (i === 0) fireEvent.keyDown(box(), { key: 'Escape' });
       else click('Stop browser speech');
@@ -255,7 +263,7 @@ describe('connected host dictation in the real composer', () => {
 
   it('discards a cancelled POST and ignores late results after a new recording', async () => {
     const pending = deferred<Response>(); post.mockReturnValueOnce(pending.promise);
-    render(<Harness/>); await record(); click('Stop recording'); click('Cancel'); await record();
+    render(<Harness/>); await record(); click('Stop recording'); await waitFor(() => expect(post).toHaveBeenCalledOnce()); click('Cancel'); await record();
     await act(async () => pending.resolve(reply()));
     await waitFor(() => expect(screen.getByRole('timer')).toBeVisible());
     expect(box()).toHaveValue('seven red pens');
@@ -322,18 +330,132 @@ describe('connected host dictation in the real composer', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
-  it('interrupts at the sample bound without uploading and expires the retry', async () => {
+  it('runs past a minute, keeps the clip after interruption and only sends on explicit transcription', async () => {
     render(<Harness/>); await record();
-    vi.useFakeTimers();
-    try {
-      act(() => port.onmessage!({ data: new ArrayBuffer(60 * 32000 - 640) }));
-      expect(stop).toHaveBeenCalledOnce();
-      expect(screen.getByText('Transcribe')).toBeVisible();
-      act(() => vi.advanceTimersByTime(120_001));
-      expect(screen.getByRole('alert')).toHaveTextContent('expired');
-      expect(screen.queryByText('Transcribe')).toBeNull();
-      expect(post).not.toHaveBeenCalled();
-    } finally { vi.useRealTimers(); }
+    for (let i = 0; i < 62; i++) {
+      await act(async () => port.onmessage!({ data: new ArrayBuffer(32_000) }));
+    }
+    expect(stop).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+    fireEvent(window, new Event('pagehide'));
+    await screen.findByText('Transcribe');
+    expect(stop).toHaveBeenCalledOnce();
+    expect(post).not.toHaveBeenCalled();
+    click('Transcribe');
+    await screen.findByText('Undo dictation');
+    expect(post.mock.calls.length).toBeGreaterThan(1);
+    expect(post.mock.calls.reduce((bytes, [options]) => bytes + (options.body as Blob).size, 0)).toBe(62 * 32000 + 640);
+  });
+
+  it('shows local interim text without editing, never sends audio to the connected host and re-decodes the tail', async () => {
+    hostModels = [];
+    let calls = 0;
+    const bridge = vi.fn(async (msg: { kind: string }) => {
+      if (msg.kind === 'available') return { models: [turbo], configurationID: 'local' };
+      return ++calls === 1 ? 'provisional words' : 'final words';
+    });
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'document');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>);
+    box().setSelectionRange(0, 14); await record();
+    for (let i = 0; i < 6; i++) await act(async () => port.onmessage!({ data: new Int16Array(16000).fill(250).buffer }));
+    await screen.findByText('Preview: provisional words');
+    expect(box()).toHaveValue('seven red pens');
+    click('Stop recording'); await screen.findByText('Undo dictation');
+    expect(box()).toHaveValue('final words');
+    expect(post).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled();
+  });
+
+  it('recovers a stopped take only in its original scope and requires explicit insertion', async () => {
+    const view = render(<Harness/>); await record();
+    fireEvent(window, new Event('pagehide'));
+    await screen.findByText('Keep'); click('Keep');
+    await act(async () => {});
+    view.rerender(<Harness scope="other"/>);
+    click('Dictate message'); expect(screen.queryByText('Transcribe saved audio')).toBeNull(); click('Cancel');
+    view.rerender(<Harness/>); click('Dictate message');
+    await screen.findByText('Transcribe saved audio');
+    expect(post).not.toHaveBeenCalled();
+    click('Transcribe saved audio'); await screen.findByText('Insert here');
+    expect(box()).toHaveValue('seven red pens'); box().setSelectionRange(6, 14); click('Insert here');
+    expect(box()).toHaveValue('seven blue pencils'); expect(send).not.toHaveBeenCalled();
+  });
+
+  it('retains a committed prefix and retries only the failed range after a network interruption', async () => {
+    post.mockResolvedValueOnce(Response.json({ text: 'first' })).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(Response.json({ text: 'second' })).mockResolvedValueOnce(Response.json({ text: 'third' }));
+    render(<Harness/>); box().setSelectionRange(0, 14); await record();
+    for (let i = 0; i < 61; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
+    click('Stop recording'); await screen.findByText('Retry'); expect(box()).toHaveValue('seven red pens');
+    expect(post).toHaveBeenCalledTimes(2); click('Retry'); await screen.findByText('Undo dictation');
+    expect(box()).toHaveValue('first second third');
+    expect(post.mock.calls[1]![0].body).toBe(post.mock.calls[2]![0].body);
+    expect(post).toHaveBeenCalledTimes(4);
+  });
+
+  it('resumes a paused capture with no upload until Stop, retaining both partial blocks', async () => {
+    render(<Harness/>); await record();
+    click('Pause'); await screen.findByText('Resume'); expect(post).not.toHaveBeenCalled();
+    click('Resume'); await screen.findByRole('timer');
+    act(() => port.onmessage!({ data: new ArrayBuffer(428) }));
+    click('Stop recording'); await screen.findByText('Undo dictation');
+    expect((post.mock.calls[0]![0].body as Blob).size).toBe(640 + 428);
+    expect(stop).toHaveBeenCalledTimes(2);
+  });
+
+  it('drains the last partial packet when the page hides during Stop', async () => {
+    port.postMessage.mockImplementationOnce(() => {});
+    render(<Harness/>); await record(); click('Stop recording');
+    expect(stop).toHaveBeenCalledOnce();
+    fireEvent(window, new Event('pagehide'));
+    act(() => { port.onmessage!({ data: new ArrayBuffer(62) }); port.onmessage!({ data: null }); });
+    await screen.findByText('Transcribe'); expect(post).not.toHaveBeenCalled();
+    click('Transcribe'); await screen.findByText('Undo dictation');
+    expect((post.mock.calls[0]![0].body as Blob).size).toBe(702);
+  });
+
+  it('requires review of an explicit gap instead of losing all later speech on a non-silent 422', async () => {
+    post.mockResolvedValueOnce(new Response(null, { status: 422 }));
+    render(<Harness/>); await record();
+    for (let i = 0; i < 26; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
+    click('Stop recording'); await screen.findByText('Mark gap and continue');
+    expect(post).toHaveBeenCalledOnce(); click('Mark gap and continue');
+    await screen.findByText('Insert here'); expect(post).toHaveBeenCalledTimes(2);
+    expect(box()).toHaveValue('seven red pens');
+    expect(screen.getByText(/Review audio 0–20s/)).toHaveTextContent('blue pencils');
+  });
+
+  it('reports a failed Cancel deletion and allows a new discard attempt without an upload', async () => {
+    render(<Harness/>); await record();
+    await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
+    failNextRemoval(); click('Cancel');
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be deleted');
+    click('Dictate message'); click('Discard saved audio');
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(post).not.toHaveBeenCalled();
+    expect(box()).toHaveValue('seven red pens');
+  });
+
+  it('resumes capture after aborting an in-flight local segment and reuses its bytes on Stop', async () => {
+    hostModels = [];
+    const pending = deferred<string>();
+    const submitted: string[] = [];
+    const bridge = async (msg: {kind: string; pcm: string}) => {
+      if (msg.kind === 'available') return { models: [turbo], configurationID: 'same' };
+      if (msg.kind === 'cancel') { pending.reject(new Error('cancelled')); return true; }
+      submitted.push(msg.pcm);
+      return submitted.length === 1 ? pending.promise : 'completed';
+    };
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>); await record();
+    for (let i = 0; i < 25; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
+    await waitFor(() => expect(submitted).toHaveLength(1));
+    click('Pause'); await screen.findByText('Resume'); click('Resume'); await screen.findByRole('timer');
+    act(() => port.onmessage!({ data: new ArrayBuffer(400) })); click('Stop recording');
+    await screen.findByText('Undo dictation');
+    expect(submitted[1]).toBe(submitted[0]); expect(submitted).toHaveLength(3);
+    expect(post).not.toHaveBeenCalled();
   });
 
   it('requires an explicit choice, uses only non-submit buttons, and leaves the caret alone on cancel', async () => {

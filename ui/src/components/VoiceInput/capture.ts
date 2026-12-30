@@ -8,10 +8,8 @@ export class Capture {
   private context = new AudioContext();
   private stream?: MediaStream;
   private node?: AudioWorkletNode;
-  private timer?: number;
   private closed = false;
-  private packets: ArrayBuffer[] = [];
-  private size = 0;
+  constructor(private readonly save: (packet: ArrayBuffer) => void) {}
   readonly peaks = new Uint8Array(44);
 
   async start(interrupted: () => void) {
@@ -23,7 +21,6 @@ export class Capture {
       navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
         if (this.closed) { stream.getTracks().forEach(t => t.stop()); return; }
         this.stream = stream;
-        this.timer = window.setTimeout(interrupted, 60_000);
         for (const track of stream.getAudioTracks()) {
           track.onended = track.onmute = interrupted;
           if (track.muted || track.readyState === 'ended') throw new Error('Mic unavailable');
@@ -37,35 +34,47 @@ export class Capture {
     node.onprocessorerror = interrupted;
     node.port.onmessage = ({ data }: MessageEvent<ArrayBuffer>) => {
       if (this.closed) return;
-      this.packets.push(data);
-      this.size += data.byteLength;
+      this.save(data);
       const samples = new Int16Array(data);
       let peak = 0;
       for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
       this.peaks.copyWithin(0, 1);
       this.peaks[this.peaks.length - 1] = Math.min(100, Math.sqrt(peak / 32768) * 140);
-      if (this.size >= 60 * 32000) interrupted();
+
     };
     source.connect(node).connect(context.destination);
     context.onstatechange = () => { if (!this.closed && context.state !== 'running') interrupted(); };
   }
 
-  release(): Blob {
+  release(): Promise<void> {
+    if (this.closed) return Promise.resolve();
     this.closed = true;
-    clearTimeout(this.timer);
     this.stream?.getTracks().forEach(track => {
       track.onended = track.onmute = null;
       track.stop();
     });
-    if (this.node) {
-      this.node.port.onmessage = null;
-      this.node.port.close();
-      this.node.disconnect();
-    }
     this.context.onstatechange = null;
-    void this.context.close().catch(() => {});
-    const clip = new Blob(this.packets, { type: 'application/octet-stream' });
-    this.packets = [];
-    return clip;
+    const node = this.node;
+    const dispose = () => {
+      if (node) {
+        node.port.onmessage = null;
+        node.port.close();
+        node.disconnect();
+      }
+      void this.context.close().catch(() => {});
+    };
+    if (!node) {
+      dispose();
+      return Promise.resolve();
+    }
+    return new Promise<void>(resolve => {
+      const complete = () => { clearTimeout(timeout); dispose(); resolve(); };
+      const timeout = setTimeout(complete, 250);
+      node.port.onmessage = ({ data }: MessageEvent<ArrayBuffer | null>) => {
+        if (data === null) complete();
+        else this.save(data);
+      };
+      node.port.postMessage('flush');
+    });
   }
 }

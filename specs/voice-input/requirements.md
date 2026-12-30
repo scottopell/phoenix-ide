@@ -4,11 +4,11 @@ I want to speak into an editable message without starting a voice conversation o
 
 ### REQ-VOICE-001: Choose where audio goes
 
-Phoenix SHALL offer a recording destination only when the client can capture audio and the destination explicitly supports the speech model. The choice SHALL name the model and processing location, independent of chat. The connected-host route SHALL require an authenticated owner, explicit host enablement, and an available local speech runtime and weights. Neither a chat plan, peer trust nor host proximity grants speech access. Phoenix SHALL NOT silently switch routes, download models or forward a clip to another destination. The selected model and processing location SHALL be bound together for capture and retry. If a remembered choice becomes unavailable, Phoenix SHALL name it as unavailable and require an explicit replacement. An unavailable route SHALL NOT enable recording. Browser speech is a separately consented live mode under REQ-VOICE-011, not a model in this catalog.
+Phoenix SHALL offer a recording destination only when the client can capture audio and the destination explicitly supports the speech model. The choice SHALL name the model and processing location, independent of chat. The connected-host route SHALL require an authenticated owner, explicit host enablement, and an available local speech runtime and weights. Neither a chat plan, peer trust nor host proximity grants speech access. Phoenix SHALL NOT silently switch routes, download models or forward a clip to another destination. The selected model and processing location SHALL be bound together for capture and retry. If a remembered choice becomes unavailable, Phoenix SHALL name it as unavailable and require an explicit replacement. An unavailable route SHALL NOT enable recording. Browser speech is a separately selected live mode under REQ-VOICE-011, not a model in this catalog.
 
 ### REQ-VOICE-002: Capture feedback
 
-For a Phoenix-buffered clip, after explicit selection and microphone permission Phoenix SHALL show elapsed time, an input-driven waveform and accessible Stop and Cancel controls. Capture SHALL remain in foreground, bounded to 60 seconds, in volatile client memory. No audio SHALL leave the device until explicit Stop or explicit transcription of a retained interrupted clip.
+For a Phoenix-buffered clip, after explicit selection and microphone permission Phoenix SHALL show elapsed time, an input-driven waveform and accessible Stop and Cancel controls. Capture SHALL remain in the foreground without a fixed session length. The model and location SHALL remain visible without extra transmission dialogs. Only This Mac may produce incremental previews before Stop. The connected host SHALL receive no buffered audio before explicit Stop or an explicit request to transcribe a saved take. Native microphone permission is required regardless of destination.
 
 ### REQ-VOICE-003: Review
 
@@ -16,11 +16,11 @@ A successful result SHALL be a single editable change, never an automatic messag
 
 ### REQ-VOICE-004: Stop and cancel
 
-Stop SHALL release capture immediately and request final text from the selected destination. Cancel and Escape SHALL abandon the recording, release capture, cancel outstanding work where possible and ignore late results, without changing the draft or stopping an agent. A late permission grant SHALL NOT start abandoned capture. Clicking outside SHALL NOT submit audio.
+Stop SHALL release capture immediately, drain pending samples and request final text from the selected destination. Pause SHALL stop capture without sending; Resume SHALL require explicit action and retain the saved audio. Cancel and Escape SHALL abandon the recording, release capture, cancel outstanding work where possible and ignore late results, without changing the draft or stopping an agent. A late permission grant SHALL NOT start abandoned capture. Clicking outside SHALL NOT submit audio.
 
 ### REQ-VOICE-005: Failure and privacy
 
-Phoenix SHALL explain permission, interruption, unavailable destination, empty speech and request failures without logging speech or transcription. On retryable failure it SHALL offer explicit retry of the same clip on the same route or discard. It SHALL NOT queue recordings for background delivery. Audio SHALL be discarded on success, cancellation, composer retirement or retry expiry. Unavailable dictation SHALL NOT disable ordinary input.
+Phoenix SHALL explain permission, interruption, unavailable destination, empty speech and request failures without logging speech or transcription. On retryable failure it SHALL offer explicit retry of the same clip on the same route or discard. It SHALL NOT queue recordings for background delivery. The capture device SHALL keep interrupted audio available for explicit recovery, local export or discard rather than expiring it on a timer. Successful insertion and intentional discard SHALL remove local recording data. Storage or quota failure SHALL stop capture and identify incomplete audio. Recovery SHALL NOT run automatically or silently switch models, servers or locations. Unavailable dictation SHALL NOT disable ordinary input.
 
 ### REQ-VOICE-006: Edit at the selection
 
@@ -28,7 +28,7 @@ Insert at the captured caret or replace the selected text, preserving surroundin
 
 ### REQ-VOICE-007: Mobile and interruptions
 
-Controls SHALL be touch and keyboard accessible without requiring the software keyboard. Rotation alone SHALL NOT restart recording. Backgrounding, loss of microphone, suspension or duration limit SHALL release capture and offer explicit transcription of usable buffered speech or discard; never resume automatically.
+Controls SHALL be touch and keyboard accessible without requiring the software keyboard. Rotation alone SHALL NOT restart recording. Backgrounding, loss of microphone, suspension or storage exhaustion SHALL release capture and offer explicit transcription of usable buffered speech or discard; never resume automatically.
 
 ### REQ-VOICE-008: Composer ownership
 
@@ -36,7 +36,7 @@ Only the originating composer lifetime and current recording attempt may accept 
 
 ### REQ-VOICE-009: Connected host contract
 
-On the owner API, `GET /api/dictation` SHALL return `{ "models": [...] }` containing only explicitly enabled, locally loadable speech model IDs. The connected host and This Mac advertise their own subsets of `whisper-large-v3-turbo` and `whisper-large-v3`. Unknown entries SHALL NOT become choices. `POST /api/dictation?model=<id>` SHALL require the exact enabled ID and SHALL NOT infer a default. It accepts only mono, 16 kHz signed little-endian PCM16 (`application/octet-stream`, 1–960000 whole samples) and returns `{ "text": string }` on success. Responses SHALL NOT be cached. The host SHALL bound concurrent work and processing time, validate the destination again and fail closed. Audio and output SHALL NOT enter durable storage, chat requests, traces or error bodies.
+On the owner API, `GET /api/dictation` SHALL return `{ "models": [...] }` containing only explicitly enabled, locally loadable speech model IDs. The connected host and This Mac advertise their own subsets of `whisper-large-v3-turbo` and `whisper-large-v3`. Unknown entries SHALL NOT become choices. `POST /api/dictation?model=<id>` SHALL require the exact enabled ID and SHALL NOT infer a default. It accepts only mono, 16 kHz signed little-endian PCM16 (`application/octet-stream`, 1–960000 whole samples) and returns `{ "text": string }` on success. Responses SHALL NOT be cached. The host SHALL bound concurrent work and processing time, validate the destination again and fail closed. The host SHALL NOT retain audio or transcription results, include them in chat requests, traces or error bodies. The request bound SHALL NOT impose a session limit.
 
 ### REQ-VOICE-010: This Mac
 
@@ -44,8 +44,12 @@ When the macOS app is attached to a remote deployment it MAY offer an explicitly
 
 ### REQ-VOICE-011: Explicit legacy browser speech
 
-Where browser recognition is supported the web client MAY offer it separately from Phoenix recording. Before every start it SHALL require a separate confirmation explaining that the browser may send audio to its speech service immediately, before Stop, and cancellation cannot recall it. It SHALL NOT be preselected, invoked as fallback, receive a buffered clip or make a Phoenix audio request. This live service owns microphone capture and has no Phoenix waveform, retained clip or retry. Stop SHALL apply only final text to the original editable draft under REQ-VOICE-003/006/008. Cancellation, backgrounding, timeout or replacement SHALL abort recognition and prevent late results from editing the draft.
+Where browser recognition is supported the web client MAY offer it separately from Phoenix recording. Starting recognition SHALL require an explicit action labeled with the browser service and its live behavior. It SHALL NOT add a confirmation dialog. It SHALL NOT be preselected, invoked as fallback, receive a buffered clip or make a Phoenix audio request. This live service owns microphone capture and has no Phoenix waveform, retained clip or retry. Stop SHALL apply only final text to the original editable draft under REQ-VOICE-003/006/008. Cancellation, backgrounding, timeout or replacement SHALL abort recognition and prevent late results from editing the draft.
 
 ### REQ-VOICE-012: Native Mac model settings
 
 The Mac app SHALL let the user enable, verify and disable local models independently of server settings. Discovering an interpreter or snapshot location SHALL NOT authorize execution. Only user-selected local models that load successfully may replace a working configuration. Saving SHALL retire microphone and retry attempts for the prior local configuration without interrupting connected-host recordings, persist across connections, revoke work from the superseded configuration and refresh the authenticated primary document without reconnecting the server. Turning off all local models SHALL override launch-time choices. Local paths SHALL remain native to the app. No setup action SHALL require microphone access, a model download or a change to the connected host.
+
+### REQ-VOICE-013: Recoverable takes and provisional text
+
+A buffered take SHALL use bounded capture memory and bounded, serial model input. Store ordered samples and completed ranges privately on the capture device, never in the server workspace or message queue. A reload SHALL recover only the committed prefix, scoped to the originating conversation or new-composer context. Multiple views SHALL NOT process the same take concurrently. Transcription SHALL prefer pauses, preserve sample order, mark uncertain seams for review and never skip a non-silent unrecognized range without an explicit user decision. A retry SHALL resume after the completed prefix without replaying it into the result. An in-flight preview SHALL be replaceable and SHALL NOT become part of the final draft. A recovered, incomplete or conflicted take SHALL require explicit insertion. The user SHALL be able to keep a failed take without blocking ordinary input.

@@ -1,4 +1,5 @@
 .dictation-bar {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -90,3 +91,28 @@
 }
 
 .dictation-bar button:disabled { opacity: 0.55; }
+
+
+.dictation-route, .dictation-preview {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  padding-inline: 6px;
+  color: var(--text-secondary);
+}
+
+.dictation-route { order: -1; }
+
+.dictation-preview {
+  display: block;
+  order: 1;
+  max-height: 4.5em;
+  overflow: auto;
+}
+
+.dictation-recovery {
+  flex-basis: 100%;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-color);
+}

@@ -17,7 +17,6 @@ export function browserRecognizer(): Recognition | undefined {
 }
 
 export class LegacySpeech {
-  private timer?: number;
   private text = '';
   private stopped = false;
   constructor(private speech: Recognizer) {}
@@ -36,12 +35,10 @@ export class LegacySpeech {
       if (this.stopped && this.text.trim()) complete(this.text.trim());
       else fail(this.stopped ? 'No speech detected.' : 'Browser speech ended before Stop. Record again.');
     };
-    this.timer = window.setTimeout(() => fail('Browser speech timed out.'), 60_000);
     speech.start();
   }
 
   private detach() {
-    clearTimeout(this.timer);
     this.speech.onresult = this.speech.onerror = this.speech.onend = null;
   }
   stop() {
