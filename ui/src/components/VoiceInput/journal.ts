@@ -63,9 +63,10 @@ export async function openJournal(take: Take, resume: boolean): Promise<Journal>
   let unlock!: () => void;
   const untilClosed = new Promise<void>(resolve => { unlock = resolve; });
   const range = IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER]);
+  let released: Promise<void> | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
-      navigator.locks.request(`phoenix-dictation:${id}`, { ifAvailable: true }, lock => {
+      released = navigator.locks.request<void>(`phoenix-dictation:${id}`, { ifAvailable: true }, lock => {
         if (!lock) return reject(new Error('Recording open in another window'));
         resolve();
         return untilClosed;
@@ -117,7 +118,7 @@ export async function openJournal(take: Take, resume: boolean): Promise<Journal>
           tx.objectStore('results').delete(range);
           return tx.objectStore('takes').delete(id);
         });
-      } finally { db.close(); unlock(); }
+      } finally { db.close(); unlock(); await released; }
     },
   };
 }

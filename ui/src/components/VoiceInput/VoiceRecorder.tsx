@@ -199,7 +199,11 @@ export function useDictation(editor: Editor) {
   function accept(text: string, target: Target, selection: Selection) {
     insert(selection, text);
     setSaved(records => records.filter(item => item.id !== target.recording.take.id));
-    void target.recording.close(true).catch(() => removalFailed(target.recording.take));
+    const take = target.recording.take;
+    void target.recording.close(true).then(() => {
+      setFailedRemoval(old => old?.id === take.id ? null : old);
+      setRefresh(n => n + 1);
+    }).catch(() => removalFailed(take));
   }
 
   async function transcribe(target: Target, markGap = false) {

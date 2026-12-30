@@ -436,6 +436,22 @@ describe('connected host dictation in the real composer', () => {
     expect(box()).toHaveValue('seven red pens');
   });
 
+  it('clears the failed delete warning after inserting the recovered recording', async () => {
+    render(<Harness/>); await record();
+    await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
+    failNextRemoval(); click('Cancel');
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be deleted');
+    click('Dictate message'); click('Transcribe saved audio');
+    await screen.findByText('Insert here'); click('Insert here');
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(box().value).toContain('blue pencils');
+    click('Dictate message');
+    await act(async () => {});
+    expect(screen.queryByText('Discard saved audio')).toBeNull();
+    expect(screen.queryByText('Transcribe saved audio')).toBeNull();
+    expect(post).toHaveBeenCalledOnce();
+  });
+
   it('resumes capture after aborting an in-flight local segment and reuses its bytes on Stop', async () => {
     hostModels = [];
     const pending = deferred<string>();

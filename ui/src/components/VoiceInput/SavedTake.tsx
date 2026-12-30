@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { openJournal, type Take, wavPart } from './journal';
 import { routeLabel } from './destination';
 
@@ -12,11 +12,13 @@ export function SavedTake({ take, available, recover }: {
   const [wav, setWav] = useState<string>();
   const [error, setError] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const pending = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
     if (!exporting) return;
     let active = true;
     let url: string | undefined;
-    void (async () => {
+    pending.current = pending.current.then(async () => {
+      if (!active) return;
       const db = await openJournal(take, true);
       try {
         const count = await db.lastSample();
@@ -27,7 +29,7 @@ export function SavedTake({ take, available, recover }: {
         url = URL.createObjectURL(blob);
         setWav(url);
       } finally { await db.close(false); }
-    })().catch(() => { if (active) setError(true); });
+    }).catch(() => { if (active) setError(true); });
     return () => { active = false; if (url) URL.revokeObjectURL(url); };
   }, [take, part, exporting]);
   function select(index: number) { setPart(index); setWav(undefined); setError(false); }
