@@ -1088,6 +1088,8 @@ rule ReadReadyReauthorizationResult {
         -- The initiating Settings page refreshes when focused or visible again.
         -- It reads by the exact attempt when fresh status no longer confirms
         -- it. Ordinary polling does not replace a lookup already in flight.
+        -- Returning or explicitly refreshing during a lookup requests one
+        -- follow-up; do not show the earlier response as the refreshed result.
         -- Settings never treats slot health as evidence of a save and distinguishes
         -- verified save, connection readiness, and separate tool approvals.
         -- Seeing a newer pending attempt retires the earlier result in this

@@ -55,6 +55,7 @@ try {
         let statusReads = 0;
         let resultReads = 0;
         let holdResult;
+        let notifyHeldResult;
         let reloads = 0;
         let denied = true;
         let replacementOutcome = null;
@@ -86,7 +87,10 @@ try {
           if (pathname === `${replacementPath}/result` && method === 'GET' && replacementOutcome !== null) {
             resultReads++;
             const result = url.searchParams.get('attempt_id') === attemptId ? replacementOutcome : 'unverified';
-            if (holdResult) await holdResult;
+            if (holdResult) {
+              notifyHeldResult();
+              await holdResult;
+            }
             return route.fulfill({ headers: { 'cache-control': 'no-store' }, json: { status: result } });
           }
           if (pathname === '/api/mcp/reload' && method === 'POST') {
@@ -186,6 +190,7 @@ try {
           for (const [name, outcome, next] of [
             ['saved', 'saved', replaceable],
             ['mismatched', 'saved', pendingReplacement(otherAttemptId)],
+            ['rechecked', 'saved', replaceable],
             ['unverified', 'unverified', replaceable],
           ]) {
             replacementOutcome = 'unverified';
@@ -227,12 +232,26 @@ try {
                     && request.method() === 'GET' && url.searchParams.get('attempt_id') === attemptId;
                 };
                 const response = page.waitForResponse(response => isExactResult(response.request()));
-                if (name === 'saved') {
+                let rechecked;
+                if (name === 'saved' || name === 'rechecked') {
                   const before = resultReads;
                   const { promise, resolve } = Promise.withResolvers();
+                  const entered = Promise.withResolvers();
+                  notifyHeldResult = entered.resolve;
                   holdResult = promise;
                   try {
                     await Promise.all([page.waitForRequest(isExactResult), returnToPhoenix()]);
+                    await entered.promise;
+                    if (name === 'rechecked') {
+                      replacementOutcome = 'superseded';
+                      const freshStatus = page.waitForResponse(response => response.url() === `${base}/api/mcp/status`);
+                      // A second return must use fresh status, without restarting the held GET.
+                      await page.clock.fastForward(1);
+                      await returnToPhoenix();
+                      await (await freshStatus).finished();
+                      rechecked = page.waitForResponse(async response => isExactResult(response.request())
+                        && (await response.json()).status === 'superseded');
+                    }
                     for (let tick = 0; tick < 2; tick++) {
                       const polled = page.waitForResponse(response => response.url() === `${base}/api/mcp/status`);
                       await page.clock.fastForward(3000);
@@ -248,6 +267,10 @@ try {
                   await returnToPhoenix();
                 }
                 assert.deepEqual(await (await response).json(), { status: outcome });
+                if (rechecked) {
+                  assert.deepEqual(await (await rechecked).json(), { status: 'superseded' });
+                  await superseded.waitFor();
+                }
               }
               await reopen.waitFor({ state: 'hidden' });
               if (name === 'saved') {

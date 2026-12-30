@@ -77,14 +77,14 @@ const REAUTHORIZATION_WINDOW_MS = 25 * 60 * 1000;
 
 type ResultCheck =
   | { kind: 'waiting'; since: number; retrying?: true }
-  | { kind: 'checking'; retrying?: true }
+  | { kind: 'checking'; request: symbol; retrying?: true; recheckSince?: number }
   | { kind: 'settled'; result: Exclude<McpReauthorizationResult, 'unverified'> };
 
 function recheckResult(previous: Reauthorization, since: number): Reauthorization {
-  return previous.kind === 'result' && previous.check.kind !== 'checking'
-    && !(previous.check.kind === 'settled' && previous.check.result === 'superseded')
-    ? { ...previous, check: { kind: 'waiting', since } }
-    : previous;
+  if (previous.kind !== 'result' || (previous.check.kind === 'settled' && previous.check.result === 'superseded')) return previous;
+  return previous.check.kind === 'checking'
+    ? { ...previous, check: { ...previous.check, recheckSince: since } }
+    : { ...previous, check: { kind: 'waiting', since } };
 }
 
 type Reauthorization =
@@ -99,13 +99,15 @@ type SignInStatus =
   | { kind: 'current'; serving: boolean; canStart: boolean; loginExpired: boolean; predecessor: string | undefined; addsGmailPermissions: boolean; attemptId: string | undefined; requestedAt: number }
   | { kind: 'checking' | 'stale'; needsCheck: boolean };
 
-function McpReauthorization({ name, status, refreshStatus, showError }: {
+function McpReauthorization({ name, status, refreshStatus, manualRefreshAt, showError }: {
   name: string;
   status: SignInStatus;
   refreshStatus: () => void;
+  manualRefreshAt: number | undefined;
   showError: McpStatusPanelProps['showError'];
 }) {
   const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
+  const [observedManualRefresh, setObservedManualRefresh] = useState(manualRefreshAt);
   const confirmationDetails = useId();
   const confirmation = useRef<HTMLDivElement>(null);
   const signInButton = useRef<HTMLButtonElement>(null);
@@ -138,6 +140,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   const linkAttempt = state.kind === 'link' ? state.attemptId : undefined;
   const tracking = state.kind === 'link' || state.kind === 'result';
   const checkingAttempt = state.kind === 'result' && state.check.kind === 'checking' ? state.attemptId : undefined;
+  const lookup = state.kind === 'result' && state.check.kind === 'checking' ? state.check.request : undefined;
   const result = state.kind !== 'result' ? undefined : state.check.kind === 'settled' ? state.check.result
     : state.check.retrying ? 'unverified' : undefined;
   const differentAttempt = state.kind === 'result' && current?.attemptId !== undefined
@@ -173,19 +176,28 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   }, [refreshStatus, tracking]);
 
   useEffect(() => {
-    if (checkingAttempt === undefined) return;
+    if (checkingAttempt === undefined || lookup === undefined) return;
     let active = true;
     const record = (result: McpReauthorizationResult) => {
       if (!active) return;
       const check: ResultCheck = result === 'unverified'
         ? { kind: 'waiting', since: performance.now(), retrying: true }
         : { kind: 'settled', result };
-      setState(previous => previous.kind === 'result' && previous.attemptId === checkingAttempt
-        && previous.check.kind === 'checking' ? { ...previous, check } : previous);
+      setState(previous => {
+        if (previous.kind !== 'result' || previous.attemptId !== checkingAttempt
+            || previous.check.kind !== 'checking' || previous.check.request !== lookup) return previous;
+        return { ...previous, check: previous.check.recheckSince === undefined
+          ? check : { kind: 'waiting', since: previous.check.recheckSince } };
+      });
     };
     void api.getMcpReauthorizationResult(name, checkingAttempt).then(record, () => record('unverified'));
     return () => { active = false; };
-  }, [checkingAttempt, name]);
+  }, [checkingAttempt, lookup, name]);
+
+  if (manualRefreshAt !== observedManualRefresh) {
+    setObservedManualRefresh(manualRefreshAt);
+    if (manualRefreshAt !== undefined) setState(recheckResult(state, manualRefreshAt));
+  }
 
   if (current) {
     const pending = current.attemptId !== undefined;
@@ -202,14 +214,14 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   if (state.kind === 'link' && status.kind === 'current' && status.attemptId !== state.attemptId
       && status.requestedAt >= state.receivedAt) {
     setState({ kind: 'result', attemptId: state.attemptId, receivedAt: state.receivedAt,
-      check: status.attemptId === undefined ? { kind: 'checking' } : { kind: 'settled', result: 'superseded' } });
+      check: status.attemptId === undefined ? { kind: 'checking', request: Symbol() } : { kind: 'settled', result: 'superseded' } });
   }
   if (state.kind === 'result') {
     if (differentAttempt && result !== 'superseded') {
       setState({ ...state, check: { kind: 'settled', result: 'superseded' } });
     } else if (state.check.kind === 'waiting' && current && current.attemptId === undefined
         && current.requestedAt > state.check.since) {
-      setState({ ...state, check: { kind: 'checking', ...(state.check.retrying && { retrying: true }) } });
+      setState({ ...state, check: { kind: 'checking', request: Symbol(), ...(state.check.retrying && { retrying: true }) } });
     }
   }
 
@@ -407,6 +419,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
 
 export function McpStatusPanel({ showToast, showError, readOnly = false, management = false }: McpStatusPanelProps) {
   const [status, setStatus] = useState<StatusSnapshot>({ kind: 'loading' });
+  const [manualRefreshAt, setManualRefreshAt] = useState<number>();
   const [expanded, setExpanded] = useState(false);
   const [expandedServers, setExpandedServers] = useState<Set<string>>(new Set());
   const [reloading, setReloading] = useState(false);
@@ -459,6 +472,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
   }, [fetchStatus]);
 
   const handleRefresh = () => {
+    setManualRefreshAt(performance.now());
     setStatus(revalidateStatus);
     void fetchStatus(true);
   };
@@ -659,7 +673,7 @@ export function McpStatusPanel({ showToast, showError, readOnly = false, managem
                 </span>
               </button>
               {management && !readOnly && (
-                <McpReauthorization name={server.name} refreshStatus={checkReauthorization} showError={showError}
+                <McpReauthorization name={server.name} refreshStatus={checkReauthorization} manualRefreshAt={manualRefreshAt} showError={showError}
                   status={!reloading && status.kind === 'current'
                     ? server.ready_reauthorization_status === 'unavailable'
                       ? { kind: 'stale', needsCheck: true }
