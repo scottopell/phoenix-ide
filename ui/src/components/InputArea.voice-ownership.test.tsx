@@ -1,4 +1,4 @@
-import { failNextRemoval, resetJournals } from './VoiceInput/testJournal';
+import { delayNextWrite, failNextRemoval, failNextWrite, resetJournals } from './VoiceInput/testJournal';
 import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -42,10 +42,15 @@ function Harness({ scope = 'a' }: { scope?: string }) {
 }
 function click(name: string) { fireEvent.click(screen.getByRole('button', { name })); }
 const box = () => screen.getByRole('textbox') as HTMLTextAreaElement;
+const escape = () => fireEvent.keyDown(window, { key: 'Escape' });
+async function discard() {
+  click('Discard');
+  await screen.findByRole('alertdialog');
+  click('Discard permanently');
+}
 async function choose() {
   fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
-  expect(screen.getByText(/Whisper large-v3 Turbo/)).toBeVisible();
-  click('Record');
+  expect(screen.queryByRole('combobox')).toBeNull();
 }
 async function record() {
   const priorUploads = post.mock.calls.length;
@@ -106,7 +111,7 @@ describe('connected host dictation in the real composer', () => {
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
     fireEvent.keyDown(box(), { key: 'Enter' });
     expect(send).not.toHaveBeenCalled();
-    click('Stop recording');
+    click('Stop & transcribe');
     expect(stop).toHaveBeenCalledTimes(1);
     expect(close).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
@@ -118,7 +123,7 @@ describe('connected host dictation in the real composer', () => {
     click('Undo dictation');
     expect(box()).toHaveValue('seven red pens');
     expect([box().selectionStart, box().selectionEnd]).toEqual([6, 14]);
-    await record(); click('Stop recording');
+    await record(); click('Stop & transcribe');
     await screen.findByRole('button', { name: 'Undo dictation' });
     fireEvent.change(box(), { target: { value: 'edited' } });
     expect(screen.queryByText('Undo dictation')).toBeNull();
@@ -126,7 +131,125 @@ describe('connected host dictation in the real composer', () => {
     expect(send).toHaveBeenCalledExactlyOnceWith('edited', [], [file]);
   });
 
-  it('cancels with Escape before another keyboard owner, without agent cancellation or upload', async () => {
+  it('keeps a late local-storage failure visible without replacing the open options', async () => {
+    render(<Harness/>); await record();
+    const pending = deferred<void>(); delayNextWrite(pending.promise);
+    escape(); click('Dictation options and saved audio');
+    await act(async () => pending.reject(new Error('full')));
+    expect(await screen.findByRole('alert')).toHaveTextContent('No audio was saved');
+    expect(picker()).toBeVisible();
+    click('Dismiss storage warning'); expect(screen.queryByRole('alert')).toBeNull();
+    expect(post).not.toHaveBeenCalled(); expect(box()).toHaveValue('seven red pens');
+  });
+
+  it.each(['end', 'error'])('offers finalized browser text for review after unexpected %s', async failure => {
+    class Speech {
+      onresult: ((event: { results: unknown[] }) => void) | null = null;
+      onend: (() => void) | null = null;
+      onerror: ((event: { error: string }) => void) | null = null;
+      start() {
+        this.onresult?.({ results: [{ isFinal: true, 0: { transcript: 'partial result' } }] });
+        if (failure === 'error') this.onerror?.({ error: 'network' });
+        else this.onend?.();
+      }
+      stop() {}
+      abort() {}
+    }
+    vi.stubGlobal('SpeechRecognition', Speech);
+    render(<Harness/>); click('Dictation options and saved audio'); click('Browser service · Live');
+    expect(screen.getByText(/partial result/)).toBeVisible(); expect(box()).toHaveValue('seven red pens');
+    click('Discard'); expect(screen.getByRole('alertdialog')).toBeVisible(); click('Keep text');
+    box().setSelectionRange(0, 14); click('Insert here'); expect(box()).toHaveValue('partial result');
+    expect(post).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled();
+  });
+
+  it('reports a failed final append on Escape instead of claiming the take was saved', async () => {
+    render(<Harness/>); await record(); failNextWrite(); escape();
+    expect(await screen.findByRole('alert')).toHaveTextContent('No audio was saved');
+    expect(stop).toHaveBeenCalledOnce(); expect(post).not.toHaveBeenCalled();
+    expect(box()).toHaveValue('seven red pens');
+  });
+
+  it('does not start the host while a second Mac choice is being refreshed', async () => {
+    const pending = deferred<unknown>();
+    const bridge = vi.fn().mockResolvedValueOnce({ models: [large], configurationID: 'earlier' }).mockReturnValue(pending.promise);
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>);
+    await screen.findByRole('button', { name: 'Dictate message' });
+    fireEvent(window, new Event('phoenix:mac-dictation-reset'));
+    fireEvent(window, new Event('phoenix:mac-dictation'));
+    click('Dictate message'); expect(mic).not.toHaveBeenCalled();
+    await act(async () => pending.resolve({ models: [large], configurationID: 'later' }));
+    expect(picker()).toHaveValue(''); expect(mic).not.toHaveBeenCalled();
+  });
+
+  it('stops the microphone before confirming, defaults to keeping audio, and never invokes Send', async () => {
+    render(<Harness/>); await record();
+    click('Discard');
+    expect(stop).toHaveBeenCalledOnce();
+    await screen.findByRole('alertdialog');
+    expect(screen.getByRole('button', { name: 'Keep recording' })).toHaveFocus();
+    expect(post).not.toHaveBeenCalled();
+    escape(); expect(screen.getByRole('button', { name: 'Resume' })).toBeEnabled();
+    click('Resume'); await screen.findByRole('timer');
+    expect(mic).toHaveBeenCalledTimes(2);
+    await discard();
+    expect(stop).toHaveBeenCalledTimes(2);
+    expect(box()).toHaveValue('seven red pens');
+    expect(post).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled();
+  });
+
+  it('does not ask to discard an empty recording or a pending permission request', async () => {
+    render(<Harness/>); await choose(); await screen.findByRole('timer');
+    click('Discard');
+    await screen.findByRole('button', { name: 'Dictate message' });
+    expect(screen.queryByRole('alertdialog')).toBeNull(); expect(post).not.toHaveBeenCalled();
+  });
+
+  it('keeps escaped audio behind the options button without intercepting the next mic tap', async () => {
+    render(<Harness/>); await record(); escape();
+    expect(stop).toHaveBeenCalledOnce();
+    await act(async () => {});
+    await record(); expect(mic).toHaveBeenCalledTimes(2);
+    await discard(); click('Dictation options and saved audio');
+    await screen.findByText('Transcribe saved audio'); click('Discard saved audio');
+    expect(screen.getByRole('alertdialog')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Keep recording' })).toHaveFocus();
+    escape(); expect(screen.getByText('Transcribe saved audio')).toBeVisible();
+    expect(post).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled();
+  });
+
+  it('starts the remembered option with a single tap even when another model is available', async () => {
+    hostModels = [large, turbo]; localStorage.setItem(preference, `host:${large}`);
+    render(<Harness/>); await record();
+    expect(screen.getByText(/Connected host .*Whisper large-v3$/)).toBeVisible();
+    click('Stop & transcribe'); await screen.findByText('Undo dictation');
+    await record(); click('Stop & transcribe'); await screen.findByText('Undo dictation');
+    expect(mic).toHaveBeenCalledTimes(2); expect(uploads).toEqual([`${endpoint}?model=${large}`, `${endpoint}?model=${large}`]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('replaces a blank field but not attachments and restores it on completed transcription', async () => {
+    store.dispatch('a', { type: 'set_draft', text: '' });
+    render(<Harness/>); const field = box(); await record();
+    expect(field).not.toBeVisible(); expect(screen.getByText('notes.txt')).toBeVisible();
+    click('Stop & transcribe'); await screen.findByText('Undo dictation');
+    expect(box()).toBeVisible(); expect(box()).toHaveValue('blue pencils');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('pauses before offering to discard a pending transcription and ignores its late reply', async () => {
+    const delayed = deferred<Response>(); post.mockReturnValueOnce(delayed.promise);
+    render(<Harness/>); await record(); click('Stop & transcribe'); await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    click('Discard'); expect(screen.getByRole('alertdialog')).toBeVisible();
+    expect(post.mock.calls[0]![0].signal?.aborted).toBe(true);
+    await act(async () => delayed.resolve(reply())); click('Keep recording');
+    expect(box()).toHaveValue('seven red pens'); expect(screen.getByText('Retry')).toBeVisible();
+    escape(); expect(send).not.toHaveBeenCalled();
+  });
+
+  it('keeps audio with Escape before another keyboard owner, without agent cancellation or upload', async () => {
     render(<Harness/>); await record();
     window.addEventListener('keydown', cancelAgent, true);
     try { fireEvent.keyDown(box(), { key: 'Escape' }); } finally { window.removeEventListener('keydown', cancelAgent, true); }
@@ -163,7 +286,7 @@ describe('connected host dictation in the real composer', () => {
 
   it('rejects even a late successful response on another thread', async () => {
     const delayed = deferred<Response>(); post.mockReturnValueOnce(delayed.promise);
-    const view = render(<Harness/>); await record(); click('Stop recording');
+    const view = render(<Harness/>); await record(); click('Stop & transcribe');
     await waitFor(() => expect(post).toHaveBeenCalledOnce());
     view.rerender(<Harness scope="b"/>);
     expect(post.mock.calls[0]![0].signal?.aborted).toBe(true);
@@ -174,25 +297,25 @@ describe('connected host dictation in the real composer', () => {
   it('does not overwrite edits, even A → B → A; explicit insertion uses the new caret', async () => {
     render(<Harness/>); await record();
     act(() => { for (const text of ['new', 'seven red pens']) store.dispatch('a', { type: 'set_draft', text }); });
-    click('Stop recording'); await screen.findByText('Insert here');
+    click('Stop & transcribe'); await screen.findByText('Insert here');
     expect(box()).toHaveValue('seven red pens'); box().setSelectionRange(0, 0); click('Insert here');
     expect(box()).toHaveValue('blue pencils seven red pens');
   });
 
   it('keeps a rejected voice submission separate from the next recording, including after cancel', async () => {
     const pending = deferred<void>(); send.mockReturnValueOnce(pending.promise);
-    render(<Harness/>); box().setSelectionRange(0, 14); await record(); click('Stop recording');
+    render(<Harness/>); box().setSelectionRange(0, 14); await record(); click('Stop & transcribe');
     await screen.findByText('Undo dictation'); click('Send message'); await record();
     await act(async () => pending.reject(rejection()));
-    expect(box()).toHaveValue(''); expect(store.getRejected('a')[0]?.text).toBe('blue pencils');
+    expect(document.querySelector('#message-input')).toHaveValue(''); expect(store.getRejected('a')[0]?.text).toBe('blue pencils');
     fireEvent.click(screen.getByText('Unsent message'));
     expect(screen.getByRole('button', { name: 'Restore unsent message' })).toBeDisabled();
-    click('Cancel'); expect(box()).toHaveValue('');
+    escape(); expect(box()).toHaveValue('');
   });
 
   it('does not restore a late rejection over a newer silent dictation lifetime', async () => {
     const pending = deferred<void>(); send.mockReturnValueOnce(pending.promise);
-    render(<Harness/>); click('Send message'); await choose(); click('Cancel');
+    render(<Harness/>); click('Send message'); await choose(); escape();
     await act(async () => pending.reject(rejection()));
     expect(box()).toHaveValue(''); expect(store.getRejected('a')).toHaveLength(1);
   });
@@ -214,7 +337,7 @@ describe('connected host dictation in the real composer', () => {
     fireEvent.change(picker(), { target: { value: `host:${large}` } });
     click('Record'); await screen.findByRole('timer');
     act(() => port.onmessage!({ data: new ArrayBuffer(640) }));
-    click('Stop recording'); await screen.findByText('Retry'); click('Retry'); await screen.findByText('Undo dictation');
+    click('Stop & transcribe'); await screen.findByText('Retry'); click('Retry'); await screen.findByText('Undo dictation');
     expect(uploads).toEqual([`${endpoint}?model=${large}`, `${endpoint}?model=${large}`]);
     mounted.unmount(); hostModels = [turbo];
     render(<Harness/>);
@@ -264,7 +387,7 @@ describe('connected host dictation in the real composer', () => {
 
   it('discards a cancelled POST and ignores late results after a new recording', async () => {
     const pending = deferred<Response>(); post.mockReturnValueOnce(pending.promise);
-    render(<Harness/>); await record(); click('Stop recording'); await waitFor(() => expect(post).toHaveBeenCalledOnce()); click('Cancel'); await record();
+    render(<Harness/>); await record(); click('Stop & transcribe'); await waitFor(() => expect(post).toHaveBeenCalledOnce()); escape(); await record();
     await act(async () => pending.resolve(reply()));
     await waitFor(() => expect(screen.getByRole('timer')).toBeVisible());
     expect(box()).toHaveValue('seven red pens');
@@ -280,13 +403,13 @@ describe('connected host dictation in the real composer', () => {
       return Response.json({ text: 'confirmed' });
     }));
     render(<Harness/>);
-    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictation options and saved audio' }));
     expect(calls).toHaveLength(0);
     click('Record'); await screen.findByRole('timer');
     for (let i = 0; i < 26; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
     expect(calls).toHaveLength(1);
     expect(calls[0]!.body).toBeUndefined();
-    click('Stop recording'); await screen.findByText('Undo dictation');
+    click('Stop & transcribe'); await screen.findByText('Undo dictation');
     const headers = calls.map(options => new Headers(options.headers));
     expect(headers.map(h => h.get('X-Phoenix-Dictation-Action'))).toEqual(['prepare', null, null, 'end']);
     const ids = headers.map(h => h.get('X-Phoenix-Dictation-Take'));
@@ -295,7 +418,7 @@ describe('connected host dictation in the real composer', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('prepares only the native worker and retires it on Cancel without ever posting', async () => {
+  it('prepares only the native worker and retires it on Escape without ever posting', async () => {
     hostModels = [];
     const messages: { kind: string; take?: string; pcm?: string }[] = [];
     const bridge = async (message: {kind: string; take?: string; pcm?: string}) => {
@@ -306,9 +429,9 @@ describe('connected host dictation in the real composer', () => {
     vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
     vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
     render(<Harness/>);
-    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
-    click('Record'); await screen.findByRole('timer'); click('Cancel');
-    expect(messages.map(m => m.kind)).toEqual(['available', 'prepare', 'end']);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictation options and saved audio' }));
+    click('Record'); await screen.findByRole('timer'); escape();
+    await waitFor(() => expect(messages.map(m => m.kind)).toEqual(['available', 'prepare', 'end']));
     expect(messages[1]!.take).toBeTruthy(); expect(messages[1]!.take).toBe(messages[2]!.take);
     expect(messages.every(m => !m.pcm)).toBe(true);
     expect(post).not.toHaveBeenCalled();
@@ -326,10 +449,10 @@ describe('connected host dictation in the real composer', () => {
     vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
     vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
     render(<Harness/>);
-    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictation options and saved audio' }));
     click('Record'); await screen.findByRole('timer');
     for (let i = 0; i < 6; i++) await act(async () => port.onmessage!({ data: new Int16Array(16000).fill(222).buffer }));
-    failNextRemoval(); click('Cancel');
+    failNextRemoval(); await discard();
     expect(await screen.findByRole('alert')).toHaveTextContent('could not be deleted');
     expect(messages).toContain('end'); expect(messages).not.toContain('transcribe');
     expect(post).not.toHaveBeenCalled();
@@ -345,12 +468,12 @@ describe('connected host dictation in the real composer', () => {
       return Response.json({ text: 'done' });
     }));
     render(<Harness/>);
-    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictation options and saved audio' }));
     click('Record'); await screen.findByRole('timer');
     act(() => port.onmessage!({ data: new ArrayBuffer(320) }));
     click('Pause'); await screen.findByText('Resume'); click('Resume'); await screen.findByRole('timer');
     await act(async () => delayedEnd.resolve(Response.json({})));
-    click('Stop recording'); await screen.findByText('Undo dictation');
+    click('Stop & transcribe'); await screen.findByText('Undo dictation');
     const ids = calls.map(c => c.get('X-Phoenix-Dictation-Take'));
     expect(calls.map(c => c.get('X-Phoenix-Dictation-Action'))).toEqual(['prepare', 'end', 'prepare', null, 'end']);
     expect(ids[0]).toBeTruthy(); expect(ids[2]).not.toBe(ids[0]);
@@ -369,14 +492,14 @@ describe('connected host dictation in the real composer', () => {
     vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
     vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
     render(<Harness/>);
-    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictation options and saved audio' }));
     vi.useFakeTimers();
     try {
       await act(async () => click('Record'));
       act(() => port.onmessage!({ data: new ArrayBuffer(320) }));
       await act(async () => vi.advanceTimersByTimeAsync(10_001));
     } finally { vi.useRealTimers(); }
-    click('Stop recording'); await screen.findByText('Undo dictation');
+    click('Stop & transcribe'); await screen.findByText('Undo dictation');
     expect(messages.map(m => m.kind)).toEqual(['available', 'prepare', 'end', 'transcribe', 'end']);
     expect(messages[2]!.take).toBe(messages[1]!.take);
     expect(messages[3]!.take).not.toBe(messages[1]!.take);
@@ -392,13 +515,13 @@ describe('connected host dictation in the real composer', () => {
       return options.body ? new Response(null, { status: 422 }) : Response.json({});
     }));
     render(<Harness/>);
-    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictation options and saved audio' }));
     click('Record'); await screen.findByRole('timer');
     act(() => port.onmessage!({ data: new Int16Array(320).fill(450).buffer }));
-    click('Stop recording'); await screen.findByText('Retry');
+    click('Stop & transcribe'); await screen.findByText('Retry');
     expect(calls.map(c => new Headers(c.headers).get('X-Phoenix-Dictation-Action'))).toEqual(['prepare', null, 'end']);
     expect(box()).toHaveValue('seven red pens');
-    click('Keep'); await act(async () => {}); click('Dictate message');
+    click('Keep'); await act(async () => {}); click('Dictation options and saved audio');
     expect(await screen.findByText('Transcribe saved audio')).toBeVisible();
   });
 
@@ -418,7 +541,7 @@ describe('connected host dictation in the real composer', () => {
     if (location === 'mac') await screen.findByText('Preview: provisional words');
     expect(box()).toHaveValue('seven red pens');
     expect(post).not.toHaveBeenCalled();
-    click('Stop recording'); await screen.findByText('Undo dictation');
+    click('Stop & transcribe'); await screen.findByText('Undo dictation');
     if (location === 'mac') {
       expect(passes).toBe(2);
       expect(box().value).toContain('blue pencils');
@@ -448,13 +571,13 @@ describe('connected host dictation in the real composer', () => {
     }
     post.mockImplementation(async options => Response.json({ text: answer((options.body as Blob).size) }));
     render(<Harness/>); box().setSelectionRange(0, 14);
-    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictation options and saved audio' }));
     await screen.findByRole('option', { name: /Cohere Transcribe/ });
     click('Record'); await screen.findByRole('timer');
     for (let i = 0; i < 44; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
     if (location === 'mac') await waitFor(() => expect(sizes.length).toBe(1));
     expect(post).not.toHaveBeenCalled();
-    click('Stop recording'); await screen.findByText('Retry');
+    click('Stop & transcribe'); await screen.findByText('Retry');
     expect(box()).toHaveValue('seven red pens');
     click('Retry'); await screen.findByText('Undo dictation');
     expect(sizes).toHaveLength(3);
@@ -475,7 +598,7 @@ describe('connected host dictation in the real composer', () => {
     box().setSelectionRange(0, 14);
     await record();
     expect(bridge).toHaveBeenCalledTimes(1);
-    click('Stop recording');
+    click('Stop & transcribe');
     await screen.findByText('Undo dictation');
     expect(bridge).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'transcribe', generation: 'test-document', model: turbo, configurationID: 'selected', pcm: expect.any(String) }));
     expect(post).not.toHaveBeenCalled();
@@ -507,7 +630,7 @@ describe('connected host dictation in the real composer', () => {
     fireEvent(window, new Event('phoenix:mac-dictation-reset'));
     expect(stop).not.toHaveBeenCalled();
     expect(screen.getByRole('timer')).toBeVisible();
-    click('Cancel');
+    escape();
   });
 
   it('does not switch a failed Mac attempt to an available server on retry', async () => {
@@ -522,7 +645,7 @@ describe('connected host dictation in the real composer', () => {
     fireEvent.change(picker(), { target: { value: `mac:${turbo}` } }); click('Record');
     await screen.findByRole('timer');
     act(() => port.onmessage!({ data: new Int16Array(320).fill(42).buffer }));
-    click('Stop recording'); await screen.findByText('Retry'); click('Retry'); await screen.findByText('Retry');
+    click('Stop & transcribe'); await screen.findByText('Retry'); click('Retry'); await screen.findByText('Retry');
     expect(bridge.mock.calls.filter(([msg]) => msg.kind === 'transcribe')).toHaveLength(2);
     expect(post).not.toHaveBeenCalled();
   });
@@ -558,7 +681,7 @@ describe('connected host dictation in the real composer', () => {
     for (let i = 0; i < 6; i++) await act(async () => port.onmessage!({ data: new Int16Array(16000).fill(250).buffer }));
     await screen.findByText('Preview: provisional words');
     expect(box()).toHaveValue('seven red pens');
-    click('Stop recording'); await screen.findByText('Undo dictation');
+    click('Stop & transcribe'); await screen.findByText('Undo dictation');
     expect(box()).toHaveValue('final words');
     expect(post).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled();
   });
@@ -569,8 +692,8 @@ describe('connected host dictation in the real composer', () => {
     await screen.findByText('Keep'); click('Keep');
     await act(async () => {});
     view.rerender(<Harness scope="other"/>);
-    click('Dictate message'); expect(screen.queryByText('Transcribe saved audio')).toBeNull(); click('Cancel');
-    view.rerender(<Harness/>); click('Dictate message');
+    click('Dictation options and saved audio'); expect(screen.queryByText('Transcribe saved audio')).toBeNull(); click('Close dictation options');
+    view.rerender(<Harness/>); click('Dictation options and saved audio');
     await screen.findByText('Transcribe saved audio');
     expect(post).not.toHaveBeenCalled();
     click('Transcribe saved audio'); await screen.findByText('Insert here');
@@ -583,7 +706,7 @@ describe('connected host dictation in the real composer', () => {
       .mockResolvedValueOnce(Response.json({ text: 'second' })).mockResolvedValueOnce(Response.json({ text: 'third' }));
     render(<Harness/>); box().setSelectionRange(0, 14); await record();
     for (let i = 0; i < 61; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
-    click('Stop recording'); await screen.findByText('Retry'); expect(box()).toHaveValue('seven red pens');
+    click('Stop & transcribe'); await screen.findByText('Retry'); expect(box()).toHaveValue('seven red pens');
     expect(post).toHaveBeenCalledTimes(2); click('Retry'); await screen.findByText('Undo dictation');
     expect(box()).toHaveValue('first second third');
     expect(post.mock.calls[1]![0].body).toBe(post.mock.calls[2]![0].body);
@@ -595,14 +718,14 @@ describe('connected host dictation in the real composer', () => {
     click('Pause'); await screen.findByText('Resume'); expect(post).not.toHaveBeenCalled();
     click('Resume'); await screen.findByRole('timer');
     act(() => port.onmessage!({ data: new ArrayBuffer(428) }));
-    click('Stop recording'); await screen.findByText('Undo dictation');
+    click('Stop & transcribe'); await screen.findByText('Undo dictation');
     expect((post.mock.calls[0]![0].body as Blob).size).toBe(640 + 428);
     expect(stop).toHaveBeenCalledTimes(2);
   });
 
   it('drains the last partial packet when the page hides during Stop', async () => {
     port.postMessage.mockImplementationOnce(() => {});
-    render(<Harness/>); await record(); click('Stop recording');
+    render(<Harness/>); await record(); click('Stop & transcribe');
     expect(stop).toHaveBeenCalledOnce();
     fireEvent(window, new Event('pagehide'));
     act(() => { port.onmessage!({ data: new ArrayBuffer(62) }); port.onmessage!({ data: null }); });
@@ -615,40 +738,41 @@ describe('connected host dictation in the real composer', () => {
     post.mockResolvedValueOnce(new Response(null, { status: 422 }));
     render(<Harness/>); await record();
     for (let i = 0; i < 26; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
-    click('Stop recording'); await screen.findByText('Mark gap and continue');
+    click('Stop & transcribe'); await screen.findByText('Mark gap and continue');
     expect(post).toHaveBeenCalledOnce(); click('Mark gap and continue');
     await screen.findByText('Insert here'); expect(post).toHaveBeenCalledTimes(2);
     expect(box()).toHaveValue('seven red pens');
     expect(screen.getByText(/Review audio 0–20s/)).toHaveTextContent('blue pencils');
   });
 
-  it('reports a failed Cancel deletion and allows a new discard attempt without an upload', async () => {
+  it('reports a failed confirmed deletion and allows a new discard attempt without an upload', async () => {
     render(<Harness/>); await record();
     await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
-    failNextRemoval(); click('Cancel');
+    failNextRemoval(); await discard();
     expect(await screen.findByRole('alert')).toHaveTextContent('could not be deleted');
-    click('Dictate message'); click('Discard saved audio');
+    click('Dictation options and saved audio'); click('Discard saved audio'); click('Discard permanently');
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect(post).not.toHaveBeenCalled();
     expect(box()).toHaveValue('seven red pens');
   });
 
-  it.each(['Cancel', 'Escape'])('clears only the recovered take after a second delete via %s', async action => {
+  it.each(['Discard', 'Escape'])('clears only the recovered take after a second delete via %s', async action => {
     render(<Harness/>); await record();
     await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
-    failNextRemoval(); click('Cancel');
+    failNextRemoval(); await discard();
     expect(await screen.findByRole('alert')).toHaveTextContent('could not be deleted');
     // Cancelling a different recording must not acknowledge the earlier failure.
-    click('Dictate message'); click('Record'); await screen.findByRole('timer');
-    await act(async () => click('Cancel'));
+    click('Dictate message'); await screen.findByRole('timer');
+    await act(async () => escape());
     expect(screen.getByRole('alert')).toHaveTextContent('could not be deleted');
-    click('Dictate message'); click('Transcribe saved audio');
+    click('Dictation options and saved audio'); click('Transcribe saved audio');
     await screen.findByText('Insert here');
-    if (action === 'Escape') fireEvent.keyDown(box(), { key: 'Escape' });
-    else click('Cancel');
+    click('Discard');
+    if (action === 'Escape') { escape(); expect(screen.getByText('Insert here')).toBeVisible(); click('Discard'); }
+    click('Discard permanently');
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect(box()).toHaveValue('seven red pens');
-    click('Dictate message'); await act(async () => {});
+    click('Dictation options and saved audio'); await act(async () => {});
     expect(screen.queryByText('Discard saved audio')).toBeNull();
     expect(screen.queryByText('Transcribe saved audio')).toBeNull();
     expect(post).toHaveBeenCalledOnce(); expect(send).not.toHaveBeenCalled();
@@ -657,13 +781,13 @@ describe('connected host dictation in the real composer', () => {
   it('clears the failed delete warning after inserting the recovered recording', async () => {
     render(<Harness/>); await record();
     await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
-    failNextRemoval(); click('Cancel');
+    failNextRemoval(); await discard();
     expect(await screen.findByRole('alert')).toHaveTextContent('could not be deleted');
-    click('Dictate message'); click('Transcribe saved audio');
+    click('Dictation options and saved audio'); click('Transcribe saved audio');
     await screen.findByText('Insert here'); click('Insert here');
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect(box().value).toContain('blue pencils');
-    click('Dictate message');
+    click('Dictation options and saved audio');
     await act(async () => {});
     expect(screen.queryByText('Discard saved audio')).toBeNull();
     expect(screen.queryByText('Transcribe saved audio')).toBeNull();
@@ -686,7 +810,7 @@ describe('connected host dictation in the real composer', () => {
     for (let i = 0; i < 25; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
     await waitFor(() => expect(submitted).toHaveLength(1));
     click('Pause'); await screen.findByText('Resume'); click('Resume'); await screen.findByRole('timer');
-    act(() => port.onmessage!({ data: new ArrayBuffer(400) })); click('Stop recording');
+    act(() => port.onmessage!({ data: new ArrayBuffer(400) })); click('Stop & transcribe');
     await screen.findByText('Undo dictation');
     expect(submitted[1]).toBe(submitted[0]); expect(submitted).toHaveLength(3);
     expect(post).not.toHaveBeenCalled();
@@ -695,10 +819,10 @@ describe('connected host dictation in the real composer', () => {
   it('requires an explicit choice, uses only non-submit buttons, and leaves the caret alone on cancel', async () => {
     render(<Harness/>);
     box().focus(); box().setSelectionRange(2, 7);
-    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictation options and saved audio' }));
     expect(mic).not.toHaveBeenCalled();
-    for (const name of ['Record', 'Cancel']) expect(screen.getByRole('button', { name })).toHaveAttribute('type', 'button');
-    click('Cancel');
+    for (const name of ['Record', 'Close dictation options']) expect(screen.getByRole('button', { name })).toHaveAttribute('type', 'button');
+    click('Close dictation options');
     expect([box().selectionStart, box().selectionEnd]).toEqual([2, 7]);
     expect(box()).toHaveFocus();
     expect(send).not.toHaveBeenCalled();
@@ -707,7 +831,7 @@ describe('connected host dictation in the real composer', () => {
   it('restores rejected final text as an editable draft without restoring the mic', async () => {
     send.mockRejectedValueOnce(rejection());
     render(<Harness/>); box().setSelectionRange(0, 14);
-    await record(); click('Stop recording'); await screen.findByText('Undo dictation');
+    await record(); click('Stop & transcribe'); await screen.findByText('Undo dictation');
     click('Send message');
     await waitFor(() => expect(box()).toHaveValue('blue pencils'));
     expect(screen.queryByRole('timer')).toBeNull();

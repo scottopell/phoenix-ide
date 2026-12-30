@@ -49,5 +49,6 @@ export class LegacySpeech {
   cancel() {
     this.detach();
     this.speech.abort();
+    return this.text.trim();
   }
 }
