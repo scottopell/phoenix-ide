@@ -2580,6 +2580,18 @@ impl Database {
         now: DateTime<Utc>,
         lease_duration: chrono::Duration,
     ) -> DbResult<Option<ClaimedProductCreationJob>> {
+        self.claim_next_product_creation_with_managed(worker_id, token, now, lease_duration, true)
+            .await
+    }
+
+    pub async fn claim_next_product_creation_with_managed(
+        &self,
+        worker_id: &str,
+        token: &str,
+        now: DateTime<Utc>,
+        lease_duration: chrono::Duration,
+        managed_enabled: bool,
+    ) -> DbResult<Option<ClaimedProductCreationJob>> {
         let now_str = datetime_to_unix_micros(now);
         let lease_until = datetime_to_unix_micros(now + lease_duration);
         let job = crate::list_write::query(
@@ -2595,6 +2607,7 @@ impl Database {
                  SELECT request_id FROM product_creation_jobs
                  WHERE (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?5)
                    AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
+                   AND (?6 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id))
                    AND (status = 'accepted'
                     OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?4)
                     OR (status = 'claimed' AND claim_lease_until_unix_micros <= ?4))
@@ -2631,6 +2644,7 @@ impl Database {
         .bind(lease_until)
         .bind(now_str)
         .bind(self.private_worker_project_request())
+        .bind(managed_enabled)
         .fetch_optional(&self.pool)
         .await?
         .map(parse_product_creation_job_row)
@@ -3661,11 +3675,30 @@ impl Database {
         now: DateTime<Utc>,
         lease_duration: chrono::Duration,
     ) -> DbResult<Option<ClaimedProductCreationJob>> {
+        self.claim_next_product_creation_delivery_with_managed(
+            worker_id,
+            token,
+            now,
+            lease_duration,
+            true,
+        )
+        .await
+    }
+
+    pub async fn claim_next_product_creation_delivery_with_managed(
+        &self,
+        worker_id: &str,
+        token: &str,
+        now: DateTime<Utc>,
+        lease_duration: chrono::Duration,
+        managed_enabled: bool,
+    ) -> DbResult<Option<ClaimedProductCreationJob>> {
         self.claim_next_product_creation_delivery_inner(
             worker_id,
             token,
             now,
             lease_duration,
+            managed_enabled,
             || {},
         )
         .await
@@ -3678,6 +3711,7 @@ impl Database {
         token: &str,
         now: DateTime<Utc>,
         lease_duration: chrono::Duration,
+        managed_enabled: bool,
         after_begin: impl FnOnce() + Send,
     ) -> DbResult<Option<ClaimedProductCreationJob>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -3690,6 +3724,7 @@ impl Database {
              WHERE status = 'delivery_pending'
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
                AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?2)
+               AND (?4 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id AND (m.delivery_claim_state = 'reconcile' OR (m.delivery_claim_state = 'delivery' AND product_creation_jobs.delivery_attempt_count >= 4))))
                AND (delivery_retry_at_unix_micros IS NULL OR delivery_retry_at_unix_micros <= CASE WHEN EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) THEN ?3 ELSE ?1 END)
                AND (claim_lease_until_unix_micros IS NULL OR claim_lease_until_unix_micros <= CASE WHEN EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) THEN ?3 ELSE ?1 END)
              ORDER BY delivery_retry_at_unix_micros, updated_at_unix_micros, request_id
@@ -3698,6 +3733,7 @@ impl Database {
         .bind(now_micros)
         .bind(self.private_worker_project_request())
         .bind(managed_now_micros)
+        .bind(managed_enabled)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((request_id, delivery_attempt_count)) = candidate else {
@@ -3908,6 +3944,15 @@ impl Database {
     }
 
     pub async fn retry_failed_product_creation_delivery(&self, request_id: &str) -> DbResult<bool> {
+        self.retry_failed_product_creation_delivery_with_managed(request_id, true)
+            .await
+    }
+
+    pub async fn retry_failed_product_creation_delivery_with_managed(
+        &self,
+        request_id: &str,
+        managed_enabled: bool,
+    ) -> DbResult<bool> {
         let now = unix_micros_now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let updated = crate::list_write::query(
@@ -3917,6 +3962,7 @@ impl Database {
              WHERE request_id = ?2 AND status = 'delivery_failed'
                AND objective_origin <> 'federated_conversation'
                AND NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id AND m.delivery_claim_state = 'ambiguous')
+               AND (?3 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id))
                AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
                     OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id))
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id)
@@ -3929,6 +3975,7 @@ impl Database {
         )
         .bind(now)
         .bind(request_id)
+        .bind(managed_enabled)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 1 {
@@ -3942,10 +3989,20 @@ impl Database {
     }
 
     pub async fn product_creation_delivery_retryable(&self, request_id: &str) -> DbResult<bool> {
+        self.product_creation_delivery_retryable_with_managed(request_id, true)
+            .await
+    }
+
+    pub async fn product_creation_delivery_retryable_with_managed(
+        &self,
+        request_id: &str,
+        managed_enabled: bool,
+    ) -> DbResult<bool> {
         let retryable: bool = sqlx::query_scalar(
             "SELECT CASE WHEN j.status = 'delivery_failed'
                AND j.objective_origin <> 'federated_conversation'
                AND NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id AND m.delivery_claim_state = 'ambiguous')
+               AND (?2 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id))
                AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id)
                     OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id))
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = j.published_conversation_id)
@@ -3959,6 +4016,7 @@ impl Database {
              WHERE j.request_id = ?1",
         )
         .bind(request_id)
+        .bind(managed_enabled)
         .fetch_one(&self.pool)
         .await?;
         Ok(retryable)
@@ -3968,11 +4026,21 @@ impl Database {
         &self,
         cursor: Option<(i64, String)>,
     ) -> DbResult<Vec<ProductCreationRecoveryJobRecord>> {
+        self.list_product_creation_recovery_jobs_with_managed(cursor, true)
+            .await
+    }
+
+    pub async fn list_product_creation_recovery_jobs_with_managed(
+        &self,
+        cursor: Option<(i64, String)>,
+        managed_enabled: bool,
+    ) -> DbResult<Vec<ProductCreationRecoveryJobRecord>> {
         sqlx::query(
             "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, workspace, llm_language, status,
                     published_product_id, updated_at_unix_micros, last_error,
                     CASE WHEN j.status = 'delivery_failed' AND j.objective_origin <> 'federated_conversation'
                     AND NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id AND m.delivery_claim_state = 'ambiguous')
+               AND (?3 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id))
                     AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = j.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = j.request_id)) AND EXISTS (
                       SELECT 1 FROM product_conversations product
                       WHERE product.id = j.published_product_id
@@ -4008,6 +4076,7 @@ impl Database {
         )
         .bind(cursor.as_ref().map(|(updated_at, _)| *updated_at))
         .bind(cursor.as_ref().map(|(_, request_id)| request_id))
+        .bind(managed_enabled)
         .try_map(|row: SqliteRow| {
             let images_json: String = row.try_get("images_json")?;
             let images = decode_stored_creation_images(&row, &images_json)?;
@@ -5318,13 +5387,20 @@ impl Database {
     }
 
     pub async fn next_product_creation_deadline(&self) -> DbResult<Option<DateTime<Utc>>> {
+        self.next_product_creation_deadline_with_managed(true).await
+    }
+
+    pub async fn next_product_creation_deadline_with_managed(
+        &self,
+        managed_enabled: bool,
+    ) -> DbResult<Option<DateTime<Utc>>> {
         let deadline: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(deadline) FROM (
                  SELECT accepted_at_unix_micros AS deadline
-                 FROM product_creation_jobs WHERE status = 'accepted' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                 FROM product_creation_jobs WHERE status = 'accepted' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1) AND (?2 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id))
                  UNION ALL SELECT retry_at_unix_micros
-                 FROM product_creation_jobs WHERE status = 'retry_scheduled' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1)
-                 UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                 FROM product_creation_jobs WHERE status = 'retry_scheduled' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1) AND (?2 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id))
+                 UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed' AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1) AND (?2 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id))
                    AND NOT EXISTS (SELECT 1 FROM product_creation_project_effect_admissions a WHERE a.request_id = product_creation_jobs.request_id)
                  UNION ALL SELECT CASE
                      WHEN delivery_retry_at_unix_micros IS NULL THEN claim_lease_until_unix_micros
@@ -5334,6 +5410,7 @@ impl Database {
                  END FROM product_creation_jobs
                  WHERE status = 'delivery_pending'
                    AND (NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR request_id = ?1)
+                   AND (?2 OR NOT EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id) OR EXISTS (SELECT 1 FROM managed_project_members m WHERE m.request_id = product_creation_jobs.request_id AND (m.delivery_claim_state = 'reconcile' OR (m.delivery_claim_state = 'delivery' AND product_creation_jobs.delivery_attempt_count >= 4))))
                    AND EXISTS (
                        SELECT 1 FROM conversations c
                        WHERE c.id = product_creation_jobs.published_conversation_id
@@ -5353,6 +5430,7 @@ impl Database {
              )",
         )
         .bind(self.private_worker_project_request())
+        .bind(managed_enabled)
         .fetch_one(&self.pool)
         .await?;
         Ok(deadline.map(unix_micros_to_datetime).transpose()?)
@@ -11135,6 +11213,7 @@ mod product_creation_tests {
                     &format!("token-{expected}"),
                     now,
                     chrono::Duration::seconds(30),
+                    true,
                     || db.test_set_product_creation_now(after_begin),
                 )
                 .await
@@ -11309,6 +11388,23 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(db.next_product_creation_deadline().await.unwrap().is_some());
+        assert!(db
+            .next_product_creation_deadline_with_managed(false)
+            .await
+            .unwrap()
+            .is_none());
+        db.test_set_product_creation_now(after);
+        assert!(db
+            .claim_next_product_creation_delivery_with_managed(
+                "worker",
+                "disabled",
+                after,
+                chrono::Duration::minutes(1),
+                false
+            )
+            .await
+            .unwrap()
+            .is_none());
         let ordinary = staged_delivery(&db, "ordinary-control").await;
         let ordinary_after = ordinary.claim.lease_until + chrono::Duration::seconds(1);
         db.test_set_product_creation_now(after);
@@ -11337,6 +11433,25 @@ mod product_creation_tests {
         assert_eq!(claim.job.request_id, "ordinary-control");
         sqlx::query("UPDATE product_creation_jobs SET status = 'delivery_failed', delivery_retry_at_unix_micros = NULL, claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL WHERE request_id IN ('inert-project', 'unbound-project')")
             .execute(db.pool()).await.unwrap();
+        assert!(!db
+            .product_creation_delivery_retryable_with_managed("inert-project", false)
+            .await
+            .unwrap());
+        assert!(!db
+            .retry_failed_product_creation_delivery_with_managed("inert-project", false)
+            .await
+            .unwrap());
+        let disabled = db
+            .list_product_creation_recovery_jobs_with_managed(None, false)
+            .await
+            .unwrap();
+        assert!(
+            !disabled
+                .iter()
+                .find(|row| row.request_id == "inert-project")
+                .unwrap()
+                .delivery_retryable
+        );
         let recovery = db.list_product_creation_recovery_jobs(None).await.unwrap();
         assert!(
             recovery
@@ -11414,6 +11529,37 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(db.next_product_creation_deadline().await.unwrap().is_some());
+        assert!(db
+            .next_product_creation_deadline_with_managed(false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .claim_next_product_creation_with_managed(
+                "worker",
+                "disabled",
+                now,
+                chrono::Duration::seconds(30),
+                false
+            )
+            .await
+            .unwrap()
+            .is_none());
+        db.accept_product_creation("ordinary-before-managed", &intent("/ordinary", "inspect"))
+            .await
+            .unwrap();
+        let ordinary = db
+            .claim_next_product_creation_with_managed(
+                "worker",
+                "ordinary",
+                now,
+                chrono::Duration::seconds(30),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.job.request_id, "ordinary-before-managed");
         let managed = db
             .claim_next_product_creation("worker", "token", now, chrono::Duration::seconds(30))
             .await

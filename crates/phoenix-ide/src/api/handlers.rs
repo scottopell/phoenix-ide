@@ -2569,7 +2569,10 @@ async fn retry_product_conversation_delivery(
         .map_err(|()| AppError::Internal("local authority is closed".to_string()))?;
     let retried = state
         .db
-        .retry_failed_product_creation_delivery(&request_id)
+        .retry_failed_product_creation_delivery_with_managed(
+            &request_id,
+            crate::runtime::managed_projects_enabled(),
+        )
         .await
         .map_err(|error| AppError::Internal(error.to_string()))?;
     if !retried {
@@ -2613,7 +2616,10 @@ async fn get_product_conversation_creation(
     let delivery_retryable = if job.status == "delivery_failed" {
         state
             .db
-            .product_creation_delivery_retryable(&request_id)
+            .product_creation_delivery_retryable_with_managed(
+                &request_id,
+                crate::runtime::managed_projects_enabled(),
+            )
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?
     } else {

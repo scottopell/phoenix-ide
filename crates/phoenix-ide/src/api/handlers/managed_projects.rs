@@ -135,6 +135,11 @@ async fn create_member(
         .await
         .map_err(|error| AppError::Internal(error.to_string()))?
         .is_some();
+    if !existing && !state.db.managed_project_parent_available() {
+        return Err(AppError::Unavailable(
+            "managed Project placement is unavailable".into(),
+        ));
+    }
     let project = if existing {
         None
     } else {

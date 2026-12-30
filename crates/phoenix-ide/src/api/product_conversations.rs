@@ -646,7 +646,10 @@ pub async fn list_product_conversation_creations(
         .transpose()?;
     let mut jobs = state
         .db
-        .list_product_creation_recovery_jobs(cursor)
+        .list_product_creation_recovery_jobs_with_managed(
+            cursor,
+            crate::runtime::managed_projects_enabled(),
+        )
         .await
         .map_err(db_to_app)?;
     let has_more = jobs.len() > 50;

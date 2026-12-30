@@ -4500,7 +4500,10 @@ impl RuntimeManager {
                 }
                 let next_deadline = match (
                     manager.db().next_conversation_creation_deadline().await,
-                    manager.db().next_product_creation_deadline().await,
+                    manager
+                        .db()
+                        .next_product_creation_deadline_with_managed(managed_projects_enabled())
+                        .await,
                 ) {
                     (Ok(legacy), Ok(product)) => match (legacy, product) {
                         (Some(left), Some(right)) => Some(left.min(right)),
@@ -9755,6 +9758,9 @@ impl RuntimeManager {
         conversation_id: &str,
         request_id: &str,
     ) -> Result<SteeringWakeOutcome, String> {
+        if !managed_projects_enabled() {
+            return Ok(SteeringWakeOutcome::Conflict);
+        }
         let admitted: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id = ?1)",
         )
@@ -22801,4 +22807,8 @@ mod scope_liveness_tests {
              idle reaper preserves on Err, the cascade fails on Err"
         );
     }
+}
+
+pub(crate) fn managed_projects_enabled() -> bool {
+    std::env::var_os("PHOENIX_MANAGED_PROJECTS").is_some_and(|value| value == "1")
 }

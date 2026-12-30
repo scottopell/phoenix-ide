@@ -3576,11 +3576,12 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
     };
     while let Some(delivery) = manager
         .db()
-        .claim_next_product_creation_delivery(
+        .claim_next_product_creation_delivery_with_managed(
             &worker_id.0,
             &uuid::Uuid::new_v4().to_string(),
             phoenix_time::utc_now(),
             chrono::Duration::seconds(30),
+            super::managed_projects_enabled(),
         )
         .await
         .map_err(|error| error.to_string())?
@@ -3595,11 +3596,12 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
     loop {
         let Some(claimed) = manager
             .db()
-            .claim_next_product_creation(
+            .claim_next_product_creation_with_managed(
                 &worker_id.0,
                 &uuid::Uuid::new_v4().to_string(),
                 phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
+                super::managed_projects_enabled(),
             )
             .await
             .map_err(|error| error.to_string())?

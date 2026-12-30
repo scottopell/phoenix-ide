@@ -821,6 +821,22 @@ fn compose_workspace(
 }
 
 impl Database {
+    pub fn managed_project_parent_available(&self) -> bool {
+        self.external_composition_parent
+            .as_ref()
+            .is_some_and(|authority| {
+                open_directory_nofollow(&authority.path)
+                    .and_then(|fd| {
+                        require_private_fd(&fd)?;
+                        if fd_identity(&fd)? != authority.identity {
+                            return Err(DbError::Serialization("external parent changed".into()));
+                        }
+                        Ok(())
+                    })
+                    .is_ok()
+            })
+    }
+
     #[cfg(feature = "test-support")]
     pub fn with_qualification_composition_parent(
         mut self,
