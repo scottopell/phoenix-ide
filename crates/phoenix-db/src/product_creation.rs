@@ -10998,8 +10998,8 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
-    async fn migration_240_reserves_existing_pending_managed_attempts() {
-        let db = Database::open_in_memory_prefix_for_test(239).await.unwrap();
+    async fn migration_241_reserves_existing_pending_managed_attempts() {
+        let db = Database::open_in_memory_prefix_for_test(240).await.unwrap();
         for request in [
             "upgrade-pending-one",
             "upgrade-pending-four",

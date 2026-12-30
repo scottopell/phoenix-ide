@@ -67,6 +67,7 @@ pub(crate) async fn dispatch_standalone(
         Arc::new(SystemClock),
         fresh_process_incarnation(),
     )
+    .with_input_discovery(manager)
     .dispatch_conversation_once(conversation_id)
     .await
     .map_err(|error| error.to_string())
@@ -398,6 +399,16 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
         candidate: DiscoverableAcceptedTurn,
         now: Timestamp,
     ) -> Result<(), crate::runtime::DatabaseTerminalRecoveryError> {
+        #[cfg(unix)]
+        if let Some(manager) = &self.input_discovery {
+            if manager
+                .defer_managed_startup_dispatch(&candidate.conversation.0)
+                .await
+                .map_err(crate::runtime::DatabaseTerminalRecoveryError::Retryable)?
+            {
+                return Ok(());
+            }
+        }
         let lease_until = LeaseExpiry(now.0.saturating_add(LEASE_DURATION.as_secs()));
         let claim_input = ClaimAuthoritativeTurnInput {
             turn_id: candidate.turn_id,
@@ -1202,6 +1213,107 @@ mod tests {
             .unwrap();
         let repo = db.workflow_repository();
         (repo, Arc::new(RecordingDispatcher::default()))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_startup_barrier_defers_claim_but_not_ordinary_dispatch() {
+        use crate::platform::PlatformCapability;
+        use phoenix_llm::ModelRegistry;
+
+        let db = Database::open_in_memory().await.unwrap();
+        db.create_conversation("managed", "Managed", "/workspace", true, None, None)
+            .await
+            .unwrap();
+        db.create_conversation("ordinary", "Ordinary", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let repo = db.workflow_repository();
+        let managed_turn = accept_for_conversation(&repo, "managed-turn", "managed").await;
+        sqlx::raw_sql(r"
+            INSERT INTO named_projects (id, name, created_at_us) VALUES ('project', 'Project', 0);
+            INSERT INTO product_creation_jobs (request_id, product_conversation_id, cwd, objective, llm_language, status, published_product_id, published_conversation_id, accepted_at_unix_micros, updated_at_unix_micros, claim_generation)
+                SELECT 'request', product_conversation_id, 'project', '', 'phoenix-native', 'published', product_conversation_id, id, 0, 0, 1 FROM conversations WHERE id = 'managed';
+            INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES ('request', 'project', 'managed', 2);
+            INSERT INTO managed_project_members (request_id) VALUES ('request');
+            INSERT INTO product_creation_project_roots (request_id, ordinal, kind, location, resolved_path, checkout_identity, git_dir_identity, common_dir_identity, directory_identity) VALUES
+                ('request', 0, 'git_checkout', '/source', '/source', 'checkout', 'git', 'common', NULL),
+                ('request', 1, 'directory', '/shared', '/shared', NULL, NULL, NULL, 'shared');
+            INSERT INTO project_parent_first_preparations (request_id, destination, parent_identity, directory_identity, shared_link_attempted, shared_link_identity, generation, worker_id, claim_token)
+                VALUES ('request', '/workspace', 'parent', 'directory', 1, 'link', 1, 'worker', 'token');
+            INSERT INTO product_creation_resource_reservations (id, request_id, generation, repository_identity, resource_identity, status, created_at_unix_micros, updated_at_unix_micros)
+                VALUES ('reservation', 'request', 1, '/source', '/workspace/0-managed', 'present', 0, 0);
+            INSERT INTO product_creation_project_root_starts (request_id, ordinal, exact_checkout_oid, logical_base, reservation_id)
+                VALUES ('request', 0, '0123456789012345678901234567890123456789', 'main', 'reservation');
+            INSERT INTO product_creation_project_physical_evidence (reservation_id, checkout_identity, registration_identity, common_identity)
+                VALUES ('reservation', 'checkout', 'registration', 'common');
+            UPDATE work_scopes SET project_mapping_request_id = 'request' WHERE id = (SELECT work_scope_id FROM conversations WHERE id = 'managed');
+        ").execute(db.pool()).await.unwrap();
+        let bindings: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'request'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(bindings, 1);
+        accept_for_conversation(&repo, "ordinary-turn", "ordinary").await;
+        let managed_workflow = repo
+            .workflow_id_for_turn(managed_turn)
+            .await
+            .unwrap()
+            .unwrap();
+        let manager = Arc::new(RuntimeManager::new(
+            db,
+            Arc::new(ModelRegistry::new_empty()),
+            PlatformCapability::None {
+                details: "test".to_string(),
+            },
+            Arc::new(crate::tools::mcp::McpClientManager::new()),
+            None,
+        ));
+        manager.begin_managed_startup_settlement();
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let worker =
+            worker(repo.clone(), dispatcher.clone(), 10, 1).with_input_discovery(manager.clone());
+        worker.run_once().await.unwrap();
+        assert_eq!(
+            dispatcher
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ordinary"]
+        );
+        assert!(repo
+            .list_attempts(managed_workflow, EffectId(1))
+            .await
+            .unwrap()
+            .is_empty());
+        manager
+            .managed_startup_settled
+            .store(true, std::sync::atomic::Ordering::Release);
+        worker.run_once().await.unwrap();
+        assert_eq!(
+            dispatcher
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ordinary", "managed"]
+        );
+        assert_eq!(
+            repo.list_attempts(managed_workflow, EffectId(1))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        worker.run_once().await.unwrap();
+        assert_eq!(dispatcher.events.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

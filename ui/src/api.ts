@@ -562,7 +562,14 @@ export interface QuestionOption {
 
 /** An open question Ember posted without stopping its own work (REQ-AUQ-010). */
 /** Per-question notes and chosen preview, keyed by question text. */
-export type QuestionAnnotations = Record<string, { notes?: string; preview?: string }>;
+export interface QuestionAnnotation {
+  notes?: string;
+  preview?: string;
+  selected_options?: string[];
+  custom_answer?: string;
+}
+
+export type QuestionAnnotations = Record<string, QuestionAnnotation>;
 
 export interface CoordinatorQuestion {
   request_id: string;

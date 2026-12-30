@@ -32,7 +32,7 @@ from pathlib import Path
 IMAGE_TOKENS = 1500
 # Fixed guidance prepended to a continuation summary
 # (send_chat_service::generated_predecessor_context_projection), in bytes.
-CONTINUATION_PREAMBLE_BYTES = 1400
+CONTINUATION_PREAMBLE_BYTES = 780
 QUESTION_NO_LONGER_PENDING = "The question this event reported is no longer pending"
 
 INJECTED = {

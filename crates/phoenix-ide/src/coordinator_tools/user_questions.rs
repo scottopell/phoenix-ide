@@ -28,7 +28,7 @@ impl Tool for PostUserQuestion {
     }
 
     fn description(&self) -> String {
-        "Ask the user 1-4 structured questions without stopping your own work. The question appears on your page and notifies the user; this call returns at once with a request ID. Keep coordinating everything that does not depend on the answer, and do not act on what you asked until the reply arrives as a user message beginning \"Answer to your question (request ID …)\" or reports that the user dismissed it. Check list_user_questions first so you do not ask again what is already open. Withdraw a question you settled another way with withdraw_user_question. Provide 2-4 options per question; the user can also type a custom answer.".into()
+        "Ask the user 1-4 structured questions without stopping your own work. The question appears on your page and notifies the user; this call returns at once with a request ID. Keep coordinating everything that does not depend on the answer, and do not act on what you asked until the reply arrives as a user message beginning \"Answer to your question (request ID …)\" or reports that the user dismissed it. Check list_user_questions first so you do not ask again what is already open. Withdraw a question you settled another way with withdraw_user_question. Provide 2-4 options per question; the user can also type a custom answer. State the decision, cost tradeoff, and your recommendation plainly; do not bundle unrequested safeguards, cutoffs, or expiration timers into preset options or previews. If a safeguard has real cost, present the unconstrained option as a peer choice.".into()
     }
 
     fn input_schema(&self) -> Value {
@@ -396,5 +396,14 @@ mod tests {
         .unwrap();
         let after_answer = list.run(json!({}), ctx()).await;
         assert!(after_answer.is_success(), "{}", after_answer.output());
+    }
+
+    #[tokio::test]
+    async fn post_user_question_description_includes_anti_caveat_guidance() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let description = PostUserQuestion(db).description();
+        assert!(description.contains("cost tradeoff"));
+        assert!(description.contains("do not bundle unrequested safeguards"));
+        assert!(description.contains("present the unconstrained option as a peer choice"));
     }
 }

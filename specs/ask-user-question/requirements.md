@@ -83,9 +83,7 @@ selection.
 
 WHEN user submits their responses
 THE SYSTEM SHALL resume agent execution
-AND provide answers as a formatted tool result that maps each question text to
-the selected label, including any preview content of the selected option and
-any user-added notes
+AND provide answers as a formatted message that attributes agent-authored question text, preset option selections, and option previews separately from user-written custom answers and notes, making clear that selecting a preset confirms the chosen option rather than incidental caveats in agent-authored text
 
 WHEN user dismisses the structured question panel
 THE SYSTEM SHALL close the panel without recording an answer

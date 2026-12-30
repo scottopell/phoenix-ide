@@ -3410,6 +3410,17 @@ def cmd_qa_coordinator_drive_eval() -> None:
     )
 
 
+def cmd_qa_coordinator_anti_conservatism_eval() -> None:
+    """Run the isolated opt-in anti-conservatism Coordinator evaluation with the normal dev env."""
+    env = _resolved_phoenix_env()
+    env.setdefault("CARGO_BUILD_JOBS", "2")
+    subprocess.run(
+        ["cargo", "test", "-p", "phoenix-llm", "--test", "coordinator_anti_conservatism_eval",
+         "coordinator_anti_conservatism_eval", "--", "--ignored", "--exact", "--nocapture"],
+        cwd=ROOT, env=env, check=True,
+    )
+
+
 
 def cmd_qa_ember_watch_recovery() -> None:
     """Run isolated watch-list model recovery with the normal resolved LLM env."""
@@ -13062,6 +13073,7 @@ def main():
     qa_sub.add_parser("mobile-conversation-list", help="Capture mobile conversation list Ladle screenshots")
     qa_sub.add_parser("coordinator-scanner-quality", help="Prepare or qualify the actual bounded scanner host corpus")
     qa_sub.add_parser("coordinator-drive-eval", help="Run isolated opt-in Coordinator action evaluation")
+    qa_sub.add_parser("coordinator-anti-conservatism-eval", help="Run isolated opt-in Coordinator anti-conservatism evaluation")
     qa_sub.add_parser("ember-watch-recovery", help="Qualify isolated local-watch tool recovery")
     qa_sub.add_parser("ember-event-eval", help="Compare bounded completion-event context on synthetic data")
     qa_sub.add_parser("ember-foreground-memory", help="Qualify isolated admitted-runtime memory behavior")
@@ -13291,6 +13303,8 @@ def main():
             cmd_qa_coordinator_scanner_quality()
         elif args.qa_command == "coordinator-drive-eval":
             cmd_qa_coordinator_drive_eval()
+        elif args.qa_command == "coordinator-anti-conservatism-eval":
+            cmd_qa_coordinator_anti_conservatism_eval()
         elif args.qa_command == "ember-watch-recovery":
             cmd_qa_ember_watch_recovery()
         elif args.qa_command == "ember-event-eval":

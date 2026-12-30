@@ -231,28 +231,48 @@ export function QuestionPanel({
     for (const q of questions) {
       const notes = annotations[q.question]?.notes;
       let preview: string | undefined;
+      let selectedOptions: string[];
+      let customAnswer: string | undefined;
 
-      if (!q.multiSelect) {
+      if (q.multiSelect) {
+        const sel = multiSelections[q.question] ?? new Set();
+        selectedOptions = Array.from(sel).filter((l) => l !== OTHER_SENTINEL);
+        const trimmedOther = sel.has(OTHER_SENTINEL)
+          ? (otherTexts[q.question] ?? '').trim()
+          : '';
+        if (trimmedOther) {
+          customAnswer = trimmedOther;
+        }
+      } else {
         const selectedLabel = answers[q.question];
-        if (selectedLabel && selectedLabel !== OTHER_SENTINEL) {
+        if (selectedLabel === OTHER_SENTINEL) {
+          selectedOptions = [];
+          const trimmedOther = (otherTexts[q.question] ?? '').trim();
+          if (trimmedOther) {
+            customAnswer = trimmedOther;
+          }
+        } else if (selectedLabel) {
+          selectedOptions = [selectedLabel];
           const opt = q.options.find((o) => o.label === selectedLabel);
           if (opt?.preview) {
             preview = opt.preview;
           }
+        } else {
+          selectedOptions = [];
         }
       }
 
-      if (notes || preview) {
-        result[q.question] = {
-          ...(notes ? { notes } : {}),
-          ...(preview ? { preview } : {}),
-        };
-        hasAny = true;
-      }
+      result[q.question] = {
+        selected_options: selectedOptions,
+        ...(customAnswer ? { custom_answer: customAnswer } : {}),
+        ...(notes ? { notes } : {}),
+        ...(preview ? { preview } : {}),
+      };
+      hasAny = true;
     }
 
     return hasAny ? result : undefined;
-  }, [questions, answers, annotations]);
+  }, [questions, answers, multiSelections, otherTexts, annotations]);
 
   // --- Submit / Dismiss ---
   const handleSubmit = useCallback(async () => {

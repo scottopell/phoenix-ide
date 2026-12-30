@@ -245,53 +245,244 @@ pub struct QuestionOption {
 }
 
 /// Annotations attached to an answer
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnnotation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// Exact preset option labels clicked by the responder (`Some([])` when
+    /// only custom "Other" text was submitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_options: Option<Vec<String>>,
+    /// Responder-written custom "Other" text when submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_answer: Option<String>,
+}
+
+/// Who answered a structured question, so rendered answers attribute preset
+/// selections, written custom answers, and notes to the right responder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionResponder {
+    User,
+    Coordinator,
+}
+
+const PRESET_PROVENANCE_NOTE_USER: &str = "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.";
+const PRESET_PROVENANCE_NOTE_COORDINATOR: &str = "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only Coordinator-written answers and notes are the Coordinator's own words.";
+
+/// Split a multi-select answer string into matched preset option labels and any
+/// remaining custom text. Matches the UI/iOS encoding: chosen option labels
+/// joined by `", "`, optionally followed by `", <custom text>"`. At each step,
+/// takes the longest unused option label that fits whole so labels containing
+/// commas stay intact.
+fn split_multi_select_answer<'a>(
+    options: &'a [QuestionOption],
+    answer: &'a str,
+) -> (Vec<&'a str>, Option<&'a str>) {
+    let mut rest = answer;
+    let mut selected_presets: Vec<&'a str> = Vec::new();
+    while !rest.is_empty() {
+        let next = options
+            .iter()
+            .map(|option| option.label.as_str())
+            .filter(|label| {
+                !selected_presets.contains(label)
+                    && (rest == *label
+                        || rest
+                            .strip_prefix(label)
+                            .is_some_and(|tail| tail.starts_with(", ")))
+            })
+            .max_by_key(|label| label.len());
+        let Some(label) = next else {
+            break;
+        };
+        selected_presets.push(label);
+        rest = rest
+            .strip_prefix(label)
+            .and_then(|tail| tail.strip_prefix(", "))
+            .unwrap_or("");
+    }
+    let custom = (!rest.is_empty()).then_some(rest);
+    (selected_presets, custom)
+}
+
+/// Resolve explicit `selected_options` / `custom_answer` provenance supplied by
+/// the UI/iOS client without inferring presets from the formatted answer string.
+///
+/// Validates that the explicit provenance is internally consistent with
+/// `question.options`, `question.multi_select`, and the persisted `answer`
+/// string; any partial, unknown, duplicate, or mismatched annotation falls back
+/// to rendering `answer` verbatim as a responder-written answer so no user text
+/// is ever dropped or replaced.
+fn resolve_explicit_answer_provenance<'a>(
+    question: &'a UserQuestion,
+    answer: &'a str,
+    annotation: &'a QuestionAnnotation,
+) -> (Vec<&'a str>, Option<&'a str>, Option<&'a str>) {
+    let fallback = || (Vec::new(), Some(answer), None);
+
+    let mut presets: Vec<&str> = Vec::new();
+    if let Some(selected) = annotation.selected_options.as_deref() {
+        for label in selected {
+            let Some(opt) = question.options.iter().find(|o| o.label == *label) else {
+                return fallback();
+            };
+            if presets.contains(&opt.label.as_str()) {
+                return fallback();
+            }
+            presets.push(opt.label.as_str());
+        }
+    }
+
+    let explicit_custom = annotation
+        .custom_answer
+        .as_deref()
+        .filter(|text| !text.is_empty());
+
+    if !question.multi_select {
+        if presets.len() == 1 && explicit_custom.is_none() && presets[0] == answer {
+            let preview = question
+                .options
+                .iter()
+                .find(|option| option.label == presets[0])
+                .and_then(|option| option.preview.as_deref());
+            return (presets, None, preview);
+        }
+        if presets.is_empty() && explicit_custom.is_none_or(|custom| custom == answer) {
+            return (Vec::new(), Some(answer), None);
+        }
+        return fallback();
+    }
+
+    if presets.is_empty() {
+        if explicit_custom.is_none_or(|custom| custom == answer) {
+            return (Vec::new(), Some(answer), None);
+        }
+        return fallback();
+    }
+
+    let mut reconstructed = presets.join(", ");
+    if let Some(custom) = explicit_custom {
+        reconstructed.push_str(", ");
+        reconstructed.push_str(custom);
+    }
+    if reconstructed == answer {
+        (presets, explicit_custom, None)
+    } else {
+        fallback()
+    }
 }
 
 /// Render answers to structured questions as the agent reads them, in question
-/// order: `"question" = "answer"`, then any selected preview and notes.
-/// Questions without an answer are left out.
+/// order, separating agent-authored question/preset/preview text from
+/// responder-written custom answers and notes. Questions without an answer are
+/// left out.
 #[must_use]
 pub fn render_question_answers<S: std::hash::BuildHasher>(
     questions: &[UserQuestion],
     answers: &std::collections::HashMap<String, String, S>,
     annotations: Option<&std::collections::HashMap<String, QuestionAnnotation, S>>,
+    responder: QuestionResponder,
 ) -> String {
-    questions
+    let (single_preset_prefix, multi_preset_prefix, custom_prefix, note_prefix, provenance_note) =
+        match responder {
+            QuestionResponder::User => (
+                "User selected preset: ",
+                "User selected presets: ",
+                "User-written answer: ",
+                "User-written note: ",
+                PRESET_PROVENANCE_NOTE_USER,
+            ),
+            QuestionResponder::Coordinator => (
+                "Coordinator selected preset: ",
+                "Coordinator selected presets: ",
+                "Coordinator-written answer: ",
+                "Coordinator-written note: ",
+                PRESET_PROVENANCE_NOTE_COORDINATOR,
+            ),
+        };
+
+    let mut any_preset_selected = false;
+    let mut rendered_blocks: Vec<String> = questions
         .iter()
         .filter_map(|question| {
             let answer = answers.get(&question.question)?;
-            let mut parts = vec![format!("\"{}\" = \"{}\"", question.question, answer)];
-            let selected_preview = question
-                .options
-                .iter()
-                .find(|option| option.label == *answer)
-                .and_then(|option| option.preview.as_deref());
-            if let Some(preview) = selected_preview {
-                parts.push(format!("selected preview:\n{preview}"));
-            }
-            let mut rendered = parts.join(" ");
-            if let Some(notes) = annotations
-                .and_then(|annotations| annotations.get(question.question.as_str()))
-                .and_then(|annotation| annotation.notes.as_ref())
+            let header = question.header.trim();
+            let question_line = if header.is_empty() {
+                format!("Agent question: \"{}\"", question.question)
+            } else {
+                format!("Agent question ({header}): \"{}\"", question.question)
+            };
+
+            let mut lines = vec![question_line];
+
+            let annotation =
+                annotations.and_then(|annotations| annotations.get(question.question.as_str()));
+            let (selected_presets, custom_answer, selected_preview) = match annotation
+                .filter(|a| a.selected_options.is_some() || a.custom_answer.is_some())
             {
-                rendered.push(if selected_preview.is_some() {
-                    '\n'
+                Some(explicit) => resolve_explicit_answer_provenance(question, answer, explicit),
+                None => {
+                    if let Some(option) = question
+                        .options
+                        .iter()
+                        .find(|option| option.label == *answer)
+                    {
+                        let preview = (!question.multi_select)
+                            .then_some(option.preview.as_deref())
+                            .flatten();
+                        (vec![option.label.as_str()], None, preview)
+                    } else if question.multi_select {
+                        let (presets, custom) =
+                            split_multi_select_answer(&question.options, answer);
+                        if !presets.is_empty() && custom.is_none() {
+                            (presets, None, None)
+                        } else {
+                            (Vec::new(), Some(answer.as_str()), None)
+                        }
+                    } else {
+                        (Vec::new(), Some(answer.as_str()), None)
+                    }
+                }
+            };
+
+            if !selected_presets.is_empty() {
+                any_preset_selected = true;
+                let quoted = selected_presets
+                    .iter()
+                    .map(|label| format!("\"{label}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let prefix = if selected_presets.len() == 1 {
+                    single_preset_prefix
                 } else {
-                    ' '
-                });
-                rendered.push_str("notes: ");
-                rendered.push_str(notes);
+                    multi_preset_prefix
+                };
+                lines.push(format!("{prefix}{quoted}"));
             }
-            Some(rendered)
+
+            if let Some(custom) = custom_answer {
+                lines.push(format!("{custom_prefix}\"{custom}\""));
+            }
+
+            if let Some(preview) = selected_preview {
+                lines.push(format!("Agent-authored option preview:\n{preview}"));
+            }
+
+            if let Some(notes) = annotation.and_then(|annotation| annotation.notes.as_ref()) {
+                lines.push(format!("{note_prefix}{notes}"));
+            }
+
+            Some(lines.join("\n"))
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+
+    if any_preset_selected {
+        rendered_blocks.push(provenance_note.to_string());
+    }
+
+    rendered_blocks.join("\n\n")
 }
 
 /// True when every question has exactly one non-blank answer keyed by its
@@ -883,6 +1074,574 @@ mod tests {
             .validate_and_normalize()
             .unwrap_err()
             .contains("duplicates option label"));
+    }
+    #[test]
+    fn render_question_answers_separates_preset_preview_and_user_note_provenance() {
+        let questions = vec![UserQuestion {
+            question: "Which library?".into(),
+            header: "Dependencies".into(),
+            options: vec![
+                QuestionOption {
+                    label: "lodash".into(),
+                    description: None,
+                    preview: Some("import _ from 'lodash';\n_.chunk(items, 2);".into()),
+                },
+                QuestionOption {
+                    label: "date-fns".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }];
+        let answers =
+            std::collections::HashMap::from([("Which library?".to_string(), "lodash".to_string())]);
+        let annotations = std::collections::HashMap::from([(
+            "Which library?".to_string(),
+            QuestionAnnotation {
+                preview: Some("caller-supplied preview must be ignored".into()),
+                notes: Some("only for dates".into()),
+                ..Default::default()
+            },
+        )]);
+
+        let rendered = render_question_answers(
+            &questions,
+            &answers,
+            Some(&annotations),
+            QuestionResponder::User,
+        );
+        assert_eq!(
+            rendered,
+            concat!(
+                "Agent question (Dependencies): \"Which library?\"\n",
+                "User selected preset: \"lodash\"\n",
+                "Agent-authored option preview:\n",
+                "import _ from 'lodash';\n_.chunk(items, 2);\n",
+                "User-written note: only for dates\n\n",
+                "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.",
+            )
+        );
+    }
+
+    #[test]
+    fn render_question_answers_marks_custom_answer_as_user_written_without_preset_footer() {
+        let questions = vec![UserQuestion {
+            question: "Which library?".into(),
+            header: "Dependencies".into(),
+            options: vec![
+                QuestionOption {
+                    label: "lodash".into(),
+                    description: None,
+                    preview: Some("ignored".into()),
+                },
+                QuestionOption {
+                    label: "date-fns".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }];
+        let answers = std::collections::HashMap::from([(
+            "Which library?".to_string(),
+            "use native Intl.DateTimeFormat".to_string(),
+        )]);
+        let annotations = std::collections::HashMap::from([(
+            "Which library?".to_string(),
+            QuestionAnnotation {
+                preview: None,
+                notes: Some("avoid new dependencies".into()),
+                ..Default::default()
+            },
+        )]);
+
+        let rendered = render_question_answers(
+            &questions,
+            &answers,
+            Some(&annotations),
+            QuestionResponder::User,
+        );
+        assert_eq!(
+            rendered,
+            concat!(
+                "Agent question (Dependencies): \"Which library?\"\n",
+                "User-written answer: \"use native Intl.DateTimeFormat\"\n",
+                "User-written note: avoid new dependencies",
+            )
+        );
+    }
+
+    #[test]
+    fn render_question_answers_preserves_explicit_provenance_and_never_invents_presets() {
+        let multi = vec![UserQuestion {
+            question: "Which capabilities?".into(),
+            header: "Access".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Delete files".into(),
+                    description: None,
+                    preview: None,
+                },
+                QuestionOption {
+                    label: "Read, write".into(),
+                    description: None,
+                    preview: None,
+                },
+                QuestionOption {
+                    label: "Search".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: true,
+        }];
+
+        // Explicit provenance: multi-select preset + custom Other text.
+        let preset_and_custom_answers = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            "Delete files, only scratch files".to_string(),
+        )]);
+        let preset_and_custom_annotations = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: Some("only scratch files".into()),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi,
+                &preset_and_custom_answers,
+                Some(&preset_and_custom_annotations),
+                QuestionResponder::User,
+            ),
+            concat!(
+                "Agent question (Access): \"Which capabilities?\"\n",
+                "User selected preset: \"Delete files\"\n",
+                "User-written answer: \"only scratch files\"\n\n",
+                "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.",
+            )
+        );
+
+        // Explicit provenance: Other-only answer starting with a preset label + comma
+        // MUST NOT invent a preset selection.
+        let other_with_prefix_answers = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            "Delete files, but only scratch files".to_string(),
+        )]);
+        let other_only_annotations = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec![]),
+                custom_answer: Some("Delete files, but only scratch files".into()),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi,
+                &other_with_prefix_answers,
+                Some(&other_only_annotations),
+                QuestionResponder::User,
+            ),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"Delete files, but only scratch files\""
+        );
+
+        // Legacy fallback (no explicit annotation): mixed preset prefix + custom tail
+        // must NOT invent a partial preset split; render full unmodified user-written answer.
+        assert_eq!(
+            render_question_answers(
+                &multi,
+                &other_with_prefix_answers,
+                None,
+                QuestionResponder::User,
+            ),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"Delete files, but only scratch files\""
+        );
+    }
+
+    #[test]
+    fn render_question_answers_rejects_mismatched_explicit_provenance_without_dropping_answer() {
+        let multi = vec![UserQuestion {
+            question: "Which capabilities?".into(),
+            header: "Access".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Delete files".into(),
+                    description: None,
+                    preview: None,
+                },
+                QuestionOption {
+                    label: "Keep files".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: true,
+        }];
+
+        // Partial multi-select annotation missing custom_answer must NOT drop trailing text.
+        let partial_answers = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            "Delete files, only scratch files".to_string(),
+        )]);
+        let partial_annotations = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi,
+                &partial_answers,
+                Some(&partial_annotations),
+                QuestionResponder::User,
+            ),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"Delete files, only scratch files\""
+        );
+
+        // Mismatched annotation must NOT overwrite answer.
+        let keep_answers = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            "Keep files".to_string(),
+        )]);
+        let wrong_preset = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi,
+                &keep_answers,
+                Some(&wrong_preset),
+                QuestionResponder::User,
+            ),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"Keep files\""
+        );
+
+        // Mixed valid + unknown label must NOT drop the unknown part.
+        let unknown_label = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into(), "Unknown".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi,
+                &partial_answers,
+                Some(&unknown_label),
+                QuestionResponder::User,
+            ),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"Delete files, only scratch files\""
+        );
+    }
+
+    #[test]
+    fn render_question_answers_enforces_single_select_invariants_and_ignores_caller_preview() {
+        let single = vec![UserQuestion {
+            question: "Which action?".into(),
+            header: "Action".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Delete files".into(),
+                    description: None,
+                    preview: Some("stored preview".into()),
+                },
+                QuestionOption {
+                    label: "Keep files".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }];
+        let single_answers = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            "Delete files".to_string(),
+        )]);
+        let invalid_single = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: Some("extra".into()),
+                preview: Some("forged preview".into()),
+                notes: None,
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &single,
+                &single_answers,
+                Some(&invalid_single),
+                QuestionResponder::User,
+            ),
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Delete files\""
+        );
+
+        let valid_single_forged_preview = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: None,
+                preview: Some("forged preview".into()),
+                notes: None,
+            },
+        )]);
+        let rendered_valid = render_question_answers(
+            &single,
+            &single_answers,
+            Some(&valid_single_forged_preview),
+            QuestionResponder::User,
+        );
+        assert!(rendered_valid.contains("Agent-authored option preview:\nstored preview"));
+        assert!(!rendered_valid.contains("forged preview"));
+    }
+
+    #[test]
+    fn render_question_answers_falls_back_to_canonical_answer_on_contradictions() {
+        let single = vec![UserQuestion {
+            question: "Which action?".into(),
+            header: "Action".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Delete files".into(),
+                    description: None,
+                    preview: Some("stored preview".into()),
+                },
+                QuestionOption {
+                    label: "Keep files".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }];
+
+        // Contradiction: answers_cover_questions validates canonical `answers` ("Keep files"),
+        // and render_question_answers refuses to substitute conflicting `selected_options`
+        // ("Delete files") or emit its stored preview.
+        let keep_answers = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            "Keep files".to_string(),
+        )]);
+        let conflicting_preset = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert!(answers_cover_questions(
+            &single,
+            &keep_answers,
+            Some(&conflicting_preset)
+        ));
+        let rendered_conflict = render_question_answers(
+            &single,
+            &keep_answers,
+            Some(&conflicting_preset),
+            QuestionResponder::User,
+        );
+        assert_eq!(
+            rendered_conflict,
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Keep files\""
+        );
+        assert!(!rendered_conflict.contains("stored preview"));
+
+        // Contradiction: empty selected_options with custom_answer disagreeing with canonical answer
+        // falls back to canonical answer on both single-select and multi-select.
+        let conflicting_custom = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec![]),
+                custom_answer: Some("Delete files".into()),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &single,
+                &keep_answers,
+                Some(&conflicting_custom),
+                QuestionResponder::User,
+            ),
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Keep files\""
+        );
+
+        let mut multi_actions = single;
+        multi_actions[0].multi_select = true;
+        assert_eq!(
+            render_question_answers(
+                &multi_actions,
+                &keep_answers,
+                Some(&conflicting_custom),
+                QuestionResponder::User,
+            ),
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Keep files\""
+        );
+
+        // Duplicate preset labels in selected_options fall back to canonical answer.
+        let duplicate_answers = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            "Delete files, Delete files".to_string(),
+        )]);
+        let duplicate_annotations = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec!["Delete files".into(), "Delete files".into()]),
+                custom_answer: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &multi_actions,
+                &duplicate_answers,
+                Some(&duplicate_annotations),
+                QuestionResponder::User,
+            ),
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Delete files, Delete files\""
+        );
+    }
+
+    #[test]
+    fn render_question_answers_legacy_fallback_and_exact_label_in_other() {
+        let multi = vec![UserQuestion {
+            question: "Which capabilities?".into(),
+            header: "Access".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Read, write".into(),
+                    description: None,
+                    preview: None,
+                },
+                QuestionOption {
+                    label: "Search".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: true,
+        }];
+
+        // Legacy fallback (no explicit annotation): exact multi-select preset list
+        // including a label containing a comma splits cleanly when no tail remains.
+        let presets_only = std::collections::HashMap::from([(
+            "Which capabilities?".to_string(),
+            "Read, write, Search".to_string(),
+        )]);
+        assert_eq!(
+            render_question_answers(&multi, &presets_only, None, QuestionResponder::User),
+            concat!(
+                "Agent question (Access): \"Which capabilities?\"\n",
+                "User selected presets: \"Read, write\", \"Search\"\n\n",
+                "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only user-written answers and notes are the user's own words.",
+            )
+        );
+
+        // Empty multi-select answer emits empty user-written answer line rather than dropping it.
+        let empty_multi =
+            std::collections::HashMap::from([("Which capabilities?".to_string(), String::new())]);
+        assert_eq!(
+            render_question_answers(&multi, &empty_multi, None, QuestionResponder::User),
+            "Agent question (Access): \"Which capabilities?\"\nUser-written answer: \"\""
+        );
+
+        // Single-select Other-only typing the exact preset label with selected_options: []
+        // renders as user-written answer and omits the preset preview.
+        let single = vec![UserQuestion {
+            question: "Which action?".into(),
+            header: "Action".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Delete files".into(),
+                    description: None,
+                    preview: Some("rm -rf /tmp/scratch".into()),
+                },
+                QuestionOption {
+                    label: "Keep files".into(),
+                    description: None,
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }];
+        let exact_label_in_other = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            "Delete files".to_string(),
+        )]);
+        let exact_label_other_annotation = std::collections::HashMap::from([(
+            "Which action?".to_string(),
+            QuestionAnnotation {
+                selected_options: Some(vec![]),
+                custom_answer: Some("Delete files".into()),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            render_question_answers(
+                &single,
+                &exact_label_in_other,
+                Some(&exact_label_other_annotation),
+                QuestionResponder::User,
+            ),
+            "Agent question (Action): \"Which action?\"\nUser-written answer: \"Delete files\""
+        );
+    }
+
+    #[test]
+    fn render_question_answers_attributes_coordinator_responder_and_handles_empty_header() {
+        let questions = vec![UserQuestion {
+            question: "Which database?".into(),
+            header: String::new(),
+            options: vec![QuestionOption {
+                label: "SQLite".into(),
+                description: None,
+                preview: None,
+            }],
+            multi_select: false,
+        }];
+        let answers = std::collections::HashMap::from([(
+            "Which database?".to_string(),
+            "SQLite".to_string(),
+        )]);
+        let annotations = std::collections::HashMap::from([(
+            "Which database?".to_string(),
+            QuestionAnnotation {
+                preview: None,
+                notes: Some("after CI".into()),
+                ..Default::default()
+            },
+        )]);
+
+        let rendered = render_question_answers(
+            &questions,
+            &answers,
+            Some(&annotations),
+            QuestionResponder::Coordinator,
+        );
+        assert_eq!(
+            rendered,
+            concat!(
+                "Agent question: \"Which database?\"\n",
+                "Coordinator selected preset: \"SQLite\"\n",
+                "Coordinator-written note: after CI\n\n",
+                "Note: Preset options and previews are agent-authored; selecting a preset confirms the chosen option, not incidental caveats or unrequested safeguards in agent-authored text. Only Coordinator-written answers and notes are the Coordinator's own words.",
+            )
+        );
     }
 
     #[test]

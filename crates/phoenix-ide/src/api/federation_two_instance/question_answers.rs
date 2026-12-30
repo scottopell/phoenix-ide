@@ -127,9 +127,12 @@ async fn remote_coordinator_answers_a_reported_question_once_and_only_the_curren
     ));
     assert_eq!(
         answered.content,
-        phoenix_core::domain::db_schema::MessageContent::user(
-            "The Coordinator answered your questions for the user:\n\"Which database?\" = \"SQLite\" notes: after CI"
-        )
+        phoenix_core::domain::db_schema::MessageContent::user(concat!(
+            "The Coordinator answered your questions for the user:\n",
+            "Agent question (DB): \"Which database?\"\n",
+            "Coordinator-written answer: \"SQLite\"\n",
+            "Coordinator-written note: after CI",
+        ))
     );
 
     // The exact call again replays; nothing is redone.

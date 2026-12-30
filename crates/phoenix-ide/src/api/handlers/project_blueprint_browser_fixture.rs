@@ -9628,13 +9628,13 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Default)]
 struct ManagedJourneyLlm {
     calls: std::sync::atomic::AtomicUsize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[async_trait::async_trait]
 #[allow(clippy::too_many_lines)]
 impl phoenix_llm::LlmService for ManagedJourneyLlm {
@@ -10170,7 +10170,7 @@ async fn managed_delivery_busy_exhausts_through_worker_without_acceptance() {
     assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn managed_project_real_browser_first_response() {
@@ -10190,10 +10190,11 @@ async fn managed_project_real_browser_first_response() {
         .unwrap();
     eprintln!("managed journey: initialize repositories");
     let temp = tempfile::tempdir().unwrap();
-    let first = temp.path().join("first");
-    let second = temp.path().join("second");
-    let shared = temp.path().join("shared");
-    let parent = temp.path().join("compositions");
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    let shared = root.join("shared");
+    let parent = root.join("compositions");
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&parent)
@@ -10231,13 +10232,16 @@ async fn managed_project_real_browser_first_response() {
             .success());
     }
     eprintln!("managed journey: open database");
-    let db = phoenix_db::Database::open_migrated_for_test(
-        temp.path().join("journey.db").to_str().unwrap(),
-    )
-    .await
-    .unwrap()
-    .with_qualification_composition_parent(&parent)
-    .unwrap();
+    let db =
+        phoenix_db::Database::open_migrated_for_test(root.join("journey.db").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db.with_qualification_composition_parent(&parent).unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
     let provider = std::sync::Arc::new(ManagedJourneyLlm::default());
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
@@ -10413,13 +10417,16 @@ async fn managed_project_real_browser_first_response() {
         .await
         .expect("old database did not close");
     drop(db);
-    let db = phoenix_db::Database::open_migrated_for_test(
-        temp.path().join("journey.db").to_str().unwrap(),
-    )
-    .await
-    .unwrap()
-    .with_qualification_composition_parent(&parent)
-    .unwrap();
+    let db =
+        phoenix_db::Database::open_migrated_for_test(root.join("journey.db").to_str().unwrap())
+            .await
+            .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db.with_qualification_composition_parent(&parent).unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db
+        .with_mac_qualification_parent_assuming_hosted_topology(&parent, &root)
+        .unwrap();
     assert_eq!(
         db.verify_published_managed_project_workspace(request_id)
             .await
@@ -10525,4 +10532,480 @@ async fn managed_project_real_browser_first_response() {
     assert!(!shared.join("created").exists());
     eprintln!("managed journey: verified, stopping servers");
     server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn managed_opening_recovers_across_process_restart() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::Ordering;
+    let mode = std::env::var("PHOENIX_MANAGED_RESTART_TEST").ok();
+    if mode.is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        for (scenario, modes) in [
+            ("locks", &["locks"][..]),
+            ("opening", &["stage", "recover"][..]),
+            (
+                "interrupted",
+                &["stage", "interrupt", "recover-interrupted"][..],
+            ),
+        ] {
+            let scenario_root = temp.path().join(scenario);
+            std::fs::create_dir(&scenario_root).unwrap();
+            for child_mode in modes {
+                let log_path = scenario_root.join(format!("{child_mode}.log"));
+                let log = std::fs::File::create(&log_path).unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "api::handlers::project_blueprint_browser_fixture::managed_opening_recovers_across_process_restart", "--nocapture"])
+                    .env("PHOENIX_MANAGED_RESTART_TEST", child_mode)
+                    .env("PHOENIX_MANAGED_RESTART_ROOT", &scenario_root)
+                    .env("PHOENIX_MANAGED_PROJECTS", "1")
+                    .stdout(log.try_clone().unwrap())
+                    .stderr(log)
+                    .spawn().unwrap();
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_secs(if *child_mode == "locks" {
+                        600
+                    } else {
+                        300
+                    });
+                let status = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!(
+                            "{scenario}/{child_mode} timed out: {}",
+                            std::fs::read_to_string(&log_path).unwrap()
+                        );
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                };
+                assert!(
+                    status.success(),
+                    "{scenario}/{child_mode}: {}",
+                    std::fs::read_to_string(&log_path).unwrap()
+                );
+            }
+            assert!(
+                scenario_root.join("request").exists(),
+                "stage child did not execute"
+            );
+            assert!(
+                scenario_root.join("recovered").exists(),
+                "recovery child did not execute"
+            );
+        }
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("PHOENIX_MANAGED_RESTART_ROOT").unwrap());
+    let parent = root.join("compositions");
+    if matches!(mode.as_deref(), Some("stage" | "locks")) {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let mut roots = Vec::new();
+        for name in ["first", "second"] {
+            let checkout = root.join(name);
+            std::fs::create_dir(&checkout).unwrap();
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["init", "-q", "-b", "main"])
+                .arg(&checkout)
+                .status()
+                .unwrap()
+                .success());
+            std::fs::write(checkout.join("original"), "original content").unwrap();
+            assert!(phoenix_core::git::test_command(&[])
+                .args(["add", "original"])
+                .current_dir(&checkout)
+                .status()
+                .unwrap()
+                .success());
+            assert!(phoenix_core::git::test_command(&[])
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "initial"
+                ])
+                .current_dir(&checkout)
+                .status()
+                .unwrap()
+                .success());
+            roots.push(ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: checkout.to_str().unwrap().into(),
+            });
+        }
+        let shared = root.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        roots.push(ProjectBlueprintRoot {
+            kind: ProjectRootKind::Directory,
+            location: shared.to_str().unwrap().into(),
+        });
+        let db =
+            phoenix_db::Database::open_migrated_for_test(root.join("restart.db").to_str().unwrap())
+                .await
+                .unwrap()
+                .with_qualification_composition_parent(&parent)
+                .unwrap();
+        let lock_gate = std::sync::Arc::new(QualificationGate::default());
+        let provider = std::sync::Arc::new(ProjectQualificationLlm {
+            allow_any_objective: true,
+            gate: (mode.as_deref() == Some("locks")).then(|| lock_gate.clone()),
+        });
+        let state =
+            super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(db.clone(), provider);
+        let project = uuid::Uuid::new_v4().to_string();
+        let request = uuid::Uuid::new_v4().to_string();
+        db.insert_project_blueprint(&project, "restart", &roots)
+            .await
+            .unwrap();
+        let blueprint = db.get_project_blueprint(&project).await.unwrap().unwrap();
+        let capture =
+            crate::project_root_observation::validate_project_capture(&blueprint).unwrap();
+        if mode.as_deref() == Some("locks") {
+            let mut requests: Vec<String> =
+                (0..10).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+            requests.sort();
+            let mut published = Vec::new();
+            for request in &requests {
+                let input = crate::api::types::CreateProductConversationRequest {
+                    request_id: request.clone(), cwd: project.clone(), model: None, effort: None,
+                    objective: "Inspect the restart Project member".into(), llm_language: None,
+                    images: Vec::new(), access_plan: None,
+                    workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::ManagedWorktree,
+                };
+                crate::conversation_actions::accept_managed_project_member(
+                    &state.runtime,
+                    &project,
+                    &input,
+                    Some(&capture),
+                )
+                .await
+                .unwrap();
+                crate::runtime::creation_worker::drain_pending_jobs(&state.runtime)
+                    .await
+                    .unwrap();
+                phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = NULL WHERE request_id = ?1 AND status = 'delivery_pending'")
+                    .bind(request).execute(db.pool()).await.unwrap();
+                let claim = db
+                    .claim_next_product_creation_delivery(
+                        "lock-stage",
+                        "lock-token",
+                        phoenix_time::utc_now(),
+                        chrono::Duration::minutes(10),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(claim.job.request_id, *request);
+                crate::runtime::creation_worker::publish_managed_without_wake_for_test(
+                    &state.runtime,
+                    &claim,
+                )
+                .await
+                .unwrap();
+                let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+                assert_eq!(job.status, "published");
+                published.push(job.published_conversation_id.unwrap());
+            }
+            let mut guards = Vec::new();
+            for id in &published[..9] {
+                guards.push(state.runtime.lock_message_acceptance(id).await);
+            }
+            let active =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+            let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+            let mut cursor = String::new();
+            state
+                .runtime
+                .reconcile_managed_opening_wakes(&mut cursor, &active, &slots)
+                .await
+                .unwrap();
+            assert_eq!(cursor, requests[9]);
+            phoenix_time::timer::timeout(
+                std::time::Duration::from_secs(120),
+                lock_gate.entered.notified(),
+            )
+            .await
+            .expect("later opening did not dispatch");
+            assert_eq!(lock_gate.calls.load(Ordering::SeqCst), 1);
+            for (request, id) in requests[..9].iter().zip(&published[..9]) {
+                let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM steering_messages WHERE conversation_id=?1 AND message_id=?2), (SELECT count(*) FROM messages WHERE conversation_id=?1 AND message_id=?2)")
+                    .bind(id).bind(request).fetch_one(db.pool()).await.unwrap();
+                assert_eq!(counts, (1, 0));
+            }
+            lock_gate.release.add_permits(1);
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+                loop {
+                    let messages = db.get_messages(&published[9]).await.unwrap();
+                    if messages.iter().any(|m| {
+                        m.message_type == phoenix_core::domain::db_schema::MessageType::Agent
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("later opening did not complete");
+            state
+                .runtime
+                .reconcile_managed_opening_wakes(&mut cursor, &active, &slots)
+                .await
+                .unwrap();
+            assert!(cursor.is_empty());
+            drop(guards);
+            lock_gate.release.add_permits(9);
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+                loop {
+                    state
+                        .runtime
+                        .reconcile_managed_opening_wakes(&mut cursor, &active, &slots)
+                        .await
+                        .unwrap();
+                    let mut completed = 0;
+                    for id in &published[..9] {
+                        let messages = db.get_messages(id).await.unwrap();
+                        if messages.iter().any(|m| {
+                            m.message_type == phoenix_core::domain::db_schema::MessageType::Agent
+                        }) {
+                            completed += 1;
+                        }
+                    }
+                    if completed == 9 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("locked openings were not revisited");
+            assert_eq!(lock_gate.calls.load(Ordering::SeqCst), 10);
+            std::fs::write(root.join("request"), "locks").unwrap();
+            std::fs::write(root.join("recovered"), "locks").unwrap();
+            state
+                .runtime
+                .signal_fatal_local_authority("lock starvation test complete");
+            return;
+        }
+        let input = crate::api::types::CreateProductConversationRequest {
+            request_id: request.clone(),
+            cwd: project.clone(),
+            model: None,
+            effort: None,
+            objective: "Inspect the restart Project member".into(),
+            llm_language: None,
+            images: Vec::new(),
+            access_plan: None,
+            workspace:
+                phoenix_core::domain::product_creation::ProductCreationWorkspace::ManagedWorktree,
+        };
+        crate::conversation_actions::accept_managed_project_member(
+            &state.runtime,
+            &project,
+            &input,
+            Some(&capture),
+        )
+        .await
+        .unwrap();
+        crate::runtime::creation_worker::drain_pending_jobs(&state.runtime)
+            .await
+            .unwrap();
+        phoenix_db::list_write::query("UPDATE product_creation_jobs SET delivery_retry_at_unix_micros = NULL WHERE request_id = ?1 AND status = 'delivery_pending'")
+            .bind(&request).execute(db.pool()).await.unwrap();
+        let claim = db
+            .claim_next_product_creation_delivery(
+                "restart-stage",
+                "restart-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        crate::runtime::creation_worker::publish_managed_without_wake_for_test(
+            &state.runtime,
+            &claim,
+        )
+        .await
+        .unwrap();
+        let job = db
+            .get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "published");
+        let id = job.published_conversation_id.unwrap();
+        let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM steering_messages WHERE conversation_id=?1 AND message_id=?2), (SELECT count(*) FROM messages WHERE conversation_id=?1 AND message_id=?2)").bind(&id).bind(&request).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(counts, (1, 0));
+        let guard = state.runtime.lock_message_acceptance(&id).await;
+        let active = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        for _ in 0..9 {
+            let mut cursor = String::new();
+            state
+                .runtime
+                .reconcile_managed_opening_wakes(&mut cursor, &active, &slots)
+                .await
+                .unwrap();
+            assert_eq!(cursor, request);
+            assert_eq!(slots.available_permits(), 8);
+            assert!(active.lock().unwrap().is_empty());
+        }
+        drop(guard);
+        std::fs::write(root.join("request"), &request).unwrap();
+        std::process::exit(0);
+    }
+    let request = std::fs::read_to_string(root.join("request")).unwrap();
+    let db =
+        phoenix_db::Database::open_migrated_for_test(root.join("restart.db").to_str().unwrap())
+            .await
+            .unwrap()
+            .with_qualification_composition_parent(&parent)
+            .unwrap();
+    let mut startup = phoenix_core::startup_phases::StartupTimeline::begin("managed_restart_test");
+    db.reset_all_to_idle_observed(&startup.observer())
+        .await
+        .unwrap();
+    let gate = std::sync::Arc::new(QualificationGate::default());
+    let provider = std::sync::Arc::new(ProjectQualificationLlm {
+        allow_any_objective: true,
+        gate: Some(gate.clone()),
+    });
+    let state = crate::api::AppState::new(
+        db.clone(),
+        std::sync::Arc::new(phoenix_llm::ModelRegistry::for_test_with_sonnet(provider)),
+        crate::platform::PlatformCapability::None {
+            details: "test".into(),
+        },
+        std::sync::Arc::new(phoenix_mcp::McpClientManager::new()),
+        None,
+        None,
+        std::sync::Arc::new(crate::api::deployment::DeploymentConfig::for_tests()),
+        std::sync::Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(&root)),
+        phoenix_core::domain::instance_identity::PeerTlsTrust::PlatformRoots,
+        crate::coordinator_extensions::ExtensionRuntime::new(
+            crate::coordinator_extensions::ExtensionSnapshot::empty(),
+        ),
+        &mut startup,
+    )
+    .await
+    .unwrap();
+    if mode.as_deref() == Some("recover-interrupted") {
+        let job = db
+            .get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap();
+        let id = job.published_conversation_id.unwrap();
+        let execution = db
+            .product_creation_initial_execution(&request)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                execution,
+                phoenix_db::ProductCreationInitialExecution::Failed { .. }
+            ),
+            "{execution:?}"
+        );
+        assert!(state
+            .runtime
+            .private_project_test_handle(&id)
+            .await
+            .is_none());
+        state
+            .runtime
+            .reconcile_managed_opening_wake(&id, &request)
+            .await
+            .unwrap();
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
+        std::fs::write(root.join("recovered"), "interrupted settled").unwrap();
+        state
+            .runtime
+            .signal_fatal_local_authority("restart interruption test complete");
+        return;
+    }
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
+        .await
+        .expect("restart did not dispatch opening");
+    if mode.as_deref() == Some("interrupt") {
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+        std::process::exit(0);
+    }
+    let job = db
+        .get_product_creation_job(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = job.published_conversation_id.unwrap();
+    let handle = state
+        .runtime
+        .private_project_test_handle(&id)
+        .await
+        .expect("managed runtime");
+    let mut phases = handle.state_rx.clone();
+    let (first, second) = tokio::join!(
+        state.runtime.reconcile_managed_opening_wake(&id, &request),
+        state.runtime.reconcile_managed_opening_wake(&id, &request),
+    );
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    gate.release.add_permits(1);
+    let messages = phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let phase = phases.borrow_and_update().phase.clone();
+            let messages = db.get_messages(&id).await.unwrap();
+            if phase == crate::state_machine::ConvState::Idle
+                && messages
+                    .iter()
+                    .any(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent)
+            {
+                break messages;
+            }
+            phases.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.message_id == request
+                && m.message_type == phoenix_core::domain::db_schema::MessageType::User)
+            .count(),
+        1
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.message_type == phoenix_core::domain::db_schema::MessageType::Agent)
+            .count(),
+        1
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert!(serde_json::to_string(&messages)
+        .unwrap()
+        .contains("I've analyzed the situation and here's what I found."));
+    state
+        .runtime
+        .reconcile_managed_opening_wake(&id, &request)
+        .await
+        .unwrap();
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    std::fs::write(root.join("recovered"), "ok").unwrap();
+    state
+        .runtime
+        .signal_fatal_local_authority("restart test complete");
 }

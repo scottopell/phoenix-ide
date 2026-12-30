@@ -1479,6 +1479,19 @@ pub(crate) async fn stage_project_qualification_objective(
     })
 }
 
+#[cfg(all(test, unix))]
+pub(crate) async fn publish_managed_without_wake_for_test(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+) -> Result<(), String> {
+    if deliver_direct_project_objective(manager, claimed, false).await?
+        != DirectDeliveryOutcome::Delivered
+    {
+        return Err("managed objective not delivered".into());
+    }
+    Ok(())
+}
+
 async fn deliver_product_creation_objective(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
