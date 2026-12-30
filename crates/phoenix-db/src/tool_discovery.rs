@@ -238,7 +238,7 @@ async fn record_hosted_from_active_replay_tx(
         return Ok(());
     };
     if &public != blocks {
-        return Ok(());
+        return Err(invalid("tool discovery private owner witness differs"));
     }
     let payloads: Vec<String> = sqlx::query_scalar(
         "SELECT payload
@@ -298,7 +298,10 @@ pub(crate) async fn record_hosted_replay_tx(
         return Ok(());
     }
     let definitions: BTreeMap<String, ToolDefinition> = sqlx::query(
-        "SELECT name, description, input_schema, defer_loading FROM conversation_tool_definitions WHERE conversation_id = ?1",
+        "SELECT d.name, d.description, d.input_schema, d.defer_loading
+         FROM conversation_tool_definitions d
+         JOIN conversation_callable_tools c USING (conversation_id, name)
+         WHERE d.conversation_id = ?1 AND d.defer_loading = 1",
     )
     .bind(conversation_id)
     .fetch_all(&mut **tx)

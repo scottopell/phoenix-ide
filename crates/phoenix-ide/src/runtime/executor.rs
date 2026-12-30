@@ -9416,10 +9416,10 @@ where
                     }
                     Some(
                         phoenix_core::domain::provider_replay::ProviderReplayUpdate::ClearWithHostedDiscovery {
+                            owner_message_id,
                             tool_names,
-                            ..
                         },
-                    ) => Some(tool_names.clone()),
+                    ) if owner_message_id == &message_id => Some(tool_names.clone()),
                     _ => None,
                 };
                 let msg = if let Some(hosted_tools) = hosted_clear_tools {

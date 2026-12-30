@@ -1411,3 +1411,53 @@ fn terminal_hosted_search_response_emits_clear_with_hosted_discovery() {
         )
     );
 }
+
+#[test]
+fn settled_hosted_replay_omits_byte_format_from_reconstructed_wire_schema() {
+    use phoenix_core::domain::tool_discovery::hosted_search_call_id;
+
+    let mut binary_tool = deferred();
+    binary_tool.input_schema = json!({
+        "type": "object",
+        "properties": {
+            "payload": {"type": "string", "format": "byte"},
+            "format": {"type": "string", "enum": ["byte", "text"]}
+        },
+        "required": ["payload"],
+        "additionalProperties": false
+    });
+    let mut req = request(ToolDiscoveryMode::OpenAiHosted);
+    req.tool_availability = ToolAvailability::all(vec![binary_tool.clone()])
+        .with_discovery(
+            ToolDiscoveryMode::OpenAiHosted,
+            vec![ToolDiscoveryResult {
+                owner_message_id: "hosted-byte-owner".into(),
+                tool_call_id: hosted_search_call_id("hosted-byte-owner"),
+                result_message_id: "hosted-byte-owner".into(),
+                protocol: ToolDiscoveryProtocol::OpenAiHosted,
+                tools: vec![binary_tool],
+            }],
+        )
+        .unwrap();
+    req.messages = vec![LlmMessage {
+        source_message_id: Some("hosted-byte-owner".into()),
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::text("Checked schema.")],
+    }];
+    let wire = serde_json::to_value(super::super::translate_to_backend_request(
+        "gpt-6.2-sol",
+        &req,
+        false,
+        true,
+    ))
+    .unwrap();
+    let replayed = wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "tool_search_output")
+        .expect("settled hosted tool_search_output");
+    let props = &replayed["tools"][0]["parameters"]["properties"];
+    assert!(props["payload"].get("format").is_none());
+    assert_eq!(props["format"]["enum"], json!(["byte", "text"]));
+}

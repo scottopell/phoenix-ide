@@ -136,9 +136,7 @@ pub(crate) fn validate_goal_round_replay(
             set.owner_message_id == assistant.message_id && &set.public_content == blocks
         }
         ProviderReplayUpdate::Clear => true,
-        ProviderReplayUpdate::ClearWithHostedDiscovery {
-            owner_message_id, ..
-        } => owner_message_id == &assistant.message_id,
+        ProviderReplayUpdate::ClearWithHostedDiscovery { .. } => false,
     };
     if !matches {
         return Err(DbError::Serialization(

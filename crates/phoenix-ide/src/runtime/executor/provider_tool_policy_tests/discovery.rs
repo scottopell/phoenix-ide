@@ -378,3 +378,94 @@ async fn hosted_discovery_survives_idle_clear_and_reopen() {
     drop(resumed);
     reopened.pool().close().await;
 }
+
+#[tokio::test]
+async fn terminal_clear_with_hosted_discovery_persists_across_idle_and_reopen() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let path = directory.path().join("hosted_terminal_discovery.db");
+    let db = Database::open_migrated_for_test(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let client = Arc::new(DiscoveryClient {
+        inner: MockLlmClient::new("gpt-6.2-sol"),
+        mode: ToolDiscoveryMode::OpenAiHosted,
+    });
+    db.create_conversation(
+        CONVERSATION,
+        CONVERSATION,
+        directory.path().to_str().unwrap(),
+        true,
+        None,
+        Some(client.model_id()),
+    )
+    .await
+    .unwrap();
+    db.add_message(
+        "hosted-terminal-user-1",
+        CONVERSATION,
+        &MessageContent::user("What parameters does the Slack tool take?"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Terminal text-only turn that loaded MCP_TOOL via server tool_search without calling it.
+    let mut terminal_response = LlmResponse::non_streaming(
+        vec![ContentBlock::text("It takes a thread parameter.")],
+        true,
+        phoenix_llm::Usage::default(),
+    );
+    terminal_response.provider_replay = Some(ProviderReplayUpdate::ClearWithHostedDiscovery {
+        owner_message_id: String::new(),
+        tool_names: vec![MCP_TOOL.into()],
+    });
+    client.inner.queue_response(terminal_response);
+
+    let tools = Arc::new(SearchCatalog(DeferredMcpCatalog::new(true)));
+    let mut first = runtime(db.clone(), directory.path(), client.clone(), tools.clone());
+    dispatch(&mut first).await;
+    let (_, outcome) = first.llm_outcome_rx.try_recv().unwrap();
+    Box::pin(first.process_outcome(EffectOutcome::Llm(outcome)))
+        .await
+        .unwrap();
+    assert!(db
+        .load_output_replay_state(CONVERSATION)
+        .await
+        .unwrap()
+        .is_empty());
+
+    drop(first);
+    drop(tools);
+    db.pool().close().await;
+    drop(db);
+
+    let reopened = Database::open(path.to_str().unwrap()).await.unwrap();
+    reopened
+        .add_message(
+            "hosted-terminal-user-2",
+            CONVERSATION,
+            &MessageContent::user("Now call it."),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut resumed = runtime(
+        reopened.clone(),
+        directory.path(),
+        client.clone(),
+        Arc::new(SearchCatalog(DeferredMcpCatalog::new(true))),
+    );
+    dispatch(&mut resumed).await;
+    let turn2_request = client.inner.recorded_requests().pop().unwrap();
+    assert!(turn2_request.output_replay.is_empty());
+    let [hosted_record] = turn2_request.tool_availability.discovery_results() else {
+        panic!("expected one durable OpenAiHosted discovery record after terminal ClearWithHostedDiscovery")
+    };
+    assert_eq!(hosted_record.protocol, ToolDiscoveryProtocol::OpenAiHosted);
+    assert_eq!(hosted_record.tools.len(), 1);
+    assert_eq!(hosted_record.tools[0].name, MCP_TOOL);
+    drop(resumed);
+    reopened.pool().close().await;
+}

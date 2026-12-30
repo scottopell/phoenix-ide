@@ -935,3 +935,44 @@ async fn migration_242_upgrades_from_241_idempotently_and_enforces_hosted_trigge
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn hosted_discovery_ignores_eager_and_withdrawn_tool_names() {
+    let db = Database::open_in_memory().await.unwrap();
+    create(&db).await;
+    // Allow read_file (eager) and ISSUES (deferred), but withhold mcp__slack__messages.
+    let allowed = BTreeSet::from(["read_file".to_string(), ISSUES.to_string()]);
+    prepare(&db, 1, Some(allowed), &[], ToolDiscoveryMode::OpenAiHosted).await;
+
+    let msg = db
+        .add_message_and_clear_provider_replay_with_hosted_discovery(
+            "hosted-filtered",
+            CONVERSATION,
+            1,
+            &MessageContent::Agent(vec![ContentBlock::text("Checked tools.")]),
+            None,
+            None,
+            &phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            &phoenix_core::domain::sm_state::ConvState::Idle,
+            phoenix_time::utc_now(),
+            &[
+                "read_file".to_string(),
+                "mcp__slack__messages".to_string(),
+                ISSUES.to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let history = vec![ToolPolicyMessage {
+        source_message_id: Some(msg.message_id),
+        role: MessageRole::Assistant,
+    }];
+    let projected = prepare(&db, 1, None, &history, ToolDiscoveryMode::OpenAiHosted).await;
+    let [record] = projected.discovery_results() else {
+        panic!("expected one durable hosted discovery record");
+    };
+    assert_eq!(record.tools.len(), 1);
+    assert_eq!(record.tools[0].name, ISSUES);
+    assert!(record.tools[0].defer_loading);
+}
