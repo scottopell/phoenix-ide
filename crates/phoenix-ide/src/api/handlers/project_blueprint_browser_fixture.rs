@@ -10281,7 +10281,6 @@ async fn managed_project_real_browser_first_response() {
         std::env::var("PHOENIX_MANAGED_PROJECTS").as_deref(),
         Ok("1")
     );
-    #[cfg(target_os = "linux")]
     {
         match std::env::var("PHOENIX_EDIT_JOURNEY_PROCESS").as_deref() {
             Ok("recover") => {
@@ -10320,13 +10319,8 @@ async fn managed_project_real_browser_first_response() {
         .parent()
         .unwrap();
     eprintln!("managed journey: initialize repositories");
-    #[cfg(target_os = "linux")]
     let root =
         std::fs::canonicalize(std::env::var_os("PHOENIX_EDIT_JOURNEY_ROOT").unwrap()).unwrap();
-    #[cfg(target_os = "macos")]
-    let temp = tempfile::tempdir().unwrap();
-    #[cfg(target_os = "macos")]
-    let root = std::fs::canonicalize(temp.path()).unwrap();
     let first = root.join("first");
     let second = root.join("second");
     let shared = root.join("shared");
@@ -10751,7 +10745,6 @@ async fn managed_project_real_browser_first_response() {
         assert!(status.status.success());
         assert_eq!(String::from_utf8(status.stdout).unwrap(), expected);
     }
-    #[cfg(target_os = "linux")]
     std::fs::write(root.join("edit-restart.json"), serde_json::to_vec(&serde_json::json!({
         "conversation": runtime_id,
         "checkout": std::path::Path::new(&managed_root).join(&second_exposure),
@@ -10761,7 +10754,7 @@ async fn managed_project_real_browser_first_response() {
     server.abort();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_lines)]
 async fn managed_edit_journey_restart_recovery() {
     let root = std::path::PathBuf::from(std::env::var_os("PHOENIX_EDIT_JOURNEY_ROOT").unwrap());
@@ -10773,9 +10766,13 @@ async fn managed_edit_journey_restart_recovery() {
     let db =
         phoenix_db::Database::open_migrated_for_test(root.join("journey.db").to_str().unwrap())
             .await
-            .unwrap()
-            .with_qualification_composition_parent(&root.join("compositions"))
             .unwrap();
+    #[cfg(target_os = "linux")]
+    let db = db
+        .with_qualification_composition_parent(&root.join("compositions"))
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    let db = db.with_disposable_mac_managed_project_home(&root).unwrap();
     let provider = std::sync::Arc::new(ManagedJourneyLlm {
         expected_read: "second sentinel",
         ..Default::default()
@@ -10791,12 +10788,11 @@ async fn managed_edit_journey_restart_recovery() {
         .unwrap()
         .parent()
         .unwrap();
-    let app = project_fixture_router(
-        &state,
-        workspace,
-        EditTasks::default(),
-        root.join("compositions"),
-    );
+    #[cfg(target_os = "linux")]
+    let parent = root.join("compositions");
+    #[cfg(target_os = "macos")]
+    let parent = root.join("Developer/Phoenix");
+    let app = project_fixture_router(&state, workspace, EditTasks::default(), parent);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {

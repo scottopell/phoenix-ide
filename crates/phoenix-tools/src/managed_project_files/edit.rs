@@ -312,7 +312,7 @@ fn exchange_retaining_displaced_with_hook(
     EditOutcome::Exchanged { conflict }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
@@ -327,6 +327,7 @@ mod tests {
         (workspace, root, identity)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn observation_pins_regular_file_before_path_substitution() {
         let (workspace, root, identity) = fixture();
