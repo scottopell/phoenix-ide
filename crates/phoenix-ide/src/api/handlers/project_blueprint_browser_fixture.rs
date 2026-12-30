@@ -10281,13 +10281,51 @@ async fn managed_project_real_browser_first_response() {
         std::env::var("PHOENIX_MANAGED_PROJECTS").as_deref(),
         Ok("1")
     );
+    #[cfg(target_os = "linux")]
+    {
+        match std::env::var("PHOENIX_EDIT_JOURNEY_PROCESS").as_deref() {
+            Ok("recover") => {
+                managed_edit_journey_restart_recovery().await;
+                return;
+            }
+            Ok("stage") => {}
+            _ => {
+                let temp = tempfile::tempdir().unwrap();
+                for phase in ["stage", "recover"] {
+                    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "api::handlers::project_blueprint_browser_fixture::managed_project_real_browser_first_response", "--nocapture"])
+                        .env("PHOENIX_EDIT_JOURNEY_PROCESS", phase)
+                        .env("PHOENIX_EDIT_JOURNEY_ROOT", temp.path())
+                        .kill_on_drop(true)
+                        .spawn().unwrap();
+                    let status = phoenix_time::timer::timeout(
+                        std::time::Duration::from_secs(900),
+                        child.wait(),
+                    )
+                    .await
+                    .expect("managed journey subprocess timed out")
+                    .unwrap();
+                    assert!(
+                        status.success(),
+                        "managed journey {phase} subprocess failed: {status}"
+                    );
+                }
+                return;
+            }
+        }
+    }
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap();
     eprintln!("managed journey: initialize repositories");
+    #[cfg(target_os = "linux")]
+    let root =
+        std::fs::canonicalize(std::env::var_os("PHOENIX_EDIT_JOURNEY_ROOT").unwrap()).unwrap();
+    #[cfg(target_os = "macos")]
     let temp = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "macos")]
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let first = root.join("first");
     let second = root.join("second");
@@ -10713,7 +10751,104 @@ async fn managed_project_real_browser_first_response() {
         assert!(status.status.success());
         assert_eq!(String::from_utf8(status.stdout).unwrap(), expected);
     }
+    #[cfg(target_os = "linux")]
+    std::fs::write(root.join("edit-restart.json"), serde_json::to_vec(&serde_json::json!({
+        "conversation": runtime_id,
+        "checkout": std::path::Path::new(&managed_root).join(&second_exposure),
+        "retained": std::path::Path::new(&edit_outcomes[1].2).join(format!(".phoenix-edit-{}", edit_outcomes[1].1)),
+    })).unwrap()).unwrap();
     eprintln!("managed journey: verified, stopping servers");
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+async fn managed_edit_journey_restart_recovery() {
+    let root = std::path::PathBuf::from(std::env::var_os("PHOENIX_EDIT_JOURNEY_ROOT").unwrap());
+    let marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("edit-restart.json")).unwrap()).unwrap();
+    let conversation = marker["conversation"].as_str().unwrap();
+    let checkout = std::path::Path::new(marker["checkout"].as_str().unwrap());
+    let retained = std::path::Path::new(marker["retained"].as_str().unwrap());
+    let db =
+        phoenix_db::Database::open_migrated_for_test(root.join("journey.db").to_str().unwrap())
+            .await
+            .unwrap()
+            .with_qualification_composition_parent(&root.join("compositions"))
+            .unwrap();
+    let provider = std::sync::Arc::new(ManagedJourneyLlm {
+        expected_read: "second sentinel",
+        ..Default::default()
+    });
+    let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        db.clone(),
+        provider.clone(),
+    );
+    crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let app = project_fixture_router(
+        &state,
+        workspace,
+        EditTasks::default(),
+        root.join("compositions"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let url =
+        format!("http://{address}/api/managed-projects/conversations/{conversation}/edit-recovery");
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let response = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let page: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(page["records"].as_array().unwrap().len(), 1);
+    assert_eq!(page["records"][0]["outcome"], "exchanged");
+    assert_eq!(
+        page["records"][0]["candidate_path_on_server"],
+        retained.to_str().unwrap()
+    );
+    assert_eq!(std::fs::read(retained).unwrap(), b"second sentinel");
+    assert_eq!(
+        std::fs::read(checkout.join("original")).unwrap(),
+        b"edited managed content"
+    );
+    let outcomes: Vec<String> = sqlx::query_scalar(
+        "SELECT outcome FROM managed_direct_turn_edits WHERE conversation_id=?1 ORDER BY rowid",
+    )
+    .bind(conversation)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(outcomes, ["refused", "exchanged"]);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(db
+        .workflow_repository()
+        .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+            conversation.to_owned()
+        ))
+        .await
+        .unwrap()
+        .is_none());
     server.abort();
 }
 
