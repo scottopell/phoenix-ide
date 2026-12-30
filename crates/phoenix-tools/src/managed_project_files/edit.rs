@@ -1,7 +1,7 @@
 use super::{leaf, open_at, pinned_root, MAX_FILE_BYTES};
 use std::ffi::CString;
 use std::fs::File;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::Read;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -173,7 +173,128 @@ fn observe_with_hook(
     Ok((metadata, bytes))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+struct ObservationPin<'a> {
+    directory: &'a File,
+    name: CString,
+    device: libc::dev_t,
+    inode: libc::ino_t,
+    removed: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl ObservationPin<'_> {
+    fn remove(&mut self) -> io::Result<()> {
+        if self.removed {
+            return Ok(());
+        }
+        let stat = stat_at(self.directory, &self.name)?;
+        if stat.st_dev != self.device || stat.st_ino != self.inode {
+            return Err(io::Error::other("observation pin binding changed"));
+        }
+        if unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.removed = true;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ObservationPin<'_> {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stat_at(dir: &File, name: &CString) -> io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let result = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+fn observe_with_pin(
+    dir: &File,
+    name: &CString,
+    custody: &File,
+    pin_name: &CString,
+    before_pin: impl FnOnce(),
+    after_pin: impl FnOnce(),
+) -> io::Result<(std::fs::Metadata, Vec<u8>)> {
+    let before = stat_at(dir, name)?;
+    if before.st_mode & libc::S_IFMT != libc::S_IFREG
+        || before.st_nlink != 1
+        || before.st_size > MAX_FILE_BYTES as i64
+    {
+        return Err(io::Error::other("unsupported managed file"));
+    }
+    before_pin();
+    if unsafe {
+        libc::linkat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            custody.as_raw_fd(),
+            pin_name.as_ptr(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let pinned = stat_at(custody, pin_name)?;
+    let mut pin = ObservationPin {
+        directory: custody,
+        name: pin_name.clone(),
+        device: pinned.st_dev,
+        inode: pinned.st_ino,
+        removed: false,
+    };
+    after_pin();
+    let current = stat_at(dir, name)?;
+    if pinned.st_mode & libc::S_IFMT != libc::S_IFREG
+        || pinned.st_nlink != 2
+        || pinned.st_dev != before.st_dev
+        || pinned.st_ino != before.st_ino
+        || current.st_dev != pinned.st_dev
+        || current.st_ino != pinned.st_ino
+    {
+        return Err(io::Error::other("pinned managed file changed"));
+    }
+    let file = open_at(custody, pin_name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+    let metadata = file.metadata()?;
+    if metadata.dev() != pinned.st_dev as u64
+        || metadata.ino() != pinned.st_ino as u64
+        || !metadata.is_file()
+    {
+        return Err(io::Error::other("pinned managed file changed"));
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(io::Error::other("managed file too large"));
+    }
+    pin.remove()?;
+    let current = stat_at(dir, name)?;
+    if current.st_dev != pinned.st_dev || current.st_ino != pinned.st_ino || current.st_nlink != 1 {
+        return Err(io::Error::other("observed entry binding changed"));
+    }
+    Ok((metadata, bytes))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn observe(_dir: &File, _name: &CString) -> io::Result<(std::fs::Metadata, Vec<u8>)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -230,7 +351,17 @@ fn exchange_retaining_displaced_with_hook(
         let target_name = leaf(name)?;
         let root_dir = pinned_root(root, identity)?;
         let custody = private_directory(workspace, workspace_identity, root_dir.metadata()?.dev())?;
+        #[cfg(target_os = "linux")]
         let (metadata, before) = observe(&root_dir, &target_name)?;
+        #[cfg(target_os = "macos")]
+        let (metadata, before) = observe_with_pin(
+            &root_dir,
+            &target_name,
+            &custody,
+            &CString::new(format!(".phoenix-observe-{token}-target")).unwrap(),
+            || {},
+            || {},
+        )?;
         if before != expected {
             return Err(io::Error::other("stale managed edit"));
         }
@@ -280,7 +411,18 @@ fn exchange_retaining_displaced_with_hook(
     {
         return EditOutcome::Uncertain(error);
     }
-    let (actual, bytes) = match observe(&custody, &staged_name) {
+    #[cfg(target_os = "linux")]
+    let displaced = observe(&custody, &staged_name);
+    #[cfg(target_os = "macos")]
+    let displaced = observe_with_pin(
+        &custody,
+        &staged_name,
+        &custody,
+        &CString::new(format!(".phoenix-observe-{token}-displaced")).unwrap(),
+        || {},
+        || {},
+    );
+    let (actual, bytes) = match displaced {
         Ok(observation) => observation,
         Err(error) => return EditOutcome::Uncertain(error),
     };
@@ -342,6 +484,84 @@ mod tests {
         .unwrap();
         assert_eq!(bytes, b"old");
         assert!(observe(&dir, &name).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn observation_pin_rejects_fifo_substitution_and_cleans_up() {
+        let (workspace, root, _) = fixture();
+        let custody = File::open(workspace.path()).unwrap();
+        let dir = pinned_root(
+            &root,
+            &format!(
+                "{}:{}",
+                root.metadata().unwrap().dev(),
+                root.metadata().unwrap().ino()
+            ),
+        )
+        .unwrap();
+        let target = leaf("target").unwrap();
+        let pin = CString::new(".phoenix-observe-test-target").unwrap();
+        let fifo = CString::new(root.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let result = observe_with_pin(
+            &dir,
+            &target,
+            &custody,
+            &pin,
+            || {},
+            || {
+                std::fs::rename(root.join("target"), workspace.path().join("saved")).unwrap();
+                std::fs::rename(root.join("fifo"), root.join("target")).unwrap();
+            },
+        );
+        assert!(result.is_err());
+        assert!(!workspace
+            .path()
+            .join(".phoenix-observe-test-target")
+            .exists());
+        assert_eq!(
+            std::fs::read(workspace.path().join("saved")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn observation_rejects_special_entry_substituted_before_pin() {
+        for symlink in [false, true] {
+            let (workspace, root, identity) = fixture();
+            let custody = File::open(workspace.path()).unwrap();
+            let dir = pinned_root(&root, &identity).unwrap();
+            let target = leaf("target").unwrap();
+            let pin = CString::new(".phoenix-observe-test").unwrap();
+            let crossing = root.join("crossing");
+            if symlink {
+                std::os::unix::fs::symlink("target", &crossing).unwrap();
+            } else {
+                let fifo = CString::new(crossing.as_os_str().as_encoded_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            }
+            let result = observe_with_pin(
+                &dir,
+                &target,
+                &custody,
+                &pin,
+                || {
+                    std::fs::rename(root.join("target"), workspace.path().join("saved")).unwrap();
+                    std::fs::rename(&crossing, root.join("target")).unwrap();
+                },
+                || {},
+            );
+            assert!(result.is_err());
+            assert!(
+                std::fs::symlink_metadata(workspace.path().join(".phoenix-observe-test")).is_err()
+            );
+            assert_eq!(
+                std::fs::read(workspace.path().join("saved")).unwrap(),
+                b"old"
+            );
+        }
     }
 
     #[test]
