@@ -37,6 +37,9 @@ mod drop_close_attempts;
 mod drop_close_attempts_tests;
 
 #[cfg(test)]
+mod managed_direct_turn_file_effects_tests;
+
+#[cfg(test)]
 mod native_close_origin_owner_cleanup_tests;
 
 #[cfg(test)]
@@ -1354,6 +1357,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 241,
         name: "managed_delivery_claims",
         sql: include_str!("migrations/managed_delivery_claims.sql"),
+    },
+    Migration {
+        version: 242,
+        name: "managed_direct_turn_file_effects",
+        sql: include_str!("migrations/managed_direct_turn_file_effects.sql"),
     },
 ];
 
@@ -17944,6 +17952,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (242, "managed_direct_turn_file_effects"),
         (241, "managed_delivery_claims"),
         (240, "managed_project_members"),
         (239, "subagent_direct_writer_continuation"),
@@ -24176,13 +24185,13 @@ pub(crate) mod tests {
                 VALUES ('request', 'product', '/workspace', 'objective', 'phoenix-native', 'accepted', 0, 0);
             INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('request', 'project', 'managed');
         ").execute(pool).await.unwrap();
-        assert_eq!(run_pending_migrations(pool).await.unwrap(), 241 - prefix);
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), 242 - prefix);
         let ledger: (i64, String) =
             sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version DESC LIMIT 1")
                 .fetch_one(pool)
                 .await
                 .unwrap();
-        assert_eq!(ledger, (241, "managed_delivery_claims".into()));
+        assert_eq!(ledger, (242, "managed_direct_turn_file_effects".into()));
         let tail: Vec<(i64, String)> = sqlx::query_as("SELECT version, name FROM _migrations WHERE version BETWEEN 239 AND 241 ORDER BY version")
             .fetch_all(pool).await.unwrap();
         assert_eq!(

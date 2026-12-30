@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod managed_file_effect_tests;
+
 use super::WorkflowRepository;
 use crate::sqlite_telemetry::{SqliteOperation, SqlitePhase};
 use crate::{require_product_conversation_admission_tx, DbError, DbResult};
@@ -71,6 +74,52 @@ impl AcceptAuthoritativeTurn {
     pub fn conversation(&self) -> &ConversationAuthority {
         self.prepared.target()
     }
+}
+
+fn classify_managed_admission(result: DbResult<bool>) -> super::LocalAuthorityResult<bool> {
+    match result {
+        Ok(admitted) => super::LocalAuthorityResult::DurableFactEstablished(admitted),
+        Err(error) => {
+            tracing::error!(%error, "managed file effect admission unclassified");
+            super::LocalAuthorityResult::DurableFactUnclassified
+        }
+    }
+}
+
+fn classify_managed_settlement(result: DbResult<bool>) -> super::LocalAuthorityResult<()> {
+    match result {
+        Ok(true) => super::LocalAuthorityResult::DurableFactEstablished(()),
+        Ok(false) => {
+            tracing::error!("managed file effect settlement matched no admitted row");
+            super::LocalAuthorityResult::DurableFactUnclassified
+        }
+        Err(error) => {
+            tracing::error!(%error, "managed file effect settlement unclassified");
+            super::LocalAuthorityResult::DurableFactUnclassified
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagedFileEffectAdmission<'a> {
+    pub token: &'a str,
+    pub request_id: &'a str,
+    pub conversation_id: &'a str,
+    pub turn_id: TurnAuthorityId,
+    pub authority: &'a LocalAttemptAuthority,
+    pub tool_use_id: &'a str,
+    pub checkout_path: &'a str,
+    pub checkout_identity: &'a str,
+    pub leaf_name: &'a str,
+    pub content_sha256: &'a str,
+    pub content_length: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ManagedFileEffectOutcome<'a> {
+    Created,
+    Refused(&'a str),
+    Uncertain(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2189,6 +2238,107 @@ impl WorkflowRepository {
             });
         finish_workflow_transaction_at_cut(tx, cut).await?;
         Ok(outcome)
+    }
+
+    pub async fn admit_managed_file_effect(
+        &self,
+        input: &ManagedFileEffectAdmission<'_>,
+    ) -> DbResult<bool> {
+        let authority = input.authority;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO managed_direct_turn_file_effects
+             (effect_token, request_id, conversation_id, turn_id, workflow_id,
+              workflow_version, generation, effect_id, attempt_id, process_incarnation,
+              tool_use_id, checkout_path, checkout_identity, leaf_name, content_sha256, content_length, outcome)
+             SELECT ?1, ?2, ?3, dt.turn_id, dt.workflow_id, ?6, dt.generation, ?8, ?9,
+                    ?10, ?11, ?12, ?13, ?14, ?16, ?17, 'admitted'
+             FROM durable_turns dt
+             JOIN conversations conversation ON conversation.id = dt.conversation_id
+             JOIN product_conversations product ON product.id = conversation.product_conversation_id AND product.kind = 'ordinary' AND product.ordinary_lifecycle = 'open'
+             JOIN private_project_followup_turns private ON private.turn_id = dt.turn_id
+             JOIN product_creation_jobs j ON j.request_id = ?2 AND j.published_conversation_id = dt.conversation_id AND j.status = 'published'
+             JOIN managed_project_members member ON member.request_id = j.request_id
+             JOIN product_creation_project_root_starts root ON root.request_id = j.request_id AND root.ordinal = 1
+             JOIN product_creation_resource_reservations reservation ON reservation.id = root.reservation_id AND reservation.request_id = j.request_id AND reservation.status = 'present'
+             JOIN product_creation_project_physical_evidence physical ON physical.reservation_id = reservation.id
+             JOIN workflow_receipts receipt ON receipt.workflow_id = dt.workflow_id AND receipt.effect_id = ?8
+             JOIN workflow_deliveries delivery ON delivery.workflow_id = receipt.workflow_id AND delivery.effect_id = receipt.effect_id
+             JOIN workflow_transitions transition ON transition.workflow_id = delivery.workflow_id AND transition.transition_id = delivery.accepted_by_transition_id
+             WHERE dt.turn_id = ?4 AND dt.workflow_id = ?5 AND dt.conversation_id = ?3
+               AND dt.generation = ?7 AND dt.owns_conversation = 1 AND dt.terminal_kind IS NULL AND dt.canonical_message_id IS NOT NULL
+               AND dt.canonical_message_id = (SELECT message_id FROM messages WHERE conversation_id = ?3 AND message_type IN ('user', 'skill') ORDER BY sequence_id DESC LIMIT 1)
+               AND NOT EXISTS (SELECT 1 FROM steering_messages WHERE conversation_id = ?3)
+               AND reservation.resource_identity = ?12 AND physical.checkout_identity = ?13
+               AND receipt.attempt_id = ?9 AND receipt.generation = ?7 AND receipt.declared_workflow_version = ?6 AND receipt.process_incarnation = ?10
+               AND delivery.status = 'Accepted' AND delivery.runtime_acceptance_status = 'Accepted' AND transition.transition_id = ?15",
+        )
+        .bind(input.token).bind(input.request_id).bind(input.conversation_id)
+        .bind(to_i64(input.turn_id.0, "turn_id")?)
+        .bind(to_i64(authority.workflow_id.0, "workflow_id")?)
+        .bind(to_i64(authority.declared_workflow_version.0, "workflow_version")?)
+        .bind(to_i64(authority.generation.0, "generation")?)
+        .bind(to_i64(authority.effect_id.0, "effect_id")?)
+        .bind(to_i64(authority.attempt_id.0, "attempt_id")?)
+        .bind(to_i64(authority.process_incarnation.0, "process_incarnation")?)
+        .bind(input.tool_use_id).bind(input.checkout_path).bind(input.checkout_identity).bind(input.leaf_name)
+        .bind(to_i64(DIRECT_TURN_MATERIALIZED_TRANSITION_ID, "transition_id")?)
+        .bind(input.content_sha256)
+        .bind(to_i64(input.content_length, "content_length")?)
+        .execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn admit_managed_file_effect_authoritative(
+        &self,
+        input: &ManagedFileEffectAdmission<'_>,
+    ) -> super::LocalAuthorityResult<bool> {
+        classify_managed_admission(self.admit_managed_file_effect(input).await)
+    }
+
+    pub async fn settle_managed_file_effect_authoritative(
+        &self,
+        token: &str,
+        outcome: ManagedFileEffectOutcome<'_>,
+    ) -> super::LocalAuthorityResult<()> {
+        classify_managed_settlement(self.settle_managed_file_effect(token, outcome).await)
+    }
+
+    pub async fn managed_file_effect_blocker(
+        &self,
+        checkout_identity: &str,
+        conversation_id: &str,
+        turn_id: TurnAuthorityId,
+        tool_use_id: &str,
+        leaf_name: &str,
+    ) -> DbResult<Option<(String, String, String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT effect_token, checkout_path, leaf_name, outcome FROM managed_direct_turn_file_effects
+             WHERE (conversation_id = ?1 AND turn_id = ?2 AND tool_use_id = ?3)
+                OR (checkout_identity = ?4 AND (outcome IN ('admitted', 'uncertain') OR (leaf_name = ?5 AND outcome = 'created')))
+             ORDER BY CASE WHEN outcome IN ('admitted', 'uncertain') THEN 0 ELSE 1 END LIMIT 1",
+        )
+        .bind(conversation_id)
+        .bind(to_i64(turn_id.0, "turn_id")?)
+        .bind(tool_use_id)
+        .bind(checkout_identity)
+        .bind(leaf_name)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn settle_managed_file_effect(
+        &self,
+        token: &str,
+        outcome: ManagedFileEffectOutcome<'_>,
+    ) -> DbResult<bool> {
+        let (code, detail) = match outcome {
+            ManagedFileEffectOutcome::Created => ("created", None),
+            ManagedFileEffectOutcome::Refused(detail) => ("refused", Some(detail)),
+            ManagedFileEffectOutcome::Uncertain(detail) => ("uncertain", Some(detail)),
+        };
+        let result = sqlx::query("UPDATE managed_direct_turn_file_effects SET outcome = ?2, detail = ?3 WHERE effect_token = ?1 AND outcome = 'admitted'")
+            .bind(token).bind(code).bind(detail).execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn adopted_direct_turn_attempt_is_active(

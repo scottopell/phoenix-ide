@@ -3976,7 +3976,7 @@ impl PrivateProjectToolExecutor {
 fn managed_definitions() -> Vec<phoenix_llm::ToolDefinition> {
     [
         ("managed_read", "Read a UTF-8 root-level file from managed checkout two.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false})),
-        ("managed_create", "Creation is unavailable: requests are refused without modifying files.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string"}},"required":["name","content"],"additionalProperties":false})),
+        ("managed_create", "Create a new UTF-8 root-level file in managed checkout two; existing paths are never overwritten.", serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string"}},"required":["name","content"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| phoenix_llm::ToolDefinition { name: name.into(), description: description.into(), input_schema, defer_loading: false }).collect()
 }
 
@@ -3985,6 +3985,14 @@ fn managed_definitions() -> Vec<phoenix_llm::ToolDefinition> {
 #[serde(deny_unknown_fields)]
 struct ManagedReadInput {
     name: String,
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedCreateInput {
+    name: String,
+    content: String,
 }
 
 #[cfg(unix)]
@@ -4016,7 +4024,271 @@ fn managed_read_discards_stale_or_reclaimed_attempt() {
 }
 
 #[cfg(unix)]
+struct ManagedEffectAuthority {
+    fence: Arc<crate::runtime::FatalLocalAuthorityFence>,
+    owner: Arc<crate::runtime::AdmittedOperation>,
+    resolved: bool,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+enum ManagedEffectError {
+    Ordinary(String),
+    Fatal,
+}
+
+#[cfg(unix)]
+impl From<String> for ManagedEffectError {
+    fn from(message: String) -> Self {
+        Self::Ordinary(message)
+    }
+}
+
+#[cfg(unix)]
+impl From<&str> for ManagedEffectError {
+    fn from(message: &str) -> Self {
+        Self::Ordinary(message.to_owned())
+    }
+}
+
+#[cfg(unix)]
+impl ManagedEffectAuthority {
+    fn finish<T>(mut self, result: Result<T, ManagedEffectError>) -> Result<T, ManagedEffectError> {
+        self.resolved = true;
+        result
+    }
+
+    fn established<T>(
+        &self,
+        result: phoenix_db::workflow::LocalAuthorityResult<T>,
+    ) -> Result<T, ManagedEffectError> {
+        match result {
+            phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(value) => Ok(value),
+            phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified => {
+                self.fence.close("managed_file_effect_unclassified");
+                Err(ManagedEffectError::Fatal)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ManagedEffectAuthority {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.fence.close("managed_file_effect_owner_lost");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_effect_unclassified_detached_owner_drains_without_waiter() {
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let custody = ManagedEffectAuthority {
+        owner: Arc::new(fence.try_acquire().unwrap()),
+        fence: Arc::clone(&fence),
+        resolved: false,
+    };
+    let conversation = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = Arc::clone(&conversation).lock_owned().await;
+    let (dispatch_tx, dispatch_rx) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(async move {
+        let _guard = guard;
+        dispatch_rx.await.unwrap();
+        let result = custody
+            .established::<()>(phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified);
+        custody.finish(result)
+    });
+    let waiter = tokio::spawn(async move {
+        let _ = worker.await;
+    });
+    waiter.abort();
+    let _ = waiter.await;
+    dispatch_tx.send(()).unwrap();
+    fence.wait_for_owners().await;
+    assert!(fence.is_closed());
+    assert_eq!(fence.owners_at_first_close(), Some(1));
+    assert_eq!(fence.owner_count(), 0);
+    assert!(fence.try_acquire().is_err());
+    let _released_guard = conversation.lock().await;
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_effect_lost_owner_closes_fence_even_if_waiter_is_dropped() {
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let custody = ManagedEffectAuthority {
+        owner: Arc::new(fence.try_acquire().unwrap()),
+        fence: Arc::clone(&fence),
+        resolved: false,
+    };
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(async move {
+        let _custody = custody;
+        started_tx.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let abort = worker.abort_handle();
+    let waiter = tokio::spawn(async move {
+        let _ = worker.await;
+    });
+    started_rx.await.unwrap();
+    waiter.abort();
+    let _ = waiter.await;
+    assert!(!fence.is_closed());
+    assert_eq!(fence.owner_count(), 1);
+    abort.abort();
+    fence.wait_for_owners().await;
+    assert!(fence.is_closed());
+    assert_eq!(fence.owner_count(), 0);
+    assert!(fence.try_acquire().is_err());
+}
+
+#[cfg(unix)]
+fn managed_create_under_guard<T>(
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    cancel: &tokio_util::sync::CancellationToken,
+    create: impl FnOnce() -> T,
+) -> Option<T> {
+    let _guard = guard;
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some(create())
+}
+
+#[cfg(unix)]
+async fn managed_create_with_custody<T: Send + 'static>(
+    owner: Arc<crate::runtime::AdmittedOperation>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    cancel: tokio_util::sync::CancellationToken,
+    create: impl FnOnce() -> T + Send + 'static,
+) -> Result<Option<T>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let _owner = owner;
+        managed_create_under_guard(guard, &cancel, create)
+    })
+    .await
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_create_cancellation_before_dispatch_skips_effect() {
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = lock.lock_owned().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let outcome: Option<()> =
+        managed_create_under_guard(guard, &cancel, || panic!("cancelled effect ran"));
+    assert!(outcome.is_none());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_create_retains_guard_when_waiter_is_dropped() {
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = Arc::clone(&lock).lock_owned().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stop = cancel.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        managed_create_under_guard(guard, &cancel, || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        done_tx.send(()).unwrap();
+    });
+    started_rx.await.unwrap();
+    stop.cancel();
+    drop(worker);
+    assert!(lock.try_lock().is_err());
+    release_tx.send(()).unwrap();
+    done_rx.await.unwrap();
+    assert!(lock.try_lock().is_ok());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_create_dropped_waiter_keeps_shutdown_drain_until_settlement() {
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let owner = Arc::new(fence.try_acquire().unwrap());
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = Arc::clone(&lock).lock_owned().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+    let (settle_tx, settle_rx) = tokio::sync::oneshot::channel();
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
+            let result =
+                managed_create_with_custody(Arc::clone(&owner), guard, cancel, move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .await
+                .unwrap();
+            assert!(result.is_some());
+            written_tx.send(()).unwrap();
+            settle_rx.await.unwrap();
+            drop(owner);
+            finished_tx.send(()).unwrap();
+        });
+        let _ = worker.await;
+    });
+    started_rx.await.unwrap();
+    waiter.abort();
+    fence.close_for_process_shutdown();
+    let drain = fence.wait_for_owners();
+    tokio::pin!(drain);
+    assert!(matches!(
+        futures::poll!(drain.as_mut()),
+        std::task::Poll::Pending
+    ));
+    assert!(lock.try_lock().is_err());
+    release_tx.send(()).unwrap();
+    written_rx.await.unwrap();
+    assert!(matches!(
+        futures::poll!(drain.as_mut()),
+        std::task::Poll::Pending
+    ));
+    settle_tx.send(()).unwrap();
+    finished_rx.await.unwrap();
+    drain.await;
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_create_worker_panic_keeps_drain_until_settlement() {
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let owner = Arc::new(fence.try_acquire().unwrap());
+    let guard = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+    let result = managed_create_with_custody(
+        Arc::clone(&owner),
+        guard,
+        tokio_util::sync::CancellationToken::new(),
+        || panic!("simulated filesystem worker panic"),
+    )
+    .await;
+    assert!(result.is_err());
+    fence.close_for_process_shutdown();
+    let drain = fence.wait_for_owners();
+    tokio::pin!(drain);
+    assert!(matches!(
+        futures::poll!(drain.as_mut()),
+        std::task::Poll::Pending
+    ));
+    drop(owner);
+    drain.await;
+}
+
+#[cfg(unix)]
 impl PrivateProjectToolExecutor {
+    #[allow(clippy::too_many_lines)]
     async fn execute_managed(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
         let (name, input, schema) = call.into_bound_parts();
         let definition = managed_definitions()
@@ -4033,11 +4305,8 @@ impl PrivateProjectToolExecutor {
             return None;
         }
         let manager = self.manager.upgrade()?;
-        let _guard = manager.lock_message_acceptance(&self.conversation_id).await;
+        let guard = manager.lock_message_acceptance(&self.conversation_id).await;
         let result: Result<ToolOutput, String> = async {
-            if name == "managed_create" {
-                return Err("creation refused: safe authorization across reclaim is unavailable; no file was created".into());
-            }
             let authority = manager.private_followup_dispatch.lock().await
                 .get(&self.conversation_id)
                 .and_then(|registration| registration.dispatched_authority.clone())
@@ -4054,6 +4323,82 @@ impl PrivateProjectToolExecutor {
                 .bind(&request).fetch_one(manager.db().pool()).await.map_err(|error| error.to_string())?;
             if std::path::Path::new(&path) != expected { return Err("managed checkout mapping changed".into()); }
             match name.as_str() {
+                "managed_create" => {
+                    use sha2::{Digest, Sha256};
+                    use std::fmt::Write as _;
+                    let args: ManagedCreateInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+                    crate::tools::managed_project_files::validate_leaf(&args.name).map_err(|error| format!("creation refused: {error}"))?;
+                    let owner = Arc::new(manager.acquire_local_authority_pass().map_err(|()| "creation refused: local authority is shutting down")?);
+                    let tool_use_id = ctx.tool_use_id().ok_or("managed create requires a tool-use identity")?.to_owned();
+                    let cancel = ctx.cancel.clone();
+                    let conversation_id = self.conversation_id.clone();
+                    let repository = manager.db().workflow_repository();
+                    let token = uuid::Uuid::new_v4().to_string();
+                    let mut content_sha256 = String::with_capacity(64);
+                    for byte in Sha256::digest(args.content.as_bytes()) {
+                        write!(content_sha256, "{byte:02x}").expect("writing to a string cannot fail");
+                    }
+                    let custody = ManagedEffectAuthority { fence: Arc::clone(&manager.fatal_local_authority_fence), owner, resolved: false };
+                    let worker = tokio::spawn(async move {
+                      let result = async {
+                        if cancel.is_cancelled() {
+                            return Err("creation cancelled before admission; no file was created".into());
+                        }
+                        let admitted = custody.established(repository.admit_managed_file_effect_authoritative(&phoenix_db::workflow::ManagedFileEffectAdmission {
+                            token: &token, request_id: &request, conversation_id: &conversation_id,
+                            turn_id: phoenix_workflow::TurnAuthorityId(turn.0), authority: &authority,
+                            tool_use_id: &tool_use_id, checkout_path: &path, checkout_identity: &identity,
+                            leaf_name: &args.name, content_sha256: &content_sha256,
+                            content_length: args.content.len() as u64,
+                        }).await)?;
+                        if !admitted {
+                            let blocker = repository.managed_file_effect_blocker(
+                                &identity, &conversation_id, phoenix_workflow::TurnAuthorityId(turn.0), &tool_use_id, &args.name,
+                            ).await.map_err(|error| format!("creation not admitted; unable to inspect prior effect: {error}"))?;
+                            return Err(match blocker {
+                                Some((prior_token, prior_path, prior_name, prior_outcome)) => format!("creation not admitted: prior effect {prior_token} is {prior_outcome}; inspect checkout {prior_path} and file {prior_name}. Admitted or uncertain effects fence the entire checkout; inspection alone does not permit retry."),
+                                None => "creation not admitted: authority changed or a competing effect settled; retry only with a fresh request".into(),
+                            }.into());
+                        }
+                        let inspect = format!("inspect checkout {path} and file {} (effect {token}); uncertain effects fence the checkout and inspection alone does not permit retry", args.name);
+                        if cancel.is_cancelled() {
+                            custody.established(repository.settle_managed_file_effect_authoritative(&token, phoenix_db::workflow::ManagedFileEffectOutcome::Refused("cancelled before file dispatch")).await)?;
+                            return Err("creation cancelled before file dispatch; no file was created".into());
+                        }
+                        let write = managed_create_with_custody(Arc::clone(&custody.owner), guard, cancel, move || {
+                            crate::tools::managed_project_files::create(&expected, &identity, &args.name, args.content.as_bytes())
+                        }).await;
+                        let (outcome, message) = match &write {
+                            Ok(Some(Ok(()))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Created, None),
+                            Ok(None) => (phoenix_db::workflow::ManagedFileEffectOutcome::Refused("cancelled before file dispatch"), Some("creation cancelled before file dispatch; no file was created".into())),
+                            Ok(Some(Err(crate::tools::managed_project_files::CreateError::Refused(error)))) => {
+                                let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                    "creation refused: target already exists; no file was created".to_owned()
+                                } else {
+                                    format!("creation refused: {error}; no file was created")
+                                };
+                                (phoenix_db::workflow::ManagedFileEffectOutcome::Refused("filesystem refused creation"), Some(message))
+                            },
+                            Ok(Some(Err(crate::tools::managed_project_files::CreateError::Partial(error)))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Uncertain("filesystem write or synchronization failed"), Some(format!("creation outcome uncertain: {error}; {inspect}"))),
+                            Err(error) => (phoenix_db::workflow::ManagedFileEffectOutcome::Uncertain("creation worker failed"), Some(format!("creation outcome uncertain: {error}; {inspect}"))),
+                        };
+                        custody.established(repository.settle_managed_file_effect_authoritative(&token, outcome).await)?;
+                        if let Some(message) = message { return Err(message.into()); }
+                        Ok(ToolOutput::success("Created the new file in checkout two."))
+                      }.await;
+                      custody.finish(result)
+                    });
+                    match worker.await {
+                        Ok(Ok(result)) => Ok(result),
+                        Ok(Err(ManagedEffectError::Ordinary(message))) => Err(message),
+                        Ok(Err(ManagedEffectError::Fatal)) => std::future::pending().await,
+                        Err(error) => {
+                            tracing::error!(%error, "managed file effect owner lost");
+                            manager.signal_fatal_local_authority("managed_file_effect_owner_lost");
+                            std::future::pending().await
+                        }
+                    }
+                }
                 "managed_read" => {
                     let args: ManagedReadInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
                     let bytes = crate::tools::managed_project_files::read(&expected, &identity, &args.name).map_err(|error| format!("read refused: {error}"))?;

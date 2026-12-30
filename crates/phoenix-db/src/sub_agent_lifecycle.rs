@@ -3472,8 +3472,10 @@ mod tests {
 
         let db = Database::open(path).await.unwrap();
         assert_eq!(
-            migrations::run_pending_migrations(db.pool()).await.unwrap(),
-            3
+            migrations::run_pending_migrations(db.pool()).await.unwrap() as usize,
+            migrations::migration_identities()
+                .filter(|(version, _)| *version > 238)
+                .count()
         );
         let terminal_after: (String, Option<i64>, String) = sqlx::query_as("SELECT execution_authority, parent_accepted_at_unix_micros, terminal_cause FROM sub_agent_runs WHERE run_id='child'")
             .fetch_one(db.pool()).await.unwrap();
