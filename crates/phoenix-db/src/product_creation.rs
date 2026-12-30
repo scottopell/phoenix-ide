@@ -11502,6 +11502,7 @@ mod product_creation_tests {
         assert!(db.next_product_creation_deadline().await.unwrap().is_some());
         db.test_set_product_creation_now(after);
         assert_disabled_managed_delivery(&db, after).await;
+        db.test_set_product_creation_now(phoenix_time::utc_now());
         let ordinary = staged_delivery(&db, "ordinary-control").await;
         let ordinary_after = ordinary.claim.lease_until + chrono::Duration::seconds(1);
         db.test_set_product_creation_now(after);
