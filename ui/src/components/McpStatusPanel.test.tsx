@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { flushSync } from 'react-dom';
 import { api, type McpReloadResult, type McpServerStatus } from '../api';
 import { McpConnectionsPage } from '../pages/McpConnectionsPage';
 import { McpStatusPanel } from './McpStatusPanel';
@@ -625,6 +626,31 @@ describe('ready MCP reauthorization', () => {
     await waitFor(() => expect(getMcpStatus).toHaveBeenCalledTimes(1));
     expect(getResult).toHaveBeenCalledTimes(1);
     await act(async () => completeOld('saved'));
+    expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
+    expect(getResult).toHaveBeenCalledTimes(2);
+    await act(async () => completeFresh('superseded'));
+    expect(screen.getByText(/This sign-in was superseded/)).toBeVisible();
+  });
+
+  it('does not replay an older saved response queued before a higher-priority refresh', async () => {
+    let completeOld!: (result: 'saved') => void;
+    let completeFresh!: (result: 'superseded') => void;
+    getResult.mockReturnValueOnce(new Promise(resolve => { completeOld = resolve; }));
+    getResult.mockReturnValueOnce(new Promise(resolve => { completeFresh = resolve; }));
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await startSignIn();
+    await screen.findByRole('link', continueToProvider);
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    getMcpStatus.mockResolvedValue([eligible]);
+    fireEvent.click(refresh);
+    await waitFor(() => expect(getResult).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      completeOld('saved');
+      // The promise handler queues its update before the discrete Refresh action commits.
+      await Promise.resolve();
+      flushSync(() => { refresh.click(); });
+    });
     expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
     expect(getResult).toHaveBeenCalledTimes(2);
     await act(async () => completeFresh('superseded'));

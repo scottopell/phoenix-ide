@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useId } from 'react';
+import { useState, useEffect, useCallback, useRef, useId, type SetStateAction } from 'react';
 import { api } from '../api';
 import type { McpReauthorizationResult, McpServerStatus, RemovableGmailDesktopGrant } from '../api';
 import { GroundingSection, GroundingState } from './GroundingPanel';
@@ -106,8 +106,16 @@ function McpReauthorization({ name, status, refreshStatus, manualRefreshAt, show
   manualRefreshAt: number | undefined;
   showError: McpStatusPanelProps['showError'];
 }) {
-  const [state, setState] = useState<Reauthorization>({ kind: 'idle' });
-  const [observedManualRefresh, setObservedManualRefresh] = useState(manualRefreshAt);
+  const [row, setRow] = useState<{ state: Reauthorization; observedManualRefresh: number | undefined }>(
+    { state: { kind: 'idle' }, observedManualRefresh: manualRefreshAt },
+  );
+  const { state } = row;
+  const setState = useCallback((update: SetStateAction<Reauthorization>) => {
+    setRow(previous => {
+      const next = typeof update === 'function' ? update(previous.state) : update;
+      return next === previous.state ? previous : { ...previous, state: next };
+    });
+  }, []);
   const confirmationDetails = useId();
   const confirmation = useRef<HTMLDivElement>(null);
   const signInButton = useRef<HTMLButtonElement>(null);
@@ -156,7 +164,7 @@ function McpReauthorization({ name, status, refreshStatus, manualRefreshAt, show
       refreshStatus();
     }, REAUTHORIZATION_WINDOW_MS);
     return () => clearTimeout(timer);
-  }, [linkAttempt, refreshStatus]);
+  }, [linkAttempt, refreshStatus, setState]);
 
   useEffect(() => {
     if (!tracking) return;
@@ -173,7 +181,7 @@ function McpReauthorization({ name, status, refreshStatus, manualRefreshAt, show
       window.removeEventListener('focus', returned);
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [refreshStatus, tracking]);
+  }, [refreshStatus, setState, tracking]);
 
   useEffect(() => {
     if (checkingAttempt === undefined || lookup === undefined) return;
@@ -192,11 +200,13 @@ function McpReauthorization({ name, status, refreshStatus, manualRefreshAt, show
     };
     void api.getMcpReauthorizationResult(name, checkingAttempt).then(record, () => record('unverified'));
     return () => { active = false; };
-  }, [checkingAttempt, lookup, name]);
+  }, [checkingAttempt, lookup, name, setState]);
 
-  if (manualRefreshAt !== observedManualRefresh) {
-    setObservedManualRefresh(manualRefreshAt);
-    if (manualRefreshAt !== undefined) setState(recheckResult(state, manualRefreshAt));
+  if (manualRefreshAt !== row.observedManualRefresh) {
+    setRow(previous => ({
+      observedManualRefresh: manualRefreshAt,
+      state: manualRefreshAt === undefined ? previous.state : recheckResult(previous.state, manualRefreshAt),
+    }));
   }
 
   if (current) {
