@@ -959,7 +959,8 @@ rule StartReadyReauthorization {
         -- ceiling before discovery. Before preparing the exact Gmail management
         -- replacement (REQ-MCP-025), show its additional permissions.
         -- Legacy discovery may use a provider challenge under the exact saved
-        -- ceiling; other modes keep their established explicit scope selection.
+        -- ceiling, including a scope-only challenge when same-origin discovery
+        -- is allowed. Other modes keep their established explicit scope selection.
         -- Only the trusted slot's legacyGoogleIdentityScopes opt-in, bound to
         -- its resource, issuer, endpoints, and retained client, permits the two
         -- Google identity equivalents in the request and returned-grant subset

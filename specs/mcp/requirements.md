@@ -1037,7 +1037,9 @@ If protected-resource metadata cannot be discovered directly, the ready start
 MAY request only an `initialize` challenge from the exact configured endpoint,
 without credentials, session ID, redirects, or follow-up MCP operations. The
 challenge may contribute scope only to normal legacy first-login discovery,
-under the same saved ceiling check. That path SHALL refuse ambiguous challenges,
+under the same saved ceiling check. When same-origin authorization-server
+fallback is permitted, that path SHALL preserve valid scope evidence even if
+the challenge has no `resource_metadata` link. That path SHALL refuse ambiguous challenges,
 including repeated header values or repeated parameter names, before publishing
 a link. Other ready paths use the challenge only for metadata.
 

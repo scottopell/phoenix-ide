@@ -3194,9 +3194,7 @@ async fn ready_resource_metadata_challenge(
         };
         oauth::parse_bearer_challenge(value)
     };
-    Ok(challenge
-        .contains_key("resource_metadata")
-        .then_some(challenge))
+    Ok((strict || challenge.contains_key("resource_metadata")).then_some(challenge))
 }
 
 async fn discover_oauth_resource_metadata(
@@ -3222,25 +3220,34 @@ async fn discover_oauth_resource_metadata(
             if bound_legacy_proxy && matches!(error, oauth::OAuthRequestError::Rejected(_)) {
                 return Err(error);
             }
-            let Some(discovered) = ready_resource_metadata_challenge(url, strict).await? else {
-                if strict && !bound_legacy_proxy && !issuer_retained {
-                    return oauth::discover_protected_resource_metadata(
+            match ready_resource_metadata_challenge(url, strict).await? {
+                Some(discovered) if discovered.contains_key("resource_metadata") => {
+                    let prm = oauth::discover_protected_resource_metadata(
+                        client,
+                        url,
+                        &discovered,
+                        discovery,
+                    )
+                    .await?;
+                    if strict {
+                        *challenge = discovered;
+                    }
+                    Ok(prm)
+                }
+                discovered if strict && !bound_legacy_proxy && !issuer_retained => {
+                    if let Some(discovered) = discovered {
+                        *challenge = discovered;
+                    }
+                    oauth::discover_protected_resource_metadata(
                         client,
                         url,
                         challenge,
                         AllowOriginFallback,
                     )
-                    .await;
+                    .await
                 }
-                return Err(error);
-            };
-            let prm =
-                oauth::discover_protected_resource_metadata(client, url, &discovered, discovery)
-                    .await?;
-            if strict {
-                *challenge = discovered;
+                Some(_) | None => Err(error),
             }
-            Ok(prm)
         }
         result => result,
     }
