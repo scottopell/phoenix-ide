@@ -615,6 +615,7 @@ pub(crate) async fn project_named_local_tx(
         results
             .iter()
             .rev()
+            .filter(|result| result.protocol == ToolDiscoveryProtocol::Function)
             .flat_map(|result| &result.tools)
             .filter(|&tool| {
                 live_deferred
