@@ -653,3 +653,5 @@ Connected-host dictation and explicit audio release: [408](408_connected-host-di
 [409](409_recoverable-segmented-dictation.md) — recoverable foreground recording, bounded local previews and explicit upload.
 
 [410](410_use-signed-phoenix-sidecar-for-gguf-dictation.md) — a recording-scoped GGUF worker in the signed Phoenix binary.
+
+[411](411_safe-dictation-controls.md) — one-tap dictation, non-destructive Escape and deliberate discard.

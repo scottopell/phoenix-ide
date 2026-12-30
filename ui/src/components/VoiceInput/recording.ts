@@ -118,9 +118,9 @@ export class Recording {
   get empty() { return this.saved + this.filled + this.queued === 0; }
 
   private failStorage() {
-    if (this.storageFailure || this.closed) return;
+    if (this.storageFailure || (this.closed && !this.interrupted)) return;
     this.storageFailure = true;
-    this.onStorageError();
+    if (!this.closed) this.onStorageError();
   }
 
   append(packet: ArrayBuffer) {

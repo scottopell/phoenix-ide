@@ -610,6 +610,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
               )}
               <textarea
                 ref={textareaRef}
+                hidden={voice.replacesField}
                 className="new-conv-textarea"
                 placeholder={inputPlaceholder}
                 rows={3}
@@ -766,6 +767,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
           )}
           <textarea
             ref={mobileRef}
+            hidden={voice.replacesField}
             className="new-conv-textarea-mobile"
             placeholder={inputPlaceholder}
             rows={2}

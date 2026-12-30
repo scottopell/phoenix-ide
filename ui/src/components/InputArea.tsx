@@ -759,6 +759,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
       )}
       {convState.type === 'awaiting_continuation' && !retainComposerDuringContinuation ? null : (
         <form
+          hidden={voice.replacesField && !agentWorking}
           className={`input-textarea-wrap${agentWorking ? ' input-textarea-wrap--working' : ''}`}
           onSubmit={(event) => {
             event.preventDefault();
@@ -767,6 +768,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
         >
           <textarea
             ref={textareaRef}
+            hidden={voice.replacesField}
             id="message-input"
             placeholder={placeholder}
             rows={1}
