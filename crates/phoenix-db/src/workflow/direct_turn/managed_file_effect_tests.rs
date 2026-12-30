@@ -226,7 +226,7 @@ async fn lost_write_acknowledgements_are_unclassified_and_do_not_enable_replay()
         DurableFactEstablished(false)
     );
     assert!(repo
-        .settle_managed_file_effect("token", ManagedFileEffectOutcome::Uncertain("partial"))
+        .settle_managed_file_effect("effect", ManagedFileEffectOutcome::Uncertain("partial"))
         .await
         .unwrap());
     assert_eq!(
@@ -234,7 +234,7 @@ async fn lost_write_acknowledgements_are_unclassified_and_do_not_enable_replay()
         DurableFactUnclassified
     );
     assert_eq!(
-        repo.settle_managed_file_effect_authoritative("token", ManagedFileEffectOutcome::Created)
+        repo.settle_managed_file_effect_authoritative("effect", ManagedFileEffectOutcome::Created)
             .await,
         DurableFactUnclassified
     );
