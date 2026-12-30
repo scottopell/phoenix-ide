@@ -210,3 +210,41 @@ async fn durable_admission_survives_turn_cancellation_and_attempt_reclaim() {
     .unwrap();
     assert_eq!(row.0, "created");
 }
+
+#[tokio::test]
+async fn lost_write_acknowledgements_are_unclassified_and_do_not_enable_replay() {
+    use crate::workflow::LocalAuthorityResult::{DurableFactEstablished, DurableFactUnclassified};
+    let pool = fixture().await;
+    let repo = WorkflowRepository::new(pool);
+    let authority = authority();
+    let first = admission(&authority);
+    assert!(repo.admit_managed_file_effect(&first).await.unwrap());
+    assert_eq!(
+        super::classify_managed_admission(Err(crate::DbError::Sqlx(sqlx::Error::PoolClosed))),
+        DurableFactUnclassified
+    );
+    assert_eq!(
+        repo.admit_managed_file_effect_authoritative(&first).await,
+        DurableFactEstablished(false)
+    );
+    assert!(repo
+        .settle_managed_file_effect("token", ManagedFileEffectOutcome::Uncertain("partial"))
+        .await
+        .unwrap());
+    assert_eq!(
+        super::classify_managed_settlement(Err(crate::DbError::Sqlx(sqlx::Error::PoolClosed))),
+        DurableFactUnclassified
+    );
+    assert_eq!(
+        repo.settle_managed_file_effect_authoritative("token", ManagedFileEffectOutcome::Created)
+            .await,
+        DurableFactUnclassified
+    );
+    let mut next = admission(&authority);
+    next.token = "next";
+    next.tool_use_id = "next-call";
+    assert_eq!(
+        repo.admit_managed_file_effect_authoritative(&next).await,
+        DurableFactEstablished(false)
+    );
+}

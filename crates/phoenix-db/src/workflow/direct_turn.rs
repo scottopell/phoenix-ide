@@ -76,6 +76,30 @@ impl AcceptAuthoritativeTurn {
     }
 }
 
+fn classify_managed_admission(result: DbResult<bool>) -> super::LocalAuthorityResult<bool> {
+    match result {
+        Ok(admitted) => super::LocalAuthorityResult::DurableFactEstablished(admitted),
+        Err(error) => {
+            tracing::error!(%error, "managed file effect admission unclassified");
+            super::LocalAuthorityResult::DurableFactUnclassified
+        }
+    }
+}
+
+fn classify_managed_settlement(result: DbResult<bool>) -> super::LocalAuthorityResult<()> {
+    match result {
+        Ok(true) => super::LocalAuthorityResult::DurableFactEstablished(()),
+        Ok(false) => {
+            tracing::error!("managed file effect settlement matched no admitted row");
+            super::LocalAuthorityResult::DurableFactUnclassified
+        }
+        Err(error) => {
+            tracing::error!(%error, "managed file effect settlement unclassified");
+            super::LocalAuthorityResult::DurableFactUnclassified
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedFileEffectAdmission<'a> {
     pub token: &'a str,
@@ -2262,6 +2286,21 @@ impl WorkflowRepository {
         .bind(to_i64(input.content_length, "content_length")?)
         .execute(&self.pool).await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn admit_managed_file_effect_authoritative(
+        &self,
+        input: &ManagedFileEffectAdmission<'_>,
+    ) -> super::LocalAuthorityResult<bool> {
+        classify_managed_admission(self.admit_managed_file_effect(input).await)
+    }
+
+    pub async fn settle_managed_file_effect_authoritative(
+        &self,
+        token: &str,
+        outcome: ManagedFileEffectOutcome<'_>,
+    ) -> super::LocalAuthorityResult<()> {
+        classify_managed_settlement(self.settle_managed_file_effect(token, outcome).await)
     }
 
     pub async fn managed_file_effect_blocker(

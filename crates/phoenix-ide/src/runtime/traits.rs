@@ -4024,6 +4024,90 @@ fn managed_read_discards_stale_or_reclaimed_attempt() {
 }
 
 #[cfg(unix)]
+struct ManagedEffectAuthority {
+    fence: Arc<crate::runtime::FatalLocalAuthorityFence>,
+    owner: Arc<crate::runtime::AdmittedOperation>,
+    resolved: bool,
+}
+
+#[cfg(unix)]
+impl ManagedEffectAuthority {
+    async fn established<T>(&self, result: phoenix_db::workflow::LocalAuthorityResult<T>) -> T {
+        match result {
+            phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(value) => value,
+            phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified => {
+                self.fence.close("managed_file_effect_unclassified");
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ManagedEffectAuthority {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.fence.close("managed_file_effect_owner_lost");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_effect_unclassified_closes_fence_before_owner_releases() {
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let custody = ManagedEffectAuthority {
+        owner: Arc::new(fence.try_acquire().unwrap()),
+        fence: Arc::clone(&fence),
+        resolved: false,
+    };
+    let task = tokio::spawn(async move {
+        custody
+            .established::<()>(phoenix_db::workflow::LocalAuthorityResult::DurableFactUnclassified)
+            .await;
+        panic!("unclassified authority published an ordinary result");
+    });
+    tokio::task::yield_now().await;
+    assert!(fence.is_closed());
+    assert_eq!(fence.owner_count(), 1);
+    assert!(fence.try_acquire().is_err());
+    task.abort();
+    let _ = task.await;
+    assert_eq!(fence.owner_count(), 0);
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_effect_lost_owner_closes_fence_even_if_waiter_is_dropped() {
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let custody = ManagedEffectAuthority {
+        owner: Arc::new(fence.try_acquire().unwrap()),
+        fence: Arc::clone(&fence),
+        resolved: false,
+    };
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(async move {
+        let _custody = custody;
+        started_tx.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let abort = worker.abort_handle();
+    let waiter = tokio::spawn(async move {
+        let _ = worker.await;
+    });
+    started_rx.await.unwrap();
+    waiter.abort();
+    let _ = waiter.await;
+    assert!(!fence.is_closed());
+    assert_eq!(fence.owner_count(), 1);
+    abort.abort();
+    fence.wait_for_owners().await;
+    assert!(fence.is_closed());
+    assert_eq!(fence.owner_count(), 0);
+    assert!(fence.try_acquire().is_err());
+}
+
+#[cfg(unix)]
 fn managed_create_under_guard<T>(
     guard: tokio::sync::OwnedMutexGuard<()>,
     cancel: &tokio_util::sync::CancellationToken,
@@ -4216,17 +4300,19 @@ impl PrivateProjectToolExecutor {
                     for byte in Sha256::digest(args.content.as_bytes()) {
                         write!(content_sha256, "{byte:02x}").expect("writing to a string cannot fail");
                     }
+                    let mut custody = ManagedEffectAuthority { fence: Arc::clone(&manager.fatal_local_authority_fence), owner, resolved: false };
                     let worker = tokio::spawn(async move {
+                      let result = async {
                         if cancel.is_cancelled() {
                             return Err("creation cancelled before admission; no file was created".to_owned());
                         }
-                        let admitted = repository.admit_managed_file_effect(&phoenix_db::workflow::ManagedFileEffectAdmission {
+                        let admitted = custody.established(repository.admit_managed_file_effect_authoritative(&phoenix_db::workflow::ManagedFileEffectAdmission {
                             token: &token, request_id: &request, conversation_id: &conversation_id,
                             turn_id: phoenix_workflow::TurnAuthorityId(turn.0), authority: &authority,
                             tool_use_id: &tool_use_id, checkout_path: &path, checkout_identity: &identity,
                             leaf_name: &args.name, content_sha256: &content_sha256,
                             content_length: args.content.len() as u64,
-                        }).await.map_err(|error| format!("creation admission outcome unknown: {error}; inspect checkout {path} and file {}. Do not retry until durable custody is resolved", args.name))?;
+                        }).await).await;
                         if !admitted {
                             let blocker = repository.managed_file_effect_blocker(
                                 &identity, &conversation_id, phoenix_workflow::TurnAuthorityId(turn.0), &tool_use_id, &args.name,
@@ -4238,12 +4324,10 @@ impl PrivateProjectToolExecutor {
                         }
                         let inspect = format!("inspect checkout {path} and file {} (effect {token}); uncertain effects fence the checkout and inspection alone does not permit retry", args.name);
                         if cancel.is_cancelled() {
-                            if !repository.settle_managed_file_effect(&token, phoenix_db::workflow::ManagedFileEffectOutcome::Refused("cancelled before file dispatch")).await.map_err(|error| format!("creation settlement uncertain: {error}; {inspect}"))? {
-                                return Err(format!("creation settlement uncertain; {inspect}"));
-                            }
+                            custody.established(repository.settle_managed_file_effect_authoritative(&token, phoenix_db::workflow::ManagedFileEffectOutcome::Refused("cancelled before file dispatch")).await).await;
                             return Err("creation cancelled before file dispatch; no file was created".into());
                         }
-                        let write = managed_create_with_custody(Arc::clone(&owner), guard, cancel, move || {
+                        let write = managed_create_with_custody(Arc::clone(&custody.owner), guard, cancel, move || {
                             crate::tools::managed_project_files::create(&expected, &identity, &args.name, args.content.as_bytes())
                         }).await;
                         let (outcome, message) = match &write {
@@ -4260,14 +4344,21 @@ impl PrivateProjectToolExecutor {
                             Ok(Some(Err(crate::tools::managed_project_files::CreateError::Partial(error)))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Uncertain("filesystem write or synchronization failed"), Some(format!("creation outcome uncertain: {error}; {inspect}"))),
                             Err(error) => (phoenix_db::workflow::ManagedFileEffectOutcome::Uncertain("creation worker failed"), Some(format!("creation outcome uncertain: {error}; {inspect}"))),
                         };
-                        if !repository.settle_managed_file_effect(&token, outcome).await.map_err(|error| format!("creation settlement uncertain: {error}; {inspect}"))? {
-                            return Err(format!("creation settlement uncertain; {inspect}"));
-                        }
-                        drop(owner);
+                        custody.established(repository.settle_managed_file_effect_authoritative(&token, outcome).await).await;
                         if let Some(message) = message { return Err(message); }
                         Ok(ToolOutput::success("Created the new file in checkout two."))
+                      }.await;
+                      custody.resolved = true;
+                      result
                     });
-                    worker.await.map_err(|error| format!("creation worker outcome uncertain: {error}; inspect the requested checkout and file; do not retry until durable custody is resolved"))?
+                    match worker.await {
+                        Ok(result) => result,
+                        Err(error) => {
+                            tracing::error!(%error, "managed file effect owner lost");
+                            manager.signal_fatal_local_authority("managed_file_effect_owner_lost");
+                            std::future::pending().await
+                        }
+                    }
                 }
                 "managed_read" => {
                     let args: ManagedReadInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
