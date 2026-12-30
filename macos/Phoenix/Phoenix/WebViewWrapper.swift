@@ -68,6 +68,7 @@ final class PrimaryDocument {
         if grant == nil { grant = Grant() }
     }
 
+    var reportForSpeech: Int? { lastSequence > 0 ? lastSequence : nil }
     func isCurrentReport(_ sequence: Int) -> Bool { sequence == lastSequence }
     func revokeSpeech() { grant = nil }
     func speechGrant(for value: String) -> Grant? { generation == value ? grant : nil }
@@ -76,6 +77,18 @@ final class PrimaryDocument {
 @MainActor
 final class PrimaryNavigation {
     private var provisional: AnyObject?
+    private(set) var requiresConfigurationID = false
+
+    func configurationChanged() {
+        requiresConfigurationID = true
+        document?.revokeSpeech()
+    }
+
+    func permits(_ supplied: String?, current: String) -> Bool {
+        if let supplied { return supplied == current }
+        return !requiresConfigurationID
+    }
+
     private(set) var document: PrimaryDocument?
 
     func start(_ navigation: AnyObject) { provisional = navigation }
@@ -175,8 +188,8 @@ struct WebViewWrapper: NSViewRepresentable {
         configuration.websiteDataStore = storagePartition.dataStore
         configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
         configuration.mediaTypesRequiringUserActionForPlayback = []
-        if let runtime = MacDictation.Runtime.installed() {
-            context.coordinator.dictation = MacDictation(runtime: runtime)
+        if case .attached = storagePartition {
+            context.coordinator.dictation = MacDictation.Runtime.installed().map(MacDictation.init(runtime:))
             context.coordinator.canDictateOnMac = canDictateOnMac
             configuration.userContentController.addScriptMessageHandler(context.coordinator, contentWorld: .page, name: "phoenixDictation")
         }
@@ -189,6 +202,7 @@ struct WebViewWrapper: NSViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         context.coordinator.webView = webView
+        browserEnvironment.primaryCoordinator = context.coordinator
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         let initialURL = initialPath.map { origin.url(path: $0) } ?? origin.url
@@ -200,6 +214,9 @@ struct WebViewWrapper: NSViewRepresentable {
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
         coordinator.retireDocument()
+        if coordinator.browserEnvironment.primaryCoordinator === coordinator {
+            coordinator.browserEnvironment.primaryCoordinator = nil
+        }
         coordinator.webView = nil
         webView.navigationDelegate = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "phoenixDictation", contentWorld: .page)
@@ -236,6 +253,19 @@ struct WebViewWrapper: NSViewRepresentable {
         private func resetDictation() {
             document?.revokeSpeech()
             dictation?.cancel()
+        }
+
+        func updateLocalDictation(_ replacement: MacDictation?) {
+            resetDictation()
+            dictation = replacement
+            primary.configurationChanged()
+            guard let webView, role == .primary, let document else { return }
+            webView.evaluateJavaScript("window.dispatchEvent(new Event('phoenix:mac-dictation-reset'))")
+            if replacement != nil, canDictateOnMac(), let sequence = document.reportForSpeech {
+                verifySpeechOwner(webView, document: document, sequence: sequence)
+            } else {
+                webView.evaluateJavaScript("window.dispatchEvent(new Event('phoenix:mac-dictation'))")
+            }
         }
 
         func retireDocument() {
@@ -277,12 +307,17 @@ struct WebViewWrapper: NSViewRepresentable {
                 do {
                     let result: Any
                     switch kind {
-                    case "available": result = ["models": await dictation.available()]
+                    case "available":
+                        guard body["pinConfiguration"] as? Bool == true || !self.primary.requiresConfigurationID else {
+                            throw MacDictation.Failure.unavailable
+                        }
+                        result = ["models": await dictation.available(), "configurationID": dictation.configurationID]
                     case "cancel", "transcribe":
                         guard let raw = body["id"] as? String, let id = UUID(uuidString: raw) else { throw MacDictation.Failure.invalid }
                         if kind == "cancel" { dictation.cancel(id); result = true }
                         else {
-                            guard let rawModel = body["model"] as? String,
+                            guard self.primary.permits(body["configurationID"] as? String, current: dictation.configurationID),
+                                  let rawModel = body["model"] as? String,
                                   let model = MacDictation.Model(rawValue: rawModel),
                                   let pcm = body["pcm"] as? String else { throw MacDictation.Failure.invalid }
                             result = try await dictation.transcribe(id: id, model: model, payload: pcm)
@@ -585,6 +620,7 @@ struct WebViewWrapper: NSViewRepresentable {
         }
 
         private func verifySpeechOwner(_ webView: WKWebView, document: PrimaryDocument, sequence: Int) {
+            guard let runtime = dictation else { return }
             Task { @MainActor [weak self, weak webView] in
                 guard let webView, self?.document === document, document.isCurrentReport(sequence) else { return }
                 let verified = try? await webView.callAsyncJavaScript("""
@@ -596,7 +632,7 @@ struct WebViewWrapper: NSViewRepresentable {
                     const status = await response.json();
                     return status.auth_required === true && status.authenticated === true;
                     """, arguments: [:], in: nil, contentWorld: .defaultClient)
-                guard let self, self.webView === webView, self.document === document,
+                guard let self, self.dictation === runtime, self.webView === webView, self.document === document,
                       document.isCurrentReport(sequence) else { return }
                 let owner = (verified as? Bool) == true && self.canDictateOnMac()
                     && webView.url.map { self.origin.exactlyMatches($0) } == true
@@ -641,6 +677,7 @@ struct WebViewWrapper: NSViewRepresentable {
 
 @MainActor
 final class BrowserEnvironment {
+    weak var primaryCoordinator: WebViewWrapper.Coordinator?
     let popupManager = PopupWindowManager()
     let downloadManager = DownloadManager()
 

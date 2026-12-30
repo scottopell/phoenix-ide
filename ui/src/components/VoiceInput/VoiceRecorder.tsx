@@ -46,7 +46,7 @@ export function useDictation(editor: Editor) {
   const current = useRef<Phase | null>(null);
   const [phase, render] = useState<Phase | null>(null);
   const [hostModels, setHostModels] = useState<Model[]>([]);
-  const [macModels, setMacModels] = useState<Model[]>([]);
+  const [macRoutes, setMacRoutes] = useState<Destination[]>([]);
   const [previous, setPrevious] = useState(previousRoute);
   const [undo, setUndo] = useState<{ original: Selection; after: string; revision: unknown } | null>(null);
   const pendingSelection = useRef<{ value: string; start: number; end: number } | null>(null);
@@ -111,16 +111,28 @@ export function useDictation(editor: Editor) {
     const checkMac = () => {
       const own = ++generation;
       void macAvailable().catch(() => []).then(ok => {
-        if (!controller.signal.aborted && own === generation) setMacModels(ok);
+        if (!controller.signal.aborted && own === generation) setMacRoutes(ok);
       });
+    };
+    const resetMac = () => {
+      generation++;
+      setMacRoutes([]);
+      const live = current.current;
+      if (!live) return;
+      const destination = 'target' in live ? live.target.destination : live.kind === 'processing' ? live.destination : null;
+      if (destination?.location === 'mac') {
+        actions.current.cancel();
+      }
     };
     check();
     checkMac();
+    window.addEventListener('phoenix:mac-dictation-reset', resetMac);
     window.addEventListener('phoenix:mac-dictation', checkMac);
     window.addEventListener('online', check);
     window.addEventListener('pageshow', check);
     return () => {
       controller.abort();
+      window.removeEventListener('phoenix:mac-dictation-reset', resetMac);
       window.removeEventListener('phoenix:mac-dictation', checkMac);
       window.removeEventListener('online', check);
       window.removeEventListener('pageshow', check);
@@ -148,8 +160,10 @@ export function useDictation(editor: Editor) {
     const attempt: Phase = { kind: 'processing', request, destination };
     show(attempt);
     const timer = window.setTimeout(() => request.abort(), 60_000);
-    const update = destination.location === 'mac' ? setMacModels : setHostModels;
-    const forget = () => update(ids => ids.filter(id => id !== destination.model));
+    const forget = () => {
+      if (destination.location === 'mac') setMacRoutes(routes => routes.filter(r => r.model !== destination.model));
+      else setHostModels(ids => ids.filter(id => id !== destination.model));
+    };
     let message = `Could not transcribe on ${routeLabel(destination)}.`;
     try {
       const { status, text } = await submit(destination, clip, request.signal);
@@ -159,7 +173,8 @@ export function useDictation(editor: Editor) {
       if (status === 422) { show({ kind: 'error', message: 'No speech detected. Record again.' }); return; }
       if (status === 429) message = 'Transcriber is busy.';
       if (text) {
-        update(ids => ids.includes(destination.model) ? ids : [...ids, destination.model]);
+        if (destination.location === 'mac') setMacRoutes(routes => routes.some(r => r.model === destination.model) ? routes : [...routes, destination]);
+        else setHostModels(ids => ids.includes(destination.model) ? ids : [...ids, destination.model]);
         const live = latest.current;
         if (live.value !== selection.before || live.revision?.() !== selection.revision) {
           show({ kind: 'conflict', text });
@@ -188,10 +203,11 @@ export function useDictation(editor: Editor) {
 
   async function start(destination: Destination) {
     if (document.hidden || phase?.kind !== 'choose' || !Object.is(current.current, phase)) return;
-    if (!choices.some(route => routeKey(route) === routeKey(destination))) return;
+    const availableRoute = choices.find(route => routeKey(route) === routeKey(destination));
+    if (!availableRoute) return;
     setPrevious(destination);
     try { localStorage.setItem(preference, routeKey(destination)); } catch { /* In-memory preference only. */ }
-    const target = { selection: snapshot(latest.current), destination };
+    const target = { selection: snapshot(latest.current), destination: availableRoute };
     let capture: Capture | undefined;
     try {
       capture = new Capture();
@@ -255,7 +271,7 @@ export function useDictation(editor: Editor) {
   }, [phase]);
 
   const choices: Destination[] = [
-    ...macModels.map(model => ({ location: 'mac' as const, model })),
+    ...macRoutes,
     ...hostModels.map(model => ({ location: 'host' as const, model })),
   ];
   const legacy = !!browserRecognizer();

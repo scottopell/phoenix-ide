@@ -5,7 +5,7 @@ export const models = {
   'whisper-large-v3': 'Whisper large-v3',
 } as const;
 export type Model = keyof typeof models;
-export type Destination = { location: 'mac' | 'host'; model: Model };
+export type Destination = { location: 'host'; model: Model } | { location: 'mac'; model: Model; configurationID?: string | undefined };
 export const preference = 'phoenix:dictation:route:v1';
 export function routeKey(route: Destination) { return `${route.location}:${route.model}`; }
 export function routeLabel(route: Destination) {
@@ -47,7 +47,10 @@ function macChannel() {
 }
 
 export async function macAvailable() {
-  return advertised(await macChannel()?.({ kind: 'available' }));
+  const result: unknown = await macChannel()?.({ kind: 'available', pinConfiguration: true });
+  const configurationID = result && typeof result === 'object' && 'configurationID' in result && typeof result.configurationID === 'string'
+    ? result.configurationID : undefined;
+  return advertised(result).map(model => ({ location: 'mac' as const, model, configurationID }));
 }
 
 export async function submit(destination: Destination, clip: Blob, signal: AbortSignal): Promise<{ status: number; text?: string }> {
@@ -73,7 +76,7 @@ export async function submit(destination: Destination, clip: Blob, signal: Abort
   const cancel = () => { void send({ kind: 'cancel', id }).catch(() => {}); };
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    const text = await send({ kind: 'transcribe', id, model: destination.model, pcm: btoa(chunks.join('')) });
+    const text = await send({ kind: 'transcribe', id, model: destination.model, configurationID: destination.configurationID, pcm: btoa(chunks.join('')) });
     if (typeof text !== 'string') return { status: 503 };
     return text.trim() ? { status: 200, text: text.trim() } : { status: 422 };
   } finally {
