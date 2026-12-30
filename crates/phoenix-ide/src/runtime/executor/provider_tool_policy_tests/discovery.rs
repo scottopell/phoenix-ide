@@ -469,3 +469,174 @@ async fn terminal_clear_with_hosted_discovery_persists_across_idle_and_reopen() 
     drop(resumed);
     reopened.pool().close().await;
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn active_direct_turn_terminal_clear_with_hosted_discovery_persists_across_idle_and_reopen() {
+    use phoenix_core::domain::sm_event::{
+        DirectTurnAttemptAuthority, PreparedDirectTurnDelivery, PreparedDirectTurnPayload,
+        SubmittedDirectTurnExpansionPolicy, SubmittedDirectTurnIdentity,
+    };
+    use phoenix_db::workflow::{AcceptAuthoritativeTurn, ClaimAuthoritativeTurnInput};
+    use phoenix_workflow::{
+        AcceptedDisposition, ClientTurnKey, ConversationAuthority, LeaseExpiry, PreparedTurn,
+        ProcessIncarnation, Timestamp, TurnOutcome,
+    };
+
+    let directory = tempfile::TempDir::new().unwrap();
+    let path = directory.path().join("hosted_direct_turn_terminal.db");
+    let db = Database::open_migrated_for_test(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let client = Arc::new(DiscoveryClient {
+        inner: MockLlmClient::new("gpt-6.2-sol"),
+        mode: ToolDiscoveryMode::OpenAiHosted,
+    });
+    db.create_conversation(
+        CONVERSATION,
+        CONVERSATION,
+        directory.path().to_str().unwrap(),
+        true,
+        None,
+        Some(client.model_id()),
+    )
+    .await
+    .unwrap();
+
+    // Accept and claim an authentic direct turn for Turn 1.
+    let prompt = "What parameters does the Slack tool take?";
+    let payload = PreparedDirectTurnPayload::from_parts(
+        SubmittedDirectTurnIdentity {
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: prompt.into(),
+            images: vec![],
+            files: vec![],
+            message_id: "direct-turn-user-1".into(),
+            user_agent: None,
+            skill_invocation: None,
+            expansion_policy: SubmittedDirectTurnExpansionPolicy::ExpandReferences,
+        },
+        PreparedDirectTurnDelivery {
+            text: prompt.into(),
+            llm_text: None,
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            skill_invocation: None,
+        },
+    );
+    let repo = db.workflow_repository();
+    let now = u64::try_from(phoenix_time::utc_now().timestamp()).unwrap();
+    let created = repo
+        .accept_authoritative_turn(&AcceptAuthoritativeTurn {
+            client_key: ClientTurnKey::new("direct-turn-hosted-key").unwrap(),
+            prepared: PreparedTurn::from_exact_payload(
+                &ConversationAuthority(CONVERSATION.into()),
+                payload.to_exact_bytes().unwrap(),
+            ),
+            disposition: AcceptedDisposition::Runtime,
+            accepted_at: Timestamp(now),
+        })
+        .await
+        .established()
+        .expect("acceptance durability is established")
+        .unwrap();
+    let TurnOutcome::Created { turn_id, .. } = created.outcome else {
+        panic!("expected created turn");
+    };
+    let workflow_id = repo.workflow_id_for_turn(turn_id).await.unwrap().unwrap();
+    let claimed = repo
+        .claim_authoritative_turn(&ClaimAuthoritativeTurnInput {
+            turn_id,
+            workflow_id,
+            process_incarnation: ProcessIncarnation(1),
+            now: Timestamp(now),
+            lease_until: LeaseExpiry(now + 60),
+        })
+        .await
+        .unwrap()
+        .authority
+        .unwrap();
+
+    // Terminal text-only response emitting ClearWithHostedDiscovery during the active direct turn.
+    let mut terminal_response = LlmResponse::non_streaming(
+        vec![ContentBlock::text("It takes a thread parameter.")],
+        true,
+        phoenix_llm::Usage::default(),
+    );
+    terminal_response.provider_replay = Some(ProviderReplayUpdate::ClearWithHostedDiscovery {
+        owner_message_id: String::new(),
+        tool_names: vec![MCP_TOOL.into()],
+    });
+    client.inner.queue_response(terminal_response);
+
+    let tools = Arc::new(SearchCatalog(DeferredMcpCatalog::new(true)));
+    let mut first = runtime(db.clone(), directory.path(), client.clone(), tools.clone());
+    first.state = ConvState::Idle;
+    Box::pin(first.process_event(Event::AuthoritativeUserMessage {
+        payload,
+        authority: DirectTurnAttemptAuthority::new(
+            claimed.workflow_id.0,
+            turn_id.0,
+            claimed.effect_id.0,
+            claimed.attempt_id.0,
+            claimed.declared_workflow_version.0,
+            claimed.generation.0,
+            claimed.process_incarnation.0,
+        ),
+    }))
+    .await
+    .unwrap();
+    assert!(first.active_direct_turn.is_some());
+    first
+        .llm_task_handle
+        .take()
+        .expect("direct turn provider request")
+        .await
+        .unwrap();
+    let (_, outcome) = first.llm_outcome_rx.try_recv().unwrap();
+    Box::pin(first.process_outcome(EffectOutcome::Llm(outcome)))
+        .await
+        .unwrap();
+    assert!(first.active_direct_turn.is_none());
+    assert!(matches!(first.state, ConvState::Idle));
+    assert!(db
+        .load_output_replay_state(CONVERSATION)
+        .await
+        .unwrap()
+        .is_empty());
+
+    drop(first);
+    drop(tools);
+    db.pool().close().await;
+    drop(db);
+
+    let reopened = Database::open(path.to_str().unwrap()).await.unwrap();
+    reopened
+        .add_message(
+            "direct-turn-user-2",
+            CONVERSATION,
+            &MessageContent::user("Now call it."),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut resumed = runtime(
+        reopened.clone(),
+        directory.path(),
+        client.clone(),
+        Arc::new(SearchCatalog(DeferredMcpCatalog::new(true))),
+    );
+    dispatch(&mut resumed).await;
+    let turn2_request = client.inner.recorded_requests().pop().unwrap();
+    assert!(turn2_request.output_replay.is_empty());
+    let [hosted_record] = turn2_request.tool_availability.discovery_results() else {
+        panic!("expected durable OpenAiHosted discovery record after active direct-turn settlement")
+    };
+    assert_eq!(hosted_record.protocol, ToolDiscoveryProtocol::OpenAiHosted);
+    assert_eq!(hosted_record.tools.len(), 1);
+    assert_eq!(hosted_record.tools[0].name, MCP_TOOL);
+    drop(resumed);
+    reopened.pool().close().await;
+}

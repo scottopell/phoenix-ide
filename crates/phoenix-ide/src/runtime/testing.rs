@@ -1894,6 +1894,7 @@ impl MessageStore for InMemoryStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         _settlement: &crate::runtime::traits::ActiveDirectTurnSettlement,
+        _hosted_discovered_tools: &[String],
     ) -> crate::runtime::traits::TerminalEvidenceEstablishment {
         if let Some(started) = self.terminal_obligation_started.lock().unwrap().take() {
             let _ = started.send(());

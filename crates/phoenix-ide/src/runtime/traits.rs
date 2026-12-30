@@ -280,6 +280,7 @@ pub trait MessageStore: Send + Sync {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         settlement: &ActiveDirectTurnSettlement,
+        hosted_discovered_tools: &[String],
     ) -> TerminalEvidenceEstablishment;
 
     /// Like `add_message_with_seq`, but writes a caller-supplied
@@ -1209,6 +1210,7 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         settlement: &ActiveDirectTurnSettlement,
+        hosted_discovered_tools: &[String],
     ) -> TerminalEvidenceEstablishment {
         (**self)
             .add_message_with_seq_and_terminal_obligation(
@@ -1219,6 +1221,7 @@ impl<T: MessageStore + ?Sized> MessageStore for Arc<T> {
                 display_data,
                 usage_data,
                 settlement,
+                hosted_discovered_tools,
             )
             .await
     }
@@ -2261,6 +2264,7 @@ impl MessageStore for DatabaseStorage {
         display_data: Option<&Value>,
         usage_data: Option<&UsageData>,
         settlement: &ActiveDirectTurnSettlement,
+        hosted_discovered_tools: &[String],
     ) -> TerminalEvidenceEstablishment {
         let terminal = match &settlement.terminal {
             ActiveDirectTurnTerminal::Completed => phoenix_workflow::TurnTerminal::Completed,
@@ -2284,7 +2288,7 @@ impl MessageStore for DatabaseStorage {
         };
         match self
             .db
-            .add_message_with_seq_and_terminal_obligation(
+            .add_message_with_seq_and_terminal_obligation_with_hosted_discovery(
                 message_id,
                 conv_id,
                 sequence_id,
@@ -2292,6 +2296,7 @@ impl MessageStore for DatabaseStorage {
                 display_data,
                 usage_data,
                 &obligation,
+                hosted_discovered_tools,
             )
             .await
         {

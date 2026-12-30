@@ -6275,6 +6275,15 @@ where
                                     .as_deref_mut()
                                     .expect("terminal evidence write is admitted");
                                 let sequence_id = self.broadcast_tx.next_seq();
+                                let hosted_discovered_tools = match &self.pending_provider_replay_update {
+                                    Some(
+                                        phoenix_core::domain::provider_replay::ProviderReplayUpdate::ClearWithHostedDiscovery {
+                                            owner_message_id,
+                                            tool_names,
+                                        },
+                                    ) if owner_message_id == &message_id => tool_names.as_slice(),
+                                    _ => &[],
+                                };
                                 match self
                                     .storage
                                     .add_message_with_seq_and_terminal_obligation(
@@ -6285,6 +6294,7 @@ where
                                         display_data.as_ref(),
                                         usage_data.as_ref(),
                                         &settlement,
+                                        hosted_discovered_tools,
                                     )
                                     .await
                                 {
