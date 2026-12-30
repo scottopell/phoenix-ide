@@ -7434,6 +7434,15 @@ impl RuntimeManager {
                 .as_ref()
                 .is_some_and(ExecutionOccurrenceRecovery::needs_resume)
         {
+            #[cfg(test)]
+            eprintln!(
+                "private Project recovery refusal: state={:?} state_permitted={} terminal={} committed={} occurrence_needs_resume={}",
+                conversation.state,
+                recovery_policy.permits(&conversation.state),
+                terminal.is_some(),
+                committed,
+                occurrence.as_ref().is_some_and(ExecutionOccurrenceRecovery::needs_resume),
+            );
             return Err("private Project runtime requires unsupported startup recovery".into());
         }
         Ok(())
