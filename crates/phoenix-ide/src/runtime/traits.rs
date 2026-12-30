@@ -4032,6 +4032,10 @@ struct ManagedEffectAuthority {
 
 #[cfg(unix)]
 impl ManagedEffectAuthority {
+    fn resolve(mut self) {
+        self.resolved = true;
+    }
+
     async fn established<T>(&self, result: phoenix_db::workflow::LocalAuthorityResult<T>) -> T {
         match result {
             phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(value) => value,
@@ -4300,7 +4304,7 @@ impl PrivateProjectToolExecutor {
                     for byte in Sha256::digest(args.content.as_bytes()) {
                         write!(content_sha256, "{byte:02x}").expect("writing to a string cannot fail");
                     }
-                    let mut custody = ManagedEffectAuthority { fence: Arc::clone(&manager.fatal_local_authority_fence), owner, resolved: false };
+                    let custody = ManagedEffectAuthority { fence: Arc::clone(&manager.fatal_local_authority_fence), owner, resolved: false };
                     let worker = tokio::spawn(async move {
                       let result = async {
                         if cancel.is_cancelled() {
@@ -4348,7 +4352,7 @@ impl PrivateProjectToolExecutor {
                         if let Some(message) = message { return Err(message); }
                         Ok(ToolOutput::success("Created the new file in checkout two."))
                       }.await;
-                      custody.resolved = true;
+                      custody.resolve();
                       result
                     });
                     match worker.await {
