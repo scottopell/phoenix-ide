@@ -9582,6 +9582,56 @@ impl RuntimeManager {
         Ok(outcome == AcknowledgedEventOutcome::Settled)
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn stop_observed_managed_runtime(
+        &self,
+        conversation_id: &str,
+        request_id: &str,
+        expected: self::traits::RuntimeStopOccurrence,
+        authenticated: bool,
+    ) -> Result<bool, String> {
+        if self
+            .managed_member_request(conversation_id)
+            .await?
+            .as_deref()
+            != Some(request_id)
+        {
+            return Err("managed Project admission missing".into());
+        }
+        let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() else {
+            return Ok(false);
+        };
+        if handle.private_project_request.as_deref() != Some(request_id) {
+            return Err("managed Project runtime binding changed".into());
+        }
+        if !handle.state_rx.borrow().phase.allows_user_cancel() {
+            return Ok(false);
+        }
+        let cause = match expected {
+            self::traits::RuntimeStopOccurrence::Direct(turn) => {
+                crate::state_machine::event::CancelCause::OwnerStop {
+                    turn_id: turn.turn_id.0,
+                    generation: turn.generation,
+                    authenticated,
+                }
+            }
+            self::traits::RuntimeStopOccurrence::Resident(occurrence) => {
+                crate::state_machine::event::CancelCause::OwnerRuntimeStop { occurrence }
+            }
+        };
+        let outcome = self
+            .deliver_acknowledged_event(
+                conversation_id,
+                &handle,
+                Event::UserCancel {
+                    reason: None,
+                    cause,
+                },
+            )
+            .await?;
+        Ok(outcome == AcknowledgedEventOutcome::Settled)
+    }
+
     /// Internal command only; no tool registration or HTTP route is installed.
     #[allow(dead_code)]
     async fn send_acknowledged_event(

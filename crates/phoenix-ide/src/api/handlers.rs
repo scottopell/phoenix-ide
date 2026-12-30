@@ -7758,9 +7758,26 @@ async fn cancel_conversation_inner(
             return Err(AppError::NotFound(id));
         }
     }
-    require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
     if expected.is_some() && ingress.is_none() {
         return Err(AppError::Forbidden("Owner Stop required".into()));
+    }
+    #[cfg(unix)]
+    let managed_request = if matches!(
+        &expected,
+        Some(StopOccurrence::Direct(_) | StopOccurrence::Resident(_))
+    ) {
+        state
+            .runtime
+            .managed_member_request(&id)
+            .await
+            .map_err(AppError::Internal)?
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let managed_request: Option<String> = None;
+    if managed_request.is_none() {
+        require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
     }
     if let Some(StopOccurrence::Direct(expected)) = expected {
         let matched = load_active_direct_turn_authority(&state, &id)
@@ -7768,6 +7785,30 @@ async fn cancel_conversation_inner(
             .as_ref()
             == Some(&expected);
         let applied = if matched {
+            #[cfg(unix)]
+            if let Some(request_id) = managed_request.as_deref() {
+                state
+                    .runtime
+                    .stop_observed_managed_runtime(
+                        &id,
+                        request_id,
+                        crate::runtime::traits::RuntimeStopOccurrence::Direct(expected),
+                        matches!(ingress, Some(OwnerIngress::CredentialVerified)),
+                    )
+                    .await
+                    .map_err(AppError::Internal)?
+            } else {
+                state
+                    .runtime
+                    .stop_observed_direct_turn(
+                        &id,
+                        expected,
+                        matches!(ingress, Some(OwnerIngress::CredentialVerified)),
+                    )
+                    .await
+                    .map_err(AppError::Internal)?
+            }
+            #[cfg(not(unix))]
             state
                 .runtime
                 .stop_observed_direct_turn(
@@ -7796,6 +7837,26 @@ async fn cancel_conversation_inner(
         }));
     }
     if let Some(StopOccurrence::Resident(occurrence)) = expected {
+        #[cfg(unix)]
+        let applied = if let Some(request_id) = managed_request.as_deref() {
+            state
+                .runtime
+                .stop_observed_managed_runtime(
+                    &id,
+                    request_id,
+                    crate::runtime::traits::RuntimeStopOccurrence::Resident(occurrence),
+                    matches!(ingress, Some(OwnerIngress::CredentialVerified)),
+                )
+                .await
+                .map_err(AppError::Internal)?
+        } else {
+            state
+                .runtime
+                .stop_observed_runtime(&id, CancelCause::OwnerRuntimeStop { occurrence })
+                .await
+                .map_err(AppError::Internal)?
+        };
+        #[cfg(not(unix))]
         let applied = state
             .runtime
             .stop_observed_runtime(&id, CancelCause::OwnerRuntimeStop { occurrence })

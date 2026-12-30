@@ -10627,6 +10627,7 @@ async fn managed_opening_recovers_across_process_restart() {
         for (scenario, modes) in [
             ("locks", &["locks"][..]),
             ("opening", &["stage", "recover"][..]),
+            ("owner-stop", &["stage", "stop"][..]),
             (
                 "interrupted",
                 &["stage", "interrupt", "recover-interrupted"][..],
@@ -11033,6 +11034,130 @@ async fn managed_opening_recovers_across_process_restart() {
         .unwrap()
         .unwrap();
     let id = job.published_conversation_id.unwrap();
+    if mode.as_deref() == Some("stop") {
+        let occurrence = |value: &str| {
+            super::parse_stop_occurrence(
+                serde_json::json!({"expected_occurrence": value})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        let observed = state
+            .runtime
+            .live_conversation_state(&id)
+            .await
+            .unwrap()
+            .stop
+            .unwrap()
+            .wire_value();
+        assert!(matches!(
+            super::cancel_conversation_inner(
+                state.clone(),
+                id.clone(),
+                None,
+                Some(occurrence(&observed)),
+            )
+            .await,
+            Err(super::AppError::Forbidden(_))
+        ));
+        let stopped = super::cancel_conversation_inner(
+            state.clone(),
+            id.clone(),
+            Some(crate::api::auth::OwnerIngress::CredentialVerified),
+            Some(occurrence(&observed)),
+        )
+        .await
+        .unwrap();
+        assert!(!stopped.0.no_op);
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(120),
+            gate.provider_dropped.notified(),
+        )
+        .await
+        .expect("opening provider cancelled");
+        let handle = state
+            .runtime
+            .private_project_test_handle(&id)
+            .await
+            .unwrap();
+        let mut phases = handle.state_rx.clone();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
+            while phases.borrow().phase != crate::state_machine::ConvState::Idle {
+                phases.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("opening cancellation settled");
+        let outcome =
+            crate::send_chat_service::SendChatService::new(db.clone(), state.runtime.clone())
+                .send(crate::send_chat_service::SendChatRequest {
+                    conversation_id: id.clone(),
+                    origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+                    text: "Follow-up after stopping opening".into(),
+                    message_id: "managed-stop-followup".into(),
+                    images: vec![],
+                    files: vec![],
+                    user_agent: None,
+                    expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+                })
+                .await
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::send_chat_service::SendChatOutcome::Delivered
+        ));
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
+            .await
+            .expect("follow-up provider entered");
+        let successor = state
+            .runtime
+            .live_conversation_state(&id)
+            .await
+            .unwrap()
+            .stop
+            .unwrap()
+            .wire_value();
+        assert_ne!(observed, successor);
+        let stale = super::cancel_conversation_inner(
+            state.clone(),
+            id.clone(),
+            Some(crate::api::auth::OwnerIngress::CredentialVerified),
+            Some(occurrence(&observed)),
+        )
+        .await
+        .unwrap();
+        assert!(stale.0.no_op, "stale Stop must not cancel the successor");
+        assert!(
+            phoenix_time::timer::timeout(
+                std::time::Duration::ZERO,
+                gate.provider_dropped.notified(),
+            )
+            .await
+            .is_err(),
+            "stale Stop dropped the successor provider"
+        );
+        let stopped = super::cancel_conversation_inner(
+            state.clone(),
+            id.clone(),
+            Some(crate::api::auth::OwnerIngress::CredentialVerified),
+            Some(occurrence(&successor)),
+        )
+        .await
+        .unwrap();
+        assert!(!stopped.0.no_op);
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(120),
+            gate.provider_dropped.notified(),
+        )
+        .await
+        .expect("follow-up provider cancelled");
+        std::fs::write(root.join("recovered"), "owner stop verified").unwrap();
+        state
+            .runtime
+            .signal_fatal_local_authority("owner stop test complete");
+        return;
+    }
     let handle = state
         .runtime
         .private_project_test_handle(&id)

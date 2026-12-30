@@ -698,12 +698,77 @@ describe('exact-request creation observation', () => {
     expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/selected-checkout' }), 'selected-project');
   });
 
+  it.each([400, 409])('restores a managed recovery draft after HTTP %s rejection and reload', async (status) => {
+    seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    apiMock.creationRecoveryDestination.mockResolvedValue('managed');
+    apiMock.getProductConversationCreation.mockResolvedValue(failed);
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Admission failed', status));
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => hook.result.current.startOverFromCreation('request-1', {
+      cwd: '/original-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
+    }));
+    await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    act(() => {
+      hook.result.current.setDraft('Edited recovery objective');
+      hook.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' });
+    });
+    await act(async () => { await hook.result.current.handleSend(); });
+    expect(storedCreation()).toBeNull();
+    expect(hook.result.current.draft).toBe('Edited recovery objective');
+    expect(hook.result.current.recoverySelectionRequired).toBe(true);
+    expect(readManagedRecoveryDraft()?.text).toBe('Edited recovery objective');
+    hook.unmount();
+    const reloaded = mountCreation();
+    await act(async () => { await apiMock.getEnv.mock.results.at(-1)?.value; });
+    expect(reloaded.result.current.draft).toBe('Edited recovery objective');
+    expect(reloaded.result.current.recoverySelectionRequired).toBe(true);
+    expect(reloaded.result.current.canSend).toBe(false);
+  });
+
+  it('retains the exact managed request if recovery-draft storage fails after rejection', async () => {
+    vi.mocked(generateUUID).mockReturnValue('request-2');
+    seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
+    apiMock.creationRecoveryDestination.mockResolvedValue('managed');
+    apiMock.getProductConversationCreation.mockResolvedValue(failed);
+    apiMock.createProductConversation.mockRejectedValueOnce(new ApiResponseError('Admission failed', 400));
+    const hook = mountCreation();
+    await prepareCreation(hook);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => hook.result.current.startOverFromCreation('request-1', {
+      cwd: '/original-checkout', objective: 'Retry objective', model: 'model-1', effort: null, images: [], llm_language: null,
+    }));
+    await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    act(() => {
+      hook.result.current.setDraft('Edited recovery objective');
+      hook.result.current.selectManagedProject({ id: 'selected-project', checkoutOne: '/selected-checkout' });
+    });
+    apiMock.getProductConversationCreation.mockReturnValue(new Promise(() => {}));
+    const originalSetItem = Storage.prototype.setItem;
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === 'phoenix-managed-recovery-draft') throw new Error('storage unavailable');
+      originalSetItem.call(this, key, value);
+    });
+    try {
+      await act(async () => { await hook.result.current.handleSend(); });
+      expect(storedCreation()).toMatchObject({
+        kind: 'uncertain', managedProjectId: 'selected-project',
+        request: { request_id: 'request-2', objective: 'Edited recovery objective' },
+      });
+      expect(hook.result.current.creating).toBe(true);
+      expect(hook.result.current.error).toContain('Unable to restore the Project recovery draft');
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
   it.each(['failed', 'cancelled'] as const)('permits another managed Start over after retry %s and reload', async (kind) => {
     vi.mocked(generateUUID).mockReturnValue('request-2');
     seedStoredCreation('request-1', { version: 3, kind: 'accepted', requestId: 'request-1', productConversationId: 'product-1' });
     apiMock.creationRecoveryDestination.mockResolvedValue('managed');
     apiMock.getProductConversationCreation.mockResolvedValue(failed);
-    apiMock.createProductConversation.mockResolvedValue({ ...accepted, request_id: 'request-2' });
+    apiMock.createProductConversation.mockResolvedValue({ request_id: 'request-2', product_conversation_id: 'product-1' });
     const hook = mountCreation();
     await prepareCreation(hook);
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });

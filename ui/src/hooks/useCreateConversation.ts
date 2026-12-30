@@ -289,6 +289,21 @@ export function useCreateConversation(navigate: (path: string) => void) {
     } catch (err) {
       if (!isCurrent()) return;
       if (isDefiniteCreationRejection(err)) {
+        if (uncertain.managedProjectId) {
+          try {
+            writeRecoveryDraft(uncertain.request.objective, uncertain.request.request_id);
+          } catch (storageError) {
+            setObservedRequest(uncertain);
+            setCreating(true);
+            setError(`Unable to restore the Project recovery draft; this exact request remains active. ${storageError instanceof Error ? storageError.message : ''}`);
+            return;
+          }
+          selectedRecoveryId.current = null;
+          setManagedProject(null);
+          setRecoverySelectionRequired(true);
+          setRecoverySelectionVersion((version) => version + 1);
+          setDraft(uncertain.request.objective);
+        }
         const conflict = err instanceof ApiResponseError && err.status === 409;
         const released = await releaseCreation(conflict
           ? 'This request ID conflicts with an existing creation. Submit again to use a new request ID.'
@@ -299,7 +314,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setObservedRequest(uncertain);
       }
     }
-  }, [releaseCreation]);
+  }, [releaseCreation, setDraft]);
 
   useEffect(() => {
     if (!observedRequest) return;
