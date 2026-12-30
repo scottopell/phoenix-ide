@@ -62,9 +62,13 @@ extension PhoenixMobileFixtureUITests {
         onFirstLine(cell, 0.7).press(forDuration: 0.8)
         XCTAssertTrue(app.menuItems["Add note"].appears(within: 3))
         // Its start handle, dragged far left, into the column before.
+        let previous = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value == 'Host 1 in the west region'")).firstMatch
+        XCTAssertTrue(previous.appears(within: 3))
+        let beforeFirstCharacter = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: max(1, previous.frame.minX - 12), dy: cell.frame.minY + 10))
         onFirstLine(cell, 0.535).press(
-            forDuration: 0.1,
-            thenDragTo: app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 20, dy: cell.frame.minY + 10)))
+            forDuration: 0.1, thenDragTo: beforeFirstCharacter, withVelocity: .slow, thenHoldForDuration: 0.3)
         attachScreenshot(named: "table-select-handle")
         addNoteQuotes("Host 1 in the west region\tready after the migration")
     }
