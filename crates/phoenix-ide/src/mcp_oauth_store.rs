@@ -25,6 +25,8 @@ pub struct DbOAuthStore {
     db: Database,
     #[cfg(all(test, unix))]
     unavailable_token_read_slot: std::sync::Mutex<Option<String>>,
+    #[cfg(all(test, unix))]
+    lose_ready_save_ack: std::sync::atomic::AtomicBool,
     #[cfg(all(test, target_os = "linux"))]
     broker_save_gate: std::sync::Mutex<Option<RotationSavedGate>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -39,6 +41,8 @@ impl DbOAuthStore {
             db,
             #[cfg(all(test, unix))]
             unavailable_token_read_slot: std::sync::Mutex::new(None),
+            #[cfg(all(test, unix))]
+            lose_ready_save_ack: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, target_os = "linux"))]
             broker_save_gate: std::sync::Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
@@ -51,6 +55,12 @@ impl DbOAuthStore {
     #[cfg(all(test, unix))]
     pub(crate) fn set_unavailable_token_read_slot(&self, slot: Option<&str>) {
         *self.unavailable_token_read_slot.lock().unwrap() = slot.map(str::to_owned);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn lose_next_ready_save_ack(&self) {
+        self.lose_ready_save_ack
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -333,7 +343,8 @@ impl OAuthStore for DbOAuthStore {
         record: &OAuthTokenWrite,
         can_commit: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool, String> {
-        self.db
+        let saved = self
+            .db
             .replace_ready_mcp_oauth_token(
                 predecessor,
                 ceiling,
@@ -345,7 +356,16 @@ impl OAuthStore for DbOAuthStore {
                 can_commit,
             )
             .await
-            .map_err(|_| "could not save replacement OAuth grant".to_owned())
+            .map_err(|_| "could not save replacement OAuth grant".to_owned())?;
+        #[cfg(all(test, unix))]
+        if saved
+            && self
+                .lose_ready_save_ack
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("synthetic save acknowledgment lost".into());
+        }
+        Ok(saved)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1070,7 +1070,8 @@ rule CommitReadyReplacement {
         -- spanning SQLite and transport retirement. Do not replay old calls.
         -- The owned callback records the exact saved grant and whether it
         -- published the connection, needs reconnect, or saved management only.
-        -- An uncertain post-commit outcome is unverified, not a failed save.
+        -- An uncertain save is recorded as unverified before releasing the
+        -- replacement fences; a subsequent cancellation cannot override it.
 }
 
 rule ReadReadyReauthorizationResult {
@@ -1088,6 +1089,8 @@ rule ReadReadyReauthorizationResult {
         -- It reads by the exact attempt when fresh status no longer confirms
         -- it, never treats slot health as evidence of a save, and distinguishes
         -- verified save, connection readiness, and separate tool approvals.
+        -- Seeing a newer pending attempt retires the earlier result in this
+        -- tab even after the newer attempt is no longer pending.
 }
 
 ------------------------------------------------------------

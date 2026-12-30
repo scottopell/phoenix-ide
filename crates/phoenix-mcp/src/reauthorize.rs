@@ -1038,6 +1038,7 @@ impl McpClientManager {
         let epoch = target.binding.epoch;
         let predecessor = target.predecessor;
         let reset = Arc::clone(&candidate.session_reset);
+        let attempt_id = target.attempt_id;
         let commit = {
             let manager = Arc::clone(self);
             let name = name.to_owned();
@@ -1097,6 +1098,13 @@ impl McpClientManager {
         let outcome = handle
             .replace_ready(epoch, predecessor, candidate, commit)
             .await;
+        if matches!(outcome, Ok(ReadyReplacement::SaveFailed(_)) | Err(_)) {
+            self.oauth.ready_returns.lock().unwrap().finish(
+                name,
+                attempt_id,
+                ReadyReturnOutcome::Unverified,
+            );
+        }
         drop(enabled);
         drop(serial);
         match outcome {
@@ -1114,7 +1122,7 @@ impl McpClientManager {
             }
             Ok(ReadyReplacement::SaveFailed(candidate)) => {
                 Self::discard_ready_candidate(candidate).await;
-                Err(OAuthCallbackError::Persistence)
+                Err(OAuthCallbackError::ReadyOutcomeUnknown)
             }
             Ok(ReadyReplacement::CommittedButUnavailable(candidate, failed_epoch)) => {
                 Self::discard_ready_candidate(candidate).await;

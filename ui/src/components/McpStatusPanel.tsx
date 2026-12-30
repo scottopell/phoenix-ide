@@ -147,7 +147,8 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     if (!tracking) return;
     const returned = () => {
       // Refresh only this page's attempt. A new tab has neither the link nor its selector.
-      setState(previous => previous.kind === 'result' ? { ...previous, result: undefined } : previous);
+      setState(previous => previous.kind === 'result' && previous.result !== 'superseded'
+        ? { ...previous, result: undefined } : previous);
       refreshStatus();
     };
     const visible = () => { if (!document.hidden) returned(); };
@@ -165,11 +166,11 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
     const record = (result: McpReauthorizationResult) => {
       if (superseded) return;
       setState(previous => previous.kind === 'result' && previous.attemptId === resultAttempt
-        ? { ...previous, result: differentAttempt ? 'superseded' : result } : previous);
+        && previous.result !== 'superseded' ? { ...previous, result } : previous);
     };
     void api.getMcpReauthorizationResult(name, resultAttempt).then(record, () => record('unverified'));
     return () => { superseded = true; };
-  }, [differentAttempt, name, resultAttempt, resultLookupAt]);
+  }, [name, resultAttempt, resultLookupAt]);
 
   if (current) {
     const pending = current.attemptId !== undefined;
@@ -185,7 +186,11 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
   // Only reads started after the POST response can confirm or rule out its attempt.
   if (state.kind === 'link' && status.kind === 'current' && status.attemptId !== state.attemptId
       && status.requestedAt >= state.receivedAt) {
-    setState({ kind: 'result', attemptId: state.attemptId, receivedAt: state.receivedAt, result: undefined });
+    setState({ kind: 'result', attemptId: state.attemptId, receivedAt: state.receivedAt,
+      result: status.attemptId === undefined ? undefined : 'superseded' });
+  }
+  if (differentAttempt && state.kind === 'result' && state.result !== 'superseded') {
+    setState({ ...state, result: 'superseded' });
   }
 
   async function start(event: React.MouseEvent<HTMLButtonElement>) {
@@ -300,7 +305,8 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
           approvals = 'separate';
           break;
         case 'saved_reconnecting':
-          message = 'Sign-in complete. Phoenix saved the new login, but the connection is not ready yet.';
+          message = current?.serving ? 'Sign-in complete. Phoenix saved the new login.'
+            : 'Sign-in complete. Phoenix saved the new login, but the connection is not ready yet.';
           approvals = 'separate';
           break;
         case 'saved_management':
@@ -368,7 +374,7 @@ function McpReauthorization({ name, status, refreshStatus, showError }: {
       {(action === 'check' || (confirmed && state.opened) || (action === 'start' && state.kind === 'result' && state.result === 'unverified')) && <button type="button" className="btn-secondary" onClick={event => {
         if (document.activeElement === event.currentTarget) stepMessage.current?.focus();
         if (state.kind === 'failed' && canStart) setState({ kind: 'ended' });
-        if (state.kind === 'result') setState({ ...state, result: undefined });
+        if (state.kind === 'result' && state.result !== 'superseded') setState({ ...state, result: undefined });
         refreshStatus();
       }}>Check sign-in status</button>}
       {action === 'start' && current && <button type="button" className="btn-secondary" ref={signInButton} onClick={() => { setState({

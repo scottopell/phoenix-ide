@@ -791,8 +791,16 @@ async fn exercise_named_pins(
     }
 }
 
+enum ReadyJourney {
+    Normal,
+    Interrupted,
+    UncertainSave,
+}
+
 #[allow(clippy::too_many_lines)]
-async fn journey(home: &Path, interrupt: bool) {
+async fn journey(home: &Path, mode: ReadyJourney) {
+    let interrupt = matches!(mode, ReadyJourney::Interrupted);
+    let normal = matches!(mode, ReadyJourney::Normal);
     let (provider, base, server) = synthetic_provider(0, interrupt).await;
     let db_path = home.join("fixture.db");
     let db = Database::open_migrated_for_test(db_path.to_str().unwrap())
@@ -855,7 +863,7 @@ async fn journey(home: &Path, interrupt: bool) {
     state.password = None;
     let passwordless = create_router(state);
     check_ready_return_ingress(&app, &cookie, &passwordless).await;
-    if interrupt {
+    if !normal {
         json_body(settings(&app, &cookie, "POST", "/api/mcp/reload").await).await;
         manager.wait_for_servers_settled().await;
     } else {
@@ -886,11 +894,7 @@ async fn journey(home: &Path, interrupt: bool) {
         assert_eq!(provider.refreshes.load(Ordering::Relaxed), 1);
         assert_eq!(provider.consents.load(Ordering::Relaxed), 0);
     }
-    let predecessor_bearer = if interrupt {
-        OLD_ACCESS
-    } else {
-        RENEWED_ACCESS
-    };
+    let predecessor_bearer = if !normal { OLD_ACCESS } else { RENEWED_ACCESS };
     let old_row = saved_grant(&db).await;
     assert!(old_row.token.access_token == predecessor_bearer);
     assert_eq!(old_row.grant_id, legacy);
@@ -947,7 +951,7 @@ async fn journey(home: &Path, interrupt: bool) {
             (callback, retry["attempt_id"].as_str().unwrap().to_owned())
         }
     };
-    if !interrupt {
+    if normal {
         let (earlier_denial, prior_id) = callback_for("deny").await;
         expect_ready_return(&app, &cookie, SLOT, &prior_id, "unverified").await;
         assert_eq!(
@@ -1030,6 +1034,13 @@ async fn journey(home: &Path, interrupt: bool) {
             expect_ready(&app, &cookie, ReadyState::Eligible).await;
         }
         provider.consents.store(0, Ordering::Relaxed);
+    }
+    if matches!(mode, ReadyJourney::UncertainSave) {
+        let (callback, attempt) = callback_for("replace").await;
+        check_uncertain_save(&app, &cookie, &store, &db, legacy, &callback, &attempt).await;
+        manager.shutdown().await;
+        server.abort();
+        return;
     }
     if interrupt {
         provider.hold_old_call.store(true, Ordering::SeqCst);
@@ -1352,6 +1363,35 @@ async fn journey(home: &Path, interrupt: bool) {
     assert_ne!(later, replacement.grant_id);
     expect_ready_return(&app, &cookie, SLOT, &saved_attempt.unwrap(), "superseded").await;
     server.abort();
+}
+
+async fn check_uncertain_save(
+    app: &Router,
+    cookie: &str,
+    store: &crate::mcp_oauth_store::DbOAuthStore,
+    db: &Database,
+    old: McpOAuthGrantId,
+    callback: &str,
+    attempt: &str,
+) {
+    store.lose_next_ready_save_ack();
+    let response = run_callback(app, callback).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("could not confirm the outcome"));
+    assert_ne!(saved_grant(db).await.grant_id, old);
+    assert_eq!(
+        settings(
+            app,
+            cookie,
+            "POST",
+            &format!("/api/mcp/servers/{SLOT}/disable")
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    expect_ready_return(app, cookie, SLOT, attempt, "unverified").await;
 }
 
 async fn complete_despite_duplicate_denial(
@@ -2209,8 +2249,11 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
         let expired_home = expired.path().canonicalize().unwrap();
         let bound = tempfile::tempdir().unwrap();
         let bound_home = bound.path().canonicalize().unwrap();
+        let uncertain = tempfile::tempdir().unwrap();
+        let uncertain_home = uncertain.path().canonicalize().unwrap();
         for (home, phase, marker) in [
             (&home, "normal", COMPLETE),
+            (&uncertain_home, "uncertain-save", COMPLETE),
             (&expired_home, "expired", COMPLETE),
             (&bound_home, "identity", COMPLETE),
             (&restart_home, "interrupt", CUTOVER_INTERRUPTED),
@@ -2252,10 +2295,13 @@ fn owner_can_reauthorize_a_ready_legacy_native_slot_without_losing_the_old_login
                 Duration::from_secs(30),
                 Box::pin(async {
                     match std::env::var("PHOENIX_TEST_REAUTH_PHASE").unwrap().as_str() {
-                        "normal" => journey(Path::new(&home), false).await,
+                        "normal" => journey(Path::new(&home), ReadyJourney::Normal).await,
+                        "uncertain-save" => {
+                            journey(Path::new(&home), ReadyJourney::UncertainSave).await
+                        }
                         "expired" => expired_legacy_journey(Path::new(&home)).await,
                         "identity" => bound_identity_scope_journey(Path::new(&home)).await,
-                        "interrupt" => journey(Path::new(&home), true).await,
+                        "interrupt" => journey(Path::new(&home), ReadyJourney::Interrupted).await,
                         "restart" => verify_restart(Path::new(&home)).await,
                         _ => panic!("unknown fixture phase"),
                     }

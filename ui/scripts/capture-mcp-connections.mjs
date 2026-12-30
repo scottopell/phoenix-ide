@@ -201,28 +201,40 @@ try {
 
               status = [next];
               replacementOutcome = outcome;
-              const [result] = await Promise.all([
-                page.waitForResponse(response => {
-                  const url = new URL(response.url());
-                  return url.origin === base && url.pathname === `${replacementPath}/result`
-                    && response.request().method() === 'GET' && url.searchParams.get('attempt_id') === attemptId;
-                }),
-                (async () => {
-                  // Chromium headless may treat both tabs as focused.
-                  await page.evaluate(() => window.addEventListener('focus', () => { window.__mcpFixtureReturned = true; }, { once: true }));
-                  await page.bringToFront();
-                  await page.evaluate(() => {
-                    if (!window.__mcpFixtureReturned) window.dispatchEvent(new Event('focus'));
-                  });
-                })(),
-              ]);
-              assert.deepEqual(await result.json(), { status: outcome });
+              const returnToPhoenix = async () => {
+                // Chromium headless may treat both tabs as focused.
+                await page.evaluate(() => {
+                  window.__mcpFixtureReturned = false;
+                  window.addEventListener('focus', () => { window.__mcpFixtureReturned = true; }, { once: true });
+                });
+                await page.bringToFront();
+                await page.evaluate(() => {
+                  if (!window.__mcpFixtureReturned) window.dispatchEvent(new Event('focus'));
+                });
+              };
+              const superseded = replacementRow.getByRole('status').filter({ hasText: 'This sign-in was superseded.' });
+              if (name === 'mismatched') {
+                await returnToPhoenix();
+                await superseded.waitFor();
+              } else {
+                const [result] = await Promise.all([
+                  page.waitForResponse(response => {
+                    const url = new URL(response.url());
+                    return url.origin === base && url.pathname === `${replacementPath}/result`
+                      && response.request().method() === 'GET' && url.searchParams.get('attempt_id') === attemptId;
+                  }),
+                  returnToPhoenix(),
+                ]);
+                assert.deepEqual(await result.json(), { status: outcome });
+              }
               await reopen.waitFor({ state: 'hidden' });
               if (name === 'saved') {
                 await saved.waitFor();
                 await review.waitFor();
               } else {
-                await replacementRow.getByRole('status').filter({ hasText: /sign.in/i }).waitFor();
+                if (name === 'unverified') {
+                  await replacementRow.getByRole('status').filter({ hasText: 'Phoenix couldn’t verify this sign-in result.' }).waitFor();
+                }
                 assert.equal(await saved.count(), 0);
                 assert.equal(await review.count(), 0);
               }
@@ -231,6 +243,16 @@ try {
               if (name === 'saved') {
                 await replacementRow.getByRole('link', { name: 'Check local tool access' }).click();
                 await page.getByLabel('Tool name').waitFor();
+                status = [pendingReplacement(otherAttemptId)];
+                await Promise.all([waitForStatusRead(), page.clock.fastForward(3000)]);
+                await superseded.waitFor();
+                status = [replaceable];
+                await Promise.all([waitForStatusRead(), page.clock.fastForward(3000)]);
+                await replacementRow.getByRole('button', { name: 'Sign in again to Demo reports' }).waitFor();
+                assert.equal(await superseded.count(), 1);
+                assert.equal(await saved.count(), 0);
+                assert.equal(await review.count(), 0);
+                await captureReplacement('superseded');
               }
             } finally {
               await providerTab.close();

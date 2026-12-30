@@ -1035,8 +1035,9 @@ exact attempt's result rather than infer success from the connection state or
 the absence of a pending attempt. The initiating page SHALL refresh on return
 (focus or becoming visible), without another click. It SHALL present the exact
 saved, failed, canceled, superseded, or unverified result on the connection row
-without displaying raw IDs. A verified save SHALL distinguish a connection that
-still needs to reconnect or a management login that has not enabled tools, and
+without displaying raw IDs. Once a refresh shows a different pending attempt,
+the earlier row result SHALL remain superseded even after the newer attempt ends.
+A verified save SHALL distinguish a connection that still needs to reconnect or a management login that has not enabled tools, and
 point the owner to any separate tool approvals rather than implying approval.
 
 THE SYSTEM SHALL expose the exact return result at
@@ -1059,7 +1060,8 @@ A successful response SHALL contain only `status`, with one of these values:
   different saved grant replaced its recorded save.
 - `unverified`: the exact outcome or saved grant cannot be confirmed, including
   pending, unknown, expired, or evicted evidence and uncertain completion after
-  commit may have occurred.
+  commit may have occurred. Once save uncertainty is known, a later cancellation
+  SHALL NOT report that the attempt ended without saving.
 
 THE SYSTEM SHALL register bounded, short-lived process-local evidence only when
 publishing a ready attempt and key it by slot and attempt ID. Only the owned

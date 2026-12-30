@@ -555,6 +555,27 @@ describe('ready MCP reauthorization', () => {
     }
   });
 
+  it('does not restore a displayed success after a different attempt starts and ends', async () => {
+    render(<McpStatusPanel management showToast={vi.fn()} showError={vi.fn()} />);
+    await startSignIn();
+    await screen.findByRole('link', continueToProvider);
+    const refresh = screen.getByRole('button', { name: 'Refresh status' });
+    getMcpStatus.mockResolvedValue([eligible]);
+    getResult.mockResolvedValue('saved');
+    fireEvent.click(refresh);
+    expect(await screen.findByText('Sign-in complete. Phoenix saved the new login.')).toBeVisible();
+    getMcpStatus.mockResolvedValue([{ ...pending, ready_reauthorization_attempt_id: 'newer-attempt' }]);
+    fireEvent.click(refresh);
+    expect(await screen.findByText(/This sign-in was superseded/)).toBeVisible();
+    getMcpStatus.mockResolvedValue([eligible]);
+    fireEvent.click(refresh);
+    await screen.findByRole('button', start);
+    expect(screen.getByText(/This sign-in was superseded/)).toBeVisible();
+    expect(screen.queryByText(/Phoenix saved the new login/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Check local tool access' })).not.toBeInTheDocument();
+    expect(getResult).toHaveBeenCalledExactlyOnceWith('healthy', attemptId);
+  });
+
   it('does not display a stale successful reply after a newer attempt appears', async () => {
     let completeResult!: (result: 'saved') => void;
     getResult.mockReturnValueOnce(new Promise(resolve => { completeResult = resolve; }));
