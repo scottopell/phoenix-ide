@@ -410,7 +410,7 @@ jobs:
           # Cargo would tell these build scripts about the debug information, and they
           # would then compile C with frame pointers.
           c_without_debug=()
-          for package in aws-lc-sys libsqlite3-sys ring sys-info zstd-sys; do
+          for package in aws-lc-sys libsqlite3-sys ring sys-info transcribe-cpp-sys zstd-sys; do
             c_without_debug+=(--config "profile.release-min.package.$package.debug=false")
           done
           cargo rustc "${c_without_debug[@]}" -p phoenix_ide --bin phoenix_ide --profile release-min --features phoenix_ide/datadog-tracing --target "${{ matrix.target }}" -- -C link-arg=-Wl,--build-id=sha1
@@ -651,7 +651,7 @@ jobs:
           # Cargo would tell these build scripts about the debug information, and they
           # would then compile C with frame pointers.
           c_without_debug=()
-          for package in aws-lc-sys libsqlite3-sys ring sys-info zstd-sys; do
+          for package in aws-lc-sys libsqlite3-sys ring sys-info transcribe-cpp-sys zstd-sys; do
             c_without_debug+=(--config "profile.release-min.package.$package.debug=false")
           done
           cargo rustc "${c_without_debug[@]}" -p phoenix_ide --bin phoenix_ide --profile release-min --features phoenix_ide/datadog-tracing --target "${{ matrix.target }}"

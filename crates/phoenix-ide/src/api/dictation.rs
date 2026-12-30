@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use axum::{
     body::Bytes,
@@ -11,10 +11,12 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
-    sync::{OnceCell, Semaphore},
+    sync::{Mutex, OnceCell, Semaphore},
 };
 
 use super::{auth::OwnerIngress, AppState};
+
+mod gguf;
 
 pub(super) const PATH: &str = "/api/dictation";
 const MAX_BYTES: usize = 60 * 16_000 * 2;
@@ -26,6 +28,10 @@ enum SpeechModel {
     Turbo,
     #[serde(rename = "whisper-large-v3")]
     Large,
+    #[serde(rename = "cohere-transcribe-03-2026")]
+    Cohere,
+    #[serde(rename = "whisper-large-v3-turbo-gguf")]
+    TurboGguf,
 }
 
 impl SpeechModel {
@@ -33,18 +39,15 @@ impl SpeechModel {
         match self {
             Self::Turbo => "whisper-large-v3-turbo",
             Self::Large => "whisper-large-v3",
+            Self::Cohere => "cohere-transcribe-03-2026",
+            Self::TurboGguf => "whisper-large-v3-turbo-gguf",
         }
     }
-    fn directory(self) -> &'static str {
+
+    fn max_bytes(self) -> usize {
         match self {
-            Self::Turbo => "PHOENIX_DICTATION_MLX_TURBO_DIR",
-            Self::Large => "PHOENIX_DICTATION_MLX_LARGE_V3_DIR",
-        }
-    }
-    fn weights(self) -> &'static str {
-        match self {
-            Self::Turbo => "weights.safetensors",
-            Self::Large => "weights.npz",
+            Self::Turbo | Self::Large => MAX_BYTES,
+            Self::Cohere | Self::TurboGguf => 25 * 16_000 * 2,
         }
     }
 }
@@ -55,76 +58,207 @@ struct Selection {
     model: SpeechModel,
 }
 
-struct Mlx {
-    python: PathBuf,
-    model: PathBuf,
-    variant: SpeechModel,
+enum Worker {
+    Turbo {
+        python: PathBuf,
+        snapshot: PathBuf,
+    },
+    Large {
+        python: PathBuf,
+        snapshot: PathBuf,
+    },
+    Bundled {
+        variant: gguf::Variant,
+        source: gguf::Source,
+        checked: Mutex<Option<gguf::Snapshot>>,
+        session: gguf::Slot,
+    },
+}
+
+struct LocalModel {
+    worker: Worker,
     loaded: OnceCell<()>,
     slot: Arc<Semaphore>,
 }
 
-type Models = Arc<Vec<Mlx>>;
+type Models = Arc<Vec<LocalModel>>;
 
-impl Mlx {
+impl LocalModel {
     fn configured() -> Models {
         let mut models = Vec::new();
-        let slot = Arc::new(Semaphore::new(1));
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            if let Some(python) = std::env::var_os("PHOENIX_DICTATION_MLX_PYTHON")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-            {
-                for id in [SpeechModel::Turbo, SpeechModel::Large] {
-                    if let Some(model) = std::env::var_os(id.directory())
-                        .map(PathBuf::from)
-                        .filter(|p| p.is_absolute())
-                    {
-                        models.push(Self {
-                            python: python.clone(),
-                            model,
-                            variant: id,
-                            loaded: OnceCell::new(),
-                            slot: slot.clone(),
-                        });
-                    }
+            let slot = Arc::new(Semaphore::new(1));
+            let path = |key: &str| {
+                std::env::var_os(key)
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            };
+            let mut register = |worker| {
+                models.push(Self {
+                    worker,
+                    loaded: OnceCell::new(),
+                    slot: slot.clone(),
+                });
+            };
+            if let Some(python) = path("PHOENIX_DICTATION_MLX_PYTHON") {
+                if let Some(snapshot) = path("PHOENIX_DICTATION_MLX_TURBO_DIR") {
+                    register(Worker::Turbo {
+                        python: python.clone(),
+                        snapshot,
+                    });
                 }
+                if let Some(snapshot) = path("PHOENIX_DICTATION_MLX_LARGE_V3_DIR") {
+                    register(Worker::Large { python, snapshot });
+                }
+            }
+            let session = gguf::Slot::default();
+            let enabled = std::env::var("PHOENIX_DICTATION_GGUF_MODELS").unwrap_or_default();
+            for variant in [gguf::Variant::Cohere, gguf::Variant::Turbo] {
+                let configured = match variant {
+                    gguf::Variant::Cohere => path("PHOENIX_DICTATION_COHERE_GGUF"),
+                    gguf::Variant::Turbo => path("PHOENIX_DICTATION_WHISPER_TURBO_GGUF"),
+                };
+                let source = if let Some(explicit) = configured {
+                    gguf::Source::Explicit(explicit)
+                } else if enabled
+                    .split(',')
+                    .any(|id| id.trim() == variant.model().id())
+                {
+                    let Some(home) = path("HOME") else { continue };
+                    let hub = path("HF_HUB_CACHE")
+                        .or_else(|| path("HF_HOME").map(|dir| dir.join("hub")))
+                        .unwrap_or_else(|| home.join(".cache/huggingface/hub"));
+                    gguf::Source::Cache { home, hub }
+                } else {
+                    continue;
+                };
+                register(Worker::Bundled {
+                    variant,
+                    source,
+                    session: session.clone(),
+                    checked: Mutex::new(None),
+                });
             }
         }
         Arc::new(models)
     }
 
+    fn variant(&self) -> SpeechModel {
+        match &self.worker {
+            Worker::Turbo { .. } => SpeechModel::Turbo,
+            Worker::Large { .. } => SpeechModel::Large,
+            Worker::Bundled { variant, .. } => variant.model(),
+        }
+    }
+
     fn present(&self) -> bool {
-        self.python.is_file()
-            && self.model.join("config.json").is_file()
-            && self.model.join(self.variant.weights()).is_file()
+        match &self.worker {
+            Worker::Turbo { python, snapshot } | Worker::Large { python, snapshot } => {
+                let weights = if self.variant() == SpeechModel::Turbo {
+                    "weights.safetensors"
+                } else {
+                    "weights.npz"
+                };
+                python.is_file()
+                    && snapshot.join("config.json").is_file()
+                    && snapshot.join(weights).is_file()
+            }
+            Worker::Bundled {
+                source, variant, ..
+            } => source.resolve(*variant).is_some(),
+        }
     }
 
     async fn ready(&self) -> bool {
+        if let Worker::Bundled {
+            source,
+            variant,
+            checked,
+            ..
+        } = &self.worker
+        {
+            let mut loaded = checked.lock().await;
+            let Some(snapshot) = source.resolve(*variant) else {
+                *loaded = None;
+                return false;
+            };
+            if loaded.as_ref() == Some(&snapshot) {
+                return true;
+            }
+            let Ok(_slot) = self.slot.try_acquire() else {
+                return false;
+            };
+            if matches!(
+                phoenix_time::timer::timeout(
+                    Duration::from_secs(45),
+                    gguf::Slot::probe(*variant, &snapshot)
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                *loaded = Some(snapshot);
+                return true;
+            }
+            *loaded = None;
+            return false;
+        }
         self.present()
             && self
                 .loaded
-                .get_or_try_init(|| async { self.run(&[]).await.map(|_| ()) })
+                .get_or_try_init(|| async {
+                    let response = self.run(&[], None).await?;
+                    if response != format!("loaded:{}\n", self.variant().id()) {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(())
+                })
                 .await
                 .is_ok()
     }
 
-    async fn run(&self, pcm: &[u8]) -> Result<String, StatusCode> {
+    async fn run(&self, pcm: &[u8], take: Option<uuid::Uuid>) -> Result<String, StatusCode> {
         let _slot = self
             .slot
             .try_acquire()
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-        phoenix_time::timer::timeout(Duration::from_secs(45), self.invoke(pcm))
+        phoenix_time::timer::timeout(Duration::from_secs(45), self.invoke(pcm, take))
             .await
             .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
 
-    async fn invoke(&self, pcm: &[u8]) -> std::io::Result<String> {
+    async fn invoke(&self, pcm: &[u8], take: Option<uuid::Uuid>) -> std::io::Result<String> {
+        let mut command = match &self.worker {
+            Worker::Bundled {
+                variant,
+                source,
+                checked,
+                session,
+            } => {
+                return match session.run(*variant, source, take, pcm).await {
+                    Ok((text, snapshot)) => {
+                        *checked.lock().await = Some(snapshot);
+                        Ok(text)
+                    }
+                    Err(error) => {
+                        if error.kind() != io::ErrorKind::Interrupted {
+                            *checked.lock().await = None;
+                        }
+                        Err(error)
+                    }
+                };
+            }
+            Worker::Turbo { python, snapshot } | Worker::Large { python, snapshot } => {
+                let mut command = Command::new(python);
+                command
+                    .args(["-IB", "-c", include_str!("dictation/mlx.py")])
+                    .arg(snapshot);
+                command
+            }
+        };
         let home = tempfile::tempdir()?;
-        let mut child = Command::new(&self.python)
-            .args(["-IB", "-c", include_str!("dictation/mlx.py")])
-            .arg(&self.model)
-            .arg(self.variant.id())
+        let mut child = command
+            .arg(self.variant().id())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", home.path())
@@ -157,6 +291,7 @@ impl Mlx {
 #[derive(Serialize)]
 struct Availability {
     models: Vec<SpeechModel>,
+    reusable: Vec<SpeechModel>,
 }
 #[derive(Serialize)]
 struct Transcript {
@@ -167,7 +302,7 @@ pub(super) fn route() -> MethodRouter<AppState> {
     get(availability)
         .post(transcribe)
         .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(MAX_BYTES))
-        .layer(Extension(Mlx::configured()))
+        .layer(Extension(LocalModel::configured()))
 }
 
 async fn availability(
@@ -175,14 +310,18 @@ async fn availability(
     Extension(host): Extension<Models>,
 ) -> impl axum::response::IntoResponse {
     let mut models = Vec::new();
+    let mut reusable = Vec::new();
     if matches!(owner, OwnerIngress::CredentialVerified) {
         for candidate in host.iter() {
             if candidate.ready().await {
-                models.push(candidate.variant);
+                models.push(candidate.variant());
+                if matches!(candidate.worker, Worker::Bundled { .. }) {
+                    reusable.push(candidate.variant());
+                }
             }
         }
     }
-    (PRIVATE, Json(Availability { models }))
+    (PRIVATE, Json(Availability { models, reusable }))
 }
 
 async fn transcribe(
@@ -195,10 +334,47 @@ async fn transcribe(
     if !matches!(owner, OwnerIngress::CredentialVerified) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let mlx = host
+    let selected = host
         .iter()
-        .find(|candidate| candidate.variant == selection.model)
+        .find(|candidate| candidate.variant() == selection.model)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let take = headers
+        .get("x-phoenix-dictation-take")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<uuid::Uuid>().ok())
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
+    if let Some(action) = headers.get("x-phoenix-dictation-action") {
+        let (
+            Some(id),
+            Worker::Bundled {
+                variant, session, ..
+            },
+        ) = (take, &selected.worker)
+        else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        if !body.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if action == "end" {
+            session.release(id, *variant).await;
+        } else if action == "prepare" {
+            selected.run(&[], take).await?;
+        } else {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return Ok((
+            PRIVATE,
+            Json(Transcript {
+                text: String::new(),
+            }),
+        ));
+    }
     if headers
         .get(header::CONTENT_TYPE)
         .is_none_or(|value| value != "application/octet-stream")
@@ -208,10 +384,13 @@ async fn transcribe(
     if body.is_empty() || !body.len().is_multiple_of(2) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if !mlx.present() {
+    if body.len() > selected.variant().max_bytes() {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if !matches!(selected.worker, Worker::Bundled { .. }) && !selected.ready().await {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let text = mlx.run(&body).await?;
+    let text = selected.run(&body, take).await?;
     if text.trim().is_empty() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -297,7 +476,7 @@ mod tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
-        if Mlx::configured().is_empty() {
+        if LocalModel::configured().is_empty() {
             assert_eq!(
                 json(request(&app, None, true).await).await["models"],
                 serde_json::json!([])
@@ -311,7 +490,59 @@ mod tests {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[tokio::test]
-    #[ignore = "requires operator-supplied offline MLX runtime, snapshot and synthetic PCM only"]
+    #[ignore = "operator-supplied GGUF and built server; no live requests"]
+    async fn owner_session_controls_are_bodyless_and_scoped() {
+        let app = create_router(make_federated_test_state().await);
+        let take = uuid::Uuid::new_v4();
+        let model = SpeechModel::Cohere.id();
+        let list = json(request(&app, None, true).await).await;
+        assert!(list["reusable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == model));
+        let control = |action: &str, owner: bool, data: Vec<u8>| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri(format!("{PATH}?model={model}"))
+                .header("x-phoenix-dictation-take", take.to_string())
+                .header("x-phoenix-dictation-action", action);
+            if owner {
+                builder = builder.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {TEST_OWNER_PASSWORD}"),
+                );
+            }
+            app.clone().oneshot(builder.body(Body::from(data)).unwrap())
+        };
+        assert_eq!(
+            control("prepare", false, vec![]).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            control("prepare", true, vec![1, 2]).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        for action in ["prepare", "end", "end"] {
+            assert_eq!(
+                control(action, true, vec![]).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+    }
+
+    #[test]
+    fn cohere_uses_short_ranges_only() {
+        let selected: SpeechModel = serde_json::from_str(r#""cohere-transcribe-03-2026""#).unwrap();
+        assert_eq!(selected.id(), "cohere-transcribe-03-2026");
+        assert_eq!(selected.max_bytes(), 800_000);
+        assert_eq!(SpeechModel::Turbo.max_bytes(), MAX_BYTES);
+        assert_eq!(SpeechModel::Large.max_bytes(), MAX_BYTES);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    #[ignore = "requires operator-supplied offline runtime, local weights and synthetic PCM only"]
     async fn synthetic_mac_owner_roundtrip() {
         let pcm = std::fs::read(std::env::var_os("PHOENIX_TEST_SYNTHETIC_PCM").unwrap()).unwrap();
         let app = create_router(make_federated_test_state().await);
@@ -322,7 +553,11 @@ mod tests {
             json(request(&app, None, true).await).await["models"],
             serde_json::json!(models)
         );
-        for name in ["whisper-large-v3-turbo", "whisper-large-v3"] {
+        for name in [
+            "whisper-large-v3-turbo",
+            "whisper-large-v3",
+            "cohere-transcribe-03-2026",
+        ] {
             if !models.contains(&name) {
                 assert_eq!(
                     selected(&app, Some(pcm.clone()), true, name).await.status(),
@@ -340,6 +575,19 @@ mod tests {
                     .status(),
                 StatusCode::UNPROCESSABLE_ENTITY
             );
+            if name == SpeechModel::Cohere.id() {
+                assert_eq!(
+                    selected(
+                        &app,
+                        Some(vec![0; SpeechModel::Cohere.max_bytes() + 2]),
+                        true,
+                        name
+                    )
+                    .await
+                    .status(),
+                    StatusCode::PAYLOAD_TOO_LARGE
+                );
+            }
             let start = phoenix_time::Instant::now();
             let result = json(selected(&app, Some(pcm.clone()), true, name).await).await;
             let text = result["text"].as_str().unwrap().to_lowercase();

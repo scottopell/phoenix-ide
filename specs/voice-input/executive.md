@@ -4,7 +4,11 @@ Web, iPhone and iPad can dictate on a connected Apple Silicon Mac. The macOS app
 
 **Browser speech (legacy)** is separate. The user starts **Browser service · Live** explicitly. The browser may transmit audio immediately. There is no additional confirmation. It cannot use or retry a buffered recording. The legacy `design.md` is not the current interaction contract; see ADR-408 and ADR-409.
 
-## Host setup
+## Connected host setup
+
+On an authenticated Apple Silicon server, set `PHOENIX_DICTATION_GGUF_MODELS` to a comma-separated selection of `cohere-transcribe-03-2026` and `whisper-large-v3-turbo-gguf` to use existing weights. The server checks its own user’s `Library/Application Support/Phoenix/Dictation` and standard Hugging Face hub cache. It honors `HF_HUB_CACHE` or `HF_HOME`; it does not download weights. For explicit paths, use `PHOENIX_DICTATION_COHERE_GGUF` or `PHOENIX_DICTATION_WHISPER_TURBO_GGUF` with the corresponding absolute GGUF file path. No Python, Handy or second executable is required for GGUF. The host and app never inherit each other's enablement.
+
+### Existing MLX snapshots
 
 Set `PHOENIX_DICTATION_MLX_PYTHON` to an absolute path to an installed, trusted Python interpreter with MLX, `mlx-whisper` and NumPy. At server startup enable either or both snapshots by absolute path:
 
@@ -13,9 +17,9 @@ Set `PHOENIX_DICTATION_MLX_PYTHON` to an absolute path to an installed, trusted 
 | `PHOENIX_DICTATION_MLX_TURBO_DIR` | `whisper-large-v3-turbo` | `mlx-community/whisper-large-v3-turbo`, 4 decoder layers, `weights.safetensors` |
 | `PHOENIX_DICTATION_MLX_LARGE_V3_DIR` | `whisper-large-v3` | `mlx-community/whisper-large-v3-mlx`, 32 decoder layers, `weights.npz` |
 
-Each snapshot must contain `config.json` and the matching weights. Use a fixed revision directory, not a mutable alias. Neither the app nor server installs, downloads or manages weights. Handy's selected Cohere GGUF is not an MLX Whisper snapshot. Configuration paths never come from the client. A passwordless or unconfigured server offers no models.
+Each snapshot must contain `config.json` and the matching weights. Use a fixed revision directory, not a mutable alias. MLX weights are operator-provided. Handy's selected Cohere GGUF is not an MLX Whisper snapshot. Configuration paths never come from the client. A passwordless or unconfigured server offers no models.
 
-`GET /api/dictation` probes loads with offline MLX and returns only model IDs. The client sends `POST /api/dictation?model=<id>` only after Stop or explicit transcription of an interrupted clip. Successful loads are cached per runtime, with file checks on each request. A fresh subprocess handles one clip at a time with a 45-second timeout. Retry stays on the selected model and destination. The web composer keeps unfinished audio locally until insertion or discard, subject to browser storage limits. Cancel retires any pending result but cannot retract transmitted bytes.
+`GET /api/dictation` lists loadable models and the reusable subset. A client can warm a selected worker using an empty control request on Record. The host first receives PCM after explicit Stop, Transcribe or Retry. Requests are serialized with a 45-second processing timeout; idle GGUF sessions expire after 90 seconds. Timeouts do not shorten the recording. Paused or interrupted audio stays on the device until insertion or discard, subject to device storage limits. Cancel cannot retract transmitted bytes.
 
 ## Evidence and limits
 
@@ -25,9 +29,9 @@ Each snapshot must contain `config.json` and the matching weights. Use a fixed r
 
 ## This Mac (REQ-VOICE-010)
 
-In Phoenix.app, open **Settings → Dictation**. Select the local Whisper variants and use **Check and save**. The app looks for a trusted Python interpreter at `~/.local/share/phoenix-dictation/runtime/bin/python3.13` and sibling snapshot directories `turbo` and `large-v3` under `~/.local/share/phoenix-dictation/`. Choose different paths if needed. Discovery does not execute Python. A failed check leaves the saved selection alone. Clear the choices and choose **Turn off** to disable local inference. The app accepts `PHOENIX_MAC_DICTATION_MLX_PYTHON` and the corresponding `PHOENIX_MAC_DICTATION_MLX_TURBO_DIR` or `PHOENIX_MAC_DICTATION_MLX_LARGE_V3_DIR` as initial values only until the first native save. Connected-host settings are unchanged.
+Open **Settings → Dictation**. Select **Cohere Transcribe · English** or **Whisper Turbo · GGUF** and click **Check and save**. The app prefers existing files; **Download** is a separate user action that fetches the displayed size from a pinned Hugging Face revision. An unavailable network does not prevent using existing files. The app does not download a worker. The Mac release’s signed `Contents/Helpers/phoenix_ide` includes the engine. Its notices are available with `--dictation-notices`.
 
-Only the authenticated primary document of the active remote connection gets the option. WebKit delivers PCM to the bundled worker; the server sees no audio. The reviewed text becomes an ordinary draft. No cross-host pairing, native cloud access or app registration is involved.
+The advanced disclosure keeps MLX choices, custom paths and the existing app environment defaults available. Clearing all choices and saving overrides launch-time model selection. Only the authenticated primary document of the active remote connection gets the option. WebKit delivers PCM to the bundled worker; the server sees no audio. The reviewed text becomes an ordinary draft. No cross-host pairing, native cloud access or app registration is involved.
 
 `MacDictationTests` exercises model discovery, saved preferences, disabling environment-seeded settings (REQ-VOICE-012), real offline inference with fixtures and input limits. `InputArea.voice-ownership.test.tsx` exercises the JS side of the bridge with a simulated native handler, including explicit retry without server fallback. Native iOS 17+ uses the connected host only (REQ-IOS-032).
 
@@ -37,6 +41,13 @@ Saving new paths cancels existing This Mac attempts. Update the serving web app 
 
 Desktop, mobile web and the web composer in Phoenix.app use an origin-scoped IndexedDB journal and one Web Lock per take. Select a model in the microphone menu. Stop uploads connected-host audio serially in chunks of at most 25 seconds. This Mac can also show provisional text during capture, normally after six seconds. The app must be able to reach the authenticated local bridge. This is batch inference, not token streaming. Model requests retain their individual bounds.
 
-The journal commits about one second at a time and bounds pending writes. Uncommitted audio can be lost on a crash. Pause or interruption stops the mic; Resume continues the take. Keep releases the composer. Reopen the mic menu in the same conversation or new-draft directory to transcribe, save local WAV parts or discard. The recovery action explicitly selects the same named model and location using current settings. Only completed ranges are reused. A forced cut without a pause requires review. The no-speech escape hatch marks the range in the draft instead of silently dropping words. Browser storage is not a backup; no recovery across devices, cleared site data or different origins. Native iOS capture is separate and still limited to a single short clip.
+The journal commits about one second at a time and bounds pending writes. Uncommitted audio can be lost on a crash. Pause or interruption stops the mic; Resume continues the take. Keep releases the composer. Reopen the mic menu in the same conversation or new-draft directory to transcribe, save local WAV parts or discard. The recovery action explicitly selects the same named model and location using current settings. Only completed ranges are reused. A forced cut without a pause requires review. The no-speech escape hatch marks the range in the draft instead of silently dropping words. Browser storage is not a backup; no recovery across devices, cleared site data or different origins. Native iOS has its own capture path and model list.
 
 Coverage: `VoiceRecorder.test.tsx` checks packet drain, cut behavior and WAV encoding. `InputArea.voice-ownership.test.tsx` covers stop, local preview, interruptions, retry without prefix duplication, scope changes, explicit gap review and draft ownership. Browser storage and long synthetic sessions need separate qualification beyond mocked media tests.
+
+
+## GGUF worker (REQ-VOICE-014–015)
+
+`transcribe-cpp` 0.6.0 statically links the native Metal engine on Apple Silicon. The only published executable is the existing Phoenix binary. Its `--dictation-worker-v1` mode takes a validated model ID and file path, acknowledges the loaded model, then processes bounded little-endian length-prefixed PCM frames over pipes. No new listening service. Model checks, errors and cancellation never authorize a different destination. `SpeechCatalog` pins two Q5_K_M files from `handy-computer` on Hugging Face. The app validates the existing file digest at Check and save; a release with the updated picker is required for the new setup UI and worker mode. The remote web UI must know the model ID to offer it. No weights are shipped.
+
+`testBundledWorkerReusesModelForOnlyOneTake`, `synthetic_reuse`, `owner_session_controls_are_bodyless_and_scoped` and `synthetic_mac_owner_roundtrip` are opt-in tests. Use `PHOENIX_TEST_DICTATION_BINARY` pointing to an Apple Silicon Phoenix build, `PHOENIX_TEST_COHERE_GGUF`, `PHOENIX_TEST_SYNTHETIC_PCM` and the host selection above. Routine checks cover framing, discovery, local installation/digest verification with tiny fixtures, control races, preview and retry. Synthetic Cohere inference is not a claim of recognition quality. Whisper Turbo GGUF needs a matching installed snapshot; no automated test downloads weights.

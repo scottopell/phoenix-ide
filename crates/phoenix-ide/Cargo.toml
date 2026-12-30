@@ -167,6 +167,9 @@ which = { workspace = true }
 # via `git diff --exit-code ui/src/generated/` in `./dev.py check`.
 ts-rs = { workspace = true, features = ["serde-compat", "chrono-impl"] }
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["metal"] }
+
 [dev-dependencies]
 phoenix-mcp = { workspace = true, features = ["broker-test-support", "gmail-desktop-test-support"] }
 phoenix-time = { workspace = true, features = ["test-support"] }

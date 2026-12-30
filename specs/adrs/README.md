@@ -651,3 +651,5 @@ Ordinary Explore and Work sub-agents discover their own cwd's conversation skill
 Connected-host dictation and explicit audio release: [408](408_connected-host-dictation.md), affecting REQ-VOICE-001–011.
 
 [409](409_recoverable-segmented-dictation.md) — recoverable foreground recording, bounded local previews and explicit upload.
+
+[410](410_use-signed-phoenix-sidecar-for-gguf-dictation.md) — a recording-scoped GGUF worker in the signed Phoenix binary.

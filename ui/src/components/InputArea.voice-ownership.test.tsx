@@ -28,6 +28,7 @@ const port = {
 let store: DraftStore;
 const turbo = 'whisper-large-v3-turbo';
 const large = 'whisper-large-v3';
+const cohere = 'cohere-transcribe-03-2026';
 let hostModels: string[];
 const uploads: string[] = [];
 const picker = () => screen.getByRole('combobox', { name: 'Dictation model and location' });
@@ -77,7 +78,7 @@ describe('connected host dictation in the real composer', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string, options: RequestInit) => {
       if (options.method === 'POST') {
         uploads.push(url);
-        if (![turbo, large].some(id => url === `${endpoint}?model=${id}`)) throw new Error('Unexpected destination');
+        if (![turbo, large, cohere].some(id => url === `${endpoint}?model=${id}`)) throw new Error('Unexpected destination');
         return post(options);
       }
       if (url !== endpoint) throw new Error('Unexpected destination');
@@ -267,6 +268,202 @@ describe('connected host dictation in the real composer', () => {
     await act(async () => pending.resolve(reply()));
     await waitFor(() => expect(screen.getByRole('timer')).toBeVisible());
     expect(box()).toHaveValue('seven red pens');
+  });
+
+  it('warms the chosen host without audio, shares one take across all segments and explicitly ends it', async () => {
+    const calls: RequestInit[] = [];
+    const model = 'whisper-large-v3-turbo-gguf';
+    vi.stubGlobal('fetch', vi.fn(async (url: string, options: RequestInit) => {
+      if (options.method !== 'POST') return Response.json({ models: [model], reusable: [model] });
+      expect(url).toBe(`${endpoint}?model=${model}`);
+      calls.push(options);
+      return Response.json({ text: 'confirmed' });
+    }));
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    expect(calls).toHaveLength(0);
+    click('Record'); await screen.findByRole('timer');
+    for (let i = 0; i < 26; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body).toBeUndefined();
+    click('Stop recording'); await screen.findByText('Undo dictation');
+    const headers = calls.map(options => new Headers(options.headers));
+    expect(headers.map(h => h.get('X-Phoenix-Dictation-Action'))).toEqual(['prepare', null, null, 'end']);
+    const ids = headers.map(h => h.get('X-Phoenix-Dictation-Take'));
+    expect(ids[0]).toBeTruthy(); expect(new Set(ids).size).toBe(1);
+    expect(calls[3]!.body).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('prepares only the native worker and retires it on Cancel without ever posting', async () => {
+    hostModels = [];
+    const messages: { kind: string; take?: string; pcm?: string }[] = [];
+    const bridge = async (message: {kind: string; take?: string; pcm?: string}) => {
+      messages.push(message);
+      if (message.kind === 'available') return { models: [cohere], reusable: [cohere], configurationID: 'active' };
+      return true;
+    };
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    click('Record'); await screen.findByRole('timer'); click('Cancel');
+    expect(messages.map(m => m.kind)).toEqual(['available', 'prepare', 'end']);
+    expect(messages[1]!.take).toBeTruthy(); expect(messages[1]!.take).toBe(messages[2]!.take);
+    expect(messages.every(m => !m.pcm)).toBe(true);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('releases the journal after cancelling a Mac whose warmup never replies', async () => {
+    hostModels = [];
+    const messages: string[] = [];
+    const bridge = async (msg: { kind: string }) => {
+      messages.push(msg.kind);
+      if (msg.kind === 'available') return { models: [cohere], reusable: [cohere], configurationID: 'verified' };
+      if (msg.kind === 'prepare') return new Promise(() => {});
+      return true;
+    };
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    click('Record'); await screen.findByRole('timer');
+    for (let i = 0; i < 6; i++) await act(async () => port.onmessage!({ data: new Int16Array(16000).fill(222).buffer }));
+    failNextRemoval(); click('Cancel');
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be deleted');
+    expect(messages).toContain('end'); expect(messages).not.toContain('transcribe');
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('does not let a delayed pause retirement kill the next worker lifetime', async () => {
+    const calls: Headers[] = [];
+    const delayedEnd = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, options: RequestInit) => {
+      if (options.method !== 'POST') return Response.json({ models: [cohere], reusable: [cohere] });
+      calls.push(new Headers(options.headers));
+      if (calls.length === 2) return delayedEnd.promise;
+      return Response.json({ text: 'done' });
+    }));
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    click('Record'); await screen.findByRole('timer');
+    act(() => port.onmessage!({ data: new ArrayBuffer(320) }));
+    click('Pause'); await screen.findByText('Resume'); click('Resume'); await screen.findByRole('timer');
+    await act(async () => delayedEnd.resolve(Response.json({})));
+    click('Stop recording'); await screen.findByText('Undo dictation');
+    const ids = calls.map(c => c.get('X-Phoenix-Dictation-Take'));
+    expect(calls.map(c => c.get('X-Phoenix-Dictation-Action'))).toEqual(['prepare', 'end', 'prepare', null, 'end']);
+    expect(ids[0]).toBeTruthy(); expect(ids[2]).not.toBe(ids[0]);
+    expect(ids).toEqual([ids[0], ids[0], ids[2], ids[2], ids[2]]);
+  });
+
+  it('uses a new native worker ID when a warmup times out before Stop', async () => {
+    hostModels = [];
+    const messages: { kind: string; take?: string }[] = [];
+    const bridge = async (msg: {kind: string; take?: string}) => {
+      messages.push(msg);
+      if (msg.kind === 'available') return { models: [cohere], reusable: [cohere], configurationID: 'warm' };
+      if (msg.kind === 'prepare') return new Promise(() => {});
+      return msg.kind === 'transcribe' ? 'final' : true;
+    };
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    vi.useFakeTimers();
+    try {
+      await act(async () => click('Record'));
+      act(() => port.onmessage!({ data: new ArrayBuffer(320) }));
+      await act(async () => vi.advanceTimersByTimeAsync(10_001));
+    } finally { vi.useRealTimers(); }
+    click('Stop recording'); await screen.findByText('Undo dictation');
+    expect(messages.map(m => m.kind)).toEqual(['available', 'prepare', 'end', 'transcribe', 'end']);
+    expect(messages[2]!.take).toBe(messages[1]!.take);
+    expect(messages[3]!.take).not.toBe(messages[1]!.take);
+    expect(messages[4]!.take).toBe(messages[3]!.take);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('ends a reusable worker when finalization fails without discarding the take', async () => {
+    const calls: RequestInit[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, options: RequestInit) => {
+      if (options.method !== 'POST') return Response.json({ models: [cohere], reusable: [cohere] });
+      calls.push(options);
+      return options.body ? new Response(null, { status: 422 }) : Response.json({});
+    }));
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    click('Record'); await screen.findByRole('timer');
+    act(() => port.onmessage!({ data: new Int16Array(320).fill(450).buffer }));
+    click('Stop recording'); await screen.findByText('Retry');
+    expect(calls.map(c => new Headers(c.headers).get('X-Phoenix-Dictation-Action'))).toEqual(['prepare', null, 'end']);
+    expect(box()).toHaveValue('seven red pens');
+    click('Keep'); await act(async () => {}); click('Dictate message');
+    expect(await screen.findByText('Transcribe saved audio')).toBeVisible();
+  });
+
+  it.each(['host', 'mac'])('routes Cohere only to the chosen %s, including preview', async location => {
+    hostModels = [cohere];
+    let passes = 0;
+    const bridge = vi.fn(async (msg: { kind: string }) => msg.kind === 'available'
+      ? { models: [cohere], configurationID: 'confirmed' } : ++passes === 1 ? 'provisional words' : 'blue pencils');
+    vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
+    vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    render(<Harness/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    expect(await screen.findByRole('option', { name: /This Mac .* Cohere Transcribe/ })).toBeInTheDocument();
+    fireEvent.change(picker(), { target: { value: `${location}:${cohere}` } });
+    click('Record'); await screen.findByRole('timer');
+    for (let i = 0; i < 6; i++) await act(async () => port.onmessage!({ data: new Int16Array(16000).fill(240).buffer }));
+    if (location === 'mac') await screen.findByText('Preview: provisional words');
+    expect(box()).toHaveValue('seven red pens');
+    expect(post).not.toHaveBeenCalled();
+    click('Stop recording'); await screen.findByText('Undo dictation');
+    if (location === 'mac') {
+      expect(passes).toBe(2);
+      expect(box().value).toContain('blue pencils');
+      expect(box().value).not.toContain('provisional words');
+      expect(bridge).toHaveBeenLastCalledWith(expect.objectContaining({ model: cohere, configurationID: 'confirmed' }));
+      expect(post).not.toHaveBeenCalled();
+    } else {
+      expect(uploads).toEqual([`${endpoint}?model=${cohere}`]);
+      expect(bridge.mock.calls.filter(([msg]) => msg.kind !== 'available')).toHaveLength(0);
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(['host', 'mac'])('bounds long Cohere ranges on %s and retries only the unfinished range', async location => {
+    hostModels = location === 'host' ? [cohere] : [];
+    const sizes: number[] = [];
+    const answer = (size: number) => {
+      sizes.push(size);
+      if (sizes.length === 2) throw new Error('temporary model failure');
+      return `word${sizes.length}`;
+    };
+    if (location === 'mac') {
+      const bridge = async (msg: { kind: string; pcm: string }) => msg.kind === 'available'
+        ? { models: [cohere], configurationID: 'confirmed' } : answer(atob(msg.pcm).length);
+      vi.stubGlobal('__phoenixMacDeploymentGeneration', 'doc');
+      vi.stubGlobal('webkit', { messageHandlers: { phoenixDictation: { postMessage: bridge } } });
+    }
+    post.mockImplementation(async options => Response.json({ text: answer((options.body as Blob).size) }));
+    render(<Harness/>); box().setSelectionRange(0, 14);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate message' }));
+    await screen.findByRole('option', { name: /Cohere Transcribe/ });
+    click('Record'); await screen.findByRole('timer');
+    for (let i = 0; i < 44; i++) await act(async () => port.onmessage!({ data: new ArrayBuffer(32000) }));
+    if (location === 'mac') await waitFor(() => expect(sizes.length).toBe(1));
+    expect(post).not.toHaveBeenCalled();
+    click('Stop recording'); await screen.findByText('Retry');
+    expect(box()).toHaveValue('seven red pens');
+    click('Retry'); await screen.findByText('Undo dictation');
+    expect(sizes).toHaveLength(3);
+    expect(sizes.every(n => n > 0 && n <= 800_000)).toBe(true);
+    expect(sizes[0]! + sizes[1]!).toBe(44 * 32000);
+    expect(sizes[2]).toBe(sizes[1]);
+    expect(box()).toHaveValue('word1 word3');
+    if (location === 'mac') expect(post).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('uses the selected Mac on a CPU workspace and never sends a clip to that workspace', async () => {

@@ -311,7 +311,15 @@ struct WebViewWrapper: NSViewRepresentable {
                         guard body["pinConfiguration"] as? Bool == true || !self.primary.requiresConfigurationID else {
                             throw MacDictation.Failure.unavailable
                         }
-                        result = ["models": await dictation.available(), "configurationID": dictation.configurationID]
+                        let models = await dictation.available()
+                        result = ["models": models, "configurationID": dictation.configurationID, "reusable": dictation.reusable]
+                    case "prepare", "end":
+                        guard let rawTake = body["take"] as? String, let take = UUID(uuidString: rawTake),
+                              let rawModel = body["model"] as? String, let model = MacDictation.Model(rawValue: rawModel),
+                              body["configurationID"] as? String == dictation.configurationID else { throw MacDictation.Failure.invalid }
+                        if kind == "prepare" { try await dictation.prepare(id: UUID(), take: take, model: model) }
+                        else { dictation.end(take: take) }
+                        result = true
                     case "cancel", "transcribe":
                         guard let raw = body["id"] as? String, let id = UUID(uuidString: raw) else { throw MacDictation.Failure.invalid }
                         if kind == "cancel" { dictation.cancel(id); result = true }
@@ -320,7 +328,8 @@ struct WebViewWrapper: NSViewRepresentable {
                                   let rawModel = body["model"] as? String,
                                   let model = MacDictation.Model(rawValue: rawModel),
                                   let pcm = body["pcm"] as? String else { throw MacDictation.Failure.invalid }
-                            result = try await dictation.transcribe(id: id, model: model, payload: pcm)
+                            let take = (body["take"] as? String).flatMap(UUID.init(uuidString:))
+                            result = try await dictation.transcribe(id: id, model: model, payload: pcm, take: take)
                         }
                     default: throw MacDictation.Failure.invalid
                     }

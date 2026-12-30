@@ -3,9 +3,13 @@ import { endpoint } from './capture';
 export const models = {
   'whisper-large-v3-turbo': 'Whisper large-v3 Turbo',
   'whisper-large-v3': 'Whisper large-v3',
+  'whisper-large-v3-turbo-gguf': 'Whisper Turbo (GGUF)',
+  'cohere-transcribe-03-2026': 'Cohere Transcribe (English)',
 } as const;
 export type Model = keyof typeof models;
-export type Destination = { location: 'host'; model: Model } | { location: 'mac'; model: Model; configurationID?: string | undefined };
+export type Destination = { model: Model; reusable?: boolean } & (
+  { location: 'host' } | { location: 'mac'; configurationID?: string | undefined }
+);
 export const preference = 'phoenix:dictation:route:v1';
 export function routeKey(route: Destination) { return `${route.location}:${route.model}`; }
 export function routeLabel(route: Destination) {
@@ -28,9 +32,14 @@ function advertised(data: unknown): Model[] {
   const ids = new Set<unknown>(data.models);
   return (Object.keys(models) as Model[]).filter(id => ids.has(id));
 }
+function reusable(data: unknown, model: Model) {
+  return !!data && typeof data === 'object' && 'reusable' in data && Array.isArray(data.reusable) && data.reusable.includes(model);
+}
 export async function available(signal: AbortSignal) {
   const response = await fetch(endpoint, { signal, mode: 'same-origin', redirect: 'error', cache: 'no-store' });
-  return response.ok ? advertised(await response.json()) : [];
+  if (!response.ok) return [];
+  const data: unknown = await response.json();
+  return advertised(data).map(model => ({ location: 'host' as const, model, reusable: reusable(data, model) }));
 }
 
 type MacWindow = Window & {
@@ -50,14 +59,42 @@ export async function macAvailable() {
   const result: unknown = await macChannel()?.({ kind: 'available', pinConfiguration: true });
   const configurationID = result && typeof result === 'object' && 'configurationID' in result && typeof result.configurationID === 'string'
     ? result.configurationID : undefined;
-  return advertised(result).map(model => ({ location: 'mac' as const, model, configurationID }));
+  return advertised(result).map(model => ({ location: 'mac' as const, model, configurationID, reusable: reusable(result, model) }));
 }
 
-export async function submit(destination: Destination, clip: Blob, signal: AbortSignal): Promise<{ status: number; text?: string }> {
+async function waitForMac(reply: Promise<unknown>, signal: AbortSignal, stop: () => void) {
+  signal.throwIfAborted();
+  let abort: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => { reject(signal.reason); stop(); };
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try { return await Promise.race([reply, cancelled]); }
+  finally { signal.removeEventListener('abort', abort!); }
+}
+
+export async function control(destination: Destination, take: string, kind: 'prepare' | 'end', signal: AbortSignal) {
+  if (!destination.reusable) return;
+  if (destination.location === 'host') {
+    await fetch(`${endpoint}?model=${destination.model}`, {
+      method: 'POST', signal, mode: 'same-origin', redirect: 'error',
+      headers: { 'X-Phoenix-Dictation-Take': take, 'X-Phoenix-Dictation-Action': kind },
+    });
+  } else {
+    const channel = macChannel();
+    if (!channel) return;
+    const base = { take, model: destination.model, configurationID: destination.configurationID };
+    const reply = channel({ ...base, kind });
+    await waitForMac(reply, signal, () => {});
+  }
+}
+
+export async function submit(destination: Destination, clip: Blob, signal: AbortSignal, take: string): Promise<{ status: number; text?: string }> {
   if (destination.location === 'host') {
     const response = await fetch(`${endpoint}?model=${destination.model}`, {
       method: 'POST', body: clip, mode: 'same-origin', redirect: 'error',
-      headers: { 'Content-Type': 'application/octet-stream' }, signal,
+      headers: { 'Content-Type': 'application/octet-stream',
+        ...(destination.reusable ? { 'X-Phoenix-Dictation-Take': take } : {}) }, signal,
     });
     if (!response.ok) return { status: response.status };
     const data: unknown = await response.json();
@@ -76,7 +113,7 @@ export async function submit(destination: Destination, clip: Blob, signal: Abort
   const cancel = () => { void send({ kind: 'cancel', id }).catch(() => {}); };
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    const text = await send({ kind: 'transcribe', id, model: destination.model, configurationID: destination.configurationID, pcm: btoa(chunks.join('')) });
+    const text = await send({ kind: 'transcribe', id, take, model: destination.model, configurationID: destination.configurationID, pcm: btoa(chunks.join('')) });
     if (typeof text !== 'string') return { status: 503 };
     return text.trim() ? { status: 200, text: text.trim() } : { status: 422 };
   } finally {

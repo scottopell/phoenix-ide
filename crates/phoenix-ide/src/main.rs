@@ -76,7 +76,20 @@ fn run_launchd_command(args: &[String]) -> ! {
     std::process::exit(code)
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod speech_worker;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--dictation-notices")) {
+        print!("{}", include_str!("speech-notices.txt"));
+        return Ok(());
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--dictation-worker-v1"))
+    {
+        std::process::exit(speech_worker::run());
+    }
     // The restart command never starts the server, reads configuration, or
     // installs shims, so it runs before everything else.
     if let Some(args) = launchd_arguments(std::env::args_os()) {

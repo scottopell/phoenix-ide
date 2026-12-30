@@ -15,6 +15,8 @@
 		B40783152B6F5D0000C7A123 /* Configuration.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40783272B6F5D0000C7A123 /* Configuration.swift */; };
 		B40783162B6F5D0000C7A123 /* WebViewWrapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40783282B6F5D0000C7A123 /* WebViewWrapper.swift */; };
 		805AADF04B8F492AAFABBCE1 /* MacDictation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 805AADF04B8F492AAFABBCE2 /* MacDictation.swift */; };
+		805AADF04B8F492AAFABBCE5 /* DictationWorker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 805AADF04B8F492AAFABBCE6 /* DictationWorker.swift */; };
+		805AADF04B8F492AAFABBCE7 /* SpeechCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 805AADF04B8F492AAFABBCE8 /* SpeechCatalog.swift */; };
 		B40783172B6F5D0000C7A123 /* ServerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40783292B6F5D0000C7A123 /* ServerManager.swift */; };
 		B40783182B6F5D0000C7A123 /* LoadingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4078330AB6F5D0000C7A123 /* LoadingView.swift */; };
 		B40783192B6F5D0000C7A123 /* ErrorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4078331AB6F5D0000C7A123 /* ErrorView.swift */; };
@@ -38,6 +40,8 @@
 		B40783272B6F5D0000C7A123 /* Configuration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Configuration.swift; sourceTree = "<group>"; };
 		B40783282B6F5D0000C7A123 /* WebViewWrapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewWrapper.swift; sourceTree = "<group>"; };
 		805AADF04B8F492AAFABBCE2 /* MacDictation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacDictation.swift; sourceTree = "<group>"; };
+		805AADF04B8F492AAFABBCE6 /* DictationWorker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationWorker.swift; sourceTree = "<group>"; };
+		805AADF04B8F492AAFABBCE8 /* SpeechCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechCatalog.swift; sourceTree = "<group>"; };
 		B40783292B6F5D0000C7A123 /* ServerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerManager.swift; sourceTree = "<group>"; };
 		B4078330AB6F5D0000C7A123 /* LoadingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadingView.swift; sourceTree = "<group>"; };
 		B4078331AB6F5D0000C7A123 /* ErrorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ErrorView.swift; sourceTree = "<group>"; };
@@ -84,6 +88,8 @@
 				B4078337AB6F5D0000C7A123 /* OnboardingView.swift */,
 				B40783282B6F5D0000C7A123 /* WebViewWrapper.swift */,
 				805AADF04B8F492AAFABBCE2 /* MacDictation.swift */,
+				805AADF04B8F492AAFABBCE6 /* DictationWorker.swift */,
+				805AADF04B8F492AAFABBCE8 /* SpeechCatalog.swift */,
 				B40783292B6F5D0000C7A123 /* ServerManager.swift */,
 				B4078333AB6F5D0000C7A123 /* ServerStatusView.swift */,
 				B4078330AB6F5D0000C7A123 /* LoadingView.swift */,
@@ -197,6 +203,8 @@
 				B40783152B6F5D0000C7A123 /* Configuration.swift in Sources */,
 				B40783162B6F5D0000C7A123 /* WebViewWrapper.swift in Sources */,
 				805AADF04B8F492AAFABBCE1 /* MacDictation.swift in Sources */,
+				805AADF04B8F492AAFABBCE5 /* DictationWorker.swift in Sources */,
+				805AADF04B8F492AAFABBCE7 /* SpeechCatalog.swift in Sources */,
 				B40783172B6F5D0000C7A123 /* ServerManager.swift in Sources */,
 				B407831A2B6F5D0000C7A123 /* ServerStatusView.swift in Sources */,
 				B40783182B6F5D0000C7A123 /* LoadingView.swift in Sources */,
