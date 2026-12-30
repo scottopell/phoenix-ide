@@ -111,6 +111,98 @@ pub(crate) async fn run(
     }
 }
 
+#[cfg(all(test, unix))]
+#[derive(Debug)]
+pub(crate) enum RecoveryProbeEvent {
+    RetryableCancellation {
+        turn_id: u64,
+        code: Option<String>,
+        message: String,
+    },
+    ClaimPaused {
+        turn_id: u64,
+    },
+    DispatchFinished {
+        turn_id: u64,
+        result: Result<(), String>,
+    },
+    WorkerJoined {
+        success: bool,
+    },
+    ManagerDropped,
+}
+
+#[cfg(all(test, unix))]
+pub(crate) struct RecoveryProbe {
+    conversation_id: String,
+    pause_claim: Option<usize>,
+    claims: std::sync::atomic::AtomicUsize,
+    events: tokio::sync::mpsc::UnboundedSender<RecoveryProbeEvent>,
+}
+
+#[cfg(all(test, unix))]
+impl RecoveryProbe {
+    pub(crate) fn new(
+        conversation_id: String,
+        pause_claim: Option<usize>,
+    ) -> (
+        Arc<Self>,
+        tokio::sync::mpsc::UnboundedReceiver<RecoveryProbeEvent>,
+    ) {
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                conversation_id,
+                pause_claim,
+                claims: std::sync::atomic::AtomicUsize::new(0),
+                events,
+            }),
+            receiver,
+        )
+    }
+
+    async fn after_claim(&self, turn_id: u64) {
+        let claim = self
+            .claims
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if self.pause_claim == Some(claim) {
+            let _ = self
+                .events
+                .send(RecoveryProbeEvent::ClaimPaused { turn_id });
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn retryable_cancellation(&self, turn_id: u64, error: &phoenix_db::DbError) {
+        let (code, message) = match error {
+            phoenix_db::DbError::Sqlx(sqlx::Error::Database(error)) => (
+                error.code().map(std::borrow::Cow::into_owned),
+                error.message().to_owned(),
+            ),
+            other => (None, other.to_string()),
+        };
+        let _ = self.events.send(RecoveryProbeEvent::RetryableCancellation {
+            turn_id,
+            code,
+            message,
+        });
+    }
+
+    pub(crate) fn worker_joined(&self, success: bool) {
+        let _ = self
+            .events
+            .send(RecoveryProbeEvent::WorkerJoined { success });
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for RecoveryProbe {
+    fn drop(&mut self) {
+        let _ = self.events.send(RecoveryProbeEvent::ManagerDropped);
+    }
+}
+
 #[async_trait]
 trait TerminalObligationDiscovery: Send + Sync + 'static {
     async fn list(
@@ -497,6 +589,16 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
         if let Some(hook) = &self.pre_dispatch_hook {
             hook().await;
         }
+        #[cfg(all(test, unix))]
+        let probe = self
+            .input_discovery
+            .as_ref()
+            .and_then(|manager| manager.direct_turn_recovery_probe.lock().unwrap().clone())
+            .filter(|probe| probe.conversation_id == candidate.conversation.0);
+        #[cfg(all(test, unix))]
+        if let Some(probe) = &probe {
+            probe.after_claim(candidate.turn_id.0).await;
+        }
         let eligibility = self
             .preflight_candidate(&candidate, &authority, &prepared, now)
             .await?;
@@ -521,11 +623,13 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
             payload: prepared,
             authority: authority_to_event(&authority, candidate.turn_id),
         };
-        if let Err(error) = self
+        let dispatch_result = self
             .dispatcher
             .dispatch(&candidate.conversation.0, event)
-            .await
-        {
+            .await;
+        #[cfg(all(test, unix))]
+        let observed_result = dispatch_result.clone();
+        if let Err(error) = dispatch_result {
             self.release(authority, now)
                 .await
                 .map_err(|release_error| {
@@ -534,6 +638,13 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
                 ))
                 })?;
             tracing::warn!(conversation_id = %candidate.conversation.0, turn_id = candidate.turn_id.0, error = %error, "direct-turn dispatch failed; released claim");
+        }
+        #[cfg(all(test, unix))]
+        if let Some(probe) = probe {
+            let _ = probe.events.send(RecoveryProbeEvent::DispatchFinished {
+                turn_id: candidate.turn_id.0,
+                result: observed_result,
+            });
         }
         Ok(())
     }
@@ -748,6 +859,19 @@ impl DirectTurnDispatcher for ProductionDirectTurnDispatcher {
                                     },
                                 ..
                             })) if generation == authority_generation => {
+                                #[cfg(all(test, unix))]
+                                if let Some(probe) = self
+                                    .addressed
+                                    .manager
+                                    .direct_turn_recovery_probe
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                {
+                                    if probe.conversation_id == conversation_id {
+                                        probe.retryable_cancellation(authority_turn_id, &error);
+                                    }
+                                }
                                 tracing::warn!(turn_id = authority_turn_id, %error,
                                     "unbound private Project cancellation remains retryable");
                                 return Err(error.to_string());
@@ -894,6 +1018,25 @@ mod tests {
             } else {
                 Box::pin(std::future::pending())
             }
+        }
+    }
+
+    struct ScanClock {
+        now: std::sync::atomic::AtomicU64,
+        sleeps: tokio::sync::mpsc::UnboundedSender<(Duration, tokio::sync::oneshot::Sender<()>)>,
+    }
+
+    impl DirectTurnClock for ScanClock {
+        fn now(&self) -> Timestamp {
+            Timestamp(self.now.load(std::sync::atomic::Ordering::SeqCst))
+        }
+
+        fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            self.sleeps.send((duration, release)).unwrap();
+            Box::pin(async move {
+                let _ = wait.await;
+            })
         }
     }
 
@@ -1847,6 +1990,76 @@ mod tests {
             .list_attempts(workflow_id, phoenix_workflow::EffectId(1))
             .await
             .unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(
+            attempts[0].status,
+            phoenix_workflow::AttemptStatus::AuthorityLost
+        );
+        assert_eq!(attempts[1].status, phoenix_workflow::AttemptStatus::Begun);
+    }
+
+    #[tokio::test]
+    async fn live_lease_expires_then_periodic_rescan_reclaims() {
+        let (repo, dispatcher) = fixture().await;
+        let turn_id = accept(&repo, "rescan-expiry").await;
+        let workflow_id = repo.workflow_id_for_turn(turn_id).await.unwrap().unwrap();
+        repo.claim_authoritative_turn(&ClaimAuthoritativeTurnInput {
+            turn_id,
+            workflow_id,
+            process_incarnation: ProcessIncarnation(1),
+            now: Timestamp(10),
+            lease_until: LeaseExpiry(12),
+        })
+        .await
+        .unwrap();
+        let (sleep_tx, mut sleeps) = tokio::sync::mpsc::unbounded_channel();
+        let clock = Arc::new(ScanClock {
+            now: std::sync::atomic::AtomicU64::new(11),
+            sleeps: sleep_tx,
+        });
+        let worker = DirectTurnWorker::new(
+            repo.clone(),
+            dispatcher.clone(),
+            clock.clone(),
+            ProcessIncarnation(2),
+        );
+        let (kick, kick_rx) = watch::channel(0);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (dispatched_tx, dispatched_rx) = tokio::sync::oneshot::channel();
+        dispatcher
+            .event_dispatched
+            .lock()
+            .unwrap()
+            .replace(dispatched_tx);
+        let task = tokio::spawn(async move { worker.run_loop(kick_rx, ready_tx).await });
+        phoenix_time::timer::timeout(Duration::from_secs(30), ready_rx)
+            .await
+            .expect("worker readiness timed out")
+            .unwrap();
+        let (duration, release) =
+            phoenix_time::timer::timeout(Duration::from_secs(30), sleeps.recv())
+                .await
+                .expect("rescan wait timed out")
+                .unwrap();
+        assert_eq!(duration, EMPTY_RESCAN_INTERVAL);
+        assert!(dispatcher.events.lock().unwrap().is_empty());
+        let attempts = repo.list_attempts(workflow_id, EffectId(1)).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, phoenix_workflow::AttemptStatus::Begun);
+        clock.now.store(12, std::sync::atomic::Ordering::SeqCst);
+        release.send(()).unwrap();
+        phoenix_time::timer::timeout(Duration::from_secs(30), dispatched_rx)
+            .await
+            .expect("reclaimed dispatch timed out")
+            .unwrap();
+        drop(kick);
+        phoenix_time::timer::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("worker join timed out")
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatcher.events.lock().unwrap().len(), 1);
+        let attempts = repo.list_attempts(workflow_id, EffectId(1)).await.unwrap();
         assert_eq!(attempts.len(), 2);
         assert_eq!(
             attempts[0].status,

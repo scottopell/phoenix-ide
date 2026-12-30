@@ -1081,6 +1081,9 @@ pub struct RuntimeManager {
     private_followup_dispatch: AsyncMutex<HashMap<String, PrivateFollowupDispatch>>,
     #[cfg(all(test, unix))]
     private_followup_binding_failures: AsyncMutex<HashSet<String>>,
+    #[cfg(all(test, unix))]
+    pub(crate) direct_turn_recovery_probe:
+        std::sync::Mutex<Option<Arc<direct_turn_worker::RecoveryProbe>>>,
     conversation_admissions: AsyncMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
     subagent_dispatch: ConversationMutexGates,
     #[cfg(test)]
@@ -3402,6 +3405,8 @@ impl RuntimeManager {
             private_followup_dispatch: AsyncMutex::new(HashMap::new()),
             #[cfg(all(test, unix))]
             private_followup_binding_failures: AsyncMutex::new(HashSet::new()),
+            #[cfg(all(test, unix))]
+            direct_turn_recovery_probe: std::sync::Mutex::new(None),
             conversation_admissions: AsyncMutex::new(HashMap::new()),
             subagent_dispatch: ConversationMutexGates::default(),
             #[cfg(test)]
@@ -5555,6 +5560,15 @@ impl RuntimeManager {
                 crate::runtime::direct_turn_worker::run(manager, rx, ready_tx),
             ));
             let outcome = task.await;
+            #[cfg(all(test, unix))]
+            if let Some(probe) = supervisor
+                .direct_turn_recovery_probe
+                .lock()
+                .unwrap()
+                .as_ref()
+            {
+                probe.worker_joined(outcome.is_ok());
+            }
             #[cfg(test)]
             if supervisor.external_effect_shutdown().is_cancelled() {
                 return;

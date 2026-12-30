@@ -243,7 +243,8 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
         request: &phoenix_llm::LlmRequest,
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
         use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage};
-        use std::sync::atomic::Ordering;
+
+        let round = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let turn_start = request.messages.iter().rposition(|message| {
             message.role == MessageRole::User && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()))
         }).expect("fixture request has no user text");
@@ -289,7 +290,6 @@ impl phoenix_llm::LlmService for ProjectEditLlm {
                 vec!["patch"]
             );
         }
-        let round = self.0.fetch_add(1, Ordering::SeqCst);
         let (content, end_turn) = match round % 2 {
             0 => (
                 vec![ContentBlock::ToolUse {
@@ -7305,13 +7305,29 @@ async fn report_unbound_recovery_timeout(db: &phoenix_db::Database, turn_id: i64
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn next_recovery_event(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<
+        crate::runtime::direct_turn_worker::RecoveryProbeEvent,
+    >,
+) -> crate::runtime::direct_turn_worker::RecoveryProbeEvent {
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), events.recv())
+        .await
+        .expect("direct-turn recovery event timed out")
+        .expect("direct-turn recovery probe closed")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static PRIVATE_WORKER_QUALIFICATION_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_lines)]
 async fn run_existing_worker_managed_shared(multi: bool) {
+    use crate::runtime::direct_turn_worker::RecoveryProbeEvent;
     use std::os::unix::fs::DirBuilderExt;
+
+    type OrphanClaim = (i64, i64, i64, i64, i64, i64, String, String, String, i64);
+
     let _qualification_guard = PRIVATE_WORKER_QUALIFICATION_LOCK.lock().await;
     let mut temp = QualificationTemp {
         dir: Some(tempfile::tempdir().unwrap()),
@@ -8653,6 +8669,14 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     failed_followup.message_id = uuid::Uuid::new_v4().to_string();
     let provider_calls_before_failure = edit_provider.0.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(provider_calls_before_failure, 0);
+    let old_edit_provider = edit_provider.clone();
+    let (probe, mut old_events) =
+        crate::runtime::direct_turn_worker::RecoveryProbe::new(id.clone(), Some(2));
+    *followup_state
+        .runtime
+        .direct_turn_recovery_probe
+        .lock()
+        .unwrap() = Some(probe);
     let history_before_failure =
         serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap();
     followup_state
@@ -8664,11 +8688,13 @@ async fn run_existing_worker_managed_shared(multi: bool) {
     let failure = followup_service
         .send_private_project_followup(failed_followup.clone(), &request, &fixture_authority)
         .await;
-    assert!(failure.is_err(), "binding failure must be returned");
-    assert_eq!(
-        edit_provider.0.load(std::sync::atomic::Ordering::SeqCst),
-        provider_calls_before_failure,
-        "a failed private binding must not invoke the provider"
+    assert!(
+        matches!(
+            &failure,
+            Err(crate::send_chat_service::SendChatServiceError::Internal(message))
+                if message == "injected private Project binding failure"
+        ),
+        "expected injected private Project binding failure, got {failure:?}"
     );
     let still_active: (i64, Option<String>, i64, i64, Option<String>) = sqlx::query_as(
         "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
@@ -8681,21 +8707,133 @@ async fn run_existing_worker_managed_shared(multi: bool) {
             &still_active.4
         ),
         (&None, 0, 1, &None),
-        "the committed private follow-up remains unbound before restart recovery"
+        "the committed private follow-up remains unbound before in-process manager replacement"
     );
+    let turn_id = u64::try_from(still_active.0).unwrap();
+    assert!(matches!(next_recovery_event(&mut old_events).await,
+        RecoveryProbeEvent::RetryableCancellation { turn_id: observed, code: Some(code), message }
+        if observed == turn_id && code == "1811" && message == "injected cancellation persistence failure"));
+    assert!(matches!(next_recovery_event(&mut old_events).await,
+        RecoveryProbeEvent::DispatchFinished { turn_id: observed, result: Err(error) }
+        if observed == turn_id && error.contains("injected cancellation persistence failure")));
+    followup_state.runtime.kick_direct_turn_worker();
+    assert!(matches!(next_recovery_event(&mut old_events).await,
+        RecoveryProbeEvent::ClaimPaused { turn_id: observed } if observed == turn_id));
+    let orphan: OrphanClaim = sqlx::query_as(
+        "SELECT a.workflow_id, a.effect_id, a.attempt_id, a.ordinal, a.generation, a.process_incarnation, a.status, e.status, e.capability_kind, l.lease_until FROM durable_turns t JOIN workflow_attempts a ON a.workflow_id=t.workflow_id JOIN workflow_effects e ON e.workflow_id=a.workflow_id AND e.effect_id=a.effect_id JOIN workflow_reclaimable_leases l ON l.workflow_id=a.workflow_id AND l.attempt_id=a.attempt_id WHERE t.turn_id=?1 AND a.status='Begun'",
+    )
+    .bind(still_active.0)
+    .fetch_one(reopened_db.pool())
+    .await
+    .unwrap();
+    assert_eq!((orphan.3, orphan.4), (1, 0));
+    assert_eq!(
+        (orphan.6.as_str(), orphan.7.as_str(), orphan.8.as_str()),
+        ("Begun", "Executing", "ReclaimableObservation")
+    );
+    let failed_attempts: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT a.ordinal, a.process_incarnation, a.status FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id WHERE t.turn_id=?1 ORDER BY a.ordinal",
+    ).bind(still_active.0).fetch_all(reopened_db.pool()).await.unwrap();
+    assert_eq!(
+        failed_attempts,
+        vec![
+            (0, orphan.5, "AuthorityLost".into()),
+            (1, orphan.5, "Begun".into())
+        ]
+    );
+    let extended = sqlx::query(
+        "UPDATE workflow_reclaimable_leases SET lease_until=?1 WHERE workflow_id=?2 AND attempt_id=?3 AND lease_until=?4",
+    )
+    .bind(i64::MAX)
+    .bind(orphan.0)
+    .bind(orphan.2)
+    .bind(orphan.9)
+    .execute(reopened_db.pool())
+    .await
+    .unwrap();
+    assert_eq!(extended.rows_affected(), 1);
+    let observed_lease_until: i64 = sqlx::query_scalar(
+        "SELECT lease_until FROM workflow_reclaimable_leases WHERE workflow_id=?1 AND attempt_id=?2",
+    )
+    .bind(orphan.0)
+    .bind(orphan.2)
+    .fetch_one(reopened_db.pool())
+    .await
+    .unwrap();
+    assert_eq!(observed_lease_until, i64::MAX);
+    let lease_until = u64::try_from(observed_lease_until).unwrap();
+    let contender = phoenix_db::workflow::ClaimAuthoritativeTurnInput {
+        turn_id: phoenix_workflow::TurnAuthorityId(turn_id),
+        workflow_id: phoenix_workflow::WorkflowId(u64::try_from(orphan.0).unwrap()),
+        process_incarnation: phoenix_workflow::ProcessIncarnation(
+            u64::try_from(orphan.5).unwrap().checked_add(1).unwrap(),
+        ),
+        now: phoenix_workflow::Timestamp(lease_until - 1),
+        lease_until: phoenix_workflow::LeaseExpiry(lease_until),
+    };
+    let contested = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(30),
+        reopened_db
+            .workflow_repository()
+            .claim_authoritative_turn(&contender),
+    )
+    .await
+    .expect("live-lease contender timed out")
+    .unwrap();
+    assert_eq!(
+        contested.outcome,
+        phoenix_workflow::ClaimOutcome::AuthorityConflict
+    );
+    assert!(contested.authority.is_none());
+    assert!(contested.attempt.is_none());
+    assert_eq!(
+        contested.canonical_turn.as_ref().map(|turn| turn.id),
+        Some(phoenix_workflow::TurnAuthorityId(turn_id))
+    );
+    let attempts_while_live: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT a.ordinal, a.process_incarnation, a.status FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id WHERE t.turn_id=?1 ORDER BY a.ordinal",
+    ).bind(still_active.0).fetch_all(reopened_db.pool()).await.unwrap();
+    assert_eq!(attempts_while_live, failed_attempts);
+    let (live_receipts, live_deliveries): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM workflow_receipts WHERE workflow_id=?1), (SELECT count(*) FROM workflow_deliveries WHERE workflow_id=?1)",
+    ).bind(orphan.0).fetch_one(reopened_db.pool()).await.unwrap();
+    assert_eq!((live_receipts, live_deliveries), (0, 0));
+    assert!(old_events.try_recv().is_err());
     followup_state
         .runtime
-        .signal_fatal_local_authority("follow-up binding-failure restart");
+        .signal_fatal_local_authority("follow-up binding-failure manager replacement");
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(30),
+        followup_state.runtime.fence_fatal_local_authority(),
+    )
+    .await
+    .expect("prior manager drain timed out");
     let prior_runtime = std::sync::Arc::downgrade(&followup_state.runtime);
     drop(followup_service);
     drop(followup_state);
-    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
-        while prior_runtime.upgrade().is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
+    assert!(matches!(
+        next_recovery_event(&mut old_events).await,
+        RecoveryProbeEvent::WorkerJoined { success: true }
+    ));
+    assert!(matches!(
+        next_recovery_event(&mut old_events).await,
+        RecoveryProbeEvent::ManagerDropped
+    ));
+    assert!(prior_runtime.upgrade().is_none());
+    // Force expiry of the observed orphan only after the old worker and manager stop.
+    // An in-process replacement worker must perform the actual reclaim and cancellation.
+    let expired = sqlx::query(
+        "UPDATE workflow_reclaimable_leases SET lease_until=0 WHERE workflow_id=?1 AND attempt_id=?2 AND lease_until=?3 AND EXISTS (SELECT 1 FROM workflow_attempts a JOIN workflow_effects e ON e.workflow_id=a.workflow_id AND e.effect_id=a.effect_id WHERE a.workflow_id=?1 AND a.attempt_id=?2 AND a.process_incarnation=?4 AND a.status='Begun' AND e.status='Executing' AND e.capability_kind='ReclaimableObservation')",
+    )
+    .bind(orphan.0)
+    .bind(orphan.2)
+    .bind(observed_lease_until)
+    .bind(orphan.5)
+    .execute(reopened_db.pool())
     .await
-    .expect("prior follow-up runtime did not shut down before restart");
+    .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+
     sqlx::query("DROP TRIGGER fail_private_followup_cancel")
         .execute(reopened_db.pool())
         .await
@@ -8736,37 +8874,52 @@ async fn run_existing_worker_managed_shared(multi: bool) {
             id.clone(),
         ))
         .is_ok());
+    let (replacement_probe, mut replacement_events) =
+        crate::runtime::direct_turn_worker::RecoveryProbe::new(id.clone(), None);
+    *followup_state
+        .runtime
+        .direct_turn_recovery_probe
+        .lock()
+        .unwrap() = Some(replacement_probe);
     followup_state
         .runtime
         .start_direct_turn_worker()
         .await
         .unwrap();
-    let mut followup_service = crate::send_chat_service::SendChatApplicationService::new(
-        reopened_db.clone(),
-        followup_state.runtime.clone(),
-    );
-    if phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let settled: Option<(Option<String>, i64)> = sqlx::query_as(
-                "SELECT terminal_kind, generation FROM durable_turns WHERE turn_id=?1",
-            )
-            .bind(still_active.0)
-            .fetch_optional(reopened_db.pool())
-            .await
-            .unwrap();
-            if settled == Some((Some("Cancelled".to_string()), 1)) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .is_err()
-    {
-        eprintln!("recovery diagnostic: turn_id={}, pre_shutdown=(terminal_kind={:?}, generation={}, owns_conversation={}), prior_runtime_gone={}, now_unix_seconds={}", still_active.0, still_active.1, still_active.2, still_active.3, prior_runtime.upgrade().is_none(), phoenix_time::utc_now().timestamp());
+    let replacement_event = phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(30),
+        replacement_events.recv(),
+    )
+    .await;
+    if replacement_event.is_err() {
         report_unbound_recovery_timeout(&reopened_db, still_active.0).await;
-        panic!("unbound private turn was not cancelled by recovery");
     }
+    assert!(
+        matches!(replacement_event, Ok(Some(RecoveryProbeEvent::DispatchFinished {
+        turn_id: observed, result: Ok(())
+    })) if observed == turn_id)
+    );
+    let replacement_edit_provider = edit_provider.clone();
+    followup_state
+        .runtime
+        .signal_fatal_local_authority("follow-up recovery observation complete");
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(30),
+        followup_state.runtime.fence_fatal_local_authority(),
+    )
+    .await
+    .expect("replacement manager drain timed out");
+    let replacement_runtime = std::sync::Arc::downgrade(&followup_state.runtime);
+    drop(followup_state);
+    assert!(matches!(
+        next_recovery_event(&mut replacement_events).await,
+        RecoveryProbeEvent::WorkerJoined { success: true }
+    ));
+    assert!(matches!(
+        next_recovery_event(&mut replacement_events).await,
+        RecoveryProbeEvent::ManagerDropped
+    ));
+    assert!(replacement_runtime.upgrade().is_none());
     let failed: (i64, String, i64, i64, Option<String>) = sqlx::query_as(
         "SELECT t.turn_id, t.terminal_kind, t.generation, t.owns_conversation, t.canonical_message_id FROM durable_turns t JOIN private_project_followup_turns p ON p.turn_id=t.turn_id WHERE t.conversation_id=?1 AND t.client_turn_key=?2"
     ).bind(&id).bind(&failed_followup.message_id).fetch_one(reopened_db.pool()).await.unwrap();
@@ -8774,9 +8927,37 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         (&failed.1, failed.2, failed.3, &failed.4),
         (&"Cancelled".to_string(), 1, 0, &None)
     );
+    let attempts: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "SELECT a.attempt_id, a.ordinal, a.process_incarnation, a.status FROM workflow_attempts a JOIN durable_turns t ON t.workflow_id=a.workflow_id WHERE t.turn_id=?1 ORDER BY a.ordinal",
+    )
+    .bind(still_active.0)
+    .fetch_all(reopened_db.pool())
+    .await
+    .unwrap();
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[0].3, "AuthorityLost");
     assert_eq!(
-        edit_provider.0.load(std::sync::atomic::Ordering::SeqCst),
+        attempts[1],
+        (orphan.2, orphan.3, orphan.5, "AuthorityLost".into())
+    );
+    assert_eq!(attempts[2].1, orphan.3 + 1);
+    assert_ne!(attempts[2].2, orphan.5);
+    assert_eq!(attempts[2].3, "AuthorityLost");
+    let (receipts, deliveries): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM workflow_receipts WHERE workflow_id=?1), (SELECT count(*) FROM workflow_deliveries WHERE workflow_id=?1)",
+    ).bind(orphan.0).fetch_one(reopened_db.pool()).await.unwrap();
+    assert_eq!((receipts, deliveries), (0, 0));
+    assert_eq!(
+        old_edit_provider
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst),
         provider_calls_before_failure
+    );
+    assert_eq!(
+        replacement_edit_provider
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
     );
     assert_eq!(
         serde_json::to_value(reopened_db.get_messages(&id).await.unwrap()).unwrap(),
@@ -8787,6 +8968,68 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         "git-content"
     );
     assert_eq!(std::fs::read(shared.join("keep")).unwrap(), shared_before);
+    assert_eq!(
+        std::fs::read_to_string(first_checkout.join(target_leaf)).unwrap(),
+        "git-content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(source.join(target_leaf)).unwrap(),
+        "git-content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sibling.join(target_leaf)).unwrap(),
+        "git-content"
+    );
+    assert_eq!(
+        std::fs::read(source.join(".git/index")).unwrap(),
+        source_index_before
+    );
+    assert_eq!(
+        std::fs::read(&sibling_index_path).unwrap(),
+        sibling_index_before
+    );
+    assert_eq!(
+        std::fs::read(shared.join("qualification-runtime-patch")).unwrap(),
+        shared_sentinel_before
+    );
+    if multi {
+        assert_eq!(
+            std::fs::read_to_string(second_source.join(target_leaf)).unwrap(),
+            "git-content"
+        );
+        assert_eq!(
+            std::fs::read(second_source.join(".git/index")).unwrap(),
+            *second_index_before.as_ref().unwrap()
+        );
+    }
+    edit_provider = std::sync::Arc::new(ProjectEditLlm(
+        std::sync::atomic::AtomicUsize::new(0),
+        FixtureEdit::Managed,
+        std::sync::OnceLock::new(),
+        Some(target_path.clone()),
+    ));
+    followup_state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
+        reopened_db.clone(),
+        edit_provider.clone(),
+    );
+    assert!(edit_provider
+        .2
+        .set((
+            std::sync::Arc::downgrade(&followup_state.runtime),
+            id.clone()
+        ))
+        .is_ok());
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(30),
+        followup_state.runtime.start_direct_turn_worker(),
+    )
+    .await
+    .expect("follow-up continuation worker startup timed out")
+    .unwrap();
+    let mut followup_service = crate::send_chat_service::SendChatApplicationService::new(
+        reopened_db.clone(),
+        followup_state.runtime.clone(),
+    );
     assert!(matches!(
         followup_service
             .send_private_project_followup(failed_followup.clone(), &request, &fixture_authority)
@@ -9021,10 +9264,17 @@ async fn run_existing_worker_managed_shared(multi: bool) {
         .await;
     sqlx::query("CREATE TRIGGER fail_private_followup_cancel_again BEFORE UPDATE OF terminal_kind ON durable_turns WHEN NEW.terminal_kind IS NOT OLD.terminal_kind BEGIN SELECT RAISE(ABORT, 'injected cancellation persistence failure'); END")
         .execute(reopened_db.pool()).await.unwrap();
-    assert!(followup_service
+    let failure = followup_service
         .send_private_project_followup(unbound_b.clone(), &request, &fixture_authority)
-        .await
-        .is_err());
+        .await;
+    assert!(
+        matches!(
+            &failure,
+            Err(crate::send_chat_service::SendChatServiceError::Internal(message))
+                if message == "injected private Project binding failure"
+        ),
+        "expected injected private Project binding failure, got {failure:?}"
+    );
     sqlx::query("DROP TRIGGER fail_private_followup_cancel_again")
         .execute(reopened_db.pool())
         .await
