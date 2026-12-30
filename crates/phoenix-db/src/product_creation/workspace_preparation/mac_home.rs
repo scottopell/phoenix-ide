@@ -559,8 +559,8 @@ mod tests {
     #[test]
     #[ignore = "requires the intended account home on local APFS"]
     fn account_home_binding_is_read_only() {
-        let configured = std::env::var_os("HOME").expect("HOME must be set for account-home smoke");
-        let home = Home::pin(Path::new(&configured)).expect("account home must be supported");
+        let environment = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect();
+        let home = Home::pin(environment.home()).expect("account home must be supported");
         home.require_account_home()
             .expect("HOME must match effective account home");
     }
