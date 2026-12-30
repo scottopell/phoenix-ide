@@ -12734,8 +12734,13 @@ where
         &self,
         client: &dyn LlmClient,
     ) -> Result<phoenix_core::domain::tool_discovery::ToolDiscoveryMode, String> {
+        use phoenix_core::domain::tool_discovery::ToolDiscoveryMode;
         if self.context.is_named_coordinator() {
-            return Ok(phoenix_core::domain::tool_discovery::ToolDiscoveryMode::Eager);
+            return Ok(if self.tool_executor.follows_user_mcp_catalog() {
+                ToolDiscoveryMode::Local
+            } else {
+                ToolDiscoveryMode::Eager
+            });
         }
         client
             .tool_discovery_mode()
@@ -12789,7 +12794,15 @@ where
             let tools = tool_executor
                 .definitions_for_language(self.context.llm_language)
                 .await;
-            return Ok((super::build_named_coordinator_prompt(instructions), tools));
+            let mut system = super::build_named_coordinator_prompt(instructions);
+            if tool_executor.follows_user_mcp_catalog()
+                && tools
+                    .iter()
+                    .any(|tool| tool.name == phoenix_core::domain::tool_discovery::TOOL_SEARCH_NAME)
+            {
+                system.push_str("\n\nSearch results load a limited set of tools for the current user turn. If a tool is no longer loaded, search again by its exact name.");
+            }
+            return Ok((system, tools));
         }
         let working_dir = self
             .context

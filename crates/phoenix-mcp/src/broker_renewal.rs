@@ -663,7 +663,7 @@ impl McpClientManager {
         let snapshot = handle.snapshot();
         if snapshot.epoch != binding.connection.epoch
             || snapshot.config != binding.connection.config
-            || !snapshot.native_user_source
+            || !snapshot.source.trusted_native()
             || snapshot.pending_oauth_url.is_some()
             || self
                 .oauth

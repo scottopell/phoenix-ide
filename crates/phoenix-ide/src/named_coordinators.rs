@@ -23,6 +23,7 @@ pub(crate) struct NamedCoordinators(BTreeMap<String, EnabledCoordinator>);
 struct EnabledCoordinator {
     instructions: Arc<str>,
     model_pin: Option<NamedModelPin>,
+    mcp_catalog: McpCatalog,
 }
 
 pub(crate) struct NamedModelPin {
@@ -78,6 +79,16 @@ struct Entry {
     enabled: bool,
     instructions: Option<String>,
     model_route: Option<ModelRoute>,
+    #[serde(default)]
+    mcp_catalog: McpCatalog,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum McpCatalog {
+    #[default]
+    ExtensionsOnly,
+    FollowUser,
 }
 
 #[derive(Deserialize)]
@@ -147,6 +158,7 @@ impl NamedCoordinators {
                     EnabledCoordinator {
                         instructions: Arc::from(instructions),
                         model_pin,
+                        mcp_catalog: entry.mcp_catalog,
                     },
                 );
             }
@@ -156,6 +168,12 @@ impl NamedCoordinators {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub(crate) fn follows_user_mcp_catalog(&self, name: &str) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|entry| entry.mcp_catalog == McpCatalog::FollowUser)
     }
 
     pub(crate) fn instructions(&self, name: &str) -> Option<Arc<str>> {
@@ -221,6 +239,30 @@ impl NamedCoordinators {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_mcp_catalog_opt_in_is_per_enabled_name_and_defaults_off() {
+        let config = NamedCoordinators::parse(
+            r#"
+            version = 1
+            [coordinators.helper]
+            enabled = true
+            instructions = "Help with approved work."
+            mcp_catalog = "follow_user"
+            [coordinators.other]
+            enabled = true
+            instructions = "Use the available extensions."
+            [coordinators.disabled]
+            enabled = false
+            mcp_catalog = "follow_user"
+        "#,
+        )
+        .unwrap();
+        assert!(config.follows_user_mcp_catalog("helper"));
+        for name in ["other", "disabled", "ember", "missing"] {
+            assert!(!config.follows_user_mcp_catalog(name));
+        }
+    }
 
     fn parse_pin(model_route: &str) -> Result<NamedCoordinators, String> {
         NamedCoordinators::parse(&format!(

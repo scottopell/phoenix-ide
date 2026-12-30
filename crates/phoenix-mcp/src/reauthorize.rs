@@ -1005,7 +1005,10 @@ impl McpClientManager {
                 return;
             }
             let Ok(epoch) = handle
-                .reconfigure_from_source(snapshot.config.clone(), Some(true))
+                .reconfigure_from_source(
+                    snapshot.config.clone(),
+                    Some(crate::McpConfigSource::TrustedNativeUser),
+                )
                 .await
             else {
                 return;

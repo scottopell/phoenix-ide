@@ -241,3 +241,19 @@ To share Ember's tool selection with ordinary conversations, add
 to that slot in native `config.toml`, then restart Phoenix. The existing Ember
 pin above is the only list; edit just `tools` and restart to add or remove names.
 The flag does not activate Ember, grant scopes or validate a tool's effects.
+
+## Follow the user MCP catalog (REQ-CEXT-011)
+
+In the operator-owned `coordinators.toml`, opt one enabled name in and restart:
+
+```toml
+version = 1
+[coordinators.helper]
+enabled = true
+instructions = "Use external tools only when asked."
+mcp_catalog = "follow_user"
+```
+
+Omit the setting (or use `"extensions_only"`) to keep the existing extension policy. The opt-in follows user-owned MCP connections from the instance's ordinary configuration, including future additions and changes, disablement and removal through the existing reload paths. It is not a copy of the catalog. It does not include working-directory definitions or connections that share an Ember grant. Native-user MCP sign-ins still use the usual connection settings; no per-tool list or pinned OAuth grant is needed for this mode. An existing named OAuth pin is ignored while following; assistant-specific extension grants stay in force. If an extension and user connection offer the same qualified tool name, that name belongs to the extension. Use distinct server names if both are needed.
+
+The model uses `tool_search` to select MCP schemas when needed. A search can reach any eligible tool; loaded schemas are bounded per user turn, and another focused search can load tools again. As in ordinary sessions, a connection change can affect which live service a configured name uses. Calls still require a currently eligible name and matching live schema. This configuration changes tool availability, not which external actions the owner intends. The example instruction is not a confirmation dialog or a hard authorization check.

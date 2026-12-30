@@ -204,13 +204,32 @@ pub(crate) async fn record_round_tx(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum DiscoveryHistory {
+    AllVisible,
+    CurrentUserTurn,
+}
+
 async fn visible_results_tx(
     tx: &mut DiscoveryTransaction<'_>,
     conversation_id: &str,
     visible: &BTreeMap<&str, usize>,
+    history: DiscoveryHistory,
 ) -> DbResult<Vec<ToolDiscoveryResult>> {
-    let rows = sqlx::query("SELECT r.result_message_id,r.owner_message_id FROM tool_discovery_results r JOIN messages m ON m.message_id=r.result_message_id WHERE r.conversation_id=? ORDER BY m.sequence_id,r.result_message_id")
-        .bind(conversation_id).fetch_all(&mut **tx).await?;
+    let after = match history {
+        DiscoveryHistory::AllVisible => None,
+        DiscoveryHistory::CurrentUserTurn => {
+            // Tool results have provider role User, but are not standalone input messages.
+            let anchor = sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(sequence_id) FROM messages WHERE conversation_id=? AND message_type IN ('user','skill','continuation')")
+                .bind(conversation_id).fetch_one(&mut **tx).await?;
+            let Some(anchor) = anchor else {
+                return Ok(Vec::new());
+            };
+            Some(anchor)
+        }
+    };
+    let rows = sqlx::query("SELECT r.result_message_id,r.owner_message_id FROM tool_discovery_results r JOIN messages m ON m.message_id=r.owner_message_id WHERE r.conversation_id=?1 AND (?2 IS NULL OR m.sequence_id > ?2)")
+        .bind(conversation_id).bind(after).fetch_all(&mut **tx).await?;
     let mut results = Vec::new();
     for row in rows {
         let owner: String = row.try_get("owner_message_id")?;
@@ -315,6 +334,16 @@ fn projected_declarations(
     declarations
 }
 
+fn visible_positions(messages: &[ToolPolicyMessage]) -> BTreeMap<&str, usize> {
+    let mut positions = BTreeMap::new();
+    for (position, message) in messages.iter().enumerate() {
+        if let Some(id) = message.source_message_id.as_deref() {
+            positions.entry(id).or_insert(position);
+        }
+    }
+    positions
+}
+
 pub(crate) async fn project_tx(
     tx: &mut DiscoveryTransaction<'_>,
     conversation_id: &str,
@@ -322,14 +351,10 @@ pub(crate) async fn project_tx(
     policy: ToolAvailability,
     visible_messages: &[ToolPolicyMessage],
 ) -> DbResult<ToolAvailability> {
-    let mut visible = BTreeMap::new();
-    for (position, message) in visible_messages.iter().enumerate() {
-        if let Some(id) = message.source_message_id.as_deref() {
-            visible.entry(id).or_insert(position);
-        }
-    }
-    let results = visible_results_tx(tx, conversation_id, &visible).await?;
-    let mut snapshot = if mode.uses_local_search() {
+    let visible = visible_positions(visible_messages);
+    let results =
+        visible_results_tx(tx, conversation_id, &visible, DiscoveryHistory::AllVisible).await?;
+    let snapshot = if mode.uses_local_search() {
         let historical = if mode == ToolDiscoveryMode::Local {
             historical_names_tx(tx, conversation_id, &visible).await?
         } else {
@@ -357,9 +382,73 @@ pub(crate) async fn project_tx(
     } else {
         policy
     };
-    snapshot = snapshot
+    let snapshot = snapshot
         .with_discovery(mode, results)
         .map_err(DbError::Serialization)?;
+    store_advertised_tools_tx(tx, conversation_id, &snapshot).await?;
+    Ok(snapshot)
+}
+
+const NAMED_LOCAL_MAX_DISCOVERED: usize = 20;
+
+pub(crate) async fn project_named_local_tx(
+    tx: &mut DiscoveryTransaction<'_>,
+    conversation_id: &str,
+    policy: &ToolAvailability,
+    visible_messages: &[ToolPolicyMessage],
+) -> DbResult<ToolAvailability> {
+    let visible = visible_positions(visible_messages);
+    let results = visible_results_tx(
+        tx,
+        conversation_id,
+        &visible,
+        DiscoveryHistory::CurrentUserTurn,
+    )
+    .await?;
+    let mut declarations = policy
+        .declarations()
+        .iter()
+        .filter(|tool| !tool.defer_loading)
+        .cloned()
+        .collect::<Vec<_>>();
+    let live_deferred = policy
+        .declarations()
+        .iter()
+        .filter(|tool| tool.defer_loading && policy.is_callable(&tool.name))
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect::<BTreeMap<_, _>>();
+    let mut selected = BTreeSet::new();
+    declarations.extend(
+        results
+            .iter()
+            .rev()
+            .flat_map(|result| &result.tools)
+            .filter(|&tool| {
+                live_deferred
+                    .get(tool.name.as_str())
+                    .is_some_and(|live| same_definition(tool, live))
+                    && selected.insert(tool.name.as_str())
+            })
+            .take(NAMED_LOCAL_MAX_DISCOVERED)
+            .cloned()
+            .map(|mut tool| {
+                // These schemas are loaded as ordinary functions, not provider-deferred tools.
+                tool.defer_loading = false;
+                tool
+            }),
+    );
+    let snapshot = ToolAvailability::all(declarations)
+        .with_discovery(ToolDiscoveryMode::Local, vec![])
+        .map_err(DbError::Serialization)?;
+    store_advertised_tools_tx(tx, conversation_id, &snapshot).await?;
+    Ok(snapshot)
+}
+
+async fn store_advertised_tools_tx(
+    tx: &mut DiscoveryTransaction<'_>,
+    conversation_id: &str,
+    snapshot: &ToolAvailability,
+) -> DbResult<()> {
     sqlx::query("DELETE FROM conversation_advertised_tools WHERE conversation_id=?")
         .bind(conversation_id)
         .execute(&mut **tx)
@@ -371,12 +460,14 @@ pub(crate) async fn project_tx(
             .execute(&mut **tx)
             .await?;
     }
-    Ok(snapshot)
+    Ok(())
 }
 
 impl Database {
+    /// Load the full frozen permitted catalog, independently of which tools were advertised.
+    ///
     /// # Errors
-    /// Returns failures reading the frozen full permitted catalog.
+    /// Returns failures reading the frozen request policy.
     pub async fn load_tool_search_catalog(
         &self,
         conversation_id: &str,

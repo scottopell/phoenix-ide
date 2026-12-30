@@ -2225,3 +2225,6 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     state.runtime.drain_process_shutdown().await;
     extensions.shutdown_for_test().await;
 }
+
+#[path = "user_catalog_tests.rs"]
+mod user_catalog_tests;
