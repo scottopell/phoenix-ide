@@ -70,7 +70,7 @@ WHEN a managed Project turn accesses a file using its scoped managed-file capabi
 
 ### REQ-PROJ-063: No-clobber creation
 
-WHEN a managed Project turn creates a file using its scoped managed-file capability, THE SYSTEM SHALL create it without replacing an existing directory entry. IF creation succeeds but a subsequent write or synchronization fails, THEN THE SYSTEM SHALL report a partial effect requiring inspection before retry.
+WHEN a managed Project turn creates a file using its scoped managed-file capability, THE SYSTEM SHALL validate the leaf name before durable admission and create it without replacing an existing directory entry. Durable admission establishes custody independent of subsequent turn cancellation or attempt reclaim: cancellation before filesystem dispatch SHALL produce a definite refusal with no file effect, while a dispatched operation SHALL retain custody through filesystem completion and settlement. An admitted or uncertain effect SHALL fence further creation in that checkout until its durable custody is resolved; inspection alone SHALL NOT authorize retry. IF creation succeeds but a subsequent write or synchronization fails, THEN THE SYSTEM SHALL report the partial effect and its inspection location.
 
 
 ### REQ-PROJ-064: Managed follow-up input identity

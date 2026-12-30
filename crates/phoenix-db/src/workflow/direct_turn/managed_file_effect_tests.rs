@@ -177,3 +177,31 @@ async fn admitted_effect_fences_replay_until_definite_refusal() {
     other.leaf_name = "other-name";
     assert!(!repo.admit_managed_file_effect(&other).await.unwrap());
 }
+
+#[tokio::test]
+async fn durable_admission_survives_turn_cancellation_and_attempt_reclaim() {
+    let (repo, pool, authority) = fixture().await;
+    assert!(repo
+        .admit_managed_file_effect(&admission(&authority))
+        .await
+        .unwrap());
+    sqlx::query("UPDATE direct_turns SET terminal_cause='cancelled', adopted_attempt_id=99")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut competing = admission(&authority);
+    competing.token = "competing";
+    competing.tool_use_id = "competing-call";
+    assert!(!repo.admit_managed_file_effect(&competing).await.unwrap());
+    assert!(repo
+        .settle_managed_file_effect("effect", ManagedFileEffectOutcome::Created)
+        .await
+        .unwrap());
+    let row: (String,) = sqlx::query_as(
+        "SELECT outcome FROM managed_direct_turn_file_effects WHERE effect_token='effect'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "created");
+}

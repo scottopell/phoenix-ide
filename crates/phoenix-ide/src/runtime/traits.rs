@@ -4036,6 +4036,20 @@ fn managed_create_under_guard<T>(
     Some(create())
 }
 
+#[cfg(unix)]
+async fn managed_create_with_custody<T: Send + 'static>(
+    owner: crate::runtime::AdmittedOperation,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    cancel: tokio_util::sync::CancellationToken,
+    create: impl FnOnce() -> T + Send + 'static,
+) -> Result<(crate::runtime::AdmittedOperation, Option<T>), tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let result = managed_create_under_guard(guard, &cancel, create);
+        (owner, result)
+    })
+    .await
+}
+
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn managed_create_cancellation_before_dispatch_skips_effect() {
@@ -4072,6 +4086,56 @@ async fn managed_create_retains_guard_when_waiter_is_dropped() {
     release_tx.send(()).unwrap();
     done_rx.await.unwrap();
     assert!(lock.try_lock().is_ok());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_create_dropped_waiter_keeps_shutdown_drain_until_settlement() {
+    let fence = crate::runtime::FatalLocalAuthorityFence::new();
+    let owner = fence.try_acquire().unwrap();
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = Arc::clone(&lock).lock_owned().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+    let (settle_tx, settle_rx) = tokio::sync::oneshot::channel();
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
+            let (owner, result) = managed_create_with_custody(owner, guard, cancel, move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .await
+            .unwrap();
+            assert!(result.is_some());
+            written_tx.send(()).unwrap();
+            settle_rx.await.unwrap();
+            drop(owner);
+            finished_tx.send(()).unwrap();
+        });
+        let _ = worker.await;
+    });
+    started_rx.await.unwrap();
+    waiter.abort();
+    fence.close_for_process_shutdown();
+    let drain = fence.wait_for_owners();
+    tokio::pin!(drain);
+    assert!(matches!(
+        futures::poll!(drain.as_mut()),
+        std::task::Poll::Pending
+    ));
+    assert!(lock.try_lock().is_err());
+    release_tx.send(()).unwrap();
+    written_rx.await.unwrap();
+    assert!(matches!(
+        futures::poll!(drain.as_mut()),
+        std::task::Poll::Pending
+    ));
+    settle_tx.send(()).unwrap();
+    finished_rx.await.unwrap();
+    drain.await;
 }
 
 #[cfg(unix)]
@@ -4115,6 +4179,8 @@ impl PrivateProjectToolExecutor {
                     use sha2::{Digest, Sha256};
                     use std::fmt::Write as _;
                     let args: ManagedCreateInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
+                    crate::tools::managed_project_files::validate_leaf(&args.name).map_err(|error| format!("creation refused: {error}"))?;
+                    let owner = manager.acquire_local_authority_pass().map_err(|()| "creation refused: local authority is shutting down")?;
                     let tool_use_id = ctx.tool_use_id().ok_or("managed create requires a tool-use identity")?.to_owned();
                     let cancel = ctx.cancel.clone();
                     let conversation_id = self.conversation_id.clone();
@@ -4134,32 +4200,41 @@ impl PrivateProjectToolExecutor {
                             tool_use_id: &tool_use_id, checkout_path: &path, checkout_identity: &identity,
                             leaf_name: &args.name, content_sha256: &content_sha256,
                             content_length: args.content.len() as u64,
-                        }).await.map_err(|error| format!("creation admission failed; inspect checkout {path} and file {} before retrying: {error}", args.name))?;
+                        }).await.map_err(|error| format!("creation admission outcome unknown: {error}; inspect checkout {path} and file {}. Do not retry until durable custody is resolved", args.name))?;
                         if !admitted {
                             let blocker = repository.managed_file_effect_blocker(
                                 &identity, &conversation_id, phoenix_workflow::TurnAuthorityId(turn.0), &tool_use_id, &args.name,
                             ).await.map_err(|error| format!("creation not admitted; unable to inspect prior effect: {error}"))?;
                             return Err(match blocker {
-                                Some((prior_token, prior_path, prior_name, prior_outcome)) => format!("creation not admitted: prior effect {prior_token} is {prior_outcome}; inspect checkout {prior_path} and file {prior_name} before retrying"),
+                                Some((prior_token, prior_path, prior_name, prior_outcome)) => format!("creation not admitted: prior effect {prior_token} is {prior_outcome}; inspect checkout {prior_path} and file {prior_name}. Admitted or uncertain effects fence the entire checkout; inspection alone does not permit retry."),
                                 None => "creation not admitted: authority changed or a competing effect settled; retry only with a fresh request".into(),
                             });
                         }
-                        let inspect = format!("inspect checkout {path} and file {} before retrying (effect {token})", args.name);
+                        let inspect = format!("inspect checkout {path} and file {} (effect {token}); uncertain effects fence the checkout and inspection alone does not permit retry", args.name);
                         if cancel.is_cancelled() {
                             if !repository.settle_managed_file_effect(&token, phoenix_db::workflow::ManagedFileEffectOutcome::Refused("cancelled before file dispatch")).await.map_err(|error| format!("creation settlement uncertain: {error}; {inspect}"))? {
                                 return Err(format!("creation settlement uncertain; {inspect}"));
                             }
                             return Err("creation cancelled before file dispatch; no file was created".into());
                         }
-                        let write = tokio::task::spawn_blocking(move || {
-                            managed_create_under_guard(guard, &cancel, || {
-                                crate::tools::managed_project_files::create(&expected, &identity, &args.name, args.content.as_bytes())
-                            })
+                        let write = managed_create_with_custody(owner, guard, cancel, move || {
+                            crate::tools::managed_project_files::create(&expected, &identity, &args.name, args.content.as_bytes())
                         }).await;
+                        let (_owner, write) = match write {
+                            Ok((owner, result)) => (Some(owner), Ok(result)),
+                            Err(error) => (None, Err(error)),
+                        };
                         let (outcome, message) = match &write {
                             Ok(Some(Ok(()))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Created, None),
                             Ok(None) => (phoenix_db::workflow::ManagedFileEffectOutcome::Refused("cancelled before file dispatch"), Some("creation cancelled before file dispatch; no file was created".into())),
-                            Ok(Some(Err(crate::tools::managed_project_files::CreateError::Refused(error)))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Refused("filesystem refused creation"), Some(format!("creation refused: {error}; {inspect}"))),
+                            Ok(Some(Err(crate::tools::managed_project_files::CreateError::Refused(error)))) => {
+                                let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                    "creation refused: target already exists; no file was created".to_owned()
+                                } else {
+                                    format!("creation refused: {error}; no file was created")
+                                };
+                                (phoenix_db::workflow::ManagedFileEffectOutcome::Refused("filesystem refused creation"), Some(message))
+                            },
                             Ok(Some(Err(crate::tools::managed_project_files::CreateError::Partial(error)))) => (phoenix_db::workflow::ManagedFileEffectOutcome::Uncertain("filesystem write or synchronization failed"), Some(format!("creation outcome uncertain: {error}; {inspect}"))),
                             Err(error) => (phoenix_db::workflow::ManagedFileEffectOutcome::Uncertain("creation worker failed"), Some(format!("creation outcome uncertain: {error}; {inspect}"))),
                         };
@@ -4169,7 +4244,7 @@ impl PrivateProjectToolExecutor {
                         if let Some(message) = message { return Err(message); }
                         Ok(ToolOutput::success("Created the new file in checkout two."))
                     });
-                    worker.await.map_err(|error| format!("creation worker outcome uncertain; inspect the requested checkout and file before retrying: {error}"))?
+                    worker.await.map_err(|error| format!("creation worker outcome uncertain: {error}; inspect the requested checkout and file; do not retry until durable custody is resolved"))?
                 }
                 "managed_read" => {
                     let args: ManagedReadInput = serde_json::from_value(input).map_err(|error| error.to_string())?;

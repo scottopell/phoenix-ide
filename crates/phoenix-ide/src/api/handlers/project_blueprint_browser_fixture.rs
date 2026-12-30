@@ -9730,6 +9730,11 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             3 => {
                 assert_eq!(results[2].0, "managed-no-clobber");
                 assert!(results[2].1);
+                assert!(
+                    results[2].2.contains("target already exists"),
+                    "{}",
+                    results[2].2
+                );
                 (
                     "managed_read",
                     "managed-traversal",

@@ -40,6 +40,14 @@ fn leaf(name: &str) -> io::Result<CString> {
     CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in file name"))
 }
 
+/// Validates a root-level managed file name before durable admission.
+///
+/// # Errors
+/// Rejects empty, traversal, Git metadata and NUL-containing names.
+pub fn validate_leaf(name: &str) -> io::Result<()> {
+    leaf(name).map(|_| ())
+}
+
 fn open_at(dir: &File, name: &CString, flags: i32, mode: u32) -> io::Result<File> {
     let fd = unsafe {
         libc::openat(
@@ -109,6 +117,14 @@ pub fn create(root: &Path, identity: &str, name: &str, bytes: &[u8]) -> Result<(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn validates_managed_leaf_before_admission() {
+        for name in ["", ".", "..", "../file", ".git", ".GIT", "a\0b"] {
+            assert!(validate_leaf(name).is_err(), "accepted {name:?}");
+        }
+        assert!(validate_leaf("new-file").is_ok());
+    }
 
     #[test]
     fn substituted_checkout_is_not_used() {
