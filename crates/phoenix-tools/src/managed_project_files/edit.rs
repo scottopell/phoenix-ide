@@ -462,10 +462,15 @@ fn exchange_retaining_displaced_with_hook(
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn fixture() -> (tempfile::TempDir, std::path::PathBuf, String) {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        std::fs::set_permissions(workspace.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(workspace.path().metadata().unwrap().mode() & 0o7777, 0o700);
         let root = workspace.path().join("checkout");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("target"), b"old").unwrap();
@@ -658,13 +663,14 @@ mod tests {
             b"stale",
             b"new",
         );
-        assert!(matches!(outcome, EditOutcome::Refused(_)));
+        assert!(
+            matches!(outcome, EditOutcome::Refused(error) if error.to_string() == "stale managed edit")
+        );
         assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
     }
 
     #[test]
     fn custody_directory_with_group_access_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
         let (workspace, root, identity) = fixture();
         std::fs::set_permissions(workspace.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
         let metadata = workspace.path().metadata().unwrap();
@@ -679,7 +685,9 @@ mod tests {
             b"old",
             b"new",
         );
-        assert!(matches!(outcome, EditOutcome::Refused(_)));
+        assert!(
+            matches!(outcome, EditOutcome::Refused(error) if error.to_string() == "custody directory is not private and owned")
+        );
         assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
     }
 
