@@ -11015,7 +11015,92 @@ async fn managed_opening_recovers_across_process_restart() {
             .await
             .unwrap();
         assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
-        std::fs::write(root.join("recovered"), "interrupted settled").unwrap();
+        let blocked_state = phoenix_core::domain::db_schema::ConvState::Error {
+            message: "nonresumable test error".into(),
+            error_kind: phoenix_core::domain::db_schema::ErrorKind::ContentFilter,
+            resets_at: None,
+        };
+        db.update_conversation_state(&id, &blocked_state)
+            .await
+            .unwrap();
+        let blocked = crate::send_chat_service::SendChatApplicationService::new(
+            db.clone(),
+            state.runtime.clone(),
+        )
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "Blocked nonresumable message".into(),
+            message_id: "managed-nonresumable".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+        })
+        .await;
+        assert!(
+            matches!(
+                blocked,
+                Err(crate::send_chat_service::SendChatServiceError::Internal(ref message))
+                    if message == "private Project runtime requires unsupported startup recovery"
+            ),
+            "unexpected nonresumable result: {blocked:?}"
+        );
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
+        assert!(!db
+            .get_messages(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message.message_id == "managed-nonresumable"));
+        let accepted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM durable_turns WHERE conversation_id = ?1 AND client_turn_key = ?2")
+            .bind(&id).bind("managed-nonresumable").fetch_one(db.pool()).await.unwrap();
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM steering_messages WHERE conversation_id = ?1 AND message_id = ?2",
+        )
+        .bind(&id)
+        .bind("managed-nonresumable")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!((accepted, queued), (0, 0));
+        let resumable_state = phoenix_core::domain::db_schema::ConvState::Error {
+            message: "settled resumable test error".into(),
+            error_kind: phoenix_core::domain::db_schema::ErrorKind::Network,
+            resets_at: None,
+        };
+        db.update_conversation_state(&id, &resumable_state)
+            .await
+            .unwrap();
+        let outcome = crate::send_chat_service::SendChatApplicationService::new(
+            db.clone(),
+            state.runtime.clone(),
+        )
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "Fresh message after interruption".into(),
+            message_id: "managed-after-interruption".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::send_chat_service::SendChatOutcome::Delivered
+        ));
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(120), gate.entered.notified())
+            .await
+            .expect("fresh managed follow-up entered provider");
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+        std::fs::write(
+            root.join("recovered"),
+            "interrupted settled and fresh follow-up delivered",
+        )
+        .unwrap();
         state
             .runtime
             .signal_fatal_local_authority("restart interruption test complete");
@@ -11026,6 +11111,50 @@ async fn managed_opening_recovers_across_process_restart() {
         .expect("restart did not dispatch opening");
     if mode.as_deref() == Some("interrupt") {
         assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+        let id = db
+            .get_product_creation_job(&request)
+            .await
+            .unwrap()
+            .unwrap()
+            .published_conversation_id
+            .unwrap();
+        let outcome = crate::send_chat_service::SendChatApplicationService::new(
+            db.clone(),
+            state.runtime.clone(),
+        )
+        .send(crate::send_chat_service::SendChatRequest {
+            conversation_id: id.clone(),
+            origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            text: "Fresh message while the opening obligation is outstanding".into(),
+            message_id: "managed-during-opening".into(),
+            images: vec![],
+            files: vec![],
+            user_agent: None,
+            expansion_policy: crate::send_chat_service::MessageExpansionPolicy::LiteralText,
+        })
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(_) | Ok(crate::send_chat_service::SendChatOutcome::Rejected { .. })
+        ));
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+        assert!(!db
+            .get_messages(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message.message_id == "managed-during-opening"));
+        let accepted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM durable_turns WHERE conversation_id = ?1 AND client_turn_key = ?2")
+            .bind(&id).bind("managed-during-opening").fetch_one(db.pool()).await.unwrap();
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM steering_messages WHERE conversation_id = ?1 AND message_id = ?2",
+        )
+        .bind(&id)
+        .bind("managed-during-opening")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!((accepted, queued), (0, 0));
         std::process::exit(0);
     }
     let job = db

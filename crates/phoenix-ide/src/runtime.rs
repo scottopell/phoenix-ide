@@ -646,6 +646,7 @@ impl PrivateProjectFixtureAuthority {
 #[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct PrivateFollowupAdmission {
+    recovery_policy: ProjectRecoveryPolicy,
     request_id: String,
     message_id: String,
     handle: ConversationHandle,
@@ -657,6 +658,7 @@ pub(crate) struct PrivateFollowupAdmission {
 #[cfg(unix)]
 #[derive(Clone)]
 struct PrivateFollowupDispatch {
+    recovery_policy: ProjectRecoveryPolicy,
     request_id: String,
     message_id: String,
     identity: Arc<()>,
@@ -944,11 +946,40 @@ enum SteeringAppendAuthority<'a> {
     ProductCreation(&'a crate::db::ClaimedProductCreationJob),
 }
 
+#[derive(Clone, Copy)]
+enum ProjectRecoveryPolicy {
+    IdleOnly,
+    FreshManagedMessage,
+}
+
+impl ProjectRecoveryPolicy {
+    fn permits(self, state: &ConvState) -> bool {
+        matches!(state, ConvState::Idle)
+            || matches!((self, state), (Self::FreshManagedMessage, ConvState::Error { error_kind, .. }) if error_kind.is_user_resumable())
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn fresh_managed_recovery_policy_only_admits_user_resumable_errors() {
+    use phoenix_core::domain::db_schema::ErrorKind;
+    let error = |error_kind| ConvState::Error {
+        message: "test".into(),
+        error_kind,
+        resets_at: None,
+    };
+    assert!(ProjectRecoveryPolicy::FreshManagedMessage.permits(&error(ErrorKind::Network)));
+    assert!(!ProjectRecoveryPolicy::IdleOnly.permits(&error(ErrorKind::Network)));
+    assert!(!ProjectRecoveryPolicy::FreshManagedMessage.permits(&error(ErrorKind::ContentFilter)));
+    assert!(ProjectRecoveryPolicy::FreshManagedMessage.permits(&ConvState::Idle));
+}
+
 enum RuntimeMaterializationAdmission {
     Ordinary,
     #[cfg(unix)]
     PrivateDirectProject {
         request_id: String,
+        recovery_policy: ProjectRecoveryPolicy,
     },
     #[cfg(all(test, unix))]
     PublishedProjectQualification {
@@ -6924,6 +6955,7 @@ impl RuntimeManager {
             conversation_id,
             request_id,
             message_id,
+            ProjectRecoveryPolicy::IdleOnly,
             Some(fixture_authority.clone()),
         )
         .await
@@ -6993,6 +7025,7 @@ impl RuntimeManager {
             conversation_id,
             request_id,
             message_id,
+            ProjectRecoveryPolicy::FreshManagedMessage,
             #[cfg(test)]
             None,
         )
@@ -7005,9 +7038,10 @@ impl RuntimeManager {
         conversation_id: &str,
         request_id: &str,
         message_id: &str,
+        recovery_policy: ProjectRecoveryPolicy,
         #[cfg(test)] fixture_authority: Option<PrivateProjectFixtureAuthority>,
     ) -> Result<PrivateFollowupAdmission, String> {
-        self.require_no_private_project_recovery(conversation_id)
+        self.require_private_project_recovery(conversation_id, recovery_policy)
             .await?;
         if self
             .db
@@ -7044,16 +7078,18 @@ impl RuntimeManager {
                 false,
                 Some(request_id.to_owned()),
                 Some(cancellation),
+                recovery_policy,
             )
             .await?;
         let mut handoff = PrivateProjectHandoff(handle.private_project_gate.clone());
         self.verify_private_project(conversation_id, request_id)
             .await?;
-        self.require_private_followup_handle(conversation_id, request_id, &handle)
+        self.require_private_followup_handle(conversation_id, request_id, &handle, recovery_policy)
             .await?;
         cancellation_guard.disarm();
         handoff.release()?;
         Ok(PrivateFollowupAdmission {
+            recovery_policy,
             request_id: request_id.to_owned(),
             message_id: message_id.to_owned(),
             handle,
@@ -7069,6 +7105,7 @@ impl RuntimeManager {
         conversation_id: &str,
         request_id: &str,
         handle: &ConversationHandle,
+        recovery_policy: ProjectRecoveryPolicy,
     ) -> Result<(), String> {
         let runtimes = self.runtimes.read().await;
         let current = runtimes
@@ -7077,7 +7114,7 @@ impl RuntimeManager {
         if !Arc::ptr_eq(&current.identity, &handle.identity)
             || current.private_project_request.as_deref() != Some(request_id)
             || current.private_project_gate.is_none()
-            || current.state_rx.borrow().phase != ConvState::Idle
+            || !recovery_policy.permits(&current.state_rx.borrow().phase)
             || current.event_tx.is_closed()
         {
             return Err("private Project runtime is not the verified idle runtime".into());
@@ -7174,6 +7211,7 @@ impl RuntimeManager {
             conversation_id,
             &admission.request_id,
             &admission.handle,
+            admission.recovery_policy,
         )
         .await?;
         self.require_private_followup_turn(conversation_id, turn_id, &admission.message_id)
@@ -7196,6 +7234,7 @@ impl RuntimeManager {
         registrations.insert(
             conversation_id.to_owned(),
             PrivateFollowupDispatch {
+                recovery_policy: admission.recovery_policy,
                 request_id: admission.request_id.clone(),
                 message_id: admission.message_id.clone(),
                 identity: admission.handle.identity.clone(),
@@ -7320,7 +7359,9 @@ impl RuntimeManager {
                 || handle.private_project_request.as_deref()
                     != Some(registration.request_id.as_str())
                 || handle.private_project_gate.is_none()
-                || handle.state_rx.borrow().phase != ConvState::Idle
+                || !registration
+                    .recovery_policy
+                    .permits(&handle.state_rx.borrow().phase)
                 || handle.event_tx.is_closed()
             {
                 return Err("private Project runtime changed before dispatch".into());
@@ -7357,6 +7398,16 @@ impl RuntimeManager {
         &self,
         conversation_id: &str,
     ) -> Result<(), String> {
+        self.require_private_project_recovery(conversation_id, ProjectRecoveryPolicy::IdleOnly)
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn require_private_project_recovery(
+        &self,
+        conversation_id: &str,
+        recovery_policy: ProjectRecoveryPolicy,
+    ) -> Result<(), String> {
         let conversation = self
             .db()
             .get_conversation(conversation_id)
@@ -7376,7 +7427,7 @@ impl RuntimeManager {
             .await
             .map_err(|e| e.to_string())?;
         let occurrence = self.execution_occurrence_recovery(conversation_id).await?;
-        if conversation.state != ConvState::Idle
+        if !recovery_policy.permits(&conversation.state)
             || terminal.is_some()
             || committed
             || occurrence
@@ -7423,8 +7474,14 @@ impl RuntimeManager {
                 .map_err(|error| error.to_string())?;
             Box::pin(self.get_or_create(&parent_id)).await?;
         }
-        self.get_or_create_inner(conversation_id, false, None, None)
-            .await
+        self.get_or_create_inner(
+            conversation_id,
+            false,
+            None,
+            None,
+            ProjectRecoveryPolicy::IdleOnly,
+        )
+        .await
     }
 
     async fn get_or_create_continuation_maintenance(
@@ -7445,8 +7502,14 @@ impl RuntimeManager {
             self.evict_runtime(conversation_id, EvictionReason::RecoveryReconciliation)
                 .await;
         }
-        self.get_or_create_inner(conversation_id, true, None, None)
-            .await
+        self.get_or_create_inner(
+            conversation_id,
+            true,
+            None,
+            None,
+            ProjectRecoveryPolicy::IdleOnly,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -7456,6 +7519,7 @@ impl RuntimeManager {
         exhausted_maintenance: bool,
         project_request: Option<String>,
         private_cancellation: Option<tokio_util::sync::CancellationToken>,
+        recovery_policy: ProjectRecoveryPolicy,
     ) -> Result<ConversationHandle, String> {
         match project_request.as_deref() {
             #[cfg(unix)]
@@ -7517,7 +7581,10 @@ impl RuntimeManager {
                         match project_request {
                             #[cfg(unix)]
                             Some(request_id) => {
-                                RuntimeMaterializationAdmission::PrivateDirectProject { request_id }
+                                RuntimeMaterializationAdmission::PrivateDirectProject {
+                                    request_id,
+                                    recovery_policy,
+                                }
                             }
                             #[cfg(not(unix))]
                             Some(_) => {
@@ -8092,7 +8159,7 @@ impl RuntimeManager {
     ) -> Result<ConversationHandle, String> {
         #[cfg(unix)]
         let private_project_request = match &admission {
-            RuntimeMaterializationAdmission::PrivateDirectProject { request_id } => {
+            RuntimeMaterializationAdmission::PrivateDirectProject { request_id, .. } => {
                 self.verify_private_project(conversation_id, request_id)
                     .await?;
                 Some(request_id.clone())
@@ -8222,8 +8289,11 @@ impl RuntimeManager {
             None => (false, None),
         };
         #[cfg(unix)]
-        if private_project_request.is_some() {
-            self.require_no_private_project_recovery(conversation_id)
+        if let RuntimeMaterializationAdmission::PrivateDirectProject {
+            recovery_policy, ..
+        } = &admission
+        {
+            self.require_private_project_recovery(conversation_id, *recovery_policy)
                 .await?;
         }
         let terminal_recovery = if private_project_request.is_some() {
@@ -8410,7 +8480,7 @@ impl RuntimeManager {
                     context.work_scope_worktree = authority.worktree_path().map(PathBuf::from);
                 }
                 #[cfg(unix)]
-                RuntimeMaterializationAdmission::PrivateDirectProject { request_id } => {
+                RuntimeMaterializationAdmission::PrivateDirectProject { request_id, .. } => {
                     self.verify_private_project(conversation_id, request_id)
                         .await?;
                     context.resource_authority = crate::work_scope::ResourceAuthority::Restricted;
@@ -8716,8 +8786,17 @@ impl RuntimeManager {
         // REQ-BED-007 says resume from idle, but we need to handle interrupted turns
         let (startup_llm_recovery_ack_tx, startup_llm_recovery_ack_rx) = oneshot::channel();
         let startup_llm_recovery_ack = Arc::new(AsyncMutex::new(Some(startup_llm_recovery_ack_rx)));
+        #[cfg(unix)]
+        let private_state_permitted = match &admission {
+            RuntimeMaterializationAdmission::PrivateDirectProject {
+                recovery_policy, ..
+            } => recovery_policy.permits(&conv.state),
+            _ => true,
+        };
+        #[cfg(not(unix))]
+        let private_state_permitted = true;
         if private_project_request.is_some()
-            && (conv.state != ConvState::Idle
+            && (!private_state_permitted
                 || active_direct_turn.is_some()
                 || has_resumable_occurrence
                 || recovered_terminal_obligation.is_some())
@@ -10084,6 +10163,7 @@ impl RuntimeManager {
                 false,
                 Some(request_id.to_owned()),
                 Some(cancellation),
+                ProjectRecoveryPolicy::IdleOnly,
             )
             .await?;
         let mut handoff = PrivateProjectHandoff(handle.private_project_gate.clone());
