@@ -11,7 +11,8 @@ export function SavedTake({ take, available, recover }: {
   const [part, setPart] = useState(0);
   const [wav, setWav] = useState<string>();
   const [error, setError] = useState(false);
-  const [exporting, setExporting] = useState(false);
+  const [mode, setMode] = useState<'idle' | 'exporting' | 'closing'>('idle');
+  const exporting = mode === 'exporting';
   const pending = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
     if (!exporting) return;
@@ -33,13 +34,23 @@ export function SavedTake({ take, available, recover }: {
     return () => { active = false; if (url) URL.revokeObjectURL(url); };
   }, [take, part, exporting]);
   function select(index: number) { setPart(index); setWav(undefined); setError(false); }
+  function toggleExport() {
+    select(0);
+    if (mode === 'idle') setMode('exporting');
+    else if (exporting) {
+      setMode('closing');
+      void pending.current.then(() => setMode('idle'));
+    }
+  }
   return <div className="dictation-recovery">
     <span>{new Date(take.started).toLocaleString()} · {routeLabel(take.destination)}</span>
-    <button type="button" disabled={!available || exporting} onClick={() => recover(take, false)}>
+    <button type="button" disabled={!available || mode !== 'idle'} onClick={() => recover(take, false)}>
       {take.destination.location === 'mac' ? 'Transcribe with current This Mac settings' : 'Transcribe saved audio'}
     </button>
-    <button type="button" disabled={exporting} onClick={() => recover(take, true)}>Discard saved audio</button>
-    <button type="button" onClick={() => { select(0); setExporting(!exporting); }}>{exporting ? 'Close export' : 'Export WAV'}</button>
+    <button type="button" disabled={mode !== 'idle'} onClick={() => recover(take, true)}>Discard saved audio</button>
+    <button type="button" disabled={mode === 'closing'} onClick={toggleExport}>
+      {mode === 'closing' ? 'Closing export…' : exporting ? 'Close export' : 'Export WAV'}
+    </button>
     {exporting && <div>
       {size > partSize && <select aria-label="Five-minute audio part" value={part} onChange={e => select(Number(e.target.value))}>
         {Array.from({ length: Math.ceil(size / partSize) }, (_, i) => <option key={i} value={i}>Part {i + 1} · {i * 5}:00</option>)}

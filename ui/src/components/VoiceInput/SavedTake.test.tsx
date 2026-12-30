@@ -33,3 +33,30 @@ it('waits for a pending WAV part to release the take before preparing its replac
   expect(openJournal).toHaveBeenCalledTimes(2);
   expect(close).toHaveBeenCalledTimes(2);
 });
+
+it('keeps recovery and discard disabled until a closed export releases the journal', async () => {
+  const take: Take = { id: 'b', scope: 's', destination: {location: 'host', model: 'whisper-large-v3'}, started: 2 };
+  const wav = deferred<Blob>();
+  const closed = deferred<void>();
+  const close = vi.fn(() => closed.promise);
+  const recover = vi.fn();
+  vi.mocked(openJournal).mockReset().mockResolvedValue({ append: vi.fn(), lastSample: async () => 16000,
+    read: vi.fn(), results: vi.fn(), commit: vi.fn(), close });
+  vi.mocked(wavPart).mockReset().mockReturnValueOnce(wav.promise);
+  render(<SavedTake take={take} available recover={recover} />);
+  const button = (name: string) => screen.getByRole('button', { name });
+  fireEvent.click(button('Export WAV'));
+  await waitFor(() => expect(wavPart).toHaveBeenCalledOnce());
+  fireEvent.click(button('Close export'));
+  expect(button('Transcribe saved audio')).toBeDisabled();
+  expect(button('Discard saved audio')).toBeDisabled();
+  await act(async () => wav.resolve(new Blob()));
+  expect(close).toHaveBeenCalledOnce();
+  expect(button('Transcribe saved audio')).toBeDisabled();
+  fireEvent.click(button('Discard saved audio'));
+  expect(recover).not.toHaveBeenCalled();
+  await act(async () => closed.resolve());
+  expect(button('Transcribe saved audio')).toBeEnabled();
+  fireEvent.click(button('Discard saved audio'));
+  expect(recover).toHaveBeenCalledExactlyOnceWith(take, true);
+});
