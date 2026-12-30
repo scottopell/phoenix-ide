@@ -4118,7 +4118,10 @@ impl PrivateProjectToolExecutor {
                     let conversation_id = self.conversation_id.clone();
                     let repository = manager.db().workflow_repository();
                     let token = uuid::Uuid::new_v4().to_string();
-                    let content_sha256 = format!("{:x}", Sha256::digest(args.content.as_bytes()));
+                    let content_sha256: String = Sha256::digest(args.content.as_bytes())
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
                     let worker = tokio::spawn(async move {
                         if cancel.is_cancelled() {
                             return Err("creation cancelled before admission; no file was created".to_owned());
