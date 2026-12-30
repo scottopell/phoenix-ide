@@ -185,13 +185,18 @@ async fn durable_admission_survives_turn_cancellation_and_attempt_reclaim() {
         .admit_managed_file_effect(&admission(&authority))
         .await
         .unwrap());
-    sqlx::query("UPDATE direct_turns SET terminal_cause='cancelled', adopted_attempt_id=99")
-        .execute(&pool)
-        .await
-        .unwrap();
     let mut competing = admission(&authority);
     competing.token = "competing";
     competing.tool_use_id = "competing-call";
+    assert!(!repo.admit_managed_file_effect(&competing).await.unwrap());
+    sqlx::query("UPDATE durable_turns SET terminal_kind='cancelled', owns_conversation=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_receipts SET attempt_id=99")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(!repo.admit_managed_file_effect(&competing).await.unwrap());
     assert!(repo
         .settle_managed_file_effect("effect", ManagedFileEffectOutcome::Created)
