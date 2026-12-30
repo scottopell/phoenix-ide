@@ -747,5 +747,9 @@ describe('NewConversationPage', () => {
     renderPage();
     fireEvent.click((await screen.findAllByRole('button', { name: 'Start over' })).at(0)!);
     await waitFor(() => expect(screen.getAllByDisplayValue('redo this').length).toBeGreaterThan(0));
+    expect(screen.getByRole('alert')).toHaveTextContent('original Project selection is not restored');
+    expect(screen.getAllByRole('button', { name: 'Send' }).every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue as ordinary conversation' }));
+    expect(screen.queryByText(/original Project selection is not restored/)).not.toBeInTheDocument();
   });
 });

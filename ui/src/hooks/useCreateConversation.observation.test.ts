@@ -457,6 +457,7 @@ describe('exact-request creation observation', () => {
       images: [image], llm_language: null,
     }));
     await act(async () => {});
+    act(() => hook.result.current.chooseOrdinaryAfterRecovery());
     await act(async () => { await hook.result.current.handleSend(); });
     expect(creationStoreMock.storeProductCreationRequest).toHaveBeenCalledWith(expect.objectContaining({
       kind: 'uncertain', request: expect.objectContaining({ images: [image] }),
