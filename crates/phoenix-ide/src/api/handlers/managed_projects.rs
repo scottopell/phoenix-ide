@@ -423,7 +423,10 @@ mod tests {
             OwnerAuthenticated,
             State(state),
             axum::extract::Path("unused-project".into()),
-            Json(request),
+            Json(ManagedMemberRequest {
+                creation: request,
+                expected_roots: Vec::new(),
+            }),
         )
         .await;
         assert!(matches!(

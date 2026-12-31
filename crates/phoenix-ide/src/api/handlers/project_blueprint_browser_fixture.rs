@@ -11042,17 +11042,17 @@ async fn managed_project_real_browser_first_response() {
         assert_eq!(marker["phase"], "managed-rejection");
         assert_eq!(marker["index"], index);
         let request = marker["requestId"].as_str().unwrap();
-        for table in [
-            "product_creation_jobs",
-            "product_creation_projects",
-            "product_creation_project_roots",
-            "managed_project_members",
-            "product_creation_source_identities",
-            "product_creation_initial_execution_receipts",
-            "product_creation_resource_reservations",
+        for (table, query) in [
+            ("product_creation_jobs", "SELECT count(*) FROM product_creation_jobs WHERE request_id=?1"),
+            ("product_creation_projects", "SELECT count(*) FROM product_creation_projects WHERE request_id=?1"),
+            ("product_creation_project_roots", "SELECT count(*) FROM product_creation_project_roots WHERE request_id=?1"),
+            ("managed_project_members", "SELECT count(*) FROM managed_project_members WHERE request_id=?1"),
+            ("product_creation_source_identities", "SELECT count(*) FROM product_creation_source_identities WHERE request_id=?1"),
+            ("product_creation_initial_execution_receipts", "SELECT count(*) FROM product_creation_initial_execution_receipts WHERE request_id=?1"),
+            ("product_creation_resource_reservations", "SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1"),
         ] {
             let count: i64 =
-                sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE request_id=?1"))
+                sqlx::query_scalar(query)
                     .bind(request)
                     .fetch_one(db.pool())
                     .await
@@ -11155,17 +11155,25 @@ async fn managed_project_real_browser_first_response() {
     assert_eq!(replayed["phase"], "managed-replayed");
     assert_eq!(replayed["requestId"], lost["requestId"]);
     assert_eq!(replayed["productId"], lost["productId"]);
-    for table in [
-        "product_creation_jobs",
-        "product_creation_projects",
-        "managed_project_members",
+    for (table, query) in [
+        (
+            "product_creation_jobs",
+            "SELECT count(*) FROM product_creation_jobs WHERE request_id=?1",
+        ),
+        (
+            "product_creation_projects",
+            "SELECT count(*) FROM product_creation_projects WHERE request_id=?1",
+        ),
+        (
+            "managed_project_members",
+            "SELECT count(*) FROM managed_project_members WHERE request_id=?1",
+        ),
     ] {
-        let count: i64 =
-            sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE request_id=?1"))
-                .bind(lost_request)
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
+        let count: i64 = sqlx::query_scalar(query)
+            .bind(lost_request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
         assert_eq!(count, 1, "duplicate or missing {table} after replay");
     }
     let after: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")

@@ -10416,6 +10416,7 @@ mod product_creation_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn managed_member_admission_is_atomic_and_distinct_from_unbound_jobs() {
         let db = Database::open_in_memory().await.unwrap();
         let temp = tempfile::tempdir().unwrap();
