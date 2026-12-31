@@ -205,6 +205,9 @@ async fn save(
 }
 
 fn blueprint(id: String, input: NewProject) -> Result<ProjectBlueprint, StatusCode> {
+    if input.name.trim().is_empty() || input.name.contains('\0') {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let mut roots = vec![ProjectBlueprintRoot {
         kind: ProjectRootKind::GitCheckout,
         location: input.checkout_one,
@@ -270,15 +273,17 @@ async fn archive(
     _owner: OwnerAuthenticated,
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    Json(expected): Json<NewProject>,
 ) -> Result<StatusCode, StatusCode> {
     enabled()?;
+    let expected = blueprint(id, expected)?;
     if !state
         .db
-        .archive_project_blueprint(&id)
+        .compare_archive_project_blueprint(&expected)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(StatusCode::CONFLICT);
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -517,6 +522,22 @@ mod tests {
             .ends_with("token-0"));
         assert!(older.next_before.is_none());
         assert!(newest.guidance.contains("?before=<next_before>"));
+    }
+
+    #[test]
+    fn invalid_project_name_is_an_input_error() {
+        for name in ["  ", "bad\0name"] {
+            let input = NewProject {
+                name: name.into(),
+                checkout_one: "/repo".into(),
+                checkout_two: None,
+                shared_folder: None,
+            };
+            assert!(matches!(
+                blueprint("id".into(), input),
+                Err(StatusCode::UNPROCESSABLE_ENTITY)
+            ));
+        }
     }
 
     #[test]

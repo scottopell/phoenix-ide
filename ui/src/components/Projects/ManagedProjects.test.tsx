@@ -49,7 +49,7 @@ describe('managed Project lifecycle', () => {
       .mockResolvedValueOnce({ ok: false, status: 409 })
       .mockResolvedValueOnce({ ok: true, json: async () => [changed] });
     vi.stubGlobal('fetch', fetchMock);
-    render(<ManagedProjects onSelect={() => {}} />);
+    render(<ManagedProjects onSelect={() => {}} onInvalidate={() => {}} />);
     fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
     fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
     const editForm = screen.getByRole('button', { name: 'Save changes' }).closest('form')!;
@@ -73,12 +73,98 @@ describe('managed Project lifecycle', () => {
     expect(screen.getByDisplayValue('My unsaved draft')).toBeInTheDocument();
   });
 
+  it.each(['changed', 'archived'])('invalidates launch after reviewing a %s recipe without losing the edit', async (kind) => {
+    const original = { id: 'p', name: 'Same', checkout_one: '/first', checkout_two: null, shared_folder: null };
+    const current = { ...original, checkout_one: '/different' };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [original] })
+      .mockResolvedValueOnce({ ok: true, json: async () => kind === 'changed' ? [current] : [] }));
+    const onSelect = vi.fn(); const onInvalidate = vi.fn();
+    render(<ManagedProjects onSelect={onSelect} onInvalidate={onInvalidate} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    const form = screen.getByRole('button', { name: 'Save changes' }).closest('form')!;
+    fireEvent.change(within(form).getByRole('textbox', { name: 'Name' }), { target: { value: 'Draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Review current Project' }));
+    await waitFor(() => expect(onInvalidate).toHaveBeenCalledTimes(1));
+    expect(screen.getByDisplayValue('Draft')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel edit' }));
+    expect(screen.getByRole('combobox')).toHaveValue('');
+    expect(screen.getByRole('status')).toHaveTextContent('Select a current Project');
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    if (kind === 'changed') {
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: 'p' } });
+      expect(onSelect).toHaveBeenLastCalledWith(current);
+    }
+  });
+
+  it('locks edit inputs during PUT and announces successful updates even after unmount', async () => {
+    const project = { id: 'p', name: 'P', checkout_one: '/p', checkout_two: null, shared_folder: null };
+    let resolveSave!: (value: unknown) => void;
+    const pending = new Promise(resolve => { resolveSave = resolve; });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [project] }).mockReturnValueOnce(pending));
+    const changed = vi.fn(); window.addEventListener('managed-projects-changed', changed);
+    const view = render(<ManagedProjects onSelect={() => {}} onInvalidate={() => {}} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    const form = screen.getByRole('button', { name: 'Save changes' }).closest('form')!;
+    fireEvent.submit(form);
+    expect(within(form).getByRole('textbox', { name: 'Name' })).toBeDisabled();
+    view.unmount();
+    await act(async () => { resolveSave({ ok: true, json: async () => project }); await pending; });
+    expect(changed).toHaveBeenCalledTimes(1);
+    window.removeEventListener('managed-projects-changed', changed);
+  });
+
+  it('announces successful archive after the editor unmounts', async () => {
+    const project = { id: 'p', name: 'P', checkout_one: '/p', checkout_two: null, shared_folder: null };
+    let resolveArchive!: (value: unknown) => void;
+    const pending = new Promise(resolve => { resolveArchive = resolve; });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [project] }).mockReturnValueOnce(pending));
+    const changed = vi.fn(); window.addEventListener('managed-projects-changed', changed);
+    const view = render(<ManagedProjects onSelect={() => {}} onInvalidate={() => {}} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Project' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm archive' }));
+    view.unmount();
+    await act(async () => { resolveArchive({ ok: true }); await pending; });
+    expect(changed).toHaveBeenCalledTimes(1);
+    window.removeEventListener('managed-projects-changed', changed);
+  });
+
+  it('dismisses an old archive confirmation when an edit is saved', async () => {
+    const project = { id: 'p', name: 'P', checkout_one: '/p', checkout_two: null, shared_folder: null };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [project] })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ...project, name: 'New' }) }));
+    render(<ManagedProjects onSelect={() => {}} onInvalidate={() => {}} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Project' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Confirm archive' })).not.toBeInTheDocument());
+  });
+
+  it('binds archive to the reviewed recipe and invalidates on conflict', async () => {
+    const project = { id: 'p', name: 'Same', checkout_one: '/first', checkout_two: null, shared_folder: null };
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [project] }).mockResolvedValueOnce({ ok: false, status: 409 });
+    vi.stubGlobal('fetch', fetchMock); const invalidated = vi.fn();
+    render(<ManagedProjects onSelect={() => {}} onInvalidate={invalidated} />);
+    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Project' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm archive' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Project changed');
+    expect(invalidated).toHaveBeenCalledTimes(1);
+    const calls = fetchMock.mock.calls as unknown as [string, { body: string }][];
+    const call = calls[1]!;
+    expect(JSON.parse(call[1].body)).toEqual({ name: 'Same', checkout_one: '/first', checkout_two: null, shared_folder: null });
+    expect(screen.queryByRole('button', { name: 'Confirm archive' })).not.toBeInTheDocument();
+  });
+
   it('clears the old editor and archive confirmation when a new Project is saved', async () => {
     const a = { id: 'a', name: 'A', checkout_one: '/a', checkout_two: null, shared_folder: null };
     const b = { ...a, id: 'b', name: 'B', checkout_one: '/b' };
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [a] }).mockResolvedValueOnce({ ok: true, json: async () => b }));
     const onSelect = vi.fn();
-    render(<ManagedProjects onSelect={onSelect} />);
+    render(<ManagedProjects onSelect={onSelect} onInvalidate={() => {}} />);
     fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'a' } });
     fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
     fireEvent.click(screen.getByRole('button', { name: 'Archive Project' }));
@@ -100,7 +186,7 @@ describe('managed Project lifecycle', () => {
     const pending = new Promise(resolve => { resolveSave = resolve; });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [project] }).mockReturnValueOnce(pending));
     const onSelect = vi.fn();
-    const view = render(<ManagedProjects onSelect={onSelect} />);
+    const view = render(<ManagedProjects onSelect={onSelect} onInvalidate={() => {}} />);
     fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'a' } });
     fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
@@ -117,7 +203,7 @@ describe('managed Project lifecycle', () => {
     const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => [a, b] }).mockReturnValueOnce(pending);
     const onSelect = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    render(<ManagedProjects onSelect={onSelect} />);
+    render(<ManagedProjects onSelect={onSelect} onInvalidate={() => {}} />);
     const selector = await screen.findByRole('combobox');
     fireEvent.change(selector, { target: { value: 'a' } });
     fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));

@@ -10110,6 +10110,13 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
     ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
         use phoenix_core::domain::llm_types::{ContentBlock, MessageRole, Usage};
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if request.messages.iter().flat_map(|message| &message.content).any(|block| {
+            matches!(block, ContentBlock::Text { text } if text.contains("Analyze the reordered Project journey."))
+        }) {
+            return Ok(phoenix_llm::LlmResponse::non_streaming(
+                vec![ContentBlock::Text { text: "Reordered member ready.".into() }], true, Usage::default(),
+            ));
+        }
         let start = request
             .messages
             .iter()
@@ -11420,6 +11427,7 @@ async fn managed_project_real_browser_first_response() {
         reopened_provider.clone(),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
+    state.runtime.start_creation_worker().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();
     let app = project_fixture_router(&state, workspace, EditTasks::default(), parent);
     let listener = tokio::net::TcpListener::bind(address).await.unwrap();
@@ -11491,6 +11499,35 @@ async fn managed_project_real_browser_first_response() {
         .find(|value| value["phase"] == "managed-project-edited-archived")
         .expect("multi-root lifecycle witness");
     assert_eq!(lifecycle["historyRetained"], true);
+    assert_eq!(lifecycle["newMemberOpened"], true);
+    let new_request = lifecycle["newRequest"].as_str().unwrap();
+    let new_workspace = db
+        .verify_published_managed_project_workspace(new_request)
+        .await
+        .unwrap();
+    assert_ne!(new_workspace, managed_root);
+    for exposure in [&first_exposure, &second_exposure] {
+        assert!(std::path::Path::new(&new_workspace).join(exposure).exists());
+    }
+    assert_eq!(
+        std::fs::read_to_string(
+            std::path::Path::new(&new_workspace)
+                .join(&first_exposure)
+                .join("original")
+        )
+        .unwrap(),
+        "second sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            std::path::Path::new(&new_workspace)
+                .join(&second_exposure)
+                .join("original")
+        )
+        .unwrap(),
+        "first sentinel"
+    );
+    eprintln!("managed journey: reordered member opened and workspace verified");
     assert_eq!(
         std::fs::read_to_string(root.join("disposable-history-workspace/retained")).unwrap(),
         "disposable history workspace"

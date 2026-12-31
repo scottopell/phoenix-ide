@@ -236,6 +236,10 @@ try {
   const nextPayload = launched.request().postDataJSON();
   const nextBody = await launched.json();
   assert.deepEqual(nextPayload.expected_roots, [['git_checkout', second], ['git_checkout', first], ['directory', shared]]);
+  await page.waitForURL(`**/conversations/${nextBody.product_conversation_id}`, { timeout: 120000 });
+  await page.locator('#message-input').waitFor({ state: 'visible', timeout: 120000 });
+  await page.locator('#messages').getByText('Analyze the reordered Project journey.', { exact: true }).waitFor({ timeout: 120000 });
+  await page.locator('#messages').getByText('Reordered member ready.', { exact: true }).waitFor({ timeout: 120000 });
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   assert.equal(readFileSync(join(managedFirst, 'original'), 'utf8'), 'edited first content');
@@ -261,7 +265,7 @@ try {
   await page.getByText('Disposable History witness retained.', { exact: false }).first().waitFor();
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
-  console.log(JSON.stringify({ phase: 'managed-project-edited-archived', oldRequest: body.request_id, newRequest: nextBody.request_id, replayAccepted: true, archivedRefused: true, historyRetained: true }));
+  console.log(JSON.stringify({ phase: 'managed-project-edited-archived', oldRequest: body.request_id, newRequest: nextBody.request_id, replayAccepted: true, archivedRefused: true, historyRetained: true, newMemberOpened: true }));
   await context.close();
 } finally {
   await browser.close();

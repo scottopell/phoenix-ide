@@ -538,7 +538,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
 
       <main className="new-conv-main" data-app-scroll-owner>
         <ProjectBlueprintQualification />
-        <ManagedProjects key={conv.recoverySelectionVersion} onSelect={conv.selectManagedProject} />
+        <ManagedProjects key={conv.recoverySelectionVersion} onSelect={conv.selectManagedProject} onInvalidate={conv.invalidateManagedProject} />
         {conv.missingRootRecovery && (
           <section role="status" aria-label="Project restoration recovery">
             <p>{conv.missingRootRecovery.guidance}</p>
