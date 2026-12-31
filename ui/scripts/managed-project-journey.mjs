@@ -90,19 +90,38 @@ try {
         await page.reload();
         assert.equal((await observation).status(), 404);
         await page.getByRole('button', { name: 'Retry original request' }).waitFor();
+        const nextObservation = await page.waitForResponse(response => new URL(response.url()).pathname === `/api/product-conversations/creation/${payload.creation.request_id}` && response.request().method() === 'GET');
+        assert.equal(nextObservation.status(), 404);
         assert.equal(memberPostCount, countBeforeReload);
         assert.equal(await page.locator('textarea.new-conv-textarea:visible').inputValue(), 'Analyze the managed Project journey.');
       }
+      console.log(JSON.stringify({ phase: 'managed-rejection', requestId: payload.creation.request_id, index }));
+      await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
     } finally { renameSync(`${root}.unavailable`, root); }
   }
-  const acceptedPromise = memberResponse();
+  let resolveLost;
+  const lostResponse = new Promise(resolve => { resolveLost = resolve; });
+  const memberPath = `/api/managed-projects/${project.id}/members`;
+  await page.route(`**${memberPath}`, async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 202, await response.text());
+    assert.deepEqual(route.request().postDataJSON(), originalRequest);
+    const body = await response.json();
+    console.log(JSON.stringify({ phase: 'managed-accepted-lost', requestId: body.request_id, productId: body.product_conversation_id, projectId: project.id }));
+    await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
+    await route.abort('failed');
+    resolveLost(body);
+  });
   await page.getByRole('button', { name: 'Retry original request' }).click();
-  const accepted = await acceptedPromise;
-  assert.equal(accepted.status(), 202, await accepted.text());
-  assert.deepEqual(accepted.request().postDataJSON(), originalRequest);
-  const body = await accepted.json();
+  const body = await lostResponse;
+  await page.unroute(`**${memberPath}`);
   assert.equal(body.request_id, originalRequest.creation.request_id);
   assert.ok(body.request_id && body.product_conversation_id);
+  const replay = await context.request.post(memberPath, { data: originalRequest });
+  assert.equal(replay.status(), 202, await replay.text());
+  assert.deepEqual(await replay.json(), body);
+  console.log(JSON.stringify({ phase: 'managed-replayed', requestId: body.request_id, productId: body.product_conversation_id, projectId: project.id }));
+  await new Promise((resolve, reject) => { process.stdin.once('data', resolve); process.stdin.once('error', reject); });
   try {
     await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor({ timeout: 120000 });
   } catch (error) {

@@ -10988,6 +10988,27 @@ async fn managed_project_real_browser_first_response() {
         .await
         .unwrap();
     });
+    let parent_entries = |path: &std::path::Path| -> Vec<std::ffi::OsString> {
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+            .unwrap_or_default();
+        entries.sort();
+        entries
+    };
+    let initial_parent_entries = parent_entries(&parent);
+    let git_snapshot = |path: &std::path::Path, args: &[&str]| {
+        let output = phoenix_core::git::test_command(&[])
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let initial_worktrees: Vec<_> = [&first, &second]
+        .into_iter()
+        .map(|path| git_snapshot(path, &["worktree", "list", "--porcelain"]))
+        .collect();
     eprintln!("managed journey: launch browser");
     let mut child = tokio::process::Command::new("node")
         .arg(workspace.join("ui/scripts/managed-project-journey.mjs"))
@@ -11008,6 +11029,166 @@ async fn managed_project_real_browser_first_response() {
         .unwrap();
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
+    for index in 0..3 {
+        line.clear();
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(180),
+            stdout.read_line(&mut line),
+        )
+        .await
+        .expect("rejection witness timed out")
+        .unwrap();
+        let marker: serde_json::Value = serde_json::from_str(&line).expect("rejection marker");
+        assert_eq!(marker["phase"], "managed-rejection");
+        assert_eq!(marker["index"], index);
+        let request = marker["requestId"].as_str().unwrap();
+        for table in [
+            "product_creation_jobs",
+            "product_creation_projects",
+            "product_creation_project_roots",
+            "managed_project_members",
+            "product_creation_source_identities",
+            "product_creation_initial_execution_receipts",
+            "product_creation_resource_reservations",
+        ] {
+            let count: i64 =
+                sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE request_id=?1"))
+                    .bind(request)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(count, 0, "unexpected {table} for rejected request");
+        }
+        let worktree_identities: i64 = sqlx::query_scalar("SELECT count(*) FROM product_creation_worktree_identities i JOIN product_creation_resource_reservations r ON r.id=i.reservation_id WHERE r.request_id=?1")
+            .bind(request).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(worktree_identities, 0);
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(parent_entries(&parent), initial_parent_entries);
+        for (ordinal, original) in [&first, &second].into_iter().enumerate() {
+            let unavailable =
+                std::path::PathBuf::from(format!("{}.unavailable", original.display()));
+            let path = if ordinal == index {
+                &unavailable
+            } else {
+                original
+            };
+            assert!(
+                git_snapshot(path, &["status", "--porcelain", "--untracked-files=all"]).is_empty()
+            );
+            assert_eq!(
+                git_snapshot(path, &["worktree", "list", "--porcelain"]).replace(
+                    &unavailable.to_string_lossy().to_string(),
+                    &original.to_string_lossy()
+                ),
+                initial_worktrees[ordinal]
+            );
+        }
+        let mut shared_actual = shared.clone();
+        if index == 2 {
+            shared_actual = std::path::PathBuf::from(format!("{}.unavailable", shared.display()));
+        }
+        assert_eq!(
+            std::fs::read_to_string(shared_actual.join("sentinel")).unwrap(),
+            "shared sentinel"
+        );
+        assert_eq!(
+            parent_entries(&shared_actual),
+            vec![std::ffi::OsString::from("sentinel")]
+        );
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"continue\n")
+            .await
+            .unwrap();
+    }
+    line.clear();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        stdout.read_line(&mut line),
+    )
+    .await
+    .expect("lost acceptance timed out")
+    .unwrap();
+    let lost: serde_json::Value = serde_json::from_str(&line).expect("lost acceptance marker");
+    assert_eq!(lost["phase"], "managed-accepted-lost");
+    let lost_request = lost["requestId"].as_str().unwrap();
+    let project_id = lost["projectId"].as_str().unwrap();
+    let captured: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(lost_request).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(
+        captured,
+        vec![
+            ("git_checkout".into(), first.to_string_lossy().into_owned()),
+            ("git_checkout".into(), second.to_string_lossy().into_owned()),
+            ("directory".into(), shared.to_string_lossy().into_owned()),
+        ]
+    );
+    let changed = format!("{}-changed", second.display());
+    assert_eq!(
+        sqlx::query("UPDATE named_project_roots SET location=?1 WHERE project_id=?2 AND ordinal=1")
+            .bind(&changed)
+            .bind(project_id)
+            .execute(db.pool())
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"continue\n")
+        .await
+        .unwrap();
+    line.clear();
+    phoenix_time::timer::timeout(
+        std::time::Duration::from_secs(180),
+        stdout.read_line(&mut line),
+    )
+    .await
+    .expect("exact replay timed out")
+    .unwrap();
+    let replayed: serde_json::Value = serde_json::from_str(&line).expect("replay marker");
+    assert_eq!(replayed["phase"], "managed-replayed");
+    assert_eq!(replayed["requestId"], lost["requestId"]);
+    assert_eq!(replayed["productId"], lost["productId"]);
+    for table in [
+        "product_creation_jobs",
+        "product_creation_projects",
+        "managed_project_members",
+    ] {
+        let count: i64 =
+            sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE request_id=?1"))
+                .bind(lost_request)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 1, "duplicate or missing {table} after replay");
+    }
+    let after: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id=?1 ORDER BY ordinal")
+        .bind(lost_request).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(after, captured);
+    assert_eq!(
+        sqlx::query("UPDATE named_project_roots SET location=?1 WHERE project_id=?2 AND ordinal=1")
+            .bind(second.to_string_lossy().as_ref())
+            .bind(project_id)
+            .execute(db.pool())
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"continue\n")
+        .await
+        .unwrap();
+    line.clear();
     phoenix_time::timer::timeout(
         std::time::Duration::from_secs(180),
         stdout.read_line(&mut line),
