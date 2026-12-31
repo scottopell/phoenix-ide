@@ -848,14 +848,14 @@ async fn terminal_text_turn_hosted_discovery_persists_while_clearing_ephemeral_r
     assert_eq!(next.discovery_results()[0].tools[0].name, ISSUES);
 }
 
-async fn seed_populated_schema_242(db: &Database) -> (Message, Vec<FinalizedToolResult>) {
+async fn seed_populated_pre_hosted_catalog(db: &Database) -> (Message, Vec<FinalizedToolResult>) {
     let pool = db.pool();
     create(db).await;
     db.add_message_with_seq(
-        "pre-243-user",
+        "pre-245-user",
         CONVERSATION,
         1,
-        &MessageContent::user("Before migration 243"),
+        &MessageContent::user("Before migration 245"),
         None,
         None,
     )
@@ -926,6 +926,11 @@ async fn seed_populated_schema_242(db: &Database) -> (Message, Vec<FinalizedTool
     .execute(pool)
     .await
     .unwrap();
+    (search_assistant, search_results)
+}
+
+async fn seed_v242_and_v243_managed_rows(pool: &sqlx::SqlitePool) {
+    let digest = "0".repeat(64);
     sqlx::query(
         "INSERT INTO managed_direct_turn_file_effects
          (effect_token, request_id, conversation_id, turn_id, workflow_id, workflow_version,
@@ -935,53 +940,36 @@ async fn seed_populated_schema_242(db: &Database) -> (Message, Vec<FinalizedTool
                  'identity', 'note.txt', ?2, 0, 'admitted')",
     )
     .bind(CONVERSATION)
-    .bind("0".repeat(64))
+    .bind(&digest)
     .execute(pool)
     .await
     .unwrap();
-    (search_assistant, search_results)
+    sqlx::query(
+        "INSERT INTO managed_direct_turn_edits
+         (effect_token, request_id, conversation_id, turn_id, workflow_id, workflow_version,
+          generation, effect_id, attempt_id, process_incarnation, tool_use_id, checkout_path,
+          checkout_identity, leaf_name, custody_workspace, custody_workspace_identity,
+          expected_sha256, expected_length, replacement_sha256, replacement_length, outcome)
+         VALUES ('tok-243', 'req-243', ?1, 2, 1, 1, 1, 2, 1, 1, 'call-243', '/checkout',
+                 'identity-243', 'edit.txt', '/custody', 'custody-id', ?2, 10, ?2, 12, 'admitted')",
+    )
+    .bind(CONVERSATION)
+    .bind(&digest)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
-#[tokio::test]
-async fn migration_243_upgrades_populated_242_idempotently_and_enforces_hosted_triggers() {
-    let db = Database::open_in_memory_prefix_for_test(242).await.unwrap();
+async fn assert_hosted_triggers_and_reopen(
+    path: &str,
+    search_assistant: &Message,
+    search_results: &[FinalizedToolResult],
+) {
+    let db = Database::open(path).await.unwrap();
     let pool = db.pool();
-
-    let pre_243_hosted: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hosted_tool_discovery_results'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(pre_243_hosted, 0);
-
-    let (search_assistant, search_results) = seed_populated_schema_242(&db).await;
-
-    // Upgrade 242 -> latest (including 243) and verify idempotence.
-    assert_eq!(
-        crate::migrations::run_pending_migrations(pool)
-            .await
-            .unwrap(),
-        crate::migrations::tests::registered_after(242)
-    );
-    assert_eq!(
-        crate::migrations::run_pending_migrations(pool)
-            .await
-            .unwrap(),
-        0
-    );
-
-    let v242_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM managed_direct_turn_file_effects WHERE effect_token = 'tok-242'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(v242_rows, 1);
-
     let msg = db
         .add_message_and_clear_provider_replay_with_hosted_discovery(
-            "hosted-after-243",
+            "hosted-after-245",
             CONVERSATION,
             20,
             &MessageContent::Agent(vec![ContentBlock::text("Checked schema.")]),
@@ -994,9 +982,8 @@ async fn migration_243_upgrades_populated_242_idempotently_and_enforces_hosted_t
         )
         .await
         .unwrap();
-
     assert!(sqlx::query(
-        "INSERT INTO hosted_tool_discovery_results(conversation_id, owner_message_id) VALUES (?1, 'pre-243-user')"
+        "INSERT INTO hosted_tool_discovery_results(conversation_id, owner_message_id) VALUES (?1, 'pre-245-user')"
     )
     .bind(CONVERSATION)
     .execute(pool)
@@ -1014,13 +1001,29 @@ async fn migration_243_upgrades_populated_242_idempotently_and_enforces_hosted_t
             .await
             .is_err()
     );
+    db.pool().close().await;
+    drop(db);
 
-    let mut history = visible(&search_assistant, &search_results);
+    let reopened = Database::open(path).await.unwrap();
+    assert_eq!(
+        crate::migrations::run_pending_migrations(reopened.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    let mut history = visible(search_assistant, search_results);
     history.push(ToolPolicyMessage {
         source_message_id: Some(msg.message_id),
         role: MessageRole::Assistant,
     });
-    let projected = prepare(&db, 1, None, &history, ToolDiscoveryMode::OpenAiHosted).await;
+    let projected = prepare(
+        &reopened,
+        1,
+        None,
+        &history,
+        ToolDiscoveryMode::OpenAiHosted,
+    )
+    .await;
     assert_eq!(projected.discovery_results().len(), 2);
     assert!(projected
         .discovery_results()
@@ -1031,10 +1034,95 @@ async fn migration_243_upgrades_populated_242_idempotently_and_enforces_hosted_t
         .iter()
         .any(|r| r.protocol == ToolDiscoveryProtocol::OpenAiHosted && r.tools[0].name == ISSUES));
     assert!(sqlx::query("PRAGMA foreign_key_check")
-        .fetch_all(pool)
+        .fetch_all(reopened.pool())
         .await
         .unwrap()
         .is_empty());
+    reopened.pool().close().await;
+}
+
+#[tokio::test]
+async fn migration_245_upgrades_populated_244_and_reopens_with_triggers() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("upgrade_244.db");
+    let path = db_path.to_str().unwrap();
+
+    let old = Database::open_prefix_for_test(path, 244).await.unwrap();
+    let pre_245_hosted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hosted_tool_discovery_results'",
+    )
+    .fetch_one(old.pool())
+    .await
+    .unwrap();
+    assert_eq!(pre_245_hosted, 0);
+    let (search_assistant, search_results) = seed_populated_pre_hosted_catalog(&old).await;
+    seed_v242_and_v243_managed_rows(old.pool()).await;
+    old.pool().close().await;
+    drop(old);
+
+    let upgraded = Database::open(path).await.unwrap();
+    assert_eq!(
+        crate::migrations::run_pending_migrations(upgraded.pool())
+            .await
+            .unwrap(),
+        crate::migrations::tests::registered_after(244)
+    );
+    assert_eq!(
+        crate::migrations::run_pending_migrations(upgraded.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    let v242_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM managed_direct_turn_file_effects WHERE effect_token = 'tok-242'",
+    )
+    .fetch_one(upgraded.pool())
+    .await
+    .unwrap();
+    let v243_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM managed_direct_turn_edits WHERE effect_token = 'tok-243'",
+    )
+    .fetch_one(upgraded.pool())
+    .await
+    .unwrap();
+    assert_eq!((v242_rows, v243_rows), (1, 1));
+    for view_query in [
+        "SELECT COUNT(*) FROM valid_project_workspace_custody",
+        "SELECT COUNT(*) FROM valid_project_workspace_bindings",
+    ] {
+        let _: i64 = sqlx::query_scalar(view_query)
+            .fetch_one(upgraded.pool())
+            .await
+            .unwrap();
+    }
+    upgraded.pool().close().await;
+    drop(upgraded);
+
+    assert_hosted_triggers_and_reopen(path, &search_assistant, &search_results).await;
+}
+
+#[tokio::test]
+async fn migration_245_upgrades_older_populated_170_db_and_reopens() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("upgrade_170.db");
+    let path = db_path.to_str().unwrap();
+
+    let old = Database::open_prefix_for_test(path, 170).await.unwrap();
+    let (search_assistant, search_results) = seed_populated_pre_hosted_catalog(&old).await;
+    old.pool().close().await;
+    drop(old);
+
+    let upgraded = Database::open(path).await.unwrap();
+    assert_eq!(
+        crate::migrations::run_pending_migrations(upgraded.pool())
+            .await
+            .unwrap(),
+        crate::migrations::tests::registered_after(170)
+    );
+    upgraded.pool().close().await;
+    drop(upgraded);
+
+    assert_hosted_triggers_and_reopen(path, &search_assistant, &search_results).await;
 }
 
 #[tokio::test]
