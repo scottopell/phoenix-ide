@@ -139,7 +139,7 @@ impl NamedCoordinators {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::warn!(%error, "Ignoring invalid user Named Coordinator entry without system fallback")
+                    tracing::warn!(%error, "Ignoring invalid user Named Coordinator entry without system fallback");
                 }
             }
         }
