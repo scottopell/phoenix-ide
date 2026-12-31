@@ -546,6 +546,32 @@ describe('InputArea conversation autocomplete', () => {
     });
   });
 
+  it.each(['@', '@conv:'])('finds a title containing an email after %s', async prefix => {
+    const title = 'Review alice@example.com';
+    vi.spyOn(api, 'listProductConversations').mockResolvedValue({
+      product_conversations: [composerConversation(RELEASE_CONVERSATION_ID, title)],
+      coordinator: null, history_count: 0,
+    });
+    const send = vi.fn(async () => {});
+    render(<RecoveryHarness send={send} initialDraft="" />);
+    const field = screen.getByRole('textbox');
+    fireEvent.change(field, { target: { value: `See ${prefix}${title}` } });
+    fireEvent.click(await screen.findByRole('option', { name: new RegExp(RELEASE_CONVERSATION_ID) }));
+    expect(field).toHaveValue(`See [${title}](@conv:${RELEASE_CONVERSATION_ID}) `);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('does not search inside a plain email or an existing link destination', () => {
+    const listing = vi.spyOn(api, 'listProductConversations');
+    render(<RecoveryHarness send={vi.fn(async () => {})} initialDraft="" />);
+    const field = screen.getByRole('textbox');
+    fireEvent.change(field, { target: { value: 'Mail alice@example.com' } });
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    fireEvent.change(field, { target: { value: '[Release](@conv:1234' } });
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(listing).not.toHaveBeenCalled();
+  });
+
   it('bounds discovery to the 100 newest open rows and matches by UUID as well as title', async () => {
     const recent = Array.from({ length: 99 }, (_, index) => composerConversation(
       `c547cf60-ab40-4333-87b8-${index.toString(16).padStart(12, '0')}`, `Change ${index + 1}`,

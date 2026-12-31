@@ -3139,6 +3139,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ember_preserves_both_conversation_references_in_model_text() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let ember = db
+            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let skill_dir = home.path().join(".agents/skills/rollout");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: rollout\ndescription: Rollout\n---\n\nRun rollout $ARGUMENTS",
+        )
+        .unwrap();
+        let draft = r"Please give [Release readiness](@conv:12345678-1234-4234-8234-123456789abc) the latest guidance from [Release readiness \/rollout](@conv:fedcba98-7654-4321-8321-fedcba987654) without duplicating work.";
+        let expanded = super::expand_message_with_home(
+            &db,
+            &ember.id,
+            &ember.cwd,
+            draft,
+            MessageExpansionPolicy::ExpandReferences,
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        assert!(expanded.skill_invocation.is_none());
+        assert_eq!(expanded.display_text, draft);
+        let mut message = phoenix_core::domain::db_schema::UserContent::new(expanded.display_text);
+        message.llm_text = expanded.llm_text;
+        assert_eq!(message.llm_text(), draft);
+    }
+
+    #[tokio::test]
     async fn generated_predecessor_context_preserves_display_bytes_but_not_user_authority() {
         let db = crate::db::Database::open_in_memory().await.unwrap();
         db.create_conversation(

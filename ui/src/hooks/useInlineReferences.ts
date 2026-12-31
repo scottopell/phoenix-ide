@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useSyncExternalStore,
@@ -281,6 +282,16 @@ export function useInlineReferences({
     }
   }, [value, setActiveTrigger, textareaRef]);
 
+  const pendingCaret = useRef<{ value: string; scopeKey: string | undefined; position: number } | null>(null);
+  useLayoutEffect(() => {
+    const pending = pendingCaret.current;
+    pendingCaret.current = null;
+    const ta = textareaRef.current;
+    if (!ta || pending?.value !== value || pending.scopeKey !== scopeKey) return;
+    ta.setSelectionRange(pending.position, pending.position);
+    ta.focus();
+  }, [scopeKey, textareaRef, value]);
+
   const handleAcSelect = useCallback(
     (item: AutocompleteItem) => {
       if (!activeTrigger || activeTrigger.mode !== item.mode) return;
@@ -305,19 +316,11 @@ export function useInlineReferences({
       }
 
       const { newValue, newCursorPos } = applyCompletion(value, activeTrigger, replacement);
+      pendingCaret.current = { value: newValue, scopeKey, position: newCursorPos + advanceOverExistingSpace };
       setValue(newValue);
       setActiveTrigger(null);
-      // fileAcItems is cleared by the trigger-effect when activeTrigger → null.
-      requestAnimationFrame(() => {
-        const ta = textareaRef.current;
-        if (ta) {
-          const caret = newCursorPos + advanceOverExistingSpace;
-          ta.setSelectionRange(caret, caret);
-          ta.focus();
-        }
-      });
     },
-    [activeTrigger, value, setValue, setActiveTrigger, setSkillArgumentHint, textareaRef],
+    [activeTrigger, scopeKey, value, setValue, setActiveTrigger, setSkillArgumentHint],
   );
 
   // Clear argument hint when the user types past the skill name or clears input.

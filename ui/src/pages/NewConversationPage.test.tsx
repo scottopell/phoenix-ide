@@ -163,18 +163,18 @@ describe('NewConversationPage', () => {
   it('links a conversation in the first draft before the directory is ready', async () => {
     apiMock.validateCwd.mockResolvedValue({ valid: false });
     apiMock.listProductConversations.mockResolvedValue({
-      product_conversations: [composerConversation(RELEASE_CONVERSATION_ID, 'Release retrospective')],
+      product_conversations: [composerConversation(RELEASE_CONVERSATION_ID, 'Review /rollout readiness')],
       coordinator: null, history_count: 0,
     });
     renderPage();
     await waitFor(() => expect(apiMock.validateCwd).toHaveBeenCalledWith('/home/user/projects'));
     const field = screen.getAllByPlaceholderText(composerPlaceholder)[0]!;
     fireEvent.focus(field);
-    fireEvent.change(field, { target: { value: 'Follow up on @Release retrospect' } });
+    fireEvent.change(field, { target: { value: 'Follow up on @conv:Review /rollout' } });
     const composer = within(document.querySelector<HTMLElement>('.new-conv-card')!);
-    const result = await composer.findByRole('option', { name: /Release retrospective/ });
+    const result = await composer.findByRole('option', { name: /Review \/rollout readiness/ });
     fireEvent.click(result);
-    expect(field).toHaveValue(`Follow up on [Release retrospective](@conv:${RELEASE_CONVERSATION_ID}) `);
+    expect(field).toHaveValue(`Follow up on [Review \\/rollout readiness](@conv:${RELEASE_CONVERSATION_ID}) `);
     expect(apiMock.createProductConversation).not.toHaveBeenCalled();
   });
 

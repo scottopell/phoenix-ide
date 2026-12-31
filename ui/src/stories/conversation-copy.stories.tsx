@@ -1,6 +1,7 @@
 import { ConversationList } from '../components/ConversationList';
 import { getProductConversationScenario, ProductConversationFixture } from '../fixtures/productConversation';
 import type { ProductConversationListRow } from '../api';
+import { composerConversation } from '../testFixtures/composerConversations';
 
 export function CopyLink() {
   const scenario = getProductConversationScenario('desktop-multi-segment-qa-work');
@@ -40,4 +41,15 @@ export function CopyLink() {
       </aside>
     </ProductConversationFixture>
   );
+}
+
+export function EmberReferences() {
+  const scenario = getProductConversationScenario('global-lazy-history');
+  return <ProductConversationFixture scenario={{
+    ...scenario,
+    conversationList: [
+      composerConversation('12345678-1234-4234-8234-123456789abc', 'Release readiness'),
+      composerConversation('fedcba98-7654-4321-8321-fedcba987654', 'Release readiness /rollout'),
+    ],
+  }} />;
 }

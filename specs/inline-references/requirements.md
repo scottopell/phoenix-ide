@@ -156,10 +156,13 @@ AND SHALL NOT read any file, inject any content, or block the message because of
 ### REQ-IR-011: Link Conversations from the Composer
 
 WHEN a user types `@` at the start of the draft or after whitespace in either the new-conversation or in-conversation composer
-THE SYSTEM SHALL offer up to 20 matching suggestions from the 100 most recently updated open conversations in the authorized product conversation list, without requiring a working directory.
+THE SYSTEM SHALL offer up to 20 matching suggestions from the 100 most recently updated open conversations in this server's authorized product conversation list, without requiring a working directory.
 
 WHEN the user types a conversation title (including spaces) or a product conversation UUID after `@` or `@conv:`
 THE SYSTEM SHALL filter the suggestions by title or UUID and show the UUID so equal titles can be distinguished.
+
+WHEN an `@conv:` query contains slash-led words or other `@` text on the same line
+THE SYSTEM SHALL include them in the title query instead of switching to file or skill completion. A new boundary `@conv:` starts a new explicit query. A plain `@` query still yields to `./` file and `/` skill completion.
 
 WHEN the user selects a suggestion with the pointer, Enter, or Tab
 THE SYSTEM SHALL replace the active `@` query with a Markdown link whose escaped label is the conversation title and whose destination is `@conv:<product-conversation-uuid>`.
@@ -170,4 +173,7 @@ THE SYSTEM SHALL dismiss the suggestions without changing the draft.
 WHILE the composer is configured for literal text
 THE SYSTEM SHALL NOT offer inline reference autocomplete.
 
-**Rationale:** Insert a stable, readable link from the draft without navigating away. This picker is for recent open conversations, not for searching History.
+WHEN a draft containing conversation links is submitted without invoking a skill, including to the Global Coordinator
+THE SYSTEM SHALL preserve the product references in the model-facing message without expanding them into conversation content. Selecting a suggestion only edits the draft; it does not send a message, create work or a share link, or change access.
+
+**Rationale:** Insert stable links without navigating away. The picker does not search History or peer servers.

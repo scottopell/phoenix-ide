@@ -131,11 +131,13 @@ rule ConversationAutocompleteTriggered {
 
     @guidance
         -- This applies only to composers that allow inline completions and
-        -- when there are matches in the recent open conversation window
-        -- specified by REQ-IR-011. Match the title or product UUID; an
-        -- optional "conv:" prefix is not part of either match. The selected
-        -- suggestion formats its escaped title and stable product UUID as
-        -- a Markdown link. No conversation data is injected at send time.
+        -- when there are matches in this server's recent open conversations
+        -- (REQ-IR-011). Match the title or product UUID; an optional "conv:"
+        -- prefix is not part of either match. An explicit query keeps slash-led
+        -- words and other @ text until a new explicit query or line. A plain @
+        -- query yields to file and skill completion. Selection edits the draft
+        -- only: the escaped title and stable product UUID form a Markdown link.
+        -- Sending preserves the references without injecting conversation data.
 }
 
 rule AutocompleteDismissed {

@@ -31,7 +31,7 @@ const TRIGGER_PREFIX: Record<AutocompleteMode, string> = {
 const MODE_HINT: Record<AutocompleteMode, string> = {
   path: 'path reference',
   skill: 'skill invocation',
-  conversation: 'recent open conversations · title or UUID',
+  conversation: 'open on this server · title or UUID · use @conv: for / in titles',
 };
 
 export function InlineAutocomplete({ mode, items, selectedIndex, onSelect }: InlineAutocompleteProps) {
@@ -79,10 +79,23 @@ export interface TriggerState {
   triggerEnd: number;
 }
 
-/** Inspect the token before the caret; a new path or skill token ends an @ title query. */
 export function detectTrigger(value: string, cursorPos: number): TriggerState | null {
   const beforeCursor = value.slice(0, cursorPos);
-  const token = /(?:^|\s)(\/|\.\/)([^\s]*)$/u.exec(beforeCursor);
+  const lineStart = Math.max(beforeCursor.lastIndexOf('\n'), beforeCursor.lastIndexOf('\r')) + 1;
+  const line = beforeCursor.slice(lineStart);
+  // Only a boundary @ starts a query. An @ inside a title's email address is ordinary text.
+  let lastAt: number | undefined;
+  let lastExplicitAt: number | undefined;
+  for (const match of line.matchAll(/(?<!\S)@(conv:)?/giu)) {
+    lastAt = match.index;
+    if (match[1]) lastExplicitAt = match.index;
+  }
+  const mentionStart = lastExplicitAt ?? lastAt;
+  const explicit = lastExplicitAt !== undefined;
+  const typed = mentionStart === undefined ? '' : line.slice(mentionStart + (explicit ? '@conv:'.length : 1));
+
+  // Plain @ yields to file/skill completion; @conv: keeps slash-led title words.
+  const token = explicit ? null : /(?:^|\s)(\/|\.\/)([^\s]*)$/u.exec(line);
   if (token?.[1]) {
     return {
       mode: token[1] === '/' ? 'skill' : 'path',
@@ -92,21 +105,18 @@ export function detectTrigger(value: string, cursorPos: number): TriggerState | 
     };
   }
 
-  // A mention starts at a word boundary, not in an email, escaped text, or a Markdown destination.
-  const mention = /(?:^|\s)@([^@\r\n]*)$/u.exec(beforeCursor);
-  if (!mention) return null;
-  const typed = mention[1] ?? '';
-  if (/^\s/u.test(typed)) return null;
+  if (mentionStart === undefined || (!explicit && /^\s/u.test(typed))) return null;
   return {
     mode: 'conversation',
-    query: typed.replace(/^conv:/i, '').trim(),
-    triggerStart: cursorPos - typed.length - 1,
+    query: typed.trim(),
+    triggerStart: lineStart + mentionStart,
     triggerEnd: cursorPos,
   };
 }
 
 export function formatConversationCompletion(title: string, id: string): string {
-  const label = title.replace(/\s+/gu, ' ').trim().replace(/[\\[\]`*_~<>&]/gu, '\\$&');
+  // Escaping token starts keeps a link label from invoking another reference.
+  const label = title.replace(/\s+/gu, ' ').trim().replace(/[\\[\]`*_~<>&]|(?<= )[@/]|(?<= )\.(?=\/)/gu, '\\$&');
   return `[${label || 'Untitled conversation'}](@conv:${id}) `;
 }
 
