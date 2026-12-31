@@ -124,13 +124,18 @@ it('finds ordinary text after math, a hard break, and an inline image inside a t
   expect(container.querySelector('li strong mark')).toHaveTextContent('target');
 });
 
-it('preserves document heading anchors and allows Find on visible literal fallback', () => {
-  const unsupported = String.raw`$\notKnown{needle}$`;
-  const { container, rerender } = render(file(`# Energy $E=mc^2$\n\n[Jump](#energy-emc2)\n\nBefore ${unsupported} after.`, 'needle'));
-  expect(screen.getByRole('heading')).toHaveAttribute('id', 'energy-emc2');
-  expect(screen.getByRole('link', { name: 'Jump' })).toHaveAttribute('href', '#energy-emc2');
-  expect(container.querySelector('.markdown-math-source mark')?.textContent).toBe('needle');
-  rerender(file('red$x$blue', 'redblue'));
+it.each([['$x$', 'x'], ['Energy $E=mc^2$', 'energy-emc2']])('follows the existing anchor for heading %s', (title, id) => {
+  render(file(`# ${title}\n\n[Jump](#${id})`));
+  const heading = screen.getByRole('heading');
+  expect(heading).toHaveAttribute('id', id);
+  expect(heading.querySelector('.katex')).toBeInTheDocument();
+  const scroll = vi.spyOn(heading, 'scrollIntoView');
+  fireEvent.click(screen.getByRole('link', { name: 'Jump' }));
+  expect(scroll).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+});
+
+it('does not find text by skipping over a typeset formula', () => {
+  const { container } = render(file('red$x$blue', 'redblue'));
   expect(container.querySelector('mark')).toBeNull();
   expect(container.querySelector('.katex')).toBeInTheDocument();
 });

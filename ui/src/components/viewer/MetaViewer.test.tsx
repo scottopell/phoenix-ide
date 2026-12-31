@@ -611,6 +611,19 @@ describe('MetaViewer payload routing', () => {
     expect(document.querySelectorAll('.viewer-markdown .katex')).toHaveLength(2);
   });
 
+  it('finds and highlights literal fallback without joining prose across the formula', () => {
+    const unsupported = String.raw`$\notKnown{safe}$`;
+    renderViewer({ ...textCommon, kind: 'markdown', content: `red${unsupported}blue` });
+    fireEvent.click(screen.getByRole('button', { name: 'Find in file' }));
+    const query = screen.getByRole('textbox', { name: 'Find in viewer' });
+    fireEvent.change(query, { target: { value: 'safe' } });
+    expect(screen.getByText('1 of 1')).toBeInTheDocument();
+    expect(document.querySelector('.markdown-math-source mark.viewer-find-match--active')).toHaveTextContent('safe');
+    expect(document.querySelector('.markdown-math-source')?.textContent).toBe(unsupported);
+    fireEvent.change(query, { target: { value: 'redblue' } });
+    expect(screen.getByText('0 results')).toBeInTheDocument();
+  });
+
   it('marks matches in lower-level Markdown headings', () => {
     renderViewer({ ...textCommon, kind: 'markdown', content: '#### lower heading alpha' });
 
