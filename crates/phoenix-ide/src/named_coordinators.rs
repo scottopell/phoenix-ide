@@ -67,13 +67,6 @@ impl NamedModelPin {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    version: u32,
-    coordinators: Option<toml::Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Entry {
     enabled: bool,
     instructions: Option<String>,
@@ -244,39 +237,58 @@ fn read_config(
     }
 }
 
-fn parse_entries(content: &str) -> Result<BTreeMap<String, toml::Value>, String> {
-    let config: Config = toml::from_str(content).map_err(|error: toml::de::Error| {
-        let line = error.span().map_or(1, |span| {
-            1 + content
-                .as_bytes()
-                .iter()
-                .take(span.start)
-                .filter(|byte| **byte == b'\n')
-                .count()
-        });
-        format!("invalid {FILE} at line {line}")
-    })?;
-    if config.version != 1 {
+fn parse_entries(content: &str) -> Result<BTreeMap<String, toml_edit::Item>, String> {
+    let document: toml_edit::DocumentMut =
+        content.parse().map_err(|error: toml_edit::TomlError| {
+            let line = error.span().map_or(1, |span| {
+                1 + content
+                    .as_bytes()
+                    .iter()
+                    .take(span.start)
+                    .filter(|byte| **byte == b'\n')
+                    .count()
+            });
+            format!("invalid {FILE} at line {line}")
+        })?;
+    let mut root = document.into_table();
+    if root
+        .remove("version")
+        .as_ref()
+        .and_then(toml_edit::Item::as_integer)
+        != Some(1)
+    {
         return Err(format!("unsupported {FILE} version"));
     }
-    match config.coordinators {
-        None => Ok(BTreeMap::new()),
-        Some(toml::Value::Table(entries)) => Ok(entries.into_iter().collect()),
-        Some(_) => Err(format!("invalid coordinators table in {FILE}")),
+    let entries = root.remove("coordinators");
+    if !root.is_empty() {
+        return Err(format!("invalid {FILE} root"));
     }
+    let Some(entries) = entries else {
+        return Ok(BTreeMap::new());
+    };
+    let table = entries
+        .into_table()
+        .map_err(|_| format!("invalid coordinators table in {FILE}"))?;
+    Ok(table
+        .into_iter()
+        .map(|(name, entry)| (name.to_string(), entry))
+        .collect())
 }
 
-fn parse_entry(name: &str, value: toml::Value) -> Result<Option<EnabledCoordinator>, String> {
+fn parse_entry(name: &str, item: toml_edit::Item) -> Result<Option<EnabledCoordinator>, String> {
     if !is_valid_coordinator_name(name) || name == "ember" {
         return Err(format!("invalid or reserved name in {FILE}"));
     }
-    let invalid = |_| format!("invalid entry in {FILE}");
-    let toml::Value::Table(entry) = value else {
-        return Err(format!("invalid entry in {FILE}"));
-    };
-    // Strict TOML decoding preserves string vs datetime in every nested field.
-    let document = toml::to_string(&entry).map_err(|_| format!("invalid entry in {FILE}"))?;
-    let entry: Entry = toml::from_str(&document).map_err(invalid)?;
+    let invalid = || format!("invalid entry in {FILE}");
+    let table = item.into_table().map_err(|_| invalid())?;
+    if table
+        .get("model_route")
+        .is_some_and(|route| route.as_table_like().is_none())
+    {
+        return Err(invalid());
+    }
+    let entry: Entry =
+        toml_edit::de::from_document(toml_edit::DocumentMut::from(table)).map_err(|_| invalid())?;
     let model_pin = entry
         .model_route
         .map(NamedModelPin::from_config)
@@ -379,6 +391,8 @@ mod tests {
             "enabled = true",
             "enabled = true\nmodel_route = { model = 'incomplete' }",
             "enabled = true\ninstructions = 2026-12-31",
+            "enabled = true\ninstructions = 'Synthetic'\nmodel_route = ['exact-model', 'exact-plan']",
+            "\"$__toml_private_datetime\" = true\nenabled = false",
             "enabled = true\ninstructions = 'Synthetic'\nmodel_route = { model = 2026-12-31, access_plan = 'exact-plan' }",
         ] {
             files.set_user(&format!("version = 1\n[coordinators.helper]\n{entry}"));
@@ -386,6 +400,9 @@ mod tests {
             assert!(user.instructions("helper").is_none(), "{entry}");
             assert_eq!(user.instructions("other").as_deref(), Some("System other"));
         }
+        files.set_user("version = 1\n[coordinators]\n\"$__toml_private_datetime\" = true\n[coordinators.helper]\nenabled = false");
+        assert!(files.snapshot().instructions("helper").is_none());
+        assert!(files.snapshot().instructions("other").is_some());
         files.set_user("version = 1\n[coordinators.Helper]\nenabled = false");
         assert_eq!(
             files.snapshot().instructions("helper").as_deref(),
