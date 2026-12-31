@@ -1,0 +1,17 @@
+.markdown-static-svg {
+  display: block;
+  max-inline-size: 100%;
+  block-size: auto;
+  margin-block: 0.75em;
+}
+
+.markdown-static-svg-status {
+  margin-block: 0.75em;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.markdown-static-svg-status pre {
+  max-inline-size: 100%;
+  overflow: auto;
+}

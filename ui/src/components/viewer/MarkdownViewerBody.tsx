@@ -15,6 +15,7 @@ import { CONVERSATION_MARKDOWN_URL_TRANSFORM, remarkConversationTranscriptLinks,
 import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
 import { resolveFilePathAgainstRoot } from '../../utils/filePathTarget';
 import { MarkdownMath } from '../MarkdownMath';
+import { MarkdownStaticSvg, rehypeStaticSvg } from '../MarkdownStaticSvg';
 import { markdownMathProperties } from '../markdownMathPresentation';
 import { remarkMathSyntax } from '../markdownMathSyntax';
 import { useScopedFootnoteProps } from '../../utils/footnoteScope';
@@ -167,7 +168,8 @@ export function MarkdownViewerBody({
 
   const headingSlugs = useMemo(() => baselineHeadingSlugs(content), [content]);
   const rehypePlugins = useMemo(() => {
-    if (matchesBySourceOffset.size === 0) return scopedFootnotes.rehypePlugins;
+    const plugins = [...(scopedFootnotes.rehypePlugins ?? []), rehypeStaticSvg];
+    if (matchesBySourceOffset.size === 0) return plugins;
     const decorate = () => (tree: HastNode) => {
       const stack = [tree];
       while (stack.length) {
@@ -187,7 +189,7 @@ export function MarkdownViewerBody({
         }
       }
     };
-    return [...(scopedFootnotes.rehypePlugins ?? []), decorate];
+    return [...plugins, decorate];
   }, [activeFindOccurrence, matchesBySourceOffset, scopedFootnotes.rehypePlugins]);
 
   // Recompute only when content/handlers/highlight state actually change — a
@@ -235,14 +237,18 @@ export function MarkdownViewerBody({
         />
       );
     };
-    const ViewerImage = ({ src, ...props }: MarkdownImageProps) => (
-      <ConversationMarkdownImage
-        {...props}
-        src={resolveConversationMarkdownImageSrc(src, linkCtxRef.current.rootDir)}
-      />
-    );
+    const ViewerImage = ({ src, ...props }: MarkdownImageProps) => {
+      const { rootDir: currentRoot, baseFilePath: currentBaseFile } = linkCtxRef.current;
+      return (
+        <ConversationMarkdownImage
+          {...props}
+          src={resolveConversationMarkdownImageSrc(src, currentRoot, currentBaseFile)}
+        />
+      );
+    };
     return {
       span: MarkdownMath,
+      div: MarkdownStaticSvg,
       p: annotatable('p'),
       h1: annotatable('h1', true),
       h2: annotatable('h2', true),

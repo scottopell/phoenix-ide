@@ -170,6 +170,11 @@ pub(crate) fn create_router_with_inventory(
         .route("/assets/{*path}", get(serve_static))
         // Preview: serves files from absolute paths so relative references work
         .route("/preview/{*filepath}", get(serve_preview_file))
+        .route(
+            "/api/markdown/static-svg",
+            post(super::markdown_svg::validate_static_svg)
+                .layer(DefaultBodyLimit::max(phoenix_svg::MAX_BYTES)),
+        )
         // Conversation listing (REQ-API-001)
         .route("/api/conversations", get(list_conversations))
         .route("/api/conversations/search", get(search_conversations))

@@ -5,7 +5,7 @@ import { transcriptReferenceHref } from '../transcriptReference';
 import { defaultUrlTransform, type Components } from 'react-markdown';
 import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './conversationMarkdown';
 import { extractUnsupportedScheme } from '../utils/conversationLinks';
-import { encodedPreviewUrlForAbsolutePath, isBareFilenameWithLine } from '../utils/filePathTarget';
+import { encodedPreviewUrlForAbsolutePath, isBareFilenameWithLine, resolveFilePathAgainstRoot } from '../utils/filePathTarget';
 
 const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,/i;
 const BROWSER_SCREENSHOT_ATTACHMENT = /^attachment:\/\/\/(tmp\/phoenix-screenshot-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.png)$/i;
@@ -15,10 +15,6 @@ const ALLOWED_EXTERNAL_PROTOCOL = /^(?:https?|mailto)$/i;
 function browserScreenshotPreviewUrl(src: string): string | undefined {
   const match = BROWSER_SCREENSHOT_ATTACHMENT.exec(src);
   return match?.[1] ? `/preview/${match[1]}` : undefined;
-}
-
-function trimTrailingSlash(path: string): string {
-  return path.endsWith('/') ? path.slice(0, -1) : path;
 }
 
 function conversationMarkdownUrlTransform(url: string, key: string): string | null | undefined {
@@ -103,7 +99,11 @@ export const remarkConversationTranscriptLinks: Plugin<[], Root> = () => (tree) 
   return rewrite(tree) as Root;
 };
 
-export function resolveConversationMarkdownImageSrc(src: string | undefined, rootDir?: string | undefined): string | undefined {
+export function resolveConversationMarkdownImageSrc(
+  src: string | undefined,
+  rootDir?: string,
+  baseFilePath?: string,
+): string | undefined {
   if (!src) return src;
   const trimmed = src.trim();
   if (!trimmed) return undefined;
@@ -127,9 +127,11 @@ export function resolveConversationMarkdownImageSrc(src: string | undefined, roo
     return rootDir ? encodedPreviewUrlForAbsolutePath(trimmed) : undefined;
   }
 
-  if (!rootDir) return undefined;
-  const relative = trimmed.replace(/^\.\//, '');
-  return encodedPreviewUrlForAbsolutePath(`${trimTrailingSlash(rootDir)}/${relative}`);
+  const baseDir = baseFilePath?.startsWith('/')
+    ? baseFilePath.slice(0, baseFilePath.lastIndexOf('/') + 1)
+    : rootDir;
+  if (!baseDir) return undefined;
+  return encodedPreviewUrlForAbsolutePath(resolveFilePathAgainstRoot(trimmed, baseDir.replaceAll('%', '%25')));
 }
 
 export interface ConversationMarkdownContext {
@@ -150,7 +152,7 @@ export function createConversationMarkdownComponents(ctx: ConversationMarkdownCo
     }),
     img: ({ src, ...props }) => createElement(ConversationMarkdownImage, {
       ...props,
-      src: resolveConversationMarkdownImageSrc(src, ctx.rootDir),
+      src: resolveConversationMarkdownImageSrc(src, ctx.rootDir, ctx.baseFilePath),
     }),
   } satisfies Components;
 }

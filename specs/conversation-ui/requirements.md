@@ -108,6 +108,16 @@ AND SHALL leave unmatched delimiters, unsupported formulas, escaped dollars, ord
 AND SHALL retain the original Markdown in the message and document copy actions
 AND SHALL NOT allow math to grant access to HTML or external resources
 
+WHEN the web client or Phoenix.app renders conversation Markdown or a Markdown file in the shared viewer
+AND a standalone Markdown HTML block contains a complete SVG accepted by the [static SVG validation rules](../present-svg/requirements.md)
+THE SYSTEM SHALL display it as an image without interpreting it as document HTML or granting file or network access
+AND SHALL keep fenced code, incomplete source, and rejected drawings readable
+AND SHALL leave the stored Markdown and its copy actions unchanged.
+
+WHEN the shared viewer renders a Markdown file with a relative image destination and a known document path
+THE SYSTEM SHALL resolve the destination from the document's directory under existing file-preview authority, without retrying from the workspace root
+AND SHALL show the image caption, if supplied, and an unavailable-image message if the image cannot be loaded.
+
 WHEN a Markdown link destination is a root-relative or same-origin absolute URL whose parsed path matches `/c/:slug`, `/product-conversations/:slug`, `/chains/:root`, `/global`, or `/global/:slug`
 THE SYSTEM SHALL recognize it before local-file detection and navigate in the current application context
 AND SHALL preserve its query string and fragment

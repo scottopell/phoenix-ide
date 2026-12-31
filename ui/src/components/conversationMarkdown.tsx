@@ -169,8 +169,22 @@ export function ConversationMarkdownAnchor(props: MarkdownAnchorProps) {
   return renderClassifiedAnchor(props, null);
 }
 
-export function ConversationMarkdownImage({ node, src, alt, ...props }: MarkdownImageProps) {
+export function ConversationMarkdownImage({ node, ...props }: MarkdownImageProps) {
   void node;
+  return <MarkdownImage key={props.src} {...props} />;
+}
+
+function MarkdownImage({ src, alt, onError, ...props }: React.ComponentPropsWithoutRef<'img'>) {
+  const [failed, setFailed] = React.useState(false);
+  if (!src || failed) {
+    const label = alt?.trim();
+    return (
+      <span className={props.className} title={props.title}>
+        {label ? `Image unavailable: ${label}.` : 'Image unavailable.'}
+        {src?.startsWith('/preview/') ? ' Check that the file exists in a folder Phoenix can preview.' : ''}
+      </span>
+    );
+  }
   return (
     <img
       {...props}
@@ -179,6 +193,10 @@ export function ConversationMarkdownImage({ node, src, alt, ...props }: Markdown
       alt={alt ?? ''}
       loading="lazy"
       decoding="async"
+      onError={(event) => {
+        setFailed(true);
+        onError?.(event);
+      }}
     />
   );
 }

@@ -5,6 +5,7 @@ import { remarkDetails } from './remarkDetails';
 import { remarkConversationTranscriptLinks } from './conversationMarkdownImages';
 import { prepareMarkdown, type MarkdownMode } from './prepareMarkdown';
 import { MarkdownMath } from './MarkdownMath';
+import { MarkdownStaticSvg, rehypeStaticSvg } from './MarkdownStaticSvg';
 import { MarkdownDetails, MarkdownSummary } from './MarkdownDetails';
 import { useScopedFootnoteProps } from '../utils/footnoteScope';
 
@@ -32,16 +33,20 @@ export function MarkdownRenderer({
   ] as NonNullable<ComponentProps<typeof ReactMarkdown>['remarkPlugins']>, [prepared, mode]);
   const mapped = useMemo(() => ({
     span: MarkdownMath,
+    ...(mode === 'conversation' ? { div: MarkdownStaticSvg } : {}),
     ...components,
     ...(mode === 'conversation' ? disclosureComponents : {}),
   }), [components, mode]);
   const scopedFootnotes = useScopedFootnoteProps(footnoteScope, remarkRehypeOptions, rehypePlugins);
+  const svgPlugins = useMemo(() => mode === 'conversation'
+    ? [...(scopedFootnotes.rehypePlugins ?? []), rehypeStaticSvg]
+    : scopedFootnotes.rehypePlugins, [mode, scopedFootnotes.rehypePlugins]);
   return (
     <ReactMarkdown
       {...props}
       remarkPlugins={plugins}
       remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
-      rehypePlugins={scopedFootnotes.rehypePlugins}
+      rehypePlugins={svgPlugins}
       components={mapped}
     >
       {children}
