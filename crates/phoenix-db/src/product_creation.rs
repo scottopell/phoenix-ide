@@ -10422,9 +10422,9 @@ mod product_creation_tests {
         let temp = tempfile::tempdir().unwrap();
         #[cfg(target_os = "macos")]
         let db = {
-            let parent = temp.path().join("parent");
-            std::fs::create_dir(&parent).unwrap();
             use std::os::unix::fs::PermissionsExt;
+            let parent = temp.path().canonicalize().unwrap().join("parent");
+            std::fs::create_dir(&parent).unwrap();
             std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut db = db;
             db.external_composition_parent =

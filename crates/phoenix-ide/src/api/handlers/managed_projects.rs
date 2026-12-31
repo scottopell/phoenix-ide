@@ -408,6 +408,7 @@ mod tests {
 
     #[test]
     fn empty_remaining_checkout_is_missing_but_other_invalid_roots_are_not() {
+        use crate::project_root_observation::{BlueprintValidationError, RootDiagnostic};
         let temp = tempfile::tempdir().unwrap();
         let first = temp.path().join("first");
         let second = temp.path().join("second");
@@ -459,7 +460,6 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        use crate::project_root_observation::{BlueprintValidationError, RootDiagnostic};
         for (index, root) in project.roots.iter().enumerate() {
             let error = BlueprintValidationError::Root {
                 root: RootDiagnostic {
