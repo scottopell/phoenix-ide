@@ -24,6 +24,7 @@ struct EnabledCoordinator {
     instructions: Arc<str>,
     model_pin: Option<NamedModelPin>,
     mcp_catalog: McpCatalog,
+    predecessor_history: bool,
 }
 
 pub(crate) struct NamedModelPin {
@@ -73,6 +74,8 @@ struct Entry {
     model_route: Option<ModelRoute>,
     #[serde(default)]
     mcp_catalog: McpCatalog,
+    #[serde(default)]
+    predecessor_history: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -164,6 +167,12 @@ impl NamedCoordinators {
         self.0
             .get(name)
             .is_some_and(|entry| entry.mcp_catalog == McpCatalog::FollowUser)
+    }
+
+    pub(crate) fn permits_predecessor_history(&self, name: &str) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|entry| entry.predecessor_history)
     }
 
     pub(crate) fn instructions(&self, name: &str) -> Option<Arc<str>> {
@@ -304,6 +313,7 @@ fn parse_entry(name: &str, item: toml_edit::Item) -> Result<Option<EnabledCoordi
         instructions: Arc::from(instructions),
         model_pin,
         mcp_catalog: entry.mcp_catalog,
+        predecessor_history: entry.predecessor_history,
     }))
 }
 
@@ -359,6 +369,35 @@ mod tests {
         fn set_user(&self, body: &str) {
             std::fs::write(self.user.join(FILE), body).unwrap();
         }
+    }
+
+    #[test]
+    fn predecessor_history_is_opt_in_on_the_winning_entry() {
+        let files = ConfigFixture::new();
+        assert!(!files.snapshot().permits_predecessor_history("helper"));
+        files.set_user(
+            r#"
+            version = 1
+            [coordinators.helper]
+            enabled = true
+            instructions = "User helper"
+            mcp_catalog = "follow_user"
+            predecessor_history = true
+            "#,
+        );
+        let config = files.snapshot();
+        assert!(config.follows_user_mcp_catalog("helper"));
+        assert!(config.permits_predecessor_history("helper"));
+        assert!(!config.permits_predecessor_history("other"));
+        files.set_user(
+            r"
+            version = 1
+            [coordinators.helper]
+            enabled = false
+            predecessor_history = true
+            ",
+        );
+        assert!(!files.snapshot().permits_predecessor_history("helper"));
     }
 
     #[test]

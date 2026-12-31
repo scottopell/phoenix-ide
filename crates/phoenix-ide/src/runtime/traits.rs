@@ -4671,13 +4671,18 @@ struct NamedCoordinatorToolExecutor {
     name: String,
     user_mcp_catalog: Option<Arc<crate::tools::mcp::McpClientManager>>,
     extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
+    predecessor_history: Option<Arc<dyn crate::tools::Tool>>,
 }
 
 impl NamedCoordinatorToolExecutor {
     fn owns_extension_tool(&self, name: &str) -> bool {
-        self.extensions
+        self.predecessor_history
             .as_ref()
-            .is_some_and(|extensions| extensions.owns_extension_tool(name))
+            .is_some_and(|tool| tool.name() == name)
+            || self
+                .extensions
+                .as_ref()
+                .is_some_and(|extensions| extensions.owns_extension_tool(name))
     }
 
     async fn require_current(&self) -> Result<(), String> {
@@ -4723,6 +4728,15 @@ impl NamedCoordinatorToolExecutor {
             use named_observations::MemoryTool;
             definitions.extend(MemoryTool::ALL.map(MemoryTool::definition));
         }
+        if let Some(tool) = &self.predecessor_history {
+            definitions.retain(|definition| definition.name != tool.name());
+            definitions.push(phoenix_llm::ToolDefinition {
+                name: tool.name().into(),
+                description: tool.description(),
+                input_schema: tool.input_schema(),
+                defer_loading: false,
+            });
+        }
         if let Some(manager) = &self.user_mcp_catalog {
             definitions.push(tool_search_definition());
             append_live_mcp_definitions(
@@ -4751,6 +4765,21 @@ impl NamedCoordinatorToolExecutor {
         };
         if ctx.conversation_id != self.transcript_id || self.require_current().await.is_err() {
             return unavailable();
+        }
+        if let Some(tool) = self
+            .predecessor_history
+            .as_ref()
+            .filter(|tool| tool.name() == name)
+        {
+            if expected_schema.as_ref() != Some(&tool.input_schema()) {
+                return unavailable();
+            }
+            let result = tool.run(input, ctx).await;
+            return if self.require_current().await.is_ok() {
+                Some(result)
+            } else {
+                unavailable()
+            };
         }
         if name == TOOL_SEARCH_NAME {
             if self.user_mcp_catalog.is_none()
@@ -4933,8 +4962,28 @@ impl ToolRegistryExecutor {
                 name,
                 user_mcp_catalog,
                 extensions,
+                predecessor_history: None,
             })),
         }
+    }
+
+    pub(super) fn with_named_predecessor_history(
+        mut self,
+        service: crate::api::global_read::GlobalReadService,
+    ) -> Self {
+        if let ToolExecutionPolicy::Named(executor) = &mut self.policy {
+            if executor.activation.predecessor_history(&executor.name) {
+                executor.predecessor_history =
+                    Some(crate::coordinator_tools::named_previous_transcripts_tool(
+                        service,
+                        crate::api::global_read::PreviousTranscriptsBinding::new(
+                            executor.product_id.clone(),
+                            executor.transcript_id.clone(),
+                        ),
+                    ));
+            }
+        }
+        self
     }
 
     fn map_registry(self, f: impl FnOnce(RegistryToolExecutor) -> RegistryToolExecutor) -> Self {
@@ -5143,13 +5192,17 @@ impl ToolExecutor for ToolRegistryExecutor {
     fn clearable_tool_names(&self) -> std::collections::HashSet<String> {
         match &self.policy {
             ToolExecutionPolicy::Registry(executor) => executor.clearable_tool_names(),
+            ToolExecutionPolicy::Named(executor) => executor
+                .predecessor_history
+                .iter()
+                .filter(|tool| tool.clearable())
+                .map(|tool| tool.name().to_owned())
+                .collect(),
             #[cfg(all(test, unix))]
             ToolExecutionPolicy::PrivateProject(_) => std::collections::HashSet::new(),
             #[cfg(unix)]
             ToolExecutionPolicy::ManagedProject(_) => std::collections::HashSet::new(),
-            ToolExecutionPolicy::NoTools | ToolExecutionPolicy::Named(_) => {
-                std::collections::HashSet::new()
-            }
+            ToolExecutionPolicy::NoTools => std::collections::HashSet::new(),
         }
     }
 
@@ -5590,6 +5643,132 @@ instructions = "Use only approved extension tools."
             .unwrap_err()
             .contains("catalog mode"));
         assert!(executor.definitions().await.is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn named_previous_transcripts_requires_opt_in_and_a_current_head() {
+        use crate::api::global_read::GlobalReadService;
+        use crate::coordinator_extensions::ExtensionRuntime;
+        use crate::named_coordinators::NamedCoordinators;
+        use phoenix_core::work_scope::ResourceScopeKey;
+
+        async fn continue_head(db: &crate::db::Database, head: &str) -> String {
+            let summary = "Synthetic predecessor";
+            db.add_message(
+                &uuid::Uuid::new_v4().to_string(),
+                head,
+                &crate::db::MessageContent::continuation(summary),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            db.update_conversation_state(
+                head,
+                &ConvState::ContextExhausted {
+                    summary: summary.into(),
+                },
+            )
+            .await
+            .unwrap();
+            let opening = uuid::Uuid::new_v4().to_string();
+            let (crate::db::ContinueOutcome::Created(next), _) = db
+                .continue_conversation_with_intent(
+                    head,
+                    crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+                        phoenix_workflow::ClientTurnKey::try_from(opening.as_str()).unwrap(),
+                        summary.into(),
+                    ),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected a named successor");
+            };
+            db.add_message(
+                &format!("{}:{opening}", next.id),
+                &next.id,
+                &crate::db::MessageContent::continuation(summary),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            next.id
+        }
+        let manager = crate::runtime::scope_liveness_tests::test_manager().await;
+        let db = manager.db();
+        let (product, predecessor) =
+            crate::runtime::named_coordinator_tests::provision(db, "helper").await;
+        let head = continue_head(db, &predecessor).await;
+        let executor = |history_setting: &str| {
+            let named = NamedCoordinators::parse(&format!(
+                "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = 'Test'\n{history_setting}"
+            ))
+            .unwrap();
+            ToolRegistryExecutor::named_coordinator(
+                db.clone(),
+                ExtensionRuntime::with_named_instructions_for_test(named),
+                product.clone(),
+                head.clone(),
+                "helper".into(),
+                None,
+            )
+            .with_named_predecessor_history(GlobalReadService::new(
+                db.clone(),
+                Arc::new(db.fts_retriever()),
+            ))
+        };
+        let default = executor("");
+        let opted_in = executor("predecessor_history = true");
+        assert!(default.definitions().await.is_empty());
+        assert!(default.clearable_tool_names().is_empty());
+        assert_eq!(
+            opted_in.clearable_tool_names(),
+            ["previous_transcripts".to_owned()].into()
+        );
+        let definition = opted_in
+            .definitions()
+            .await
+            .into_iter()
+            .find(|definition| definition.name == "previous_transcripts")
+            .expect("opt-in exposes previous_transcripts");
+        let call =
+            CheckedToolCall::cleared_for_test(definition.name, json!({"request": {"op": "list"}}))
+                .with_input_schema(definition.input_schema);
+        let ctx = ToolContext::new_without_filesystem(
+            tokio_util::sync::CancellationToken::new(),
+            head.clone(),
+            manager.browser_sessions.clone(),
+            manager.bash_handles.clone(),
+            manager.llm_registry.clone(),
+            manager.terminals.clone(),
+            manager.tmux_registry.clone(),
+            ResourceScopeKey::Unattached(head.clone()),
+            crate::work_scope::ResourceAuthority::Restricted,
+        );
+        let result = opted_in.execute(call.clone(), ctx.clone()).await.unwrap();
+        assert!(result.is_success(), "{}", result.output());
+        let result: Value = serde_json::from_str(result.output()).unwrap();
+        assert_eq!(result["outcome"], "listed");
+        let transcripts = result["transcripts"].as_array().unwrap();
+        assert_eq!(transcripts.len(), 1);
+        assert_eq!(
+            transcripts[0]["transcript_ref"],
+            json!(format!("@transcript:{predecessor}"))
+        );
+
+        let denied = default.execute(call.clone(), ctx.clone()).await.unwrap();
+        assert!(!denied.is_success() && denied.output().starts_with("EUNAVAIL:"));
+        let successor = continue_head(db, &head).await;
+        assert!(db
+            .is_current_named_coordinator_transcript(&product, &successor)
+            .await
+            .unwrap());
+        assert!(opted_in.definitions().await.is_empty());
+        let denied = opted_in.execute(call, ctx).await.unwrap();
+        assert!(!denied.is_success() && denied.output().starts_with("EUNAVAIL:"));
     }
 
     struct NamedMarker(&'static str);

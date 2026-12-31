@@ -8694,6 +8694,12 @@ impl RuntimeManager {
                 named.name,
                 user_catalog,
             )
+            .with_named_predecessor_history(
+                crate::api::global_read::GlobalReadService::new(
+                    self.db.clone(),
+                    self.message_retriever.clone(),
+                ),
+            )
         } else if is_sub_agent {
             if is_coordinator_research {
                 ToolRegistryExecutor::builtin_only(
