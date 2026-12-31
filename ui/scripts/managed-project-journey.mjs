@@ -129,7 +129,7 @@ try {
   await recovery.waitFor({ timeout: 120000 });
   const recoveryUrl = await recovery.getAttribute('href');
   assert.ok(recoveryUrl);
-  const recoveryResponse = await context.request.get(recoveryUrl);
+  const recoveryResponse = await context.request.get(recoveryUrl, { headers: { origin: baseURL } });
   assert.equal(recoveryResponse.status(), 200);
   const recoveryPage = await recoveryResponse.json();
   assert.ok(recoveryPage.guidance.includes('unverified server-side candidates'));
@@ -143,7 +143,7 @@ try {
     await page.reload();
     const movedLink = page.getByRole('link', { name: 'Managed edit recovery records and guidance' });
     await movedLink.waitFor({ timeout: 120000 });
-    const movedResponse = await context.request.get(await movedLink.getAttribute('href'));
+    const movedResponse = await context.request.get(await movedLink.getAttribute('href'), { headers: { origin: baseURL } });
     assert.equal(movedResponse.status(), 200);
     const movedPage = await movedResponse.json();
     assert.deepEqual(movedPage.records, recoveryPage.records);

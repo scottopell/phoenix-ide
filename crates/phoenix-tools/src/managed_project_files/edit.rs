@@ -46,6 +46,51 @@ fn reject_extended_acl(file: &File) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn reject_file_extended_attributes(file: &File) -> io::Result<()> {
+    let length = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0, 0) };
+    if length < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length == 0 {
+        return Ok(());
+    }
+    let size = usize::try_from(length).map_err(|_| io::Error::other("invalid xattr list size"))?;
+    if size > 65_536 {
+        return Err(io::Error::other("xattr list exceeds supported size"));
+    }
+    let mut names = vec![0_u8; size];
+    let read =
+        unsafe { libc::flistxattr(file.as_raw_fd(), names.as_mut_ptr().cast(), names.len(), 0) };
+    if read < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if usize::try_from(read).ok() != Some(size) {
+        return Err(io::Error::other("xattr enumeration changed or is invalid"));
+    }
+    validate_darwin_xattr_names(&names)
+}
+
+#[cfg(target_os = "macos")]
+fn validate_darwin_xattr_names(names: &[u8]) -> io::Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    if names.last() != Some(&0) {
+        return Err(io::Error::other("xattr enumeration changed or is invalid"));
+    }
+    // Darwin's OS-managed provenance is bookkeeping, not copied user metadata.
+    if names[..names.len() - 1]
+        .split(|byte| *byte == 0)
+        .any(|name| name != b"com.apple.provenance")
+    {
+        return Err(io::Error::other(
+            "extended attributes are unsupported for private custody",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn reject_extended_acl(file: &File) -> io::Result<()> {
     let length = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
@@ -297,6 +342,7 @@ fn observe_with_pin(
     }
     validate_edit_permissions(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })?;
     reject_extended_acl(&file)?;
+    reject_file_extended_attributes(&file)?;
     let mut bytes = Vec::new();
     file.take((MAX_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -711,7 +757,19 @@ mod tests {
         assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_xattr_names_allow_only_provenance() {
+        assert!(validate_darwin_xattr_names(b"").is_ok());
+        assert!(validate_darwin_xattr_names(b"com.apple.provenance\0").is_ok());
+        assert!(
+            validate_darwin_xattr_names(b"com.apple.provenance\0com.apple.quarantine\0").is_err()
+        );
+        assert!(validate_darwin_xattr_names(b"com.apple.ResourceFork\0").is_err());
+        assert!(validate_darwin_xattr_names(b"com.apple.provenance").is_err());
+        assert!(validate_darwin_xattr_names(b"\0").is_err());
+    }
+
     #[test]
     fn extended_attributes_are_refused_without_staging() {
         let (workspace, root, identity) = fixture();
@@ -720,18 +778,28 @@ mod tests {
         let original_mode = file.metadata().unwrap().mode() & 0o7777;
         let name = CString::new("user.phoenix-test").unwrap();
         let value = b"metadata";
-        assert_eq!(
-            unsafe {
-                libc::fsetxattr(
-                    file.as_raw_fd(),
-                    name.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                )
-            },
-            0
-        );
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let result = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(result, 0);
         let metadata = workspace.path().metadata().unwrap();
         let workspace_identity = format!("{}:{}", metadata.dev(), metadata.ino());
         let outcome = exchange_retaining_displaced(
@@ -747,7 +815,38 @@ mod tests {
         assert!(matches!(outcome, EditOutcome::Refused(error)
             if error.to_string() == "extended attributes are unsupported for private custody"));
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
-        assert_eq!(target.metadata().unwrap().mode() & 0o7777, original_mode);
+        let after = target.metadata().unwrap();
+        assert_eq!(after.mode() & 0o7777, original_mode);
+        assert_eq!(
+            (after.dev(), after.ino()),
+            (
+                file.metadata().unwrap().dev(),
+                file.metadata().unwrap().ino()
+            )
+        );
+        let mut retained = [0_u8; 32];
+        #[cfg(target_os = "linux")]
+        let length = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                retained.as_mut_ptr().cast(),
+                retained.len(),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let length = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                retained.as_mut_ptr().cast(),
+                retained.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(usize::try_from(length).unwrap(), value.len());
+        assert_eq!(&retained[..value.len()], value);
         assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
     }
 
