@@ -12931,6 +12931,14 @@ where
                 turn_context,
             )
         };
+        if !is_coordinator
+            && self
+                .storage
+                .uses_supplied_project_checkouts(&self.context.conversation_id)
+                .await?
+        {
+            system_prompt.push_str("\n\nThis Project uses the user's existing checkouts. They are shared with other work, contain existing changes, and are not isolated. Your edits affect those original files directly. Do not assume Phoenix owns or can reset, remove, or clean them; preserve unrelated changes.");
+        }
         if is_coordinator {
             if let Some(block) = tool_executor.coordinator_extension_prompt() {
                 system_prompt.push_str("\n\n");

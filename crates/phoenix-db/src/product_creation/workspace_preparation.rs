@@ -1,5 +1,6 @@
 #[cfg(unix)]
 mod parent_first;
+mod supplied;
 
 #[cfg(target_os = "macos")]
 mod mac_home;
@@ -531,7 +532,7 @@ fn verify_workspace_paths(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_workspace_paths_named(
+fn verify_workspace_paths_named<const N: usize>(
     destination: &std::path::Path,
     parent_identity: &str,
     source_identity: &str,
@@ -539,10 +540,10 @@ fn verify_workspace_paths_named(
     parent_kind: ParentKind,
     external: Option<&ExternalCompositionParent>,
     directory_identity: &str,
-    targets: &[std::path::PathBuf; 2],
-    identities: &[String; 2],
-    links: &[String; 2],
-    names: [&str; 2],
+    targets: &[std::path::PathBuf; N],
+    identities: &[String; N],
+    links: &[String; N],
+    names: [&str; N],
 ) -> DbResult<()> {
     use std::os::unix::fs::MetadataExt;
     let parent = destination
@@ -563,7 +564,7 @@ fn verify_workspace_paths_named(
     {
         return Err(DbError::Serialization("workspace directory changed".into()));
     }
-    for n in 0..2 {
+    for n in 0..N {
         let path = destination.join(names[n]);
         let metadata =
             std::fs::symlink_metadata(&path).map_err(|e| DbError::Serialization(e.to_string()))?;
@@ -641,17 +642,17 @@ fn fd_identity(fd: &std::os::fd::OwnedFd) -> DbResult<String> {
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn compose_workspace_links(
+fn compose_workspace_links<const N: usize>(
     destination: &std::path::Path,
-    targets: &[std::path::PathBuf; 2],
-    identities: &[String; 2],
+    targets: &[std::path::PathBuf; N],
+    identities: &[String; N],
     parent_identity: &str,
     source: &str,
     source_identity: &str,
     parent_kind: ParentKind,
     external: Option<&ExternalCompositionParent>,
-    names: [&str; 2],
-) -> DbResult<(String, [String; 2])> {
+    names: [&str; N],
+) -> DbResult<(String, [String; N])> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -705,7 +706,7 @@ fn compose_workspace_links(
         return Err(DbError::Serialization("workspace directory changed".into()));
     }
     let mut links = Vec::new();
-    for n in 0..2 {
+    for n in 0..N {
         if crate::project_root_observation::directory_identity(&targets[n])
             .map_err(DbError::Serialization)?
             != identities[n]
@@ -750,7 +751,7 @@ fn compose_workspace_links(
     {
         return Err(DbError::Serialization("workspace directory changed".into()));
     }
-    for n in 0..2 {
+    for n in 0..N {
         let link = destination.join(names[n]);
         let m =
             std::fs::symlink_metadata(&link).map_err(|e| DbError::Serialization(e.to_string()))?;
@@ -1231,6 +1232,12 @@ impl Database {
             let direct: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id=?1 AND git_policy='direct')")
                 .bind(request_id).fetch_one(&self.pool).await?;
             if direct {
+                let supplied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_supplied_preparations WHERE request_id=?1)").bind(request_id).fetch_one(&self.pool).await?;
+                if supplied {
+                    return self
+                        .verify_supplied_for_lifecycle(request_id, claim, mode)
+                        .await;
+                }
                 return self
                     .verify_unowned_for_lifecycle(request_id, claim, mode)
                     .await;

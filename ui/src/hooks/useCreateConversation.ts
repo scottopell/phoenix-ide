@@ -109,6 +109,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
       if (marker && marker.requestId !== selectedRecoveryId.current) {
         setRecoverySelectionRequired(true);
         setManagedProject(null);
+        setSelectedWorkspace('managed_worktree');
       }
     };
     window.addEventListener('storage', onStorage);
@@ -117,12 +118,17 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const selectManagedProject = (project: ManagedProject | null) => {
     const marker = readManagedRecoveryDraft();
     selectedRecoveryId.current = project && marker?.requestId ? marker.requestId : null;
+    if (!project || !managedProject || project.id !== managedProject.id
+      || project.checkout_one !== managedProject.checkout_one
+      || project.checkout_two !== managedProject.checkout_two
+      || project.shared_folder !== managedProject.shared_folder) {
+      setSelectedWorkspace('managed_worktree');
+    }
     setManagedProject(project);
     setManagedSelectionStale(false);
     setRecoverySelectionRequired(marker !== null && (!project || !marker.requestId));
     if (project) {
       setCwd(project.checkout_one);
-      setSelectedWorkspace('managed_worktree');
     }
   };
   const [dirStatus, setDirStatus] = useState<DirStatus>(() =>
@@ -131,7 +137,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
   const [isGitDir, setIsGitDir] = useState<boolean | null>(null);
   const [selectedWorkspace, setSelectedWorkspace] = useState<ProductCreationWorkspace>('managed_worktree');
   // Sharing a checkout only means something for a directory known to be one.
-  const workspace: ProductCreationWorkspace = isGitDir === true ? selectedWorkspace : 'managed_worktree';
+  const workspace: ProductCreationWorkspace = managedProject || isGitDir === true ? selectedWorkspace : 'managed_worktree';
   const [models, setModels] = useState<ModelsResponse | null>(null);
   const [selectedModel, setSelectedModel] = useState<string | null>(() => localStorage.getItem(LAST_MODEL_KEY));
   const [selectedEffort, setSelectedEffort] = useState<ModelEffort | null>(null);
@@ -592,8 +598,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
         return;
       }
       const accessPlanOverride = createAccessPlanOverride(findModel(models, selectedModel), selectedAccessPlan);
-      if (managedProject && (managedProject.checkout_one !== cwd || workspace !== 'managed_worktree')) {
-        setError('Reselect the Project to restore its checkout and managed workspace, or deselect it.');
+      if (managedProject && managedProject.checkout_one !== cwd) {
+        setError('Reselect the Project to restore its checkout, or deselect it.');
         setCreating(false);
         return;
       }
@@ -706,7 +712,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setRecoverySelectionRequired(destination === 'managed');
         setRecoverySelectionVersion((version) => version + 1);
         setCwd(creation.cwd);
-        setSelectedWorkspace(creation.workspace ?? 'managed_worktree');
+        setSelectedWorkspace('managed_worktree');
         setDraft(creation.objective);
         setImages(creation.images ?? []);
         setFiles([]);
@@ -736,6 +742,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
     setCwd,
     selectedLlmLanguage,
     selectManagedProject,
+    hasManagedProject: managedProject !== null,
+    projectCheckoutPaths: managedProject ? [managedProject.checkout_one, ...(managedProject.checkout_two ? [managedProject.checkout_two] : [])] : [],
     invalidateManagedProject: () => setManagedSelectionStale(true),
     recoverySelectionRequired,
     recoverySelectionVersion,

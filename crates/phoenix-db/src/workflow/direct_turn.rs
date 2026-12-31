@@ -58,7 +58,23 @@ pub struct PrivateProjectFollowup {
     request_id: String,
     conversation_id: String,
     workspace: String,
+    policy: ProjectFollowupPolicy,
     message_id: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ProjectFollowupPolicy {
+    Managed,
+    Supplied,
+}
+
+impl ProjectFollowupPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Managed => "managed",
+            Self::Supplied => "direct",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,9 +446,9 @@ async fn require_private_project_followup_tx(
          JOIN steering_acceptance_receipts r ON r.conversation_id = c.id
           AND r.message_id = j.request_id AND r.request_fingerprint = 'product-create:' || j.request_id
          WHERE c.id = ?1 AND j.request_id = ?2 AND b.destination = ?3 AND s.cwd = ?3
-          AND j.status = 'published' AND p.git_policy = 'managed'
+          AND j.status = 'published' AND p.git_policy = ?4
           AND j.published_conversation_id = c.id AND c.archived = 0)"
-    ).bind(conversation_id).bind(&authority.request_id).bind(&authority.workspace)
+    ).bind(conversation_id).bind(&authority.request_id).bind(&authority.workspace).bind(authority.policy.as_str())
         .fetch_one(connection).await?;
     if authority.conversation_id != conversation_id || valid == 0 {
         return Err(DbError::Serialization(
@@ -450,13 +466,26 @@ impl crate::Database {
         request_id: &str,
         message_id: &str,
     ) -> DbResult<PrivateProjectFollowup> {
-        let workspace = self
-            .verify_published_managed_project_workspace(request_id)
-            .await?;
+        let policy: String = sqlx::query_scalar("SELECT p.git_policy FROM product_creation_projects p JOIN managed_project_members m ON m.request_id=p.request_id WHERE p.request_id=?1")
+            .bind(request_id).fetch_one(&self.pool).await?;
+        let (policy, workspace) = match policy.as_str() {
+            "managed" => (
+                ProjectFollowupPolicy::Managed,
+                self.verify_published_managed_project_workspace(request_id)
+                    .await?,
+            ),
+            "direct" => (
+                ProjectFollowupPolicy::Supplied,
+                self.verify_published_direct_project_workspace(request_id)
+                    .await?,
+            ),
+            _ => return Err(DbError::Serialization("unsupported Project policy".into())),
+        };
         let authority = PrivateProjectFollowup {
             request_id: request_id.to_owned(),
             conversation_id: conversation_id.to_owned(),
             workspace,
+            policy,
             message_id: message_id.to_owned(),
         };
         let mut connection = self.pool.acquire().await?;
@@ -2276,10 +2305,11 @@ impl WorkflowRepository {
              JOIN private_project_followup_turns private ON private.turn_id = dt.turn_id
              JOIN product_creation_jobs j ON j.request_id = ?2 AND j.published_conversation_id = dt.conversation_id AND j.status = 'published'
              JOIN managed_project_members member ON member.request_id = j.request_id
-             JOIN product_creation_project_root_starts root ON root.request_id = j.request_id AND root.ordinal = ?18
-             JOIN product_creation_project_roots captured ON captured.request_id = root.request_id AND captured.ordinal = root.ordinal AND captured.kind = 'git_checkout'
-             JOIN product_creation_resource_reservations reservation ON reservation.id = root.reservation_id AND reservation.request_id = j.request_id AND reservation.status = 'present'
-             JOIN product_creation_project_physical_evidence physical ON physical.reservation_id = reservation.id
+             JOIN product_creation_projects project ON project.request_id = j.request_id
+             JOIN product_creation_project_roots captured ON captured.request_id = j.request_id AND captured.ordinal = ?18 AND captured.kind = 'git_checkout'
+             LEFT JOIN product_creation_project_root_starts root ON root.request_id = captured.request_id AND root.ordinal = captured.ordinal
+             LEFT JOIN product_creation_resource_reservations reservation ON reservation.id = root.reservation_id AND reservation.request_id = j.request_id AND reservation.status = 'present'
+             LEFT JOIN product_creation_project_physical_evidence physical ON physical.reservation_id = reservation.id
              JOIN workflow_receipts receipt ON receipt.workflow_id = dt.workflow_id AND receipt.effect_id = ?8
              JOIN workflow_deliveries delivery ON delivery.workflow_id = receipt.workflow_id AND delivery.effect_id = receipt.effect_id
              JOIN workflow_transitions transition ON transition.workflow_id = delivery.workflow_id AND transition.transition_id = delivery.accepted_by_transition_id
@@ -2287,7 +2317,9 @@ impl WorkflowRepository {
                AND dt.generation = ?7 AND dt.owns_conversation = 1 AND dt.terminal_kind IS NULL AND dt.canonical_message_id IS NOT NULL
                AND dt.canonical_message_id = (SELECT message_id FROM messages WHERE conversation_id = ?3 AND message_type IN ('user', 'skill') ORDER BY sequence_id DESC LIMIT 1)
                AND NOT EXISTS (SELECT 1 FROM steering_messages WHERE conversation_id = ?3)
-               AND reservation.resource_identity = ?12 AND physical.checkout_identity = ?13
+               AND ((project.git_policy='managed' AND reservation.resource_identity = ?12 AND physical.checkout_identity = ?13)
+                 OR (project.git_policy='direct' AND captured.resolved_path = ?12 AND captured.checkout_identity = ?13
+                     AND EXISTS (SELECT 1 FROM project_supplied_preparations supplied JOIN valid_project_workspace_bindings binding ON binding.request_id=supplied.request_id WHERE supplied.request_id=j.request_id)))
                AND NOT EXISTS (SELECT 1 FROM managed_direct_turn_edits edit WHERE (edit.checkout_identity = ?13 AND edit.outcome IN ('admitted','uncertain')) OR (edit.conversation_id = ?3 AND edit.turn_id = ?4 AND edit.tool_use_id = ?11))
                AND receipt.attempt_id = ?9 AND receipt.generation = ?7 AND receipt.declared_workflow_version = ?6 AND receipt.process_incarnation = ?10
                AND delivery.status = 'Accepted' AND delivery.runtime_acceptance_status = 'Accepted' AND transition.transition_id = ?15",
@@ -2325,10 +2357,11 @@ impl WorkflowRepository {
              JOIN private_project_followup_turns private ON private.turn_id = dt.turn_id
              JOIN product_creation_jobs j ON j.request_id = ?2 AND j.published_conversation_id = dt.conversation_id AND j.status = 'published'
              JOIN managed_project_members member ON member.request_id = j.request_id
-             JOIN product_creation_project_root_starts root ON root.request_id = j.request_id AND root.ordinal = ?22
-             JOIN product_creation_project_roots captured ON captured.request_id = root.request_id AND captured.ordinal = root.ordinal AND captured.kind = 'git_checkout'
-             JOIN product_creation_resource_reservations reservation ON reservation.id = root.reservation_id AND reservation.request_id = j.request_id AND reservation.status = 'present'
-             JOIN product_creation_project_physical_evidence physical ON physical.reservation_id = reservation.id
+             JOIN product_creation_projects project ON project.request_id = j.request_id
+             JOIN product_creation_project_roots captured ON captured.request_id = j.request_id AND captured.ordinal = ?22 AND captured.kind = 'git_checkout'
+             LEFT JOIN product_creation_project_root_starts root ON root.request_id = captured.request_id AND root.ordinal = captured.ordinal
+             LEFT JOIN product_creation_resource_reservations reservation ON reservation.id = root.reservation_id AND reservation.request_id = j.request_id AND reservation.status = 'present'
+             LEFT JOIN product_creation_project_physical_evidence physical ON physical.reservation_id = reservation.id
              JOIN workflow_receipts receipt ON receipt.workflow_id = dt.workflow_id AND receipt.effect_id = ?8
              JOIN workflow_deliveries delivery ON delivery.workflow_id = receipt.workflow_id AND delivery.effect_id = receipt.effect_id
              JOIN workflow_transitions transition ON transition.workflow_id = delivery.workflow_id AND transition.transition_id = delivery.accepted_by_transition_id
@@ -2336,9 +2369,12 @@ impl WorkflowRepository {
                AND dt.generation = ?7 AND dt.owns_conversation = 1 AND dt.terminal_kind IS NULL AND dt.canonical_message_id IS NOT NULL
                AND dt.canonical_message_id = (SELECT message_id FROM messages WHERE conversation_id = ?3 AND message_type IN ('user', 'skill') ORDER BY sequence_id DESC LIMIT 1)
                AND NOT EXISTS (SELECT 1 FROM steering_messages WHERE conversation_id = ?3)
-               AND reservation.resource_identity = ?12 AND physical.checkout_identity = ?13
+               AND ((project.git_policy='managed' AND reservation.resource_identity = ?12 AND physical.checkout_identity = ?13)
+                 OR (project.git_policy='direct' AND captured.resolved_path = ?12 AND captured.checkout_identity = ?13
+                     AND EXISTS (SELECT 1 FROM project_supplied_preparations supplied JOIN valid_project_workspace_bindings binding ON binding.request_id=supplied.request_id WHERE supplied.request_id=j.request_id)))
                AND NOT EXISTS (SELECT 1 FROM managed_direct_turn_file_effects effect WHERE (effect.checkout_identity = ?13 AND effect.outcome IN ('admitted','uncertain')) OR (effect.conversation_id = ?3 AND effect.turn_id = ?4 AND effect.tool_use_id = ?11))
-               AND EXISTS (SELECT 1 FROM project_parent_first_preparations prep WHERE prep.request_id = j.request_id AND prep.destination = ?18 AND prep.directory_identity = ?19)
+               AND ((project.git_policy='managed' AND EXISTS (SELECT 1 FROM project_parent_first_preparations prep WHERE prep.request_id = j.request_id AND prep.destination = ?18 AND prep.directory_identity = ?19))
+                 OR (project.git_policy='direct' AND EXISTS (SELECT 1 FROM project_supplied_preparations prep WHERE prep.request_id=j.request_id AND ((prep.directory_identity IS NOT NULL AND prep.destination=?18 AND prep.directory_identity=?19) OR (prep.custody_identity IS NOT NULL AND prep.custody_destination=?18 AND prep.custody_identity=?19)))))
                AND receipt.attempt_id = ?9 AND receipt.generation = ?7 AND receipt.declared_workflow_version = ?6 AND receipt.process_incarnation = ?10
                AND delivery.status = 'Accepted' AND delivery.runtime_acceptance_status = 'Accepted' AND transition.transition_id = ?15",
         )

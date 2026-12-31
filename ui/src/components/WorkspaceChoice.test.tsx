@@ -37,6 +37,20 @@ describe('WorkspaceChoice', () => {
   });
 });
 
+describe('Project workspace choice', () => {
+  it('defaults to managed and makes sharing and existing changes explicit for every Git member', () => {
+    const setWorkspace = vi.fn();
+    render(<WorkspaceChoice workspace="managed_worktree" setWorkspace={setWorkspace} project paths={['/repo/one', '/repo/two']} />);
+    expect(screen.getByRole('radio', { name: /create managed worktrees/i })).toBeChecked();
+    expect(screen.getByText('/repo/one')).toBeInTheDocument();
+    expect(screen.getByText('/repo/two')).toBeInTheDocument();
+    expect(screen.getByText(/all Git members use the existing checkouts/i)).toHaveTextContent(/existing|changes/i);
+    expect(screen.getByText(/all Git members use the existing checkouts/i)).toHaveTextContent(/shared, not isolated/i);
+    fireEvent.click(screen.getByRole('radio', { name: /use these checkouts/i }));
+    expect(setWorkspace).toHaveBeenCalledWith('use_this_checkout');
+  });
+});
+
 describe('ConversationSettings workspace choice', () => {
   const props = {
     languages: [], selectedLanguage: 'phoenix-native', setSelectedLanguage: vi.fn(), languageError: null, languageDisabled: false,

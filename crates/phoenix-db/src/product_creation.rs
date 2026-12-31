@@ -1963,7 +1963,7 @@ impl Database {
                 ).bind(request_id).fetch_optional(&mut *tx).await?;
                 let captured: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal").bind(request_id).fetch_all(&mut *tx).await?;
                 let intent = resolve(ProductCreationResolution::Existing(&job))?;
-                return Ok(Some(if captured == expected_roots && owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == "managed")
+                return Ok(Some(if captured == expected_roots && owner.as_ref().is_some_and(|(owner, policy)| owner == project_id && policy == match intent.workspace { ProductCreationWorkspace::ManagedWorktree => "managed", ProductCreationWorkspace::UseThisCheckout => "direct" })
                     && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
                     && job.intent.matches_retry(&intent)
                 { ProductCreationAcceptOutcome::Replayed(job) } else { ProductCreationAcceptOutcome::Conflict }));
@@ -1977,8 +1977,8 @@ impl Database {
                 default_llm_language: language.as_deref().map(LlmLanguage::parse_or_default).unwrap_or_default(),
             })?;
             normalize_product_creation_intent(&intent)?;
-            if intent.workspace != ProductCreationWorkspace::ManagedWorktree || !matches!(intent.origin, ProductCreationOrigin::UserApi) {
-                return Err(DbError::ProductCreationIntentInvalid("managed checkout required".into()));
+            if !matches!(intent.origin, ProductCreationOrigin::UserApi) {
+                return Err(DbError::ProductCreationIntentInvalid("user Project creation required".into()));
             }
             let roots = capture.ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?.roots();
             let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM named_projects WHERE id = ?1 AND archived = 0)")
@@ -1999,8 +1999,9 @@ impl Database {
             if Self::insert_product_creation_job_on(&mut tx, request_id, &product_id, &intent, unix_micros_now()).await? != 1 {
                 return Err(DbError::Serialization("Project request identity conflict".into()));
             }
-            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES (?1, ?2, 'managed', ?3)")
+            sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy, expected_root_count) VALUES (?1, ?2, ?3, ?4)")
                 .bind(request_id).bind(project_id)
+                .bind(match intent.workspace { ProductCreationWorkspace::ManagedWorktree => "managed", ProductCreationWorkspace::UseThisCheckout => "direct" })
                 .bind(i64::try_from(roots.len()).map_err(|_| DbError::Serialization("too many roots".into()))?)
                 .execute(&mut *tx).await?;
             sqlx::query("INSERT INTO managed_project_members (request_id) VALUES (?1)").bind(request_id).execute(&mut *tx).await?;
@@ -3460,6 +3461,15 @@ impl Database {
                      AND product_creation_jobs.pin_exact_checkout_oid IS NULL AND product_creation_jobs.pin_logical_base IS NULL AND product_creation_jobs.pin_freshness IS NULL
                      AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id OR (r.resource_identity=u.destination AND r.status <> 'released'))
                      AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts s WHERE s.request_id=u.request_id)
+                     AND NOT EXISTS (SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=u.request_id OR w.destination=u.destination)))
+                 OR (?6 = 1 AND provisioning_stage = 'validate_intent' AND EXISTS (
+                   SELECT 1 FROM project_supplied_preparations u JOIN product_creation_projects p ON p.request_id=u.request_id AND p.git_policy='direct'
+                   WHERE u.request_id=product_creation_jobs.request_id AND u.destination=?7
+                     AND ((p.expected_root_count=1 AND u.parent_identity IS NULL AND u.directory_identity IS NULL AND u.custody_identity IS NOT NULL) OR (p.expected_root_count=3 AND u.parent_identity IS NOT NULL AND u.directory_identity IS NOT NULL AND (SELECT count(*) FROM project_supplied_links l WHERE l.request_id=u.request_id)=3))
+                     AND product_creation_jobs.staging_path IS NULL AND product_creation_jobs.staging_repo_root IS NULL AND product_creation_jobs.staging_exact_oid IS NULL
+                     AND product_creation_jobs.pin_exact_checkout_oid IS NULL AND product_creation_jobs.pin_logical_base IS NULL AND product_creation_jobs.pin_freshness IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM product_creation_resource_reservations r WHERE r.request_id=u.request_id OR (r.resource_identity=u.destination AND r.status <> 'released'))
+                     AND NOT EXISTS (SELECT 1 FROM product_creation_project_root_starts r WHERE r.request_id=u.request_id)
                      AND NOT EXISTS (SELECT 1 FROM project_workspace_preparations w WHERE w.request_id=u.request_id OR w.destination=u.destination))))
                AND stage_updated_at_unix_micros <= ?5",
         )

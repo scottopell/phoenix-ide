@@ -55,10 +55,19 @@ pub(crate) async fn stage_direct_project_member(
     if job.intent.workspace != ProductCreationWorkspace::UseThisCheckout {
         return Err("Project workspace is not a direct checkout".into());
     }
-    let destination = db
-        .prepare_or_read_direct_project_workspace(claimed)
-        .await
-        .map_err(|error| error.to_string())?;
+    let saved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM managed_project_members WHERE request_id=?1)",
+    )
+    .bind(&job.request_id)
+    .fetch_one(db.pool())
+    .await
+    .map_err(|error| error.to_string())?;
+    let destination = if saved {
+        db.prepare_or_read_supplied_project_workspace(claimed).await
+    } else {
+        db.prepare_or_read_direct_project_workspace(claimed).await
+    }
+    .map_err(|error| error.to_string())?;
     let now = phoenix_time::utc_now();
     let conversation = crate::db::Conversation {
         id: uuid::Uuid::new_v4().to_string(),
@@ -240,8 +249,15 @@ async fn process_claimed_product_creation(
             .db()
             .is_private_worker_project(&claimed.job.request_id)
     {
-        let hooks = project_stage_hooks(&claimed.job.request_id);
-        let result = Box::pin(stage_parent_first_project(manager, claimed, hooks)).await;
+        let result = if project_kind == ProjectJobKind::Managed
+            && claimed.job.intent.workspace
+                == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout
+        {
+            stage_direct_project_member(manager.db(), claimed).await
+        } else {
+            let hooks = project_stage_hooks(&claimed.job.request_id);
+            Box::pin(stage_parent_first_project(manager, claimed, hooks)).await
+        };
         if let Err(error) = &result {
             eprintln!("private worker qualification failed: {error}");
         }
