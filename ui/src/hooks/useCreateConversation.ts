@@ -410,7 +410,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
           const active = activeRequestRef.current;
           if (active?.kind === 'managed-accepted') {
             setError('The accepted Project request is not observable yet. Continuing to check the same request.');
-            timeout = window.setTimeout(() => { void checkCreation(); }, CREATION_OBSERVATION_INTERVAL_MS);
+            timeout = window.setTimeout(() => { void check(); }, CREATION_OBSERVATION_INTERVAL_MS);
             return;
           }
           if (active?.kind === 'accepted') {
