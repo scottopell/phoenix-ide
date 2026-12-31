@@ -6,11 +6,11 @@
   gap: 0.2rem;
 }
 
-.file-browser-git-summary {
+.file-browser-open-diff {
   display: flex;
   align-items: center;
-  gap: 0.35rem;
-  min-width: 0;
+  align-self: flex-start;
+  min-height: 44px;
   padding: 0;
   border: 0;
   color: var(--text-secondary);
@@ -21,13 +21,7 @@
   cursor: pointer;
 }
 
-.file-browser-git-summary span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.file-browser-git-summary:hover,
-.file-browser-git-summary:focus-visible {
+.file-browser-open-diff:hover,
+.file-browser-open-diff:focus-visible {
   color: var(--accent-blue);
 }

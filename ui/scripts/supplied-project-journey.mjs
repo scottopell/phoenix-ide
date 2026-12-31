@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 
@@ -34,17 +34,42 @@ try {
   for (const root of roots) await page.getByText(root, { exact: true }).first().waitFor();
   await page.locator('textarea.new-conv-textarea:visible').fill('Analyze the managed Project journey.');
   const memberPath = `/api/managed-projects/${project.id}/members`;
-  const accepted = page.waitForResponse(r => new URL(r.url()).pathname === memberPath && r.request().method() === 'POST');
-  await page.locator('button.new-conv-send:visible').click();
-  const launch = await accepted;
-  assert.equal(launch.status(), 202, await launch.text());
-  const payload = launch.request().postDataJSON();
-  assert.equal(payload.creation.workspace, 'use_this_checkout');
-  const body = await launch.json();
+  const memberResponse = () => page.waitForResponse(r => new URL(r.url()).pathname === memberPath && r.request().method() === 'POST');
+  renameSync(first, `${first}.unavailable`);
+  let payload;
+  try {
+    const rejected = memberResponse();
+    await page.locator('button.new-conv-send:visible').click();
+    const response = await rejected;
+    assert.equal(response.status(), 400, await response.text());
+    payload = response.request().postDataJSON();
+    assert.equal(payload.creation.workspace, 'use_this_checkout');
+    assert.deepEqual(payload.expected_roots.map(root => root[1]), second ? [first, second, shared] : [first]);
+    const recovery = page.getByRole('status', { name: 'Project restoration recovery' });
+    await recovery.getByText('Use these checkouts (shared, not isolated)', { exact: false }).waitFor();
+    for (const root of second ? [first, second, shared] : [first]) await recovery.getByText(root, { exact: false }).waitFor();
+    await page.reload();
+    await recovery.getByText('Use these checkouts (shared, not isolated)', { exact: false }).waitFor();
+    for (const root of second ? [first, second, shared] : [first]) await recovery.getByText(root, { exact: false }).waitFor();
+    await page.getByRole('button', { name: 'Retry original request' }).waitFor();
+  } finally { renameSync(`${first}.unavailable`, first); }
+  let resolveLost;
+  const lost = new Promise(resolve => { resolveLost = resolve; });
+  await page.route(`**${memberPath}`, async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 202, await response.text());
+    assert.deepEqual(route.request().postDataJSON(), payload);
+    const body = await response.json();
+    await route.abort('failed');
+    resolveLost(body);
+  });
+  await page.getByRole('button', { name: 'Retry original request' }).click();
+  const body = await lost;
+  await page.unroute(`**${memberPath}`);
+  assert.equal(body.request_id, payload.creation.request_id);
+  await page.reload();
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor();
-  const replay = await context.request.post(memberPath, { data: payload, headers: { origin: baseURL } });
-  assert.equal(replay.status(), 202, await replay.text());
-  assert.deepEqual(await replay.json(), body);
+  assert.equal(await page.locator('#messages').getByText('Analyze the managed Project journey.', { exact: true }).count(), 1);
   roots.forEach((root, i) => assert.deepEqual({ status: git(root, 'status', '--porcelain', '--untracked-files=all'), head: git(root, 'rev-parse', 'HEAD'), worktrees: git(root, 'worktree', 'list', '--porcelain'), original: readFileSync(`${root}/original`, 'utf8'), untracked: readFileSync(`${root}/existing-untracked`, 'utf8') }, before[i]));
   if (second) { writeFileSync(`${shared}/live`, 'live shared content'); }
   console.log(JSON.stringify({ phase: 'supplied-first-response', requestId: body.request_id, productId: body.product_conversation_id, shape: roots.length }));

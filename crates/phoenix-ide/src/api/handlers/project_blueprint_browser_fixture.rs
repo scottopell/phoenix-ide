@@ -13215,6 +13215,12 @@ async fn supplied_project_browser_journey(two: bool) {
     println!("{marker}");
     let request = marker["requestId"].as_str().unwrap();
     let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+    let (members, policy, managed_reservations): (i64, String, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM managed_project_members WHERE request_id=?1), (SELECT git_policy FROM product_creation_projects WHERE request_id=?1), (SELECT count(*) FROM product_creation_resource_reservations WHERE request_id=?1)")
+        .bind(request).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        (members, policy.as_str(), managed_reservations),
+        (1, "direct", 0)
+    );
     let runtime_id = job.published_conversation_id.unwrap();
     let destination = db
         .verify_published_direct_project_workspace(request)

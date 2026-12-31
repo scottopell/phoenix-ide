@@ -2,11 +2,11 @@
 
 ## Requirements Summary
 
-The File Explorer Panel provides persistent browsing and live Git grounding on desktop, while the mobile file overlay reuses the same tree. Users see the conversation's working directory with expandable folders, clickable files, compact Git decorations, and aggregate dirty counts on ancestor folders. A Git grounding summary shows the live checkout and changed-path count and opens the existing Workspace Diff surface. Mobile presents that summary in the file-browser header. File selection continues to open the prose reader inline on desktop and as an overlay on mobile.
+The desktop File Explorer Panel and mobile file browser show the conversation's working directory with expandable folders and clickable files. File selection opens the prose reader inline on desktop and as an overlay on mobile. Both surfaces offer a standalone Workspace Diff action when supported, without requesting or displaying Git status.
 
 ## Technical Summary
 
-`FileExplorerPanel` and `FileBrowserOverlay` share `FileTree`. A conversation-scoped endpoint captures bounded porcelain-v2 status without network access or index mutation, while the checkout model is shared with Workspace Diff. The shipped surfaces still receive some legacy Project/mode context, but the normative file root and live-checkout identity are conversation/WorkScope-scoped; hidden `GitRepository` is not a file-browser grouping. `FileTree` owns the existing visible-page refresh cadence and refreshes the Git snapshot through the same tick. Typed path states preserve index and worktree semantics; the UI derives one compact file badge and ancestor counts. Viewer-slot commands open Workspace Diff from desktop and mobile grounding summaries.
+`FileExplorerPanel` and `FileBrowserOverlay` share `FileTree`, which owns visible-page file refresh. Both use the existing viewer-slot command to open Workspace Diff. The file root remains conversation/WorkScope-scoped; hidden `GitRepository` is not a file-browser grouping.
 
 ## Status Summary
 
@@ -23,7 +23,7 @@ The File Explorer Panel provides persistent browsing and live Git grounding on d
 | **REQ-FE-009:** Visual Feedback | ✅ Complete | Active file highlight + loading spinners |
 | **REQ-FE-010:** Mobile File Browser Overlay | ✅ Complete | FileBrowserOverlay hosts FileTree |
 | **REQ-FE-011:** Context Menu, Drag-and-Drop, Keyboard Nav | ✅ Complete | FileTreeContextMenu + custom drag type + focus scope |
-| **REQ-FE-012:** Live Git Status Grounding | ✅ Complete | Typed status snapshot, tree badges, ancestor counts, desktop/mobile summaries |
+| **REQ-FE-013:** File Browsing Independent of Git Status | ✅ Implemented | File lists refresh without a Git status request; Workspace Diff remains capability-gated on desktop and mobile |
 | **REQ-PROJ-038:** Show the Live Worktree Checkout in Diff Review | ✅ Complete | Rehomed immutable ID; diff review reads the live checkout instead of legacy persisted branch assumptions |
 
 **Progress:** 13 of 13 complete

@@ -13,11 +13,11 @@ export const GROUNDING_PANEL_CONVERSATION_ID = 'qa-grounding-conversation';
 export const GROUNDING_PANEL_SCOPE_KEY = `worktree:${GROUNDING_PANEL_ROOT}`;
 
 function file(name: string, path: string): FileItem {
-  return { name, path, is_directory: false, viewer: { kind: 'text', category: name.endsWith('.md') ? 'markdown' : 'code' }, is_gitignored: false, modified_time: 1700000000 };
+  return { name, path, is_directory: false, viewer: { kind: 'text', category: name.endsWith('.md') ? 'markdown' : 'code' }, modified_time: 1700000000 };
 }
 
 function dir(name: string, path: string): FileItem {
-  return { name, path, is_directory: true, viewer: { kind: 'opaque' }, is_gitignored: false, modified_time: 1700000000 };
+  return { name, path, is_directory: true, viewer: { kind: 'opaque' }, modified_time: 1700000000 };
 }
 
 const files = new Map<string, FileItem[]>([
