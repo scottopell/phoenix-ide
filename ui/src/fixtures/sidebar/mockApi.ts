@@ -26,6 +26,13 @@ const fixtureVersion = {
 } as const;
 
 export function installSidebarFixtureApi(data: SidebarFixtureData, scenarioId: keyof NonNullable<SidebarFixtureData['productConversations']>) {
+  const originalFetch = window.fetch;
+  window.fetch = (input, init) => {
+    if (input === '/api/managed-projects/member-groups') {
+      return Promise.resolve(new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    }
+    return originalFetch(input, init);
+  };
   const original = {
     codexLoginPreflight: api.codexLoginPreflight,
     codexQuota: api.codexQuota,
@@ -104,6 +111,7 @@ export function installSidebarFixtureApi(data: SidebarFixtureData, scenarioId: k
 
   return () => {
     api.codexLoginPreflight = original.codexLoginPreflight;
+    window.fetch = originalFetch;
     api.codexQuota = original.codexQuota;
     api.deploymentInfo = original.deploymentInfo;
     api.getNotificationSettings = original.getNotificationSettings;
