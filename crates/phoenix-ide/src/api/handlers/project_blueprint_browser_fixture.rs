@@ -11210,7 +11210,8 @@ async fn managed_project_real_browser_first_response() {
 #[allow(clippy::too_many_lines)]
 async fn managed_edit_journey_restart_recovery() {
     use std::os::unix::fs::MetadataExt;
-    let root = std::path::PathBuf::from(std::env::var_os("PHOENIX_EDIT_JOURNEY_ROOT").unwrap());
+    let root =
+        std::fs::canonicalize(std::env::var_os("PHOENIX_EDIT_JOURNEY_ROOT").unwrap()).unwrap();
     let marker: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("edit-restart.json")).unwrap()).unwrap();
     let conversation = marker["conversation"].as_str().unwrap();
