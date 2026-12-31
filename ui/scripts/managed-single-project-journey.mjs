@@ -158,7 +158,9 @@ try {
   const newBody = await newMember.json();
   assert.deepEqual(newPayload.expected_roots, [['git_checkout', alternate]]);
   await page.getByText("I've analyzed the situation and here's what I found.", { exact: false }).waitFor();
-  const groupsBefore = await (await context.request.get('/api/managed-projects/member-groups')).json();
+  const groupsBeforeResponse = await context.request.get('/api/managed-projects/member-groups', { headers: { origin: baseURL } });
+  assert.equal(groupsBeforeResponse.status(), 200, await groupsBeforeResponse.text());
+  const groupsBefore = await groupsBeforeResponse.json();
   assert.ok(groupsBefore.some(row => row.project_id === project.id && row.product_conversation_id === newBody.product_conversation_id && !row.archived));
   console.log(JSON.stringify({ phase: 'single-disposable-member', requestId: newBody.request_id, productId: newBody.product_conversation_id, projectId: project.id }));
   await waitForHarness();
@@ -188,7 +190,9 @@ try {
   await page.goto(memberUrl);
   await page.getByText('Managed follow-up complete; unsafe operations refused.', { exact: false }).first().waitFor();
   await page.getByText('Final Project name · Archived', { exact: true }).waitFor();
-  const groupsAfter = await (await context.request.get('/api/managed-projects/member-groups')).json();
+  const groupsAfterResponse = await context.request.get('/api/managed-projects/member-groups', { headers: { origin: baseURL } });
+  assert.equal(groupsAfterResponse.status(), 200, await groupsAfterResponse.text());
+  const groupsAfter = await groupsAfterResponse.json();
   assert.ok(groupsAfter.some(row => row.project_id === project.id && row.product_conversation_id === newBody.product_conversation_id && row.archived));
   await page.getByRole('button', { name: /^History/ }).click();
   await page.locator(`[data-product-conversation-id="${newBody.product_conversation_id}"] .conv-item-main`).click();

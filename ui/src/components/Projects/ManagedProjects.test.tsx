@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { ManagedProjectRecoveryReview, ManagedProjects } from './ManagedProjects';
 
 const roots: [string, string][] = [['git_checkout', '/first'], ['git_checkout', '/second'], ['directory', '/shared']];
@@ -52,7 +52,8 @@ describe('managed Project lifecycle', () => {
     render(<ManagedProjects onSelect={() => {}} />);
     fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p' } });
     fireEvent.click(screen.getByRole('button', { name: 'Edit Project' }));
-    const name = screen.getByRole('textbox', { name: 'Name' });
+    const editForm = screen.getByRole('button', { name: 'Save changes' }).closest('form')!;
+    const name = within(editForm).getByRole('textbox', { name: 'Name' });
     fireEvent.change(name, { target: { value: 'My unsaved draft' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Your draft was not saved');
