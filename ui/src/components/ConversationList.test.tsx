@@ -675,34 +675,19 @@ describe('ConversationList — product row behaviour', () => {
     feedback_status: 'approved',
   } as const;
 
-  it('renders a linked cached PR badge beside the row on desktop', () => {
+  it.each(['full', 'mobile', 'sidebar'] as const)('omits cached PR presentation (%s)', (listDensity) => {
     const view = render(
       <MemoryRouter>
-        <ConversationList {...defaultProps} sidebarMode productConversations={[
-          makeProductConversation('with-pr', { cached_pr: pr }),
-          makeProductConversation('without-pr'),
-        ]} />
-      </MemoryRouter>,
-    );
-    const badge = view.getByRole('link', { name: /PR 42/ });
-    expect(badge.getAttribute('href')).toBe(pr.url);
-    expect(badge.closest('.conv-item-main')).toBeNull();
-    expect(view.container.querySelectorAll('.sidebar-pr-badge')).toHaveLength(1);
-  });
-
-  it('renders a non-interactive cached PR badge on mobile rows', () => {
-    const view = render(
-      <MemoryRouter>
-        <ConversationList {...defaultProps} listDensity="mobile" productConversations={[
+        <ConversationList {...defaultProps} sidebarMode={listDensity === 'sidebar'} listDensity={listDensity} productConversations={[
           makeProductConversation('with-pr', { cached_pr: pr }),
         ]} />
       </MemoryRouter>,
     );
+    expect(view.container.querySelector('[data-product-conversation-id="with-pr"]')).not.toBeNull();
     expect(view.queryByRole('link', { name: /PR 42/ })).toBeNull();
-    expect(view.container.querySelector('.product-conversation-list-row__prs .sidebar-pr-badge')).not.toBeNull();
+    expect(view.queryByText(/^#42\b/)).toBeNull();
   });
 });
-
 
 describe('ConversationList — conversations Ember monitors', () => {
   const ids = (container: HTMLElement) => [...container.querySelectorAll('[data-product-conversation-id]')]

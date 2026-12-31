@@ -59,14 +59,6 @@
   background: color-mix(in srgb, var(--accent-blue) 22%, transparent);
 }
 
-.ft-item--dimmed {
-  color: var(--text-muted);
-}
-
-.ft-item--dimmed:hover {
-  color: var(--text-secondary);
-}
-
 .ft-leading-slot {
   display: inline-flex;
   width: 14px;
@@ -91,38 +83,6 @@
 .ft-name--folder {
   font-weight: 500;
 }
-
-.ft-aggregate,
-.ft-git-status {
-  flex: 0 0 auto;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  line-height: 1;
-}
-
-.ft-aggregate {
-  min-width: 18px;
-  padding: 1px 5px;
-  border: 1px solid color-mix(in srgb, var(--border-color) 88%, transparent);
-  border-radius: 999px;
-  text-align: center;
-  color: var(--text-secondary);
-}
-
-.ft-git-status {
-  min-width: 12px;
-  text-align: center;
-  font-weight: 700;
-}
-
-.ft-git-status--modified { color: var(--accent-orange); }
-.ft-git-status--added { color: var(--accent-green); }
-.ft-git-status--deleted { color: var(--accent-red); }
-.ft-git-status--renamed { color: var(--accent-blue); }
-.ft-git-status--copied { color: var(--accent-blue); }
-.ft-git-status--type-changed { color: var(--accent-purple); }
-.ft-git-status--untracked { color: var(--accent-green); }
-.ft-git-status--unmerged { color: var(--accent-red); }
 
 .ft-children {
   position: relative;

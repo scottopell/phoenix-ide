@@ -3002,49 +3002,6 @@ pre:hover .copy-btn {
   max-width: 220px;
 }
 
-.pr-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 10px;
-  font-family: var(--font-mono);
-  padding: 0 5px;
-  border-radius: 999px;
-  line-height: 1.5;
-  text-decoration: none;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-  border: 0;
-  cursor: pointer;
-}
-
-.pr-badge--merged {
-  color: #c084fc;
-  background: color-mix(in srgb, #a855f7 18%, transparent);
-}
-
-.pr-badge--passing {
-  color: var(--accent-green);
-  background: color-mix(in srgb, var(--accent-green) 14%, transparent);
-}
-
-.pr-badge--pending,
-.pr-badge--unknown {
-  color: var(--accent-yellow);
-  background: color-mix(in srgb, var(--accent-yellow) 14%, transparent);
-}
-
-.pr-badge--failing {
-  color: var(--accent-red);
-  background: color-mix(in srgb, var(--accent-red) 14%, transparent);
-}
-
-.pr-badge:hover {
-  text-decoration: none;
-  filter: brightness(1.15);
-}
-
 .pr-control {
   position: relative;
   display: inline-flex;
@@ -6203,16 +6160,6 @@ html * {
   border-color: var(--accent-blue, #3b82f6);
 }
 
-/* --- Conversation Mode Badge --- */
-
-.sidebar-pr-badge {
-  margin-left: 6px;
-  font-size: 9px;
-  line-height: 1.4;
-  padding: 1px 5px;
-  vertical-align: middle;
-}
-
 /* --- Local Services --- */
 .local-services {
   flex-shrink: 0;
@@ -6992,14 +6939,6 @@ html * {
   flex-shrink: 0;
   font-size: 8px;
   line-height: 1;
-}
-
-.ft-item--dimmed {
-  opacity: 0.35;
-}
-
-.ft-item--dimmed:hover {
-  opacity: 0.6;
 }
 
 .ft-children {
@@ -11139,11 +11078,6 @@ button.keyword-search-filepath:hover {
 .mobile-list-density .conv-item-title {
   flex: 1 1 auto;
   min-width: 0;
-}
-
-.mobile-list-density .sidebar-pr-badge {
-  font-size: 11px;
-  padding: 2px 7px;
 }
 
 .mobile-list-density .conv-item-main > .conv-item-meta:not(.secondary) {
