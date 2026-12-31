@@ -24,6 +24,11 @@ function formulas(container: HTMLElement) {
 
 describe.each([['conversation', conversation], ['document', fileViewer]] as const)('math delimiters in %s Markdown', (_name, surface) => {
   it('keeps dollars in Markdown link labels and destinations', () => {
+    const shortcut = render(surface('[Label $x]—$y$.\n\n[label $x]: https://example.net'));
+    expect(screen.getByRole('link', { name: 'Label $x' })).toHaveAttribute('href', 'https://example.net');
+    expect(formulas(shortcut.container)).toEqual(['y']);
+    shortcut.unmount();
+
     const { container } = render(surface('[Label $x](https://example.com/$path) and [math $[a,b]$](https://example.com) and [$(0,1]$](https://example.org).'));
     expect(screen.getByRole('link', { name: 'Label $x' })).toHaveAttribute('href', 'https://example.com/$path');
     expect(container.querySelector('a[href="https://example.org"] .katex')).toBeInTheDocument();

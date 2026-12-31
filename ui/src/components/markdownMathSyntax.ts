@@ -1,6 +1,7 @@
 import type { Nodes, Root } from 'mdast';
 import type {} from 'mdast-util-math';
 import type { Extension as FromMarkdownExtension } from 'mdast-util-from-markdown';
+import { normalizeIdentifier } from 'micromark-util-normalize-identifier';
 import type { Code, Extension, State } from 'micromark-util-types';
 import type {} from 'remark-parse';
 import type { Plugin } from 'unified';
@@ -57,12 +58,18 @@ export const mathSyntax: Extension = {
               if (next === LEFT_BRACKET) brackets++;
               if (next === RIGHT_BRACKET) {
                 if (brackets > 0) brackets--;
-                else if (this.events.some(([, event]) =>
-                  (event.type === 'labelLink' || event.type === 'labelImage') && !event._balanced
-                )) {
-                  consumeData(next);
-                  // Keep link destinations outside math, but allow mixed-bound intervals like (0,1].
-                  return (after) => after === LEFT_PAREN || after === LEFT_BRACKET ? nok(after) : body(after);
+                else {
+                  const label = this.events.findLast(([, event]) =>
+                    (event.type === 'labelLink' || event.type === 'labelImage')
+                    && !event._balanced && !event._inactive
+                  )?.[1];
+                  if (label) {
+                    const identifier = normalizeIdentifier(this.sliceSerialize({ start: label.end, end: this.now() }));
+                    if (this.parser.defined.includes(identifier)) return nok(next);
+                    consumeData(next);
+                    // Keep link destinations outside math, but allow mixed-bound intervals like (0,1].
+                    return (after) => after === LEFT_PAREN || after === LEFT_BRACKET ? nok(after) : body(after);
+                  }
                 }
               }
             }
