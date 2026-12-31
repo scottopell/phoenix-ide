@@ -144,15 +144,9 @@ async fn user_named_config_overrides_and_restores_system_on_restart() {
         &fixture.system,
         CONFIG,
         &format!(
-                    r"version = 1
-[coordinators.helper]
-enabled = true
-instructions = {SYSTEM_PROMPT:?}
-[coordinators.other]
-enabled = true
-instructions = {OTHER_PROMPT:?}
-"#
-                ),
+            "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = {SYSTEM_PROMPT:?}\n\
+             [coordinators.other]\nenabled = true\ninstructions = {OTHER_PROMPT:?}\n"
+        ),
     );
 
     let db = Database::open_migrated_for_test(db_path).await.unwrap();
