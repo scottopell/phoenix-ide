@@ -107,6 +107,16 @@ describe('buildAgentTextFragments', () => {
 });
 
 describe('buildMarkdownFileSearchProjection', () => {
+  it('does not join hidden, stacked, or separate rendered runs', () => {
+    const markdown = String.raw`red$\phantom{x}$blue $\frac{top}{bottom}$` + '\n\nwhite  \nblack green![alt](image.png)yellow';
+    for (const invented of ['redblue', 'topbottom', 'whiteblack', 'greenyellow', 'phantom']) {
+      expect(buildMarkdownFileSearchProjection(markdown, invented).matches).toHaveLength(0);
+    }
+    for (const visible of ['red', 'blue', 'top', 'bottom', 'white', 'black', 'green', 'yellow']) {
+      expect(buildMarkdownFileSearchProjection(markdown, visible).matches).toHaveLength(1);
+    }
+  });
+
   it('indexes owned rendered blocks but excludes fenced code without decoration ownership', () => {
     const markdown = '# Visible heading\n\n```ts\nconst hiddenNeedle = true;\n```\n\nVisible paragraph needle';
 

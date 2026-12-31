@@ -6,9 +6,7 @@ import { basicOptions, gfmOptions, interpretMarkdown, type MarkdownConfiguration
 import { mathSyntax, mathCompiler, markDisplayMath, remarkMathSyntax } from './markdownMathSyntax';
 
 export type MarkdownMode = 'conversation' | 'standard';
-const standardBasicParser = unified().use(remarkParse);
 const standardGfmParser = unified().use(remarkParse).use(remarkGfm);
-const standardMathParser = unified().use(remarkParse).use(remarkMathSyntax);
 const standardGfmMathParser = unified().use(remarkParse).use(remarkGfm).use(remarkMathSyntax);
 
 function withMath(options: MarkdownConfiguration): MarkdownConfiguration {
@@ -61,7 +59,7 @@ export function prepareMarkdown(source: string, mode: MarkdownMode, enableMath =
       if (!definitions.has(key)) definitions.set(key, def);
     }
   } else {
-    const parser = gfm ? (math ? standardGfmMathParser : standardGfmParser) : (math ? standardMathParser : standardBasicParser);
+    const parser = math ? standardGfmMathParser : standardGfmParser;
     tree = parser.parse(source);
     if (math) markDisplayMath(tree);
     // Resolve once in AST form so selected roots retain global, first-wins references.

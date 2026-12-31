@@ -591,6 +591,26 @@ describe('MetaViewer payload routing', () => {
     expect(screen.queryByRole('textbox', { name: 'Find in viewer' })).toBeNull();
   });
 
+  it('navigates in order between display and inline math without removing the formulas', () => {
+    renderViewer({
+      ...textCommon,
+      kind: 'markdown',
+      content: String.raw`$$A\subseteq B$$` + '\n\n' + String.raw`And $B\subseteq C$.`,
+    });
+    const active = () => document.querySelector('mark.viewer-find-match--active');
+    fireEvent.click(screen.getByRole('button', { name: 'Find in file' }));
+    const query = screen.getByRole('textbox', { name: 'Find in viewer' });
+    fireEvent.change(query, { target: { value: '⊆' } });
+    expect(screen.getByText('1 of 2')).toBeInTheDocument();
+    expect(active()?.querySelector('.markdown-math-display .katex-html')?.textContent).toBe('A⊆B');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(screen.getByText('2 of 2')).toBeInTheDocument();
+    expect(active()?.querySelector('.markdown-math-inline .katex-html')?.textContent).toBe('B⊆C');
+    fireEvent.change(query, { target: { value: 'subseteq' } });
+    expect(screen.getByText('0 results')).toBeInTheDocument();
+    expect(document.querySelectorAll('.viewer-markdown .katex')).toHaveLength(2);
+  });
+
   it('marks matches in lower-level Markdown headings', () => {
     renderViewer({ ...textCommon, kind: 'markdown', content: '#### lower heading alpha' });
 

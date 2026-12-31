@@ -51,6 +51,8 @@ import { BrowserProfileResponseView, STRUCTURED_PROFILE_ACTIONS } from './Browse
 import { deriveToolStripItems, type ToolStripItem } from './agentTurnToolStrip';
 import { TrackingReadGroup, TrackingToolView } from './TrackingToolView';
 import { groupTrackingLookups, summarizeTrackingBlock, trackingTitleHintsFor } from './trackingToolSummary';
+import { decorateMarkdownTextNodes, type HastNode } from './viewer-find/markdownFindMarks';
+import { markdownMathProperties } from './markdownMathPresentation';
 import { buildAgentTextFragments, buildKeywordSearchOutputProjection, buildMarkdownDisplayBlocks, buildPatchOutputProjection, buildReadFileOutputProjection, buildSearchOutputProjection, buildSubAgentCardFragments, buildTerminalToolResultProjection, SUB_AGENT_TURN_BUDGET_EXHAUSTED, type ConversationTextFragment, type ConversationFragmentRevealTarget, type TerminalToolResultFamily } from './viewer-find/searchProjections';
 import { bashInputCopyText, bashOperation, cleanToolThoughts as cleanThoughts, formatToolInput, skillCommandFromInput, skillResultVisibleText, truncateToolInputValue as truncateValue } from './toolInputDisplay';
 import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './conversationMarkdown';
@@ -609,15 +611,6 @@ type MarkdownHighlight = {
   end: number;
 };
 
-type HastNode = {
-  type?: string;
-  value?: string;
-  position?: { start?: { offset?: number }; end?: { offset?: number } };
-  children?: HastNode[];
-  tagName?: string;
-  properties?: Record<string, unknown>;
-};
-
 function markdownHighlightForRange(markdown: string, start: number, end: number): MarkdownHighlight | null {
   let blockStart = 0;
   for (const block of buildMarkdownDisplayBlocks(markdown, 'conversation').filter((block) => block.kind !== 'code' || block.language === 'mermaid')) {
@@ -643,7 +636,11 @@ function markdownHighlightPlugin(highlight: MarkdownHighlight) {
       target.properties = { ...target.properties, 'data-viewer-find-active-target': targetId };
       return;
     }
-    if (target) decorateMarkdownTextNodes(target, highlight.start, highlight.end, targetId);
+    if (target) decorateMarkdownTextNodes(target, [{
+      start: highlight.start,
+      end: highlight.end,
+      properties: { className: ['viewer-find-inline-match', 'viewer-find-inline-match--active'], 'data-viewer-find-active-target': targetId },
+    }]);
   };
 }
 
@@ -656,46 +653,11 @@ function findMarkdownHighlightTarget(node: HastNode, highlight: MarkdownHighligh
     && nodeEnd >= highlight.sourceEnd;
   if (!containsSourceRange) return null;
   for (const child of node.children ?? []) {
-    if (!child.children) continue;
+    if (!child.children || markdownMathProperties(child.properties)) continue;
     const target = findMarkdownHighlightTarget(child, highlight);
     if (target) return target.tagName === 'code' && node.tagName === 'pre' ? node : target;
   }
   return node.children ? node : null;
-}
-
-function decorateMarkdownTextNodes(node: HastNode, start: number, end: number, targetId: string): void {
-  let cursor = 0;
-  const visit = (parent: HastNode) => {
-    const nextChildren: HastNode[] = [];
-    for (const child of parent.children ?? []) {
-      if (child.type !== 'text' || typeof child.value !== 'string') {
-        visit(child);
-        nextChildren.push(child);
-        continue;
-      }
-      const childStart = cursor;
-      const childEnd = childStart + child.value.length;
-      const overlapStart = Math.max(start, childStart);
-      const overlapEnd = Math.min(end, childEnd);
-      if (overlapStart < overlapEnd) {
-        const localStart = overlapStart - childStart;
-        const localEnd = overlapEnd - childStart;
-        if (localStart > 0) nextChildren.push({ type: 'text', value: child.value.slice(0, localStart) });
-        nextChildren.push({
-          type: 'element',
-          tagName: 'mark',
-          properties: { className: ['viewer-find-inline-match', 'viewer-find-inline-match--active'], 'data-viewer-find-active-target': targetId },
-          children: [{ type: 'text', value: child.value.slice(localStart, localEnd) }],
-        });
-        if (localEnd < child.value.length) nextChildren.push({ type: 'text', value: child.value.slice(localEnd) });
-      } else {
-        nextChildren.push(child);
-      }
-      cursor = childEnd;
-    }
-    if (parent.children) parent.children = nextChildren;
-  };
-  visit(node);
 }
 
 // eslint-disable-next-line react-refresh/only-export-components

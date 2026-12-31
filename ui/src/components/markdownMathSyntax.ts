@@ -12,6 +12,8 @@ declare module 'micromark-util-types' {
 const DOLLAR = 36;
 const BACKSLASH = 92;
 const BACKTICK = 96;
+const LEFT_BRACKET = 91;
+const RIGHT_BRACKET = 93;
 const isDigit = (code: Code) => code !== null && code >= 48 && code <= 57;
 const lineEnd = (code: Code) => code === -3 || code === -4 || code === -5;
 
@@ -26,6 +28,7 @@ export const mathSyntax: Extension = {
         let width = 0;
         let closing = 0;
         let escaped = false;
+        let brackets = 0;
         let dataOpen = false;
         const consumeData = (code: Code) => {
           if (!dataOpen) {
@@ -47,9 +50,18 @@ export const mathSyntax: Extension = {
             return open;
           };
           const body: State = (next) => {
-            // Single dollars pair only on the same line. Don't absorb inline code.
-            if (next === null || (width === 1 && (lineEnd(next) || next === BACKTICK))) return nok(next);
-            if (next === DOLLAR && !escaped) return close(next);
+            if (next === null || next === BACKTICK || (width === 1 && lineEnd(next))) return nok(next);
+            if (!escaped) {
+              if (next === DOLLAR) return close(next);
+              if (next === LEFT_BRACKET) brackets++;
+              if (next === RIGHT_BRACKET) {
+                if (brackets > 0) brackets--;
+                // Leave the outer label's closing bracket to Markdown, not math.
+                else if (this.events.some(([, event]) =>
+                  (event.type === 'labelLink' || event.type === 'labelImage') && !event._balanced
+                )) return nok(next);
+              }
+            }
             escaped = next === BACKSLASH && !escaped;
             if (lineEnd(next)) {
               endData();
@@ -75,9 +87,14 @@ export const mathSyntax: Extension = {
             const tex = this.sliceSerialize(token).slice(width, -width);
             if (!tex.trim()) return nok(next);
             if (width === 1) {
-              // The dollar starting the next price or formula is not a price terminator.
-              const startsWord = next !== null && next > 0 && /[\p{L}\\]/u.test(String.fromCharCode(next));
-              if (tex !== tex.trim() || isDigit(next) || (/^\d/.test(tex) && startsWord)) return nok(next);
+              if (tex !== tex.trim() || isDigit(next)) return nok(next);
+              const amount = /^\d[\d.,]*/.exec(tex)?.[0];
+              if (amount) {
+                const startsWord = next !== null && next > 0 && /[\p{L}\\]/u.test(String.fromCharCode(next));
+                // Reject price-like prose before another dollar without ruling out numeric arithmetic.
+                const afterAmount = tex.slice(amount.length);
+                if (startsWord || /^(?:\s*\)|\s+\p{L}{2})|\($/u.test(afterAmount)) return nok(next);
+              }
             }
             return ok(next);
           };
@@ -136,6 +153,7 @@ export function markDisplayMath(tree: Root): void {
         const startsLine = !before || before.line < start.line || before.column === 1
           || (previous.type === 'text' && /[\r\n][ \t]*$/.test(previous.value));
         const endsLine = !after || after.line > end.line
+          || (next.type === 'break' && (next.position?.end.line ?? end.line) > end.line)
           || (next.type === 'text' && /^[ \t]*[\r\n]/.test(next.value));
         if (startsLine && endsLine) child.data.hProperties['dataMathDisplay'] = 'true';
       });

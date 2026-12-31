@@ -1,6 +1,6 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { StreamingBlocks } from './StreamingMessage';
 import { MarkdownViewerBody } from './viewer/MarkdownViewerBody';
@@ -93,6 +93,35 @@ it.each([conversation, file])('supports escaped dollars inside TeX and prose bes
   const { container } = render(surface(`Before\n${display}\nAfter ${inline}.`));
   expectDisplay(container);
   expect(container.querySelector('.markdown-math-inline .katex-html')?.textContent).toContain('Price: $5');
+});
+
+it('preserves the pre-math heading slug and follows the existing hash link during Find', () => {
+  const { container } = render(file('# Example $x _1 y_ + z$\n\n[Jump](#example-x-1-y-z)', 'Example'));
+  const heading = screen.getByRole('heading');
+  expect(heading).toHaveAttribute('id', 'example-x-1-y-z');
+  expect(heading.querySelector('.katex')).toBeInTheDocument();
+  const scroll = vi.spyOn(heading, 'scrollIntoView');
+  fireEvent.click(screen.getByRole('link', { name: 'Jump' }));
+  expect(scroll).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+  expect(container.querySelector('h1 mark')).toHaveTextContent('Example');
+});
+
+it('marks supported display and inline math without replacing them with TeX', () => {
+  const { container, rerender } = render(file(`Before\n${display}\nAfter $${tex}$.`, '⊆'));
+  expectDisplay(container);
+  const matches = container.querySelectorAll('mark');
+  expect(matches).toHaveLength(2);
+  expect(matches[0]?.querySelector('.katex-html')?.textContent).toBe('Reachable⊆Acceptable');
+  expect(matches[1]?.querySelector('.katex-html')?.textContent).toBe('Reachable⊆Acceptable');
+  rerender(file(`Before\n${display}\nAfter $${tex}$.`, 'subseteq'));
+  expect(container.querySelector('mark')).toBeNull();
+  expectDisplay(container);
+});
+
+it('finds ordinary text after math, a hard break, and an inline image inside a tight list', () => {
+  const { container } = render(file(`- $${tex}$  \n  ![image](image.png) **target**`, 'target'));
+  expect(container.querySelector('li .katex')).toBeInTheDocument();
+  expect(container.querySelector('li strong mark')).toHaveTextContent('target');
 });
 
 it('preserves document heading anchors and allows Find on visible literal fallback', () => {

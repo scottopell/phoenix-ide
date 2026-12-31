@@ -1,4 +1,4 @@
-import { Children, cloneElement, isValidElement, useCallback, useContext, useMemo, useRef } from 'react';
+import { isValidElement, useCallback, useContext, useMemo, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -15,8 +15,12 @@ import { CONVERSATION_MARKDOWN_URL_TRANSFORM, remarkConversationTranscriptLinks,
 import { FileExplorerContext } from '../FileExplorer/fileExplorerTypes';
 import { resolveFilePathAgainstRoot } from '../../utils/filePathTarget';
 import { MarkdownMath } from '../MarkdownMath';
+import { markdownMathProperties } from '../markdownMathPresentation';
 import { remarkMathSyntax } from '../markdownMathSyntax';
 import { useScopedFootnoteProps } from '../../utils/footnoteScope';
+import { prepareMarkdown } from '../prepareMarkdown';
+import type { Nodes } from 'mdast';
+import { decorateMarkdownTextNodes, type HastNode } from '../viewer-find/markdownFindMarks';
 
 // Stable plugin reference — a fresh array each render defeats ReactMarkdown's
 // internal memoization and forces a full re-parse.
@@ -40,40 +44,51 @@ function headingSlug(text: string): string {
     .replace(/^-|-$/g, '');
 }
 
-function decorateMarkdownFindChildren(
-  children: React.ReactNode,
-  matches: readonly { start: number; end: number; occurrenceIndex: number }[],
-  activeOccurrence: number,
-): React.ReactNode {
-  let cursor = 0;
-  const decorate = (node: React.ReactNode): React.ReactNode => Children.map(node, (child) => {
-    if (typeof child === 'string') {
-      const childStart = cursor;
-      cursor += child.length;
-      const fragments: React.ReactNode[] = [];
-      let localCursor = 0;
-      for (const match of matches.filter((candidate) => candidate.start < cursor && candidate.end > childStart)) {
-        const start = Math.max(localCursor, match.start - childStart);
-        const end = Math.min(child.length, match.end - childStart);
-        if (start > localCursor) fragments.push(child.slice(localCursor, start));
-        if (end > start) fragments.push(
-          <mark
-            key={`${match.start}-${match.end}-${match.occurrenceIndex}`}
-            className={match.occurrenceIndex === activeOccurrence ? 'viewer-find-match viewer-find-match--active' : 'viewer-find-match'}
-            data-find-occurrence={match.occurrenceIndex}
-          >
-            {child.slice(start, end)}
-          </mark>,
-        );
-        localCursor = Math.max(localCursor, end);
-      }
-      if (localCursor < child.length) fragments.push(child.slice(localCursor));
-      return fragments.length > 0 ? fragments : child;
+const FIND_BLOCK_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'td', 'th']);
+
+function markdownBlockOffset(node: HastNode): number | undefined {
+  if (node.tagName === 'li') {
+    // Tight lists flatten their leading paragraph into the list item.
+    const first = node.children?.find((child) => child.position);
+    return first?.tagName === 'p' ? undefined : first?.position?.start?.offset;
+  }
+  return node.tagName && FIND_BLOCK_TAGS.has(node.tagName) ? node.position?.start?.offset : undefined;
+}
+
+function containsMath(children: React.ReactNode): boolean {
+  if (Array.isArray(children)) return children.some(containsMath);
+  if (!isValidElement<{ children?: React.ReactNode; node?: HastNode }>(children)) return false;
+  return Boolean(markdownMathProperties(children.props.node?.properties)) || containsMath(children.props.children);
+}
+
+function baselineHeadingSlugs(content: string): Map<number, string> {
+  const headings = new Map<number, string>();
+  if (!content.includes('$')) return headings;
+  const footnoteOrder = new Map<string, number>();
+  const footnoteNumber = (identifier: string) => {
+    const id = identifier.toUpperCase();
+    const number = footnoteOrder.get(id) ?? footnoteOrder.size + 1;
+    footnoteOrder.set(id, number);
+    return String(number);
+  };
+  const text = (node: Nodes): string => {
+    if (node.type === 'image' || node.type === 'imageReference') return '';
+    if (node.type === 'break') return '\n';
+    if (node.type === 'footnoteReference') return footnoteNumber(node.identifier);
+    if ('children' in node) return node.children.map(text).join('');
+    return 'value' in node && typeof node.value === 'string' ? node.value : '';
+  };
+  // The pre-math parser interpreted Markdown inside dollar signs, including emphasis.
+  const stack: Nodes[] = [prepareMarkdown(content, 'standard', false)];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.type === 'heading' && node.position?.start.offset !== undefined) headings.set(node.position.start.offset, headingSlug(text(node)));
+    else if (node.type === 'footnoteReference') footnoteNumber(node.identifier);
+    else if (node.type !== 'footnoteDefinition' && 'children' in node) {
+      for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
     }
-    if (!isValidElement<{ children?: React.ReactNode }>(child)) return child;
-    return cloneElement(child, {}, decorate(child.props.children));
-  });
-  return decorate(children);
+  }
+  return headings;
 }
 
 /**
@@ -150,6 +165,31 @@ export function MarkdownViewerBody({
     return matches;
   }, [findProjection.matches]);
 
+  const headingSlugs = useMemo(() => baselineHeadingSlugs(content), [content]);
+  const rehypePlugins = useMemo(() => {
+    if (matchesBySourceOffset.size === 0) return scopedFootnotes.rehypePlugins;
+    const decorate = () => (tree: HastNode) => {
+      const stack = [tree];
+      while (stack.length) {
+        const node = stack.pop()!;
+        const offset = markdownBlockOffset(node);
+        const matches = offset !== undefined ? matchesBySourceOffset.get(offset) : undefined;
+        if (matches) decorateMarkdownTextNodes(node, matches.map(({ start, end, occurrenceIndex }) => ({
+          start,
+          end,
+          properties: {
+            className: occurrenceIndex === activeFindOccurrence ? ['viewer-find-match', 'viewer-find-match--active'] : ['viewer-find-match'],
+            'data-find-occurrence': occurrenceIndex,
+          },
+        })));
+        if (!matches || node.tagName === 'li') {
+          for (const child of node.children ?? []) stack.push(child);
+        }
+      }
+    };
+    return [...(scopedFootnotes.rehypePlugins ?? []), decorate];
+  }, [activeFindOccurrence, matchesBySourceOffset, scopedFootnotes.rehypePlugins]);
+
   // Recompute only when content/handlers/highlight state actually change — a
   // fresh `components` map (or `annotatable` factory) every render would force
   // every block element and every fenced-code highlight to re-render.
@@ -163,8 +203,9 @@ export function MarkdownViewerBody({
         const endLine = (node?.position?.end?.line ?? startLine + 1) - 1;
         const rawLineContent = safePrefix(rawLines.slice(startLine, endLine + 1).join(' '), QUOTED_LINE_MAX_UNITS);
         const sourceOffset = node?.position?.start?.offset;
-        const blockMatches = sourceOffset === undefined ? [] : matchesBySourceOffset.get(sourceOffset) ?? [];
-        const slug = withHeadingId ? headingSlug(textFromChildren(children)) : '';
+        const slug = withHeadingId
+          ? (sourceOffset !== undefined && containsMath(children) ? headingSlugs.get(sourceOffset) : undefined) ?? headingSlug(textFromChildren(children))
+          : '';
         return (
           <AnnotatableBlock
             as={Tag}
@@ -178,9 +219,7 @@ export function MarkdownViewerBody({
             {...(slug ? { id: slug } : {})}
             {...props}
           >
-            {blockMatches.length > 0
-              ? decorateMarkdownFindChildren(children, blockMatches, activeFindOccurrence ?? -1)
-              : children}
+            {children}
           </AnnotatableBlock>
         );
       };
@@ -232,14 +271,14 @@ export function MarkdownViewerBody({
         );
       },
     } as unknown as Components;
-  }, [activeFindOccurrence, content, handleHashClick, handleViewerFileClick, highlightedLine, matchesBySourceOffset, modifiedLines, onAnnotate, registerLineRef, syntaxStyle]);
+  }, [content, handleHashClick, handleViewerFileClick, headingSlugs, highlightedLine, modifiedLines, onAnnotate, registerLineRef, syntaxStyle]);
 
   return (
     <div className="viewer-markdown" ref={containerRef}>
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         remarkRehypeOptions={scopedFootnotes.remarkRehypeOptions}
-        rehypePlugins={scopedFootnotes.rehypePlugins}
+        rehypePlugins={rehypePlugins}
         components={components}
         urlTransform={CONVERSATION_MARKDOWN_URL_TRANSFORM}
       >
