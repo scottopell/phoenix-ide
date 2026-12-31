@@ -10086,6 +10086,7 @@ async fn run_existing_worker_managed_shared(multi: bool) {
 struct ManagedJourneyLlm {
     calls: std::sync::atomic::AtomicUsize,
     expected_read: &'static str,
+    checkout: Option<String>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -10094,6 +10095,7 @@ impl Default for ManagedJourneyLlm {
         Self {
             calls: std::sync::atomic::AtomicUsize::new(0),
             expected_read: "original content",
+            checkout: None,
         }
     }
 }
@@ -10142,6 +10144,22 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 "managed_recovery"
             ]
         );
+        let checkout = self.checkout.as_deref().unwrap_or("second");
+        if self.checkout.is_some() {
+            let expected = format!(
+                "Available checkout names: {}",
+                serde_json::json!([checkout])
+            );
+            for name in ["managed_read", "managed_create", "managed_edit"] {
+                let tool = request
+                    .tool_availability
+                    .declarations()
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .unwrap();
+                assert!(tool.description.contains(&expected), "{}", tool.description);
+            }
+        }
         if self.expected_read == "second sentinel" {
             for name in ["managed_read", "managed_create", "managed_edit"] {
                 let tool = request
@@ -10185,7 +10203,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             0 => (
                 "managed_read",
                 "managed-read",
-                serde_json::json!({"checkout":"second", "name":"original"}),
+                serde_json::json!({"checkout":checkout, "name":"original"}),
             ),
             1 => {
                 assert_eq!(results[0].0, "managed-read");
@@ -10194,7 +10212,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_create",
                     "managed-create",
-                    serde_json::json!({"checkout":"second", "name":"created", "content":"new managed content"}),
+                    serde_json::json!({"checkout":checkout, "name":"created", "content":"new managed content"}),
                 )
             }
             2 => {
@@ -10204,7 +10222,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_create",
                     "managed-no-clobber",
-                    serde_json::json!({"checkout":"second", "name":"original", "content":"overwrite"}),
+                    serde_json::json!({"checkout":checkout, "name":"original", "content":"overwrite"}),
                 )
             }
             3 => {
@@ -10218,7 +10236,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_read",
                     "managed-traversal",
-                    serde_json::json!({"checkout":"second", "name":"../original"}),
+                    serde_json::json!({"checkout":checkout, "name":"../original"}),
                 )
             }
             4 => {
@@ -10227,7 +10245,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_edit",
                     "managed-stale-edit",
-                    serde_json::json!({"checkout":"second", "name":"original", "expected":"stale", "content":"wrong"}),
+                    serde_json::json!({"checkout":checkout, "name":"original", "expected":"stale", "content":"wrong"}),
                 )
             }
             5 => {
@@ -10237,7 +10255,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_edit",
                     "managed-edit-original",
-                    serde_json::json!({"checkout":"second", "name":"original", "expected":self.expected_read, "content":"edited managed content"}),
+                    serde_json::json!({"checkout":checkout, "name":"original", "expected":self.expected_read, "content":"edited managed content"}),
                 )
             }
             6 => {
@@ -11580,7 +11598,7 @@ async fn managed_single_project_real_browser() {
     }
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap();
-    let source = root.join("second");
+    let source = root.join("solo-source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("original"), "original content").unwrap();
     for args in [
@@ -11641,7 +11659,7 @@ async fn managed_single_project_real_browser() {
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .await
-        .unwrap()
+        .unwrap();
     });
     let mut child = tokio::process::Command::new("node")
         .arg(workspace.join("ui/scripts/managed-single-project-journey.mjs"))
@@ -11687,6 +11705,7 @@ async fn managed_single_project_real_browser() {
     let marker: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(marker["phase"], "single-created");
     let mut checkouts = Vec::new();
+    let mut checkout_names = Vec::new();
     for key in ["first", "second"] {
         let request = marker[key]["request_id"].as_str().unwrap();
         let job = db.get_product_creation_job(request).await.unwrap().unwrap();
@@ -11714,6 +11733,10 @@ async fn managed_single_project_real_browser() {
         let plan = db.managed_project_plan(request).await.unwrap();
         assert_eq!(plan.roots().len(), 1);
         assert!(plan.shared().is_none());
+        let phoenix_db::ManagedProjectRoot::Checkout { source, .. } = &plan.roots()[0] else {
+            panic!("single root must be a checkout");
+        };
+        checkout_names.push(source.file_name().unwrap().to_str().unwrap().to_owned());
         checkouts.push(std::path::Path::new(&destination).join(plan.roots()[0].exposure()));
         state
             .runtime
@@ -11768,7 +11791,10 @@ async fn managed_single_project_real_browser() {
     }
     let mut state = super::hard_delete_cascade_tests::make_test_state_with_db_and_llm(
         db.clone(),
-        std::sync::Arc::new(ManagedJourneyLlm::default()),
+        std::sync::Arc::new(ManagedJourneyLlm {
+            checkout: Some(checkout_names[1].clone()),
+            ..Default::default()
+        }),
     );
     crate::api::federation::gate::enable_test_federation(&mut state);
     state.runtime.start_direct_turn_worker().await.unwrap();
@@ -11780,7 +11806,7 @@ async fn managed_single_project_real_browser() {
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .await
-        .unwrap()
+        .unwrap();
     });
     input
         .write_all(
@@ -11792,6 +11818,7 @@ async fn managed_single_project_real_browser() {
         )
         .await
         .unwrap();
+    input.shutdown().await.unwrap();
     let mut remaining = String::new();
     phoenix_time::timer::timeout(
         std::time::Duration::from_secs(180),

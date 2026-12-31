@@ -9681,6 +9681,28 @@ mod product_creation_tests {
                 .is_ok());
             tx.rollback().await.unwrap();
         }
+        {
+            let mut tx = db.pool().begin().await.unwrap();
+            let update = "UPDATE project_parent_first_preparations SET shared_link_identity = NULL WHERE request_id = 'multi-job'";
+            assert!(sqlx::query(update).execute(&mut *tx).await.is_err());
+            let trigger: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'project_parent_first_identity_immutable'").fetch_one(&mut *tx).await.unwrap();
+            sqlx::query("DROP TRIGGER project_parent_first_identity_immutable")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(update).execute(&mut *tx).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(trigger.as_str()))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let custody: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_custody WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+            let binding: i64 = sqlx::query_scalar("SELECT count(*) FROM valid_project_workspace_bindings WHERE request_id = 'multi-job'").fetch_one(&mut *tx).await.unwrap();
+            assert_eq!((custody, binding), (0, 0));
+            assert!(input_custody::ReferenceSnapshot::read(&mut tx)
+                .await
+                .is_err());
+            tx.rollback().await.unwrap();
+        }
         for directory_identity in [None, Some(" ")] {
             let mut tx = db.pool().begin().await.unwrap();
             let update = "UPDATE product_creation_project_roots SET kind = 'directory', checkout_identity = NULL, git_dir_identity = NULL, common_dir_identity = NULL, directory_identity = ?1 WHERE request_id = 'multi-job' AND ordinal = 1";
@@ -10417,6 +10439,7 @@ mod product_creation_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn single_checkout_upgrade_preserves_existing_multiroot_capture_on_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("upgrade.db");

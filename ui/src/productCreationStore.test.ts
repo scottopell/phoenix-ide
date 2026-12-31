@@ -162,6 +162,26 @@ describe('product creation recovery records', () => {
     expect(parsePendingCreationRequest({ ...captured, productConversationId: '' })).toBeNull();
   });
 
+  it('persists and reloads a paused single-checkout request through the store compare', async () => {
+    const request = { request_id: 'single-request', cwd: '/repo', objective: 'original', model: 'm' };
+    const expectedRoots: [string, string][] = [['git_checkout', '/repo']];
+    const uncertain = { version: 3 as const, kind: 'uncertain' as const, request, managedProjectId: 'project-1', expectedRoots };
+    const paused = { ...uncertain, kind: 'paused' as const, guidance: 'Restore root' };
+    await storeProductCreationRequest(uncertain);
+    await pauseProductCreationRequest(paused);
+    expect(await readProductCreationRequest(request.request_id)).toEqual(paused);
+  });
+
+  it.each([
+    { expectedRoots: [] }, { expectedRoots: [['git_checkout', '']] }, { expectedRoots: [['directory', '/repo']] },
+    { expectedRoots: [['git_checkout', '/repo'], ['git_checkout', '/second']] },
+    { expectedRoots: [['git_checkout', '/repo'], ['directory', '/shared'], ['git_checkout', '/second']] },
+    { expectedRoots: [['git_checkout', '/repo'], ['git_checkout', '/second'], ['directory', '']] },
+  ])('rejects malformed captured roots: $expectedRoots', ({ expectedRoots }) => {
+    const request = { request_id: 'single-request', cwd: '/repo', objective: 'original', model: 'm' };
+    expect(parsePendingCreationRequest({ version: 3, kind: 'uncertain', request, managedProjectId: 'project-1', expectedRoots })).toBeNull();
+  });
+
   it('does not let a delayed paused write replace accepted or cleared recovery state', async () => {
     const request = { request_id: 'managed-request', cwd: '/repo', objective: 'original', model: 'm' };
     const uncertain = { version: 3 as const, kind: 'uncertain' as const, request, managedProjectId: 'project-1' };

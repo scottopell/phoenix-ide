@@ -34,7 +34,7 @@ export function ManagedProjectRecoveryReview({ projectId, expectedRoots }: { pro
       {result === 'error' && <p>Current Project could not be verified. Try review again; the original request remains under observation.</p>}
       {result === 'unavailable' && <p>Current Project is archived, unavailable, or unsupported. The original request remains under observation.</p>}
       {current && <p>Current Project: {typeof result === 'object' ? result.name : ''}</p>}
-      <ul>{expectedRoots.map((root, index) => <li key={index}>{labels[index]}: saved {root[1]}{current ? `; current ${current[index]}` : ''}</li>)}</ul>
+      <ul>{labels.map((label, index) => (expectedRoots[index] || current?.[index]) && <li key={label}>{label}: saved {expectedRoots[index]?.[1] ?? '(absent)'}{current ? `; current ${current[index] ?? '(absent)'}` : ''}</li>)}</ul>
       <p>Restore the original saved recipe and roots before retrying the original request. A different Project cannot replace an unresolved request.</p>
     </div>}
   </div>;

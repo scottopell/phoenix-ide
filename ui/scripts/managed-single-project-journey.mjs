@@ -30,6 +30,8 @@ try {
   await page.locator('textarea.new-conv-textarea:visible').fill('Analyze the managed Project journey.');
   renameSync(source, `${source}.unavailable`);
   let original;
+  let memberPosts = 0;
+  page.on('request', request => { if (new URL(request.url()).pathname === memberPath && request.method() === 'POST') memberPosts++; });
   try {
     const pending = nextMember();
     await page.locator('button.new-conv-send:visible').click();
@@ -38,6 +40,31 @@ try {
     original = rejected.request().postDataJSON();
     assert.equal((await rejected.json()).error_type, 'managed_root_unavailable');
     await page.getByRole('button', { name: 'Retry original request' }).waitFor();
+    const readSaved = () => page.evaluate(id => new Promise((resolve, reject) => {
+      const open = indexedDB.open('phoenix-product-creation');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const request = open.result.transaction('requests', 'readonly').objectStore('requests').get(id);
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => { open.result.close(); resolve(request.result); };
+      };
+    }), original.creation.request_id);
+    await page.waitForFunction(id => new Promise((resolve, reject) => {
+      const open = indexedDB.open('phoenix-product-creation');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const request = open.result.transaction('requests', 'readonly').objectStore('requests').get(id);
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => { open.result.close(); resolve(request.result?.kind === 'paused'); };
+      };
+    }), original.creation.request_id);
+    const paused = await readSaved();
+    assert.deepEqual(paused.expectedRoots, [['git_checkout', source]]);
+    assert.equal(memberPosts, 1);
+    await page.reload();
+    await page.getByRole('button', { name: 'Retry original request' }).waitFor();
+    assert.deepEqual(await readSaved(), paused);
+    assert.equal(memberPosts, 1, 'reload must not silently submit the request');
     console.log(JSON.stringify({ phase: 'single-rejected', requestId: original.creation.request_id }));
     await waitForHarness();
   } finally { renameSync(`${source}.unavailable`, source); }

@@ -39,7 +39,13 @@ export function parsePendingCreationRequest(value: unknown): PendingCreationRequ
   if ((stored['kind'] === 'uncertain' || stored['kind'] === 'paused' || stored['kind'] === 'managed-accepted') && isCreateRequest(stored['request'])
     && (stored['managedProjectId'] === undefined || (typeof stored['managedProjectId'] === 'string' && stored['managedProjectId'].length > 0))) {
     const roots = stored['expectedRoots'];
-    if (roots !== undefined && (!Array.isArray(roots) || roots.length !== 3 || !roots.every((r: unknown) => Array.isArray(r) && r.length === 2 && r.every((v: unknown) => typeof v === 'string')))) return null;
+    if (roots !== undefined) {
+      const roles = Array.isArray(roots) && roots.length === 1
+        ? ['git_checkout'] : ['git_checkout', 'git_checkout', 'directory'];
+      if (!Array.isArray(roots) || roots.length !== roles.length || !roots.every((root: unknown, index: number) =>
+        Array.isArray(root) && root.length === 2 && root[0] === roles[index]
+        && typeof root[1] === 'string' && root[1].length > 0)) return null;
+    }
     if (roots !== undefined && !stored['managedProjectId']) return null;
     if (stored['kind'] === 'managed-accepted') {
       if (!stored['managedProjectId'] || typeof stored['productConversationId'] !== 'string' || !stored['productConversationId']) return null;
