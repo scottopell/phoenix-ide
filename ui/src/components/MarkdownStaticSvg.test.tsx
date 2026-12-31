@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { SvgArtifactAccessContext } from '../contexts/SvgArtifactAccessContext';
 import { MarkdownViewerBody } from './viewer/MarkdownViewerBody';
 
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 80">
@@ -27,6 +28,17 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+it('keeps standalone SVG literal when viewing a share link', () => {
+  const { container } = render(
+    <SvgArtifactAccessContext.Provider value={{ kind: 'share', token: 'share-token' }}>
+      {makeMessage(svg)}
+    </SvgArtifactAccessContext.Provider>,
+  );
+  expect(container.textContent).toContain(svg);
+  expect(container.querySelector('img, svg')).not.toBeInTheDocument();
+  expect(fetchSvg).not.toHaveBeenCalled();
 });
 
 describe.each([['message', makeMessage], ['viewer', makeFile]] as const)('static SVG in %s', (_name, surface) => {
@@ -65,6 +77,13 @@ describe.each([['message', makeMessage], ['viewer', makeFile]] as const)('static
     render(<MemoryRouter>{surface(list)}</MemoryRouter>);
     expect((await screen.findByRole('img', { name: 'SVG illustration' })).closest('li')).not.toBeNull();
     expect(fetchSvg).toHaveBeenCalledOnce();
+  });
+
+  it('passes trailing XML comments with an otherwise complete illustration to the validator', async () => {
+    const source = `${svg}\n<!-- Export metadata -->\n<!-- More metadata -->`;
+    render(<MemoryRouter>{surface(source)}</MemoryRouter>);
+    expect(await screen.findByRole('img', { name: 'SVG illustration' })).toBeVisible();
+    expect(fetchSvg).toHaveBeenCalledExactlyOnceWith('/api/markdown/static-svg', expect.objectContaining({ body: source }));
   });
 
   it('leaves an SVG followed by other text in the same HTML block literal', () => {

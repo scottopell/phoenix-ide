@@ -15,6 +15,16 @@ declare module 'mdast' {
   interface BlockContentMap { staticSvgBlock: StaticSvgBlock }
 }
 
+function hasClosingSvg(source: string): boolean {
+  let markup = source;
+  while (markup.endsWith('-->')) {
+    const comment = markup.lastIndexOf('<!--');
+    if (comment === -1) return false;
+    markup = markup.slice(0, comment).trimEnd();
+  }
+  return /<\/svg\s*>$/u.test(markup) || /^<svg(?:[^'"<>]|"[^"]*"|'[^']*')*\/>$/u.test(markup);
+}
+
 // Classify HTML blocks before remark-rehype flattens tight list paragraphs.
 // Only the validator can turn the marked source into an image.
 export const remarkStaticSvg: Plugin<[], Root> = () => (tree) => {
@@ -25,8 +35,7 @@ export const remarkStaticSvg: Plugin<[], Root> = () => (tree) => {
     const children = node.children.map((child) => {
       if (flow && child.type === 'html') {
         const source = child.value.trim();
-        if (/^<svg(?=[\s/>])/u.test(source)
-          && (/<\/svg\s*>$/u.test(source) || /^<svg[^>]*\/>$/u.test(source))) {
+        if (/^<svg(?=[\s/>])/u.test(source) && hasClosingSvg(source)) {
           return {
             type: 'staticSvgBlock',
             data: { hName: 'div', hProperties: { [SVG_SOURCE]: source } },
