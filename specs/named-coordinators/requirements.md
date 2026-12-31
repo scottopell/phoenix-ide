@@ -9,13 +9,26 @@ As a Phoenix operator, I want a client I trust as owner to ask a configured Coor
 ### REQ-NCO-001: Opt In at Startup and Retain Identity
 
 WHEN Phoenix starts after migration with owner authentication configured
-THE SYSTEM SHALL read `/etc/phoenix-ide/coordinators.toml` once into a startup snapshot, applying [REQ-CEXT-002](../coordinator-extensions/requirements.md) path and file trust checks with a 64 KiB file limit
-AND SHALL accept `version = 1` entries of the form `[coordinators.<name>]`, with an explicit `enabled` boolean and, for enabled entries, nonblank `instructions` of at most 8 KiB
+THE SYSTEM SHALL read `/etc/phoenix-ide/coordinators.toml` and the Phoenix user's `$XDG_CONFIG_HOME/phoenix-ide/coordinators.toml` (or `~/.config/phoenix-ide/coordinators.toml` when `XDG_CONFIG_HOME` is unset or empty) once into a startup snapshot, applying [REQ-CEXT-002](../coordinator-extensions/requirements.md) path and file trust checks with a 64 KiB limit per file
+AND SHALL parse the files without environment variable expansion, accepting only `version = 1` and an optional `coordinators` table at the top level, with entries of the form `[coordinators.<name>]` that have an explicit `enabled` boolean and, when enabled, nonblank `instructions` of at most 8 KiB
 AND SHALL match exact names without case folding (1–64 ASCII characters, starting with a lowercase letter and containing only lowercase letters, digits or hyphens), reserving `ember` for the existing Global Coordinator.
 
-For each valid enabled name, Phoenix SHALL atomically establish one unique, immutable name-to-product binding and its initial top-level transcript with a model plan if absent. Concurrent provisioning SHALL retain one binding and root. For a name without an exact model route, if no default route is available, Phoenix SHALL leave existing bindings and history accessible and defer new bindings without blocking startup. A missing, untrusted or invalid file SHALL enable no names. An invalid entry SHALL make the file invalid. Diagnostics SHALL NOT include configuration contents. Without owner authentication Phoenix SHALL NOT enable named execution; Ember's existing behavior is unaffected.
+THE SYSTEM SHALL validate the system file as a whole: a missing, untrusted or invalid system file, including one with any invalid entry, SHALL supply no definitions. This SHALL NOT invalidate valid entries in the user file.
 
-WHEN a name is removed or disabled at restart
+WHEN the user file is absent or is trusted, has valid TOML and top-level structure, and omits an exact name
+THE SYSTEM SHALL use the system definition for that name, if available.
+
+WHEN the trusted user file has valid TOML and top-level structure and contains an exact valid name
+THE SYSTEM SHALL use the entire user entry instead of the system entry, without merging any fields. A disabled entry or an entry with invalid contents SHALL block execution for that name without falling back to its system entry or affecting unrelated names. A reserved or invalid user name SHALL NOT claim any valid name.
+
+WHEN the user file is untrusted or unreadable rather than absent, or its TOML syntax or top-level structure is invalid
+THE SYSTEM SHALL block named execution without falling back to the system file.
+
+Diagnostics SHALL NOT include configuration contents. Without owner authentication Phoenix SHALL NOT enable named execution; Ember's existing behavior is unaffected.
+
+For each effective enabled name, Phoenix SHALL atomically establish one unique, immutable name-to-product binding and its initial top-level transcript with a model plan if absent. Concurrent provisioning SHALL retain one binding and root. For a name without an exact model route, if no default route is available, Phoenix SHALL leave existing bindings and history accessible and defer new bindings without blocking startup.
+
+WHEN a name is no longer enabled by the startup snapshot
 THE SYSTEM SHALL block new execution and preserve its binding and owner history access. Re-enabling SHALL reuse that identity; there is no rename, reassignment or reload API.
 
 ### REQ-NCO-002: Keep Ember the Only Global Coordinator
@@ -27,7 +40,7 @@ THE SYSTEM SHALL bind `ember` to the existing Ember product without changing its
 ### REQ-NCO-003: Run Only the Named Instructions and Approved Tools
 
 WHEN a named transcript runs, including after continuation or restart
-THE SYSTEM SHALL resolve its persisted identity and load that identity's enabled startup instructions and [extension policy](../coordinator-extensions/requirements.md) before building or recovering its runtime. Missing, disabled or invalid configuration SHALL block execution through the existing recovery handling, never run with another identity's instructions or fall back to ordinary Work.
+THE SYSTEM SHALL resolve its persisted identity and load that identity's enabled startup instructions and [extension policy](../coordinator-extensions/requirements.md) before building or recovering its runtime. Missing, disabled or invalid configuration SHALL block execution through the existing recovery handling, never run with another identity's instructions or fall back to ordinary Work. Resolving the named definition between files SHALL NOT change how extensions are activated or which extension definitions take precedence under REQ-CEXT-003.
 
 THE SYSTEM SHALL provide no WorkScope, Phoenix filesystem or shell tools, Ember Authority or playbook, native tools, embedded or external skills, agent catalog, delegated or ordinary recall, cross-instance tools, SQL, spawn, watches, tracking, Goals, reminders or admin powers. Only the explicitly selected product may use the bounded native observation tools under [REQ-NOBS-001](../named-observations/requirements.md). The exclusion for other powers SHALL apply to discovery, dispatch and side paths such as resource inspection, prompt inspection, recovery and lifecycle actions. Without an explicitly allowed and connected extension under REQ-CEXT-009 or an enabled user-catalog follow mode under REQ-CEXT-011, the named runtime SHALL offer no MCP tools. The follow mode adds only the local catalog search helper and eligible MCP tools; it SHALL NOT add other Phoenix tools. The explicitly selected observation tools may report the configured reader unavailable while it is disconnected.
 

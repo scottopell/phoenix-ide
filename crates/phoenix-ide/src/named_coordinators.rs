@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -67,14 +67,6 @@ impl NamedModelPin {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    version: u32,
-    #[serde(default)]
-    coordinators: BTreeMap<String, Entry>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Entry {
     enabled: bool,
     instructions: Option<String>,
@@ -99,68 +91,66 @@ struct ModelRoute {
 }
 
 impl NamedCoordinators {
-    pub(crate) fn load_production(authenticated: bool) -> Self {
+    pub(crate) fn load_production(
+        authenticated: bool,
+        user_config_path: impl FnOnce() -> Result<PathBuf, String>,
+    ) -> Self {
         if !authenticated {
             return Self::default();
         }
-        let root = Path::new(crate::coordinator_extensions::SYSTEM_ROOT);
-        match Self::load(root, &PathTrust::production()) {
-            Ok(config) => config,
-            Err(error) => {
-                tracing::warn!(%error, "Named Coordinator configuration ignored");
-                Self::default()
-            }
-        }
+        let Ok(user_config) = user_config_path() else {
+            tracing::warn!("Named execution disabled: invalid Phoenix user configuration path");
+            return Self::default();
+        };
+        Self::load_sources(
+            Path::new(crate::coordinator_extensions::SYSTEM_ROOT),
+            user_config
+                .parent()
+                .expect("Phoenix config path includes its directory"),
+            &PathTrust::production(),
+        )
     }
 
-    fn load(root: &Path, trust: &PathTrust) -> Result<Self, String> {
-        match trust
-            .resolve_dir(root)
-            .and_then(|dir| trust.read_file(&dir, FILE, MAX_BYTES))
+    pub(crate) fn load_sources(system_root: &Path, user_root: &Path, trust: &PathTrust) -> Self {
+        let user = match read_config(trust.resolve_override_dir(user_root), trust)
+            .and_then(|body| body.as_deref().map(parse_entries).transpose())
         {
-            Ok(content) => Self::parse(&content),
-            Err(TrustError::Missing) => Ok(Self::default()),
-            Err(error) => Err(error.to_string()),
+            Ok(entries) => entries.unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(%error, "Named execution disabled: unusable user configuration");
+                return Self::default();
+            }
+        };
+        let mut effective = match read_config(trust.resolve_dir(system_root), trust)
+            .and_then(|body| body.as_deref().map(Self::parse).transpose())
+        {
+            Ok(named) => named.unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(%error, "Ignoring unusable system Named Coordinator configuration");
+                Self::default()
+            }
+        };
+        for (name, entry) in user {
+            // The key claims the exact name even when the entry disables it or is invalid.
+            effective.0.remove(&name);
+            match parse_entry(&name, entry) {
+                Ok(Some(entry)) => {
+                    effective.0.insert(name, entry);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "Ignoring invalid user Named Coordinator entry without system fallback");
+                }
+            }
         }
+        effective
     }
 
     pub(crate) fn parse(content: &str) -> Result<Self, String> {
-        let config: Config = toml::from_str(content).map_err(|error: toml::de::Error| {
-            let line = error.span().map_or(1, |span| {
-                1 + content
-                    .as_bytes()
-                    .iter()
-                    .take(span.start)
-                    .filter(|byte| **byte == b'\n')
-                    .count()
-            });
-            format!("invalid {FILE} at line {line}")
-        })?;
-        if config.version != 1 {
-            return Err(format!("unsupported {FILE} version"));
-        }
         let mut enabled = BTreeMap::new();
-        for (name, entry) in config.coordinators {
-            if !is_valid_coordinator_name(&name) || name == "ember" {
-                return Err(format!("invalid or reserved name in {FILE}"));
-            }
-            let model_pin = entry
-                .model_route
-                .map(NamedModelPin::from_config)
-                .transpose()?;
-            if entry.enabled {
-                let instructions = entry
-                    .instructions
-                    .filter(|text| !text.trim().is_empty() && text.len() <= MAX_INSTRUCTION_BYTES)
-                    .ok_or_else(|| format!("invalid instructions in {FILE}"))?;
-                enabled.insert(
-                    name,
-                    EnabledCoordinator {
-                        instructions: Arc::from(instructions),
-                        model_pin,
-                        mcp_catalog: entry.mcp_catalog,
-                    },
-                );
+        for (name, entry) in parse_entries(content)? {
+            if let Some(entry) = parse_entry(&name, entry)? {
+                enabled.insert(name, entry);
             }
         }
         Ok(Self(enabled))
@@ -236,9 +226,265 @@ impl NamedCoordinators {
     }
 }
 
+fn read_config(
+    root: Result<PathBuf, TrustError>,
+    trust: &PathTrust,
+) -> Result<Option<String>, String> {
+    match root.and_then(|dir| trust.read_file(&dir, FILE, MAX_BYTES)) {
+        Ok(content) => Ok(Some(content)),
+        Err(TrustError::Missing) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn parse_entries(content: &str) -> Result<BTreeMap<String, toml_edit::Item>, String> {
+    let document: toml_edit::DocumentMut =
+        content.parse().map_err(|error: toml_edit::TomlError| {
+            let line = error.span().map_or(1, |span| {
+                1 + content
+                    .as_bytes()
+                    .iter()
+                    .take(span.start)
+                    .filter(|byte| **byte == b'\n')
+                    .count()
+            });
+            format!("invalid {FILE} at line {line}")
+        })?;
+    let mut root = document.into_table();
+    if root
+        .remove("version")
+        .as_ref()
+        .and_then(toml_edit::Item::as_integer)
+        != Some(1)
+    {
+        return Err(format!("unsupported {FILE} version"));
+    }
+    let entries = root.remove("coordinators");
+    if !root.is_empty() {
+        return Err(format!("invalid {FILE} root"));
+    }
+    let Some(entries) = entries else {
+        return Ok(BTreeMap::new());
+    };
+    let table = entries
+        .into_table()
+        .map_err(|_| format!("invalid coordinators table in {FILE}"))?;
+    Ok(table
+        .into_iter()
+        .map(|(name, entry)| (name.to_string(), entry))
+        .collect())
+}
+
+fn parse_entry(name: &str, item: toml_edit::Item) -> Result<Option<EnabledCoordinator>, String> {
+    if !is_valid_coordinator_name(name) || name == "ember" {
+        return Err(format!("invalid or reserved name in {FILE}"));
+    }
+    let invalid = || format!("invalid entry in {FILE}");
+    let table = item.into_table().map_err(|_| invalid())?;
+    if table
+        .get("model_route")
+        .is_some_and(|route| route.as_table_like().is_none())
+    {
+        return Err(invalid());
+    }
+    let entry: Entry =
+        toml_edit::de::from_document(toml_edit::DocumentMut::from(table)).map_err(|_| invalid())?;
+    let model_pin = entry
+        .model_route
+        .map(NamedModelPin::from_config)
+        .transpose()?;
+    if !entry.enabled {
+        return Ok(None);
+    }
+    let instructions = entry
+        .instructions
+        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_INSTRUCTION_BYTES)
+        .ok_or_else(|| format!("invalid instructions in {FILE}"))?;
+    Ok(Some(EnabledCoordinator {
+        instructions: Arc::from(instructions),
+        model_pin,
+        mcp_catalog: entry.mcp_catalog,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ConfigFixture {
+        _dir: tempfile::TempDir,
+        system: PathBuf,
+        user: PathBuf,
+        trust: PathTrust,
+    }
+
+    impl ConfigFixture {
+        fn new() -> Self {
+            use std::os::unix::fs::MetadataExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let system = base.join("system");
+            let user = base.join("user");
+            std::fs::create_dir(&system).unwrap();
+            std::fs::create_dir(&user).unwrap();
+            let uid = std::fs::metadata(&base).unwrap().uid();
+            let trust = PathTrust::anchored(&base, vec![uid]);
+            std::fs::write(
+                system.join(FILE),
+                r#"
+                version = 1
+                [coordinators.helper]
+                enabled = true
+                instructions = "System helper"
+                mcp_catalog = "follow_user"
+                model_route = { model = "exact-model", access_plan = "exact-plan" }
+                [coordinators.other]
+                enabled = true
+                instructions = "System other"
+            "#,
+            )
+            .unwrap();
+            Self {
+                _dir: dir,
+                system,
+                user,
+                trust,
+            }
+        }
+
+        fn snapshot(&self) -> NamedCoordinators {
+            NamedCoordinators::load_sources(&self.system, &self.user, &self.trust)
+        }
+
+        fn set_user(&self, body: &str) {
+            std::fs::write(self.user.join(FILE), body).unwrap();
+        }
+    }
+
+    #[test]
+    fn user_entry_wins_whole_and_invalid_entry_masks_only_its_exact_name() {
+        let files = ConfigFixture::new();
+        let system = files.snapshot();
+        assert!(system.follows_user_mcp_catalog("helper"));
+        assert!(system.model_pin("helper").is_some());
+        files.set_user(
+            r#"
+            version = 1
+            [coordinators.helper]
+            enabled = true
+            instructions = "User helper"
+            [coordinators.ember]
+            enabled = true
+            instructions = "Not the global Coordinator"
+        "#,
+        );
+        let user = files.snapshot();
+        assert_eq!(user.instructions("helper").as_deref(), Some("User helper"));
+        assert!(!user.follows_user_mcp_catalog("helper"));
+        assert!(user.model_pin("helper").is_none());
+        assert!(user.instructions("ember").is_none());
+        assert_eq!(user.instructions("other").as_deref(), Some("System other"));
+        for entry in [
+            "enabled = false",
+            "enabled = false\nmcp_catalog = 'typo'",
+            "enabled = 'false'",
+            "enabled = true",
+            "enabled = true\nmodel_route = { model = 'incomplete' }",
+            "enabled = true\ninstructions = 2026-12-31",
+            "enabled = true\ninstructions = 'Synthetic'\nmodel_route = ['exact-model', 'exact-plan']",
+            "\"$__toml_private_datetime\" = true\nenabled = false",
+            "enabled = true\ninstructions = 'Synthetic'\nmodel_route = { model = 2026-12-31, access_plan = 'exact-plan' }",
+        ] {
+            files.set_user(&format!("version = 1\n[coordinators.helper]\n{entry}"));
+            let user = files.snapshot();
+            assert!(user.instructions("helper").is_none(), "{entry}");
+            assert_eq!(user.instructions("other").as_deref(), Some("System other"));
+        }
+        files.set_user("version = 1\n[coordinators]\n\"$__toml_private_datetime\" = true\n[coordinators.helper]\nenabled = false");
+        assert!(files.snapshot().instructions("helper").is_none());
+        assert!(files.snapshot().instructions("other").is_some());
+        files.set_user("version = 1\n[coordinators.Helper]\nenabled = false");
+        assert_eq!(
+            files.snapshot().instructions("helper").as_deref(),
+            Some("System helper")
+        );
+    }
+
+    #[test]
+    fn unusable_user_file_never_reenables_system_names_but_absence_does() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let files = ConfigFixture::new();
+        for body in [
+            "version = 2",
+            "version = 1\n[coordinators.helper",
+            "version = 1\ncoordinators = false",
+            "version = 1\ncoordinators = 2026-12-31",
+        ] {
+            files.set_user(body);
+            assert!(files.snapshot().is_empty());
+        }
+        files.set_user("version = 1");
+        let path = files.user.join(FILE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(files.snapshot().is_empty());
+        std::fs::remove_file(&path).unwrap();
+        symlink(files.system.join(FILE), &path).unwrap();
+        assert!(files.snapshot().is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert!(files.snapshot().instructions("helper").is_some());
+        // A malformed system file does not discard independently trusted user entries.
+        std::fs::write(files.system.join(FILE), "version = 2").unwrap();
+        files.set_user(
+            "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = 'User helper'",
+        );
+        assert_eq!(
+            files.snapshot().instructions("helper").as_deref(),
+            Some("User helper")
+        );
+    }
+
+    #[test]
+    fn malformed_system_entry_discards_the_system_file() {
+        let files = ConfigFixture::new();
+        std::fs::write(
+            files.system.join(FILE),
+            r#"
+            version = 1
+            [coordinators.helper]
+            enabled = true
+            instructions = 2026-12-31
+            [coordinators.other]
+            enabled = true
+            instructions = "System other"
+        "#,
+        )
+        .unwrap();
+        assert!(files.snapshot().is_empty());
+    }
+
+    #[test]
+    fn absent_user_root_is_distinct_from_a_dangling_directory_link() {
+        use std::os::unix::fs::symlink;
+        let files = ConfigFixture::new();
+        std::fs::remove_dir(&files.user).unwrap();
+        assert!(files.snapshot().instructions("helper").is_some());
+        symlink("missing", &files.user).unwrap();
+        assert!(files.snapshot().is_empty());
+        std::fs::remove_file(&files.user).unwrap();
+        std::fs::create_dir(files.user.with_file_name("trusted")).unwrap();
+        symlink("trusted", &files.user).unwrap();
+        assert!(files.snapshot().instructions("helper").is_some());
+        files.set_user("version = 1\n[coordinators.helper]\nenabled = false");
+        assert!(files.snapshot().instructions("helper").is_none());
+    }
+
+    #[test]
+    fn no_owner_auth_does_not_load_either_named_source() {
+        assert!(NamedCoordinators::load_production(false, || panic!(
+            "must not resolve the user file"
+        ))
+        .is_empty());
+    }
 
     #[test]
     fn user_mcp_catalog_opt_in_is_per_enabled_name_and_defaults_off() {

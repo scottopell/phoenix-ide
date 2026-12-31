@@ -142,6 +142,7 @@ libc = { workspace = true }
 
 # Operator-owned Coordinator extension policy files.
 toml = { workspace = true }
+toml_edit = { workspace = true }
 
 # Gitignore-aware directory walking (for file search)
 ignore = { workspace = true }

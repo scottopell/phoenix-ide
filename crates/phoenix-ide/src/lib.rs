@@ -969,7 +969,9 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // Operator extensions exist before any runtime can be materialized,
     // including startup continuation recovery inside `AppState::new`.
     startup.enter("coordinator_extensions");
-    let named = named_coordinators::NamedCoordinators::load_production(auth_enabled);
+    let named = named_coordinators::NamedCoordinators::load_production(auth_enabled, || {
+        runtime_env.user_config_path()
+    });
     named.provision(&db, &llm_registry).await?;
     if let Some(ember) = db
         .coordinator_product_id_by_name(phoenix_db::named_coordinators::EMBER_COORDINATOR_NAME)
