@@ -103,12 +103,14 @@ async fn edit_recovery(
         .map(Json)
 }
 
+type ManagedRecoveryRow = (i64, String, String, String, String, String, String, String);
+
 async fn recovery_page(
     pool: &sqlx::SqlitePool,
     request_id: &str,
     before: i64,
 ) -> Result<EditRecoveryPage, StatusCode> {
-    let mut rows: Vec<(i64, String, String, String, String, String, String, String)> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome, checkout_path, checkout_identity FROM managed_direct_turn_edits WHERE request_id=?1 AND rowid<?2 AND outcome != 'refused' ORDER BY rowid DESC LIMIT 101")
+    let mut rows: Vec<ManagedRecoveryRow> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome, checkout_path, checkout_identity FROM managed_direct_turn_edits WHERE request_id=?1 AND rowid<?2 AND outcome != 'refused' ORDER BY rowid DESC LIMIT 101")
         .bind(request_id).bind(before).fetch_all(pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let has_older = rows.len() > 100;
     rows.truncate(100);

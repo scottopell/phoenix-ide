@@ -106,6 +106,40 @@ async fn selected_checkout_admission_rejects_mismatches_and_cross_selector_repla
 }
 
 #[tokio::test]
+async fn selected_checkout_edit_rejects_mismatch_shared_and_cross_selector_replay() {
+    let (repo, pool, authority) = fixture().await;
+    sqlx::raw_sql("INSERT INTO product_creation_project_roots VALUES ('request', 0, 'git_checkout'), ('request', 2, 'directory'); INSERT INTO product_creation_project_root_starts VALUES ('request', 0, 'first'), ('request', 2, 'shared'); INSERT INTO product_creation_resource_reservations VALUES ('first', 'request', 'present', '/first'), ('shared', 'request', 'present', '/shared'); INSERT INTO product_creation_project_physical_evidence VALUES ('first', 'first-id'), ('shared', 'shared-id');").execute(&pool).await.unwrap();
+    let mut effect = admission(&authority);
+    effect.checkout_ordinal = 0;
+    let mut edit = ManagedEditAdmission {
+        effect,
+        custody_workspace: "/workspace",
+        custody_workspace_identity: "workspace-identity",
+        expected_sha256: "expected",
+        expected_length: 3,
+    };
+    assert!(!repo.admit_managed_edit(&edit).await.unwrap());
+    edit.effect.checkout_path = "/first";
+    edit.effect.checkout_identity = "first-id";
+    assert!(repo.admit_managed_edit(&edit).await.unwrap());
+    assert_eq!(
+        repo.settle_managed_edit_authoritative("effect", ManagedEditOutcome::Exchanged)
+            .await,
+        crate::workflow::LocalAuthorityResult::DurableFactEstablished(())
+    );
+    edit.effect.token = "other-effect";
+    edit.effect.checkout_ordinal = 1;
+    edit.effect.checkout_path = "/checkout";
+    edit.effect.checkout_identity = "identity";
+    assert!(!repo.admit_managed_edit(&edit).await.unwrap());
+    edit.effect.checkout_ordinal = 2;
+    edit.effect.checkout_path = "/shared";
+    edit.effect.checkout_identity = "shared-id";
+    edit.effect.tool_use_id = "another-call";
+    assert!(!repo.admit_managed_edit(&edit).await.unwrap());
+}
+
+#[tokio::test]
 async fn admission_requires_exact_current_turn_attempt_and_checkout() {
     let (repo, pool, authority) = fixture().await;
     let mut stale = authority.clone();

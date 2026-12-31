@@ -10119,7 +10119,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
             })
             .expect("user turn");
         let turn = &request.messages[start..];
-        let followup = turn[0].content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Read and create in checkout two."));
+        let followup = turn[0].content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Read and create in checkout two." || text == "Read and edit in the named first and second checkouts."));
         if !followup {
             assert!(request.tool_availability.declarations().is_empty());
             return phoenix_llm::LlmService::complete(
@@ -10141,6 +10141,28 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 "managed_recovery"
             ]
         );
+        if self.expected_read == "second sentinel" {
+            for name in ["managed_read", "managed_create", "managed_edit"] {
+                let tool = request
+                    .tool_availability
+                    .declarations()
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .unwrap();
+                assert!(
+                    tool.description
+                        .contains("Available checkout names: [\"first\",\"second\"]"),
+                    "{}",
+                    tool.description
+                );
+                assert!(!tool.description.contains("shared"));
+                assert!(tool.input_schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "checkout"));
+            }
+        }
         let results: Vec<_> = turn
             .iter()
             .flat_map(|message| &message.content)
@@ -10287,7 +10309,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_edit",
                     "unknown-checkout",
-                    serde_json::json!({"checkout":"unknown", "name":"original", "expected":"first sentinel", "content":"bad"}),
+                    serde_json::json!({"checkout":"unknown", "name":"original", "expected":"edited first content", "content":"bad"}),
                 )
             }
             13 => {
@@ -10295,7 +10317,7 @@ impl phoenix_llm::LlmService for ManagedJourneyLlm {
                 (
                     "managed_create",
                     "shared-checkout",
-                    serde_json::json!({"checkout":"shared", "name":"created", "content":"bad"}),
+                    serde_json::json!({"checkout":"shared", "name":"refused-unique", "content":"bad"}),
                 )
             }
             14 => {
@@ -11256,6 +11278,15 @@ async fn managed_project_real_browser_first_response() {
     assert!(!first.join("created").exists());
     assert!(!second.join("created").exists());
     assert!(!shared.join("created").exists());
+    for root in [&first, &second, &shared] {
+        assert!(!root.join("refused-unique").exists());
+    }
+    for exposure in [&first_exposure, &second_exposure] {
+        assert!(!std::path::Path::new(&managed_root)
+            .join(exposure)
+            .join("refused-unique")
+            .exists());
+    }
     for (checkout, expected) in [
         (first.clone(), ""),
         (second.clone(), ""),
@@ -11360,6 +11391,19 @@ async fn managed_edit_journey_restart_recovery() {
         page["records"][1]["checkout_path_on_server"],
         marker["checkout"]
     );
+    for (record, path) in page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([&marker["first_checkout"], &marker["checkout"]])
+    {
+        let metadata = std::fs::metadata(path.as_str().unwrap()).unwrap();
+        assert_eq!(
+            record["checkout_device_inode"],
+            format!("{}:{}", metadata.dev(), metadata.ino())
+        );
+        assert_eq!(record["outcome"], "exchanged");
+    }
     assert_eq!(page["records"][0]["outcome"], "exchanged");
     assert_eq!(
         page["records"][1]["candidate_path_on_server"],

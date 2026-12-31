@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, readdirSync, renameSync, mkdirSync, rmdirSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, renameSync, mkdirSync, rmdirSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
@@ -137,6 +137,12 @@ try {
   assert.ok(recoveryPage.guidance.includes('unverified server-side candidates'));
   assert.ok(recoveryPage.records.some(record => record.outcome === 'exchanged' && record.workspace_device_inode && record.candidate_path_on_server.includes('.phoenix-edit-')));
   assert.deepEqual(new Set(recoveryPage.records.map(record => record.checkout_path_on_server)), new Set([managedFirst, managedSecond]));
+  for (const checkout of [managedFirst, managedSecond]) {
+    const record = recoveryPage.records.find(item => item.checkout_path_on_server === checkout);
+    const metadata = statSync(checkout, { bigint: true });
+    assert.equal(record.outcome, 'exchanged');
+    assert.equal(record.checkout_device_inode, `${metadata.dev}:${metadata.ino}`);
+  }
   const workspace = dirname(managedSecond);
   const movedWorkspace = `${workspace}-recovery-test-moved`;
   assert.equal(existsSync(movedWorkspace), false);

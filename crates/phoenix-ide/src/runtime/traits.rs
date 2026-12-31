@@ -3982,6 +3982,9 @@ impl PrivateProjectToolExecutor {
 }
 
 #[cfg(unix)]
+type ManagedRecoveryRow = (i64, String, String, String, String, String, String, String);
+
+#[cfg(unix)]
 fn resolve_managed_checkout<'a>(
     roots: &'a [phoenix_db::ManagedProjectRoot],
     name: &str,
@@ -4421,7 +4424,7 @@ impl PrivateProjectToolExecutor {
                 let args: ManagedRecoveryInput = serde_json::from_value(input).map_err(|error| error.to_string())?;
                 let after = args.after.unwrap_or(0);
                 if after < 0 { return Err("recovery cursor must be nonnegative".into()); }
-                let rows: Vec<(i64, String, String, String, String, String, String, String)> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome, checkout_path, checkout_identity FROM managed_direct_turn_edits WHERE request_id=?1 AND conversation_id=?2 AND rowid>?3 AND outcome != 'refused' ORDER BY rowid LIMIT 100")
+                let rows: Vec<ManagedRecoveryRow> = sqlx::query_as("SELECT rowid, effect_token, custody_workspace, custody_workspace_identity, leaf_name, outcome, checkout_path, checkout_identity FROM managed_direct_turn_edits WHERE request_id=?1 AND conversation_id=?2 AND rowid>?3 AND outcome != 'refused' ORDER BY rowid LIMIT 100")
                     .bind(&request).bind(&self.conversation_id).bind(after)
                     .fetch_all(manager.db().pool()).await.map_err(|error| error.to_string())?;
                 let dispatch = manager.private_followup_dispatch.lock().await;
@@ -5103,10 +5106,13 @@ impl ToolExecutor for ToolRegistryExecutor {
                         let mut definitions = managed_definitions();
                         for definition in &mut definitions {
                             if definition.name != "managed_recovery" {
-                                definition.description.push_str(&format!(
-                                    " Available checkout names: {}.",
-                                    serde_json::to_string(&names).unwrap_or_default()
-                                ));
+                                definition
+                                    .description
+                                    .push_str(" Available checkout names: ");
+                                definition
+                                    .description
+                                    .push_str(&serde_json::to_string(&names).unwrap_or_default());
+                                definition.description.push('.');
                             }
                         }
                         definitions
